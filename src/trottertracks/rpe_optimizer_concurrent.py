@@ -51,7 +51,7 @@ class ConcurrentExecutor(O.Executor):
     def __init__(self,*args,budgets=None,science_approved=True,dp_workers=None,prefix_cache_directory=None,
                  prefix_checkpoint_rounds=None,prefix_cache_max_bytes=None,prefix_selective_checkpoint_rounds=(),
                  prefix_selective_window_seconds=None,compact_q3_evidence=False,parallel_dp_residual=False,
-                 profile_dp_residual=False,large_shot_bounds=False,**kwargs):
+                 profile_dp_residual=False,large_shot_bounds=False,prior_consumed=None,**kwargs):
         super().__init__(*args,**kwargs)
         from .rpe_plan_history_cache import HistoryInventory
         self.prior_history_inventory = HistoryInventory()
@@ -89,10 +89,10 @@ class ConcurrentExecutor(O.Executor):
         self.large_shot_bounds=large_shot_bounds
         self.parallel_dp_residual=parallel_dp_residual
         self.profile_dp_residual=profile_dp_residual
+        self.prior_consumed = dict(prior_consumed or {})
         existing={}
         for method in self.routes:
-            base=self.run_dir/'jobs'/method
-            existing[method]=sum((d/'LAUNCH.json').exists()or(d/'STARTING.json').exists()for d in base.iterdir())if base.exists()else 0
+            existing[method]=ConcurrentExecutor.launched(self, method)
         self.state=SimpleNamespace(cv=threading.Condition(threading.RLock()),tasks={},active=0,closed=False,
             failure=None,owner_clock={},clock=0,budgets=budgets or {},approved=science_approved,existing=existing,
             reserved=Counter(),metrics=Counter(),by_method={},pids={},driver=driver,peak_RSS_KiB=0,peak_active=0,adopted_jobs=set(),observations=defaultdict(list),external={},monitor_stop=threading.Event())
@@ -209,8 +209,10 @@ class ConcurrentExecutor(O.Executor):
                 speculative_adopted=sum(t.job in self.state.adopted_jobs for t in speculative))
 
     def launched(self,method):
-        base=self.run_dir/'jobs'/method
-        return sum((d/'LAUNCH.json').exists()or(d/'STARTING.json').exists()for d in base.iterdir())if base.exists()else 0
+        base = self.run_dir / 'jobs' / method
+        local = sum((d / 'LAUNCH.json').exists() or (d / 'STARTING.json').exists()
+                    for d in base.iterdir()) if base.exists() else 0
+        return local + self.prior_consumed.get(method, 0)
 
     def has_job(self,proposal):
         job=self.job_dir(proposal)
@@ -367,6 +369,19 @@ class ConcurrentExecutor(O.Executor):
                 s.clock+=1;s.owner_clock[t.owner]=s.clock;t.status='RUNNING';t.speculative=not t.demand;s.active+=1
                 s.peak_active=max(s.peak_active,s.active)
                 s.cv.notify_all()  # the dispatch may empty the queue with spare slots
+            admission = getattr(s, 'q3_memory_admission', None)
+            if admission is not None:
+                try:
+                    accepted = admission.acquire(t)
+                except Exception as error:
+                    self._stop_after_failure(error)
+                    self._finished(t, None, time.time())
+                    continue
+                if not accepted:
+                    with s.cv:
+                        t.status='QUEUED';s.active-=1;s.cv.notify_all()
+                        s.cv.wait(.15)
+                    continue
             self._start(t)
 
     def _user_stop_requested(self):
@@ -407,6 +422,9 @@ class ConcurrentExecutor(O.Executor):
                 s.metrics['launched']+=1;s.by_method.setdefault(v.method,Counter())['launched']+=1
                 s.pids[job]=proc.pid
                 if t.speculative:s.metrics['speculative_launched']+=1
+            admission = getattr(s, 'q3_memory_admission', None)
+            if admission is not None:
+                admission.started(job, proc.pid)
             _write(job/'LAUNCH.json',dict(pid=proc.pid,started=start,kind=t.rule['kind']))
             v.log(event='LAUNCH',job=job.name,configuration=t.proposal['configuration_id'],
                   pid=proc.pid,queue_wait_seconds=time.monotonic()-t.enqueue,active=s.active,demand=not t.speculative)
@@ -431,6 +449,12 @@ class ConcurrentExecutor(O.Executor):
 
     def _finished(self,t,code,start):
         s=self.state
+        admission = getattr(s, 'q3_memory_admission', None)
+        if admission is not None:
+            try:
+                admission.finish(t, code)
+            except Exception as error:
+                self._stop_after_failure(error)
         with s.cv:
             t.status='DONE';s.active-=1;s.pids.pop(t.job,None);s.metrics['finished']+=1
             t.finished_at = time.monotonic()
@@ -506,7 +530,7 @@ class ConcurrentExecutor(O.Executor):
         next_check = 0
         while True:
             with s.cv:
-                pids=list(s.pids.values());closed=s.closed;external=list(s.external.items())
+                pids=list(s.pids.items());closed=s.closed;external=list(s.external.items())
             if closed:return
             for job,launch in external:
                 if(job/'PROCESS_RETURN.json').exists()or not self.alive(launch,job):
@@ -515,7 +539,12 @@ class ConcurrentExecutor(O.Executor):
                             del s.external[job];s.pids.pop(job,None);s.active-=1
                             self.for_method(job.parent.name).log(event='RESUME_EXIT',job=job.name)
                             s.cv.notify_all()
-            rss=sum(_tree_rss(p)for p in pids)
+            samples = [(job, _tree_rss(pid)) for job, pid in pids]
+            rss = sum(value for _, value in samples)
+            admission = getattr(s, "q3_memory_admission", None)
+            if admission is not None:
+                for job, value in samples:
+                    admission.sample(job, value * 1024)
             with s.cv:s.peak_RSS_KiB=max(s.peak_RSS_KiB,rss)
             if check_owners is not None and time.monotonic() >= next_check:
                 check_owners()

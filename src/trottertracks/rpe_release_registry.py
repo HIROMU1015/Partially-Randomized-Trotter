@@ -39,6 +39,9 @@ def input_files(config):
     files={key:config[key] for key in ('problem','round')}
     if config.get('pbs_walltime_policy'):
         files['pbs_walltime_policy'] = config['pbs_walltime_policy']
+    if config.get('h8_pbs'):
+        files['h8_pbs.scope'] = config['h8_pbs']['scope']
+        files['h8_pbs.scope_parser'] = str(Path(config['h8_pbs']['local_code'])/'scripts/h6_fixed_run/h6_scope.py')
     for key in ('problem','round'):
         if config.get('absolute_kappa_route',{}).get(key):
             files['absolute_kappa_route.'+key]=config['absolute_kappa_route'][key]

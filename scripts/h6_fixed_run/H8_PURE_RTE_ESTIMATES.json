@@ -1,0 +1,620 @@
+{
+  "schema": "H8_PURE_RTE_STRUCTURAL_COST_V1",
+  "model": "size_weighted_basis_fusion",
+  "comparison_id": "34641d1c829ce5c1f45e48ced48a9e5f40513728694fcffa176b714a8a0023e8",
+  "source": {
+    "plan_sha256": "8956f7d73244ee881ebd6256faca50167cd59f4a4b716f72f785ea13eaa874bb",
+    "scope_owner": "b1d58259dcae76deabe1f518ecfe91a6aa737132a00109d4715914d7f5a01b11",
+    "price_cohort": "H6_SCOPE_e3c2c8b15cbf6fb99a355850bd4fd8ebf140bf9b244ab316460011fc8e6be320",
+    "compiler": "1239304c14c65cde2e66ac783646abae19455ad8af6ce0cafd157557eeabb33b",
+    "binding": {
+      "system": "H8",
+      "rank": 28,
+      "hamiltonian": "1a5ebefa18fc1c9f01ad644b81d13f49c7bf944bccfe3837d459c35d3325dbe2",
+      "state": "50a8fcb4cd29d60349db8e8fe728cb609eaaa903d9531833ef63e2711fa363fb",
+      "snapshot": "d4c4346127e97c241439ae1c4ae010962b0456b19f461cfd3d9b06e7d4a50955",
+      "df": "4911d1f5faab5fe81bfb70c6c2ef01265e3085107a513d4c990e1f39b44a7e0f",
+      "compiler": "1239304c14c65cde2e66ac783646abae19455ad8af6ce0cafd157557eeabb33b",
+      "geometry": "linear_1Angstrom",
+      "basis": "STO-3G",
+      "df_policy": "tol-only1e-8",
+      "sector_dimension": 4900
+    }
+  },
+  "observations": {
+    "paths": 47,
+    "cells": 17,
+    "complete_cells": 2,
+    "physical_steps": 8,
+    "largest_events": 1371,
+    "mass_coverage": 0.975972850233202,
+    "used_features": {
+      "X": [
+        "one",
+        "q",
+        "basis_runs",
+        "basis_double",
+        "rot_z",
+        "rot_zz",
+        "fused"
+      ],
+      "Y": [
+        "one",
+        "q",
+        "basis_runs",
+        "basis_double",
+        "rot_z",
+        "rot_zz",
+        "fused"
+      ]
+    }
+  },
+  "validation": {
+    "event_count": {
+      "leave_step_out": {
+        "n": 34,
+        "median_absolute": 0.03465002494162128,
+        "maximum_absolute": 1.079391835779394,
+        "maximum_overestimate": 1.079391835779394
+      },
+      "longer_cells": {
+        "n": 8,
+        "median_absolute": 0.01474051414982197,
+        "maximum_absolute": 0.02115513521140433,
+        "maximum_overestimate": 0.013895802778739474
+      },
+      "longer_training_max_events": 343
+    },
+    "basis_transitions": {
+      "leave_step_out": {
+        "n": 34,
+        "median_absolute": 0.09630263856248411,
+        "maximum_absolute": 0.2899657779702741,
+        "maximum_overestimate": 0.09630263856248411
+      },
+      "longer_cells": {
+        "n": 8,
+        "median_absolute": 0.2365679031904508,
+        "maximum_absolute": 0.24105212770171058,
+        "maximum_overestimate": 0
+      },
+      "longer_training_max_events": 343
+    },
+    "size_weighted_basis_fusion": {
+      "leave_step_out": {
+        "n": 34,
+        "median_absolute": 0.07915093307975407,
+        "maximum_absolute": 0.2548658925184294,
+        "maximum_overestimate": 0.04440064979534286
+      },
+      "longer_cells": {
+        "n": 8,
+        "median_absolute": 0.2475160569181084,
+        "maximum_absolute": 0.2522399264112898,
+        "maximum_overestimate": 0
+      },
+      "longer_training_max_events": 343
+    }
+  },
+  "minimum_shots_XY": [
+    8,
+    8,
+    7,
+    7,
+    7,
+    7,
+    6,
+    6,
+    6,
+    6,
+    5,
+    5,
+    5,
+    5,
+    4,
+    4,
+    4,
+    4,
+    3,
+    3,
+    3,
+    3,
+    2,
+    2,
+    2,
+    2
+  ],
+  "incumbent": null,
+  "estimates": [
+    {
+      "configuration_id": "da1a883a550f66f08d05066a7273edd98f4152b048ccde9b9836e7c1f56453ec",
+      "width_over_h": "1",
+      "kappa": "1",
+      "estimated_total_RZ": "1502377873414.0466",
+      "max_modeled_events": 358645760
+    },
+    {
+      "configuration_id": "d99046cf4427212c6973772d24a34d6e56bc0449898f0b01aab63efc6a134d96",
+      "width_over_h": "1",
+      "kappa": "2",
+      "estimated_total_RZ": "3004652446061.7144",
+      "max_modeled_events": 717287424
+    },
+    {
+      "configuration_id": "671943493f130120a0951edae6b7bbd03025c126beb2596e30c86b118e89dd92",
+      "width_over_h": "1",
+      "kappa": "4",
+      "estimated_total_RZ": "6009196953608.641",
+      "max_modeled_events": 1434570752
+    },
+    {
+      "configuration_id": "61d5beef8e22e6eaa24a27d930c0d663fc5a452d9c1824e50d8d996413ad83e6",
+      "width_over_h": "1",
+      "kappa": "8",
+      "estimated_total_RZ": "12018294540571.762",
+      "max_modeled_events": 2869141504
+    },
+    {
+      "configuration_id": "db2c0c97de16446207d65103d0d131da2648d36849fcd7f974b865fa80962c62",
+      "width_over_h": "1",
+      "kappa": "16",
+      "estimated_total_RZ": "24036481643418.266",
+      "max_modeled_events": 5738278912
+    },
+    {
+      "configuration_id": "56572516ebd18139b08f1a45c557da2334012890805647202b14773ca81fd0da",
+      "width_over_h": "1",
+      "kappa": "32",
+      "estimated_total_RZ": "48072852987114.54",
+      "max_modeled_events": 11476553728
+    },
+    {
+      "configuration_id": "35d726a3b2fb06b7112fb3d01c33b0e6a95d25329d7546f9e3b38845cb1c5cdd",
+      "width_over_h": "1",
+      "kappa": "64",
+      "estimated_total_RZ": "96145605164069.02",
+      "max_modeled_events": 22953107456
+    },
+    {
+      "configuration_id": "4333771a9e61a2303b514a0e8a2f47b36efe467e255b1c3a9c9cacc6d7cddcf4",
+      "width_over_h": "2",
+      "kappa": "1",
+      "estimated_total_RZ": "1502326409458.8516",
+      "max_modeled_events": 358643712
+    },
+    {
+      "configuration_id": "1ff196be6743d63cb5cd52afba0489071d89dcafdf959bb994e5ebb3024e623b",
+      "width_over_h": "2",
+      "kappa": "2",
+      "estimated_total_RZ": "3004598625898.155",
+      "max_modeled_events": 717285376
+    },
+    {
+      "configuration_id": "5c0616837daca07580441c71f93df31bdfd57070941530febe2b8256d88d6b23",
+      "width_over_h": "2",
+      "kappa": "4",
+      "estimated_total_RZ": "6009147403455.3125",
+      "max_modeled_events": 1434570752
+    },
+    {
+      "configuration_id": "06500ca7e2b175ec15ba53a4d2663f042a9ab3f74e5702a5c4d97c6aaa72ec92",
+      "width_over_h": "2",
+      "kappa": "8",
+      "estimated_total_RZ": "12018240952965.064",
+      "max_modeled_events": 2869139456
+    },
+    {
+      "configuration_id": "f74e718380a31f0f33ce35b7176fe3c1ba84054d3e891228b399f91c030ff067",
+      "width_over_h": "2",
+      "kappa": "16",
+      "estimated_total_RZ": "24036426620814.13",
+      "max_modeled_events": 5738276864
+    },
+    {
+      "configuration_id": "c52013a32002545d42651db30d3104a5ec84ba905ecc56352b4b69410da88b22",
+      "width_over_h": "2",
+      "kappa": "32",
+      "estimated_total_RZ": "48072802707289.71",
+      "max_modeled_events": 11476553728
+    },
+    {
+      "configuration_id": "db35cb5ae00193af0f1bdfe0e2e3fd3ecc38a0bdec0a16983811b9afe04ec7b2",
+      "width_over_h": "2",
+      "kappa": "64",
+      "estimated_total_RZ": "96145557401565.75",
+      "max_modeled_events": 22953107456
+    },
+    {
+      "configuration_id": "82729cf42d81b1248efb36f840a7688521691e30d7eed617bbfa562cda190280",
+      "width_over_h": "3",
+      "kappa": "1",
+      "estimated_total_RZ": "1502309022873.5925",
+      "max_modeled_events": 358643300
+    },
+    {
+      "configuration_id": "2473c609e4a77fcc84c5011dbf234801f2085c95caf7b92ae0a9eda86e6cf499",
+      "width_over_h": "3",
+      "kappa": "2",
+      "estimated_total_RZ": "3004581885353.0513",
+      "max_modeled_events": 717285234
+    },
+    {
+      "configuration_id": "006372c1740c0ccc91cb5f3a7d4ad203b24b349e2e6205fc5b93980350319d67",
+      "width_over_h": "3",
+      "kappa": "4",
+      "estimated_total_RZ": "6009130530656.964",
+      "max_modeled_events": 1434570468
+    },
+    {
+      "configuration_id": "b9cc48e473bbe0946264aad37e9d43abcacf2713ab617752493fd3b37dc7c889",
+      "width_over_h": "3",
+      "kappa": "8",
+      "estimated_total_RZ": "12018224996799.584",
+      "max_modeled_events": 2869139570
+    },
+    {
+      "configuration_id": "ff58e413a4df277782f0b24e406d9a8ab3a2d48fdde113d4e834ad53ab839aa8",
+      "width_over_h": "3",
+      "kappa": "16",
+      "estimated_total_RZ": "24036413213892.73",
+      "max_modeled_events": 5738277774
+    },
+    {
+      "configuration_id": "3484915261a42016136bc8431fafa8dd13c020c01e73cb5b1e8fb5c61dd75438",
+      "width_over_h": "3",
+      "kappa": "32",
+      "estimated_total_RZ": "48072789979862.734",
+      "max_modeled_events": 11476554182
+    },
+    {
+      "configuration_id": "dc20c7cbd817813a749ca7d99863666af37076bf0872e2476fcbeb3d24a06325",
+      "width_over_h": "3",
+      "kappa": "64",
+      "estimated_total_RZ": "96145545903917.28",
+      "max_modeled_events": 22953108364
+    },
+    {
+      "configuration_id": "3075bcd2216a5cbad5f3bbd63259ca070ae016ff57322b10baba3658544b4317",
+      "width_over_h": "4",
+      "kappa": "1",
+      "estimated_total_RZ": "1502299515393.7656",
+      "max_modeled_events": 358642688
+    },
+    {
+      "configuration_id": "9594e35222e6efea7f24bac6a35cab7c0c79a6f218915bd440af961d3870580d",
+      "width_over_h": "4",
+      "kappa": "2",
+      "estimated_total_RZ": "3004573872126.996",
+      "max_modeled_events": 717285376
+    },
+    {
+      "configuration_id": "4daa6f002d3c71386cdb36173ca54a1b5e54f725149e691ef7e7bf73f094fd0c",
+      "width_over_h": "4",
+      "kappa": "4",
+      "estimated_total_RZ": "6009120630953.013",
+      "max_modeled_events": 1434569728
+    },
+    {
+      "configuration_id": "5b657f6e5958386ebb8d01ce9bfe376d809b7d15abf5ff8d487717ee24a29944",
+      "width_over_h": "4",
+      "kappa": "8",
+      "estimated_total_RZ": "12018213462962.96",
+      "max_modeled_events": 2869138432
+    },
+    {
+      "configuration_id": "8ddb4d97e98ac051a6a786886adc9d2368aec12e3cf958e243af75942a296bf8",
+      "width_over_h": "4",
+      "kappa": "16",
+      "estimated_total_RZ": "24036401502201.434",
+      "max_modeled_events": 5738276864
+    },
+    {
+      "configuration_id": "a88628fedf894e426d74adebf4749c3f2d8d921783d0530b9b5402b74d9c0d39",
+      "width_over_h": "4",
+      "kappa": "32",
+      "estimated_total_RZ": "48072778847337.74",
+      "max_modeled_events": 11476553728
+    },
+    {
+      "configuration_id": "a892e2e7ba883f02e547908096cfa88952e4e1c6faea50a410603e9d0f29c224",
+      "width_over_h": "4",
+      "kappa": "64",
+      "estimated_total_RZ": "96145534464327.66",
+      "max_modeled_events": 22953107456
+    },
+    {
+      "configuration_id": "5120d175114ed5684dbac3d39358bc8caa7bfa800a5aaf92a9f8cb17839e0f8f",
+      "width_over_h": "5",
+      "kappa": "1",
+      "estimated_total_RZ": "1502294571743.171",
+      "max_modeled_events": 358642580
+    },
+    {
+      "configuration_id": "4efebaae7406486788d1b0573ed2fa9ba3f3bfacac751892fe9346e08630a506",
+      "width_over_h": "5",
+      "kappa": "2",
+      "estimated_total_RZ": "3004568496761.809",
+      "max_modeled_events": 717285160
+    },
+    {
+      "configuration_id": "cf49107db475c01e672e734d27dab2769ea099c15474d4fa34762a99ca400a8e",
+      "width_over_h": "5",
+      "kappa": "4",
+      "estimated_total_RZ": "6009114951563.56",
+      "max_modeled_events": 1434569500
+    },
+    {
+      "configuration_id": "14c460a515eff8a8f84d10b5eb047bee0909797eab4dcec4aeca8d3a03a484b2",
+      "width_over_h": "5",
+      "kappa": "8",
+      "estimated_total_RZ": "12018210287214.162",
+      "max_modeled_events": 2869139000
+    },
+    {
+      "configuration_id": "a71f24a90263818e84fd4349ef64bf93d1698caa5ae8d5429a7851ed62f48fe7",
+      "width_over_h": "5",
+      "kappa": "16",
+      "estimated_total_RZ": "24036398811371.477",
+      "max_modeled_events": 5738277180
+    },
+    {
+      "configuration_id": "8a63b9b40893bc7aad90d31c9a88ecd97ab9e2401760172eaf881beb2159bb2b",
+      "width_over_h": "5",
+      "kappa": "32",
+      "estimated_total_RZ": "48072777498775.29",
+      "max_modeled_events": 11476554360
+    },
+    {
+      "configuration_id": "6a5b7e94ab7b2e39f72960364f4a714495011bcf75aaa70fc5c7528c51675f60",
+      "width_over_h": "5",
+      "kappa": "64",
+      "estimated_total_RZ": "96145533023037.77",
+      "max_modeled_events": 22953107900
+    },
+    {
+      "configuration_id": "0b1863c74b2975179e479702efd17a6961f85cf228ff5eff3f347b527792624b",
+      "width_over_h": "6",
+      "kappa": "1",
+      "estimated_total_RZ": "1502290987080.8064",
+      "max_modeled_events": 358642617
+    },
+    {
+      "configuration_id": "ea5c7af3046b92acf628dc9c7f0283d2dcbc3cefa21ea78cbaec43ba3d3f5319",
+      "width_over_h": "6",
+      "kappa": "2",
+      "estimated_total_RZ": "3004565150756.4155",
+      "max_modeled_events": 717285234
+    },
+    {
+      "configuration_id": "de2cadb134ee16fe0d248382b7226df5c01fe13f4205cab077b7bb6e9845e44c",
+      "width_over_h": "6",
+      "kappa": "4",
+      "estimated_total_RZ": "6009112163442.248",
+      "max_modeled_events": 1434569785
+    },
+    {
+      "configuration_id": "4b9d1036e481197633f48c8e6e92a65f4cb00624dc18d8eb93f720535522c4a3",
+      "width_over_h": "6",
+      "kappa": "8",
+      "estimated_total_RZ": "12018206717750.09",
+      "max_modeled_events": 2869138887
+    },
+    {
+      "configuration_id": "38ca1db032ac056f8743d6ddb6d621e767225182384d81c10fa9f4a4381f678c",
+      "width_over_h": "6",
+      "kappa": "16",
+      "estimated_total_RZ": "24036394551772.18",
+      "max_modeled_events": 5738277091
+    },
+    {
+      "configuration_id": "dfb6e07404887a2ab45b46d8759148b8a8e87ba1b26f04c98d6a9c60bfe68c51",
+      "width_over_h": "6",
+      "kappa": "32",
+      "estimated_total_RZ": "48072773103885.14",
+      "max_modeled_events": 11476554182
+    },
+    {
+      "configuration_id": "79d270cc95a18d4bede66b943ac654f2694e78415d5b447afca64d70b3288858",
+      "width_over_h": "6",
+      "kappa": "64",
+      "estimated_total_RZ": "96145529081143.95",
+      "max_modeled_events": 22953107681
+    },
+    {
+      "configuration_id": "414ad6a014fcdfc2c71606934cab2a312e839fe84cf00124807b98734df39acb",
+      "width_over_h": "7",
+      "kappa": "1",
+      "estimated_total_RZ": "1502287821423.7332",
+      "max_modeled_events": 358642548
+    },
+    {
+      "configuration_id": "47d1a53f69195b9ab646437beacd3865d3f0003319f6a108e4ec2452a47cf204",
+      "width_over_h": "7",
+      "kappa": "2",
+      "estimated_total_RZ": "3004562369689.02",
+      "max_modeled_events": 717285096
+    },
+    {
+      "configuration_id": "dd2141bab32bc2b74de72c58beeb35cf24d66b0c2fe94f36cd5f471e9ef13f8f",
+      "width_over_h": "7",
+      "kappa": "4",
+      "estimated_total_RZ": "6009109858172.902",
+      "max_modeled_events": 1434569606
+    },
+    {
+      "configuration_id": "c03e21b610b4f0a38a4fc397e87d079ec9a32800940e56028277acdc7b010c70",
+      "width_over_h": "7",
+      "kappa": "8",
+      "estimated_total_RZ": "12018203666100.885",
+      "max_modeled_events": 2869138626
+    },
+    {
+      "configuration_id": "d669594432d128b252401ecd803a2c2523032251453d4dbc22a526c7c5f89353",
+      "width_over_h": "7",
+      "kappa": "16",
+      "estimated_total_RZ": "24036393076489.25",
+      "max_modeled_events": 5738277252
+    },
+    {
+      "configuration_id": "b5c1e2ff3bc798e34bdd768e3d51145c30368906dcca5dacf696cb48a5419b0e",
+      "width_over_h": "7",
+      "kappa": "32",
+      "estimated_total_RZ": "48072770958228.52",
+      "max_modeled_events": 11476553918
+    },
+    {
+      "configuration_id": "1d87ea3903c7c163e2808d95e786426890bd321c76b421bc7ce51422d72bb33a",
+      "width_over_h": "7",
+      "kappa": "64",
+      "estimated_total_RZ": "96145527058617.19",
+      "max_modeled_events": 22953107836
+    },
+    {
+      "configuration_id": "b127a94e7b5c42a617dca2cdc85e1f129d97a1cc36ffcb973dfc3cddee6ffe4f",
+      "width_over_h": "8",
+      "kappa": "1",
+      "estimated_total_RZ": "1502287159812.5264",
+      "max_modeled_events": 358642688
+    },
+    {
+      "configuration_id": "b969fd8580aa0c6e5dae8acad1236215cc9ba6f7287eb6d2323aa58b0ea8e38f",
+      "width_over_h": "8",
+      "kappa": "2",
+      "estimated_total_RZ": "3004560507176.5483",
+      "max_modeled_events": 717284864
+    },
+    {
+      "configuration_id": "a3dabeddbe7e0f2597b697df14873e5b15bedd534f34d79b91ca72b53e6aafe2",
+      "width_over_h": "8",
+      "kappa": "4",
+      "estimated_total_RZ": "6009106907251.811",
+      "max_modeled_events": 1434569216
+    },
+    {
+      "configuration_id": "3a6ffd9797319209d23e7fc3549a0f426a8925adc10c17916115c738126c838a",
+      "width_over_h": "8",
+      "kappa": "8",
+      "estimated_total_RZ": "12018200924956.268",
+      "max_modeled_events": 2869138432
+    },
+    {
+      "configuration_id": "f0b98b6612946e4e905f77a083a20ba187d5c1f167edfa4893d97ee5c60ae572",
+      "width_over_h": "8",
+      "kappa": "16",
+      "estimated_total_RZ": "24036389593525.07",
+      "max_modeled_events": 5738276864
+    },
+    {
+      "configuration_id": "d072d6ce6fae5b07d94a11cf46fe51aae44dfb8733a27dc90cddb16f2e8d66e7",
+      "width_over_h": "8",
+      "kappa": "32",
+      "estimated_total_RZ": "48072767394697.88",
+      "max_modeled_events": 11476553728
+    },
+    {
+      "configuration_id": "f006582187d279e3c0e4bab7547100c4d7c9ba022a52e1c125e511e962b69079",
+      "width_over_h": "8",
+      "kappa": "64",
+      "estimated_total_RZ": "96145523248826.8",
+      "max_modeled_events": 22953107456
+    },
+    {
+      "configuration_id": "84c1194faeead5a7f63786be8dc37d6889bfbfe6e7d614da3c141c8db03af955",
+      "width_over_h": "9",
+      "kappa": "1",
+      "estimated_total_RZ": "1502286319439.7185",
+      "max_modeled_events": 358642632
+    },
+    {
+      "configuration_id": "ea56e8daf0278029a4fbbf9927195c8a49221cb3a6513fa295d32f01715af1b6",
+      "width_over_h": "9",
+      "kappa": "2",
+      "estimated_total_RZ": "3004559259411.2764",
+      "max_modeled_events": 717284808
+    },
+    {
+      "configuration_id": "1b650e82769ce8264765d9677d715e6339c9531355ea1932b7a1885c7913dec8",
+      "width_over_h": "9",
+      "kappa": "4",
+      "estimated_total_RZ": "6009106796537.632",
+      "max_modeled_events": 1434569616
+    },
+    {
+      "configuration_id": "569a07d1bb407f633faeb78f63637db699c1e95cead1964042aab080cfb41685",
+      "width_over_h": "9",
+      "kappa": "8",
+      "estimated_total_RZ": "12018201227715.207",
+      "max_modeled_events": 2869138776
+    },
+    {
+      "configuration_id": "024067dd937540618f468069c9b1d557ec77c78d47c3eab3665c4295ac2de41e",
+      "width_over_h": "9",
+      "kappa": "16",
+      "estimated_total_RZ": "24036389960129.11",
+      "max_modeled_events": 5738277096
+    },
+    {
+      "configuration_id": "53aa27650901a906b8ad788688cd7d0b42f6f6f9b6fd74d30359b60ea5f8e428",
+      "width_over_h": "9",
+      "kappa": "32",
+      "estimated_total_RZ": "48072767142612.36",
+      "max_modeled_events": 11476553736
+    },
+    {
+      "configuration_id": "df5e50d9ed2470cdf63c37fcdcda56d2f1ba07696a544c04adf1455ad2fb4a6d",
+      "width_over_h": "9",
+      "kappa": "64",
+      "estimated_total_RZ": "96145522599989.47",
+      "max_modeled_events": 22953107472
+    },
+    {
+      "configuration_id": "cba0787865165838f2253bdbcb58fed909526710c55b69007c863ca0ae9f8758",
+      "width_over_h": "10",
+      "kappa": "1",
+      "estimated_total_RZ": "1502284381723.4536",
+      "max_modeled_events": 358642580
+    },
+    {
+      "configuration_id": "a141a0bfd7ca7ce9b325e89052ce676623388bbfededbac635485d949fffd2db",
+      "width_over_h": "10",
+      "kappa": "2",
+      "estimated_total_RZ": "3004557858298.1606",
+      "max_modeled_events": 717284750
+    },
+    {
+      "configuration_id": "a6de3543d198cb07fca8e03aa8a9ba5b113e45db8792bda84e6235f31bf9eec3",
+      "width_over_h": "10",
+      "kappa": "4",
+      "estimated_total_RZ": "6009105503353.141",
+      "max_modeled_events": 1434569500
+    },
+    {
+      "configuration_id": "02525b49663ab9629843c9cd036bac483bbb5dfd0104156f381cb7005b10cd43",
+      "width_over_h": "10",
+      "kappa": "8",
+      "estimated_total_RZ": "12018199671549.65",
+      "max_modeled_events": 2869138590
+    },
+    {
+      "configuration_id": "782ebeda4aee42f4df6961653733c5756da5b82d8209e8b901852f55b08097de",
+      "width_over_h": "10",
+      "kappa": "16",
+      "estimated_total_RZ": "24036388881281.793",
+      "max_modeled_events": 5738277180
+    },
+    {
+      "configuration_id": "f1f08427fe34be2db3b3ded133f53a1e735054fbfc8d751b35202cf57f6de090",
+      "width_over_h": "10",
+      "kappa": "32",
+      "estimated_total_RZ": "48072766759980.83",
+      "max_modeled_events": 11476553950
+    },
+    {
+      "configuration_id": "8205e55ea509062052ba022405e3b02368b2461d02f8051d751fd53c718e5ea8",
+      "width_over_h": "10",
+      "kappa": "64",
+      "estimated_total_RZ": "96145521969578.08",
+      "max_modeled_events": 22953107490
+    }
+  ]
+}

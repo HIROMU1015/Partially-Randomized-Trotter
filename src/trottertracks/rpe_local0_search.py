@@ -20,7 +20,7 @@ import uuid
 
 METHODS = ('FULL_PF', 'TRUNCATED_PF', 'PR_PAULI', 'PR_DF')
 ENTRIES = {'method': 'run_rpe_method_optimizer.py', 'schedule': 'run_rpe_schedule_search.py',
-           'neighbourhood': 'run_rpe_kappa_neighbourhood.py'}
+           'neighbourhood': 'run_rpe_kappa_neighbourhood.py', 'h8-pbs': 'run_rpe_h8_pbs.py'}
 
 class RequestError(ValueError):
     def __init__(self, field, reason):
@@ -103,6 +103,12 @@ def request_service(config, request):
     scope = request.get('scope') or {}
     if not isinstance(scope, dict):
         return config
+    if scope.get('system') == 'H8' and config.get('h8_pbs') and config.get('entry') != 'h8-pbs':
+        selected = deepcopy(config)
+        selected.update(entry='h8-pbs', plan_template=True)
+        selected.pop('readiness_metadata', None)
+        selected.pop('publication', None)
+        return selected
     per_method = scope.get('per_method') or {}
     if not isinstance(per_method, dict):
         return config
@@ -125,6 +131,9 @@ def request_service(config, request):
 
 def resolve(config, request):
     """Translate only settings that the selected normal entry actually consumes."""
+    if config.get('entry') == 'h8-pbs':
+        from .rpe_h8_pbs_entry import resolve as resolve_h8
+        return resolve_h8(config, request)
     keys(request, {'scope', 'instruction', 'action', 'release', 'run_id'}, 'request')
     scope = deepcopy(request.get('scope') or {})
     keys(scope, {'system', 'methods', 'per_method', 'shots', 'stop', 'preparation_budgets', 'scaled_shots',
@@ -728,7 +737,11 @@ class Gateway:
             base_identity = {k: v for k, v in problem.items() if k not in ('methods', 'search', 'execution_routes', 'price_rules')}
             evaluation = digest(dict(inputs=base_identity, computation_source=self.config['computation_source']))
             # Original JSON numeric representations also remain in REQUEST.json.
-            summary = summarize(problem, spec, canonical)
+            if entry == 'h8-pbs':
+                from .rpe_h8_pbs_entry import summary as h8_summary
+                summary = h8_summary(spec)
+            else:
+                summary = summarize(problem, spec, canonical)
             signature = digest(dict(problem=problem, method_settings=summary['method_settings'],round={k:v for k,v in spec.items() if k not in ('round_id', 'science_approved','note','method_overrides')}, entry=entry,
                 code_source=self.config['code_source']))
             run_id = 'search-' + signature[:20]; run = self.state / 'runs' / run_id
@@ -738,7 +751,8 @@ class Gateway:
                                controller_source=self.config['code_source'])
                 if run.is_dir():
                     preview['runtime'] = self.runtime_status(run)
-                preview['progress'] = local0_progress(summary, spec, run if run.is_dir() else None)
+                if entry != 'h8-pbs':
+                    preview['progress'] = local0_progress(summary, spec, run if run.is_dir() else None)
                 return preview
             if request['action'] in ('stop','resume','status'):
                 raise RequestError('scope','use the existing run_id or confirmed target for status/stop/resume')
@@ -921,7 +935,11 @@ class Gateway:
         a = load(run/'APPLIED_SCOPE.json')
         actual = Path(self.config['artificial_controller_directory'])/'run' if self.config.get('artificial_controller_directory') else run
         requested = run/'ROUND.requested.json'
-        progress = local0_progress(a['applied'], load(requested) if requested.is_file() else {}, actual)
+        if a.get('entry') == 'h8-pbs':
+            state = run/'PBS_H8_STATUS.json'
+            progress = load(state) if state.is_file() else {}
+        else:
+            progress = local0_progress(a['applied'], load(requested) if requested.is_file() else {}, actual)
         preflight_path = run/'DUPLICATE_PREFLIGHT.json'
         preflight = load(preflight_path) if preflight_path.exists() else None
         if preflight is not None and isinstance(preflight.get('refused'), list):
@@ -987,6 +1005,16 @@ class Gateway:
         return value
 
     def normal_preflight(self, run, problem, spec):
+        if self.config.get('entry') == 'h8-pbs':
+            from .rpe_h8_pbs_entry import preflight
+            fixed_implementation(self.config)
+            for path in spec.get('executor', {}).get('prior_run_dirs', []):
+                prior = Path(path)
+                launch, complete = prior / 'LAUNCH.json', prior / 'EXIT.json'
+                if launch.is_file() and (not complete.is_file() or
+                        load(launch).get('invocation_id') != load(complete).get('invocation_id')):
+                    return dict(status='HOLD', owned_unresolved_prior_jobs=[str(prior)], scientific_calls=0)
+            return preflight(run, spec)
         if self.config.get('artificial_controller_directory'):
             fixture=Path(self.config['artificial_controller_directory'])
             if not str(problem.get('problem',{}).get('system','')).startswith('ARTIFICIAL'):
