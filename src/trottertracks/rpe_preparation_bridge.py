@@ -1671,6 +1671,34 @@ class DistributedPreparationBridge:
         return subprocess.check_output(args+['-m','Make declared preparation input commits reachable'],cwd=root,text=True,
             env=dict(os.environ,GIT_AUTHOR_DATE=date,GIT_COMMITTER_DATE=date)).strip()
 
+    @staticmethod
+    def _input_bundle_generations(root, base, producers):
+        """Partition original producer history into reusable Git pack increments.
+
+        First-parent depth fixes each cut relative to the initial run base.
+        At a merge, include the latest cut from each parent as a prerequisite,
+        so the same side-branch pack is reused before and after that merge.
+        """
+        history = subprocess.check_output(
+            ['git', 'rev-list', '--topo-order', '--reverse', '--parents', *producers, '^' + base],
+            cwd=root, text=True,
+        )
+        depths = {}
+        frontiers = {}
+        generations = []
+        for row in history.splitlines():
+            commit, *parents = row.split()
+            depth = 1 + (depths.get(parents[0], 0) if parents else 0)
+            depths[commit] = depth
+            prerequisites = set().union(*(frontiers.get(parent, ()) for parent in parents))
+            if depth % 16 == 0:
+                generations.append((commit, sorted(prerequisites)))
+                frontiers[commit] = {commit}
+            else:
+                frontiers[commit] = prerequisites
+        final = set().union(*(frontiers.get(producer, ()) for producer in producers))
+        return generations, sorted(final)
+
     def _shared_local_git_inputs(self, source, input_hashes, *, provider=None):
         """A node-local worker inherits the same immutable object stores.
 
@@ -1714,7 +1742,9 @@ class DistributedPreparationBridge:
             # One common first input base per fixed run/source, including
             # ordinary fixed-source preparations, not just max-width callers.
             shared_base = True
-        shared_locators=();segmented=False
+        shared_locators = ()
+        segmented = False
+        generation_format = 1
         if shared_base:
             # Private callers use the provider's fixed checkout. Carry the
             # first request's fixed locator history in one common base bundle
@@ -1736,15 +1766,18 @@ class DistributedPreparationBridge:
                             subprocess.run(['git','update-ref',ref,tip],cwd=root,check=True)
                             from .rpe_q3_coordinator import atomic_json
                             segmented=True
-                            saved[key]=dict(tip=tip,locators=locators,segmented=True)
+                            generation_format = 2
+                            saved[key] = dict(tip=tip, locators=locators, segmented=True,
+                                              generation_format=generation_format)
                             saved_path.parent.mkdir(parents=True,exist_ok=True)
                             atomic_json(saved_path,saved)
                     else:
                         tip,locators=base['tip'],base['locators']
                         segmented=base.get('segmented') is True
+                        generation_format = base.get('generation_format', 1)
                         subprocess.run(['git','cat-file','-e',tip+'^{commit}'],cwd=root,check=True,capture_output=True)
-                    self.shared_bundle_heads[identity]=(tip,locators,segmented)
-                head,shared_locators,segmented=self.shared_bundle_heads[identity]
+                    self.shared_bundle_heads[identity] = (tip, locators, segmented, generation_format)
+                head, shared_locators, segmented, generation_format = self.shared_bundle_heads[identity]
         bundles = []
         namespace = 'refs/rpe-preparation/input-bundles/'
         # With an explicit common bundle, the worker receives this prerequisite
@@ -1759,7 +1792,23 @@ class DistributedPreparationBridge:
             bundles.append(self._pack_bundle(root, ref, [source], shared_locators, not input_hashes,direct_header=segmented))
         if not input_hashes:
             return bundles
-        if shared_base and segmented:
+
+        prerequisites = None
+        if shared_base and segmented and generation_format == 2:
+            generations, final = self._input_bundle_generations(root, head, resolved)
+            base_prerequisites = list(dict.fromkeys([source, head]))
+            for commit, parents in generations:
+                ref = namespace + 'base-' + commit
+                with self.lock:
+                    subprocess.run(['git', 'update-ref', ref, commit], cwd=root, check=True)
+                bundles.append(self._pack_bundle(
+                    root, ref, [*base_prerequisites, *parents], (), False, direct_header=True,
+                ))
+            prerequisites = [*base_prerequisites, *final]
+            if final:
+                head = final[-1]
+        elif shared_base and segmented:
+            # Generations already fixed by the old run use the original recipe.
             # Deterministic generations, not a moving current base: an old
             # request recreates exactly the same chain after later publishes.
             # Partition the common producer first-parent history into reusable
@@ -1788,7 +1837,8 @@ class DistributedPreparationBridge:
         ref = namespace + 'inputs-' + tip
         with self.lock:
             subprocess.run(['git','update-ref',ref,tip],cwd=root,check=True)
-        prerequisites = [source] if fixed_source_only else list(dict.fromkeys([source, head]))
+        if prerequisites is None:
+            prerequisites = [source] if fixed_source_only else list(dict.fromkeys([source, head]))
         bundles.append(self._pack_bundle(root,ref,prerequisites,input_hashes,tracked_workspace,direct_header=segmented))
         return bundles
 

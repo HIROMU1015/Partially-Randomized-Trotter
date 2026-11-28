@@ -18,6 +18,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import pytest
+
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
 from trottertracks import pr_candidate_completion as C
@@ -1116,3 +1118,110 @@ def test_stable_bundle_generations_bound_request_growth_and_reconstruct(tmp_path
         W._verify_fixed_git_inputs(owned,locators)
     locators,bundles=saved[34];cache.path(bundles[-1]['sha256']).unlink()
     assert bridge()._bundle(root,source,locators)==bundles
+
+
+@pytest.mark.parametrize('legacy_base', [True, False], ids=['pinned-first-parent', 'merge-aware'])
+def test_stable_bundles_share_divergent_and_merged_history(tmp_path, monkeypatch, legacy_base):
+    root = tmp_path / 'controller'
+    root.mkdir()
+
+    def git(*args, cwd=root):
+        return subprocess.check_output(['git', *args], cwd=cwd, text=True, stderr=subprocess.PIPE).strip()
+
+    git('init', '-q', '-b', 'main')
+    git('config', 'user.name', 'fixture')
+    git('config', 'user.email', 'fixture@example.invalid')
+    rng = Random(913)
+    git('commit', '--allow-empty', '-qm', 'fixed provider')
+    source = git('rev-parse', 'HEAD')
+    worker = tmp_path / 'worker'
+    git('clone', '-q', str(root), str(worker))
+
+    def publish(name):
+        raw = rng.randbytes(16384)
+        (root / name).write_bytes(raw)
+        git('add', name)
+        git('commit', '-qm', name)
+        return dict(commit=git('rev-parse', 'HEAD'), path=name, sha256=hashlib.sha256(raw).hexdigest())
+
+    initial = publish('initial.bin')
+    common = [publish(f'common-{i}.bin') for i in range(16)]
+    left = [publish(f'left-{i}.bin') for i in range(48)]
+    git('switch', '-qc', 'right', common[-1]['commit'])
+    right = [publish(f'right-{i}.bin') for i in range(48)]
+    git('switch', '-q', 'main')
+    git('merge', '-q', '--no-ff', '-m', 'merge right publications', 'right')
+    merged = publish('merged.bin')
+    requests = [
+        [initial],
+        [left[30], right[30], initial],
+        [left[46], right[46], initial],
+        [left[47], right[47], initial],
+        [merged, right[47], initial],
+    ]
+    controller_cache = ArtifactCache(tmp_path / 'controller-cas')
+    run = tmp_path / 'run'
+
+    def generate(locators):
+        bridge = B.DistributedPreparationBridge(
+            SimpleNamespace(artifact_cache=controller_cache, run_dir=run), root,
+            {'stable_input_bundle': True, 'bundle_fixed_source_only': True},
+        )
+        return bridge._bundle(root, source, locators)
+
+    profile = {'work_dir': str(tmp_path / 'worker-spool'), 'root': str(worker)}
+    receiver = ArtifactCache(tmp_path / 'worker-cas')
+    monkeypatch.setattr(W, 'worker_cache', lambda _: receiver)
+
+    def byte_count(hashes):
+        return sum(controller_cache.path(sha).stat().st_size for sha in hashes)
+
+    seen = []
+    for index, locators in enumerate(requests):
+        bundles = generate(locators)
+        shas = list(dict.fromkeys(bundle['sha256'] for bundle in bundles))
+        spec = {'source': {'commit': source}, 'input_git_bundles': bundles}
+        assignment = {'preparation': spec}
+        missing = W.missing_metadata_bundle_hashes(assignment, profile)
+        sizes = (byte_count(shas[-1:]), byte_count(shas), byte_count(missing))
+        print(f'T40 {index}: request, cold, warm bytes = {sizes}')
+        for sha in missing:
+            receiver.put_file(controller_cache.path(sha), sha)
+        metadata = W._metadata_input_repository(profile, worker, spec)
+        owned = W._clone(worker, tmp_path / f'owned-{index}', bundles, receiver, metadata_repository=metadata)
+        assert git('rev-parse', 'HEAD', cwd=owned) == source
+        W._verify_fixed_git_inputs(owned, locators)
+        assert W.missing_metadata_bundle_hashes(assignment, profile) == []
+        # The next request reuses imported Git objects even after raw bundle eviction.
+        for sha in missing:
+            receiver.path(sha).unlink()
+        seen.append((locators, bundles, sizes))
+        if index == 0 and legacy_base:
+            marker = run / 'preparation/SHARED_INPUT_BASES.json'
+            bases = json.loads(marker.read_text())
+            for base in bases.values():
+                assert base.pop('generation_format') == 2
+            marker.write_text(json.dumps(bases))
+
+    _, ready_to_merge, diverged_sizes = seen[3]
+    _, after_merge, merged_sizes = seen[4]
+    if legacy_base:
+        assert len(ready_to_merge) == 3
+        assert diverged_sizes[0] > 1_500_000
+        assert merged_sizes[2] > 1_500_000
+    else:
+        # Every common chunk survives the merge. The warm worker requests only
+        # the new tail and small sparse-locator copies, not the side history.
+        assert {bundle['sha256'] for bundle in ready_to_merge[:-1]} == {
+            bundle['sha256'] for bundle in after_merge[:-1]
+        }
+        assert diverged_sizes[0] < 4 * 16384
+        assert merged_sizes[2] == merged_sizes[0] < 4 * 16384
+
+    publish('unrelated-later-publication.bin')
+    for locators, bundles, _ in seen:
+        assert generate(list(reversed(locators))) == bundles
+    for sha in {bundle['sha256'] for _, bundles, _ in seen for bundle in bundles}:
+        controller_cache.path(sha).unlink()
+    for locators, bundles, _ in seen:
+        assert generate(locators) == bundles

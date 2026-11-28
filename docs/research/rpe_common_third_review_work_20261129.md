@@ -89,3 +89,18 @@
 - 追加の全経路回帰：初回27ファイルで635 passed, 1 skipped, 31 subtests passed。拡張31ファイルでは旧PROGRESS二重記録を期待する1 testが失敗したため、旧ログの読取りと集計は保持する一方、新しい正本 `QUEUE.sqlite3` のRESULT_REUSE eventが1件だけであることを検証するようfixtureを更新した。loopback sandbox制限の影響は許可済み人工fixtureで再実行して解消した。
 - 最終31ファイルの回帰：**768 passed, 1 skipped, 38 subtests passed (95.58s)**、失敗0。中央／worker／relay、PBS人工scheduler、旧入口と新入口、台帳、準備transport、H-chain葉の固定来歴、保存データ移行、native/PBS pipeline、H4評価準備を対象とする。前節の22ファイルに `tests/test_rpe_preparation_completion_bridge.py tests/test_rpe_preparation_workload.py tests/test_rpe_q3_memory_learning.py tests/test_rpe_continuous_flow.py tests/test_rpe_hchain_leaf_reuse.py tests/test_rpe_distributed_controller.py tests/test_rpe_pbs_worker.py tests/test_pr_width_completion.py tests/test_rpe_preparation_round.py` を追加。pytestは隔離worktree、専用basetemp、人工receiptのみ。実科学計算・実PBS・実データ変更なし。
 - `git diff --check` 成功。共有版への反映、commit、push、release採択、既存運用の切替は未実施。上記の実機・互換性保留を残した状態で全項目の実機検収完了とは扱わない。
+
+### T40 分岐とマージを含む履歴のローカル検証
+
+固定SOURCEの後に共通16 commit、左右48 commitずつ、マージ後のpublishを持つ人工Git履歴で比較した。各publishの入力は16 KiBの再現可能な乱数データ。最初のbaseから第一親の深さ16 commitごとに増分を切り、マージの親ごとの取得済み増分を前提として使う。新規baseに生成方式を記録し、既存baseは従来の生成方式とSHAを維持する。
+
+| 観測したサイズ | 従来 | 修正後 |
+|---|---:|---:|
+| 両分岐の先端を参照するrequest固有bundle | 1,612,987 B | 53,577 B |
+| マージ後を新規workerで取り込む総量 | 1,916,915 B | 1,937,863 B |
+| マージ前を取り込んだworkerの追加転送 | 1,633,775 B | 53,384 B |
+| 5 requestを順番に取り込む総転送 | 6,174,920 B | 3,044,013 B |
+
+修正後は、マージ後の追加転送で96.7%、連続5 requestの総転送で50.7%減少した。マージ後を初めて取り込む条件では1.1%増えた。計測はbundle本体のバイト数で、通信方式のオーバーヘッドと実機性能は範囲外。既存workerのメタデータ取込み経路で固定SOURCEと全locatorのSHAを確認した。worker側で生bundleを除去したあとも取込み済みGitオブジェクトを再利用できる。別publish後やcontroller側CASの削除後にも、従来方式と新方式の両方で同じrequestのbundle SHAが一致した。
+
+ローカル回帰は準備bridge、transport、workload、H-chain準備入口、PBSの人工offline経路、保存データ互換、候補完了の7ファイルで203件合格、12サブテスト合格。失敗0件。

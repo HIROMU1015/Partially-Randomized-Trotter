@@ -1020,7 +1020,7 @@ H4、H6、H8などの運用機能（中央制御・最適化器の実行管理�
 
 ### 第3回レビューの容量・I/O優先の簡素化（2026-11-29、検証用共通版）
 
-- 新規stable-input bundleの共通baseを16 publish commit単位の増分に分け、元commit/locatorのSHA、順序、固定provider checkoutを保持する。既存baseの旧schemaはそのまま再生成する。新規baseのみ直接header生成を使い、旧Git bundle読取りは変更しない。
+- 新規stable-input bundleでは、最初のbaseから第一親の深さ16 commitごとに取得済みの増分を共有する。mergeでは各親の増分を先に取り込み、元commitとlocatorのSHA、固定provider checkoutを保持する。新しい生成方式は作成時にbaseへ記録する。既存baseからは従来のbundleを同じSHAで再生成できる。
 - 新規schedule checkpointはREADY familyの不変データを既存外部化方式で保存し、V2 schemaを明示する。public snapshotは従来V1への完全なhydrate。旧V1 memory learner/checkpointを自動的に変換しない。候補単位の更新は差分、構造更新とjournalサイズ閾値で全量checkpointにする。新規queueではsplit eligibilityを作らず旧split queueのみ互換読書きする。
 - 生成済みの補助ログ・cacheを科学証拠と区別する。たとえば `RESULT_REUSE` はqueue eventを正本、旧PROGRESS行は互換集計のみ。観測だけのmemory deltaに毎回fsyncは要求せず、所有予約を変更する場合は耐久化する。葉再利用は元completion/原本SHAを維持し、原本batch単位の来歴を1回保存してから採用する。
 - `cold_class_drain_seconds` の既定は30秒。`q3_resource_compatible_sources` の既定は空（明示された科学的に同等なsourceだけの資源推定に用いる。結果を再利用する許可ではない）。既存の固定版の個別設定は不変更。未検収のPBS `offline_export_delta` を新規runの既定にしない。固定の明示旧deltaにはcursorを要求し、不確実なcoverageは採用しない。
