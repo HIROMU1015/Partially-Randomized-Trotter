@@ -172,6 +172,35 @@ class AutoAllocationTests(unittest.TestCase):
         self.assertEqual(feedback['ready_task_class_order'], ['synthetic-class','synthetic-class'])
         self.assertTrue(feedback['mixed_task_class_quotas'])
 
+    def test_transfer_pending_worker_slot_is_refilled_without_releasing_ownership(self):
+        ex=self.executor(); _,facts=self.jobs(ex,3,[WSL])
+        first,=self.poll(ex,WSL,facts,slots=1,capacity=1)['assignments']
+        owner=dict(host_id=WSL,job_id=first['job_id'],attempt_id=first['attempt_id'])
+        ex.rpc('/v1/state',dict(owner,state='RUNNING'))
+        # A delayed offer cannot allocate another slot before a completion.
+        self.assertFalse(self.poll(ex,WSL,facts,slots=1,capacity=1)['assignments'])
+        ex.rpc('/v1/state',dict(owner,state='COMPLETED_PENDING_TRANSFER'))
+        second,=self.poll(ex,WSL,facts,slots=1,capacity=1)['assignments']
+        self.assertNotEqual(first['job_id'],second['job_id'])
+        self.assertEqual(ex.store.row(first['job_id'])['attempt_id'],first['attempt_id'])
+        self.assertEqual(ex.store.row(first['job_id'])['state'],'COMPLETED_PENDING_TRANSFER')
+        replay,=self.poll(ex,WSL,facts,slots=1,capacity=1)['assignments']
+        self.assertEqual(replay['attempt_id'],second['attempt_id'])
+        ex.rpc('/v1/state',dict(host_id=WSL,job_id=second['job_id'],
+                                attempt_id=second['attempt_id'],state='RUNNING'))
+        self.assertFalse(self.poll(ex,WSL,facts,slots=1,capacity=1)['assignments'])
+        self.assertEqual(sum(row['event']=='ASSIGN' for row in ex.store.events()),2)
+
+    def test_auto_offer_does_not_charge_transfer_pending_results_to_compute_capacity(self):
+        ex=self.executor()
+        self.poll(ex,WSL,slots=6,capacity=6,observe=True)
+        owners=[dict(host_id=WSL,attempt_id=str(i),state='COMPLETED_PENDING_TRANSFER',detail='{}')
+                for i in range(3)]
+        policy,error=ex._host_admission_policy()
+        self.assertEqual(ex._offer_free(WSL,policy,error,owned=owners),6)
+        owners.append(dict(host_id=WSL,attempt_id='active',state='RUNNING',detail='{}'))
+        self.assertEqual(ex._offer_free(WSL,policy,error,owned=owners),5)
+
     def test_two_preferred_free_slots_take_first_two_and_wsl_takes_surplus_now(self):
         ex = self.executor(); proposals, facts = self.jobs(ex, 3)
         self.poll(ex, 'server2', facts, observe=True)

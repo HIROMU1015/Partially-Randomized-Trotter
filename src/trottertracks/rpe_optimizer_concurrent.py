@@ -2047,7 +2047,9 @@ class DistributedExecutor(ConcurrentExecutor):
         admission = self._host_admission(host, policy, error)
         owned = self._owned_attempts() if owned is None else owned
         free = self._host_new_slots(host, info['reported_slots'], admission, owned=owned)
-        current = {row['attempt_id'] for row in self._offer_owners(host, owned, info.get('resource_report'))}
+        # Transfer-pending attempts retain result ownership and storage
+        # reservations, but have finished their worker-side computation.
+        current = {row['attempt_id'] for row in self._resource_owners(host, owned, info.get('resource_report'))}
         # An offer cannot be reused by another poll after its free slot has
         # already been committed to an attempt by this controller.
         free = max(0, free-len(current-set(info.get('owned_at_offer', []))))
@@ -4898,7 +4900,7 @@ class DistributedExecutor(ConcurrentExecutor):
                                    capacity=host_capacity, host_admission=admission,
                                    accepting_new_jobs=value.get('accepting_new_jobs', True),
                                    observed_monotonic=time.monotonic(),
-                                   owned_at_offer=[row['attempt_id'] for row in self._offer_owners(host, owned, value.get('resource_report'))],
+                                   owned_at_offer=[row['attempt_id'] for row in self._resource_owners(host, owned, value.get('resource_report'))],
                                    resource_report=value.get('resource_report'),
                                    cached_prefixes=value.get('cached_prefixes', []),
                                    host_fingerprints=fingerprints, readiness_errors=value.get('readiness_errors'))

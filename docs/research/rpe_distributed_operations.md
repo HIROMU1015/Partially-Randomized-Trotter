@@ -1080,3 +1080,5 @@ U22の共通版統合では、native workerのみとrelay併用の照合を同�
 全20 prefixの準備hashを保存した。同一binding・compilerの保存代表価格cohort（独立cohortおよびそのr2）に対しprefix 7・15は完全一致。固定旧価格入力のprefix 19も完全一致。固定旧価格入力のprefix 7は不一致（旧 `00df05ca…`、HASWELL `44a7af06…`、代表価格cohortと一致）。現在のlegacy manifestは価格receipt 17,392件を列挙するmetadata-only保存で、原本のローカル存在は0件。従って旧価格cohortとの全面的な数値同一性は未検収で、今回の全PLAN照合PASSを価格原本との一致に転用しない。HASWELL候補の採用・既存価格混合・追加startupは行っていない。
 
 証拠：[固定入力の照合](../../artifacts/rpe_h6_haswell_startup_u01_20261129/PREFLIGHT.json)、[全prefixの観測と比較](../../artifacts/rpe_h6_haswell_startup_u01_20261129/RESULT.json)、[startup log](../../artifacts/rpe_h6_haswell_startup_u01_20261129/STARTUP.log)。今回の1回の数値startup許可は消費済み。
+
+- U14。workerが実行とローカル回収を完了して `COMPLETED_PENDING_TRANSFER` を報告した行は、通常の新規計算枠の上限計算から除く。元attemptの所有、結果回収、ストレージ予約、および明示したホスト受付上限・固定全体上限は維持する。
