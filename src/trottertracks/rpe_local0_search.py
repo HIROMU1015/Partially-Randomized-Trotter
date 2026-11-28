@@ -1217,6 +1217,29 @@ class Gateway:
         missing=[str(p) for p in spec.get('executor',{}).get('prior_run_dirs',[]) if not Path(p).is_dir()]
         in_progress=[]
         rejected_before_delivery=[]
+        # A saved H-chain round pins its prior directories at Start. An older
+        # run must also notice a later, unresolved owner of the same evaluation.
+        # Keep the frozen round and its budget; this is only an ownership check.
+        registry_path=self.state/'RUNS.json'
+        scope_path=run/'APPLIED_SCOPE.json'
+        if spec.get('hchain') and registry_path.is_file() and scope_path.is_file():
+            evaluation=load(scope_path).get('evaluation_identity')
+            previous_dirs={Path(path).resolve() for path in spec.get('executor',{}).get('prior_run_dirs',[])}
+            for record in load(registry_path).values():
+                if not evaluation or record.get('evaluation_identity')!=evaluation:
+                    continue
+                peer=Path(record['run_directory']).resolve()
+                if peer==run.resolve() or peer in previous_dirs or peer in reconciled:
+                    continue
+                launch_path=peer/'LAUNCH.json'
+                if not launch_path.is_file() or not (peer/'APPLIED_SCOPE.json').is_file():
+                    continue
+                if not set(load(peer/'APPLIED_SCOPE.json')['applied']['methods']) & set(spec['methods']):
+                    continue
+                ended=load(peer/'EXIT.json') if (peer/'EXIT.json').is_file() else {}
+                launched=load(launch_path)
+                if not launched.get('invocation_id') or launched['invocation_id']!=ended.get('invocation_id'):
+                    in_progress.append(str(peer))
         # An unresolved candidate has no configuration identity. It must
         # not match unrelated prior attempts that also omit that identity.
         ids = {c['configuration_id'] for c in context['candidates']
