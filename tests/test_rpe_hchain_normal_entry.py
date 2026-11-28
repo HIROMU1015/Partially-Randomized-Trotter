@@ -752,6 +752,35 @@ def test_accepted_legacy_summary_reuses_available_cases_and_preserves_charges_wi
     with pytest.raises(ValueError,match='evidence changed'):legacy.checked(options,plan,verify_files=True)
 
 
+def test_imported_summary_uses_existing_inline_input_and_counts_attempt_once(tmp_path):
+    import rpe_hchain_legacy as legacy
+    from rpe_hchain_q3 import request_inputs
+    cid='prepared';route=prepared(tmp_path,cid);parent=tmp_path/'parent'
+    history={'records':[],'holds':[],'spent':{}}
+    plan={'binding':route['binding'],'target':route['target_energy']}
+    settings={'legacy':{'reuse_accepted_summary':True,'predecessor_run_dirs':[str(parent)]}}
+    central.write(parent/'PBS_PARTITION_STATUS.json',{'parts':[{'id':'part','case_ids':[cid]}],
+        'packages':[{'id':'package','members':['part']}]})
+    central.write(parent/'distributed/pbs/STATE.json',{'allocations':{'token':{'status':'F','harvested':True}}})
+    job=parent/'distributed/pbs/offline-history/jobs/PR_DF/job'
+    request=dict(request_id='job',method='PR_DF',configuration_id=cid,N_X=[1],N_Y=[1],cost=20,
+                 expected={'configuration_id':cid,'M':0},route=route)
+    identity=request_inputs(request)[-1]
+    central.write(job/'REQUEST.json',request);central.write(job/'PROCESS_RETURN.json',{'returncode':0})
+    central.write(job/'OUTCOME.json',dict(request_id='job',route=route['kind'],identity=identity,status=optimizer.PASS,MSE_lower=1,MSE_upper=1))
+    central.write(job/'IMPORTED.json',{'part':'package','token':'token'})
+    rows={cid:{'method':'PR_DF','M':0,'ready':False}};routes={'PR_DF':[]};expected={}
+    records,charges,rejected=legacy.recovered_summary_records(settings,plan,history,rows,routes,expected)
+    assert len(records)==1 and charges=={'PR_DF':1} and rejected==0
+    assert rows[cid]['ready'] and routes['PR_DF'][0]['configurations']==route['configurations']
+    again,charges,rejected=legacy.recovered_summary_records(settings,plan,dict(history,records=records),rows,routes,expected)
+    assert again==[] and charges=={} and rejected==0
+    # An imported result with a mismatching evaluated identity is not trusted.
+    bad=dict(identity,configuration_id='different')
+    central.write(job/'OUTCOME.json',dict(request_id='job',route=route['kind'],identity=bad,status=optimizer.PASS,MSE_lower=1,MSE_upper=1))
+    assert legacy.recovered_summary_records(settings,plan,history,rows,routes,expected)==([],{},1)
+
+
 def test_summary_continuation_does_not_take_unsettled_independent_package(tmp_path):
     import rpe_hchain_legacy as legacy
     plan,options=fixed_scope(tmp_path)

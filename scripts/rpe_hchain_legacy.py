@@ -303,6 +303,73 @@ def install(plan, legacy, rows, routes, expected):
         routes[method].append(route)
 
 
+def recovered_summary_records(settings, plan, history, rows, routes, expected):
+    """Continue from additional results already imported by older packages.
+
+    Those imports carry the exact prepared inputs in the original request.
+    Use the same validation as the normal H-chain adapter; no new evaluation
+    or reanalysis of the saved bound. Retain packet identity across candidates.
+    """
+    from collections import Counter
+    from rpe_hchain_q3 import declared_provider_contract
+    from trottertracks.rpe_pbs_state import read_pbs_state
+    def key(r):return r['configuration_id'],tuple(r['N_X']),tuple(r['N_Y'])
+    seen={key(r) for r in (*history['records'],*history['holds'])}
+    installed={cid:rule for method_rules in routes.values() for rule in method_rules
+               for cid in rule.get('configuration_ids',[])}
+    records=[];charges=Counter();rejected=0
+    for location in settings['legacy'].get('predecessor_run_dirs',[]):
+        parent=Path(location)
+        partition=json.loads((parent/'PBS_PARTITION_STATUS.json').read_bytes())
+        by_part={p['id']:set(p['case_ids']) for p in partition['parts']}
+        packages={p['id']:set().union(*(by_part[part] for part in p['members'])) for p in partition['packages']}
+        tokens=set(read_pbs_state(parent/'distributed/pbs/STATE.json')['allocations'])
+        old=parent/'distributed/pbs/offline-history/jobs'
+        for marker in sorted(old.glob('*/*/IMPORTED.json')):
+            folder=marker.parent
+            try:
+                receipt=json.loads(marker.read_bytes());request=json.loads((folder/'REQUEST.json').read_bytes())
+                cid=request['configuration_id']
+                if cid not in rows:continue
+                ident=key(request)
+                if ident in seen:continue
+                route=request['route'];method=rows[cid]['method']
+                if (request['method']!=method or request['request_id']!=folder.name or receipt['token'] not in tokens
+                        or cid not in packages[receipt['part']] or route['binding']!=plan['binding']
+                        or route['target_energy']!=plan['target']):raise ValueError('Imported request is outside the fixed scope')
+                if plan.get('provider_contract') and route.get('provider_contract')!=declared_provider_contract(plan['binding'],plan['provider_contract']):
+                    raise ValueError('Imported provider contract differs')
+                result=json.loads((folder/'OUTCOME.json').read_bytes(),parse_int=optimizer._outcome_int)
+                process=json.loads((folder/'PROCESS_RETURN.json').read_bytes())
+                if (result['status'] not in (optimizer.PASS,optimizer.FAIL,'INCONCLUSIVE') or process.get('returncode')!=0
+                        or result.get('request_id')!=folder.name or result.get('route')!=route['kind']
+                        or result['MSE_lower'] is None or result['MSE_upper'] is None
+                        or result.get('identity')!=request_inputs(request)[-1]):raise ValueError('Imported result is not an accepted exact evaluation')
+                seen.add(ident);charges[method]+=1
+                bundle=route['configurations'][cid]
+                if cid in installed:
+                    current=installed[cid]['configurations'][cid]
+                    if {k:v['sha256'] for k,v in current.items()}!={k:v['sha256'] for k,v in bundle.items()}:
+                        rejected+=1;continue
+                else:
+                    # The current worker can consume these same inline bytes;
+                    # the recorded old interpreter/path is not a scientific input.
+                    registry=json.loads(bundle['registered_prices']['json'])
+                    axes=registry['methods'][METHOD_LABELS[method]]['axes']
+                    selected=dict(route,interpreter=sys.executable,configuration_ids=[cid],configurations={cid:bundle})
+                    selected.pop('view',None)
+                    locator=str(folder/'REQUEST.json')+'#signal_packet'
+                    rows[cid].update(ready=True,needs=[],prices=[optimizer.frac(axis['unit_price_RZ']) for axis in axes],
+                                     signal_source=locator,price_axes=axes,price_status='SOURCE_BOUND_HCHAIN_PRICES')
+                    expected[cid]=dict(M=rows[cid]['M'],signal_source=locator)
+                    routes[method].append(selected);installed[cid]=selected
+                records.append(dict(configuration_id=cid,N_X=request['N_X'],N_Y=request['N_Y'],status=result['status'],
+                                    MSE_lower=result['MSE_lower'],MSE_upper=result['MSE_upper'],
+                                    source='ACCEPTED_CENTRAL_SUMMARY',job=str(folder)))
+            except (OSError,ValueError,KeyError,TypeError):rejected+=1
+    return records,dict(charges),rejected
+
+
 def remaining(budgets, history):
     return {method: cap if cap == "UNLIMITED" else max(0, cap - history["spent"].get(method, 0))
             for method, cap in budgets.items()}

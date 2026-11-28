@@ -71,6 +71,11 @@ def preflight_context(problem, spec, *, run=None):
                                cache_path=Path(run)/"LEGACY_HASH_CACHE.json" if run is not None else None)
     if legacy is not None:
         legacy_io.install(plan, legacy, rows, routes, expected)
+        if legacy_io.summary_continuation(spec['hchain']):
+            records,charges,rejected=legacy_io.recovered_summary_records(spec['hchain'],plan,legacy[1],rows,routes,expected)
+            history=legacy[1];spent=dict(Counter(history['spent'])+Counter(charges))
+            legacy=legacy[0],dict(history,records=[*history['records'],*records],spent=spent,
+                                  recovered_summary_imports=len(records),rejected_summary_imports=rejected)
     return dict(candidates=list(rows.values()), expected=expected, routes=routes, legacy=legacy[1] if legacy else None)
 
 
@@ -695,6 +700,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         inherited = dict(source_job=history["source_job"], spent=history["spent"],
                          recovered=len(history["records"]), held=len(history["holds"]))
         if legacy_io.summary_continuation(settings):
+            recovered,charges,rejected=legacy_io.recovered_summary_records(settings,plan,history,rows,routes,expected)
+            history=dict(history,spent=dict(Counter(history['spent'])+Counter(charges)))
+            inherited['spent']=history['spent']
             # Only adopt summary values for candidates whose exact prepared
             # packets can be installed. Other previously tried allocations
             # remain holds, while independent allocations can continue.
@@ -704,9 +712,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 method=rows[r['configuration_id']]['method'], job_id=Path(r.get('job') or 'accepted-summary').name,
                 parent_directory=str(legacy[0]),reason='ACCEPTED_SUMMARY_INPUTS_UNAVAILABLE') for r in unavailable]
             extra = [*extra, *(dict(record, source='ACCEPTED_CENTRAL_SUMMARY') for record in history['records']
-                               if record['configuration_id'] in selected and record['configuration_id'] in history['cases'])]
+                               if record['configuration_id'] in selected and record['configuration_id'] in history['cases']),*recovered]
             inherited.update(accepted_summary_continuation=True,summary_inputs_unavailable=len(unavailable),
-                             recovered=inherited['recovered']-len(unavailable))
+                             recovered=inherited['recovered']-len(unavailable)+len(recovered),
+                             recovered_summary_imports=len(recovered),rejected_summary_imports=rejected)
             legacy = legacy[0], dict(history, holds=[*history['holds'],*additional_holds])
         else:
             extra = [*extra, *(record for record in history["records"] if record["configuration_id"] in selected)]

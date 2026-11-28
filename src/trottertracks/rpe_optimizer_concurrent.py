@@ -5680,8 +5680,10 @@ class DistributedExecutor(ConcurrentExecutor):
             summary=None
             if (answer.get('status') in (O.PASS,O.FAIL,'INCONCLUSIVE') and
                     answer.get('MSE_lower') is not None and answer.get('MSE_upper') is not None):
-                summary=dict(status=answer['status'],MSE_lower=O.enc(answer['MSE_lower']),
-                             MSE_upper=O.enc(answer['MSE_upper']))
+                def bound(value):
+                    return {k:v for k,v in O.jsonable(Fraction(value)).items() if k in ('numerator','denominator')}
+                summary=dict(status=answer['status'],MSE_lower=bound(answer['MSE_lower']),
+                             MSE_upper=bound(answer['MSE_upper']))
             if not self.store.adopt(current['job_id'],summary=summary):
                 with self.state.cv:
                     self.state.scaled_completions[self.method].pop(job, None)
