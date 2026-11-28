@@ -1082,3 +1082,4 @@ U22の共通版統合では、native workerのみとrelay併用の照合を同�
 証拠：[固定入力の照合](../../artifacts/rpe_h6_haswell_startup_u01_20261129/PREFLIGHT.json)、[全prefixの観測と比較](../../artifacts/rpe_h6_haswell_startup_u01_20261129/RESULT.json)、[startup log](../../artifacts/rpe_h6_haswell_startup_u01_20261129/STARTUP.log)。今回の1回の数値startup許可は消費済み。
 
 - U14。workerが実行とローカル回収を完了して `COMPLETED_PENDING_TRANSFER` を報告した行は、通常の新規計算枠の上限計算から除く。元attemptの所有、結果回収、ストレージ予約、および明示したホスト受付上限・固定全体上限は維持する。
+- U23（相互所有照合）。既存H-chainの通常Resumeは固定roundの過去run一覧にない同一evaluation identityの後続runも確認する。方式が重なり、終了記録が未確定の後続runは通常の§10.5保留理由に含める。run identity・固定予算・保存roundは変更しない。

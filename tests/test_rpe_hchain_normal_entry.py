@@ -63,6 +63,47 @@ def fixed_scope(tmp_path):
                       provider_source=dict(commit="fixture", files={}), assets={"controller_path": "fixture"})
 
 
+def test_older_hchain_run_cannot_resume_over_later_unresolved_owner(tmp_path, monkeypatch):
+    _, options = fixed_scope(tmp_path)
+    options['pbs_nodes']=0
+    template=tmp_path/'template.json'
+    profile=dict(host_id='local',slots=1)
+    central.write(template,dict(max_new_q3_per_method={'FULL_PF':0},
+        executor=dict(scheduler='concurrent', distributed=dict(local_worker=profile,port=0))))
+    config=dict(hchain_profiles={'H8':dict(hchain=options,entry='method',round=str(template))},
+                readiness_metadata={'H8':{}},state_directory=str(tmp_path/'central'),code_root=str(ROOT),
+                code_source='fixed',computation_source='fixed',python=sys.executable)
+    monkeypatch.setattr(central,'fixed_implementation',lambda *_:{'source':'fixed'})
+    monkeypatch.setattr(scope,'provider_root',lambda *_:ROOT)
+    launched=[]
+    def launch(run, *_):
+        launched.append(run)
+        mark=dict(invocation_id='first',pid=0)
+        central.write(run/'LAUNCH.json',mark)
+        central.write(run/'EXIT.json',dict(mark,returncode=0))
+    gateway=central.Gateway(config,launch=launch)
+    request=dict(scope=dict(system='H8'),instruction='Artificial only')
+    first=gateway.handle(dict(request, action='start'))
+    original=Path(first['run_directory'])
+    # A different operating template creates a later related run.
+    profile['slots']=2
+    central.write(template,dict(max_new_q3_per_method={'FULL_PF':0},
+        executor=dict(scheduler='concurrent', distributed=dict(local_worker=profile,port=0))))
+    later=gateway.handle(dict(request,action='prepare'))
+    peer=Path(later['run_directory'])
+    assert peer != original
+    central.write(peer/'LAUNCH.json',dict(invocation_id='later',pid=0))
+    before=central.load(original/'ROUND.requested.json')
+    with pytest.raises(central.RequestError,match='10.5'):
+        gateway.handle(dict(action='resume',run_id=original.name,instruction='Artificial only'))
+    report=central.load(original/'DUPLICATE_PREFLIGHT.json')
+    assert report['owned_unresolved_prior_jobs']==[str(peer.resolve())]
+    assert central.load(original/'ROUND.requested.json')==before
+    assert launched==[original]
+    central.write(peer/'EXIT.json',dict(invocation_id='later',returncode=0))
+    assert gateway.handle(dict(action='resume',run_id=original.name,instruction='Artificial only'))['status']=='STARTED'
+
+
 def test_normal_start_resume_pin_the_same_two_worker_round(tmp_path, monkeypatch):
     _, hchain_options = fixed_scope(tmp_path)
     round_path = tmp_path / "template.json"
