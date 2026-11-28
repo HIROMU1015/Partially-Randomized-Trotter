@@ -1065,3 +1065,10 @@ U22の共通版統合では、native workerのみとrelay併用の照合を同�
 - U12。scaled探索の表示用区間キャッシュは今回の報告で参照された値を保持し、16,384件のFIFO置換を廃止する。既存の報告子プロセスを通常入口でも利用する。探索の実行保留が変わったときは、後続executorへの引継ぎのため同期公開する。
 - U05・U26・U27。終了済み前runのUNKNOWNは、中央台帳の元request・host・attemptと終了記録が一致する場合に限り、元割当を候補単位に保留する。科学結果の採用や再試行はしない。未照合・破損・稼働中の前runに対する既存の保留は維持する。
 - U11・U13。class別資源管理を宣言したrelayにも容量feedbackを送る。準備classは既存の同一host・runtime・CPU数かつ同等以上の完了済み負荷からのメモリ予約を利用し、未計測classの隔離と実機の空きRAM・CPU検査を維持する。
+
+### H-chain非PBSの資源枠と事前照合（U10・U16・U21・U01）
+
+- U10。非PBS用の既存auto profileを使い、local・relayともに準備class別の資源会計・feedbackと実CPU/RAM境界の照合を利用する。新規run用の候補profileから適用する。
+- U16。HCHAIN_SCOPED準備は実際の `task_cpu_count` でCPU予約する。旧profileに残るQ3用 `dp_workers` を準備のCPU数に加算しない。通常worker・PBS worker・中央のclass別予約で共通の計算を使い、他providerとQ3の従来のCPU会計を保持する。
+- U21。中央の通常事前確認でも既存のdisposable履歴cacheを利用し、H-chainのlegacyファイル照合は同じrunの `LEGACY_HASH_CACHE.json` を本実行と共有する。通常のexact reuseでは固定route・期待identity・validatorが同じならcheckoutの配置名で失効させず、結果のjob pathは呼出元に合わせて再構成する。探索的な異route比較は従来のroot依存条件を維持する。初回・変更時の厳密な事前確認と破損時のHOLDを保持する。
+- U01。新規H6の候補設定は既存の `openblas_coretype` 宣言をHCHAIN_SCOPEDの全stageに揃え、NumPyとSciPyのdispatchを既存のruntime確認で照合する。RomuTailのimport metadata確認では両ライブラリがHaswell。legacyとの数値startup一致を確認してから採用する。実行中のprofile、PLAN、legacy evidenceは変更しない。

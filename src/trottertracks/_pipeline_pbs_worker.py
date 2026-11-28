@@ -77,7 +77,7 @@ def task_cpu_footprint(profile):
 
 def runtime_cpu_footprint(profile, runtime):
     threads = int(_positive(profile.get('pbs', {}).get('library_threads', 1), 'library_threads'))
-    return max(int(runtime.get('dp_workers') or 1) * threads, int(runtime.get('task_cpu_count') or 1))
+    return Resources.runtime_cpu_footprint(runtime, library_threads=threads)
 
 
 def request_cpu_footprint(profile, request):

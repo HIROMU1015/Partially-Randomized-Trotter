@@ -55,7 +55,7 @@ def candidate(plan, case):
     return row
 
 
-def preflight_context(problem, spec):
+def preflight_context(problem, spec, *, run=None):
     scope.provider_root(spec["hchain"])
     plan, cases = selected_plan(spec["hchain"], problem, spec["methods"])
     rows = {case["id"]: candidate(plan, case) for case in cases}
@@ -66,10 +66,11 @@ def preflight_context(problem, spec):
                          or (distributed.get("relay") or {}).get("workers")
                          or spec["hchain"].get("pbs_offline_search", {}).get("mode") != "independent"):
         raise ValueError("Metadata-only preflight requires a PBS-only independent scope")
-    legacy = legacy_io.checked(spec["hchain"], plan, verify_files=True, metadata_only=metadata_only)
+    legacy = legacy_io.checked(spec["hchain"], plan, verify_files=True, metadata_only=metadata_only,
+                               cache_path=Path(run)/"LEGACY_HASH_CACHE.json" if run is not None else None)
     if legacy is not None:
         legacy_io.install(plan, legacy, rows, routes, expected)
-    return dict(candidates=list(rows.values()), expected=expected, legacy=legacy[1] if legacy else None)
+    return dict(candidates=list(rows.values()), expected=expected, routes=routes, legacy=legacy[1] if legacy else None)
 
 
 def load_provider(directory,contract=None):

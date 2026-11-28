@@ -576,3 +576,22 @@ def test_owned_sample_persists_only_material_changes_and_cpu_window():
     assert not owned_sample_changed(sample,dict(sample,current_rss_bytes=80,cpu_seconds=2))
     assert owned_sample_changed(sample,dict(sample,peak_rss_bytes=101))
     assert owned_sample_changed(sample,dict(sample,cpu_baseline={'monotonic':6}))
+
+
+def test_hchain_preparation_cpu_footprint_ignores_inherited_q3_workers():
+    from trottertracks.rpe_pbs_worker import runtime_cpu_footprint
+    request = {'preparation': {'provider': 'HCHAIN_SCOPED'}}
+    runtime = dict(dp_workers=2, preparation_provider='HCHAIN_SCOPED')
+    assert R.runtime_cpu_footprint(runtime, request=request) == 1
+    assert runtime_cpu_footprint({}, runtime) == 1
+    assert runtime_cpu_footprint({}, dict(runtime, task_cpu_count=3)) == 3
+    assert R.runtime_cpu_footprint({'dp_workers': 2}) == 2
+    assert runtime_cpu_footprint({'pbs': {'library_threads': 3}}, {'dp_workers': 2}) == 6
+    p = profile(separate_task_resources=True, pack_measured_task_classes=True)
+    kind = 'preparation:signal:HCHAIN_SCOPED:artificial'
+    state, offer = R.decide_slots(p, {}, resources(cpu=30, memory=10**9, free=10**9),
+        [dict(state='TRANSFERRED', terminal_success=True, resource_class=kind,
+              dp_workers=R.runtime_cpu_footprint(runtime, request=request), peak_rss_bytes=1000)],
+        feedback(1, 1, ready_task_class_order=[kind]*30, ready_task_classes=[kind],
+                 mixed_task_class_quotas=True))
+    assert offer['capacity'] == 30 and offer['slots'] == 30

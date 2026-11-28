@@ -816,3 +816,21 @@ core=SimpleNamespace(_multiarray_umath=SimpleNamespace(__cpu_features__={'AVX2':
     runtime,_=P._runtime({'interpreter':sys.executable},{'imports':['numpy'],'packages':{}})
     assert runtime['numpy_cpu_features']==['AVX2','SSE2']
     assert 'openblas_coretype' not in runtime
+
+
+def test_hchain_runtime_checks_numpy_and_scipy_dispatch(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    profile={'interpreter':sys.executable,'openblas_coretype':'HASWELL'}
+    need={'openblas_coretype':'HASWELL','imports':['numpy','scipy.linalg']}
+    probe={'executable':sys.executable,'version_info':[3,11],'packages':{}}
+    def run(*args, **kwargs):
+        assert json.loads(kwargs['input'])['imports'] == ['numpy','scipy.linalg']
+        assert kwargs['env']['OPENBLAS_CORETYPE'] == 'HASWELL'
+        return SimpleNamespace(returncode=0,stdout=json.dumps(probe),stderr='Core: Haswell\nCore: Haswell\n')
+    monkeypatch.setattr(P.subprocess,'run',run)
+    assert P._runtime(profile,need)[0]['openblas_coretype']=='HASWELL'
+    monkeypatch.setattr(P.subprocess,'run',lambda *a,**kw:SimpleNamespace(
+        returncode=0,stdout=json.dumps(probe),stderr='Core: Haswell\nCore: Prescott\n'))
+    with pytest.raises(ValueError,match='actual OpenBLAS'):
+        P._runtime(profile,need)

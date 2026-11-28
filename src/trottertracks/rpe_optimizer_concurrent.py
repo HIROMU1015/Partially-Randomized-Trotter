@@ -2972,6 +2972,9 @@ class DistributedExecutor(ConcurrentExecutor):
             runtime=(row.get('eligibility') or {}).get('execution_profiles', {}).get(host) or {}
             memory=runtime.get('task_memory_bytes') or 0
             cpus=runtime.get('task_cpu_count') or runtime.get('dp_workers')
+            if (row['request'].get('preparation') or {}).get('provider') == 'HCHAIN_SCOPED':
+                from .rpe_q3_resources import runtime_cpu_footprint
+                cpus = runtime_cpu_footprint(runtime, request=row['request'])
             if row['request'].get('preparation') and type(cpus) is int and cpus>0:
                 from .rpe_q3_resources import comparable_preparation_memory
                 from .rpe_preparation_worker import digest as profile_digest

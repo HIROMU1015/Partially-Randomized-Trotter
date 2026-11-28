@@ -325,9 +325,15 @@ def _same_validator(old, new):
 
 def _context(executor, cid):
     route = executor.route(cid) or {}
-    result = dict(executor.prior_route_fields(route, cid), executor_root=str(Path(executor.root).resolve()),
+    result = dict(executor.prior_route_fields(route, cid),
                   expected=executor.expected_for(cid, route), contract=executor.contract,
                   exploratory_cost=bool(getattr(executor, 'exploratory_cost', False)))
+    # Normal exact reuse is bound by content/route, not the checkout's path.
+    # Exploratory comparisons can depend on the adapter in the selected root.
+    if result['exploratory_cost'] or type(executor).__module__ not in (O.__name__, __package__ + '.rpe_optimizer_concurrent'):
+        result['executor_root'] = str(Path(executor.root).resolve())
+        if result['exploratory_cost']:
+            result['optimizer_source'] = executor.optimizer_source
     if route.get('kind') == 'pf_b_pf6':
         result['pf_template_source'] = executor.pf_template_source(route, cid)
     return result
@@ -819,6 +825,8 @@ class HistoryCache:
                         if pair not in comparisons:
                             old, new = json.loads(saved[1]), json.loads(context)
                             old_context, new_context = old['context'], new['context']
+                            if 'executor_root' not in new_context:
+                                old_context = {key: value for key, value in old_context.items() if key != 'executor_root'}
                             changed = [field for field in old_context.keys() | new_context.keys()
                                        if field not in old_context or field not in new_context
                                        or _json(old_context[field]) != _json(new_context[field])]
@@ -869,7 +877,7 @@ class HistoryCache:
                     if signature != _signature(job):
                         refused.append(dict(job=str(job), reason='HISTORY_CHANGED_DURING_VALIDATION'))
                         continue
-                    updated = not hit
+                    updated = not hit or saved[1] != context
                     if details:
                         if 'provenance' not in cached:
                             cached['provenance'] = dict(job=key, sha256=_hashes(job, signature))
@@ -882,7 +890,8 @@ class HistoryCache:
                         record_reuse(job)
                     if updated:
                         save(key, signature, context, cached)
-                    known[(cid, proposal['vector'])] = dict(record, source='PRIOR_ROUND_JOB',
+                    job_path = str(job.relative_to(executor.root)) if job.is_relative_to(executor.root) else str(job)
+                    known[(cid, proposal['vector'])] = dict(record, job=job_path, source='PRIOR_ROUND_JOB',
                                                           cost=None if candidate['prices'] is None else
                                                           O.cost(proposal['vector'], candidate['prices']))
                 except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:

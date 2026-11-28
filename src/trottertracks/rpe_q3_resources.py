@@ -493,13 +493,25 @@ def _event_path_counts(root, name, sha):
             for cell in doc['cells']]
 
 
+def runtime_cpu_footprint(runtime, *, request=None, library_threads=1):
+    """Reserve the workers actually used by the selected execution stage."""
+    provider = ((request or {}).get('preparation') or {}).get('provider', runtime.get('preparation_provider'))
+    task_cpus = int(runtime.get('task_cpu_count') or 1)
+    if provider == 'HCHAIN_SCOPED':
+        # H-chain providers use task_cpu_count, with fixed inner BLAS threads.
+        # The inherited Q3 DP worker setting is unused by these preparations.
+        return task_cpus
+    return max(int(runtime.get('dp_workers') or 1) * library_threads, task_cpus)
+
+
 def owned_preparation_observation(attempt, assignment, profile, peak):
     """Read only size/usage from this attempt; no new result or raw file is made."""
     request = assignment['request']; prep = request.get('preparation') or {}
     if not prep or type(peak) is not int or peak <= 0:return None
     observation = dict(job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
                        request_sha256=assignment['request_sha256'], peak_rss_bytes=peak,
-                       cpu_count=max(1, profile.get('task_cpu_count') or profile.get('dp_workers') or 1))
+                       cpu_count=(runtime_cpu_footprint(profile, request=request) if prep.get('provider') == 'HCHAIN_SCOPED'
+                                  else max(1, profile.get('task_cpu_count') or profile.get('dp_workers') or 1)))
     attempt = Path(attempt)
     # Count each completed raw path once, even with both axis hard links.
     inputs = prep.get('inputs') or {}

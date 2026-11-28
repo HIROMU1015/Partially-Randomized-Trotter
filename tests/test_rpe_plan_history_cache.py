@@ -61,6 +61,19 @@ class SavedHistoryDeltas(unittest.TestCase):
         unregistered=self.root/'other';unregistered.mkdir()
         self.assertEqual(optimizer_history_directory(unregistered,self.executor),unregistered/'cache/prior-q3')
 
+    def test_exact_history_reuse_across_release_roots_preserves_job_path(self):
+        job = self.evidence(1)
+        known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual(stats['validated_jobs'], 1)
+        self.assertEqual(next(iter(known.values()))['job'], str(job.relative_to(self.root)))
+        self.executor.root = self.root/'other-release'
+        again, refused_again, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual(stats['cache_hits'], 1)
+        self.assertEqual(stats['validated_jobs'], 0)
+        self.assertEqual(refused_again, refused)
+        self.assertEqual(again, self.executor.prior_records(self.candidates)[0])
+        self.assertEqual(next(iter(again.values()))['job'], str(job))
+
     def evidence(self, n, status=O.PASS, outcome=True):
         proposal = dict(configuration_id='cfg', vector=(n, n), cost=Fraction(2*n), origin=dict(kind='SYNTHETIC'))
         job = self.prior / 'jobs' / self.executor.method / self.executor.job_dir(proposal).name

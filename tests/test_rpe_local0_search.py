@@ -1096,6 +1096,27 @@ class Tests(unittest.TestCase):
         g=build(self.config);old=g.handle(request(4,6));prior=seed(old['run_directory'],self.config)
         job=pathlib.Path(prior['job']);(job/'OUTCOME.json').unlink();write(job/'LAUNCH.json',dict(pid=1))
         with self.assertRaisesRegex(RequestError,'10.5'):g.handle(request(5,7))
+    def test_preflight_reuses_exact_history_and_rejects_changed_receipt(self):
+        gateway=build(self.config)
+        old=gateway.handle(request(4,6))
+        prior=seed(old['run_directory'],self.config)
+        previous=pathlib.Path(old['run_directory'])
+        problem,spec=load(previous/'PROBLEM.json'),load(previous/'ROUND.json')
+        spec['executor']['prior_run_dirs']=[str(previous)]
+        run=self.home/'preflight-cache'
+        first=gateway.preflight(run,problem,spec)
+        second=gateway.preflight(run,problem,spec)
+        self.assertEqual(first,second)
+        self.assertEqual(first['status'],'PASS')
+        rows=[json.loads(line) for line in (run/'PROGRESS.jsonl').read_text().splitlines()]
+        cache=[row for row in rows if row['event']=='PRIOR_HISTORY_CACHE']
+        self.assertGreater(cache[0]['validated'],0)
+        self.assertEqual(cache[-1]['validated'],0)
+        self.assertGreater(cache[-1]['hits'],0)
+        path=pathlib.Path(prior['job'])/'OUTCOME.json'
+        changed=load(path);changed['identity']['binding_id']='CONFLICT';write(path,changed)
+        self.assertEqual(gateway.preflight(run,problem,spec)['status'],'HOLD')
+
     def test_corrupt_same_q3_receipt_holds_before_start(self):
         gateway=build(self.config);old=gateway.handle(request(4,6));prior=seed(old['run_directory'],self.config)
         path=pathlib.Path(prior['job'])/'OUTCOME.json';out=load(path);out['identity']['binding_id']='CONFLICT';write(path,out)

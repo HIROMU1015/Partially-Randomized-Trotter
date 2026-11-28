@@ -1184,12 +1184,15 @@ class Gateway:
         if spec.get('hchain'):
             from run_rpe_hchain_round import preflight_context
             try:
-                context = preflight_context(problem, spec)
+                context = preflight_context(problem, spec, run=run)
             except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
                 raise RequestError('hchain', str(error)) from error
         else:
             context = O.prepare(Path(self.config['code_root']),scoped,methods=spec['methods'],generate_configurations=False,preparation_dir=run/'preflight-inputs')
         routes = CLI.merged_routes(scoped,spec)
+        if spec.get('hchain'):
+            for method, rules in context.get('routes', {}).items():
+                routes.setdefault(method, []).extend(rules)
         if spec.get('search_to_rule_stop'):
             from .pf_optimizer_connection import registry_routes
             for method in spec['methods']:
@@ -1207,6 +1210,9 @@ class Gateway:
                 routes,_=prepared.install_snapshot(context,dict(scoped,execution_routes=routes),prepared.state['records'])
         ex = O.Executor(Path(self.config['code_root']),run,routes,context['expected'],scoped,prior_run_dirs=spec.get('executor',{}).get('prior_run_dirs',[]),launch_disabled=True)
         ex.prior_q3_holds = list(prior_holds.values())
+        if ex.prior_run_dirs and spec.get('executor', {}).get('prior_history_cache', True):
+            from .rpe_plan_history_cache import optimizer_history_directory
+            ex.optimizer_history_directory = optimizer_history_directory(run, ex)
         loaded, refused = {}, []
         missing=[str(p) for p in spec.get('executor',{}).get('prior_run_dirs',[]) if not Path(p).is_dir()]
         in_progress=[]
