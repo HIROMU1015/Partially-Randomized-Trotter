@@ -2946,7 +2946,11 @@ class DistributedExecutor(ConcurrentExecutor):
         usable, adopted, selected = history
         local = self.distributed.get('local_worker') or {}
         report = self.hosts.get(host, {}).get('resource_report') or {}
-        class_admission = bool(report.get('separate_task_resources') or
+        # Older auto workers report their class admissions without the
+        # explicit capability field. Keep these profiles interoperable.
+        reported_classes = report.get('mode') == 'AUTO' and (
+            'admitted_task_classes' in report or 'isolated_resource_class' in report)
+        class_admission = bool(report.get('separate_task_resources') or reported_classes or
                                (host == local.get('host_id') and
                                 (local.get('slot_policy') or {}).get('separate_task_resources')))
         classify = class_admission or self.distributed.get('live_readiness_max_workers') is not None
