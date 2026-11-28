@@ -176,9 +176,16 @@ class JobStore:
             return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone())
 
     def save_preparation_readiness(self, updates):
-        values = [(job, None if record is None else canonical(record)) for job, record in updates.items()]
+        # A NULL overrides the legacy JSON checkpoint. A new SQLite-only run
+        # needs no tombstone for a discarded readiness record.
+        legacy = any(record is None for record in updates.values()) and self.path.with_name('PREPARATION_PENDING.json').exists()
+        values = [(job, None if record is None else canonical(record)) for job, record in updates.items()
+                  if record is not None or legacy]
+        removed = [(job,) for job, record in updates.items() if record is None and not legacy]
+        if not values and not removed:return
         with self._connection(write=True) as database:
-            database.executemany('INSERT OR REPLACE INTO preparation_readiness VALUES (?, ?)', values)
+            if values:database.executemany('INSERT OR REPLACE INTO preparation_readiness VALUES (?, ?)', values)
+            if removed:database.executemany('DELETE FROM preparation_readiness WHERE job_id=?', removed)
 
     def attempt_owner(self, job_id):
         return self.attempt_owners([job_id]).get(job_id)

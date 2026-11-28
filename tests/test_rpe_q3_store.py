@@ -371,3 +371,22 @@ def test_eligibility_write_rechecks_assignment_on_same_connection(tmp_path):
     row=store.row('job')
     assert row['state']=='ASSIGNED' and row['attempt_id']==claimed[0]['attempt_id']
     assert row['eligibility']==decision
+
+
+def test_preparation_readiness_removes_new_records_but_masks_legacy_checkpoint(tmp_path):
+    import json
+    from trottertracks.rpe_preparation_artifacts import read_preparation_readiness
+    new=JobStore(tmp_path/'new'/'QUEUE.sqlite3')
+    new.save_preparation_readiness({'job':{'request':'fixture'}})
+    assert read_preparation_readiness(new.path.parent)=={'job':{'request':'fixture'}}
+    new.save_preparation_readiness({'job':None})
+    assert read_preparation_readiness(new.path.parent)=={}
+    with new._connection() as db:
+        assert db.execute('SELECT count(*) FROM preparation_readiness').fetchone()[0]==0
+    old=JobStore(tmp_path/'old'/'QUEUE.sqlite3')
+    (old.path.parent/'PREPARATION_PENDING.json').write_text(json.dumps(
+        {'schema':'RPE_PENDING_PREPARATION_READINESS_V1','tasks':{'job':{'request':'legacy'}}}))
+    old.save_preparation_readiness({'job':None})
+    assert read_preparation_readiness(old.path.parent)=={}
+    with old._connection() as db:
+        assert tuple(db.execute('SELECT job_id,record FROM preparation_readiness').fetchone())==('job',None)

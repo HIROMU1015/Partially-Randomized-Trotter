@@ -320,3 +320,26 @@ def test_alternate_readiness_and_index_without_mutating_source(tmp_path):
     (empty/'info').mkdir();(empty/'info/alternates').write_text(str(objects)+'\n')
     assert alternate_relocation_readiness(source,empty)['status']=='HOLD_TARGET_NOT_INDEPENDENT'
     assert not (objects/'info/alternates').exists()
+
+
+def test_queue_common_reason_rebase_preserves_exact_old_and_new_rows(tmp_path):
+    from trottertracks.rpe_q3_timing import expand_queue_reasons
+    first={f'{i:020x}':'ALL_ELIGIBLE_SLOTS_BUSY' for i in range(10000)}
+    second=dict.fromkeys(first,'DISPATCH_READINESS_OR_POLL_WAIT')
+    del second['00000000000000000000'];second['added']='DISPATCH_READINESS_OR_POLL_WAIT'
+    second['00000000000000000001']='PREPARATION_DEPENDENCY_OR_ARTIFACT_WAIT'
+    changed=dict(second,added='HOST_ADMISSION_HOLD')
+    raw=[{'event':'QUEUE_WAIT_STATE','invocation':'old','reasons':first},
+         {'event':'QUEUE_WAIT_STATE','invocation':'old',**compact_queue_reasons(second,first)},
+         {'event':'QUEUE_WAIT_STATE','invocation':'old',**compact_queue_reasons(changed,second)},
+         {'event':'QUEUE_WAIT_STATE','invocation':'new',**compact_queue_reasons(first)},
+         {'event':'QUEUE_WAIT_STATE','invocation':'new',**compact_queue_reasons({},first)}]
+    assert 'reason_rebase' in raw[1] and len(json.dumps(raw[1]))<1000
+    assert 'reason_updates' in raw[2]
+    # A standalone latest snapshot still contains exact counts.
+    assert raw[1]['reason_counts']==Counter(second.values())
+    log=tmp_path/'PROGRESS.jsonl';log.write_text(''.join(json.dumps(r)+'\n' for r in raw))
+    expected=[first,second,changed,first,{}]
+    assert [r['reasons'] for r in read_lines(log)]==expected
+    snapshots={}
+    assert [expand_queue_reasons(r,snapshots)['reasons'] for r in read_lines(log,expand_queue=False)]==expected

@@ -2293,6 +2293,19 @@ class WidthDriver:
                    ('QUEUED','ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER')
                    for h in getattr(executor,'prior_q3_holds',()) if h.get('replay_exact') is True)
 
+    @staticmethod
+    def known_recovery_owner(executor):
+        """An ownership-only wait can use durable receipt/ledger changes."""
+        if executor is None:return False
+        holds=getattr(executor,'prior_q3_holds',())
+        if any(not all(h.get(k) for k in ('parent_directory','method','job_id'))
+               or not Path(h['parent_directory']).is_dir() for h in holds):
+            return False
+        if holds:return True
+        owned=getattr(getattr(executor,'store',None),'owned_rows',None)
+        return bool(owned and any(row.get('host_id') and row.get('attempt_id')
+                                  and not row['method'].startswith('PREPARATION:') for row in owned()))
+
     def cycle_executor(self, routes, expected, problem, active_spec, budgets):
         """Reuse the same run-owned queue and services across planning cycles."""
         persistent = (self.work_conserving_search and bool(active_spec['executor'].get('distributed')))
@@ -2969,7 +2982,8 @@ class WidthDriver:
                 self.waiting_executor = executor
                 self.waiting_optimize = optimize
                 self.waiting_revision = self.recovery_revision(executor)
-                self.waiting_owned_revision=self.recovery_revision(executor,owner_only=True) if self.exact_replay_active(executor) else None
+                self.waiting_owned_revision=(self.recovery_revision(executor,owner_only=True)
+                    if self.exact_replay_active(executor) or self.known_recovery_owner(executor) else None)
             actions = [] if keep_connected else [('EXECUTOR_DRAIN', executor.finish)]
             if close_accepted_recovery is not None:
                 actions.insert(0,('ACCEPTED_PREPARATION_RECOVERY_DRAIN',close_accepted_recovery))
@@ -3275,7 +3289,10 @@ class WidthDriver:
                 # Replan only if the existing fixed cycle budget permits it.
                 # Do not spend a planning cycle merely waiting for a receipt.
                 result_holds=any(h.get('replay_exact') is True for h in replay_executor.prior_q3_holds)
-                if not result_holds and (end is None or self.state['cycle']<end):continue
+                if (not result_holds and not all_spent
+                        and not any(r['stop_reason']=='STEP_LIMIT' for r in result.values())
+                        and (end is None or self.state['cycle']<end)):
+                    continue
             caps=self.spec.get('max_new_q3_per_method',{})
             launched=self.state.get('q3_launched',{})
             budget_stops = {m for m, r in result.items() if r['stop_reason'] == 'Q3_BUDGET_EXHAUSTED'}
@@ -3476,7 +3493,7 @@ class WidthDriver:
     def wait_for_recovery(self, reasons, seconds):
         executor = getattr(self, 'waiting_executor', None)
         owner_only=(set(reasons)=={'OWNED_ATTEMPT'} and executor is not None and getattr(self,'waiting_owned_revision',None) is not None
-                    and self.exact_replay_active(executor))
+                    and (self.exact_replay_active(executor) or self.known_recovery_owner(executor)))
         baseline = self.waiting_owned_revision if owner_only else self.waiting_revision if executor is not None else self.recovery_revision(None)
         revision=lambda: self.recovery_revision(executor,owner_only=True) if owner_only else self.recovery_revision(executor)
         self.state['recovery_wait'] = dict(reasons=reasons, recheck_epoch=time.time()+seconds)
