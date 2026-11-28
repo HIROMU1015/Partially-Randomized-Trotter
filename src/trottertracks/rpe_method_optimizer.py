@@ -845,8 +845,47 @@ class Executor:
     def prior_same_route(self, job, cid, *, request=None):
         return self.same_route(job, cid, request=request)
 
+    @staticmethod
+    def prior_terminal_unknown(job, request):
+        """A stopped prior invocation can retain its exact UNKNOWN allocation."""
+        import sqlite3
+        from contextlib import closing
+        from .rpe_q3_store import digest
+        job=Path(job)
+        parent=job.parents[2]
+        try:
+            launch=load_json(parent/'LAUNCH.json')
+            ended=load_json(parent/'EXIT.json')
+            if not launch.get('invocation_id') or launch['invocation_id']!=ended.get('invocation_id'):
+                return False
+            owner=load_json(job/'LAUNCH.json')
+            path=(parent/'distributed/QUEUE.sqlite3').resolve().as_uri()+'?mode=ro'
+            with closing(sqlite3.connect(path,uri=True)) as db:
+                row=db.execute("SELECT method,host_id,attempt_id,request_sha256,request,state,detail,completion_sha256 "
+                               "FROM jobs WHERE job_id=?", (job.name,)).fetchone()
+            if (not row or not row[1] or not row[2] or
+                    row[:4]!=(job.parent.name, owner.get('host_id'), owner.get('attempt_id'), digest(request))
+                    or json.loads(row[4])!=request or (request.get('request_id'),request.get('method'))!=(job.name,job.parent.name)):
+                return False
+            detail=json.loads(row[6])
+            if (job/'OUTCOME.json').is_file():
+                outcome,_=job_outcome(job)
+                receipt=load_json(job/'PROCESS_RETURN.json')
+                return (row[5]=='ACCEPTED' and bool(row[7]) and detail.get('outcome_status')=='UNKNOWN'
+                        and outcome.get('status')=='UNKNOWN' and outcome.get('request_id')==job.name
+                        and (type(receipt.get('returncode')) is int or type(receipt.get('signal')) is int)
+                        and receipt.get('automatic_retry') is False)
+            return (row[5]=='UNKNOWN' and row[7] is None and detail.get('automatic_retry') is False
+                    and detail.get('resource_released') is True)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            return False
+
     def ingest_prior(self, job, proposal):
-        return self.ingest(job, proposal, calls=0)
+        result=self.ingest(job, proposal, calls=0)
+        if (result.get('status')=='UNKNOWN' and self.prior_terminal_unknown(job,load_json(job/'REQUEST.json'))):
+            return dict(result,status='TECHNICAL_HOLD',failure_scope='CONFIGURATION',
+                        failure_kind='PRIOR_RUN_UNKNOWN',reason='PRIOR_RUN_UNKNOWN')
+        return result
 
     def has_job(self, proposal):
         job = self.job_dir(proposal)
@@ -908,7 +947,9 @@ class Executor:
                     refused.append(dict(job=str(job), reason='DIFFERENT_JOB_KEY_OR_ROUTE'));continue
                 r = self.ingest_prior(job, proposal)
                 if r['status'] not in (PASS, FAIL, 'INCONCLUSIVE'):
-                    refused.append(dict(job=str(job), reason=r['status'] + ':' + str(r.get('reason'))));continue
+                    refused.append(dict(job=str(job), reason='PRIOR_Q3_PERSISTENCE_HOLD'
+                                        if r.get('failure_kind')=='PRIOR_RUN_UNKNOWN'
+                                        else r['status'] + ':' + str(r.get('reason'))));continue
                 known[(c['configuration_id'], proposal['vector'])] = dict(r, source='PRIOR_ROUND_JOB',
                     cost=None if c['prices'] is None else cost(proposal['vector'], c['prices']))
         return known, refused
@@ -982,6 +1023,9 @@ class Executor:
                                 reason='PRIOR_OWNER_ROUTE_OR_SOURCE_UNRESOLVED_REVIEW_REQUIRED')
                 if (prior / 'OUTCOME.json').exists():
                     return dict(self.ingest_prior(prior, proposal), source='PRIOR_ROUND_JOB')
+                if self.prior_terminal_unknown(prior,load_json(prior/'REQUEST.json')):
+                    return dict(status='TECHNICAL_HOLD',job=str(prior),calls=0,source='PRIOR_ROUND_JOB',
+                                failure_scope='CONFIGURATION',failure_kind='PRIOR_RUN_UNKNOWN',reason='PRIOR_RUN_UNKNOWN')
                 try:
                     launch = json.loads((prior / 'LAUNCH.json').read_text())
                     running = self.alive(launch, prior)

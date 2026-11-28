@@ -859,7 +859,9 @@ class HistoryCache:
                             O._PREDECODED_OUTCOME.value = previous
                         stats['validated_jobs'] += 1
                         if record['status'] not in (O.PASS, O.FAIL, 'INCONCLUSIVE'):
-                            refused.append(dict(job=str(job), reason=record['status'] + ':' + str(record.get('reason'))))
+                            refused.append(dict(job=str(job), reason='PRIOR_Q3_PERSISTENCE_HOLD'
+                                                if record.get('failure_kind')=='PRIOR_RUN_UNKNOWN'
+                                                else record['status'] + ':' + str(record.get('reason'))))
                             if details:
                                 stats['current_unresolved'].append(_current_unresolved(job, record['status']))
                             continue

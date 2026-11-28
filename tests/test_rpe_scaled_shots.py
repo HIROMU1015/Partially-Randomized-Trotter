@@ -35,7 +35,7 @@ def test_width_report_child_resumes_without_waiting_for_report_generation(tmp_pa
     row = dict(best=None, pending_request=None, stop_reason='WAITING_FOR_INPUTS',
                ready_candidates=[], not_ready_candidates=[], evaluated_count=0)
     result = {'FULL_PF': row}
-    with patch.object(entry, 'FIXED_RUN_WORKER_TRIAL', {'controller_queue_first': True}, create=True):
+    with patch.object(entry, 'FIXED_RUN_WORKER_TRIAL', {}, create=True):
         driver.report(result)
         row['evaluated_count'] = 1
         driver.report(result)
@@ -57,6 +57,19 @@ def test_width_report_reuses_exact_display_bounds_across_renderers(tmp_path):
     with patch.object(cli, '_decimal_parts', side_effect=AssertionError('cached bounds must be reused')):
         entry.write_width_report(tmp_path, cli, {}, result, 'fixed')
     assert (tmp_path/'ROUND_RESULT.json').read_bytes() == expected
+
+
+def test_report_cache_keeps_working_set_above_old_limit():
+    cli = entry.K.CLI
+    # The synthetic values exercise a working set larger than the old FIFO.
+    values = [F(2**300+i, 3**300) for i in range(16400)]
+    cache = {}
+    first = cli.slim(values, bound_cache=cache)
+    assert len(cache) == len(set(values))
+    with patch.object(cli, '_decimal_parts', side_effect=AssertionError('second report must reuse bounds')):
+        assert cli.slim(values, bound_cache=cache) == first
+    cli.slim(values[:2], bound_cache=cache)
+    assert len(cache) == 2
 
 
 def test_shorter_horizon_uses_its_registered_route_when_base_route_is_missing():

@@ -37,6 +37,56 @@ class Tests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.home=pathlib.Path(self.tmp.name);self.config=fixture_config(self.home)
 
+    def test_stopped_prior_unknown_is_local_only_and_keeps_original_attempt(self):
+        from trottertracks.rpe_method_optimizer import Executor
+        from trottertracks.rpe_q3_store import JobStore
+        prior=self.home/'prior'
+        invocation='f'*32
+        write(prior/'LAUNCH.json',dict(invocation_id=invocation))
+        write(prior/'EXIT.json',dict(invocation_id=invocation,returncode=0))
+        store=JobStore(prior/'distributed/QUEUE.sqlite3')
+        request=dict(method='PR_PAULI',request_id='fixture',route=dict(kind='artificial'),
+                     configuration_id='fixture',N_X=[1],N_Y=[1])
+        assert store.reserve('PR_PAULI','fixture',request,1,True)
+        owner,=store.claim('local',1)
+        job=prior/'jobs/PR_PAULI/fixture'
+        write(job/'REQUEST.json',request)
+        write(job/'LAUNCH.json',dict(host_id='local',attempt_id=owner['attempt_id']))
+        assert not Executor.prior_terminal_unknown(job,request)
+        store.update('local','fixture',owner['attempt_id'],'UNKNOWN',
+                     dict(automatic_retry=False,resource_released=True))
+        assert Executor.prior_terminal_unknown(job,request)
+        assert not Executor.prior_terminal_unknown(job,dict(request,N_X=[2]))
+        assert store.row('fixture')['attempt_id']==owner['attempt_id']
+        write(prior/'EXIT.json',dict(invocation_id='different',returncode=0))
+        assert not Executor.prior_terminal_unknown(job,request)
+
+    def test_prior_terminal_unknown_passes_gateway_preflight_without_relaunch(self):
+        from trottertracks.rpe_q3_store import JobStore
+        from rpe_local0_acceptance_fixture import seed
+
+        gateway=build(self.config)
+        first=gateway.handle(request(4,6))
+        prior=pathlib.Path(first['run_directory'])
+        job=pathlib.Path(seed(prior,self.config)['job'])
+        payload=load(job/'REQUEST.json')
+        store=JobStore(prior/'distributed/QUEUE.sqlite3')
+        assert store.reserve('PR_PAULI',job.name,payload,1,True)
+        owner,=store.claim('local',1)
+        write(job/'LAUNCH.json',dict(host_id='local',attempt_id=owner['attempt_id']))
+        write(job/'PROCESS_RETURN.json',dict(returncode=2,signal=None,automatic_retry=False))
+        write(job/'OUTCOME.json',dict(status='UNKNOWN',reason='SYNTHETIC_FAILURE',request_id=job.name,
+                                     artificial=True))
+        store.update('local',job.name,owner['attempt_id'],'COMPLETED_PENDING_TRANSFER',
+                     dict(outcome_status='UNKNOWN'))
+        store.complete('local',job.name,owner['attempt_id'],owner['request_sha256'],{'fixture':'receipt'})
+        started=gateway.handle(request(5,7))
+        assert started['preflight']['status']=='PASS'
+        assert started['preflight']['refused_by_reason']['PRIOR_Q3_PERSISTENCE_HOLD']==1
+        assert store.row(job.name)['attempt_id']==owner['attempt_id']
+        assert store.counts('PR_PAULI')==1
+        assert load(pathlib.Path(self.config['state_directory'])/'ARTIFICIAL_CALLS.json')==[]
+
     def test_missing_exit_can_resume_only_before_dispatch(self):
         import os
         import sqlite3

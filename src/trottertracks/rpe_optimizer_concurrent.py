@@ -2944,10 +2944,12 @@ class DistributedExecutor(ConcurrentExecutor):
         now=time.monotonic() if now is None else now
         if history is None:history=self.store.capacity_history(host,self.state.allocation_epoch,self._capacity_wait_totals(now))
         usable, adopted, selected = history
-        classify = self.distributed.get('live_readiness_max_workers') is not None
         local = self.distributed.get('local_worker') or {}
-        class_admission = (classify and host == local.get('host_id')
-                           and (local.get('slot_policy') or {}).get('separate_task_resources'))
+        report = self.hosts.get(host, {}).get('resource_report') or {}
+        class_admission = bool(report.get('separate_task_resources') or
+                               (host == local.get('host_id') and
+                                (local.get('slot_policy') or {}).get('separate_task_resources')))
+        classify = class_admission or self.distributed.get('live_readiness_max_workers') is not None
         ready = 0
         capacity_ready = 0
         ready_classes = set()
@@ -2962,6 +2964,22 @@ class DistributedExecutor(ConcurrentExecutor):
         can_plan = (admission.get('accepting', True) and admission.get('max_slots') != 0
                     and observed.get('accepting_new_jobs', True) and storage.get('accepting_new_jobs', True)
                     and not self._user_stop_requested() and not self.state.failure and not self.state.closed)
+        def declare(row, kind):
+            runtime=(row.get('eligibility') or {}).get('execution_profiles', {}).get(host) or {}
+            memory=runtime.get('task_memory_bytes') or 0
+            cpus=runtime.get('task_cpu_count') or runtime.get('dp_workers')
+            if row['request'].get('preparation') and type(cpus) is int and cpus>0:
+                from .rpe_q3_resources import comparable_preparation_memory
+                from .rpe_preparation_worker import digest as profile_digest
+                estimate=comparable_preparation_memory(row['request'],
+                    self.distributed.get('preparation_resource_observations'), cpu_count=cpus, host=host,
+                    runtime_sha256=profile_digest(runtime))
+                memory=max(memory,estimate or 0)
+            if type(memory) is int and memory>0 and type(cpus) is int and cpus>0:
+                old=declared_classes.get(kind,{})
+                declared_classes[kind]=dict(memory_bytes=max(memory,old.get('memory_bytes',0)),
+                                             cpu=max(cpus,old.get('cpu',0)))
+
         if class_admission:
             queue=self._ready_queue(rows=queue_rows,readiness=ready_preparations) if queue_rows is not None else self._ready_queue()
         else:queue=tasks_with_status(self.state,'QUEUED')
@@ -2998,12 +3016,14 @@ class DistributedExecutor(ConcurrentExecutor):
                     # start due to RAM or storage. Independent classes remain
                     # eligible for a cold trial or a measured free slot.
                     (class_order if fresh else pending_class_order).append(kind)
-                    runtime=(eligibility.get('execution_profiles') or {}).get(host) or {}
-                    memory=runtime.get('task_memory_bytes'); cpus=runtime.get('task_cpu_count')
-                    if type(memory) is int and memory>0 and type(cpus) is int and cpus>0:
-                        old=declared_classes.get(kind,{})
-                        declared_classes[kind]=dict(memory_bytes=max(memory,old.get('memory_bytes',0)),
-                                                     cpu=max(cpus,old.get('cpu',0)))
+                    declare(row, kind)
+        if class_admission:
+            # Keep estimates for currently owned work even after it is no
+            # longer in the ready queue. Ownership and worker RAM checks remain.
+            active = [row['job_id'] for row in self._owned_attempts()
+                      if row['host_id'] == host and row['method'].startswith('PREPARATION:')]
+            for row in self.store.rows_for(active).values():
+                declare(row, self._task_resource_class(row, host))
         ready_now = ready
         if self.distributed.get('work_conserving_search'):
             recent = getattr(self.state, 'host_ready_backlog', {})

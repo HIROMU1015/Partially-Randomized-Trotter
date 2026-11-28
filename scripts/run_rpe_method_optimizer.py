@@ -518,6 +518,7 @@ def slim(value, *, bound_cache=None):
     from hashlib import sha256
 
     limit = 10**EXACT_DIGITS
+    used_bounds = set()
 
     @lru_cache(maxsize=4096)
     def encoded(numerator, denominator):
@@ -529,19 +530,19 @@ def slim(value, *, bound_cache=None):
                     return part.to_bytes((part.bit_length() + 8) // 8, 'big', signed=True)
                 return str(part).encode()
             first, second = exact_bytes(numerator), exact_bytes(denominator)
-            if max(len(first), len(second)) > EXACT_DIGITS:
+            if any(abs(part) >= limit if type(part) is int else len(data) > EXACT_DIGITS
+                   for part, data in ((numerator, first), (denominator, second))):
                 h = sha256()
                 for part, data in ((numerator, first), (denominator, second)):
                     h.update(b'i' if type(part) is int else b's')
                     h.update(len(data).to_bytes(8, 'big'))
                     h.update(data)
                 token = h.hexdigest()
+                used_bounds.add(token)
                 if token in bound_cache:
                     return bound_cache[token]
         result = rational(Fraction(int(numerator), int(denominator)))
         if token is not None and isinstance(result, dict):
-            if len(bound_cache) >= 16384:
-                bound_cache.pop(next(iter(bound_cache)))
             bound_cache[token] = result
         return result
 
@@ -558,7 +559,8 @@ def slim(value, *, bound_cache=None):
 
     def convert(item):
         if isinstance(item, Fraction):
-            return rational(item)
+            return (encoded(item.numerator, item.denominator) if bound_cache is not None
+                    and (abs(item.numerator) >= limit or item.denominator >= limit) else rational(item))
         if isinstance(item, dict):
             if ('numerator' in item and 'denominator' in item
                     and item.keys() <= {'numerator', 'denominator', 'display'}):
@@ -568,7 +570,13 @@ def slim(value, *, bound_cache=None):
             return [convert(child) for child in item]
         return item
 
-    return convert(value)
+    converted = convert(value)
+    if bound_cache is not None:
+        # Retain the current report's working set, including repeated values
+        # in the same order on the next cycle. No FIFO churn at 16k entries.
+        for token in bound_cache.keys() - used_bounds:
+            del bound_cache[token]
+    return converted
 
 
 def compact_plan_scope(spec):

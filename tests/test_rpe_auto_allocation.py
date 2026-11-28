@@ -162,6 +162,16 @@ class AutoAllocationTests(unittest.TestCase):
             self.assertEqual(feedback['ready_jobs'],1)
             self.assertEqual(feedback['ready_task_class_order'],['small'])
 
+    def test_relay_class_feedback_does_not_require_readiness_worker_knob(self):
+        ex=self.executor(); _,facts=self.jobs(ex,2,[WSL])
+        ex.distributed.pop('live_readiness_max_workers',None)
+        self.poll(ex,WSL,facts,slots=1,observe=True)
+        ex.hosts[WSL]['resource_report']={'separate_task_resources':True}
+        with patch.object(ex,'_task_resource_class',return_value='synthetic-class'):
+            feedback=ex._capacity_feedback(WSL)
+        self.assertEqual(feedback['ready_task_class_order'], ['synthetic-class','synthetic-class'])
+        self.assertTrue(feedback['mixed_task_class_quotas'])
+
     def test_two_preferred_free_slots_take_first_two_and_wsl_takes_surplus_now(self):
         ex = self.executor(); proposals, facts = self.jobs(ex, 3)
         self.poll(ex, 'server2', facts, observe=True)

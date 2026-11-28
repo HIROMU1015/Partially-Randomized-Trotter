@@ -1230,7 +1230,7 @@ class Gateway:
                     if load(path).get('configuration_id') in ids and str(job.resolve()) not in prior_holds:
                         if job.resolve() in pbs_rejections or preparation_rejected_before_science(job):
                             rejected_before_delivery.append(str(job))
-                        else:
+                        elif not ex.prior_terminal_unknown(job,load(path)):
                             in_progress.append(str(job))
         for method in spec['methods']:
             known, rejected = ex.for_method(method).prior_records(context['candidates'])

@@ -106,7 +106,7 @@ def write_width_report(run, cli, spec, result, optimizer_source, *, owner=None):
         cache = document.get('bounds', {}) if document.get('source') == optimizer_source else {}
     except (OSError, ValueError, AttributeError):
         cache = {}
-    if not isinstance(cache, dict) or len(cache) > 16384:
+    if not isinstance(cache, dict):
         cache = {}
     with cli.round_phase(run, 'WIDTH_RESULT_BOUNDS'):
         report_spec = spec
@@ -3066,9 +3066,7 @@ class WidthDriver:
         # Publish changes synchronously before another executor can reserve work.
         same_holds = getattr(self, '_reported_holds', None) == holds
         self._reported_holds = deepcopy(holds)
-        trial = selected_worker_policy(self.spec)
         if (not same_holds or not getattr(self, 'scaled_shots', False)
-                or not trial.get('controller_queue_first')
                 or str(self.run).startswith(str(ROOT/'docs/research'))
                 or not (self.run/'NORMAL_DRIVER.json').is_file()):
             self.finish_report()

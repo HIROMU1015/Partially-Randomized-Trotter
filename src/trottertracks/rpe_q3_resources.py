@@ -1095,6 +1095,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
     state.update(schema='RPE_Q3_SLOT_STATE_V1', target_slots=target, peak_job_rss_bytes=reported_peak, peak_job_cpu_cores=observed_cpu,
                  stage=stage, feedback=feedback, decision_clock=stamp(), monotonic=now)
     report=dict(schema=SCHEMA, mode='AUTO', capacity=target, slots=max(0,target-occupied),
+                separate_task_resources=bool(policy.get('separate_task_resources')),
                 occupied=occupied, stage=stage, reasons=reasons, resources=resources,
                 limits=dict(cpu_slots=cpu_limit,memory_slots=memory_limit,explicit_max_slots=explicit,memory_sample_headroom_factor=1.5),
                 dp_workers_per_q3=dp, peak_job_rss_bytes=reported_peak, peak_job_cpu_cores=observed_cpu, feedback=feedback,
