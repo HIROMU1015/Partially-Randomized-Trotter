@@ -93,7 +93,11 @@ class ControllerFailures(unittest.TestCase):
                                                    'reason': None, 'accepting_new_jobs': True}}}}
         changed = deepcopy(payload)
         changed['hosts']['server1']['storage']['used_bytes'] = 11
+        changed['hosts']['server1']['cpu_supply'] = {'volatile': 2}
+        changed['hosts']['server1']['storage']['measurement_seconds'] = 3
+        snapshot=deepcopy(changed)
         self.assertEqual(queue_wait_signature(payload), queue_wait_signature(changed))
+        self.assertEqual(changed,snapshot)
         changed['hosts']['server1']['storage']['accepting_new_jobs'] = False
         self.assertNotEqual(queue_wait_signature(payload), queue_wait_signature(changed))
 

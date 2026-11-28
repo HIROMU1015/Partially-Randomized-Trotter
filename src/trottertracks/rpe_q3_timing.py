@@ -60,18 +60,36 @@ def body_context(module, output):
 
 
 def compact_queue_reasons(reasons, previous=None):
-    """Losslessly record changes instead of writing the entire ready queue again."""
+    """Losslessly record sparse changes or a common reason for the same queue."""
     full = dict(reasons=reasons)
     if previous is None or not reasons:
         return full
+    counts = dict(Counter(reasons.values()))
+    removed = sorted(previous.keys()-reasons.keys())
     delta = dict(reason_updates={key: value for key, value in reasons.items()
                                  if previous.get(key) != value},
-                 reason_removed=sorted(previous.keys()-reasons.keys()),
-                 reason_counts=dict(Counter(reasons.values())))
-    # Small or rapidly changing queues can be cheaper as a full snapshot.
-    # Compare only compact metadata; avoid serializing the unchanged map twice.
-    estimated_full = 15 + sum(len(key)+len(value)+8 for key, value in reasons.items())
-    return delta if len(json.dumps(delta)) < estimated_full else full
+                 reason_removed=removed, reason_counts=counts)
+    # A capacity transition can change virtually every job's reason without
+    # changing its identity. Rebase the preceding set, retaining exceptions.
+    # Sparse normal updates need no second map; estimate sizes without encoding
+    # a potentially huge discarded JSON candidate.
+    def entries_size(mapping):
+        return sum(len(key)+len(value)+8 for key,value in mapping.items())
+    removed_size = sum(len(key)+4 for key in removed)
+    counts_size = len(json.dumps(counts))
+    best = delta
+    best_size = 70 + entries_size(delta['reason_updates']) + removed_size + counts_size
+    common = max(counts, key=counts.get)
+    if len(delta['reason_updates']) > len(reasons)-counts[common]:
+        added = sorted(reasons.keys()-previous.keys())
+        exceptions = {key:value for key,value in reasons.items() if value!=common}
+        size = 95 + len(common) + sum(len(key)+4 for key in added) + removed_size + entries_size(exceptions) + counts_size
+        if size < best_size:
+            best = dict(reason_rebase=dict(default=common,added=added,removed=removed,exceptions=exceptions),
+                        reason_counts=counts)
+            best_size = size
+    # The choice of encoding is advisory, never an approximation of reasons.
+    return best if best_size < 15 + entries_size(reasons) else full
 
 
 def expand_queue_reasons(event, snapshots):
@@ -80,6 +98,13 @@ def expand_queue_reasons(event, snapshots):
     key = event.get('invocation')
     if 'reasons' in event:
         snapshots[key] = dict(event['reasons'])
+    elif 'reason_rebase' in event and key in snapshots:
+        change = event['reason_rebase']
+        removed=set(change['removed'])
+        reasons = dict.fromkeys((job for job in snapshots[key] if job not in removed),change['default'])
+        reasons.update(dict.fromkeys(change['added'],change['default']))
+        reasons.update(change['exceptions'])
+        snapshots[key] = reasons
     elif 'reason_updates' in event and key in snapshots:
         previous = snapshots[key].copy()
         for job in event.get('reason_removed', ()):

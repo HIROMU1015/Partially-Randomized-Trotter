@@ -4,6 +4,7 @@ from fractions import Fraction
 import io,json,os,pathlib,shutil,sys,tempfile,threading,time,unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+import pytest
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/'src'),str(ROOT/'scripts'),str(ROOT/'tests')]
 from trottertracks import rpe_method_optimizer as O,rpe_optimizer_concurrent as Q,pr_candidate_completion as C
@@ -306,3 +307,71 @@ def test_exact_replay_active_uses_only_explicit_owned_attempt():
     assert E.WidthDriver.exact_replay_active(ex)
     rows['new']['state']='ACCEPTED'
     assert not E.WidthDriver.exact_replay_active(ex)
+
+
+def test_normal_owned_wait_ignores_unrelated_reservation_and_host_offer(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore
+    driver=E.WidthDriver.__new__(E.WidthDriver);driver.run=tmp_path;driver.state={'cycle':1}
+    driver.save=lambda:None;driver.log=lambda **kw:None
+    store=JobStore(tmp_path/'distributed/QUEUE.sqlite3')
+    request={'route':{'kind':'artificial'}}
+    assert store.reserve('PR_DF','owned',request,5,True)
+    row,=store.claim('worker',1)
+    ex=SimpleNamespace(store=store,hosts={'worker':{'capacity':1,'slots':0}},state=SimpleNamespace(failure=None))
+    driver.waiting_executor=ex
+    assert driver.known_recovery_owner(ex)
+    driver.waiting_revision=driver.recovery_revision(ex)
+    driver.waiting_owned_revision=driver.recovery_revision(ex,owner_only=True)
+    assert store.reserve('FULL_PF','unrelated',request,5,True)
+    ex.hosts['worker']['slots']=1
+    calls=[]
+    def receive(_):
+        calls.append('waited')
+        store.update('worker','owned',row['attempt_id'],'UNKNOWN',{'reason':'fixture receipt'})
+    with patch.object(E.time,'sleep',side_effect=receive):
+        driver.wait_for_recovery(['OWNED_ATTEMPT'],15)
+    assert calls==['waited']
+    # A mixed host/input hold still wakes immediately for host changes.
+    driver.waiting_revision=driver.recovery_revision(ex)
+    driver.waiting_owned_revision=driver.recovery_revision(ex,owner_only=True)
+    ex.hosts['worker']['slots']=0
+    with patch.object(E.time,'sleep',side_effect=AssertionError('host input recovery must wake')):
+        driver.wait_for_recovery(['OWNED_ATTEMPT','ELIGIBLE_HOST'],15)
+
+
+@pytest.mark.parametrize('boundary',['step','budget','final_cycle'])
+def test_exact_replay_mixed_method_slice_continues_then_respects_boundary(tmp_path,boundary):
+    from unittest.mock import Mock
+    driver=E.WidthDriver.__new__(E.WidthDriver);driver.run=tmp_path
+    driver.state={'cycle':0,'families':{},'points':[]}
+    # A third cycle is available for the step/budget fixtures, but their
+    # explicit limits must win after the fixed replay receipt is collected.
+    driver.a=SimpleNamespace(max_cycles=2 if boundary=='final_cycle' else 3,plan_only=False)
+    driver.spec={'science_approved':True};driver.work_conserving_search=True;driver.rule_stop=True
+    if boundary=='budget':driver.spec['max_new_q3_per_method']={'PR_DF':1,'FULL_PF':1}
+    driver.log=Mock();driver.save=Mock();driver.bootstrap_families=Mock()
+    driver.plan=lambda:([],{});driver.complete_points=Mock()
+    hold={'replay_exact':True,'job_id':'fixed'};row={'state':'RUNNING'}
+    ex=SimpleNamespace(prior_q3_holds=[hold],store=SimpleNamespace(row=lambda _:row),
+                       state=SimpleNamespace(failure=None),_user_stop_requested=lambda:False)
+    def replay(*,wait):
+        assert wait is False
+        if row['state']=='ACCEPTED':ex.prior_q3_holds.clear()
+    ex.replay_prior_q3=Mock(side_effect=replay);driver.waiting_executor=ex
+    events=[]
+    def batch():
+        events.append(('batch',driver.state['cycle']))
+        assert driver.state['cycle'] in (1,2)
+        final=driver.state['cycle']==2
+        if final and boundary=='budget':driver.state['q3_launched']={'PR_DF':1,'FULL_PF':1}
+        return {'PR_DF':{'stop_reason':'IN_PROGRESS','new_calls':0,'prior_q3_holds':[hold]},
+                'FULL_PF':{'stop_reason':'STEP_LIMIT' if final and boundary=='step' else 'WORK_SLICE_YIELDED','new_calls':0}}
+    driver.batch=batch;driver.recovery_revision=lambda *a,**k:'fixed'
+    def wait(reasons,seconds):
+        assert reasons==['OWNED_ATTEMPT'] and driver.state['cycle']==2
+        events.append(('wait',driver.state['cycle']));row['state']='ACCEPTED'
+    driver.wait_for_recovery=wait
+    driver.loop()
+    assert events==[('batch',1),('batch',2),('wait',2)]
+    assert driver.state['cycle']==2 and row['state']=='ACCEPTED' and not ex.prior_q3_holds
+    assert driver.state['stop']['reason'] in ('SCOPE_HELD_Q3','EXPLICIT_STEP_LIMIT')

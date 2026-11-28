@@ -456,3 +456,26 @@ def test_new_compact_checkpoint_schema_is_explicit_and_old_format_readable(tmp_p
     assert hydrate_family_metadata(new,tmp_path)==hydrate_family_metadata(old,tmp_path)==state
     new.pop('family_metadata_storage')
     with pytest.raises(ValueError,match='V2 family metadata layout'):hydrate_family_metadata(new,tmp_path)
+
+
+def test_repeated_preparation_failure_refreshes_timer_without_rewriting_request(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore
+    from trottertracks.rpe_preparation_artifacts import read_preparation_readiness
+    ex=C.DistributedExecutor.__new__(C.DistributedExecutor);ex.state=SimpleNamespace(cv=threading.Condition())
+    ex.store=JobStore(tmp_path/'QUEUE.sqlite3');ex.hosts={'worker':{'poll_started':1}}
+    ex._preparation_probe_targets=lambda:['worker'];ex._user_stop_requested=lambda:False
+    ex._preparation_probe_hold=lambda _:None;ex.preparation_holds={};ex.log=Mock()
+    record={'request':{'preparation':{'stage':'fixture','payload':'x'*50000}},'failures':{},
+            'decision':{'eligible_host_ids':[],'host_fingerprints':{},'execution_profiles':{},'reasons':[]}}
+    ex.preparation_pending={'job':record}
+    with patch.object(ex.store,'save_preparation_readiness',wraps=ex.store.save_preparation_readiness) as save:
+        ex._refresh_pending_preparation('worker',{'job':(record,None,'same error')},poll_started=1)
+        assert save.call_count==1
+        before=read_preparation_readiness(tmp_path)['job']
+        record['failure_epochs']['worker']-=61
+        ex._refresh_pending_preparation('worker',{'job':(record,None,'same error')},poll_started=1)
+        assert save.call_count==1 and record['failure_epochs']['worker']>=before['failure_epochs']['worker']
+        assert read_preparation_readiness(tmp_path)['job']==before
+        ex._refresh_pending_preparation('worker',{'job':(record,None,'changed error')},poll_started=1)
+        assert save.call_count==2
+        assert read_preparation_readiness(tmp_path)['job']['failures']=={'worker':'changed error'}

@@ -138,15 +138,20 @@ def open_diagnostic(path):
 
 def queue_wait_signature(payload):
     """Resource byte counters are telemetry, not changes in eligibility."""
-    stable = deepcopy(payload)
+    # Only the host telemetry is edited; copying the full reasons map would
+    # duplicate every queued job on every observation.
+    stable = dict(payload)
+    if 'hosts' in stable:
+        stable['hosts']={name:dict(host) for name,host in stable['hosts'].items()}
     for host in stable.get('hosts', {}).values():
         # CPU-supply estimates fluctuate on each poll. Preserve them in
         # the timed snapshot (at most 30 s apart), not the change signature.
         host.pop('cpu_supply',None)
-        storage = host.get('storage') or {}
-        storage.pop('measurement_seconds',None)
-        for field in ('used_bytes', 'filesystem_free_bytes'):
-            storage.pop(field, None)
+        if host.get('storage'):
+            storage=host['storage']=dict(host['storage'])
+            storage.pop('measurement_seconds',None)
+            for field in ('used_bytes', 'filesystem_free_bytes'):
+                storage.pop(field, None)
     return json.dumps(stable, sort_keys=True)
 
 
@@ -3739,11 +3744,14 @@ class DistributedExecutor(ConcurrentExecutor):
                     changed=failures.get(host)!=failure;failures[host]=failure
                     epochs = record.setdefault('failure_epochs', {})
                     if changed or host not in epochs or time.time() - epochs[host] >= 60:
+                        # The retry interval is process-local telemetry; Resume
+                        # already resets it for unstarted work. Persist actual
+                        # failures/decisions, not the same large request each minute.
                         epochs[host] = time.time()
-                        modified.add(job_id)
                     if host in decision['eligible_host_ids']:
                         decision['eligible_host_ids'].remove(host);decision['host_fingerprints'].pop(host,None);decision['execution_profiles'].pop(host,None);changed=True
                     decision['reasons']=['NO_MATCHING_PREPARATION_STAGE_HOST']if not decision['eligible_host_ids']else[]
+                    changed = changed or decision != record['decision']
                     record['decision']=decision
                     if changed:
                         modified.add(job_id)
