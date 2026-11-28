@@ -570,7 +570,9 @@ def local_result_manifest(attempt):
 
 
 class Worker:
-    def __init__(self, profile, controller, *, poll_seconds=1., transport=None, metadata_fast=False):
+    def __init__(self, profile, controller, *, poll_seconds=1., transport=None, metadata_fast=False, mailbox_attempt=None):
+        if mailbox_attempt is not None:
+            mailbox_attempt=tuple(safe_id(part) for part in mailbox_attempt)
         self.profile = dict(profile)
         self.root = Path(profile['root']).resolve()
         self.work = Path(profile['work_dir']).resolve(); self.work.mkdir(parents=True, exist_ok=True)
@@ -603,8 +605,8 @@ class Worker:
         except BlockingIOError:
             self.lock.close(); raise ValueError('Another polling worker owns this work_dir')
         self._metadata_fast=metadata_fast
-        self._terminal_profile_key=digest(self.profile) if metadata_fast else None
         self._indexed_spool=profile.get('mailbox_indexed_spool') is True
+        self._terminal_profile_key=digest(self.profile) if metadata_fast and not self._indexed_spool else None
         self._indexed_active=set()
         index_path=self.work/'MAILBOX_ACTIVE_V1.json'
         if index_path.exists() and not self._indexed_spool:
@@ -613,12 +615,18 @@ class Worker:
             try:self._open_indexed_spool(index_path)
             except BaseException:
                 self.lock.close();raise
-        saved_index=self._read_terminal_index() if metadata_fast and not self._indexed_spool else {}
-        paths=(sorted((self.work/name/'ASSIGNMENT.json' for name in self._indexed_active))
-               if self._indexed_spool and metadata_fast else sorted(self.work.glob('*/*/ASSIGNMENT.json')))
+        if mailbox_attempt is not None:
+            # An ACK reconciles just one explicit owner. Keep the same spool
+            # lock and indexed-spool recovery, but do not load unrelated jobs.
+            saved_index={}
+            paths=[self.work.joinpath(*mailbox_attempt)/'ASSIGNMENT.json']
+        else:
+            saved_index=self._read_terminal_index() if metadata_fast and not self._indexed_spool else {}
+            paths=(sorted((self.work/name/'ASSIGNMENT.json' for name in self._indexed_active))
+                   if self._indexed_spool and metadata_fast else sorted(self.work.glob('*/*/ASSIGNMENT.json')))
         for path in paths:
             if not path.is_file():continue # index publication precedes assignment publication
-            if self._indexed_spool and str(path.parent.relative_to(self.work)) not in self._indexed_active and metadata_fast:
+            if mailbox_attempt is None and self._indexed_spool and str(path.parent.relative_to(self.work)) not in self._indexed_active and metadata_fast:
                 continue
             entry=saved_index.get(str(path.parent.relative_to(self.work)))
             if entry and entry.get('identity')==self._terminal_identity(path.parent):
@@ -626,7 +634,9 @@ class Worker:
                 continue
             assignment = read(path)
             if assignment.get('host_id', self.host_id) != self.host_id:
-                raise ValueError('Spool belongs to another host ID')
+                self.lock.close();raise ValueError('Spool belongs to another host ID')
+            if mailbox_attempt is not None and (assignment['job_id'],assignment['attempt_id'])!=mailbox_attempt:
+                self.lock.close();raise ValueError('Mailbox completion owner differs')
             self.records[path.parent] = assignment
         if controller!='http://127.0.0.1:1':  # one-shot mailbox is not a daemon start
             event(self.profile, 'WORKER_START', source_sha=self.source_sha, slots=self.slots)
@@ -1470,7 +1480,7 @@ def _mailbox_submit(worker, payload, *, offer=None):
 def mailbox_submit_batch(profile, assignments):
     """Share the one spool owner and its loaded records across submissions."""
     replies = []
-    worker=Worker(profile,'http://127.0.0.1:1',metadata_fast=profile.get('mailbox_indexed_spool') is True)
+    worker=Worker(profile,'http://127.0.0.1:1',metadata_fast=True)
     try:
         offer = worker._resource_offer()
         for assignment in assignments:
@@ -1542,7 +1552,10 @@ def mailbox(profile, action, payload=None):
         if Preparation.is_preparation(assignment):
             result['artifact_manifest'] = read(attempt/'OUTCOME.json').get('artifacts', {})
         return result
-    worker=Worker(profile,'http://127.0.0.1:1',metadata_fast=(action=='resources' or (action=='status' and payload.get('metadata_only') is True) or (profile.get('mailbox_indexed_spool') is True and action in ('submit','ack'))))
+    target=(payload['job_id'],payload['attempt_id']) if action=='ack' else None
+    worker=Worker(profile,'http://127.0.0.1:1',
+        metadata_fast=(action in ('resources','submit') or (action=='status' and payload.get('metadata_only') is True)),
+        mailbox_attempt=target)
     worker._mailbox_cached_storage = payload.get('cached_storage') is True and action in ('status','resources')
     try:
         if action == 'resources':
@@ -1553,12 +1566,7 @@ def mailbox(profile, action, payload=None):
             return _mailbox_submit(worker, payload)
         if action == 'ack':
             attempt = worker.work / safe_id(payload['job_id']) / safe_id(payload['attempt_id'])
-            if attempt not in worker.records:
-                if not getattr(worker,'_indexed_spool',False) or not (attempt/'ASSIGNMENT.json').is_file():raise ValueError('Unknown completion attempt')
-                saved=read(attempt/'ASSIGNMENT.json')
-                if (saved.get('job_id'),saved.get('attempt_id'),saved.get('host_id',worker.host_id))!=(payload['job_id'],payload['attempt_id'],worker.host_id):
-                    raise ValueError('Indexed completion owner differs')
-                worker.records[attempt]=saved
+            if attempt not in worker.records:raise ValueError('Unknown completion attempt')
             state = worker._reconcile(attempt, worker.records[attempt])
             if state['state'] not in ('COMPLETED_PENDING_TRANSFER', 'TRANSFERRED'):
                 raise ValueError('Attempt is not complete')

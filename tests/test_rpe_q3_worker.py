@@ -1056,3 +1056,46 @@ def test_selected_attempt_preserves_host_wide_prefix_budget(tmp_path):
         assert set(W.Storage.prefix_caches(selected))=={profile['prefix_cache_directory'],routed['prefix_cache_directory']}
         assert W.validate_assignment(selected,assignment)['execution_profile']['prefix_cache_max_bytes']==7*2**30//2
     finally:worker.close()
+
+
+def test_legacy_mailbox_ack_reads_only_requested_attempt(tmp_path,monkeypatch):
+    import pytest
+    profile,assignment=fixture(str(tmp_path));root=Path(profile['work_dir'])
+    target=root/assignment['job_id']/assignment['attempt_id'];target.mkdir(parents=True)
+    W.atomic(target/'ASSIGNMENT.json',assignment)
+    W.save_state(target,'COMPLETED_PENDING_TRANSFER')
+    for i in range(50):
+        other=root/f'history-{i}'/'attempt';other.mkdir(parents=True)
+        W.atomic(other/'ASSIGNMENT.json',dict(assignment,job_id=f'history-{i}',attempt_id='attempt'))
+        W.save_state(other,'TRANSFERRED')
+    glob=Path.glob;read=W.read;reads=[]
+    def no_scan(path,pattern):
+        assert pattern!='*/*/ASSIGNMENT.json'
+        return glob(path,pattern)
+    def only_target(path):
+        if Path(path).name=='ASSIGNMENT.json':
+            reads.append(Path(path));assert Path(path)==target/'ASSIGNMENT.json'
+        return read(path)
+    monkeypatch.setattr(Path,'glob',no_scan);monkeypatch.setattr(W,'read',only_target)
+    monkeypatch.setattr(W.Worker,'_read_terminal_index',lambda *_:pytest.fail('ACK read terminal index'))
+    ack={'job_id':assignment['job_id'],'attempt_id':assignment['attempt_id']}
+    assert W.mailbox(profile,'ack',ack)=={'ok':True,'duplicate':False}
+    assert W.mailbox(profile,'ack',ack)=={'ok':True,'duplicate':True}
+    assert reads==[target/'ASSIGNMENT.json']*2
+    W.atomic(target/'ASSIGNMENT.json',dict(assignment,attempt_id='other'))
+    with pytest.raises(ValueError,match='completion owner differs'):W.mailbox(profile,'ack',ack)
+
+
+def test_legacy_submit_batch_uses_existing_terminal_metadata(tmp_path,monkeypatch):
+    profile,assignment=fixture(str(tmp_path))
+    target=Path(profile['work_dir'])/assignment['job_id']/assignment['attempt_id'];target.mkdir(parents=True)
+    W.atomic(target/'ASSIGNMENT.json',assignment);W.save_state(target,'TRANSFERRED')
+    first=W.Worker(profile,'http://unused',metadata_fast=True)
+    try:first._resource_offer()
+    finally:first.close()
+    read=W.read
+    def no_history(path):
+        assert Path(path)!=target/'ASSIGNMENT.json'
+        return read(path)
+    monkeypatch.setattr(W,'read',no_history)
+    assert W.mailbox_submit_batch(profile,[])==[]

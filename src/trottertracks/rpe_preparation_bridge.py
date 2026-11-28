@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+from weakref import WeakValueDictionary
 import runpy
 
 from .rpe_preparation_artifacts import artifact_path, df_calibration_receipt
@@ -490,7 +491,8 @@ class DistributedPreparationBridge:
         self.lock=threading.RLock()
         self.bundle_hashes = {}
         self.saved_bundle_hashes = None
-        self.bundle_locks = {}
+        # A recipe lock is needed only while a caller holds or awaits it.
+        self.bundle_locks = WeakValueDictionary()
         self.shared_bundle_heads = {}
         self.compact_bindings = {}
         self.stage_return_locks={}
@@ -1885,12 +1887,19 @@ class DistributedPreparationBridge:
         locators = sorted({(row['commit'], row['path']) for row in input_hashes})
         key = (str(Path(root).resolve()),ref, tuple(prerequisites), tuple(locators), tuple(workspace_objects))
         if direct_header:key=(*key,'direct_header')
+        cache=self.executor.artifact_cache
         with self.lock:
-            lock=self.bundle_locks.setdefault(key,threading.Lock())
+            sha=self.bundle_hashes.get(key)
+        if sha and cache.path(sha).is_file():
+            return dict(sha256=sha,ref=ref,checkout_input_head=checkout)
+        with self.lock:
+            lock=self.bundle_locks.get(key)
+            if lock is None:
+                lock=threading.Lock()
+                self.bundle_locks[key]=lock
         with lock:
             with self.lock:
                 sha = self.bundle_hashes.get(key)
-            cache=self.executor.artifact_cache
             if not sha or not cache.path(sha).is_file():
                 # The ref is an immutable synthetic tip, but bind its actual
                 # Git identity too. Never reuse a packing recipe for new input.

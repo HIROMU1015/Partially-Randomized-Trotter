@@ -1225,3 +1225,27 @@ def test_stable_bundles_share_divergent_and_merged_history(tmp_path, monkeypatch
         controller_cache.path(sha).unlink()
     for locators, bundles, _ in seen:
         assert generate(locators) == bundles
+
+
+def test_bundle_recipe_lock_lives_only_during_build_and_cache_hit(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    cache=ArtifactCache(tmp_path/'cache')
+    bridge=B.DistributedPreparationBridge(SimpleNamespace(artifact_cache=cache,run_dir=tmp_path/'run'),tmp_path,{})
+    started=threading.Event();resume=threading.Event();calls=[]
+    def build(root,ref,prerequisites,locators,path,workspace_objects,**kwargs):
+        calls.append(ref);started.set();assert resume.wait(5)
+        path.write_bytes(b'fixed synthetic bundle')
+    def pack():return bridge._pack_bundle(tmp_path,'refs/heads/fixed',[],[],False)
+    with patch.object(B,'build_preparation_git_bundle',side_effect=build),ThreadPoolExecutor(max_workers=2) as pool:
+        one=pool.submit(pack)
+        try:
+            assert started.wait(5)
+            two=pool.submit(pack)
+            assert len(bridge.bundle_locks)==1
+        finally:resume.set()
+        first=one.result(timeout=5);assert two.result(timeout=5)==first
+        assert calls==['refs/heads/fixed'] and not bridge.bundle_locks
+        with patch.object(B.threading,'Lock',side_effect=AssertionError('warm bundle needs no lock')):
+            assert pack()==first
+    assert not bridge.bundle_locks

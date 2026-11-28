@@ -126,3 +126,10 @@
 - T30: heartbeatが異なる場合、同じ差異を見つけるための全state比較を先に行わない。30秒間隔のtelemetry保存、その他の実状態の即時保存、従来のcompact profile/state journal・旧形式の読取りは維持する。全体dirty管理の追加は行わない。人工fixtureでheartbeat後の比較省略、profile変更の即時保存、30秒経過後のheartbeat保存を確認。
 - 人工回帰（Q3 store、H-chain Q3 route、history、optimizer concurrent、continuous flow、preparation completion bridge/transport、H-chain leaf reuse/normal entry、failure continuity）257件・13 subtests合格。科学計算・PBS・外部サーバー接続なし。登録稼働版 `romutail-pbs-independent-f37e1ebd0963`、固定SOURCE・実データは未変更。別作業のホスト限定保守更新 `75a4a5d97d` との変更ファイル重複なし。
 - 追加のPBS人工管理/managed gateway/pilot回帰113件・3 subtests合格。実scheduler・SSH・科学workerは使用していない。
+
+### T65・T69の追加簡素化（mailbox回収・bundle cache）
+
+- 基点 `e1cd532439`。T65: mailbox ACKは同じ `WORKER.lock` 内で指定されたjob/attemptのASSIGNMENTとSTATEのみを読む。旧spoolの全履歴globと `TERMINAL_METADATA.jsonl` 読込みを行わない。既存indexed spoolではindexの復旧・終端集計は維持し、他のactive assignmentは読まない。対象のhost/job/attempt照合、完了状態、重複ACK、既存原本・回収条件を維持。単件・batch submitでも既存終端indexを再利用し、変更されたidentityは既存の正本読取りに戻す。full statusとnative daemonの全履歴互換は保持。
+- 人工旧spool 1,500件（assignmentに4 KiBの人工payload、すべてTRANSFERRED）で、5回のduplicate ACKの中央値は45.199→2.856 ms（93.7%減）。人工50件で全履歴glob、他assignment、終端indexにアクセスしないこと、初回ACKと重複ACK、owner不一致拒否を確認。実ネットワークの時間を含まない。旧spoolのmetadata-only status自体は互換性のため従来のidentity確認を残す。
+- T69: bundle recipeのlockを使用中・待機中だけ保持し、出来上がったbundleのprocess内cache hit時はlockの取得・生成を不要とした。同一recipeを2threadが並行要求してもpack生成は1回、完了後のrecipe lockは0件。CAS欠損後の再生成・永続index・固定Git locator照合は既存の経路を維持する。`cold_class_drain_seconds` と `q3_resource_compatible_sources` は資源判定で実際に使われ既定も文書化済みなので撤去しない。複数runのCAS共有・旧固定形式の互換性を損なう一律のcache削除はしない。
+- 人工回帰8ファイル（Q3 worker/relay、preparation completion bridge/transport/workload、H-chain Q3/preparation route、continuous flow）最終219件・17 subtests合格。初回は人工relay CLI stop試験の一時directory削除時にENOTEMPTYが1件発生（本体のassertionは成功）、単独再試験および全回帰再実行で解消。既存実装に変更を加える必要はないと判断した。科学計算・実PBS・外部サーバー接続なし。登録稼働版 `romutail-pbs-independent-f37e1ebd0963`、固定SOURCE・実データは未変更。
