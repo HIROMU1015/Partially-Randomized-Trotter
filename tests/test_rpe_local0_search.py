@@ -873,6 +873,32 @@ class Tests(unittest.TestCase):
         self.assertNotIn('local_worker', pinned)
         self.assertNotIn('relay', pinned)
 
+    def test_non_pbs_scope_can_partition_h4_onto_an_explicit_host(self):
+        path = pathlib.Path(self.config['round'])
+        spec = load(path)
+        distributed = spec.setdefault('executor', {}).setdefault('distributed', {})
+        distributed.update(local_worker={'host_id':'local','slots':1},
+            relay={'workers':[{'host_id':'local0-wsl'},{'host_id':'server1'}]},
+            required_hosts=['local'],preparation_profiles={'local':{},'local0-wsl':{},'server1':{},'pbs-0':{}},
+            preparation_provider_hosts={'PF_COMPILE':['local','local0-wsl','pbs-0']},
+            pbs={'workers':[{'host_id':'pbs-0'}]})
+        write(path,spec)
+        gateway=Gateway(self.config)
+        value=request(4,6)
+        value['scope']['execution_hosts']=['local0-wsl']
+        preview=gateway.handle(dict(value,action='preview'))
+        gateway.handle(dict(value,action='prepare'))
+        run=self.home/'state'/'runs'/preview['run_id']
+        pinned=load(run/'ROUND.requested.json')['executor']['distributed']
+        self.assertEqual(pinned['execution_hosts'],['local0-wsl'])
+        self.assertEqual(pinned['required_hosts'],[])
+        self.assertEqual(pinned['preparation_provider_hosts'],{'PF_COMPILE':['local0-wsl']})
+        self.assertEqual(pinned['preparation_profiles'],{'local0-wsl':{}})
+        self.assertEqual([w['host_id'] for w in pinned['relay']['workers']],['local0-wsl'])
+        self.assertTrue(pinned['exclusive_non_pbs_hosts'])
+        self.assertNotIn('local_worker',pinned)
+        self.assertNotIn('pbs',pinned)
+
     def test_shared_pbs_walltime_is_displayed_and_pinned_at_prepare(self):
         common = pathlib.Path(self.config['round'])
         round_spec = load(common)

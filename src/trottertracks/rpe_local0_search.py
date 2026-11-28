@@ -227,21 +227,26 @@ def resolve(config, request):
     if 'execution_hosts' in scope:
         hosts = scope['execution_hosts']
         distributed = executor.get('distributed') or {}
+        from .rpe_run_hosts import non_pbs_hosts, select_non_pbs_hosts
         workers = (distributed.get('pbs') or {}).get('workers', [])
         configured = {worker['host_id'] for worker in workers}
-        if (not isinstance(hosts, list) or not hosts or
-                any(not isinstance(host, str) or host not in configured for host in hosts)):
-            raise RequestError('scope.execution_hosts', 'choose a nonempty list of fixed PBS host IDs')
-        hosts = sorted(set(hosts))
-        distributed['execution_hosts'] = hosts
-        distributed['pbs']['workers'] = [worker for worker in workers if worker['host_id'] in hosts]
-        for name in ('local_worker', 'relay'):
-            distributed.pop(name, None)
-        distributed['required_hosts'] = [host for host in distributed.get('required_hosts', []) if host in hosts]
-        distributed['preparation_profiles'] = {
-            host: profile for host, profile in (distributed.get('preparation_profiles') or {}).items()
-            if host in hosts
-        }
+        if isinstance(hosts, list) and hosts and all(isinstance(host, str) and host in non_pbs_hosts(distributed) for host in hosts):
+            try: hosts = select_non_pbs_hosts(distributed, hosts)
+            except ValueError as error: raise RequestError('scope.execution_hosts', str(error)) from error
+        else:
+            if (not isinstance(hosts, list) or not hosts or
+                    any(not isinstance(host, str) or host not in configured for host in hosts)):
+                raise RequestError('scope.execution_hosts', 'choose configured non-PBS workers or fixed PBS host IDs, not a mixture')
+            hosts = sorted(set(hosts))
+            distributed['execution_hosts'] = hosts
+            distributed['pbs']['workers'] = [worker for worker in workers if worker['host_id'] in hosts]
+            for name in ('local_worker', 'relay'):
+                distributed.pop(name, None)
+            distributed['required_hosts'] = [host for host in distributed.get('required_hosts', []) if host in hosts]
+            distributed['preparation_profiles'] = {
+                host: profile for host, profile in (distributed.get('preparation_profiles') or {}).items()
+                if host in hosts
+            }
         canonical['execution_hosts'] = hosts
     fragment_count = problem['problem']['hamiltonian_data']['expected']['fragment_count']
     for method, values in scope.get('per_method', {}).items():
@@ -1059,6 +1064,13 @@ class Gateway:
             report['saved_layout_recovery'] = saved_layout
         write(run/'DUPLICATE_PREFLIGHT.json', report)
         if report.get('status') != 'PASS': raise RequestError('preflight', '§10.5 evidence is incomplete/conflicting; see DUPLICATE_PREFLIGHT.json')
+        from .rpe_run_hosts import conflicting_hosts
+        try:
+            conflicts = conflicting_hosts(self.state, run, spec.get('executor', {}).get('distributed') or {})
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            raise RequestError('execution_hosts', 'Could not confirm active host ownership: ' + str(error)) from error
+        if conflicts:
+            raise RequestError('execution_hosts', 'Active peer host ownership: ' + json.dumps(conflicts, ensure_ascii=False))
         immutable(run/'ROUND.json', spec)
         if recovered_stop:
             immutable(run/'stop-history'/(recovery_kind+'-'+recovery_invocation+'.json'), recovered_stop)

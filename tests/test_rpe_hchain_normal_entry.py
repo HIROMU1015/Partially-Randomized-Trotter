@@ -522,6 +522,96 @@ def test_dispatch_priorities_use_saved_cost_only_after_small_compile():
     assert order("price", large, (0,1)) < order("price", huge, (0,1))
 
 
+def test_distinct_molecules_can_start_independently_and_shared_host_waits(tmp_path, monkeypatch):
+    import json, sqlite3
+    plan, h8 = fixed_scope(tmp_path)
+    h8['pbs_nodes'] = 0
+    h6plan = dict(plan, scope=dict(plan['scope'], system='H6'), binding=dict(plan['binding'], system='H6'))
+    h6path = tmp_path/'H6.json'
+    central.write(h6path, h6plan)
+    h6 = dict(h8, plan=dict(path=str(h6path), sha256=hashlib.sha256(h6path.read_bytes()).hexdigest()))
+    state = tmp_path/'central'
+    config = dict(hchain_profiles={}, state_directory=str(state), code_root=str(ROOT),
+                  code_source='fixed', computation_source='fixed', python=sys.executable)
+    for system, opts in [('H6',h6), ('H8',h8)]:
+        path = tmp_path/(system+'-template.json')
+        local = dict(host_id='local',slots=1,work_dir=str(tmp_path/system/'local'))
+        remote = dict(host_id='local0-wsl',slots=1,work_dir='/fixture/'+system)
+        d = dict(local_worker=local, port=0, relay={'workers':[{'host_id':'local0-wsl','transport':'ssh-wsl'}]},
+                 preparation_profiles={'local':local,'local0-wsl':remote})
+        central.write(path,dict(max_new_q3_per_method={'FULL_PF':0},executor=dict(scheduler='concurrent',distributed=d)))
+        config['hchain_profiles'][system] = dict(hchain=opts,entry='method',round=str(path))
+    monkeypatch.setattr(central,'fixed_implementation',lambda *_:{'source':'fixed'})
+    monkeypatch.setattr(scope,'provider_root',lambda *_:ROOT)
+    launched=[]
+    def launch(run, *_):
+        launched.append(run)
+        central.write(run/'LAUNCH.json', dict(invocation_id=run.name, pid=0))
+    gateway=central.Gateway(config, preflight=lambda *_:dict(status='PASS'), launch=launch)
+    def start(system, hosts):
+        return gateway.handle(dict(action='start',instruction='Artificial only',scope=dict(system=system,execution_hosts=hosts)))
+    a=start('H8',['local'])
+    first=Path(a['run_directory'])
+    with pytest.raises(central.RequestError,match='HOST_NOT_DRAINED'):
+        start('H6',['local'])
+    b=start('H6',['local0-wsl'])
+    assert a['run_id']!=b['run_id'] and len(launched)==2
+    # Target changes do not alter the first run's fixed scope or ownership.
+    assert central.load(first/'ROUND.requested.json')['executor']['distributed']['execution_hosts']==['local']
+    assert central.load(first/'LAUNCH.json')['invocation_id']==first.name
+    # An active peer can release a host only when explicitly paused and drained.
+    central.write(first/'HOST_ADMISSION.json',{'hosts':{'local':{'accepting':False}}})
+    db=first/'distributed/QUEUE.sqlite3'; db.parent.mkdir(exist_ok=True)
+    with sqlite3.connect(db) as c:
+        c.execute('CREATE TABLE jobs (host_id TEXT, state TEXT, detail TEXT)')
+        c.execute('INSERT INTO jobs VALUES (?,?,?)',('local','RUNNING','{}'))
+    with pytest.raises(central.RequestError,match='HOST_NOT_DRAINED'):
+        start('H6',['local'])
+    with sqlite3.connect(db) as c:
+        c.execute('UPDATE jobs SET state=?,detail=?',('UNKNOWN',json.dumps({'resource_released':True})))
+    # This is an operational host-partition check, not a new launch of the same H6 evaluation.
+    from trottertracks.rpe_run_hosts import conflicting_hosts
+    d={'local_worker':{'host_id':'local','slots':1,'work_dir':str(tmp_path/'H6'/'local')},'exclusive_non_pbs_hosts':True}
+    assert conflicting_hosts(state,Path(b['run_directory']),d)==[]
+    d['local_worker']['work_dir']=str(tmp_path/'H8'/'local')
+    assert conflicting_hosts(state,Path(b['run_directory']),d)[0]['reason']=='SHARED_WORK_DIR'
+
+
+def test_staged_parallel_profiles_use_distinct_remote_paths_and_ephemeral_ports(tmp_path):
+    from prepare_rpe_parallel_host_profiles import prepare
+    for system in ('H6','H8'):
+        local={'host_id':'local','slots':1,'work_dir':'/local/spool'}
+        remote={'host_id':'local0-wsl','slots':1,'work_dir':'/remote/spool'}
+        spec={'executor':{'distributed':{'port':8763,'local_worker':local,'preparation_profiles':{'local':local,'local0-wsl':remote},
+              'relay':{'workers':[{'host_id':'local0-wsl','profile':'/remote/PROFILE.json'}]}}}}
+        target=tmp_path/system
+        places=prepare(spec,system,target)
+        d=central.load(target/'ROUND.json')['executor']['distributed']
+        assert d['port']==0 and d['local_worker']['work_dir']=='/local/molecules/'+system+'/spool'
+        assert d['preparation_profiles']['local0-wsl']['work_dir']=='/remote/molecules/'+system+'/spool'
+        assert places['local0-wsl']['destination']=='/remote/PROFILE.parallel-'+system+'.json'
+        assert d['relay']['workers'][0]['profile']==places['local0-wsl']['destination']
+        assert central.load(target/'local0-wsl.PROFILE.json')==d['preparation_profiles']['local0-wsl']
+
+
+def test_molecule_profile_separation_preserves_shared_physical_storage_limit():
+    from trottertracks.rpe_run_hosts import isolated_profile
+    base={'work_dir':'/worker/spool','artifact_cache_directory':'/worker/artifacts',
+          'preparation_metadata_cache_directory':'/worker/metadata','storage_limit':{
+              'roots':['/old/spool','/worker/spool','/worker/artifacts','/worker/metadata'],
+              'limit_bytes':50*GIB,'sample_path':'/worker/STORAGE.json'}}
+    base['preparation_profiles']=[{'profile':dict(base)}]
+    first=isolated_profile(base,'H6'); second=isolated_profile(base,'H8')
+    assert base['work_dir']=='/worker/spool'
+    for key in ('work_dir','artifact_cache_directory','preparation_metadata_cache_directory'):
+        assert first[key]!=second[key]
+        assert first['preparation_profiles'][0]['profile'][key]==first[key]
+    assert first['storage_limit']['roots']==second['storage_limit']['roots']==['/old/spool','/worker/spool','/worker/artifacts','/worker/metadata','/worker/molecules']
+    assert first['preparation_profiles'][0]['profile']['storage_limit']==first['storage_limit']
+    assert first['storage_limit']['limit_bytes']==second['storage_limit']['limit_bytes']==50*GIB
+    assert first['storage_limit']['sample_path']!=second['storage_limit']['sample_path']
+
+
 def test_saved_approximate_cost_ranks_direct_and_shared_price_dependencies():
     from fractions import Fraction
     worker = SimpleNamespace(group_key=lambda c:c['group'], design_key=lambda d:d['group'])
@@ -563,7 +653,11 @@ def test_new_non_pbs_scope_selects_only_explicit_relay_hosts(tmp_path):
     _, spec, canonical = preview(selected)
     assert canonical['execution_hosts'] == ['local', 'local0-wsl']
     assert [w['host_id'] for w in spec['executor']['distributed']['relay']['workers']] == ['local0-wsl']
-    for invalid in (['local0-wsl'], ['local','disabled-fixture'], ['local','absent'], ['local','local']):
+    _, spec, canonical = preview(dict(selected, execution_hosts=['local0-wsl']))
+    assert canonical['execution_hosts'] == ['local0-wsl']
+    assert 'local_worker' not in spec['executor']['distributed']
+    assert [w['host_id'] for w in spec['executor']['distributed']['relay']['workers']] == ['local0-wsl']
+    for invalid in (['local','disabled-fixture'], ['local','absent'], ['local','local']):
         with pytest.raises(central.RequestError, match='Non-PBS H-chain hosts'):
             preview(dict(selected, execution_hosts=invalid))
     _, spec, canonical = preview({k:v for k,v in selected.items() if k != 'execution_hosts'})

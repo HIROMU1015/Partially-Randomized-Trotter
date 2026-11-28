@@ -40,23 +40,19 @@ def pbs_profiles(distributed, node_count):
     if type(node_count) is int and node_count == 0:
         if (distributed.get("pbs") or {}).get("workers"):
             raise ValueError("Zero PBS nodes conflicts with configured PBS workers")
+        from .rpe_run_hosts import non_pbs_hosts
         local = distributed.get("local_worker") or {}
-        if not local.get("host_id") or local.get("slots", 0) < 1:
-            raise ValueError("A local-only H-chain scope requires a local worker")
-        # Retain the legacy local-only default. A new non-PBS template may
-        # explicitly select the local worker plus already configured relays.
         selected = distributed.get("execution_hosts")
         if selected is None:
+            if not local.get("host_id") or local.get("slots", 0) < 1:
+                raise ValueError("A local-only H-chain scope requires a local worker")
             return [local["host_id"]]
-        relay = distributed.get("relay") or {}
-        workers = relay.get("workers", [])
-        available = [local["host_id"], *(worker["host_id"] for worker in workers
-                                        if worker.get("enabled", True) is not False)]
+        available = non_pbs_hosts(distributed)
         if (not isinstance(selected, list) or not selected
                 or any(not isinstance(host, str) for host in selected)
                 or len(set(selected)) != len(selected) or len(set(available)) != len(available)
-                or local["host_id"] not in selected or not set(selected) <= set(available)):
-            raise ValueError("Non-PBS H-chain hosts must select the local worker and configured enabled relays")
+                or not set(selected) <= set(available)):
+            raise ValueError("Non-PBS H-chain hosts must select configured enabled workers")
         return list(selected)
     pbs = distributed["pbs"]
     workers = pbs["workers"]
@@ -132,7 +128,7 @@ def resolve(config, requested):
 
     keys(requested, {"scope", "instruction", "action", "release", "run_id"}, "request")
     scope = requested["scope"]
-    keys(scope, {"system", "methods", "stop", "preparation_budgets"}, "scope")
+    keys(scope, {"system", "methods", "stop", "preparation_budgets", "execution_hosts"}, "scope")
     try:
         settings = deepcopy(config["hchain"])
         from .rpe_release_registry import common_worker_policy
@@ -153,20 +149,17 @@ def resolve(config, requested):
         distributed = spec["executor"]["distributed"]
         if spec["executor"].get("scheduler") != "concurrent":
             raise ValueError("A shared distributed executor is required")
+        if "execution_hosts" in scope:
+            if settings.get("pbs_nodes", 0) != 0:
+                raise ValueError("Explicit non-PBS host partitions require a non-PBS deployment")
+            distributed["execution_hosts"] = scope["execution_hosts"]
         host_ids = pbs_profiles(distributed, settings.get("pbs_nodes", 0))
         uses_pbs = bool((distributed.get("pbs") or {}).get("workers"))
+        configured_preparation = set((distributed.get('preparation_profiles') or {}).keys())
         if not uses_pbs:
+            from .rpe_run_hosts import select_non_pbs_hosts
             settings.pop("pbs_offline_search", None)
-            distributed["execution_hosts"] = host_ids
-            # The relay itself polls its configured workers even when the
-            # central queue never assigns them. Do not contact a host outside
-            # this new scope's explicit execution selection.
-            relay = distributed.get("relay")
-            if relay is not None:
-                relay["workers"] = [worker for worker in relay.get("workers", [])
-                                    if worker["host_id"] in host_ids and worker.get("enabled", True) is not False]
-                if not relay["workers"]:
-                    distributed.pop("relay")
+            select_non_pbs_hosts(distributed, host_ids)
         if uses_pbs and policy.get("pbs_preparation_resources"):
             from .rpe_pbs import apply_preparation_resources
             apply_preparation_resources(distributed, policy["pbs_preparation_resources"])
@@ -202,9 +195,11 @@ def resolve(config, requested):
         if 'HCHAIN_SCOPED' in placements:
             hosts = placements['HCHAIN_SCOPED']
             configured = distributed.get('preparation_profiles') or {}
-            if not isinstance(hosts, list) or not hosts or not set(hosts) <= configured.keys():
+            if not isinstance(hosts, list) or not hosts or not set(hosts) <= configured_preparation:
                 raise ValueError('H-chain preparation placement requires configured hosts')
-            distributed.setdefault('preparation_provider_hosts', {})['HCHAIN_SCOPED'] = list(hosts)
+            selected = [host for host in hosts if host in configured]
+            if not selected: raise ValueError('Selected hosts have no H-chain preparation placement')
+            distributed.setdefault('preparation_provider_hosts', {})['HCHAIN_SCOPED'] = selected
             applied.add('preparation_provider_hosts')
         if policy:
             settings['worker_policy_disposition'] = dict(applied=sorted(applied),
