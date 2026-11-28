@@ -483,7 +483,7 @@ def compute_storage_samples(pbs, namespace, host):
             and (row.get('observed', {}).get('worker') or {}).get('accepting') is not False]
 
 
-def cleanup(run, source, *, audit=False):
+def cleanup(run, source, *, audit=False, hosts=None):
     distributed = run/'distributed'
     conf = distributed/'relay'/'CONFIG.json'
     relay = Relay(conf) if conf.exists() else None
@@ -495,7 +495,7 @@ def cleanup(run, source, *, audit=False):
     pbs = distributed/'pbs'/'SETTINGS.json'
     report_payload = dict(source=source, report_code=REMOTE_REPORT)
     work = []
-    if local.exists():
+    if local.exists() and (hosts is None or 'local' in hosts):
         profile = read(local)
         def local_check():
             if audit:
@@ -505,7 +505,8 @@ def cleanup(run, source, *, audit=False):
     if relay is not None:
         for worker in relay.config['workers']:
             host = worker['host_id']
-            if not worker.get('enabled', True) or admission.get(host, {}).get('accepting') is False:
+            if ((hosts is not None and host not in hosts) or not worker.get('enabled', True)
+                    or admission.get(host, {}).get('accepting') is False):
                 continue
             def remote(w=worker):
                 wsl = w.get('transport') == 'ssh-wsl'
@@ -531,6 +532,8 @@ def cleanup(run, source, *, audit=False):
         namespace = Path(settings['remote_root'])
         runs = str(namespace.parent) if settings.get('namespace_by_run', True) else None
         for worker in settings['workers']:
+            if hosts is not None and worker['host_id'] not in hosts:
+                continue
             def gateway(w=worker):
                 command = [settings['gateway_python'], '-B', '-c', REMOTE_ENTRY,
                            settings['transport_root'], '']
@@ -599,7 +602,7 @@ def cleanup_stopped_local(state):
             print(json.dumps(dict(epoch=time.time(), host_id='local', storage=result)), flush=True)
 
 
-def cleanup_active_runs(state, source):
+def cleanup_active_runs(state, source, *, hosts=None):
     for run_id, entry in read(state/'RUNS.json').items():
         try:
             run = Path(entry['run_directory']).resolve()
@@ -611,20 +614,21 @@ def cleanup_active_runs(state, source):
                     fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
-                cleanup(run, source)
+                cleanup(run, source, hosts=hosts)
         except (OSError, KeyError, TypeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
             print(json.dumps(dict(event='STORAGE_RUN_DEFERRED', run_id=run_id,
                                   error_type=type(error).__name__)), flush=True)
 
 
-def watch_active_runs(state, source):
+def watch_active_runs(state, source, *, hosts=None):
     """Follow normal Start and Resume, including after the active run changes."""
     with closing((state/'STORAGE_RECLAIM.lock').open('a+b')) as lock:
         acquire_lock(lock)
         while True:
             try:
-                cleanup_active_runs(state, source)
-                cleanup_stopped_local(state)
+                cleanup_active_runs(state, source, hosts=hosts)
+                if hosts is None or 'local' in hosts:
+                    cleanup_stopped_local(state)
             except (OSError, KeyError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
                 print(json.dumps(dict(event='STORAGE_WATCH_WAIT', error_type=type(error).__name__)), flush=True)
             time.sleep(60)
@@ -637,23 +641,26 @@ def main():
     target.add_argument('--state-dir', type=Path)
     parser.add_argument('--watch', action='store_true')
     parser.add_argument('--audit-q3', action='store_true')
+    parser.add_argument('--host', action='append', dest='hosts',
+                        help='Limit cleanup to the named host; repeat for multiple hosts')
     args = parser.parse_args()
+    hosts = None if args.hosts is None else set(args.hosts)
     source = (Path(__file__).resolve().parents[1]/'src/trottertracks/rpe_worker_storage.py').read_text()
     if args.audit_q3 and (args.state_dir or args.watch):
         parser.error('--audit-q3 requires one run')
     if args.state_dir:
-        watch_active_runs(args.state_dir.resolve(strict=True), source)
+        watch_active_runs(args.state_dir.resolve(strict=True), source, hosts=hosts)
         return
     run = args.run.resolve(strict=True)
     if not (run/'CONTROLLER_CONFIG.json').is_file():
         parser.error('Expected an existing central run directory')
     if not args.watch:
-        cleanup(run, source, audit=args.audit_q3)
+        cleanup(run, source, audit=args.audit_q3, hosts=hosts)
         return
     with closing((run/'distributed'/'STORAGE_RECLAIM.lock').open('a+b')) as lock:
         acquire_lock(lock)
         while invocation_active(run):
-            cleanup(run, source)
+            cleanup(run, source, hosts=hosts)
             time.sleep(60)
 
 
