@@ -22,6 +22,28 @@ def put(path, value):
     path.write_text(json.dumps(value))
 
 
+def test_worker_reclaim_only_contacts_selected_hosts(tmp_path):
+    distributed=tmp_path/'distributed'
+    put(distributed/'LOCAL_WORKER.json',{'host_id':'local'})
+    put(distributed/'relay/CONFIG.json',{})
+    put(distributed/'pbs/SETTINGS.json',{'remote_root':'/fixture',
+        'workers':[{'host_id':'pbs-0'}]})
+    workers=[dict(host_id=host,transport='ssh-wsl' if host=='local0-wsl' else 'ssh',
+                  python='python',root='/fixture',profile='/profile')
+             for host in ('server1','local0-wsl','server2')]
+    calls=[]
+    def remote(worker,*args):
+        calls.append(worker['host_id'])
+        return (dict(used_bytes=1,limit_bytes=10,accepting_new_jobs=True,
+                     filesystem_free_bytes=100,filesystem_min_free_bytes=1),0)
+    relay=SimpleNamespace(config={'workers':workers},ssh=['ssh'],remote_command=remote)
+    with patch.object(R,'Relay',return_value=relay), patch.object(R,'wsl_running',return_value=True), \
+         patch.object(R,'local_report',side_effect=AssertionError('local cleanup was excluded')), \
+         patch.object(R.subprocess,'check_output',side_effect=AssertionError('PBS access was excluded')):
+        R.cleanup(tmp_path,'fixture',hosts={'local0-wsl'})
+    assert calls==['local0-wsl']
+
+
 class RemoteCacheProof(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
