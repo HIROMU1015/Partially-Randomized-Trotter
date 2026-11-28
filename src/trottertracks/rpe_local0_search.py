@@ -4,7 +4,7 @@ No optimizer or scientific adapter is implemented here. Saved Q3 acceptance is
 delegated to Executor.prior_records/ingest, including route and identity checks.
 """
 from collections import Counter
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 from copy import deepcopy
 from fractions import Fraction
 from pathlib import Path
@@ -916,8 +916,10 @@ class Gateway:
             authorization = load(run/'AUTHORIZATION.json')
             scope, spec = load(run/'APPLIED_SCOPE.json'), load(run/'ROUND.requested.json')
             distributed = spec.get('executor', {}).get('distributed') or {}
-            hchain_resume = (scope['entry'] == 'method' and spec.get('hchain') and not distributed.get('relay')
-                             and (distributed.get('pbs') or distributed.get('local_worker')))
+            hchain_resume = (scope['entry'] == 'method' and spec.get('hchain')
+                             and (hchain_relay_resume(scope, spec) or
+                                  (not distributed.get('relay')
+                                   and (distributed.get('pbs') or distributed.get('local_worker')))))
             if ((scope['entry'] != 'schedule' and not hchain_resume) or not distributed
                     or spec.get('science_approved') is not True
                     or authorization.get('scope_signature') != scope['signature']
@@ -938,7 +940,9 @@ class Gateway:
         state = load(run/'LAUNCH.json') if (run/'LAUNCH.json').exists() else None
         completed=load(run/'EXIT.json') if (run/'EXIT.json').exists() else {}
         detached = None
-        if state and (not state.get('invocation_id') or completed.get('invocation_id')!=state.get('invocation_id')):
+        relay_recovery = None
+        matching_exit = state and state.get('invocation_id') and completed.get('invocation_id') == state['invocation_id']
+        if state and not matching_exit:
             pid = state.get('pid')
             if pid:
                 try:
@@ -946,6 +950,18 @@ class Gateway:
                         return 'ALREADY_RUNNING'
                 except FileNotFoundError:
                     pass
+        if (request.get('action') == 'resume' and state
+                and (not matching_exit or completed.get('returncode') in HCHAIN_RELAY_INTERRUPTED_CODES)):
+            scope = load(run/'APPLIED_SCOPE.json')
+            spec = load(run/'ROUND.requested.json')
+            if hchain_relay_resume(scope, spec):
+                if digest(spec) != scope['round_requested_sha256'] or load(run/'ROUND.json') != spec:
+                    raise RequestError('run', 'saved applied settings changed')
+                relay_recovery = reconcile_hchain_relay_interruption(
+                    run, state, completed if matching_exit else None,
+                    spec['executor']['distributed'], Path(self.config['code_root']),
+                )
+        if state and not matching_exit and relay_recovery is None:
             if request.get('action') == 'resume' and self.resume_controller_kill == state.get('invocation_id'):
                 detached = reconcile_controller_detachment(run, state, self.resume_controller_kill)
             elif request.get('action') != 'resume' or not restore_pre_dispatch_launch(run, state, completed):
@@ -962,7 +978,10 @@ class Gateway:
                 ('dispatch', self.resume_dispatch_failure), ('ast', self.resume_ast_failure),
                 ('controller_kill', self.resume_controller_kill))
              if invocation), (None, None))
-        if detached is not None:
+        if relay_recovery is not None:
+            recovery_kind, recovered_stop = 'hchain_relay_interruption', relay_recovery
+            recovery_invocation = state['invocation_id']
+        elif detached is not None:
             recovery_kind, recovered_stop = 'controller_detachment', detached
         elif completed and completed.get('returncode') != 0 and not user_interrupted:
             stop_path = run/'KAPPA_STATE.json'
@@ -1295,7 +1314,7 @@ SCHEDULE_PREPARATION_MODULES = (
 )
 
 
-def local_worker_for_reattachment(run):
+def local_worker_for_reattachment(run, *, port=None):
     """Return the live worker entry bound to this run's fixed endpoint."""
     marker = run/'distributed/LOCAL_DAEMON.json'
     if not marker.is_file():
@@ -1310,8 +1329,9 @@ def local_worker_for_reattachment(run):
         return None
     if argv == [b'']:
         return None
-    distributed = load(run/'ROUND.json')['executor']['distributed']
-    port = distributed.get('port', 8763)
+    if port is None:
+        distributed = load(run/'ROUND.json')['executor']['distributed']
+        port = distributed.get('port', 8763)
     profile = (run/'distributed/LOCAL_WORKER.json').resolve()
     endpoint = load(run/'distributed/ENDPOINT.json')
     url = 'http://127.0.0.1:'+str(port)
@@ -1700,6 +1720,127 @@ def verify_reattachable_attempts(run, db):
             launched = load(marker)
             if (launched.get('host_id'), launched.get('attempt_id')) != (host, attempt):
                 raise ValueError('saved launch owner differs from the queue: '+job)
+
+
+HCHAIN_RELAY_INTERRUPTED_CODES = frozenset((-signal.SIGKILL, -signal.SIGTERM, 1))
+
+
+def hchain_relay_resume(scope, spec):
+    distributed = spec.get('executor', {}).get('distributed') or {}
+    return (scope.get('entry') == 'method' and bool(spec.get('hchain'))
+            and bool(distributed.get('relay')) and not distributed.get('pbs'))
+
+
+def reconcile_hchain_relay_interruption(run, launch, ended, distributed, code_root):
+    """Verify a non-PBS H-chain invocation before its ordinary same-run Resume."""
+    import sqlite3
+
+    from .rpe_q3_coordinator import bound_controller_relay, controller_relay_configuration, loopback_endpoint_port
+
+    def pid_is_live(owner):
+        pid = owner['pid']
+        if type(pid) is not int or pid <= 0:
+            raise ValueError('invalid recorded PID')
+        try:
+            return bool(Path('/proc', str(pid), 'cmdline').read_bytes().strip(b'\0'))
+        except FileNotFoundError:
+            return False
+
+    try:
+        run = run.resolve()
+        invocation = launch['invocation_id']
+        if not re.fullmatch(r'[0-9a-f]{32}', invocation):
+            raise ValueError('invalid interrupted invocation')
+        history = run/'invocations'/invocation
+        archived_exit = history/'EXIT.json'
+        saved_exit = load(archived_exit) if archived_exit.is_file() else None
+        if launch != load(history/'LAUNCH.json') or (ended is not None and ended != saved_exit):
+            raise ValueError('the interrupted invocation and its archived receipts differ')
+        # The supervisor writes the invocation receipt before publishing the
+        # top-level status. A crash between those writes can leave only this copy.
+        ended = saved_exit
+        if ended is not None and (ended['invocation_id'] != invocation
+                                  or ended['returncode'] not in HCHAIN_RELAY_INTERRUPTED_CODES):
+            raise ValueError('the exit is outside the supported interruption path')
+        if (run/'STOP_REQUESTED.json').exists() or (run/'SEARCH_TERMINATION.json').exists():
+            raise ValueError('STOP_OR_SEARCH_TERMINATION')
+
+        driver = load(run/'NORMAL_DRIVER.json')
+        endpoint = load(run/'distributed/ENDPOINT.json')
+        if driver['invocation_id'] != invocation or endpoint['pid'] != driver['pid']:
+            raise ValueError('the interrupted driver and endpoint differ')
+        port = loopback_endpoint_port(endpoint['url'])
+        configured_port = distributed.get('port', 8763)
+        if configured_port and port != configured_port:
+            raise ValueError('the interrupted driver endpoint differs from the fixed settings')
+        for name, owner in (('launcher', launch), ('driver', driver)):
+            if pid_is_live(owner):
+                raise BlockingIOError(name+' still has a live process')
+
+        hosts = {worker['host_id'] for worker in distributed['relay'].get('workers', [])}
+        if local := distributed.get('local_worker'):
+            hosts.add(local['host_id'])
+        if 'execution_hosts' in distributed:
+            hosts.intersection_update(distributed['execution_hosts'])
+        if not hosts:
+            raise ValueError('no fixed execution hosts')
+        relay = run/'distributed/relay'
+        relay_lock = relay/'RELAY.lock'
+        relay_pid = None
+        with ExitStack() as locks:
+            for path in (run/'FAST_DRIVER.lock', run/'distributed/pbs/MANAGER.lock'):
+                if path == run/'FAST_DRIVER.lock' or path.exists():
+                    fcntl.flock(locks.enter_context(path.open('rb')), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if relay_lock.is_file():
+                lock = locks.enter_context(relay_lock.open('rb'))
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    # The ordinary executor already reuses this same local
+                    # relay on a fixed endpoint. Verify it before allowing
+                    # the saved ephemeral endpoint to be rebound too.
+                    config = controller_relay_configuration(run, distributed['relay'], port)
+                    relay_pid, script = bound_controller_relay(relay, config)
+                    expected = Path(distributed.get('relay_script', code_root/'scripts/run_rpe_q3_relay.py'))
+                    if script != expected.resolve():
+                        raise ValueError('surviving relay uses another fixed script')
+            elif any((relay/name).exists() for name in ('LAUNCH.json', 'STATUS.json', 'CONFIG.json')):
+                raise ValueError('missing ownership lock for the recorded relay')
+            for name in ('LAUNCH.json', 'STATUS.json'):
+                if (relay/name).is_file():
+                    owner = load(relay/name)
+                    if owner['pid'] != relay_pid and pid_is_live(owner):
+                        raise BlockingIOError('an unverified relay still has a live process')
+            local_daemon = run/'distributed/LOCAL_DAEMON.json'
+            if local_daemon.is_file():
+                owner = load(local_daemon)
+                if pid_is_live(owner):
+                    local = local_worker_for_reattachment(run, port=port)
+                    expected = Path(distributed.get('worker_script', code_root/'scripts/run_rpe_q3_worker.py'))
+                    profile = run/'distributed/LOCAL_WORKER.json'
+                    if (not distributed.get('local_worker') or local != expected.resolve()
+                            or owner.get('profile_sha256') != hashlib.sha256(profile.read_bytes()).hexdigest()):
+                        raise BlockingIOError('live local daemon does not match the fixed worker')
+            queue = (run/'distributed/QUEUE.sqlite3').resolve().as_uri()+'?mode=ro'
+            with closing(sqlite3.connect(queue, uri=True, timeout=1)) as db:
+                db.execute('BEGIN')
+                if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                    raise ValueError('H-chain queue integrity check failed')
+                verify_reattachable_attempts(run, db)
+                rows = db.execute("SELECT job_id, host_id, attempt_id, state FROM jobs "
+                                  "WHERE state NOT IN ('ACCEPTED', 'CANCELLED', 'QUEUED') ORDER BY job_id").fetchall()
+                if any(host not in hosts for _, host, _, _ in rows):
+                    raise ValueError('H-chain queue has an owner outside the fixed execution hosts')
+        return dict(reason='HCHAIN_RELAY_INTERRUPTED_REATTACHED', invocation_id=invocation,
+                    returncode=ended['returncode'] if ended is not None else None,
+                    reattached_attempts=[dict(job_id=job, host_id=host, attempt_id=attempt, state=state)
+                                         for job, host, attempt, state in rows if state != 'UNKNOWN'],
+                    held_attempts=[dict(job_id=job, host_id=host, attempt_id=attempt)
+                                   for job, host, attempt, state in rows if state == 'UNKNOWN'])
+    except BlockingIOError as error:
+        raise RequestError('runtime_ownership', 'H-chain relay Resume: '+str(error)) from error
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+        raise RequestError('run', 'H-chain relay Resume: '+str(error)) from error
 
 
 def reconcile_controller_detachment(run, launch, invocation):

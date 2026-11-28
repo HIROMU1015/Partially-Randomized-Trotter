@@ -1589,10 +1589,17 @@ class DistributedExecutor(ConcurrentExecutor):
                         self.q3_memory_learner.update_many(samples, owned.values(), self.distributed['pbs'])
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
                         self.log(event='Q3_MEMORY_OBSERVATION_FAILED',reason=str(error),batch_size=len(samples))
-            self.rpc_server, self.rpc_thread = Q.serve(self, distributed.get('bind', '127.0.0.1'), distributed.get('port', 8763))
+            endpoint = run/'distributed/ENDPOINT.json'
+            port = distributed.get('port', 8763)
+            if (port == 0 and distributed.get('hchain_initialize_priority') and distributed.get('relay')
+                    and not distributed.get('pbs') and endpoint.is_file()):
+                # Same-run Resume needs the original endpoint even when its
+                # first invocation acquired an ephemeral loopback port.
+                port = Q.loopback_endpoint_port(json.loads(endpoint.read_bytes())['url'])
+            self.rpc_server, self.rpc_thread = Q.serve(self, distributed.get('bind', '127.0.0.1'), port)
             address = self.rpc_server.server_address
             self.controller_url = 'http://127.0.0.1:'+str(address[1])
-            Q.atomic_json(run/'distributed'/'ENDPOINT.json', dict(url=self.controller_url, pid=os.getpid(), source=self.optimizer_source))
+            Q.atomic_json(endpoint, dict(url=self.controller_url, pid=os.getpid(), source=self.optimizer_source))
             self.start_controller_relay(address[1])
             if distributed.get('pbs'):
                 from .rpe_pbs import PbsManager
@@ -1673,30 +1680,21 @@ class DistributedExecutor(ConcurrentExecutor):
         """The ordinary controller owns its direct SSH mailbox polling too."""
         settings=self.distributed.get('relay')
         if not settings:return
-        from .rpe_q3_coordinator import atomic_json
-        directory=self.run_dir/'distributed'/'relay';directory.mkdir(parents=True,exist_ok=True)
-        path=directory/'CONFIG.json'
+        from .rpe_q3_coordinator import atomic_json, bound_controller_relay, controller_relay_configuration
+        directory = self.run_dir/'distributed/relay'
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory/'CONFIG.json'
         relay = self.distributed.get('relay_script', str(self.root/'scripts/run_rpe_q3_relay.py'))
-        config=dict(deepcopy(settings),state_directory=str(directory),external_tunnel=True,controller=dict(local_port=port))
+        config = controller_relay_configuration(self.run_dir, settings, port)
         # A crashed controller can leave its polling relay alive. Reuse only
         # that exact endpoint/configuration; never create a second poller.
-        with (directory/'RELAY.lock').open('a')as lock:
-            try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with (directory/'RELAY.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                if not path.exists()or json.loads(path.read_text())!=config:
-                    raise ValueError('Existing run relay configuration differs; reconcile its owner before resume')
-                if (directory/'STOP').exists():
-                    raise ValueError('Existing run relay is still draining; resume after its mailbox transfer finishes')
-                self.state.controller_relay_directory=directory
-                marker = json.loads((directory/'LAUNCH.json').read_text())
-                pid = marker['pid']
-                args = Path('/proc', str(pid), 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
-                if (len(args) < 6 or args[1:2] != [b'-B']
-                        or args[3:6] != [b'--config', os.fsencode(path), b'--run']
-                        or Path(os.fsdecode(args[2])).name != 'run_rpe_q3_relay.py'
-                        or marker.get('command', [])[2:6] != [os.fsdecode(x) for x in args[2:6]]):
-                    raise ValueError('Existing run relay identity differs; preserve owner')
-                if Path(os.fsdecode(args[2])).resolve() != Path(relay).resolve():
+                pid, running_script = bound_controller_relay(directory, config)
+                self.state.controller_relay_directory = directory
+                if running_script != Path(relay).resolve():
                     # Finish its current mailbox exchange before replacing
                     # the old poller. Remote workers keep their attempts.
                     (directory/'STOP').touch()

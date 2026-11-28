@@ -915,3 +915,222 @@ def test_accepted_prelaunch_redispatch_is_published_by_preparation_watcher(tmp_p
         pending.remove(item)
     assert not pending and (run / name).read_bytes() == result_bytes
     assert store.row(job)['adopted_epoch'] is not None and store.counts(method) == 1
+
+
+def relay_resume_fixture(tmp_path, returncode, **distributed_overrides):
+    from trottertracks.rpe_q3_store import JobStore
+
+    state = tmp_path / 'state'
+    run = state / 'runs/fixture'
+    distributed = dict(port=0, relay={'workers': [{'host_id': 'relay-fixture'}]},
+                       execution_hosts=['relay-fixture'], **distributed_overrides)
+    spec = dict(hchain={'plan': 'artificial'}, science_approved=True, methods=['FULL_PF'],
+                round_id=run.name, max_new_q3_per_method={'FULL_PF': 2},
+                executor={'scheduler': 'concurrent', 'distributed': distributed})
+    problem = dict(problem={'system': 'ARTIFICIAL_HCHAIN_RECOVERY'}, accuracy={'e': 1},
+                   target={'energy_ha': 0}, rpe={'M': 0})
+    invocation = 'd' * 32
+    launch = dict(pid=2147483647, invocation_id=invocation)
+    driver = dict(pid=2147483646, invocation_id=invocation)
+    end = dict(returncode=returncode, invocation_id=invocation)
+    history = run / 'invocations' / invocation
+    authorization = dict(kind='EXPLICIT_USER_START', instruction='artificial',
+                         scope_signature='synthetic', authorized_utc=1)
+    central.write(state / 'RUNS.json', {run.name: {'run_directory': str(run)}})
+    central.write(state / 'CURRENT_TARGET.json', {'run_id': run.name, 'run_directory': str(run)})
+    for name, value in {
+        'ROUND.requested.json': spec, 'ROUND.json': spec, 'PROBLEM.json': problem,
+        'APPLIED_SCOPE.json': dict(entry='method', code_source='fixture', signature='synthetic',
+                                  problem_sha256=central.digest(problem), round_requested_sha256=central.digest(spec)),
+        'AUTHORIZATION.json': authorization, 'LAUNCH.json': launch, 'NORMAL_DRIVER.json': driver,
+        'distributed/ENDPOINT.json': dict(pid=driver['pid'], url='http://127.0.0.1:39077'),
+        'distributed/relay/STATUS.json': dict(pid=2147483645),
+        'distributed/LOCAL_DAEMON.json': dict(pid=2147483644),
+    }.items():
+        central.write(run / name, value)
+    central.write(history / 'LAUNCH.json', launch)
+    if returncode is not None:
+        central.write(history / 'EXIT.json', end)
+        central.write(run / 'EXIT.json', end)
+    (run / 'FAST_DRIVER.lock').touch()
+    (run / 'distributed/relay/RELAY.lock').touch()
+    queue = JobStore(run / 'distributed/QUEUE.sqlite3')
+    for name in ('held', 'running'):
+        req = dict(request_id=name, route={'kind': 'artificial'}, method='FULL_PF',
+                   configuration_id=name, N_X=[2], N_Y=[2], cost=None, origin={})
+        assert queue.reserve('FULL_PF', name, req, 2, True)
+        owner = queue.claim('relay-fixture', 1)[0]
+        status = 'UNKNOWN' if name == 'held' else 'RUNNING'
+        queue.update('relay-fixture', name, owner['attempt_id'], status, {'automatic_retry': False})
+        job = run / 'jobs/FULL_PF' / name
+        central.write(job / 'REQUEST.json', req)
+        central.write(job / 'LAUNCH.json', {'host_id': owner['host_id'], 'attempt_id': owner['attempt_id']})
+    calls = []
+    config = dict(state_directory=str(state), code_source='fixture', computation_source='fixture', code_root=str(ROOT))
+    gateway = central.Gateway(config, preflight=lambda *_: {'status': 'PASS'},
+                              launch=lambda *args: calls.append(args))
+    gateway.result = lambda run, status: status
+    return SimpleNamespace(gateway=gateway, run=run, history=history, invocation=invocation,
+                           queue=queue, calls=calls, distributed=distributed, spec=spec,
+                           problem=problem, resume=dict(action='resume', run_id=run.name,
+                                                        instruction='Resume artificial fixture'))
+
+
+@pytest.mark.parametrize('code', [-9, -15, 1, None], ids=['killed', 'terminated', 'exception', 'absent-exit'])
+def test_normal_resume_reattaches_relay_hchain_without_checkpoint(tmp_path, code):
+    fixture = relay_resume_fixture(tmp_path, code)
+    before, events = fixture.queue.rows(), fixture.queue.events()
+    assert fixture.gateway.handle(fixture.resume) == 'STARTED'
+    assert fixture.calls == [(fixture.run, fixture.problem, fixture.spec)]
+    assert fixture.queue.rows() == before and fixture.queue.events() == events
+    assert fixture.queue.counts('FULL_PF') == 2
+    assert fixture.queue.row('held')['state'] == 'UNKNOWN'
+    evidence = central.load(fixture.run / 'stop-history' / ('hchain_relay_interruption-' + fixture.invocation + '.json'))
+    assert evidence['returncode'] == code and evidence['reason'] == 'HCHAIN_RELAY_INTERRUPTED_REATTACHED'
+    assert [row['attempt_id'] for row in evidence['held_attempts']] == [fixture.queue.row('held')['attempt_id']]
+    assert [row['attempt_id'] for row in evidence['reattached_attempts']] == [fixture.queue.row('running')['attempt_id']]
+    assert (fixture.history / 'EXIT.json').is_file() == (code is not None)
+
+
+@pytest.mark.parametrize('marker', ['STOP_REQUESTED.json', 'SEARCH_TERMINATION.json'])
+def test_hchain_relay_resume_preserves_stop_markers(tmp_path, marker):
+    fixture = relay_resume_fixture(tmp_path, -9)
+    path = fixture.run / marker
+    central.write(path, {'reason': 'fixed fixture'})
+    before = path.read_bytes()
+    with pytest.raises(central.RequestError, match='STOP_OR_SEARCH_TERMINATION'):
+        fixture.gateway.handle(fixture.resume)
+    assert path.read_bytes() == before and not fixture.calls
+
+
+def test_hchain_relay_resume_checks_lock_pid_archive_and_fixed_request(tmp_path):
+    import fcntl
+    import os
+
+    fixture = relay_resume_fixture(tmp_path, -15)
+    run = fixture.run
+    for relative in ('FAST_DRIVER.lock', 'distributed/pbs/MANAGER.lock', 'distributed/relay/RELAY.lock'):
+        path = run / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('a') as locked:
+            fcntl.flock(locked, fcntl.LOCK_EX)
+            with pytest.raises(central.RequestError):
+                fixture.gateway.handle(fixture.resume)
+    central.write(run / 'distributed/LOCAL_DAEMON.json', {'pid': os.getpid()})
+    with pytest.raises(central.RequestError):
+        fixture.gateway.handle(fixture.resume)
+    (run / 'distributed/LOCAL_DAEMON.json').unlink()
+    saved = central.load(fixture.history / 'EXIT.json')
+    central.write(fixture.history / 'EXIT.json', dict(saved, returncode=-9))
+    with pytest.raises(central.RequestError, match='archived receipts differ'):
+        fixture.gateway.handle(fixture.resume)
+    central.write(fixture.history / 'EXIT.json', saved)
+    central.write(run / 'jobs/FULL_PF/running/REQUEST.json', {'changed': True})
+    with pytest.raises(central.RequestError, match='saved request differs from the queue'):
+        fixture.gateway.handle(fixture.resume)
+    assert not fixture.calls
+
+
+def test_hchain_relay_resume_reads_archive_when_current_exit_was_not_published(tmp_path):
+    fixture = relay_resume_fixture(tmp_path, -15)
+    (fixture.run / 'EXIT.json').unlink()
+    assert fixture.gateway.handle(fixture.resume) == 'STARTED'
+    record = central.load(fixture.run / 'stop-history' / ('hchain_relay_interruption-' + fixture.invocation + '.json'))
+    assert record['returncode'] == -15
+    assert not (fixture.run / 'EXIT.json').exists()
+
+
+def test_hchain_relay_unattended_resume_retains_existing_one_shot(tmp_path):
+    fixture = relay_resume_fixture(tmp_path, -9)
+    auth = (fixture.run / 'AUTHORIZATION.json').read_bytes()
+    assert fixture.gateway.resume_interrupted(fixture.run, fixture.invocation) == 'STARTED'
+    assert (fixture.run / 'AUTHORIZATION.json').read_bytes() == auth
+    with pytest.raises(central.RequestError, match='one unattended resume'):
+        fixture.gateway.resume_interrupted(fixture.run, fixture.invocation)
+    assert len(fixture.calls) == 1
+
+
+def test_hchain_resume_reuses_live_relay_and_worker_on_original_dynamic_port(tmp_path):
+    import fcntl
+    import socket
+    import subprocess
+    import time
+    from hashlib import sha256
+
+    relay_script = tmp_path / 'run_rpe_q3_relay.py'
+    relay_script.write_text(
+        'import fcntl, sys, time\n'
+        'from pathlib import Path\n'
+        'directory = Path(sys.argv[2]).parent\n'
+        'with (directory / "RELAY.lock").open("a") as lock:\n'
+        '    fcntl.flock(lock, fcntl.LOCK_EX)\n'
+        '    while not (directory / "STOP").exists():\n'
+        '        time.sleep(0.05)\n'
+    )
+    worker_script = tmp_path / 'run_rpe_q3_worker.py'
+    worker_script.write_text('import time\ntime.sleep(30)\n')
+    fixture = relay_resume_fixture(tmp_path, -9, relay_script=str(relay_script),
+                                   worker_script=str(worker_script),
+                                   local_worker={'host_id': 'fixture-local', 'slots': 1})
+    run = fixture.run
+    relay = run / 'distributed/relay'
+    with socket.socket() as previous_listener:
+        previous_listener.bind(('127.0.0.1', 0))
+        port = previous_listener.getsockname()[1]
+    url = f'http://127.0.0.1:{port}'
+    endpoint = run / 'distributed/ENDPOINT.json'
+    central.write(endpoint, dict(central.load(endpoint), url=url))
+    relay_config = relay / 'CONFIG.json'
+    central.write(relay_config, coordinator.controller_relay_configuration(run, fixture.distributed['relay'], port))
+    profile = run / 'distributed/LOCAL_WORKER.json'
+    coordinator.atomic_json(profile, dict(fixture.distributed['local_worker'], root=str(ROOT),
+        work_dir=str(run / 'distributed/server2-worker'),
+        central_artifact_cache_directory=str(run / 'distributed/artifacts')))
+    command = [sys.executable, '-B', str(relay_script), '--config', str(relay_config), '--run']
+    daemon = subprocess.Popen(command)
+    worker = subprocess.Popen([sys.executable, '-B', str(worker_script), '--profile', str(profile),
+                               '--controller', url, '--poll-seconds', '.1'])
+    executor = None
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with (relay / 'RELAY.lock').open('rb') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    break
+            time.sleep(.01)
+        else:
+            pytest.fail('artificial relay never took its local lock')
+        central.write(relay / 'LAUNCH.json', dict(pid=daemon.pid, command=command))
+        central.write(relay / 'STATUS.json', dict(pid=daemon.pid))
+        central.write(run / 'distributed/LOCAL_DAEMON.json', dict(pid=worker.pid, profile=str(profile),
+            worker_script=str(worker_script), profile_sha256=sha256(profile.read_bytes()).hexdigest()))
+        original_config = relay_config.read_bytes()
+        central.write(relay_config, dict(central.load(relay_config), controller={'local_port': port + 1}))
+        with pytest.raises(central.RequestError, match='relay configuration differs'):
+            fixture.gateway.handle(fixture.resume)
+        relay_config.write_bytes(original_config)
+        before = fixture.queue.rows()
+        assert fixture.gateway.handle(fixture.resume) == 'STARTED'
+        executor = DistributedExecutor(ROOT, run, {}, {}, fixture.problem, optimizer_source=cli.head(),
+            max_concurrent=2, budgets=fixture.spec['max_new_q3_per_method'],
+            distributed=dict(fixture.distributed, hchain_initialize_priority=True))
+        assert executor.controller_url == url
+        assert executor.local_worker_pid == worker.pid and worker.poll() is None
+        assert central.load(relay / 'LAUNCH.json')['pid'] == daemon.pid and daemon.poll() is None
+        assert fixture.queue.rows() == before
+    finally:
+        if executor is not None:
+            with executor.state.cv:
+                for task in executor.state.tasks.values():
+                    if task.status == 'RUNNING':
+                        task.status = 'DONE'
+                        task.event.set()
+                executor.state.active = 0
+                executor.state.cv.notify_all()
+            executor.finish()
+        for process in (daemon, worker):
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=5)

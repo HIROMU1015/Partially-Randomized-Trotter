@@ -33,6 +33,39 @@ def atomic_json(path, value):
         _sync_directory(path.parent)
 
 
+def loopback_endpoint_port(url):
+    prefix = 'http://127.0.0.1:'
+    raw = url.removeprefix(prefix) if isinstance(url, str) and url.startswith(prefix) else ''
+    if not raw.isascii() or not raw.isdecimal() or not 0 < int(raw) <= 65535:
+        raise ValueError('Invalid saved controller loopback endpoint')
+    return int(raw)
+
+
+def controller_relay_configuration(run, settings, port):
+    return dict(settings, state_directory=str(run/'distributed/relay'),
+                external_tunnel=True, controller=dict(local_port=port))
+
+
+def bound_controller_relay(directory, config):
+    """Check a local daemon while the relay's existing lock is held."""
+    path = directory/'CONFIG.json'
+    if not path.is_file() or json.loads(path.read_bytes()) != config:
+        raise ValueError('Existing run relay configuration differs; reconcile its owner before resume')
+    if (directory/'STOP').exists():
+        raise ValueError('Existing run relay is still draining; resume after its mailbox transfer finishes')
+    marker = json.loads((directory/'LAUNCH.json').read_bytes())
+    pid = marker['pid']
+    if type(pid) is not int or pid <= 0:
+        raise ValueError('Invalid recorded relay PID')
+    args = Path('/proc', str(pid), 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+    if (len(args) < 6 or args[1:2] != [b'-B']
+            or args[3:6] != [b'--config', os.fsencode(path), b'--run']
+            or Path(os.fsdecode(args[2])).name != 'run_rpe_q3_relay.py'
+            or marker.get('command', [])[2:6] != [os.fsdecode(x) for x in args[2:6]]):
+        raise ValueError('Existing run relay identity differs; preserve owner')
+    return pid, Path(os.fsdecode(args[2])).resolve()
+
+
 def source_manifest(root, commit):
     paths = ('scripts/run_rpe_optimizer_q3_job.py', 'scripts/run_rpe_q3_worker.py',
              'scripts/run_rpe_method_optimizer.py', 'src/trottertracks/rpe_optimizer_concurrent.py',
