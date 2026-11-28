@@ -486,3 +486,51 @@ def test_record_journal_checkpoints_when_large(tmp_path):
     journal=tmp_path/'STATE_DELTAS.jsonl'
     assert journal.read_bytes()==b''
     assert C.read_completion_state(c.state_path)==c.state
+
+
+def test_shortlist_and_exploratory_refresh_share_candidate_owner(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    c=C.Completion.__new__(C.Completion);c.directory=tmp_path;c.settings={'exploratory_cost':True}
+    c.lock=threading.RLock();c.state_path=tmp_path/'STATE.json';(tmp_path/'candidate').mkdir()
+    record=dict(key='candidate',configuration_id='candidate',method='PR_DF',status='READY_FOR_SEARCH',prices=None,
+                request={},configuration={'fixed':True},directory='candidate',signal={'saved':True},intake={'binding':'fixed'})
+    c.state={'records':{'candidate':record}};c.save()
+    c.stage_executor=SimpleNamespace(executor=SimpleNamespace(store=SimpleNamespace(row=lambda _:None)))
+    entered=threading.Event();resume=threading.Event();ready=[]
+    def refresh(work,**kwargs):
+        work['prices']=[1];work['new_metadata']={'fixture':True}
+        entered.set();assert resume.wait(5)
+        return work
+    with patch.object(C,'ROOT',tmp_path),patch.object(C,'value',return_value={}), \
+         patch.object(c,'price_registry_digest',return_value='fixed'),patch.object(c,'df_price_evidence_snapshot',return_value='fixed'), \
+         patch.object(c,'initial_quote',return_value={'complete':True}) as quote, \
+         patch.object(c,'refresh_price_hold',side_effect=refresh) as refresh_call, ThreadPoolExecutor(max_workers=1) as pool:
+        future=pool.submit(c.prepare_shortlist_prices,{'candidate'},stop_requested=lambda:False,on_ready=ready.append)
+        try:
+            assert entered.wait(5)
+            # Full checkpoint and competing lanes must see the committed
+            # record, not the private in-progress metadata.
+            c.save()
+            assert C.read_completion_state(c.state_path)['records']['candidate']['prices'] is None
+            with c.lock:assert c._refresh_held_candidate(record) is record
+            c.prepare_shortlist_prices({'candidate'},stop_requested=lambda:False)
+            assert refresh_call.call_count==quote.call_count==1
+        finally:resume.set()
+        future.result(timeout=5)
+    assert record['prices']==[1] and ready[0]['prices']==[1]
+    assert not c._active_price_refresh
+    assert C.read_completion_state(c.state_path)==c.state
+
+
+def test_record_delta_encodes_large_payload_once(tmp_path):
+    c=C.Completion.__new__(C.Completion);c.state_path=tmp_path/'STATE.json';c.lock=threading.RLock()
+    record={'key':'候補"\\\n','status':'READY'};c.state={'records':{record['key']:record}};c.save()
+    record['payload']={'text':'日本語\n"\\','rows':list(range(1000))}
+    with patch.object(C.json,'dumps',wraps=json.dumps) as encode:
+        c.save_record(record)
+        assert encode.call_count==2
+        assert encode.call_args_list[0].args[0] is record
+        assert encode.call_args_list[1].args[0]=={'seq':1,'key':record['key']}
+    assert C.read_completion_state(c.state_path)==c.state
+    journal=c.state_path.with_name('STATE_DELTAS.jsonl')
+    assert json.loads(journal.read_text())=={'seq':1,'key':record['key'],'record':record}

@@ -110,3 +110,10 @@
 - T31。測定中の低水位サンプルや測定待ちを新規測定として扱わず、回収結果が0件・0 byteまたは失敗の場合は次の整理開始まで60秒待つ。新しい実測で物理空き容量の圧迫が発生した場合は待機を解除する。失敗workspaceの選別は、既存の `workspace/.git` または `workspaces/*/.git` があるattemptに限定してから受領・失敗・所有を確認する。120件の人工spoolで候補2件だけを詳しく確認する。既存の削除条件・lock・実測admissionは維持する。
 - T37。同じ保守passの停止run一覧をCAS重複整理とread-only reply整理で共有する。交換時の既存lock下の照合は維持。Gitの既存 `GIT_COMPACTION.json` の回収不要結果を、loose shardのdirectory identityと同一policyに限って期限内に再利用し、全loose objectのlstatを省略する。新しいobject・policy・圧迫状態の変化、期限経過、forceの場合は再走査する。旧timerは変更していない（新規installerは既に5分）。
 - T47。既存 `RuntimeProbeBatch` を同一readiness batchと同一supervisor内での準備runtime import probeにも使用。interpreter identity、環境、package集合、imports、coreが一致する場合だけ使う。package・tool・SOURCE・固定入力の確認と実行processにおける新しいruntime確認は維持する。合成3challengeでimportは3回から1回、異なるbatchでは再照合。RomuTailの5回のNumPy/SciPy import metadata検査は別々0.558秒、同一batch 0.104秒で観測内容一致（科学計算なし、探索全体の倍率ではない）。今回は利用者が選択したruntime照合の改善を対象とし、proofの圧縮形式やreadiness CASの初回送信方式は従来仕様を維持する。
+
+### T07・T46のローカル追加改善（価格準備・保存）
+
+- 基点 `44a967d9f0`。候補単位の差分保存、private record、V2既定の既存修正を再利用した。shortlistの価格準備と通常のexploratory refreshが同じ `_active_price_refresh` を使用するようにし、同一候補での重複した価格処理・共有workspaceの競合を避ける。独立候補の並列性は維持。処理はlock外、現所有・元recordとの一致を確認した反映はlock内、例外時も所有を解除する。変更のないrecordは保存しない。
+- `save_record` はdedup用に既に生成したJSONをそのままjournalのrecordへ使い、候補全体の再エンコードを廃止。event schema・バイト表現・fsync・checkpoint/replay条件は従来どおり。人工828,953 byte eventで新旧出力のバイト一致を確認し、各20回×5組の中央値でJSON生成時間8.830→4.361 ms（50.6%減）。ディスク書込みや実run全体の速度向上率ではない。
+- 残る全量保存は初回・journal集約・構造変更（metadata repair）で必要なため維持。READY静的メタデータのcanonical JSON/SHA再計算は、変更検知のための追加コピー/cacheが必要になり得るので従来方針どおり残す。固定メタデータの差替え・科学的identityの検証は省略しない。
+- 人工fixtureで価格処理中の実checkpoint・同一候補の別laneからの処理要求・正常commitと復元、別候補の並列準備、古いrecordへの上書き防止、非ASCII/エスケープを含む差分journal復元を検証。`test_pr_candidate_completion.py`, `test_pr_candidate_isolation.py`, `test_pr_width_completion.py`, `test_rpe_continuous_flow.py`, `test_pr_multiwidth_launch_contracts.py`, `test_rpe_optimizer_concurrent.py`, `test_rpe_failure_continuity.py` の141件、10 subtests合格。科学計算・PBS・外部サーバー接続なし（人工loopbackのみ）。登録稼働版 `romutail-pbs-independent-f37e1ebd0963`、固定SOURCE・実データを変更していない。

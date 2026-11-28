@@ -904,9 +904,11 @@ class Completion:
             sequence = int(self.state.get('record_checkpoint_seq', 0)) + 1
             journal = self.state_path.with_name('STATE_DELTAS.jsonl')
             fresh = not journal.exists()
-            event = dict(seq=sequence, key=record['key'], record=record)
+            # Reuse the exact compact record encoding used for deduplication;
+            # only the small event envelope needs a second JSON conversion.
+            header = json.dumps(dict(seq=sequence,key=record['key']),ensure_ascii=False,separators=(',',':'))
             with journal.open('a') as stream:
-                stream.write(json.dumps(event,ensure_ascii=False,allow_nan=False,separators=(',',':'))+'\n')
+                stream.write(header[:-1]+',"record":'+encoded+'}\n')
                 stream.flush();os.fsync(stream.fileno())
             if fresh:
                 fd=os.open(journal.parent,os.O_RDONLY|os.O_DIRECTORY)
@@ -1243,13 +1245,27 @@ class Completion:
             with self.lock:
                 if (self.state['records'].get(key_) is not original or original.get('status')!='READY_FOR_SEARCH'
                         or original.get('prices') is not None or preparation_retry_protected(original)):return
+                active=getattr(self,'_active_price_refresh',None)
+                if active is None:active=self._active_price_refresh=set()
+                if key_ in active:return
                 prior=deepcopy(original)
+                active.add(key_)
+            try:
+                prepare_owned(original,prior)
+            finally:
+                with self.lock:active.discard(key_)
+
+        def prepare_owned(original,prior):
+            # Share the existing refresh ownership with the exploratory lane.
+            # Different candidates can still prepare prices concurrently.
+            key_=prior['key']
             record=deepcopy(prior)
             def commit():
                 with self.lock:
                     if self.state['records'].get(key_) is not original or original!=prior:return False
-                    original.clear();original.update(record)
-                    self.save_record(original)
+                    if record!=prior:
+                        original.clear();original.update(record)
+                        self.save_record(original)
                     return True
             request = record['request']
             directory = (ROOT/record['directory']).resolve()
