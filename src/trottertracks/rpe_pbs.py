@@ -28,7 +28,7 @@ from .rpe_pbs_worker import runtime_cpu_footprint, task_cpu_footprint
 from .rpe_worker_storage import SAMPLE_SECONDS, prefix_caches
 
 
-TERMINAL = {'F', 'X', 'FINISHED_SAVED_WORKER', 'SUBMIT_REJECTED', 'SUBMIT_LOST', 'SUPERSEDED_UNSUBMITTED','RELEASED_UNSUBMITTED'}
+TERMINAL = {'F', 'X', 'FINISHED_SAVED_WORKER', 'SUBMIT_REJECTED', 'SUBMIT_LOST', 'SUPERSEDED_UNSUBMITTED','RELEASED_UNSUBMITTED','HISTORY_ABSENT_NODE_LOCK_FREE'}
 GIB = 1024**3
 # The controller and the independently pinned worker use the same proof lifetime.
 Q3_WORKER_PROOF_SECONDS = 120
@@ -972,8 +972,11 @@ class PbsManager:
             raise ValueError('Existing run retains its pinned PBS settings')
         if not fixed.exists(): atomic(fixed, original)
         self.path = self.directory/'STATE.json'
-        from .rpe_pbs_state import read_pbs_state
+        from .rpe_pbs_state import read_pbs_state, PROFILE_TABLE
         self.state = read_pbs_state(self.path) if self.path.exists() else dict(allocations={}, requests={})
+        # Only new state files adopt the compact format; an existing raw
+        # state remains compatible with its pinned reader.
+        self._compact_state_profiles = not self.path.exists() or PROFILE_TABLE in read(self.path)
         if self.settings.get('state_delta_journal') is True:
             from .rpe_pbs_state import StateJournal
             self._state_journal=StateJournal(self.path,atomic)
@@ -1116,7 +1119,7 @@ class PbsManager:
         if present and previous==self.state:return
         now=time.monotonic()
         if (present and previous is not None
-                and now-getattr(self,'_last_state_save_monotonic',0)<1.0
+                and now-getattr(self,'_last_state_save_monotonic',0)<30.0
                 and self._state_without_heartbeat(previous)==self._state_without_heartbeat(self.state)):
             return
         if getattr(self,'settings',{}).get('state_delta_journal') is True:
@@ -1126,7 +1129,10 @@ class PbsManager:
             self._state_journal.save(self.state)
             self._last_saved_state=self._state_journal.last
         else:
-            atomic(self.path,self.state)
+            from .rpe_pbs_state import compact_pbs_state
+            compact=getattr(self,'_compact_state_profiles',not present)
+            self._compact_state_profiles=compact
+            atomic(self.path,compact_pbs_state(self.state) if compact else self.state)
             self._last_saved_state=deepcopy(self.state)
         self._last_state_save_monotonic=now
 
@@ -1779,6 +1785,9 @@ class PbsManager:
         checkpoint = self.directory/'offline-history'/'cursors'/(safe_id(token)+'.json')
         after = read(checkpoint).get('cursor',0) if checkpoint.is_file() else 0
         progress = gateway.call(dict(action='offline_results', token=token, after=after))
+        from .rpe_pbs_offline import delta_export_enabled
+        if delta_export_enabled(getattr(self,'offline_plan',None) or {}) and 'cursor' not in progress:
+            raise ValueError('Fixed delta export requires a gateway cursor; cannot adopt coverage')
         if 'cursor' in progress and (type(progress['cursor']) is not int or progress['cursor'] < after):
             raise ValueError('Offline export cursor moved backwards')
         return progress, checkpoint
@@ -2076,18 +2085,24 @@ class PbsManager:
         from .rpe_pbs_offline import independent_plan
         if not independent_plan(self.offline_plan):
             return None
-        parts = {}
+        parts = {};previous=getattr(self,'_coverage_file_cache',{});current={}
         for file in (self.directory/'offline-history'/'coverage').glob('*.json'):
             try:
-                for key, row in read(file).get('parts', {}).items():
+                info=file.stat();identity=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+                cached=previous.get(file)
+                value=cached[1] if cached is not None and cached[0]==identity else read(file)
+                current[file]=(identity,value)
+                for key, row in value.get('parts', {}).items():
                     old = parts.get(key, {})
                     if (row.get('termination') or not old.get('termination') and
                             row.get('report_revision', 0) >= old.get('report_revision', 0)):
                         parts[key] = row
             except (OSError, ValueError):
                 continue
+        self._coverage_file_cache=current
         from .rpe_pbs_offline import local_handoff_coverage
-        for unit,row in local_handoff_coverage(self.offline_plan,self.directory/'partition-handoffs').items():
+        if not hasattr(self,'_handoff_report_cache'):self._handoff_report_cache={}
+        for unit,row in local_handoff_coverage(self.offline_plan,self.directory/'partition-handoffs',verified=self._handoff_report_cache).items():
             if parts.get(unit,{}).get('termination'):raise ValueError('Transferred partition also has PBS terminal evidence')
             parts[unit]=row
         return parts
@@ -2225,11 +2240,7 @@ class PbsManager:
         self.controls[token].update(contact=int(time.time()), accepted_by_method=self.offline_progress)
         if self.offline_plan and self.offline_plan['settings'].get('partition_contact_protocol')==2:
             self.controls[token]['contact_protocol']=2
-        from .rpe_pbs_offline import independent_plan
-        if independent_plan(self.offline_plan):
-            status = self.executor.run_dir/'PBS_PARTITION_STATUS.json'
-            if status.is_file():
-                self.controls[token]['partition_best'] = read(status).get('best_by_method',{})
+        self.controls[token].pop('partition_best',None)  # no consumer on the child
 
     def _deferred_evidence_owner(self, host, payload):
         job, attempt, sha = (payload[key] for key in ('job_id', 'attempt_id', 'request_sha256'))
@@ -2361,13 +2372,17 @@ class PbsManager:
         lanes=getattr(self,'bulk_parallel_gateways',()) if gateway is getattr(self,'bulk_gateway',None) else ()
         configured=getattr(self,'settings',{}).get('bulk_chunk_bytes',4*1024*1024)
         limit=min(configured,getattr(self,'_bulk_chunk_limit',configured))
-        try:return self._read_bulk(gateway,*args,parallel_gateways=lanes,chunk_bytes=limit,**kwargs)
+        try:
+            result=self._read_bulk(gateway,*args,parallel_gateways=lanes,chunk_bytes=limit,**kwargs)
         except TimeoutError:
             # The ordinary harvest retry starts a fresh identity-bound stream.
             # Retain the smaller chunk across reconnects; never publish a
             # partial file or append a retry to its previous bytes.
             self._bulk_chunk_limit=max(min(limit,64*1024),limit//2)
             raise
+        # A successful identity-checked transfer permits gradual recovery.
+        self._bulk_chunk_limit=min(configured, max(limit+64*1024, limit*2))
+        return result
 
     @staticmethod
     def _read_bulk(gateway, token, kind, name, *, size=None, sink=None, parallel_gateways=(), chunk_bytes=4*1024*1024, **owner):
@@ -2513,9 +2528,13 @@ class PbsManager:
                     except ValueError as error:
                         if 'Unknown PBS gateway action' not in str(error):raise
                         caps={}  # pre-capability legacy gateway
-                    if caps.get('unstarted_fence') is True:
-                        fenced = self.gateway.call(dict(action='fence_unstarted', token=token,
-                            **{k:row[k] for k in ('job_id','attempt_id','request_sha256')})).get('state')
+                    if caps.get('unstarted_fence') is not False:
+                        try:
+                            fenced = self.gateway.call(dict(action='fence_unstarted', token=token,
+                                **{k:row[k] for k in ('job_id','attempt_id','request_sha256')})).get('state')
+                        except ValueError as error:
+                            if 'Unknown PBS gateway action' not in str(error):raise
+                            fenced=None  # no positive proof; retain normal UNKNOWN path
                         if fenced is not None:item=dict(item,state=fenced)
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                     self.log('PBS_UNSTARTED_FENCE_HELD', token=token, job_id=row['job_id'], reason=str(error))
@@ -2549,6 +2568,9 @@ class PbsManager:
                         attempt_id=row['attempt_id'], state='UNKNOWN',detail=dict(
                             reason='PBS_ENDED_WITHOUT_COMPLETE_ORIGINAL_ATTEMPT',automatic_retry=False)))
         record['harvested'] = ended and not fence_held
+        if fence_held:
+            if not hasattr(self,'harvest_retry_after'):self.harvest_retry_after={}
+            self.harvest_retry_after[token]=time.monotonic()+self.settings.get('request_timeout_seconds',20)
         if record['harvested'] and self.settings.get('gateway_sha256'):
             record['harvest_gateway_sha256'] = self.settings['gateway_sha256']
         self.log('PBS_SAVED_ARTIFACTS_RECONCILED', token=token, attempts=len(data['attempts']))

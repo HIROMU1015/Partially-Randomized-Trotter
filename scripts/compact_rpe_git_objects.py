@@ -125,8 +125,12 @@ def refresh_multi_pack_index(objects):
     if before['pack_count'] < 2:
         return dict(status='NOT_NEEDED', before=before, after=before)
     command = ['git', '--git-dir='+str(objects.parent), 'multi-pack-index', '--object-dir='+str(objects)]
-    for action in ('write', 'verify'):
-        subprocess.run([*command, action], env=git_environment(), check=True, capture_output=True)
+    subprocess.run([*command,'write'],env=git_environment(),check=True,capture_output=True)
+    try:subprocess.run([*command,'verify'],env=git_environment(),check=True,capture_output=True)
+    except subprocess.CalledProcessError:
+        # A failed advisory index must not survive as a reader accelerator.
+        (objects/'pack/multi-pack-index').unlink(missing_ok=True)
+        raise
     return dict(status='VERIFIED', before=before, after=pack_inventory(objects))
 
 
@@ -175,9 +179,9 @@ def compact(repository, state, *, min_age=600, minimum_object_bytes=10*1024**2,
             if status!='RUNNING':report['pack_after']=pack_inventory(objects)
             atomic_json(report_path, report)
 
-        if multi_pack_index:
-            report['multi_pack_index'] = refresh_multi_pack_index(objects)
         if not worklist or (not force and not pressure and allocated < proactive_bytes):
+            if multi_pack_index and not report['pack_before']['multi_pack_index']:
+                report['multi_pack_index'] = refresh_multi_pack_index(objects)
             save('NO_COMPACTION_NEEDED')
             return report
         save('RUNNING')
@@ -225,7 +229,7 @@ def compact(repository, state, *, min_age=600, minimum_object_bytes=10*1024**2,
                 return 0, 'NO_MATERIAL_SAVINGS'
             # Inventory can be minutes old. Do not retain a new pack if any
             # loose object was pruned or gained an external hardlink meanwhile.
-            before = {}
+            before = {};inodes={}
             for size, blocks, oid, path in rows:
                 try:
                     info = path.lstat()
@@ -234,6 +238,7 @@ def compact(repository, state, *, min_age=600, minimum_object_bytes=10*1024**2,
                             or any(not path.samefile(store/path.relative_to(objects)) for store in stores)):
                         return 0, 'LOOSE_INVENTORY_CHANGED'
                     before[oid] = blocks
+                    inodes[oid]=(info.st_dev,info.st_ino)
                 except OSError:
                     return 0, 'LOOSE_INVENTORY_CHANGED'
             if packed >= sum(before.values())*.95:
@@ -262,11 +267,17 @@ def compact(repository, state, *, min_age=600, minimum_object_bytes=10*1024**2,
                 if index_ids(linked_index) != set(ids):
                     raise ValueError('Flat-store pack index differs')
                 check(ids, store)
-            # Native Git removes only loose duplicates whose packed object is
-            # present. It never prunes unreachable history in this operation.
-            for store in stores:
-                store_git(store,'prune-packed','-q',timeout=300)
-                check(ids, store)
+            # Only remove these positively installed object IDs. A repo-wide
+            # prune-packed can also discard loose objects whose only pack is
+            # supplied by an unrelated alternate store.
+            for _,_,oid,path in rows:
+                copies=[store/path.relative_to(objects) for store in stores]
+                try:
+                    if any((info:=p.lstat()).st_nlink!=len(stores) or
+                           (info.st_dev,info.st_ino)!=inodes[oid] for p in copies):continue
+                except FileNotFoundError:continue
+                for p in copies:p.unlink(missing_ok=True)
+            for store in stores:check(ids,store)
             return sum(before.get(oid,0) for _,_,oid,path in rows
                        if not any((store/path.relative_to(objects)).exists() for store in stores))-packed, 'PACKED_VERIFIED'
 
@@ -305,6 +316,9 @@ def compact(repository, state, *, min_age=600, minimum_object_bytes=10*1024**2,
                         atomic_json(rejected_path, rejected)
                         shutil.rmtree(work)
                         print(json.dumps(dict(entry, available_bytes=free_bytes(objects))), flush=True)
+            if multi_pack_index and (not report['pack_before']['multi_pack_index']
+                    or pack_inventory(objects)!=report['pack_before']):
+                report['multi_pack_index']=refresh_multi_pack_index(objects)
             save('COMPLETE' if position == len(worklist) else 'PACK_WORKSPACE_LOW')
         except BaseException:
             save('INTERRUPTED')

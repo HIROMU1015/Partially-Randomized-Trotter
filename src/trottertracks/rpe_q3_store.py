@@ -35,6 +35,27 @@ _TRANSITIONS = {
 }
 
 
+def proven_prelaunch_exit(row):
+    """Existing exact non-scientific rejection receipt, never an ownership waiver."""
+    if not row or row.get('state') != 'UNKNOWN' or not row.get('attempt_id'):
+        return False
+    detail = row.get('detail') or {}
+    proof = detail.get('prelaunch_rejection') or {}
+    is_dry = (proof.get('kind') == 'FAILED_DRY_CHECK_BEFORE_EXECUTION'
+              and detail.get('reason') == 'ValueError: Existing adapter dry-check failed')
+    is_supervisor = (proof.get('kind') == 'SUPERVISOR_FAILED_BEFORE_EXECUTION'
+                     and proof.get('reason') == detail.get('reason')
+                     and proof.get('scientific_execution_started') is False
+                     and proof.get('returncode') == 2)
+    return bool(row.get('host_id') and detail.get('automatic_retry') is False
+                and detail.get('resource_released') is True and (is_dry or is_supervisor)
+                and (proof.get('job_id'), proof.get('attempt_id'), proof.get('request_sha256'))
+                    == (row['job_id'], row['attempt_id'], row['request_sha256'])
+                and type(proof.get('returncode')) is int and proof['returncode'] > 0
+                and proof.get('signal') is None
+                and all(row.get(key) is None for key in ('completion_sha256','completed_epoch','adopted_epoch')))
+
+
 class JobStore:
     """One local database per controller run; safe across threads/processes.
 
@@ -43,9 +64,9 @@ class JobStore:
     this queue: candidate priority belongs to the existing optimizer.
     """
 
-    def __init__(self, path, *, split_eligibility=False):
+    def __init__(self, path):
         self.path = Path(path)
-        self.split_eligibility=bool(split_eligibility)
+        self.split_eligibility=False
         self._read_jobs='jobs'
         self._owned_lock=threading.Lock()
         self._owned_snapshot=None
@@ -102,9 +123,8 @@ class JobStore:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='eligibility_ephemeral'").fetchone():
                 self.split_eligibility=True
             if self.split_eligibility:
-                db.executescript("""CREATE TABLE IF NOT EXISTS eligibility_ephemeral(job_id TEXT PRIMARY KEY,value TEXT NOT NULL);
-                    CREATE VIEW IF NOT EXISTS jobs_with_eligibility AS SELECT jobs.*,eligibility_ephemeral.value AS eligibility_ephemeral
-                    FROM jobs LEFT JOIN eligibility_ephemeral USING(job_id);""")
+                db.execute("""CREATE VIEW IF NOT EXISTS jobs_with_eligibility AS SELECT jobs.*,eligibility_ephemeral.value AS eligibility_ephemeral
+                    FROM jobs LEFT JOIN eligibility_ephemeral USING(job_id)""")
                 self._read_jobs='jobs_with_eligibility AS jobs'
 
     @contextmanager
@@ -380,21 +400,7 @@ class JobStore:
             if not row or row['state'] != 'UNKNOWN' or row['attempt_id'] != attempt_id:
                 return False
             detail = row['detail']
-            proof = detail.get('prelaunch_rejection') or {}
-            is_dry = (proof.get('kind') == 'FAILED_DRY_CHECK_BEFORE_EXECUTION'
-                      and detail.get('reason') == 'ValueError: Existing adapter dry-check failed')
-            is_supervisor = (proof.get('kind') == 'SUPERVISOR_FAILED_BEFORE_EXECUTION'
-                             and proof.get('reason') == detail.get('reason')
-                             and proof.get('scientific_execution_started') is False
-                             and proof.get('returncode') == 2)
-            if (not row['host_id'] or detail.get('automatic_retry') is not False
-                    or detail.get('resource_released') is not True
-                    or not (is_dry or is_supervisor)
-                    or (proof.get('job_id'), proof.get('attempt_id'), proof.get('request_sha256'))
-                       != (job_id, attempt_id, row['request_sha256'])
-                    or type(proof.get('returncode')) is not int or proof['returncode'] <= 0
-                    or proof.get('signal') is not None
-                    or any(row[key] is not None for key in ('completion_sha256', 'completed_epoch', 'adopted_epoch'))
+            if (not proven_prelaunch_exit(row)
                     or db.execute("SELECT 1 FROM events WHERE job_id=? AND event='REDISPATCH_AFTER_DRY_CHECK'",
                                   (job_id,)).fetchone()):
                 return False

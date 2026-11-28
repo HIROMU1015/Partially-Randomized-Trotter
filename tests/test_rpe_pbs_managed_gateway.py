@@ -201,3 +201,54 @@ def test_interrupted_binding_cannot_join_a_subsequent_live_session(tmp_path,sche
         ensure(root,old)
     assert not (gen/'sessions'/'interrupted.json').exists()
     assert len(scheduler.submissions)==1 and not scheduler.deletions
+
+
+def test_purged_managed_history_requires_live_absence_and_node_lock(tmp_path,scheduler,monkeypatch):
+    import fcntl
+    root=tmp_path/'run';host='pbs-0';ensure(root,spec(root,'old',host));generation=scheduler.submissions[0]
+    pool=P.managed_pool(root,host);session=root/'allocations/old'
+    scheduler.jobs['1.prism']['job_state']='R'
+    assert P.claim(pool,generation,'1.prism')==session
+    G.atomic(generation/'ALLOCATION.json',{'job_id':'1.prism'})
+    (generation/'NODE.lock').touch();scheduler.jobs.clear()
+    monkeypatch.setattr(P,'owned_live_jobs',lambda:{})
+    with (generation/'NODE.lock').open('r') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with pytest.raises(ValueError,match='still owned'):ensure(root,spec(root,'new',host))
+        assert not (session/'SESSION_END.json').exists()
+    monkeypatch.setattr(P,'owned_live_jobs',lambda:{'1.prism':{'job_state':'R'}})
+    with pytest.raises(ValueError,match='still owned'):ensure(root,spec(root,'new',host))
+    monkeypatch.setattr(P,'owned_live_jobs',lambda:{})
+    result=ensure(root,spec(root,'new',host))
+    assert result['pilot']!=generation.name
+    assert G.read(session/'SESSION_END.json')['reason']=='HISTORY_ABSENT_NODE_LOCK_FREE'
+    assert (generation/'RELEASE.json').exists() and (generation/'HISTORY_ABSENT.json').exists()
+    assert P.claim(pool,generation,'1.prism') is None
+
+
+def test_explicit_release_resolves_ambiguous_submission_without_resubmitting_token(tmp_path,monkeypatch):
+    root=tmp_path/'run';host='pbs-0'
+    monkeypatch.setattr(G,'submit_async',lambda d:G.atomic(d/'QSUB_STARTED.json',{'epoch':0}))
+    monkeypatch.setattr(P,'owned_jobs_by_name',lambda token:{})
+    first=ensure(root,spec(root,'old',host));pool=P.managed_pool(root,host)
+    generation=pool/'allocations'/first['pilot']
+    with pytest.raises(ValueError,match='scheduler reconciliation'):ensure(root,spec(root,'new',host))
+    P.stop_session(root/'allocations/old');P.release_managed_node(root,host)
+    assert ensure(root,spec(root,'new',host))['pilot']!=first['pilot']
+    assert G.read(generation/'SUBMIT_LOST.json')['reason']=='EXPLICIT_RELEASE_AND_NAMED_ABSENCE'
+    assert P.claim(pool,generation,'late.fixture') is None
+
+
+def test_exchange_reuses_only_fully_terminal_session_rows(tmp_path,scheduler,monkeypatch):
+    root=tmp_path/'run';host='pbs-0';ensure(root,spec(root,'old',host))
+    session=root/'allocations/old';P.end(session,'WORKER_EXIT',returncode=0)
+    scheduler.jobs['1.prism']['job_state']='F'
+    cache=G.SchedulerCache();finished={}
+    first=P.session_snapshot(root,finished,scheduler=cache)
+    assert first[0]['reservation_status']=='F' and first[0]['session_end']['returncode']==0
+    read=P.read
+    def no_history(path,*args,**kwargs):
+        if Path(path).is_relative_to(session):pytest.fail('terminal session was reread')
+        return read(path,*args,**kwargs)
+    monkeypatch.setattr(P,'read',no_history)
+    assert P.session_snapshot(root,finished,scheduler=cache)==first

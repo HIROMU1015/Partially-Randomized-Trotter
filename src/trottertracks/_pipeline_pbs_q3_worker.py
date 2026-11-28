@@ -15,6 +15,7 @@ from .rpe_preparation_artifacts import worker_cache, input_manifest, hchain_q3_h
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import errno
 import hashlib
 import json
 import os
@@ -176,9 +177,12 @@ def resource_state(attempt, state):
 def event(profile, name, **detail):
     value = dict(stamp(), event=name, host_id=profile['host_id'], **detail)
     path = Path(profile['work_dir']) / 'WORKER_EVENTS.jsonl'
-    with path.open('a') as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        stream.write(json.dumps(value, default=str) + '\n'); stream.flush()
+    try:
+        with path.open('a') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            stream.write(json.dumps(value, default=str) + '\n'); stream.flush()
+    except OSError as error:
+        if error.errno not in (errno.ENOSPC,errno.EDQUOT):raise
 
 
 def save_state(attempt, state, **detail):
@@ -563,7 +567,11 @@ class Worker:
                     terminal.pop(path, None)
         feedback = response.get('capacity_feedback')
         if feedback is not None and (self.profile.get('slot_policy') or {}).get('mode') == 'auto':
-            atomic(self.capacity_state_dir / 'CAPACITY_FEEDBACK.json', feedback)
+            try:
+                path=self.capacity_state_dir/'CAPACITY_FEEDBACK.json'
+                if not path.is_file() or read(path)!=feedback:atomic(path,feedback)
+            except OSError as error:
+                if error.errno not in (errno.ENOSPC,errno.EDQUOT):raise
 
     def resource_snapshot(self):
         return Resources.resource_snapshot(self.profile)
@@ -592,14 +600,14 @@ class Worker:
         saved = read(profile_path)
         resource_path = attempt/'OWNED_RESOURCES.json'
         previous = read(resource_path) if resource_path.is_file() else {}
-        job = dict(state='TRANSFERRED', resource_class=Resources.measured_resource_class(
+        job = dict(state='TRANSFERRED', terminal_success=Resources.successful_terminal_sample(attempt), resource_class=Resources.measured_resource_class(
             assignment['request'], assignment.get('q3_evaluator'), saved, preparation_detail=True,
             workload=assignment.get('preparation_workload')),
             dp_workers=max(saved.get('dp_workers') or 1, saved.get('task_cpu_count') or 1),
             peak_rss_bytes=previous.get('peak_rss_bytes', 0), observed_cpu_cores=previous.get('observed_cpu_cores', 0))
         self.terminal_resources[attempt] = job
         observation = Resources.owned_preparation_observation(attempt, assignment, saved, job['peak_rss_bytes'])
-        if observation is not None:
+        if observation is not None and observation.get('completed') is True:
             self.terminal_preparation_observations[attempt] = observation
 
     def _cached_prefixes(self):
@@ -667,8 +675,14 @@ class Worker:
                        peak_rss_bytes=peak,current_rss_bytes=sample['rss_bytes'],
                        rss_high_water_sum_bytes=max(previous.get('rss_high_water_sum_bytes',0),sample.get('rss_high_water_sum_bytes',0)),
                        **cpu_observation)
-            if state in ('ASSIGNED', 'STARTING', 'RUNNING', 'UNKNOWN') and (self.profile.get('slot_policy') or {}).get('mode') == 'auto':
-                atomic(path, dict(observed, **job))
+            if resource in ('COMPLETED_PENDING_TRANSFER','TRANSFERRED'):
+                job['terminal_success']=Resources.successful_terminal_sample(attempt)
+            if (state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN') and resource!='EXITED'
+                    and (self.profile.get('slot_policy') or {}).get('mode')=='auto'
+                    and Resources.owned_sample_changed(previous,job)):
+                try:atomic(path,dict(observed,**job))
+                except OSError as error:
+                    if error.errno not in (errno.ENOSPC,errno.EDQUOT):raise
             if type(saved.get('task_memory_bytes')) is int and saved['task_memory_bytes']>0:
                 job['declared_memory_bytes']=saved['task_memory_bytes']
             jobs.append(job)
@@ -691,9 +705,13 @@ class Worker:
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
                       reasons=report['reasons'], limits=report['limits'],
                       dp_workers_per_q3=report['dp_workers_per_q3'], feedback=report['feedback'])
-            if state != previous:atomic(state_path, state)
-            if self.profile.get('persist_resource_offer') is True:
-                atomic(self.work / 'RESOURCE_OFFER.json', report)
+            try:
+                comparable=lambda value:{key:item for key,item in value.items() if key not in ('decision_clock','monotonic')}
+                if comparable(state)!=comparable(previous):atomic(state_path,state)
+                if self.profile.get('persist_resource_offer') is True:
+                    atomic(self.work / 'RESOURCE_OFFER.json', report)
+            except OSError as error:
+                if error.errno not in (errno.ENOSPC,errno.EDQUOT):raise
         return report
 
     def _http(self, endpoint, payload):
@@ -745,6 +763,8 @@ class Worker:
         attempt.mkdir(parents=True, exist_ok=True)
         # ASSIGNMENT becomes visible only after the exact request/profile are durable.
         selected_profile = select_host_profile(self.profile, assignment)
+        if not Preparation.is_preparation(assignment):
+            selected_profile['host_prefix_cache_directories']=list(Storage.prefix_caches(self.profile))
         if 'pbs' in self.profile:
             selected_profile['pbs'] = deepcopy(self.profile['pbs'])
         atomic(attempt / 'ORIGINAL_REQUEST.json', assignment['request'])
@@ -1003,7 +1023,12 @@ class Worker:
 
     def tick(self, acquire=True):
         for attempt, assignment in list(self.records.items()):
-            self._service_attempt(attempt, assignment)
+            try:self._service_attempt(attempt, assignment)
+            except OSError as error:
+                if error.errno not in (errno.ENOSPC,errno.EDQUOT):raise
+                # Keep the original spool owner. The next tick reconciles its
+                # durable receipt; other attempts can still be harvested.
+                continue
         return self._poll_assignments(acquire)
 
     def pending(self):

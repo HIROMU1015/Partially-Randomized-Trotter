@@ -7,6 +7,40 @@ import threading
 
 
 SEQUENCE = 'pbs_state_checkpoint_seq'
+PROFILE_TABLE = 'pbs_state_preparation_profiles_v1'
+PROFILE_REF = 'pbs_state_preparation_profiles_ref'
+
+
+def compact_pbs_state(state):
+    """Intern repeated fixed preparation profiles in one atomic JSON document.
+
+    No external index, journal or additional hash is needed. The original
+    allocation specification is restored exactly by the existing state reader.
+    """
+    table=[];allocations={}
+    for token, row in state.get('allocations',{}).items():
+        spec=row.get('spec') or {};profile=spec.get('profile') or {}
+        if 'preparation_profiles' not in profile:
+            allocations[token]=row;continue
+        value=profile['preparation_profiles']
+        try:index=table.index(value)
+        except ValueError:index=len(table);table.append(value)
+        compact=dict(profile);compact.pop('preparation_profiles');compact[PROFILE_REF]=index
+        allocations[token]=dict(row,spec=dict(spec,profile=compact))
+    return dict(state,allocations=allocations,**{PROFILE_TABLE:table})
+
+
+def expand_pbs_state(state):
+    if PROFILE_TABLE not in state:return state
+    table=state.pop(PROFILE_TABLE)
+    for row in state.get('allocations',{}).values():
+        profile=(row.get('spec') or {}).get('profile') or {}
+        if PROFILE_REF not in profile:continue
+        index=profile.pop(PROFILE_REF)
+        if type(index) is not int or not 0<=index<len(table) or 'preparation_profiles' in profile:
+            raise ValueError('Invalid PBS preparation profile reference')
+        profile['preparation_profiles']=deepcopy(table[index])
+    return state
 
 
 def _journal(path):
@@ -18,7 +52,7 @@ def _read(path):
     while True:
         with path.open('r') as stream:
             before=os.fstat(stream.fileno())
-            state=json.load(stream)
+            state=expand_pbs_state(json.load(stream))
         sequence=int(state.pop(SEQUENCE,0))
         gap=False
         try:

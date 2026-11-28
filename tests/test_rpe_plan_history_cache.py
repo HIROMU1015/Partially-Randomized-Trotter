@@ -44,6 +44,11 @@ class SavedHistoryDeltas(unittest.TestCase):
         first_dir=optimizer_history_directory(first,self.executor)
         second_dir=optimizer_history_directory(second,self.executor)
         self.assertEqual(first_dir,second_dir)
+        # Different checkout paths share the same disposable DB namespace.
+        old_root=self.executor.root
+        self.executor.root=self.root/'other-release'
+        try:self.assertEqual(optimizer_history_directory(second,self.executor),first_dir)
+        finally:self.executor.root=old_root
         self.assertTrue(first_dir.is_relative_to(state))
         self.evidence(1)
         with HistoryCache(first_dir/'FULL_PF.sqlite3') as original:

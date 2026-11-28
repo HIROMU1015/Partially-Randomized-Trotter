@@ -324,7 +324,9 @@ def main():
             c = C.Completion.__new__(C.Completion)
             c.directory = root
             c.settings = {'exploratory_cost': True}
-            old = dict(request={}, method='PR_DF', status='READY_FOR_SEARCH', prices=None,
+            import threading
+            c.lock=threading.RLock();c.state_path=root/'STATE.json'
+            old = dict(key='candidate',request={}, method='PR_DF', status='READY_FOR_SEARCH', prices=None,
                        configuration_id='candidate', configuration={'fixed': True},
                        directory='candidate', signal={'saved': True}, intake={'binding_id': 'saved'})
             c.state = {'records': {'candidate': old}}
@@ -351,7 +353,7 @@ def main():
             r=dict(key='selected',status='HELD_WITH_REASON',reason='price missing',configuration={'commit':'cfg','path':'cfg'},signal={'packet':'fixed'},intake={'binding':'fixed'},registry_at_hold='old')
             cfg=dict(spec=dict(L_D=6,formula='2nd',kappa={'value':'2'},delta_pf='0.1'),rounds=[])
             q=dict(complete=True,rows=[{'unit_price_RZ':{'numerator':7,'denominator':1}}])
-            with patch.object(C,'ROOT',Path(tmp)),patch.object(c,'service',return_value=q)as service,patch.object(c,'save'),patch.object(C,'publish',return_value='published'),patch.object(C,'value',return_value=cfg):
+            with patch.object(C,'ROOT',Path(tmp)),patch.object(c,'service',return_value=q)as service,patch.object(c,'save_record'),patch.object(C,'publish',return_value='published'),patch.object(C,'value',return_value=cfg):
                 out=c.refresh_price_hold(r)
             self.assertEqual(out['status'],'READY_FOR_SEARCH')
             self.assertEqual(out['previous_hold']['reason'],'price missing')
@@ -453,3 +455,34 @@ def test_fixed_schedule_keys_cache_returns_independent_list():
             assert C.fixed_schedule_keys(loc,{})==['fixed-key']
             assert compute.call_count==1
     finally:C._fixed_json_locator.cache_clear()
+
+
+def test_shortlist_quote_cannot_overwrite_concurrent_record_change(tmp_path):
+    c=C.Completion.__new__(C.Completion);c.directory=tmp_path;c.settings={'exploratory_cost':True};c.lock=threading.RLock()
+    c.state_path=tmp_path/'STATE.json';(tmp_path/'candidate').mkdir()
+    record=dict(key='candidate',configuration_id='candidate',method='PR_DF',status='READY_FOR_SEARCH',prices=None,
+                request={},configuration={'fixed':True},directory='candidate',signal={'saved':True},intake={'binding':'fixed'})
+    c.state={'records':{'candidate':record}}
+    c.stage_executor=SimpleNamespace(executor=SimpleNamespace(store=SimpleNamespace(row=lambda _:None)))
+    def quote(*_):
+        with c.lock:record['status']='HELD_WITH_REASON'
+        return {'complete':True}
+    def refresh(work,**kwargs):
+        assert work is not record
+        work['prices']=[1]
+    with patch.object(C,'ROOT',tmp_path),patch.object(C,'value',return_value={}), \
+         patch.object(c,'price_registry_digest',return_value='fixed'),patch.object(c,'df_price_evidence_snapshot',return_value='fixed'), \
+         patch.object(c,'initial_quote',side_effect=quote),patch.object(c,'refresh_price_hold',side_effect=refresh),patch.object(c,'save_record') as save:
+        c.prepare_shortlist_prices({'candidate'},stop_requested=lambda:False)
+    assert record['status']=='HELD_WITH_REASON' and record['prices'] is None
+    save.assert_not_called()
+
+
+def test_record_journal_checkpoints_when_large(tmp_path):
+    c=object.__new__(C.Completion);c.state_path=tmp_path/'STATE.json';c.lock=threading.RLock()
+    record={'key':'one','status':'READY'};c.state={'records':{'one':record}};c.save()
+    record['synthetic']='x'*(1024**2+1)
+    c.save_record(record)
+    journal=tmp_path/'STATE_DELTAS.jsonl'
+    assert journal.read_bytes()==b''
+    assert C.read_completion_state(c.state_path)==c.state

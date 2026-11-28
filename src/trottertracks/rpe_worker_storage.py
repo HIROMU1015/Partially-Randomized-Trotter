@@ -252,8 +252,8 @@ def reclaim_verified_duplicates(profile, proof, *, spools=None, compute_samples=
 
 def prefix_caches(profile):
     profiles = [profile, *(rule['profile'] for rule in profile.get('route_profiles', []))]
-    return tuple(dict.fromkeys(p['prefix_cache_directory'] for p in profiles
-                               if p.get('prefix_cache_directory')))
+    return tuple(dict.fromkeys([*profile.get('host_prefix_cache_directories',()),
+                                *(p['prefix_cache_directory'] for p in profiles if p.get('prefix_cache_directory'))]))
 
 
 def monitored_prefix_caches(policy, paths):
@@ -1509,9 +1509,6 @@ class BackgroundStorage:
                         value.update(accepting_new_jobs=False,reason='FILESYSTEM_SPACE_LOW')
             except OSError:
                 value.update(accepting_new_jobs=False,reason='STORAGE_MEASUREMENT_PENDING')
-        if self.cleanup is None and duplicate_reclaim_target(value):
-            self.cleanup=self.pool.submit(reclaim_from_measurement,self.policy,value,
-                spools=self.spools,cache_directories=self.caches,du_timeout=10)
         if self.cleanup_error is not None:
             value['cleanup_error'] = self.cleanup_error
         return value

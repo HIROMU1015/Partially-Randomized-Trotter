@@ -1082,3 +1082,37 @@ def test_pf_provider_sparse_index_keeps_source_and_publication(tmp_path):
     assert (workspace/'src/base.py').read_text()=='fixed source'
     assert (workspace/'src/new.py').read_text()=='candidate evidence'
     assert git('show',source+':docs/archive/71.json',cwd=workspace)=='71'
+
+
+def test_stable_bundle_generations_bound_request_growth_and_reconstruct(tmp_path):
+    import random
+    root=tmp_path/'controller';root.mkdir()
+    def git(*args,cwd=root):
+        return subprocess.check_output(['git',*args],cwd=cwd,text=True,stderr=subprocess.PIPE).strip()
+    git('init','-q');git('config','user.name','fixture');git('config','user.email','fixture@example.invalid')
+    (root/'provider.py').write_text('fixed');git('add','.');git('commit','-qm','source')
+    source=git('rev-parse','HEAD');worker=tmp_path/'worker';git('clone','-q',str(root),str(worker))
+    cache=ArtifactCache(tmp_path/'cache');run=tmp_path/'run'
+    def bridge():
+        return B.DistributedPreparationBridge(SimpleNamespace(artifact_cache=cache,run_dir=run),root,
+                   {'bundle_fixed_source_only':True,'stable_input_bundle':True})
+    rng=random.Random(42);saved={}
+    for i in range(35):
+        raw=rng.randbytes(16384);name=f'input-{i}.bin';(root/name).write_bytes(raw)
+        git('add',name);git('commit','-qm',f'publish {i}')
+        if i in (0,15,16,31,32,34):
+            locators=[dict(commit=git('rev-parse','HEAD'),path=name,sha256=hashlib.sha256(raw).hexdigest())]
+            locators.append(dict(commit=source,path='provider.py',sha256=hashlib.sha256(b'fixed').hexdigest()))
+            saved[i]=(locators,bridge()._bundle(root,source,locators))
+    def size(i):return cache.path(saved[i][1][-1]['sha256']).stat().st_size
+    assert size(16)<size(15)//4 and size(32)<size(31)//4
+    assert saved[34][1][:3]==saved[32][1][:3]
+    for i,(locators,bundles) in saved.items():
+        assert bridge()._bundle(root,source,locators)==bundles
+        # All packs, including the direct headers, remain consumable by the
+        # existing worker without fetching or altering fixed SOURCE.
+        owned=W._clone(worker,tmp_path/f'owned-{i}',bundles,cache)
+        assert git('rev-parse','HEAD',cwd=owned)==source
+        W._verify_fixed_git_inputs(owned,locators)
+    locators,bundles=saved[34];cache.path(bundles[-1]['sha256']).unlink()
+    assert bridge()._bundle(root,source,locators)==bundles

@@ -860,6 +860,10 @@ class Gateway:
                 if spec.get('hchain'):
                     spec['hchain'].setdefault('reuse_preparation_leaves', True)
                     spec['hchain'].setdefault('compact_intermediate_reports', True)
+                else:
+                    # READY family metadata is externalized only for new
+                    # schedule checkpoints; existing requested rounds stay fixed.
+                    spec.setdefault('compact_family_metadata',True)
                 distributed=spec.get('executor',{}).get('distributed')
                 if distributed:
                     # Pin transport identity on newly prepared runs only.
@@ -869,7 +873,6 @@ class Gateway:
                     if distributed.get('local_worker'):
                         distributed.setdefault('local_result_manifest', True)
                     distributed.setdefault('compact_candidate_requests', True)
-                    distributed.setdefault('offline_export_delta', True)
                     if spec.get('hchain'):
                         distributed.setdefault('hchain_compressed_proof', True)
                         distributed.setdefault('hchain_cas_inputs', True)
@@ -2076,7 +2079,7 @@ def driver_restart_hold(run, spec):
     try:
         checkpoint = load(run/'KAPPA_STATE.json')
         if (checkpoint['round_id'] != spec['round_id'] or checkpoint.get('stop')
-                or checkpoint.get('schema') != 'RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V1'):
+                or checkpoint.get('schema') not in ('RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V1','RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V2')):
             return 'CHECKPOINT_NOT_RESUMABLE'
         with (run/'FAST_DRIVER.lock').open('rb') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

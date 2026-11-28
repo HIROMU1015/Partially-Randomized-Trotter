@@ -969,9 +969,85 @@ def test_exclusive_mailbox_restart_scans_only_active(tmp_path,monkeypatch):
     assert W.mailbox(profile,'ack',{'job_id':assignment['job_id'],'attempt_id':assignment['attempt_id']})['duplicate']
 
 
-def test_indexed_spool_rejects_legacy_history(tmp_path):
-    import pytest
-    profile,assignment=fixture(str(tmp_path));attempt=Path(profile['work_dir'])/'old'/'attempt';attempt.mkdir(parents=True)
+def test_indexed_spool_rebuilds_legacy_history_and_after_source_change(tmp_path):
+    profile,assignment=fixture(str(tmp_path));profile['mailbox_indexed_spool']=True
+    attempt=Path(profile['work_dir'])/assignment['job_id']/assignment['attempt_id'];attempt.mkdir(parents=True)
     W.atomic(attempt/'ASSIGNMENT.json',assignment)
-    with pytest.raises(ValueError,match='fresh dedicated spool'):
-        W.Worker(dict(profile,mailbox_indexed_spool=True),'http://unused',metadata_fast=True)
+    W.atomic(attempt/'WORKER_STATE.json',{'state':'TRANSFERRED','detail':{}})
+    first=W.Worker(profile,'http://unused',metadata_fast=True)
+    try:first._resource_offer()
+    finally:first.close()
+    index=Path(profile['work_dir'])/'MAILBOX_ACTIVE_V1.json'
+    saved=W.read(index);saved['identity']['source']='old-source';W.atomic(index,saved)
+    second=W.Worker(profile,'http://unused',metadata_fast=True)
+    try:
+        assert attempt in second.records
+        assert second._resource_offer()['occupied']==0
+    finally:second.close()
+    index.write_text('corrupt fixture')
+    third=W.Worker(profile,'http://unused',metadata_fast=True)
+    try:assert third._resource_offer()['occupied']==0
+    finally:third.close()
+
+
+def test_terminal_advisory_index_compacts_and_recovers_corruption(tmp_path):
+    from types import SimpleNamespace
+    import json
+    index=tmp_path/'TERMINAL_METADATA.jsonl'
+    index.write_text(''.join(json.dumps({'path':'job/attempt','n':i})+'\n' for i in range(160)))
+    worker=SimpleNamespace(work=tmp_path)
+    assert W.Worker._read_terminal_index(worker)=={'job/attempt':{'path':'job/attempt','n':159}}
+    assert len(index.read_text().splitlines())==1
+    index.write_text('not json\n')
+    assert W.Worker._read_terminal_index(worker)=={}
+    assert not index.exists()
+
+
+def test_worker_rechecks_foreign_owner_without_relaunch(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    attempt=tmp_path/'job/attempt';assignment={'job_id':'job','attempt_id':'attempt','request_sha256':'fixed'}
+    worker=W.Worker.__new__(W.Worker);worker.outside_current_run={attempt:100};worker.reported={}
+    calls=[];worker._reconcile=lambda *_:{'state':'COMPLETED_PENDING_TRANSFER','detail':{}}
+    worker._launch=lambda *_:(_ for _ in ()).throw(AssertionError('must not launch retained result'))
+    def post(endpoint,payload):
+        calls.append(endpoint)
+        return {'ok':True,'state':'UNKNOWN'}
+    worker._post=post
+    monkeypatch.setattr(W.time,'monotonic',lambda:99)
+    worker._service_attempt(attempt,assignment,transfer=False);assert not calls
+    monkeypatch.setattr(W.time,'monotonic',lambda:101)
+    worker._service_attempt(attempt,assignment,transfer=False)
+    assert calls==['/v1/attempt','/v1/state'] and attempt not in worker.outside_current_run
+    worker.outside_current_run[attempt]=100;worker._reconcile=lambda *_:{'state':'ASSIGNED','detail':{}}
+    worker._service_attempt(attempt,assignment,transfer=False)
+    assert attempt in worker.outside_current_run  # only redispatch can launch
+
+
+def test_legacy_readiness_probe_constructor_with_native_overlay(monkeypatch):
+    from trottertracks import rpe_plan_readiness as R,rpe_host_eligibility as H
+    class LegacyProbe:
+        def __init__(self):pass
+    monkeypatch.setattr(R,'RuntimeProbeBatch',LegacyProbe)
+    def fingerprint(assignment,profile,*,runtime_cache=None):
+        assert isinstance(runtime_cache,LegacyProbe)
+        return {'fixed':assignment['job_id']}
+    monkeypatch.setattr(H,'current_host_fingerprint',fingerprint)
+    challenges=[{'job_id':name,'request':{'route':{'kind':'artificial'}}} for name in ('a','b')]
+    worker=W.Worker.__new__(W.Worker);worker.profile={}
+    assert worker._check_challenges(challenges,{'slots':2})['host_fingerprints']=={'a':{'fixed':'a'},'b':{'fixed':'b'}}
+    assert W.host_fingerprints({},challenges,view_cache=object())['readiness_errors']=={}
+
+
+def test_selected_attempt_preserves_host_wide_prefix_budget(tmp_path):
+    profile,assignment=fixture(str(tmp_path))
+    profile['storage_limit']={'limit_bytes':10*2**30,'roots':[str(tmp_path)],'sample_path':str(tmp_path/'sample.json')}
+    routed=dict(profile,prefix_cache_directory=str(tmp_path/'routed'))
+    profile['route_profiles']=[dict(route_kind='artificial',profile=routed)]
+    worker=W.Worker(profile,'http://unused')
+    try:
+        worker._acquire(assignment)
+        selected=W.read(Path(profile['work_dir'])/assignment['job_id']/assignment['attempt_id']/'WORKER_PROFILE.json')
+        assert 'route_profiles' not in selected
+        assert set(W.Storage.prefix_caches(selected))=={profile['prefix_cache_directory'],routed['prefix_cache_directory']}
+        assert W.validate_assignment(selected,assignment)['execution_profile']['prefix_cache_max_bytes']==7*2**30//2
+    finally:worker.close()

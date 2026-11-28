@@ -39,9 +39,10 @@ def test_same_split_shortlist_lanes_do_not_wait_for_other_candidates(tmp_path,mo
     monkeypatch.setattr(rpe_q3_resources,'controller_metadata_workers',lambda **_:2)
     comp=P.Completion.__new__(P.Completion);comp.settings={'exploratory_cost':True};comp.directory=tmp_path
     comp.stage_executor=SimpleNamespace(executor=SimpleNamespace(store=SimpleNamespace(row=lambda _:None)))
-    comp.state={'records':{}};barrier=threading.Barrier(2);calls=[]
+    comp.state={'records':{}};comp.lock=threading.RLock();comp.state_path=tmp_path/'STATE.json'
+    barrier=threading.Barrier(2);calls=[]
     for j in ('a','b'):
-        folder=tmp_path/j;folder.mkdir();comp.state['records'][j]=dict(method='PR_DF',status='READY_FOR_SEARCH',prices=None,
+        folder=tmp_path/j;folder.mkdir();comp.state['records'][j]=dict(key=j,method='PR_DF',status='READY_FOR_SEARCH',prices=None,
             configuration_id=j,configuration={'fixture':j},design={'L_D':2},request={'design':{'L_D':2}},directory=str(folder))
     comp.price_registry_digest=lambda:'same';comp.df_price_evidence_snapshot=lambda record:record['configuration_id']
     comp.initial_quote=lambda *a:{'complete':False};comp.save=lambda:None
@@ -442,3 +443,16 @@ def test_externalized_family_metadata_checkpoint_restores_exact_values(tmp_path)
     key=compact['families']['a']['configuration']['family_metadata_sha256']
     (tmp_path/'FAMILY_STATIC'/f'{key}.json').write_text('{}')
     with pytest.raises(ValueError,match='digest differs'):hydrate_family_metadata(compact,tmp_path)
+
+
+def test_new_compact_checkpoint_schema_is_explicit_and_old_format_readable(tmp_path):
+    from trottertracks.rpe_width_checkpoint import externalize_family_metadata,hydrate_family_metadata
+    import pytest
+    state={'schema':'RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V1','families':{'a':{'status':'READY_METADATA','configuration':{'fixed':1}}}}
+    old=externalize_family_metadata(state,tmp_path,new_schema=False)
+    new=externalize_family_metadata(state,tmp_path)
+    assert new['schema']=='RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V2'
+    assert old['schema']==state['schema']
+    assert hydrate_family_metadata(new,tmp_path)==hydrate_family_metadata(old,tmp_path)==state
+    new.pop('family_metadata_storage')
+    with pytest.raises(ValueError,match='V2 family metadata layout'):hydrate_family_metadata(new,tmp_path)

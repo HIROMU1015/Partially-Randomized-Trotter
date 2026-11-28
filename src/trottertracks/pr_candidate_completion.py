@@ -914,6 +914,10 @@ class Completion:
                 finally:os.close(fd)
             self.state['record_checkpoint_seq'] = sequence
             last[record['key']]=encoded
+            # Retain bounded replay cost even when no structural change
+            # triggers a full checkpoint for a long-running search.
+            if journal.stat().st_size>max(1024**2,self.state_path.stat().st_size):
+                self.save()
 
     def save(self):
         with self.lock:
@@ -1121,7 +1125,7 @@ class Completion:
                 or [row['unit_price_RZ'] for row in current['rows']] != record['prices']):
             raise ValueError('CONTINUATION_PRICE_EVIDENCE_DIFFERS')
 
-    def _refresh_held_candidate(self,record,**kwargs):
+    def _refresh_held_candidate(self,record,*,error_field='metadata_refresh_error',**kwargs):
         """Called under the Completion lock by complete(). Quote off-lane.
 
         A changed record or price registry is not overwritten by stale quote
@@ -1134,7 +1138,7 @@ class Completion:
         prior=deepcopy(record);work=deepcopy(record)
         try:registry=self.price_registry_digest()
         except (Held,ValueError,KeyError,OSError,subprocess.CalledProcessError) as exc:
-            record['metadata_refresh_error']=str(exc);self.save_record(record)
+            record[error_field]=str(exc);self.save_record(record)
             return record
         active.add(key_)
         error=None;result=None
@@ -1149,14 +1153,14 @@ class Completion:
         current=self.state['records'].get(key_)
         if current is not record or current!=prior:return current or record
         if error is not None:
-            record['metadata_refresh_error']=error;self.save_record(record)
+            record[error_field]=error;self.save_record(record)
             return record
         try:changed=registry!=self.price_registry_digest()
         except (Held,ValueError,KeyError,OSError,subprocess.CalledProcessError) as exc:
-            record['metadata_refresh_error']=str(exc);self.save_record(record)
+            record[error_field]=str(exc);self.save_record(record)
             return record
         if changed:return record
-        work.pop('metadata_refresh_error',None)
+        work.pop(error_field,None)
         if work!=prior:
             record.clear();record.update(work);self.save_record(record)
         return record if result is not None else None
@@ -1189,7 +1193,7 @@ class Completion:
         if not quote.get('complete'):
             record['registry_at_hold']=digest
             if not admit_unpriced:
-                if persist:self.save()
+                if persist:self.save_record(record)
                 return None
         fixed=publish([d],'Reuse newly available candidate prices without scientific retry')
         record.update(previous_hold=dict(status=record['status'],reason=record.get('reason')),
@@ -1204,41 +1208,56 @@ class Completion:
             record.pop('price_status', None)
         else:
             record['price_status'] = 'EXPLORATORY_PRICE_UNAVAILABLE'
-        if persist:self.save()
+        if persist:self.save_record(record)
         return record
 
     def refresh_exploratory_prices(self):
         if not self.settings.get('exploratory_cost'):
             return
         self.ingest_price_results()
-        for record in self.state['records'].values():
-            if record['status'] == 'READY_FOR_SEARCH' and record.get('prices') is None:
-                try:
-                    self.refresh_price_hold(record)
-                except (Held, ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
-                    record['exploratory_price_reason'] = str(error)
-                    self.save()
+        with self.lock:
+            keys = list(self.state['records'])
+            for key_ in keys:
+                record = self.state['records'].get(key_)
+                if record and record['status'] == 'READY_FOR_SEARCH' and record.get('prices') is None:
+                    self._refresh_held_candidate(record,error_field='exploratory_price_reason')
 
     def prepare_shortlist_prices(self, candidates, *, stop_requested, on_ready=None):
         """Complete approximate prices for evaluated PR-DF candidates by the existing planner."""
         if not candidates or not self.settings.get('exploratory_cost') or getattr(self, 'stage_executor', None) is None:
             return
         store = self.stage_executor.executor.store
-        eligible = [record for record in list(self.state['records'].values())
-                    if record.get('method') == 'PR_DF' and record.get('status') == 'READY_FOR_SEARCH'
-                    and record.get('prices') is None and not preparation_retry_protected(record)
-                    and ({record.get('configuration_id'), record.get('installed_configuration_id')} & candidates)]
+        with self.lock:
+            eligible = [record for record in self.state['records'].values()
+                        if record.get('method') == 'PR_DF' and record.get('status') == 'READY_FOR_SEARCH'
+                        and record.get('prices') is None and not preparation_retry_protected(record)
+                        and ({record.get('configuration_id'), record.get('installed_configuration_id')} & candidates)]
 
-        def prepare_record(record):
+        def prepare_record(original):
             if stop_requested():
                 return
+            key_=original['key']
+            # Work on a private record while the quote/price stages run. The
+            # full STATE serializer and other candidates see only committed
+            # records; no expensive preparation holds the Completion lock.
+            with self.lock:
+                if (self.state['records'].get(key_) is not original or original.get('status')!='READY_FOR_SEARCH'
+                        or original.get('prices') is not None or preparation_retry_protected(original)):return
+                prior=deepcopy(original)
+            record=deepcopy(prior)
+            def commit():
+                with self.lock:
+                    if self.state['records'].get(key_) is not original or original!=prior:return False
+                    original.clear();original.update(record)
+                    self.save_record(original)
+                    return True
             request = record['request']
             directory = (ROOT/record['directory']).resolve()
             if (request.get('horizon_parent') or not directory.is_relative_to(self.directory.resolve())
                     or (directory/'STOP.json').exists()):
                 record['stage_progress'] = dict(q3='READY', price='PRICE_OWNER_WAITING',
                     price_requested=True, price_reason='ORIGINAL_WORKSPACE_OR_STOP_REQUIRES_RECONCILIATION')
-                self.save()
+                commit()
                 return
             previous = record.get('shortlist_price_attempt', {})
             job = previous.get('job_id') or record.get('pending_preparation_job')
@@ -1251,16 +1270,13 @@ class Completion:
             try:
                 cref = record['configuration']
                 config = value(cref)
-                # Keep the original workspace and any fixed stage it owns.
                 quote = self.initial_quote(config, cref, directory)
                 if not quote['complete']:
                     self.df_price(cref, quote, directory, directory/'PRICE_RULES.json',
                                   request.get('tail_descriptor') or record.get('deferred_tail_descriptor'),
                                   shortlist=True)
-                self.refresh_price_hold(record, force=True)
+                self.refresh_price_hold(record, force=True, persist=False)
                 attempt['reason'] = 'PRICES_READY' if record.get('prices') is not None else 'PRICE_EVIDENCE_INCOMPLETE'
-                if on_ready is not None and record.get('prices') is not None:
-                    on_ready(record)
             except PreparationWait as error:
                 attempt.update(job_id=error.job_id or job, reason=str(error))
                 pending = store.row(attempt['job_id']) if attempt['job_id'] else None
@@ -1273,7 +1289,8 @@ class Completion:
             record['stage_progress'] = dict(q3='READY',
                 price='AVAILABLE' if record.get('prices') is not None else 'REQUIRED_FOR_RANKING',
                 price_requested=True, price_reason=attempt.get('reason'))
-            self.save()
+            if commit() and on_ready is not None and record.get('prices') is not None:
+                on_ready(record)
 
         # The exact group and physical-cell locks in df_price protect aliases.
         # Do not serialize independent candidates by split or hold their lane
@@ -1473,7 +1490,7 @@ class Completion:
                             old['preparation_recovery'] = evidence
                             old['reason'] = ('PREPARATION_RESULT_MISMATCH:ORIGINAL_AUDIT_OUTPUT_MISSING:'
                                              + evidence['job_id'] + ':' + evidence['reason'])
-                            self.save()
+                            self.save_record(old)
                             return dict(old, resumed=True)
                         received_preparation = any(
                             reconcile(d, old.get('reason') or '')
@@ -1564,7 +1581,7 @@ class Completion:
                     request['tail_descriptor']=dict(commit=dc,path=rel(descriptor))
                     with self.lock:
                         rec['resolved_tail_descriptor']=request['tail_descriptor']
-                        self.save()
+                        self.save_record(rec)
                     generated=self.service('df-generate',request,d,tag='DF_GENERATE_WITH_DESCRIPTOR')
                 if generated['status']!='CONFIGURATION_READY':raise Held('CONFIGURATION:'+str(generated))
                 config=generated['configuration'];prepared=None
@@ -1588,7 +1605,7 @@ class Completion:
                     reused_physical_configuration=twin['configuration'],new_scientific_calls=0,
                     design=dict(L_D=config['spec']['L_D'],formula=config['spec']['formula'],kappa=enc(dec(config['spec']['kappa']['value'])),delta_pf=config['spec']['delta_pf']),
                     schedule=deepcopy(twin.get('schedule',[])))
-                self.save();return rec
+                self.save_record(rec);return rec
             failed_twin=next((old for old in records
                 if old is not rec and old.get('method')==request['method']and preparation_retry_protected(old)
                 and old.get('configuration')and physical_evaluation_contract(value(old['configuration']))==physical),None)
@@ -2174,8 +2191,10 @@ class Completion:
             raise Held('DF_HORIZON_PREFIX_REBIND_DOES_NOT_MATCH_PARENT')
         revised.pop('installation_hold', None)
         with self.lock:
+            if self.state['records'].get(record['key']) is not record:
+                raise Held('DF_HORIZON_RECORD_OWNERSHIP_CHANGED')
             self.state['records'][record['key']] = revised
-            self.save()
+            self.save_record(revised)
         return revised
 
     def initial_quote(self,config,cref,d):

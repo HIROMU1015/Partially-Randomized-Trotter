@@ -40,8 +40,8 @@ def exchange(left, right):
         raise OSError(error, os.strerror(error), str(left))
 
 
-def eligible(state, run, min_age):
-    if run.resolve() in protected_run_directories(state):
+def eligible(state, run, min_age, *, protected=None):
+    if run.resolve() in (protected_run_directories(state) if protected is None else protected):
         return None
     current = optional(state/'CURRENT_TARGET.json').get('run_id')
     launch, end = optional(run/'LAUNCH.json'), optional(run/'EXIT.json')
@@ -99,11 +99,11 @@ def copy_verified(source, target, digest, size):
             temporary.unlink(missing_ok=True)
 
 
-def archive_one(state, run, archive_root, *, min_age=86400, minimum_bytes=GIB):
+def archive_one(state, run, archive_root, *, min_age=86400, minimum_bytes=GIB, protected=None):
     source = run/'distributed/artifacts'
     if source.is_symlink() or not source.is_dir():
         return None
-    launch = eligible(state, run, min_age)
+    launch = eligible(state, run, min_age, protected=protected)
     if launch is None:
         return None
     items = inventory(source)
@@ -200,6 +200,7 @@ def archive_old(state, mount=MOUNT, *, min_age=86400, pressure_bytes=120*GIB):
         reconcile_parked(state, mount)
         errors = []
         checked = 0
+        protected = protected_run_directories(state)
         for item in optional(state/'RUNS.json').values():
             run = Path(item['run_directory']).resolve()
             # Only local registered run stores, never external or live trees.
@@ -207,7 +208,7 @@ def archive_old(state, mount=MOUNT, *, min_age=86400, pressure_bytes=120*GIB):
                 continue
             checked += 1
             try:
-                result = archive_one(state, run, archive_root, min_age=min_age)
+                result = archive_one(state, run, archive_root, min_age=min_age, protected=protected)
             except (OSError, ValueError, KeyError, sqlite3.Error) as error:
                 errors.append(dict(run_id=run.name, reason=str(error)[:160]))
                 continue

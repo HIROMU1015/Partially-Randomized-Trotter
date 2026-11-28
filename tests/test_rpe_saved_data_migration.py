@@ -10,8 +10,8 @@ import pytest
 
 from rpe_saved_data_migration import (copy_saved_tree,migrate_git_repository,prepare_evidence_service,inventory,
     stage_git_object_store,copy_compressed_file,restore_compressed_file)
-from rpe_romutail_retention import (compact_stopped_provider_sources,pack_stopped_diagnostics,
-    retire_stopped_diagnostics,restore_stopped_layout,storage_dependency_inventory)
+from rpe_romutail_retention import (share_stopped_provider_sources,share_stopped_diagnostics,
+    restore_stopped_layout,storage_dependency_inventory)
 from trottertracks.rpe_local0_search import Gateway,RequestError,write,load
 from test_rpe_local0_search import fixture_config,request
 
@@ -154,14 +154,33 @@ def setup_retained(tmp_path):
     return state,run,workspace,original,transfer,nonduplicate,receipt,gate,seen
 
 
+def legacy_provider_fixture(run,workspace):
+    from trottertracks.rpe_worker_storage import compact_provider_source
+    write(run/'RETAINED_LEGACY_PROVIDER_SOURCE.json',{'run_id':run.name})
+    assert compact_provider_source(workspace,git(workspace,'rev-parse','HEAD'))>0
+
+
+def legacy_diagnostic_fixture(run,archive,original,transfer):
+    """Create the historical format without exercising a removed writer."""
+    import base64,lzma
+    digest=hashlib.sha256(transfer.read_bytes()).hexdigest()
+    with lzma.open(archive,'wt') as writer:
+        writer.write(json.dumps({'schema':'RPE_DIAGNOSTIC_ARCHIVE_V1','run_id':run.name})+'\n')
+        for path in (original,transfer):
+            writer.write(json.dumps({'path':path.relative_to(run).as_posix(),'sha256':digest,
+                                     'data':base64.b64encode(path.read_bytes()).decode()})+'\n')
+    write(run/'RETAINED_DIAGNOSTICS.json',dict(schema='RPE_RETAINED_DIAGNOSTICS_V1',run_id=run.name,
+          archive=str(archive),archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+          files={transfer.relative_to(run).as_posix():digest}))
+    transfer.unlink()
+
+
 def test_legacy_source_and_diagnostic_retirement_resume_compatibility(tmp_path):
     state,run,workspace,original,transfer,nonduplicate,receipt,gate,seen=setup_retained(tmp_path)
     before=inventory(workspace);fixed=load(run/'CONTROLLER_CONFIG.json');arch=tmp_path/'diagnostics.xz'
-    assert compact_stopped_provider_sources(state,run.name)['compacted']==0
-    assert compact_stopped_provider_sources(state,run.name,legacy_restore=True)['compacted']==1
+    legacy_provider_fixture(run,workspace)
     assert not (workspace/'src/file.py').exists() and (workspace/'src/local.py').read_text()=='unique'
-    pack_stopped_diagnostics(state,run.name,arch)
-    assert retire_stopped_diagnostics(state,run.name,arch)['retired']==1
+    legacy_diagnostic_fixture(run,arch,original,transfer)
     assert not transfer.exists() and original.exists() and nonduplicate.exists() and receipt.exists()
     assert gate.handle(dict(action='status',run_id=run.name))['status']=='STATUS'
     assert not transfer.exists()  # status remains non-mutating
@@ -181,14 +200,14 @@ def test_legacy_source_and_diagnostic_retirement_resume_compatibility(tmp_path):
     assert result['preflight']['saved_layout_recovery']['diagnostic_files']==1
     assert inventory(workspace)==before and load(run/'CONTROLLER_CONFIG.json')==fixed
     assert not (run/'RETAINED_DIAGNOSTICS.json').exists()
-    assert transfer.read_bytes()==original.read_bytes()
+    assert transfer.samefile(original)
 
 
 def test_old_gateway_explicit_restore_keeps_unique_files_and_protects_owner(tmp_path):
     state,run,workspace,original,transfer,nonduplicate,receipt,gate,seen=setup_retained(tmp_path)
     arch=tmp_path/'diagnostics.xz'
-    assert compact_stopped_provider_sources(state,run.name,legacy_restore=True)['compacted']==1
-    pack_stopped_diagnostics(state,run.name,arch);retire_stopped_diagnostics(state,run.name,arch)
+    legacy_provider_fixture(run,workspace)
+    legacy_diagnostic_fixture(run,arch,original,transfer)
     write(state/'CURRENT_TARGET.json',{'run_id':run.name,'run_directory':str(run)})
     with pytest.raises(ValueError,match='No stopped registered run'):restore_stopped_layout(state,run.name)
     (state/'CURRENT_TARGET.json').unlink()
@@ -201,6 +220,73 @@ def test_unsettled_attempt_blocks_legacy_retention(tmp_path):
     state,run,workspace,original,transfer,nonduplicate,receipt,gate,seen=setup_retained(tmp_path)
     with sqlite3.connect(run/'distributed/QUEUE.sqlite3') as db:
         db.execute("UPDATE jobs SET state='UNKNOWN'")
-    result=compact_stopped_provider_sources(state,run.name,legacy_restore=True)
-    assert result['compacted']==0 and 'Unsettled worker ownership' in result['skipped'][0]['reason']
+    result=share_stopped_provider_sources(state,run.name)
+    assert result['shared_files']==0 and 'Unsettled worker ownership' in result['skipped'][0]['reason']
     assert (workspace/'src/file.py').is_file() and not (run/'RETAINED_LEGACY_PROVIDER_SOURCE.json').exists()
+
+
+def test_stage_object_store_rejects_enclosing_repo_discovery(tmp_path):
+    source=tmp_path/'outer';init(source)
+    view=source/'planning/receipt-object-view';view.mkdir(parents=True)
+    (view/'objects').symlink_to(source/'.git/objects')
+    with pytest.raises(ValueError,match='root of the requested Git view'):
+        stage_git_object_store(view,tmp_path/'staged')
+    assert not (tmp_path/'staged').exists()
+
+
+def test_share_diagnostics_preserves_paths_and_skips_existing_hardlinks(tmp_path):
+    state,run,workspace,original,transfer,nonduplicate,receipt,gate,seen=setup_retained(tmp_path)
+    assert not transfer.samefile(original)
+    assert share_stopped_diagnostics(state,run.name)['shared_files']==1
+    assert transfer.samefile(original) and not (run/'RETAINED_DIAGNOSTICS.json').exists()
+    assert share_stopped_diagnostics(state,run.name)=={'shared_files':0,'reclaimed_bytes':0}
+    assert nonduplicate.exists() and receipt.exists()
+
+
+def test_cold_raw_copy_falls_back_when_hardlinks_are_unavailable(tmp_path,monkeypatch):
+    import errno
+    import rpe_saved_data_migration as M
+    source=tmp_path/'result.json';source.write_bytes(b'{"fixture":true}\n')
+    def unsupported(*args,**kwargs):raise OSError(errno.EOPNOTSUPP,'fixture non-POSIX FS')
+    monkeypatch.setattr(M.os,'link',unsupported)
+    archive=tmp_path/'cold/raw.xz';result=M.copy_compressed_file(source,archive)
+    dest=tmp_path/'restored.json';M.restore_compressed_file(archive,dest,result['sha256'])
+    assert dest.read_bytes()==source.read_bytes()
+
+
+def test_trial_copy_reports_linked_worktree_pointer(tmp_path):
+    source=tmp_path/'source';init(source)
+    linked=tmp_path/'linked';git(source,'worktree','add','--detach',str(linked))
+    result=copy_saved_tree(linked,tmp_path/'cold/linked')
+    assert not result['independent'] and result['git_external_refs']==['.git']
+
+
+def test_object_only_view_stages_only_missing_objects_against_local_store(tmp_path):
+    from rpe_saved_data_migration import stage_missing_git_objects
+    source=tmp_path/'source';init(source)
+    target=tmp_path/'target';subprocess.run(['git','clone','--no-hardlinks',str(source),str(target)],check=True,capture_output=True)
+    orphan=source/'orphan';orphan.write_text('only one missing historical object');oid=git(source,'hash-object','-w',str(orphan));orphan.unlink()
+    alternate=target/'.git/objects/info/alternates';alternate.parent.mkdir(exist_ok=True);alternate.write_text(str(source/'.git/objects')+'\n')
+    view=source/'planning/receipt-object-view';view.mkdir(parents=True);(view/'objects').symlink_to(source/'.git/objects')
+    before=inventory(target)
+    staged=tmp_path/'delta.git';result=stage_missing_git_objects(view,staged,target/'.git/objects')
+    assert result['missing_objects']==1 and inventory(target)==before
+    assert git(staged,'cat-file','-p',oid)=='only one missing historical object'
+
+
+def test_explicit_stopped_layout_restores_append_log_without_changing_external_bytes(tmp_path):
+    import hashlib
+    from trottertracks.rpe_optimizer_concurrent import reuse_history
+    state,run,*_=setup_retained(tmp_path)
+    source=tmp_path/'external-progress.jsonl';raw=b'{"event":"RESULT_REUSE","job":"j","host_id":"host"}\n'
+    source.write_bytes(raw);path=run/'PROGRESS.jsonl';path.unlink(missing_ok=True);path.symlink_to(source)
+    prior=reuse_history(path)
+    write(state/'CURRENT_TARGET.json',{'run_id':run.name,'run_directory':str(run)})
+    with pytest.raises(ValueError,match='No stopped registered run'):restore_stopped_layout(state,run.name)
+    assert path.is_symlink()
+    (state/'CURRENT_TARGET.json').unlink()
+    assert restore_stopped_layout(state,run.name)['external_logs']==1
+    assert not path.is_symlink() and hashlib.sha256(path.read_bytes()).digest()==hashlib.sha256(raw).digest()
+    assert reuse_history(path)==prior
+    with path.open('ab') as stream:stream.write(b'new append\n')
+    assert source.read_bytes()==raw

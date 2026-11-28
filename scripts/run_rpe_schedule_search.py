@@ -760,8 +760,6 @@ def apply_worker_trial(spec, trial, *, run_dir=None):
             distributed.setdefault('preparation_provider_hosts', {}).update(
                 {provider:['local'] for provider in STAGES})
             distributed['preparation']['local_shared_git_inputs'] = True
-            env = offline.input_environment([ROOT])
-            os.environ['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = env['GIT_ALTERNATE_OBJECT_DIRECTORIES']
 
 
 @contextmanager
@@ -1151,7 +1149,7 @@ class WidthDriver:
         self.state = O.load_json(self.state_file) if self.state_file.exists() else dict(
             schema='RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V1', round_id=self.spec['round_id'],
             requested_widths=self.widths, cycle=0, points=[], families={}, history=[])
-        if self.state.get('schema') != 'RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V1':
+        if self.state.get('schema') not in ('RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V1','RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V2'):
             raise ValueError('Preserve the old single-width run; use an independent multi-width directory')
         if self.state['round_id'] != self.spec['round_id'] or self.state['requested_widths'] != self.widths:
             raise ValueError('Run belongs to different requested widths or round')
@@ -1161,6 +1159,7 @@ class WidthDriver:
         loader = spec_from_file_location('trottertracks.rpe_width_checkpoint', journal_path)
         journal = module_from_spec(loader);loader.loader.exec_module(journal)
         self.compact_family_metadata=self.spec.get('compact_family_metadata') is True or 'family_metadata_storage' in self.state
+        self.compact_family_schema=(not self.state_file.exists() or self.state.get('schema')=='RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V2')
         self.state=journal.hydrate_family_metadata(self.state,self.run)
         self.family_metadata_module=journal
         self.point_journal = journal.PointJournal(self.run/'POINT_PROGRESS.jsonl', self.state)
@@ -1212,7 +1211,7 @@ class WidthDriver:
             from trottertracks.rpe_q3_coordinator import atomic_json
             def save_snapshot(snapshot):
                 if getattr(self,'compact_family_metadata',False):
-                    snapshot=self.family_metadata_module.externalize_family_metadata(snapshot,self.run)
+                    snapshot=self.family_metadata_module.externalize_family_metadata(snapshot,self.run,new_schema=getattr(self,'compact_family_schema',False))
                 atomic_json(self.state_file,snapshot)
             history = getattr(self, 'history_journal', None)
             if history is not None:
@@ -3250,7 +3249,21 @@ class WidthDriver:
             if replay_executor is not None and any(h.get('replay_exact') is True
                     for h in getattr(replay_executor,'prior_q3_holds',())):
                 replay_executor.replay_prior_q3(wait=False)
-                while self.exact_replay_active(replay_executor):
+                # Other methods can keep filling a genuinely continuing slice.
+                # Keep the receipt wait when a budget/step/final boundary is
+                # reached, so a fixed attempt is not lost at termination.
+                caps=self.spec.get('max_new_q3_per_method',{})
+                launched=self.state.get('q3_launched',{})
+                all_spent=bool(result) and any(launched.values()) and all(
+                    type(caps.get(m)) is int and launched.get(m,0)>=caps[m] for m in result)
+                more_work=(getattr(self,'rule_stop',False) and (getattr(self,'pf_more',False)
+                           or any(r['stop_reason']=='WORK_SLICE_YIELDED' for r in result.values()))
+                           or getattr(self,'preparation_queue_advanced',False)
+                           or getattr(self,'shortlist_price_changed',False))
+                can_continue=(more_work and not all_spent and
+                              not any(r['stop_reason']=='STEP_LIMIT' for r in result.values())
+                              and (end is None or self.state['cycle']<end))
+                while not can_continue and self.exact_replay_active(replay_executor):
                     if (self.run/'STOP_REQUESTED.json').exists() or replay_executor._user_stop_requested():
                         self.state['stop']=dict(reason='USER_REQUESTED_STOP',UTC=K.now());self.save();return
                     if replay_executor.state.failure:raise RuntimeError(str(replay_executor.state.failure))

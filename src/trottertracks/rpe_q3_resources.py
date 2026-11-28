@@ -284,6 +284,13 @@ def owned_cpu_observation(sample,previous,observed,*,window_seconds=0):
 
 
 
+def owned_sample_changed(previous, job):
+    # Current instantaneous RSS/cumulative CPU are reported in memory. The
+    # durable sample needs the high-water marks, state and CPU-window anchor.
+    return any(previous.get(key)!=value for key,value in job.items()
+               if key not in ('current_rss_bytes','cpu_seconds'))
+
+
 def child_cpu_seconds():
     try:
         import resource
@@ -373,6 +380,18 @@ def valid_q3_execution_receipt(sample, request, receipt, outcome, *, policy_host
             and receipt['returncode']==0 and receipt.get('signal') is None
             and outcome['status'] in ('MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD','INCONCLUSIVE'))
     except (KeyError, TypeError, ValueError):
+        return False
+
+
+def successful_terminal_sample(attempt):
+    """A released slot is not evidence of a completed workload."""
+    try:
+        receipt=json.loads((Path(attempt)/'PROCESS_RETURN.json').read_bytes())
+        outcome=json.loads((Path(attempt)/'OUTCOME.json').read_bytes())
+        return (receipt.get('returncode')==0 and receipt.get('signal') is None
+                and outcome.get('status') in ('PREPARATION_COMPLETE',
+                    'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD'))
+    except (OSError,ValueError,AttributeError):
         return False
 
 
@@ -772,7 +791,30 @@ def comparable_q3_class_reservations(measured, waiting, *, compatible_sources=()
     return reservations
 
 
-def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False):
+def cross_release_trial_reservations(measured, waiting):
+    """Resource estimates only: one trial from the same count-DP workload shape.
+
+    Source equality is still required for scientific reuse. An unknown
+    backend or larger shot workload retains the ordinary isolation path.
+    """
+    result={}
+    for kind in waiting:
+        if not isinstance(kind,str):continue
+        fields=kind.split(':')
+        if len(fields)!=8 or fields[:2]!=['q3','count_dp'] or not fields[-1].isdigit():continue
+        samples=[]
+        for old,sample in measured.items():
+            parts=old.split(':')
+            if (len(parts)==8 and parts[:3]==fields[:3] and parts[5:-1]==fields[5:-1]
+                    and parts[-1].isdigit() and int(parts[-1])>=int(fields[-1])
+                    and sample.get('peak_rss_bytes',0)>0):samples.append(sample)
+        if samples:
+            result[kind]={key:max(sample.get(key,0) for sample in samples)
+                          for key in ('peak_rss_bytes','dp_workers','observed_cpu_cores')}
+    return result
+
+
+def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False, single_trials=()):
     """Pack measured demand in priority order, charging each class separately."""
     def footprint(kind):
         sample = peaks[kind]
@@ -806,6 +848,8 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
         cpu_slots = max(0, int(free_cpu // cpu_need))
         memory_slots = max(0, int(free_memory // rss))
         fits = min(cpu_slots, memory_slots, counts[kind])
+        if kind in single_trials:
+            fits=min(fits, 0 if any(job.get('resource_class')==kind for job in occupied) else 1)
         if explicit is not None:
             fits = min(fits, explicit-len(occupied)-total)
         if fits > 0:
@@ -841,13 +885,14 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
     isolated = None
     declared_classes = set()
     inferred_classes = set()
+    cross_release_trials = set()
     pack_classes = policy.get('pack_measured_task_classes') is True
     if policy.get('separate_task_resources'):
-        if state.get('schema')=='RPE_Q3_SLOT_STATE_V1' and state.get('task_resource_peak_scope')!='TERMINAL_ONLY':
+        if state.get('schema')=='RPE_Q3_SLOT_STATE_V1' and state.get('task_resource_peak_scope')!='SUCCESSFUL_TERMINAL_ONLY':
             # Legacy automatic slot state may contain a small running RSS.
             # Rebuild from retained terminal receipts on first new-version poll.
             state['task_resource_peaks']={}
-        state['task_resource_peak_scope']='TERMINAL_ONLY'
+        state['task_resource_peak_scope']='SUCCESSFUL_TERMINAL_ONLY'
         peaks = state.setdefault('task_resource_peaks', {})
         seed_reduced_q3_cpu_classes(peaks, profile.get('q3_cpu_policy'))
         active = set(feedback.get('ready_task_classes', ()))
@@ -863,7 +908,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 # isolated class into a measured one on the next poll.
                 entry = running_lower.setdefault(kind, {})
             elif job['state'] in ('COMPLETED_PENDING_TRANSFER','TRANSFERRED','EXITED'):
-                entry = peaks.setdefault(kind, {})
+                entry = (peaks if job.get('terminal_success') is True and job['state']!='EXITED'
+                         else running_lower).setdefault(kind,{})
             else:
                 continue
             for metric in ('peak_rss_bytes', 'observed_cpu_cores', 'dp_workers'):
@@ -887,6 +933,12 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             for kind,sample in inferred.items():
                 peaks[kind]=sample
                 inferred_classes.add(kind)
+            waiting = active | set(feedback.get('ready_task_class_order',())) | occupied_classes
+            cross = cross_release_trial_reservations(measured_peaks,
+                [kind for kind in waiting if not peaks.get(kind,{}).get('peak_rss_bytes') and kind not in declarations])
+            peaks.update(cross)
+            cross_release_trials.update(cross)
+            inferred_classes.update(cross)
         for kind,declared in declarations.items():
             memory=declared.get('memory_bytes'); cpus=declared.get('cpu')
             if type(memory) is not int or memory<=0 or type(cpus) is not int or cpus<=0:continue
@@ -1020,7 +1072,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             and resources.get('allocation_bounds_complete') is not False and not unmeasured_class):
         mixed = feedback.get('mixed_task_class_quotas') is True
         slots, offered_classes, cpu_limit, memory_limit, quotas = _measured_class_slots(
-            waiting, offered_classes, peaks, jobs, resources, cpu, memory, explicit, mixed=mixed)
+            waiting, offered_classes, peaks, jobs, resources, cpu, memory, explicit, mixed=mixed, single_trials=cross_release_trials)
         if mixed:
             class_quotas = quotas
         target = occupied + slots
@@ -1054,6 +1106,9 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
     if inferred_classes:
         report['comparable_trial_classes']=sorted(inferred_classes)
         report['memory_estimate_scope']='PROVISIONAL_SAME_RUNTIME_LARGER_SHOT_SAMPLE_WITH_HEADROOM'
+    if cross_release_trials:
+        report['cross_release_trial_classes']=sorted(cross_release_trials)
+        report['memory_estimate_scope']='PROVISIONAL_SAME_WORKLOAD_SHAPE_CROSS_SOURCE_SINGLE_TRIAL_WITH_HEADROOM'
     if offered_classes is not None:
         report['admitted_task_classes'] = offered_classes
     if class_quotas is not None:

@@ -84,8 +84,10 @@ def restore_retained_diagnostics(run):
     if any(path.parts[:2]!=('distributed','transfers') for path in selected):
         raise ValueError('Only transfer diagnostics may be retained')
     # Validate the entire archive and all existing paths before restoring any.
-    found=set()
+    found=set(); originals={}
     for relative,digest,raw in diagnostic_rows(archive,run.name):
+        if relative.parts[0]=='jobs':
+            originals.setdefault((relative.parts[2],relative.name,digest),[]).append(run/relative)
         if relative not in selected:continue
         path=run/relative
         if digest!=selected[relative] or path.resolve()!=path or (path.exists() and file_sha(path)!=digest):
@@ -99,6 +101,15 @@ def restore_retained_diagnostics(run):
         if path.exists():continue
         if path.resolve()!=path:raise ValueError('Diagnostic restore escapes original path')
         path.parent.mkdir(parents=True,exist_ok=True)
+        candidates=originals.get((relative.parts[2],relative.name,digest),[])
+        if len(candidates)==1:
+            original=candidates[0]
+            if original.resolve()==original and original.is_file() and file_sha(original)==digest:
+                try:
+                    os.link(original,path);restored+=1
+                    sync_directory(path.parent)
+                    continue
+                except OSError:pass  # cross-device legacy layout retains byte-copy fallback
         with tempfile.NamedTemporaryFile(dir=path.parent,prefix='.restore-',delete=False) as out:
             temporary=Path(out.name)
             try:

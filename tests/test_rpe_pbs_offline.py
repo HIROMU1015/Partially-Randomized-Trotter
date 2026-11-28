@@ -627,7 +627,8 @@ def test_shared_local_git_inputs_omit_bundle_only_with_visible_locators(tmp_path
     bridge.settings={}
     assert not bridge._shared_local_git_inputs(source,inputs)
     from types import SimpleNamespace
-    bridge.executor=SimpleNamespace(local_shared_preparation_providers={'PF_AUDIT'})
+    monkeypatch.delenv('GIT_ALTERNATE_OBJECT_DIRECTORIES')
+    bridge.executor=SimpleNamespace(local_shared_preparation_providers={'PF_AUDIT'},local_shared_git_object_directories=str(root/'.git/objects'))
     assert bridge._bundle(root,source,inputs,provider='PF_AUDIT')==[]
     assert not bridge._shared_local_git_inputs(source,inputs,provider='PF_COMPILE')
 
@@ -1034,6 +1035,10 @@ def test_unstarted_partition_fence_replays_and_worker_cannot_restart_after_conta
     atomic(allocation/'PROFILE.json',{'pbs':{'offline_plan':{'sha256':sha}}})
     atomic(allocation/'STATE.json',{'partition_handoff_protocol':1})
     atomic(allocation/'CONTROL.json',{'contact':100})
+    ended=remote/'allocations'/'old-ended';ended.mkdir()
+    atomic(ended/'PROFILE.json',{'pbs':{'offline_plan':{'sha256':sha}}})
+    atomic(ended/'PILOT.json',{'token':'old-generation','managed_host':'pbs-old'})
+    atomic(ended/'SESSION_END.json',{'reason':'DETACHED_BEFORE_START'})
     unit=pbs_units(plan)[0];request={'unit':unit['id'],'plan_sha256':sha}
     with pytest.raises(ValueError,match='not safely expired'):
         gateway.fence_unstarted_partition(remote,request,now=120)
@@ -1232,3 +1237,39 @@ def test_delta_export_hchain_q3_includes_and_recovers_only_referenced_cas(tmp_pa
     assert len(calls)==first
     with pytest.raises(ValueError,match='manifest differs'):
         manager._import_offline_q3_inputs(connection,'token',{},request,staging,'PR_DF','j')
+
+
+def test_positive_preparation_budget_cannot_silently_starve_partition():
+    from trottertracks.rpe_pbs_offline import divide_budget
+    with pytest.raises(ValueError,match='cannot cover'):
+        divide_budget(1,[{'id':'a'},{'id':'b'}],weights={'a':1,'b':1},minimum_positive=True)
+
+
+def test_explicit_delta_export_rejects_old_gateway_coverage(tmp_path):
+    from trottertracks.rpe_pbs import PbsManager
+    from types import SimpleNamespace
+    plan={'round':{'executor':{'distributed':{'offline_export_delta':True}}}}
+    manager=SimpleNamespace(directory=tmp_path,offline_plan=plan)
+    gateway=SimpleNamespace(call=lambda request:{'jobs':{},'coverage':{'part':'terminal'}})
+    with pytest.raises(ValueError,match='requires a gateway cursor'):
+        PbsManager._offline_progress(manager,gateway,'token')
+    gateway.call=lambda request:{'jobs':{},'coverage':{},'cursor':0}
+    assert PbsManager._offline_progress(manager,gateway,'token')[0]['cursor']==0
+
+
+def test_legacy_delta_export_hot_journal_recovers_on_read(tmp_path):
+    import sqlite3,subprocess,sys,importlib.util
+    from trottertracks.rpe_pbs_offline import export_count,open_delta_export
+    spec=importlib.util.spec_from_file_location('delta_gateway_hot',ROOT/'scripts/rpe_pbs_gateway.py')
+    gateway=importlib.util.module_from_spec(spec);spec.loader.exec_module(gateway)
+    db=open_delta_export(tmp_path)
+    with db:
+        db.executemany('INSERT INTO results(key,record) VALUES (?,?)',[(str(i),'"'+'x'*4096+'"') for i in range(100)])
+    db.close()
+    index=tmp_path/'RESULTS.sqlite3';journal=tmp_path/'RESULTS.sqlite3-journal'
+    for reader in (lambda:export_count(tmp_path),lambda:gateway.offline_index(tmp_path)[1]):
+        subprocess.run([sys.executable,'-c',"import sqlite3,os,sys; db=sqlite3.connect(sys.argv[1]); db.execute('PRAGMA cache_size=5'); db.execute('BEGIN IMMEDIATE'); db.execute(\"UPDATE results SET record='broken'\"); os._exit(0)",str(index)],check=True)
+        assert journal.exists() and journal.stat().st_size>512
+        assert reader()==100
+        with sqlite3.connect(index) as saved:
+            assert saved.execute('SELECT count(*) FROM results WHERE record LIKE ?',('"x%',)).fetchone()[0]==100

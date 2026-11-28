@@ -4,7 +4,6 @@ import argparse
 import base64
 import ctypes
 from contextlib import closing
-from itertools import zip_longest
 import hashlib
 import json
 import os
@@ -329,51 +328,65 @@ def share_stopped_provider_git_packs(state, run_id=None):
     return dict(shared_files=shared,reclaimed_bytes=reclaimed)
 
 
-def compact_stopped_provider_sources(state,run_id,*,legacy_restore=False):
-    """Compact only clean provider files whose pinned Resume can restore them.
+def share_stopped_provider_sources(state,run_id):
+    """Share clean, tracked SOURCE files across one settled run's workspaces.
 
-    Reuse the ordinary provider compactor; never change a fixed code root or
-    Git objects. Old releases without the restore path remain untouched.
+    The provider paths stay in place, including under old fixed controllers.
+    Do not share changed/untracked evidence or rewrite any Git object.
     """
-    from trottertracks.rpe_worker_storage import compact_provider_source
-    import ast
-    result=dict(compacted=0,reclaimed_bytes=0,skipped=[])
+    from trottertracks.rpe_worker_storage import provider_source_blobs
+    from trottertracks.rpe_saved_layout import provider_workspaces
+    from recover_stopped_rpe_run import has_owned_attempts
+    result=dict(shared_files=0,reclaimed_bytes=0,skipped=[])
     for run,launch in stopped_runs(state):
         if run.name!=run_id:continue
-        config=optional(run/'CONTROLLER_CONFIG.json')
-        try:
-            code=Path(config['code_root']).resolve(strict=True)/'src/trottertracks/pf_distributed_preparation.py'
-            tree=ast.parse(code.read_text())
-            if not any(isinstance(node,ast.Call) and isinstance(node.func,ast.Name)
-                       and node.func.id=='restore_provider_source' for node in ast.walk(tree)):
-                if not legacy_restore:
-                    raise ValueError('Pinned Resume does not restore retained provider source')
-        except (OSError,KeyError,ValueError,SyntaxError) as error:
-            result['skipped'].append(dict(run=run.name,reason=str(error)));continue
-        if legacy_restore:
-            from recover_stopped_rpe_run import has_owned_attempts
-            with stopped_lock(state,run,launch,protect_references=True):
-                if has_owned_attempts(run):
-                    result['skipped'].append(dict(run=run.name,reason='Unsettled worker ownership prevents legacy source compaction'))
-                    continue
-        pf=run/'pf_auto'
-        for candidates in [pf/'candidates',*pf.glob('price-recovery/recheck-*/candidates')]:
-            for workspace in candidates.glob('*/pf_auto/pf_completion/provider_workspace'):
-                try:
-                    if workspace.resolve()!=workspace:continue
-                    marker=optional(workspace.parent/'PROVIDER_SOURCE.json')
-                    source=marker['source']
-                    if not re.fullmatch('[0-9a-f]{40,64}',source):raise ValueError('Unfixed provider source')
-                    with stopped_lock(state,run,launch,protect_references=True):
-                        if legacy_restore:
-                            # The ordinary new Gateway restores this layout;
-                            # an older Gateway must use --restore-saved-layout
-                            # before handing control to its fixed controller.
-                            atomic_json(run/'RETAINED_LEGACY_PROVIDER_SOURCE.json',dict(run_id=run.name))
-                        size=compact_provider_source(workspace,source)
-                    if size:result['compacted']+=1;result['reclaimed_bytes']+=size
-                except (OSError,KeyError,ValueError,subprocess.SubprocessError) as error:
-                    result['skipped'].append(dict(workspace=str(workspace),reason=str(error)))
+        with stopped_lock(state,run,launch,protect_references=True):
+            if has_owned_attempts(run):
+                result['skipped'].append(dict(run=run.name,reason='Unsettled worker ownership prevents source sharing'))
+                continue
+        seen={}
+        for workspace in provider_workspaces(run):
+            try:
+                marker=optional(workspace.parent/'PROVIDER_SOURCE.json');source=marker['source']
+                if not re.fullmatch('[0-9a-f]{40,64}',source):raise ValueError('Unfixed provider source')
+                if (workspace.parent/'RETAINED_PROVIDER_SOURCE.json').exists():continue
+                base=provider_source_blobs(workspace,source);current=provider_source_blobs(workspace,'HEAD')
+                names=[];facts={}
+                for name,binding in base.items():
+                    path=workspace/name
+                    if (current.get(name)!=binding or '\n' in name or '\r' in name
+                            or path.resolve()!=path or not path.is_file()):continue
+                    mode=stat.S_IMODE(path.stat().st_mode)
+                    if bool(mode&stat.S_IXUSR)!=(binding[1]==b'100755'):continue
+                    names.append(name);facts[name]=(identity(path),mode)
+                if not names:continue
+                hashes=subprocess.check_output(['git','hash-object','--no-filters','--stdin-paths'],cwd=workspace,
+                    input=os.fsencode('\n'.join(names)+'\n'),stderr=subprocess.PIPE).splitlines()
+                if len(hashes)!=len(names):raise ValueError('Provider source hash count differs')
+                with stopped_lock(state,run,launch,protect_references=True):
+                    if has_owned_attempts(run):raise ValueError('Unsettled worker ownership prevents source sharing')
+                    for name,oid in zip(names,hashes):
+                        path=workspace/name;fact,mode=facts[name]
+                        if oid!=base[name][0] or identity(path)!=fact or stat.S_IMODE(path.stat().st_mode)!=mode:continue
+                        readonly=mode&~0o222;key=(source,oid,readonly)
+                        original=seen.setdefault(key,(path,fact))[0]
+                        original_fact=seen[key][1]
+                        if original==path or original.samefile(path):continue
+                        source_stat=original.stat();target_stat=path.stat()
+                        if identity(original)!=original_fact or target_stat.st_nlink!=1:continue
+                        # Do not change permissions of a file shared outside
+                        # our known run. Previously readonly links need no chmod.
+                        if stat.S_IMODE(source_stat.st_mode)&0o222 and source_stat.st_nlink!=1:continue
+                        temporary=path.with_name('.source-share-'+uuid.uuid4().hex)
+                        try:
+                            os.link(original,temporary)
+                            original.chmod(readonly)
+                            os.replace(temporary,path)
+                            result['shared_files']+=1
+                            result['reclaimed_bytes']+=target_stat.st_blocks*512
+                        finally:temporary.unlink(missing_ok=True)
+            except (OSError,KeyError,ValueError,subprocess.SubprocessError) as error:
+                result['skipped'].append(dict(workspace=str(workspace),reason=str(error)))
     return result
 
 
@@ -570,176 +583,67 @@ def archive_terminal_rpc_large_files(state, mount=MOUNT, *, run_id=None, session
 
 
 
-def _queue_db_signature(path):
-    return tuple(identity(item) if item.is_file() and not item.is_symlink() else None
-                 for item in (path,Path(str(path)+'-wal'),Path(str(path)+'-shm')))
-
-
-def _offline_queue(path):
-    # No WAL/SHM is allowed; immutable reads do not create either sidecar.
-    return closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1',uri=True))
-
-
-def _queue_is_settled(path):
-    with _offline_queue(path) as db:
-        return db.execute("SELECT 1 FROM jobs WHERE state NOT IN ('ACCEPTED','CANCELLED') LIMIT 1").fetchone() is None
-
-
-def _same_queue_contents(original, compacted):
-    """Compare every schema entry and ordered row, including original rowids."""
-    with _offline_queue(original) as a, _offline_queue(compacted) as b:
-        if b.execute('PRAGMA quick_check').fetchall()!=[('ok',)]:return False
-        schema="SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
-        left=a.execute(schema).fetchall();right=b.execute(schema).fetchall()
-        if left!=right:return False
-        for pragma in ('user_version','application_id'):
-            if a.execute('PRAGMA '+pragma).fetchone()!=b.execute('PRAGMA '+pragma).fetchone():return False
-        for kind,name,_,definition in left:
-            if kind!='table':continue
-            quoted='"'+name.replace('"','""')+'"'
-            query='SELECT rowid,* FROM '+quoted+' ORDER BY rowid'
-            if definition and 'WITHOUT ROWID' in definition.upper():
-                columns=a.execute('PRAGMA table_info('+quoted+')').fetchall()
-                keys=[row[1] for row in sorted((r for r in columns if r[5]),key=lambda r:r[5])]
-                query='SELECT * FROM '+quoted+' ORDER BY '+','.join('"'+k.replace('"','""')+'"' for k in keys)
-            if any(x!=y for x,y in zip_longest(a.execute(query),b.execute(query))):return False
-        return True
-
-
-def compact_stopped_queues(state, run_id=None, *, minimum_bytes=64*1024**2):
-    """Reclaim freelist pages only in settled ended ledgers, retaining every row."""
-    results=[]
-    for run,launch in stopped_runs(state):
-        if run_id is not None and run.name!=run_id:continue
-        dbpath=run/'distributed/QUEUE.sqlite3'
-        if not dbpath.is_file() or dbpath.is_symlink():continue
-        wal=Path(str(dbpath)+'-wal');shm=Path(str(dbpath)+'-shm')
-        # A WAL-backed active or unresolved ledger is never replaced.
-        if (wal.exists() or wal.is_symlink() or shm.exists() or shm.is_symlink()
-                or dbpath.stat().st_nlink != 1 or not _queue_is_settled(dbpath)):
-            results.append(dict(run_id=run.name,status='OWNED_OR_WAL_HELD'));continue
-        before=_queue_db_signature(dbpath)
-        with _offline_queue(dbpath) as db:
-            free=db.execute('PRAGMA freelist_count').fetchone()[0]*db.execute('PRAGMA page_size').fetchone()[0]
-        if free<minimum_bytes:continue
-        tmp=dbpath.with_name('.queue-vacuum-'+uuid.uuid4().hex+'.sqlite3')
-        exchanged=False
-        try:
-            if shutil.disk_usage(dbpath.parent).free<dbpath.stat().st_size:
-                results.append(dict(run_id=run.name,status='INSUFFICIENT_WORKSPACE'));continue
-            with _offline_queue(dbpath) as db:
-                db.execute('VACUUM INTO ?', (str(tmp),))
-            # VACUUM INTO defaults to rollback journaling; preserve a WAL ledger's format.
-            with dbpath.open('rb') as stream:
-                stream.seek(18); journal_header=stream.read(2)
-            if journal_header==b'\x02\x02':
-                with closing(sqlite3.connect(tmp)) as db:
-                    if db.execute('PRAGMA journal_mode=WAL').fetchone()!=('wal',):
-                        raise ValueError('Unable to preserve WAL format')
-            if not _same_queue_contents(dbpath,tmp):
-                results.append(dict(run_id=run.name,status='CONTENT_OR_ROWID_DIFFERS'));continue
-            with tmp.open('rb') as stream:os.fsync(stream.fileno())
-            with stopped_lock(state,run,launch,protect_references=True):
-                if (_queue_db_signature(dbpath)!=before or wal.exists() or wal.is_symlink()
-                        or shm.exists() or shm.is_symlink() or dbpath.stat().st_nlink!=1
-                        or not _queue_is_settled(dbpath)
-                        or optional(run/'EXIT.json').get('invocation_id')!=launch['invocation_id']):
-                    results.append(dict(run_id=run.name,status='OWNERSHIP_CHANGED'));continue
-                info=dbpath.stat();os.chmod(tmp,stat.S_IMODE(info.st_mode))
-                reclaimed=info.st_blocks*512-tmp.stat().st_blocks*512
-                if reclaimed<=0:continue
-                exchange(dbpath,tmp)
-                exchanged=True
-                # The verified new DB is now visible; the original remains at tmp until synced.
-                fd=os.open(dbpath.parent,os.O_RDONLY|os.O_DIRECTORY)
-                try:os.fsync(fd)
-                finally:os.close(fd)
-                tmp.unlink()
-                results.append(dict(run_id=run.name,status='COMPACTED_VERIFIED',reclaimed_bytes=reclaimed))
-        finally:
-            # An exception after exchange must retain the old DB for recovery.
-            if tmp.exists() and not exchanged:tmp.unlink()
-    return dict(runs=results,reclaimed_bytes=sum(r.get('reclaimed_bytes',0) for r in results))
-
-
-
-def pack_stopped_diagnostics(state,run_id,archive):
-    """Create a lossless diagnostic archive; do not delete any original path."""
-    import lzma
-    archive=Path(archive);archive.parent.mkdir(parents=True,exist_ok=True)
-    if archive.exists():raise ValueError('Diagnostic archive already exists')
-    run,launch=next(((r,l) for r,l in stopped_runs(state) if r.name==run_id),(None,None))
-    if run is None:raise ValueError('No stopped registered run')
-    db_path=run/'distributed/QUEUE.sqlite3'
-    names=('TRANSPORT_TIMING.jsonl','JOB_STAGES.jsonl','WORKER_COLLECT_RETURN.json')
-    temporary=archive.with_name(archive.name+'.tmp-'+uuid.uuid4().hex);count=size=0
-    try:
-        with stopped_lock(state,run,launch,protect_references=True),closing(sqlite3.connect(db_path.as_uri()+'?mode=ro',uri=True)) as db, lzma.open(temporary,'wt',encoding='utf-8') as writer:
-            writer.write(json.dumps({'schema':'RPE_DIAGNOSTIC_ARCHIVE_V1','run_id':run_id})+'\n')
-            for job,method,attempt in db.execute("SELECT job_id,method,attempt_id FROM jobs WHERE state='ACCEPTED'"):
-                for folder in (run/'jobs'/safe_name(method)/safe_name(job),run/'distributed/transfers'/safe_name(job)/safe_name(attempt)):
-                    for name in names:
-                        path=folder/name
-                        if path.resolve()!=path or not path.is_file():continue
-                        before=identity(path);raw=path.read_bytes()
-                        if identity(path)!=before:raise ValueError('Diagnostic changed during archive')
-                        writer.write(json.dumps({'path':str(path.relative_to(run)),'sha256':hashlib.sha256(raw).hexdigest(),
-                                                 'data':base64.b64encode(raw).decode()},separators=(',',':'))+'\n')
-                        count+=1;size+=len(raw)
-        if verify_diagnostic_archive(temporary,run_id)!=count:raise ValueError('Diagnostic archive verification differs')
-        with temporary.open('rb') as stream:os.fsync(stream.fileno())
-        os.link(temporary,archive)
-        fd=os.open(archive.parent,os.O_RDONLY|os.O_DIRECTORY)
-        try:os.fsync(fd)
-        finally:os.close(fd)
-        return dict(files=count,original_bytes=size,archive_bytes=archive.stat().st_size,originals_preserved=True)
-    finally:temporary.unlink(missing_ok=True)
-
-
 def verify_diagnostic_archive(archive,run_id):
     from trottertracks.rpe_saved_layout import diagnostic_rows
     return sum(1 for _ in diagnostic_rows(archive,run_id))
 
 
-def retire_stopped_diagnostics(state,run_id,archive):
-    """Retire only exact duplicate accepted transfer diagnostics, reversibly."""
-    from trottertracks.rpe_saved_layout import diagnostic_rows
-    archive=Path(archive).resolve(strict=True)
+def share_stopped_diagnostics(state,run_id):
+    """Keep both old reader paths; share only exact accepted diagnostics.
+
+    Already shared paths need no work. No archive, retirement marker or
+    restoration is required for new maintenance operations.
+    """
+    from trottertracks.rpe_saved_layout import DIAGNOSTICS
     run,launch=next(((r,l) for r,l in stopped_runs(state) if r.name==run_id),(None,None))
     if run is None:raise ValueError('No stopped registered run')
-    marker=run/'RETAINED_DIAGNOSTICS.json'
+    shared=reclaimed=0
     with stopped_lock(state,run,launch,protect_references=True),closing(sqlite3.connect((run/'distributed/QUEUE.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:
-        if marker.exists() or marker.is_symlink():raise ValueError('Restore existing retained diagnostics first')
+        if (run/'RETAINED_DIAGNOSTICS.json').exists():raise ValueError('Restore existing retained diagnostics first')
         if db.execute("SELECT 1 FROM jobs WHERE state NOT IN ('ACCEPTED','CANCELLED') LIMIT 1").fetchone():
             raise ValueError('Queue contains unsettled jobs')
-        owners={(safe_name(job),safe_name(attempt)):safe_name(method) for job,method,attempt in db.execute("SELECT job_id,method,attempt_id FROM jobs WHERE state='ACCEPTED'")}
-        archive_sha=sha256(archive);selected={};reclaimed=0
-        for relative,digest,raw in diagnostic_rows(archive,run_id):
-            if relative.parts[:2]!=('distributed','transfers'):continue
-            _,_,job,attempt,name=relative.parts
-            method=owners.get((job,attempt))
-            if method is None:continue
-            path=run/relative;original=run/'jobs'/method/job/name
-            if (path.resolve()!=path or original.resolve()!=original or not path.is_file() or not original.is_file()
-                    or sha256(path)!=digest or sha256(original)!=digest):continue
-            selected[relative.as_posix()]=digest
-        if sha256(archive)!=archive_sha:raise ValueError('Diagnostic archive changed')
-        if not selected:return dict(retired=0,reclaimed_bytes=0)
-        atomic_json(marker,dict(schema='RPE_RETAINED_DIAGNOSTICS_V1',run_id=run_id,archive=str(archive),archive_sha256=archive_sha,files=selected))
-        for relative,digest in selected.items():
-            path=run/relative
-            if sha256(path)!=digest:raise ValueError('Diagnostic changed before retirement')
-            info=path.stat();path.unlink()
-            if info.st_nlink==1:reclaimed+=info.st_blocks*512
-        return dict(retired=len(selected),reclaimed_bytes=reclaimed)
+        for job,method,attempt in db.execute("SELECT job_id,method,attempt_id FROM jobs WHERE state='ACCEPTED'"):
+            for name in DIAGNOSTICS:
+                source=run/'jobs'/safe_name(method)/safe_name(job)/name
+                target=run/'distributed/transfers'/safe_name(job)/safe_name(attempt)/name
+                try:
+                    if source.resolve()!=source or target.resolve()!=target:continue
+                    left,right=identity(source),identity(target)
+                    if left[:2]==right[:2] or left[2]!=right[2] or sha256(source)!=sha256(target):continue
+                    if identity(source)!=left or identity(target)!=right:continue
+                    info=target.stat();tmp=target.with_name('.diagnostic-share-'+uuid.uuid4().hex)
+                    try:os.link(source,tmp);os.replace(tmp,target)
+                    finally:tmp.unlink(missing_ok=True)
+                    shared+=1
+                    if info.st_nlink==1:reclaimed+=info.st_blocks*512
+                except (OSError,ValueError):continue
+    return dict(shared_files=shared,reclaimed_bytes=reclaimed)
 
 
 def restore_stopped_layout(state,run_id):
-    from trottertracks.rpe_saved_layout import restore_saved_layout
+    from trottertracks.rpe_saved_layout import restore_saved_layout,sync_directory
     run,launch=next(((r,l) for r,l in stopped_runs(state) if r.name==run_id),(None,None))
     if run is None:raise ValueError('No stopped registered run')
     with stopped_lock(state,run,launch,protect_references=True):
-        return restore_saved_layout(run)
+        restored=restore_saved_layout(run)
+        # Historical root log symlinks made ordinary Resume depend on an
+        # external disk. Restore only append targets on an explicitly stopped
+        # run, retaining the original external bytes.
+        count=0
+        for name in ('PROGRESS.jsonl','DRIVER.log'):
+            path=run/name
+            if not path.is_symlink():continue
+            original_link=os.readlink(path);source=path.resolve(strict=True)
+            before=identity(source);checksum=sha256(source)
+            temporary=path.with_name('.restore-'+uuid.uuid4().hex)
+            try:
+                copy_verified(source,temporary,checksum,before[2])
+                if not path.is_symlink() or os.readlink(path)!=original_link or identity(source)!=before:
+                    raise ValueError('External log changed before restore: '+str(path))
+                os.replace(temporary,path);sync_directory(run);count+=1
+            finally:temporary.unlink(missing_ok=True)
+        if count:restored['external_logs']=count
+        return restored
 
 
 def restore_diagnostic_archive(state,run_id,archive):
@@ -881,18 +785,15 @@ def main():
     parser.add_argument('--mount', type=Path, default=MOUNT)
     parser.add_argument('--logs-only', action='store_true')
     parser.add_argument('--share-events', action='store_true')
-    parser.add_argument('--compact-settled-queues', action='store_true')
     parser.add_argument('--legacy-inventory', action='store_true')
     parser.add_argument('--reference-file', type=Path, action='append', default=[])
     parser.add_argument('--share-requests', action='store_true')
     parser.add_argument('--share-provider-packs', action='store_true')
-    parser.add_argument('--compact-provider-sources',action='store_true')
-    parser.add_argument('--legacy-provider-restore',action='store_true',help='Allow legacy stopped-run compaction; restore layout before old Gateway Resume')
+    parser.add_argument('--share-provider-sources',action='store_true')
     parser.add_argument('--restore-saved-layout',action='store_true')
-    parser.add_argument('--retire-diagnostics',type=Path,help='Retire exact accepted transfer duplicates from an existing verified archive')
+    parser.add_argument('--share-diagnostics',action='store_true',help='Share exact accepted diagnostic copies without changing paths')
     parser.add_argument('--restore-provider-sources',action='store_true')
     parser.add_argument('--check-alternate',type=Path,nargs=2,metavar=('REPOSITORY','TARGET_OBJECTS'))
-    parser.add_argument('--pack-diagnostics',type=Path)
     parser.add_argument('--restore-diagnostics',type=Path)
     parser.add_argument('--archive-terminal-responses', action='store_true')
     parser.add_argument('--large-files-only', action='store_true')
@@ -904,23 +805,18 @@ def main():
         print(alternate_relocation_readiness(*args.check_alternate));return
     if args.legacy_inventory:
         print(json.dumps(storage_dependency_inventory(state,args.reference_file),ensure_ascii=False));return
-    if args.compact_settled_queues:
-        print(compact_stopped_queues(state,args.run_id));return
     if args.restore_diagnostics:
         if not args.run_id:parser.error('--restore-diagnostics requires --run-id')
         print(restore_diagnostic_archive(state,args.run_id,args.restore_diagnostics));return
-    if args.retire_diagnostics:
-        if not args.run_id:parser.error('--retire-diagnostics requires --run-id')
-        print(retire_stopped_diagnostics(state,args.run_id,args.retire_diagnostics));return
+    if args.share_diagnostics:
+        if not args.run_id:parser.error('--share-diagnostics requires --run-id')
+        print(share_stopped_diagnostics(state,args.run_id));return
     if args.restore_saved_layout:
         if not args.run_id:parser.error('--restore-saved-layout requires --run-id')
         print(restore_stopped_layout(state,args.run_id));return
-    if args.pack_diagnostics:
-        if not args.run_id:parser.error('--pack-diagnostics requires --run-id')
-        print(pack_stopped_diagnostics(state,args.run_id,args.pack_diagnostics));return
-    if args.compact_provider_sources:
-        if not args.run_id:parser.error('--compact-provider-sources requires --run-id')
-        print(compact_stopped_provider_sources(state,args.run_id,legacy_restore=args.legacy_provider_restore));return
+    if args.share_provider_sources:
+        if not args.run_id:parser.error('--share-provider-sources requires --run-id')
+        print(share_stopped_provider_sources(state,args.run_id));return
     if args.restore_provider_sources:
         if not args.run_id:parser.error('--restore-provider-sources requires --run-id')
         print(restore_stopped_provider_sources(state,args.run_id));return
@@ -934,8 +830,7 @@ def main():
         archive = archive_terminal_rpc_large_files if args.large_files_only else archive_terminal_rpc_sessions
         print(archive(state, args.mount, run_id=args.run_id, session_id=args.session_id)); return
     result = archive_old_logs(state, args.mount) if args.logs_only else dict(
-        duplicates=deduplicate_old_artifacts(state), replies=compact_readonly_pbs_replies(state),
-        logs=archive_old_logs(state, args.mount))
+        duplicates=deduplicate_old_artifacts(state), replies=compact_readonly_pbs_replies(state))
     print(result)
 
 if __name__ == '__main__':

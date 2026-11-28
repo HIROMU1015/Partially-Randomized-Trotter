@@ -626,3 +626,15 @@ def test_rollover_guard_requires_positive_live_original_adapter(tmp_path):
     (old/'PROCESS_RETURN.json').write_text('{}')
     assert not rollover_owner_live(records,guard,lambda *_:True)
     assert rollover_owner_live(records,None,lambda *_:False)
+
+
+def test_pipeline_disk_full_does_not_drop_owner_or_other_receipts(tmp_path):
+    from trottertracks import _pipeline_pbs_q3_worker as W
+    import errno
+    from types import SimpleNamespace
+    attempts={tmp_path/'a':{'job_id':'a'},tmp_path/'b':{'job_id':'b'}};calls=[]
+    def reconcile(path,assignment):
+        calls.append(assignment['job_id'])
+        if assignment['job_id']=='a':raise OSError(errno.ENOSPC,'fixture')
+    worker=SimpleNamespace(records=attempts,_service_attempt=reconcile,_poll_assignments=lambda acquire:37)
+    assert W.Worker.tick(worker)==37 and calls==['a','b'] and len(attempts)==2

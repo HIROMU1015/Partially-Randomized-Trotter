@@ -288,3 +288,21 @@ def test_delayed_sample_reuse_requires_headroom_and_current_free_space(tmp_path)
         assert storage.reusable_low_water_sample(policy,value,10) is None
     with patch.object(storage.shutil,'disk_usage',return_value=SimpleNamespace(free=300)):
         assert storage.reusable_low_water_sample(policy,value,10) is None
+
+
+def test_background_cleanup_is_not_repeated_for_same_measurement(tmp_path):
+    from unittest.mock import patch
+    from trottertracks import rpe_worker_storage as storage
+    policy=dict(limit_bytes=100, roots=[str(tmp_path)], sample_path=str(tmp_path/'sample.json'))
+    observation=dict(limit_bytes=100,used_bytes=90,accepting_new_jobs=True,reason=None,
+                     filesystem_free_bytes=1000,filesystem_min_free_bytes=10)
+    with patch.object(storage,'report',return_value=observation), \
+         patch.object(storage,'duplicate_reclaim_target',return_value=True), \
+         patch.object(storage,'reclaim_from_measurement') as reclaim:
+        lane=storage.BackgroundStorage(policy)
+        try:
+            lane.poll();lane.sample.result(timeout=2)
+            lane.poll();lane.cleanup.result(timeout=2)
+            for _ in range(10):lane.poll()
+            assert reclaim.call_count==1
+        finally:lane.close()

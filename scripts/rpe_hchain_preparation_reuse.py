@@ -1,5 +1,6 @@
 """Reuse accepted H-chain leaves without creating another scientific owner."""
 import base64
+from collections import Counter
 from contextlib import closing
 import os
 import json
@@ -48,7 +49,18 @@ def _completion(prior,row):
             raise ValueError('Unexpected preparation transfer entry')
         files[path.name]=base64.b64encode(path.read_bytes()).decode()
     if digest(files)!=row['completion_sha256']:
-        raise ValueError('Accepted preparation transfer differs')
+        # Older retention layouts sometimes removed only transfer diagnostics.
+        # The accepted job's copies can reconstruct the exact original digest
+        # without modifying a stopped run or weakening the scientific check.
+        from trottertracks.rpe_saved_layout import DIAGNOSTICS
+        stage=row['request']['preparation']['stage']
+        published=prior/'jobs'/('PREPARATION:'+stage)/job
+        for name in DIAGNOSTICS-files.keys():
+            path=published/name
+            if path.is_file() and not path.is_symlink():
+                files[name]=base64.b64encode(path.read_bytes()).decode()
+        if digest(files)!=row['completion_sha256']:
+            raise ValueError('Accepted preparation transfer differs')
     return tuple(_read(directory/name) for name in
                  ('PROCESS_RETURN.json','OUTCOME.json','PREPARATION_RECEIPT.json'))
 
@@ -90,16 +102,16 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 targets[(stage,cell['id'],index)]=cell
     if not targets:
         return 0
-    reused=0
+    reused=0;rejected=Counter()
     for prior in map(lambda p:Path(p).resolve(),executor.prior_run_dirs):
         if prior==run or not _positive_end(prior):
-            continue
+            rejected['PREDECESSOR_NOT_ENDED']+=1;continue
         db=prior/'distributed/QUEUE.sqlite3'; root=prior/'distributed/artifacts'
         if not db.is_file() or not root.is_dir():
-            continue
+            rejected['PREDECESSOR_QUEUE_OR_CAS_MISSING']+=1;continue
         wal=Path(str(db)+'-wal')
         if wal.is_file() and wal.stat().st_size:
-            continue  # immutable SQLite must not ignore committed WAL rows
+            rejected['LIVE_WAL']+=1;continue  # immutable SQLite must not ignore committed WAL rows
         old=ArtifactCache(root)
         for record in _accepted_rows(db):
             if getattr(executor,'_user_stop_requested',lambda:False)():
@@ -113,11 +125,11 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                         prep['source']!=settings['provider_source'] or
                         prep['required_paths']!={'hchain_assets':settings['assets']} or
                         prep['runtime_requirements'].get('openblas_coretype')!=core):
-                    continue
+                    rejected['FIXED_INPUT_OR_CORE_DIFFERS']+=1;continue
                 packet_sha=prep['inputs']['PLAN.json']
-                if old.missing([packet_sha]):continue
+                if old.missing([packet_sha]):rejected['PACKET_MISSING']+=1;continue
                 packet=_read(old.path(packet_sha))
-                if not _matching_packet(packet,plan):continue
+                if not _matching_packet(packet,plan):rejected['PACKET_DIFFERS']+=1;continue
                 command=prep['command']
                 if ('--spectral-signals' in command)!=(stage=='signal' and bool(settings.get('spectral_signals'))):
                     continue
@@ -131,8 +143,13 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 expected=preparation_request(packet,packet_sha,stage,batch,source=settings['provider_source'],
                     assets=settings['assets'],spectral_signals=bool(settings.get('spectral_signals')),
                     openblas_coretype=core)['preparation']
-                if prep['runtime_requirements']!=expected['runtime_requirements'] or prep['command']!=expected['command']:
-                    continue
+                # The additional scipy.linalg import was a metadata probe,
+                # not a change in the fixed provider or scientific command.
+                old_runtime=dict(prep['runtime_requirements']);new_runtime=dict(expected['runtime_requirements'])
+                if old_runtime.get('imports')==['numpy'] and new_runtime.get('imports')==['numpy','scipy.linalg']:
+                    old_runtime['imports']=new_runtime['imports']
+                if old_runtime!=new_runtime or prep['command']!=expected['command']:
+                    rejected['RUNTIME_OR_COMMAND_DIFFERS']+=1;continue
                 process,outcome,receipt=_completion(prior,row)
                 if outcome.get('status')!='PREPARATION_COMPLETE':continue
                 validate_preparation_result(row,process,outcome,old)
@@ -144,6 +161,7 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                         any(environment.get(k)!='1' for k in ('OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS'))):
                     continue
                 if set(outcome['artifacts'])!=set(prep['outputs']):continue
+                ready=[]
                 for key,cell,name in matching:
                     manifest={name:outcome['artifacts'][name]}
                     value=_read(old.path(manifest[name]))
@@ -165,19 +183,25 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                     for sha in cache.missing(manifest.values()):
                         if not cache.share_verified_file(old.path(sha),sha):
                             cache.put_file(old.path(sha),sha)
-                    # Write the original owner link before the JSON marker
-                    # becomes visible to batches()/the candidate assembler.
-                    provenance=run/'distributed/HCHAIN_PREPARATION_REUSE.jsonl'
-                    provenance.parent.mkdir(parents=True,exist_ok=True)
-                    with provenance.open('a') as stream:
+                    ready.append((key,manifest))
+                if not ready:continue
+                # One durable provenance append per original accepted batch,
+                # before any of its individual leaf markers become visible.
+                provenance=run/'distributed/HCHAIN_PREPARATION_REUSE.jsonl'
+                provenance.parent.mkdir(parents=True,exist_ok=True)
+                with provenance.open('a') as stream:
+                    for key,manifest in ready:
                         stream.write(json.dumps(dict(stage=key[0],cell=key[1],index=key[2],
                             prior_run=str(prior),job_id=row['job_id'],attempt_id=row['attempt_id'],
                             request_sha256=row['request_sha256'],completion_sha256=row['completion_sha256'],
                             artifacts=manifest),separators=(',',':'))+'\n')
-                        stream.flush();os.fsync(stream.fileno())
+                    stream.flush();os.fsync(stream.fileno())
+                for key,manifest in ready:
                     ordered=sorted(manifest,key=lambda n:(not n.endswith('.events.json.xz'),n))
                     cache.materialize({n:manifest[n] for n in ordered},run,immutable=True)
                     targets.pop(key,None);reused+=1
             except (OSError,ValueError,KeyError,TypeError,IndexError,sqlite3.Error):
-                continue
+                rejected['INVALID_OR_UNAVAILABLE_RECEIPT']+=1;continue
+    if reused or rejected:
+        if log:=getattr(executor,'log',None):log(event='PREPARATION_LEAF_REUSE_SUMMARY',reused=reused,rejected=dict(rejected))
     return reused

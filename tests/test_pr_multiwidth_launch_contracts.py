@@ -105,6 +105,7 @@ class IndependentMethodLaunchContract(unittest.TestCase):
         instance.state=dict(cycle=0,families={'fixture':family},points=[])
         instance.a=SimpleNamespace(max_cycles=2,plan_only=False)
         instance.spec=dict(science_approved=True,executor={'distributed':{'preparation':{'enabled':True}}})
+        instance.problem={'search':{}}
         instance.log=lambda **kwargs:None;instance.save=lambda:None
         instance.bootstrap_families=lambda:self.fail('Descriptor preparation must wait for the shared executor')
         planned=[]

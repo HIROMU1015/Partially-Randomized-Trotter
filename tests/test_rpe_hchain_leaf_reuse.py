@@ -16,7 +16,7 @@ from trottertracks.rpe_preparation_artifacts import ArtifactCache
 from trottertracks.rpe_q3_coordinator import digest
 
 
-def fixture(tmp_path, *, stage='signal', changed_candidate=False):
+def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports=False, retired_diagnostic=False):
     prior=tmp_path/'prior';run=tmp_path/'new';prior.mkdir();run.mkdir()
     for name in ('LAUNCH.json','EXIT.json'):
         (prior/name).write_text(json.dumps({'invocation_id':'ended'}))
@@ -41,6 +41,7 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False):
     request=preparation_request(packet,packet_sha,stage,[['leaf',0]],
                 source=settings['provider_source'],assets=settings['assets'],openblas_coretype='HASWELL')
     request['request_id']='job'
+    if legacy_imports:request['preparation']['runtime_requirements']['imports']=['numpy']
     req_sha=digest(request)
     prep=request['preparation']
     name=prep['outputs'][0];manifest={}
@@ -63,6 +64,10 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False):
                          ('PREPARATION_RECEIPT.json',receipt)):
         raw=json.dumps(obj).encode();(stage_dir/filename).write_bytes(raw)
         files[filename]=base64.b64encode(raw).decode()
+    if retired_diagnostic:
+        published=prior/'jobs'/('PREPARATION:'+stage)/'job';published.mkdir(parents=True)
+        raw=b'fixed archived timing\n';(published/'TRANSPORT_TIMING.jsonl').write_bytes(raw)
+        files['TRANSPORT_TIMING.jsonl']=base64.b64encode(raw).decode()
     contract={'evaluation':{'fixed_plan_sha256':settings['plan']['sha256']}}
     db=prior/'distributed/QUEUE.sqlite3'
     with closing(sqlite3.connect(db)) as con, con:
@@ -151,3 +156,10 @@ def test_partition_progress_cannot_masquerade_as_exact_resume_export():
     compact=compact_block_report(report)
     assert compact['resume_records_exported'] is False
     assert compact['report_phase']=='INTERMEDIATE'
+
+
+def test_legacy_probe_only_difference_and_retired_diagnostic_allow_exact_reuse(tmp_path):
+    executor,plan,settings,run,prior,name,manifest,old,_=fixture(tmp_path,legacy_imports=True,retired_diagnostic=True)
+    assert reuse_prior_leaves(executor,plan,settings,{'signal':1},run)==1
+    assert (run/name).samefile(old.path(manifest[name]))
+    assert not (prior/'distributed/transfers/job/attempt/TRANSPORT_TIMING.jsonl').exists()

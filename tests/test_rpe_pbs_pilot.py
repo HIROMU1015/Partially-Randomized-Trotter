@@ -409,9 +409,13 @@ def test_managed_rejection_requires_return_receipt_and_checked_history(tmp_path)
     with patch.object(G, 'snapshot', return_value=[{'status':'SUBMIT_AMBIGUOUS_HOLD','receipt':None}]), \
          patch.object(pilot, 'owned_jobs_by_name', return_value={}):
         assert pilot.physical(pool, generation.name)['status'] == 'SUBMIT_AMBIGUOUS_HOLD'
-    with patch.object(G,'snapshot',side_effect=[[{'status':'SUBMIT_AMBIGUOUS_HOLD'}],[{'status':'Q','job_id':'1.fixture'}]]),          patch.object(pilot,'owned_jobs_by_name',return_value={'1.fixture':{'Job_Name':'RPE'+generation.name[:12]}}):
+    # Recovery is now performed once by gateway.snapshot's named lookup.
+    G.atomic(generation/'SPEC.json',{'run_managed':True,'token':generation.name,'profile':{'host_id':'fixture'}})
+    G.atomic(generation/'QSUB_STARTED.json',{'epoch':0})
+    with patch.object(pilot,'owned_jobs_by_name',return_value={'1.fixture':{'Job_Name':'RPE'+generation.name[:12],'job_state':'Q'}}) as lookup:
         assert pilot.physical(pool,generation.name)['job_id']=='1.fixture'
         assert G.read(generation/'JOB_ID.json')['recovered'] is True
+        assert lookup.call_count==1
 
 
 def test_managed_rejected_generation_allows_new_session_token(tmp_path, monkeypatch):

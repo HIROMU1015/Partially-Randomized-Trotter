@@ -963,7 +963,7 @@ H4、H6、H8などの運用機能（中央制御・最適化器の実行管理�
 
 先行する公開共通版の43件のR系対応（R1/R2/R11/R12を含む）を保持し、ここでは独立した保存データ対策と候補系列の再走査削減のみを統合する。稼働中の固定版は切り替えない。
 
-- `--compact-settled-queues --run-id ...` は終了確認済み・所有未確定なし・WAL/SHMなしの旧台帳に限り、空きページを `VACUUM INTO` で回収する。schema、全行とrowid、SQLite整合性を照合し、所有を再確認して原本と交換する。例外時は交換済み原本を保持する。UNKNOWNを含む台帳は対象外。
+- `--compact-settled-queues` の新規実行入口は第3回レビューで撤去した。費用対効果が低い全量VACUUM・照合・交換を通常の保守に持ち込まない。旧SQLiteファイルの読取りと所有・結果は変更しない。
 - `--legacy-inventory` と任意の `--reference-file` は管理run、固定release、配置、Git alternateなどの参照を調べる読取り専用機能。未確認は削除可能を意味しない。旧公開cloneの重複object整理は、依存するalternateも維持し、復元可能な退避とGit objectの照合後に限る。試験配置・planning・既存のraw成果の一律削除はしない。
 - 保存済み履歴のdecode専用spawn子は、親プロセスの消失を検知したら自分だけを終了する。正常な親が稼働中は動作を継続し、計算workerの停止や再投入には使わない。
 - 新規Q3の `HCHAIN_RESULT.json` は可逆なcompact JSONで保存する。既存receipt/rawファイルのバイト列とdigestは書き換えず、未照合の多数の小ファイルの集約も行わない。
@@ -1010,10 +1010,19 @@ H4、H6、H8などの運用機能（中央制御・最適化器の実行管理�
 - `rpe_saved_data_migration.py copy-tree SOURCE DESTINATION` は試験物の全ファイル・mode・symlink文字列を照合して独立copyを作る。内部hardlinkを保持し、元ファイルとは共有しない。外部symlinkやGit alternateを明示して、未解決の依存があるcopyを独立済みとは扱わない。
 - `copy-git SOURCE DESTINATION [--target-objects OBJECTS]` は新しいstandalone checkoutへGit metadata、refs・reflogs・index、未参照を含む全objectを保持する。`stage-object-store SOURCE BARE_DESTINATION` はlinked worktreeやbare viewから独立object storeを準備できる。元のalternateは変更しない。移行後の実切替・原本整理・公開timer変更とは分離する。
 - `evidence-service SERVICE_JSON OBJECT_REPOSITORY NEW_CHECKOUT` は新規run向けに独立した固定SOURCEのexecution/evidence viewを準備し、従来のcheckout内Git locatorを維持した新service設定を標準出力へ返す。元service・registry・既存runは変更しない。他の固定provider/runtime依存を無断で書き換えない。新しいserviceの登録・採択は別途実施する。
-- `rpe_romutail_retention.py --compact-provider-sources --run-id ... --legacy-provider-restore` は停止が確認され、所有未確定がない旧run向けの明示選択機能。新Gatewayは通常Start/Resumeの固定入力・所有照合後、preflight前に復元する。旧Gatewayの場合は先に `--restore-saved-layout --run-id ...` で復元し、従来の入口を使う。固定版自身を更新しない。既存の標準compact経路は維持する。
-- `--pack-diagnostics ARCHIVE --run-id ...` で検証済みarchiveを準備し、`--retire-diagnostics ARCHIVE --run-id ...` では全jobsがsettledで、ACCEPTEDのjob側に同一bytesがある診断transferだけを除去する。科学receipt・異なる診断は対象外。復元は上記の保存layout経路を使用する。`compress-file SOURCE ARCHIVE` / `restore-file ARCHIVE DESTINATION --sha256 ...` は旧rawのbyte一致を保つcold copy/復元であり、元のrawを削除しない。
+- `rpe_romutail_retention.py --share-provider-sources --run-id ...` は停止が確認され、所有未確定がないrun内の同一固定SOURCE・clean tracked blobをread-only hardlinkで共有する。全旧パスを維持するので新しい復元layoutは作らない。旧layoutの `--restore-saved-layout` と通常Resumeの読取り互換、既存の標準provider compact経路は維持する。
+- `--share-diagnostics --run-id ...` はsettled runのACCEPTED診断で同一byteの別inodeだけを共有し、元の両パスを維持する。既に共有済みなら何もしない。archive生成とtransfer退避の旧writerは撤去し、旧archive/layoutの読取り・復元だけを維持する。科学receipt・異なる診断は対象外。`compress-file SOURCE ARCHIVE` / `restore-file ARCHIVE DESTINATION --sha256 ...` は旧rawのbyte一致を保つcold copy/復元であり、元のrawを削除しない。
 - これらの追加経路は隔離fixtureでの実装・検証のみ。既存稼働版、実データ、実alternate、PBS予約を変更していない。
 
 ### 非PBS H-chainの明示ホスト選択
 
 - 新規H-chain通常入口で `pbs_nodes=0` のとき、round template の `executor.distributed.execution_hosts` に local worker と有効な設定済みrelayだけを明示指定できる。未指定は従来のlocalのみ。指定外・無効relayは起動設定から除き、割当だけでなく状態照会も行わない。既存固定runのROUND・所有・予算・STOPは変更しない。
+
+### 第3回レビューの容量・I/O優先の簡素化（2026-11-29、検証用共通版）
+
+- 新規stable-input bundleの共通baseを16 publish commit単位の増分に分け、元commit/locatorのSHA、順序、固定provider checkoutを保持する。既存baseの旧schemaはそのまま再生成する。新規baseのみ直接header生成を使い、旧Git bundle読取りは変更しない。
+- 新規schedule checkpointはREADY familyの不変データを既存外部化方式で保存し、V2 schemaを明示する。public snapshotは従来V1への完全なhydrate。旧V1 memory learner/checkpointを自動的に変換しない。候補単位の更新は差分、構造更新とjournalサイズ閾値で全量checkpointにする。新規queueではsplit eligibilityを作らず旧split queueのみ互換読書きする。
+- 生成済みの補助ログ・cacheを科学証拠と区別する。たとえば `RESULT_REUSE` はqueue eventを正本、旧PROGRESS行は互換集計のみ。観測だけのmemory deltaに毎回fsyncは要求せず、所有予約を変更する場合は耐久化する。葉再利用は元completion/原本SHAを維持し、原本batch単位の来歴を1回保存してから採用する。
+- `cold_class_drain_seconds` の既定は30秒。`q3_resource_compatible_sources` の既定は空（明示された科学的に同等なsourceだけの資源推定に用いる。結果を再利用する許可ではない）。既存の固定版の個別設定は不変更。未検収のPBS `offline_export_delta` を新規runの既定にしない。固定の明示旧deltaにはcursorを要求し、不確実なcoverageは採用しない。
+- 旧root log symlinkの内部ストレージ復元は、停止・所有照合後の明示 `--restore-saved-layout` のみで行う。実データ変更に関する利用者の許可を得てから実施し、外部原本を保持する。既存稼働run・旧timerの配置はこの修正で変更しない。
+- 撤去方針：実効のない任意writerは新規入口から削除する一方、旧固定書式の読取りと既存の科学・所有条件は維持する。PBS特有の旧互換writerは接続回復後の実検収で必要性を確認する。新しい管理・承認証明用の仕組みは追加しない。

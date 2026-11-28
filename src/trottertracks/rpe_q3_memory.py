@@ -182,7 +182,7 @@ class MemoryLearner:
             owners=saved['owners']
             if self.schema=='RPE_Q3_MEMORY_LEARNING_V2' and self.delta.is_file():
                 # Only this owning controller constructs the learner. Repair
-                # an interrupted final append; complete entries are durable.
+                # an interrupted final append; accepted transfers can reconstruct observations.
                 with self.delta.open('r+b') as stream:
                     while raw:=stream.readline():
                         if not raw.endswith(b'\n'):
@@ -271,18 +271,23 @@ class MemoryLearner:
                        if learned!=settings.get('q3_learned_memory',{}) else settings.get('q3_owned_reservations',{}))
             from .rpe_q3_coordinator import atomic_json
             if self.schema!='RPE_Q3_MEMORY_LEARNING_V2' or not self.path.is_file():
-                # Old readers must not silently ignore later journal events.
-                atomic_json(self.path,dict(schema='RPE_Q3_MEMORY_LEARNING_V2',
+                # Preserve the existing V1 format on Resume. Only a new
+                # learner selects V2; old fixed readers remain compatible.
+                schema=self.schema if self.path.is_file() else 'RPE_Q3_MEMORY_LEARNING_V2'
+                atomic_json(self.path,dict(schema=schema,
                     observations=dict(self.observations,**added),owners=snapshots))
-                self.schema='RPE_Q3_MEMORY_LEARNING_V2'
+                self.schema=schema
             else:
                 event=dict(items=list(added.values()))
                 if snapshots!=settings.get('q3_owned_reservations',{}):event['owners']=snapshots
                 fresh=not self.delta.exists()
                 with self.delta.open('a') as stream:
                     stream.write(json.dumps(event,separators=(',',':'),allow_nan=False)+'\n')
-                    stream.flush();os.fsync(stream.fileno())
-                if fresh:
+                    # Observations are recoverable from accepted transfers. Only
+                    # an updated ownership reservation needs a durable barrier.
+                    if 'owners' in event:
+                        stream.flush();os.fsync(stream.fileno())
+                if fresh and 'owners' in event:
                     fd=os.open(self.delta.parent,os.O_RDONLY|os.O_DIRECTORY)
                     try:os.fsync(fd)
                     finally:os.close(fd)

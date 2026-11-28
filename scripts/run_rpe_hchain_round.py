@@ -454,6 +454,49 @@ def finish_block(run, results, methods, *, exhausted=None):
               withheld=exhausted,scientific_scope_complete=False))
 
 
+def exhausted_preparation_counts(store, withheld, rows, excluded, execution_hosts):
+    """Classify a held single-host block without changing its queue or budget."""
+    from trottertracks.rpe_q3_store import proven_prelaunch_exit
+    counts = Counter(receipt.get('status', 'UNKNOWN') for receipt in withheld.values())
+    counts.update('CANDIDATE_ASSEMBLY_HOLD' for cid,row in rows.items()
+                  if cid not in excluded and not row['ready'] and row.get('preparation_hold'))
+    if store.idle_revision() is not None:
+        return dict(counts)
+    # A fixed independent block cannot redispatch to another host. Only an
+    # exact rejected preparation may count as exhausted; arbitrary UNKNOWN,
+    # running or Q3 owners still prevent this operational terminal marker.
+    if len(execution_hosts or ()) != 1 or not hasattr(store, 'resume_rows'):
+        return None
+    active, _ = store.resume_rows()
+    if not active or any(row['job_id'] not in withheld or row['host_id'] != execution_hosts[0]
+                         or row['request'].get('preparation',{}).get('provider') != 'HCHAIN_SCOPED'
+                         or not proven_prelaunch_exit(row) for row in active):
+        return None
+    for row in active:
+        counts[withheld[row['job_id']].get('status','UNKNOWN')] -= 1
+        counts['PRELAUNCH_HELD'] += 1
+    return {key:value for key,value in counts.items() if value}
+
+
+def finish_parent_partition(run, manager, partition, results=None):
+    """An operationally terminal partition is not necessarily complete science."""
+    from trottertracks.rpe_pbs_offline import all_parts_finished, pbs_units
+    coverage = manager.independent_coverage()
+    if coverage is None or not all_parts_finished(partition, coverage):
+        return
+    reasons = {unit['id']: coverage[unit['id']]['termination']['reason'] for unit in pbs_units(partition)}
+    exhausted = any(reason == 'HCHAIN_INPUTS_EXHAUSTED' or
+                    coverage[unit]['termination'].get('scientific_scope_complete') is False
+                    for unit, reason in reasons.items())
+    methods = {method: row['stop_reason'] for method, row in (results or {}).items()}
+    if any(reason not in HCHAIN_TERMINAL | {'WAITING_FOR_INPUTS'} for reason in methods.values()):
+        return
+    exhausted = exhausted or 'WAITING_FOR_INPUTS' in methods.values()
+    write(run/'SEARCH_TERMINATION.json', dict(
+        reason='HCHAIN_INPUTS_EXHAUSTED' if exhausted else 'HCHAIN_SCOPE_COMPLETE',
+        scientific_scope_complete=not exhausted, partitions=reasons, methods=methods))
+
+
 def stream_ready_in_wave(screen, settings, spec, executor):
     """A screened wave may only stream with an explicit new ordering policy.
 
@@ -563,7 +606,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 executor.finish()
             publish_partition_view(run)
             if complete and not (run / "STOP_REQUESTED.json").exists():
-                write(run / "SEARCH_TERMINATION.json", dict(reason="HCHAIN_SCOPE_COMPLETE"))
+                finish_parent_partition(run, executor.pbs_manager, partition)
             return
     provider, worker = load_provider(scope.provider_root(settings), *( [plan["provider_contract"]] if plan.get("provider_contract") else []))
     full_plan = plan
@@ -793,11 +836,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     if partition is not None:
         from trottertracks.rpe_pbs_offline import publish_partition_view
         publish_partition_view(run)
-    if complete and "case_ids" in settings and not (run / "STOP_REQUESTED.json").exists():
+    if complete and ('case_ids' in settings or partition is not None) and not (run / "STOP_REQUESTED.json").exists():
         if partition is None:
             exhausted=None
-            if not pending and withheld and hasattr(executor.store,'idle_revision') and executor.store.idle_revision() is not None:
-                exhausted=dict(Counter(receipt.get('status','UNKNOWN') for receipt in withheld.values()))
+            if not pending and hasattr(executor.store,'idle_revision'):
+                exhausted=exhausted_preparation_counts(executor.store, withheld, rows, excluded,
+                    spec.get('executor',{}).get('distributed',{}).get('execution_hosts'))
             finish_block(run, results, spec["methods"],exhausted=exhausted)
-        elif set(results) == set(spec["methods"]) and all(r.get("stop_reason") in HCHAIN_TERMINAL for r in results.values()):
-            write(run / "SEARCH_TERMINATION.json", dict(reason="HCHAIN_SCOPE_COMPLETE"))
+        elif set(results) == set(spec["methods"]):
+            finish_parent_partition(run, executor.pbs_manager, partition, results)

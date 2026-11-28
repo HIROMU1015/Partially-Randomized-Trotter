@@ -1608,8 +1608,8 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(executor.metrics()['by_host']['server1']['reused'], 1)
         events = [json.loads(line) for line in (self.run/'PROGRESS.jsonl').read_text().splitlines()]
         reused = [event for event in events if event['event'] == 'RESULT_REUSE']
-        self.assertEqual(len(reused), 1)
-        self.assertEqual((reused[0]['host_id'], reused[0]['job']), ('server1', task.job.name))
+        self.assertEqual(reused, [])  # one canonical durable event, not a duplicate progress row
+        self.assertEqual(executor.store.result_reuses(), {task.job.name:'server1'})
 
 
 if __name__ == '__main__':
@@ -1752,7 +1752,7 @@ def test_new_completion_format_omits_only_byte_identical_original_request(tmp_pa
 def test_stale_worker_notification_does_not_repeat_or_discard_result(tmp_path):
     from trottertracks.rpe_q3_worker import Worker
     from urllib.error import HTTPError
-    worker=Worker.__new__(Worker);worker.work=tmp_path;worker.outside_current_run=set();worker.reported={}
+    worker=Worker.__new__(Worker);worker.work=tmp_path;worker.outside_current_run={};worker.reported={}
     assignment=dict(job_id='old',attempt_id='attempt',request_sha256='fixed')
     attempt=tmp_path/'old/attempt'
     calls=[]

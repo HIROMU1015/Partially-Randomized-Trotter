@@ -5,6 +5,7 @@ No source path, ref, active service or registry is changed. Adoption/removal of
 an original is a separate operation, not a side effect of preparing a copy.
 """
 import argparse
+import errno
 import hashlib
 import json
 import lzma
@@ -16,7 +17,7 @@ import subprocess
 import tempfile
 
 from compact_rpe_git_objects import git_environment
-from rpe_romutail_cold_storage import sha256
+from rpe_romutail_cold_storage import sha256, copy_verified
 
 
 def git(root, *args, **kwargs):
@@ -84,15 +85,35 @@ def copy_saved_tree(source, destination):
         staged.rename(destination)
     external_links=[name for name,row in before.items() if row[0]=='link' and
                     (Path(row[1]).is_absolute() or not (source/name).resolve().is_relative_to(source))]
-    alternates=[name for name in before if name.endswith('/objects/info/alternates')]
+    alternates=[name for name in before if name=='objects/info/alternates' or name.endswith('/objects/info/alternates')]
+    git_external_refs=[]
+    for name,row in before.items():
+        path=Path(name)
+        if row[0]!='file':continue
+        if path.name in ('.git','commondir'):
+            git_external_refs.append(name)
+        elif path.name=='config' and path.parent.name=='.git':
+            result=subprocess.run(['git','config','--file',str(source/path),'--get','core.worktree'],
+                                  env=git_environment(),capture_output=True)
+            if result.returncode==0:git_external_refs.append(name)
     return dict(status='VERIFIED_COPY',entries=len(before),destination=str(destination),source_preserved=True,
                 external_links=external_links,git_alternates=alternates,
-                independent=not external_links and not alternates)
+                git_external_refs=git_external_refs,
+                independent=not external_links and not alternates and not git_external_refs)
 
 
 def compressed_digest(path):
     with lzma.open(path,'rb') as stream:
         return hashlib.file_digest(stream,'sha256').hexdigest()
+
+
+def publish_staged_file(staged,destination):
+    try:os.link(staged,destination)
+    except OSError as error:
+        if error.errno not in (errno.EXDEV,errno.EOPNOTSUPP,errno.EPERM,errno.ENOSYS):raise
+        # exFAT cannot hardlink. Reuse the ordinary verified cold-copy path,
+        # only on filesystems where the cheap link is unavailable.
+        copy_verified(staged,destination,sha256(staged),staged.stat().st_size)
 
 
 def copy_compressed_file(source,destination):
@@ -105,7 +126,7 @@ def copy_compressed_file(source,destination):
         with source.open('rb') as raw,lzma.open(staged,'wb') as packed:
             shutil.copyfileobj(raw,packed,1024**2)
         if compressed_digest(staged)!=expected or sha256(source)!=expected:raise ValueError('Raw result changed or archive differs')
-        os.link(staged,destination)
+        publish_staged_file(staged,destination)
     return dict(status='VERIFIED_COMPRESSED_COPY',sha256=expected,source_preserved=True,destination=str(destination))
 
 
@@ -116,7 +137,7 @@ def restore_compressed_file(archive,destination,expected_sha):
         with lzma.open(archive,'rb') as packed,staged.open('wb') as raw:
             shutil.copyfileobj(packed,raw,1024**2)
         if sha256(staged)!=expected_sha:raise ValueError('Restored raw result digest differs')
-        os.link(staged,destination)
+        publish_staged_file(staged,destination)
     return dict(status='VERIFIED_RESTORATION',sha256=expected_sha,destination=str(destination))
 
 
@@ -134,9 +155,72 @@ def materialize_pack(source, objects, ids):
                        env=git_environment(),stdin=stream,check=True,capture_output=True)
 
 
+def stage_missing_git_objects(source,destination,target_objects):
+    """Stage only source objects absent from the target's own object store.
+
+    An object-only historical view is explicit, never discovered via its
+    enclosing repository. The target's alternates are deliberately excluded
+    from the comparison, because one of them may be the store to retire.
+    Both originals are read-only; the new pack is for later adoption.
+    """
+    source,destination=new_destination(source,destination)
+    target=Path(target_objects).resolve(strict=True)
+    if (source/'objects').is_dir() and not (source/'.git').exists():
+        objects=(source/'objects').resolve(strict=True)
+    else:
+        bare=git(source,'rev-parse','--is-bare-repository',text=True).strip()=='true'
+        observed=Path(git(source,'rev-parse','--absolute-git-dir' if bare else '--show-toplevel',text=True).strip()).resolve()
+        if observed!=source:raise ValueError('Source is not the root of the requested Git view')
+        objects=Path(git(source,'rev-parse','--path-format=absolute','--git-path','objects',text=True).strip()).resolve(strict=True)
+    if not target.is_dir() or target==objects:raise ValueError('Expected distinct target object directory')
+    with tempfile.TemporaryDirectory(prefix='.rpe-object-delta-',dir=destination.parent) as tmp:
+        tmp=Path(tmp);staged=tmp/'store';local=tmp/'target-local';local.mkdir()
+        subprocess.run(['git','init','--bare',str(staged)],env=git_environment(),check=True,capture_output=True)
+        for path in target.iterdir():
+            if path.is_dir() and (path.name=='pack' or len(path.name)==2 and all(c in '0123456789abcdef' for c in path.name)):
+                (local/path.name).symlink_to(path.resolve(),target_is_directory=True)
+        ids=tmp/'source.txt';missing=tmp/'missing.txt'
+        command=['git','--git-dir='+str(staged)]
+        source_env=dict(git_environment(),GIT_OBJECT_DIRECTORY=str(objects))
+        with ids.open('wb') as stream:
+            subprocess.run([*command,'cat-file','--batch-all-objects','--batch-check=%(objectname)'],env=source_env,stdout=stream,check=True)
+        def check(env,write_missing=None):
+            count=0
+            with ids.open('rb') as stream,subprocess.Popen([*command,'cat-file','--batch-check=%(objectname) %(objecttype)'],
+                    env=env,stdin=stream,stdout=subprocess.PIPE) as proc:
+                for row in proc.stdout:
+                    parts=row.split()
+                    if len(parts)!=2:raise ValueError('Unexpected Git object response')
+                    if parts[1]==b'missing':
+                        count+=1
+                        if write_missing is not None:write_missing.write(parts[0]+b'\n')
+                if proc.wait()!=0:raise ValueError('Git object lookup failed')
+            return count
+        with missing.open('wb') as stream:
+            count=check(dict(git_environment(),GIT_OBJECT_DIRECTORY=str(local)),stream)
+        if count:
+            with missing.open('rb') as stream:
+                subprocess.run([*command,'pack-objects',str(staged/'objects/pack/pack')],env=source_env,stdin=stream,check=True,capture_output=True)
+            actual=tmp/'actual.txt';object_list(staged,actual)
+            if sha256(actual)!=sha256(missing):raise ValueError('Staged object delta differs')
+        if check(dict(git_environment(),GIT_ALTERNATE_OBJECT_DIRECTORIES=str(local))):
+            raise ValueError('Combined target and staged delta still lack objects')
+        pack_bytes=sum(path.stat().st_size for path in (staged/'objects/pack').glob('*.pack'))
+        if destination.exists() or destination.is_symlink():raise ValueError('Migration destination appeared')
+        staged.rename(destination)
+    return dict(status='VERIFIED_OBJECT_DELTA',objects=str(destination/'objects'),target_objects=str(target),
+                missing_objects=count,pack_bytes=pack_bytes,source_preserved=True,target_preserved=True)
+
+
 def stage_git_object_store(source, destination):
     """Create an independent bare store from a bare, normal or linked view."""
     source,destination=new_destination(source,destination)
+    # Git discovers enclosing repositories automatically. A saved object-only
+    # view is not a checkout; never silently pack its enclosing repository.
+    bare=git(source,'rev-parse','--is-bare-repository',text=True).strip()=='true'
+    observed=Path(git(source,'rev-parse','--absolute-git-dir' if bare else '--show-toplevel',text=True).strip()).resolve()
+    if observed!=source:
+        raise ValueError('Source is not the root of the requested Git view')
     with tempfile.TemporaryDirectory(prefix='.rpe-object-store-',dir=destination.parent) as tmp:
         tmp=Path(tmp);staged=tmp/'store';ids=tmp/'objects.txt';after=tmp/'after.txt'
         expected=object_list(source,ids)
@@ -289,12 +373,15 @@ def main():
     for name in ('copy-tree','copy-git','stage-object-store','compress-file','restore-file'):
         command=sub.add_parser(name);command.add_argument('source',type=Path);command.add_argument('destination',type=Path)
         if name=='copy-git':command.add_argument('--target-objects',type=Path)
+        if name=='stage-object-store':command.add_argument('--against-objects',type=Path)
         if name=='restore-file':command.add_argument('--sha256',required=True)
     view=sub.add_parser('evidence-service');view.add_argument('config',type=Path);view.add_argument('repository',type=Path);view.add_argument('checkout',type=Path);view.add_argument('--checkout-path',action='append')
     args=parser.parse_args()
     if args.action=='copy-tree':result=copy_saved_tree(args.source,args.destination)
     elif args.action=='copy-git':result=migrate_git_repository(args.source,args.destination,target_objects=args.target_objects)
-    elif args.action=='stage-object-store':result=stage_git_object_store(args.source,args.destination)
+    elif args.action=='stage-object-store':
+        result=(stage_missing_git_objects(args.source,args.destination,args.against_objects) if args.against_objects
+                else stage_git_object_store(args.source,args.destination))
     elif args.action=='compress-file':result=copy_compressed_file(args.source,args.destination)
     elif args.action=='restore-file':result=restore_compressed_file(args.source,args.destination,args.sha256)
     else:result=prepare_evidence_service(json.loads(args.config.read_bytes()),args.repository,args.checkout,checkout_paths=args.checkout_path)

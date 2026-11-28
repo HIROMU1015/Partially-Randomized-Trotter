@@ -191,11 +191,21 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     # Only a new provider explicitly declaring this interface may choose a
     # prefix-scoped startup. Full identity checks and historical providers
     # retain the existing complete startup path and comparisons.
-    if not check_full_startup and (plan.get('provider_contract') or {}).get('startup_prefixes') is True:
-        prefixes=tuple(sorted({cell['prefix'] for cell,_,_ in selected}))
-        state=provider.startup(assets,plan['scope'],prefixes=prefixes)
-    else:
-        state = provider.startup(assets, plan["scope"])
+    prefixes = None
+    try:
+        if not check_full_startup and (plan.get('provider_contract') or {}).get('startup_prefixes') is True:
+            prefixes=tuple(sorted({cell['prefix'] for cell,_,_ in selected}))
+            state=provider.startup(assets,plan['scope'],prefixes=prefixes)
+        else:
+            state = provider.startup(assets, plan["scope"])
+    except StartupMismatch:
+        raise
+    except Exception as error:
+        # Startup has entered the numerical provider. Preserve its failure as
+        # a consumed attempt, not as a prelaunch rejection or retry grant.
+        print(json.dumps(dict(event='HCHAIN_STARTUP_EXCEPTION', error=type(error).__name__,
+                              detail=str(error)), default=str), flush=True)
+        raise StartupMismatch('startup_exception', 'successful fixed startup', str(error)) from error
     def mismatch(field, expected, observed):
         if observed != expected:
             # Keep exact evidence in the body log; no tolerance or retry.
@@ -205,7 +215,10 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     for field in ('binding', 'target', 'compiler'):
         mismatch(field, plan[field], getattr(state, field))
     if 'verified_saved_preparations' in plan:
-        mismatch('verified_saved_preparations', plan['verified_saved_preparations'],
+        expected = plan['verified_saved_preparations']
+        if prefixes is not None:
+            expected = {str(prefix): expected[str(prefix)] for prefix in prefixes}
+        mismatch('verified_saved_preparations', expected,
                  {str(key): value for key, value in state.preparation_sources.items()})
     restored_plan = {"cases": state.cases}
     if check_full_startup:

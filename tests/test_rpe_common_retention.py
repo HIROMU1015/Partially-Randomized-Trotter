@@ -210,29 +210,6 @@ def test_selective_rpc_archive_keeps_tiny_replies_and_reuses_verified_copy(tmp_p
     assert not (source/'small.json').is_symlink() and (source/'small.json').read_bytes()==b'{}'
 
 
-def test_vacuum_settled_queue_preserves_rows_and_excludes_unresolved(tmp_path):
-    import sqlite3
-    from contextlib import closing
-    from rpe_romutail_retention import compact_stopped_queues
-    state=tmp_path/'state';state.mkdir();old=stopped_run(state,'old');owned=stopped_run(state,'owned')
-    for run,status in ((old,'ACCEPTED'),(owned,'UNKNOWN')):
-        p=run/'distributed/QUEUE.sqlite3';p.parent.mkdir()
-        with closing(sqlite3.connect(p)) as db, db:
-            db.execute('PRAGMA journal_mode=WAL')
-            db.execute('CREATE TABLE jobs(job_id TEXT PRIMARY KEY,state TEXT,request TEXT)')
-            db.execute('INSERT INTO jobs VALUES(?,?,?)',('keep',status,'exact'))
-            db.execute('CREATE TABLE temporary_history(id INTEGER PRIMARY KEY,payload TEXT)')
-            db.executemany('INSERT INTO temporary_history(payload) VALUES(?)',[('x'*4000,)]*400)
-            db.execute('DELETE FROM temporary_history')
-    before=(owned/'distributed/QUEUE.sqlite3').read_bytes()
-    result=compact_stopped_queues(state,minimum_bytes=1)
-    assert result['reclaimed_bytes']>0
-    with closing(sqlite3.connect(old/'distributed/QUEUE.sqlite3')) as db:
-        assert db.execute('SELECT * FROM jobs').fetchall()==[('keep','ACCEPTED','exact')]
-        assert db.execute('PRAGMA journal_mode').fetchone()==('wal',)
-    assert (owned/'distributed/QUEUE.sqlite3').read_bytes()==before
-
-
 def test_storage_inventory_marks_release_and_alternate_and_never_authorizes_deletion(tmp_path):
     from rpe_romutail_retention import storage_dependency_inventory
     base=tmp_path/'repo/.rpe-central';state=base/'state';state.mkdir(parents=True)
@@ -248,8 +225,8 @@ def test_storage_inventory_marks_release_and_alternate_and_never_authorizes_dele
     assert data['status']=='INVENTORY_ONLY' and extra.is_dir()
 
 
-def test_stopped_provider_source_compaction_respects_pinned_restore(tmp_path):
-    from rpe_romutail_retention import compact_stopped_provider_sources
+def test_stopped_provider_source_sharing_works_without_restore(tmp_path):
+    from rpe_romutail_retention import share_stopped_provider_sources
     state=tmp_path/'state';state.mkdir();run=stopped_run(state,'old')
     root=run/'pf_auto/candidates/one/pf_auto/pf_completion/provider_workspace';root.mkdir(parents=True)
     def git(*args):return subprocess.check_output(['git',*args],cwd=root,text=True,stderr=subprocess.PIPE).strip()
@@ -257,18 +234,25 @@ def test_stopped_provider_source_compaction_respects_pinned_restore(tmp_path):
     src=root/'src/file.py';src.parent.mkdir();src.write_text('fixture')
     git('add','.');git('commit','-m','fixture');source=git('rev-parse','HEAD')
     (root.parent/'PROVIDER_SOURCE.json').write_text(json.dumps({'source':source}))
-    pinned=tmp_path/'code';code=pinned/'src/trottertracks/pf_distributed_preparation.py';code.parent.mkdir(parents=True);code.write_text('pass\n')
-    (run/'CONTROLLER_CONFIG.json').write_text(json.dumps({'code_root':str(pinned)}))
-    assert compact_stopped_provider_sources(state,'old')['compacted']==0 and src.exists()
-    code.write_text('restore_provider_source(workspace)\n')
-    assert compact_stopped_provider_sources(state,'old')['compacted']==1 and not src.exists()
-    from rpe_romutail_retention import restore_stopped_provider_sources
-    assert restore_stopped_provider_sources(state,'old')['restored']==1
-    assert src.read_text()=='fixture'
+    src.write_text('next fixture');git('add','.');git('commit','-m','new fixture');next_source=git('rev-parse','HEAD')
+    git('checkout','--detach',source)
+    other=run/'pf_auto/candidates/two/pf_auto/pf_completion/provider_workspace';other.parent.mkdir(parents=True)
+    subprocess.run(['git','clone','--shared',str(root),str(other)],check=True,capture_output=True)
+    (other.parent/'PROVIDER_SOURCE.json').write_text(json.dumps({'source':source}))
+    (other/'src/unique.py').write_text('untracked evidence')
+    result=share_stopped_provider_sources(state,'old')
+    assert result['shared_files']==1 and (other/'src/file.py').samefile(src)
+    assert src.read_text()=='fixture' and (other/'src/unique.py').read_text()=='untracked evidence'
+    assert not src.stat().st_mode&0o222
+    assert not (other.parent/'RETAINED_PROVIDER_SOURCE.json').exists()
+    assert share_stopped_provider_sources(state,'old')['shared_files']==0
+    subprocess.run(['git','restore','--source='+next_source,'--worktree','--','src/file.py'],cwd=other,check=True,capture_output=True)
+    assert src.read_text()=='fixture' and (other/'src/file.py').read_text()=='next fixture'
 
 
 def test_diagnostic_archive_preserves_and_verifies_original_bytes(tmp_path):
-    from rpe_romutail_retention import pack_stopped_diagnostics,verify_diagnostic_archive,restore_diagnostic_archive
+    from rpe_romutail_retention import verify_diagnostic_archive,restore_diagnostic_archive
+    import lzma
     import sqlite3
     state=tmp_path/'state';state.mkdir();run=stopped_run(state,'old')
     db=run/'distributed/QUEUE.sqlite3';db.parent.mkdir()
@@ -276,8 +260,12 @@ def test_diagnostic_archive_preserves_and_verifies_original_bytes(tmp_path):
         conn.execute('CREATE TABLE jobs(job_id TEXT,method TEXT,attempt_id TEXT,state TEXT)')
         conn.execute("INSERT INTO jobs VALUES('job','FULL','attempt','ACCEPTED')")
     diag=run/'jobs/FULL/job/TRANSPORT_TIMING.jsonl';diag.parent.mkdir(parents=True);diag.write_bytes(b'{"fixture":true}\n')
-    archive=tmp_path/'diag.jsonl.xz';result=pack_stopped_diagnostics(state,'old',archive)
-    assert result['files']==1 and result['originals_preserved'] and verify_diagnostic_archive(archive,'old')==1
+    archive=tmp_path/'diag.jsonl.xz';raw=diag.read_bytes()
+    with lzma.open(archive,'wt') as writer:
+        writer.write(json.dumps({'schema':'RPE_DIAGNOSTIC_ARCHIVE_V1','run_id':'old'})+'\n')
+        writer.write(json.dumps({'path':diag.relative_to(run).as_posix(),'sha256':hashlib.sha256(raw).hexdigest(),
+                                 'data':base64.b64encode(raw).decode()})+'\n')
+    assert verify_diagnostic_archive(archive,'old')==1
     assert diag.read_bytes()==b'{"fixture":true}\n'
     diag.unlink()  # synthetic fixture only
     assert restore_diagnostic_archive(state,'old',archive)['restored']==1

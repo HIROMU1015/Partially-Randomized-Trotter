@@ -77,9 +77,9 @@ class ResourceTests(unittest.TestCase):
 
     def test_finite_support_does_not_inherit_preparation_or_legacy_peaks(self):
         p = profile(separate_task_resources=True)
-        prep = dict(resource_class='preparation:compile:TEST', state='TRANSFERRED',
+        prep = dict(resource_class='preparation:compile:TEST', state='TRANSFERRED',terminal_success=True,
                     dp_workers=1, observed_cpu_cores=32, peak_rss_bytes=10000000)
-        finite = dict(resource_class='q3:finite_support', state='TRANSFERRED',
+        finite = dict(resource_class='q3:finite_support', state='TRANSFERRED',terminal_success=True,
                       dp_workers=2, observed_cpu_cores=1.5, peak_rss_bytes=1000000)
         previous = dict(peak_job_cpu_cores=32, peak_job_rss_bytes=12000000)
         facts = feedback(0, 0)
@@ -94,7 +94,7 @@ class ResourceTests(unittest.TestCase):
     def test_verified_q3_backlog_recovers_from_stale_compile_memory_class(self):
         p = profile(separate_task_resources=True)
         compile_class, q3_class = 'preparation:compile:TEST', 'q3:finite_support'
-        heavy = dict(resource_class=compile_class, state='TRANSFERRED', peak_rss_bytes=14000000)
+        heavy = dict(resource_class=compile_class, state='TRANSFERRED',terminal_success=True, peak_rss_bytes=14000000)
         first = dict(feedback(0, 0), ready_jobs=0, capacity_ready_jobs=0)
         state, offer = R.decide_slots(p, dict(task_resource_classes=[compile_class]), resources(), [heavy], first)
         self.assertEqual(offer['capacity'], 0)
@@ -102,7 +102,7 @@ class ResourceTests(unittest.TestCase):
         state, offer = R.decide_slots(p, state, resources(), [heavy], demand)
         self.assertEqual(offer['capacity'], 1)
         self.assertEqual(state['task_resource_peaks'][compile_class]['peak_rss_bytes'], 14000000)
-        q3 = dict(resource_class=q3_class, state='TRANSFERRED', peak_rss_bytes=1000000)
+        q3 = dict(resource_class=q3_class, state='TRANSFERRED',terminal_success=True, peak_rss_bytes=1000000)
         demand.update(usable_results=1, measurement_seconds=10)
         _, offer = R.decide_slots(p, state, resources(), [heavy, q3], demand)
         self.assertEqual(offer['capacity'], 2)
@@ -110,7 +110,7 @@ class ResourceTests(unittest.TestCase):
     def test_cold_queued_class_cannot_limit_or_consume_a_measured_offer(self):
         p = profile(separate_task_resources=True)
         measured, cold = 'q3:count_dp:known', 'q3:count_dp:new'
-        jobs = [dict(resource_class=measured, state='TRANSFERRED', peak_rss_bytes=1000000)]
+        jobs = [dict(resource_class=measured, state='TRANSFERRED',terminal_success=True, peak_rss_bytes=1000000)]
         facts = feedback(0, 0, ready_task_classes=[measured, cold],
                          ready_task_class_order=[measured, cold, measured, measured, measured])
         state, offer = R.decide_slots(p, {}, resources(), jobs, facts)
@@ -148,7 +148,7 @@ class ResourceTests(unittest.TestCase):
             partial=R.resource_snapshot(profile(),proc_root=proc,cgroup_root=group,affinity=set(range(16)),environ={})
             self.assertFalse(partial['allocation_bounds_complete'])
             self.assertIn('cpu',partial['missing_controls'])
-            jobs=[dict(state='TRANSFERRED',peak_rss_bytes=1000000)]
+            jobs=[dict(state='TRANSFERRED',terminal_success=True,peak_rss_bytes=1000000)]
             state,_=R.decide_slots(profile(),{},partial,jobs,feedback(0,0),now=0)
             state,offer=R.decide_slots(profile(),state,partial,jobs,feedback(1,10,2),now=10)
             self.assertEqual(offer['capacity'],1)
@@ -170,7 +170,7 @@ class ResourceTests(unittest.TestCase):
             self.assertGreater(got['cpu_seconds'],0)
 
     def test_cold_trial_measured_improvement_revert_and_drain(self):
-        p=profile();jobs=[dict(state='TRANSFERRED',peak_rss_bytes=1000000,dp_workers=2)]
+        p=profile();jobs=[dict(state='TRANSFERRED',terminal_success=True,peak_rss_bytes=1000000,dp_workers=2)]
         state,offer=R.decide_slots(p,{},resources(),[],feedback(0,0),now=0)
         self.assertEqual(offer['capacity'],1)
         state,offer=R.decide_slots(p,state,resources(),jobs,feedback(1,10,10),now=10)
@@ -191,7 +191,7 @@ class ResourceTests(unittest.TestCase):
         self.assertTrue(offer['running_jobs_may_exceed_reduced_capacity'])
 
     def test_equal_trial_is_not_improvement_and_polling_does_not_inflate_rate(self):
-        p=profile();jobs=[dict(state='TRANSFERRED',peak_rss_bytes=1000000)]
+        p=profile();jobs=[dict(state='TRANSFERRED',terminal_success=True,peak_rss_bytes=1000000)]
         state,_=R.decide_slots(p,{},resources(),jobs,feedback(0,0),now=0)
         for second in (1,2,30,99):
             state,_=R.decide_slots(p,state,resources(),jobs,feedback(0,second),now=second)
@@ -215,7 +215,7 @@ class ResourceTests(unittest.TestCase):
         p = profile(separate_task_resources=True, pack_measured_task_classes=True)
         light = dict(resource_class='light', observed_cpu_cores=4, peak_rss_bytes=1_000_000)
         heavy = dict(resource_class='heavy', observed_cpu_cores=31, peak_rss_bytes=4_000_000)
-        jobs = [dict(light, state='RUNNING'), dict(heavy, state='TRANSFERRED'), dict(light, state='TRANSFERRED')]
+        jobs = [dict(light, state='RUNNING'), dict(heavy, state='TRANSFERRED',terminal_success=True), dict(light, state='TRANSFERRED',terminal_success=True)]
         order = feedback(0, 1, ready_task_class_order=['heavy'] + ['light']*12)
         _, offer = R.decide_slots(p, {}, resources(cpu=30), jobs, order)
         self.assertEqual(offer['admitted_task_classes'], ['light'])
@@ -227,8 +227,8 @@ class ResourceTests(unittest.TestCase):
 
     def test_mixed_measured_offer_charges_per_class_and_legacy_offer_is_unchanged(self):
         p = profile(separate_task_resources=True, pack_measured_task_classes=True)
-        jobs = [dict(resource_class='heavy',state='TRANSFERRED',dp_workers=5,peak_rss_bytes=2_000_000),
-                dict(resource_class='light',state='TRANSFERRED',dp_workers=2,peak_rss_bytes=1_000_000)]
+        jobs = [dict(resource_class='heavy',state='TRANSFERRED',terminal_success=True,dp_workers=5,peak_rss_bytes=2_000_000),
+                dict(resource_class='light',state='TRANSFERRED',terminal_success=True,dp_workers=2,peak_rss_bytes=1_000_000)]
         demand = feedback(0,1,ready_task_class_order=['heavy']+['light']*9)
         _, legacy = R.decide_slots(p,{},resources(cpu=9),jobs,demand)
         self.assertEqual((legacy['slots'],legacy['admitted_task_classes']),(1,['heavy']))
@@ -239,7 +239,7 @@ class ResourceTests(unittest.TestCase):
 
     def test_declared_trial_can_pack_with_measured_without_fabricating_rss(self):
         p=profile(separate_task_resources=True,pack_measured_task_classes=True)
-        jobs=[dict(resource_class='measured',state='TRANSFERRED',dp_workers=2,peak_rss_bytes=1000000)]
+        jobs=[dict(resource_class='measured',state='TRANSFERRED',terminal_success=True,dp_workers=2,peak_rss_bytes=1000000)]
         demand=feedback(0,1,ready_task_class_order=['declared','measured'],mixed_task_class_quotas=True,
                         declared_task_class_resources={'declared':{'memory_bytes':1000000,'cpu':2}})
         state,offer=R.decide_slots(p,{},resources(cpu=8),jobs,demand)
@@ -249,7 +249,7 @@ class ResourceTests(unittest.TestCase):
 
     def test_blocked_measured_class_does_not_hide_a_cold_class_on_an_idle_host(self):
         p = profile(separate_task_resources=True, pack_measured_task_classes=True)
-        heavy = dict(resource_class='compile', state='TRANSFERRED', peak_rss_bytes=20_000_000)
+        heavy = dict(resource_class='compile', state='TRANSFERRED',terminal_success=True, peak_rss_bytes=20_000_000)
         cold = dict(resource_class='q3', state='RUNNING', peak_rss_bytes=1_000_000)
         demand = feedback(0, 0, ready_task_class_order=['compile', 'q3', 'q3'])
         state, offer = R.decide_slots(p, {}, resources(), [heavy], demand)
@@ -498,7 +498,7 @@ def test_provisional_q3_does_not_become_measured_from_running_rss():
     assert second['slots']==0
     assert pending not in state['task_resource_peaks']
     assert pending in second['comparable_trial_classes']
-    final=dict(active[0],state='TRANSFERRED',peak_rss_bytes=21*gib)
+    final=dict(active[0],state='TRANSFERRED',terminal_success=True,peak_rss_bytes=21*gib)
     state,_=R.decide_slots(p,state,env,[final],facts,now=3)
     assert state['task_resource_peaks'][pending]['peak_rss_bytes']==21*gib
 
@@ -542,3 +542,37 @@ def test_cross_release_resource_seed_requires_declared_compatible_sources():
     assert not R.comparable_q3_class_reservations(measured,[b])
     assert R.comparable_q3_class_reservations(measured,[b],
         compatible_sources=[{'from':['old','old'],'to':['new','new']}])[b]['peak_rss_bytes']==123456
+
+
+def test_failed_terminal_samples_do_not_establish_measured_class():
+    kind='q3:count_dp:PR_DF:source:view:1:26:15'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True)
+    f=feedback(0,1,ready_task_classes=[kind],ready_task_class_order=[kind]*10)
+    jobs=[dict(resource_class=kind,state='TRANSFERRED',terminal_success=False,peak_rss_bytes=1000000,dp_workers=1),
+          dict(resource_class=kind,state='EXITED',peak_rss_bytes=1000000,dp_workers=1)]
+    state,offer=R.decide_slots(p,{},resources(),jobs,f,now=1)
+    assert kind not in state['task_resource_peaks'] and offer['slots']==1
+    jobs[0]['terminal_success']=True
+    state,_=R.decide_slots(p,state,resources(),jobs,f,now=2)
+    assert state['task_resource_peaks'][kind]['peak_rss_bytes']==1000000
+
+
+def test_cross_release_cold_trial_can_run_alongside_measured_work_but_only_once():
+    old='q3:count_dp:PR_DF:old:old:1:26:16';new='q3:count_dp:PR_DF:new:new:1:26:15'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True)
+    prior=dict(task_resource_peaks={old:dict(peak_rss_bytes=1000000,dp_workers=1)})
+    active=[dict(resource_class=old,state='RUNNING',peak_rss_bytes=1000000,current_rss_bytes=1000000,dp_workers=1)]
+    f=feedback(0,1,ready_task_classes=[new],ready_task_class_order=[new]*10,mixed_task_class_quotas=True)
+    state,offer=R.decide_slots(p,prior,resources(),active,f,now=1)
+    assert offer['admitted_task_class_slots']=={new:1} and new not in state['task_resource_peaks']
+    active.append(dict(resource_class=new,state='RUNNING',peak_rss_bytes=500000,current_rss_bytes=500000,dp_workers=1))
+    state,offer=R.decide_slots(p,state,resources(),active,f,now=2)
+    assert offer['slots']==0 and new not in state['task_resource_peaks']
+
+
+def test_owned_sample_persists_only_material_changes_and_cpu_window():
+    from trottertracks.rpe_q3_resources import owned_sample_changed
+    sample=dict(state='RUNNING',peak_rss_bytes=100,current_rss_bytes=70,cpu_seconds=1,cpu_baseline={'monotonic':1})
+    assert not owned_sample_changed(sample,dict(sample,current_rss_bytes=80,cpu_seconds=2))
+    assert owned_sample_changed(sample,dict(sample,peak_rss_bytes=101))
+    assert owned_sample_changed(sample,dict(sample,cpu_baseline={'monotonic':6}))

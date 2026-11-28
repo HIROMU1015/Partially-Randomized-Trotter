@@ -1083,12 +1083,18 @@ class ConcurrentExecutor(O.Executor):
                     return 'Q3_WAIT_YIELD_FOR_READY'
                 return None
 
+            next_advisory = 0.0
             while True:
                 with s.cv:
                     if task.event.is_set():
                         return True
+                    remaining=next_advisory-time.monotonic()
+                    if remaining>0:
+                        s.cv.wait(remaining)
+                        continue
                     revision=s.cv.revision
                 event=reselect()
+                next_advisory=time.monotonic()+.25
                 with s.cv:
                     if task.event.is_set():return True
                     if event:break
@@ -1431,7 +1437,7 @@ class DistributedExecutor(ConcurrentExecutor):
         self.allocation_settings_path = settings_path
         self.allocation_config = config
         kwargs['max_concurrent'] = 1 if requested_capacity == 'auto' else requested_capacity
-        self.store = JobStore(run/'distributed'/'QUEUE.sqlite3',**({'split_eligibility':True} if self.distributed.get('split_eligibility') is True else {}))
+        self.store = JobStore(run/'distributed'/'QUEUE.sqlite3')
         self.q3_memory_learner = None
         if distributed.get('pbs') and self.distributed['pbs'].get('q3_memory_learning'):
             from .rpe_q3_memory import MemoryLearner
@@ -1610,7 +1616,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         from .rpe_pbs_offline import input_environment
                         env=input_environment(list(dict.fromkeys([self.root,self.computation_root])))
                         profile['local_shared_git_object_directories']=env['GIT_ALTERNATE_OBJECT_DIRECTORIES']
-                        os.environ['GIT_ALTERNATE_OBJECT_DIRECTORIES']=env['GIT_ALTERNATE_OBJECT_DIRECTORIES']
+                        self.local_shared_git_object_directories=env['GIT_ALTERNATE_OBJECT_DIRECTORIES']
                         self.local_shared_preparation_providers=providers
                     except (OSError,ValueError,subprocess.SubprocessError):
                         # The ordinary verified bundle remains available.
@@ -1736,7 +1742,8 @@ class DistributedExecutor(ConcurrentExecutor):
     def local_only_preparation_providers(distributed):
         """Only the already-declared local placements can bypass Git transport."""
         local=distributed.get('local_worker') or {}
-        if local.get('host_id') != 'local' or not (distributed.get('preparation') or {}).get('stable_input_bundle'):
+        preparation=distributed.get('preparation') or {}
+        if local.get('host_id') != 'local' or not (preparation.get('stable_input_bundle') or preparation.get('local_shared_git_inputs')):
             return set()
         providers={provider for provider,hosts in (distributed.get('preparation_provider_hosts') or {}).items()
                    if hosts and set(hosts)=={'local'}}
@@ -2507,7 +2514,6 @@ class DistributedExecutor(ConcurrentExecutor):
         state=self.state
         with state.cv:
             if state.failure or state.closed:return False
-            revision=state.cv.revision
             snapshot=copy(self)
             snapshot.hosts=self.hosts.copy()
             snapshot.host_admission_cache=dict(self.host_admission_cache)
@@ -2849,7 +2855,7 @@ class DistributedExecutor(ConcurrentExecutor):
         # Acknowledgments only suppress replay of already persisted telemetry.
         # They do not acknowledge scientific completion or release ownership.
         records = self.preparation_observations
-        ack = {}
+        ack = {};unmatched=[]
         for sample in (report or {}).get('preparation_observations') or ():
             if not isinstance(sample,dict) or sample.get('completed') is not True:
                 continue
@@ -2859,11 +2865,20 @@ class DistributedExecutor(ConcurrentExecutor):
                     or record.get('request_sha256') != sample.get('request_sha256')
                     or record.get('completed') is not True
                     or record.get('elapsed_seconds') != sample.get('elapsed_seconds')):
+                if not record and isinstance(sample.get('job_id'),str) and isinstance(attempt,str):unmatched.append(sample)
                 continue
             if any(type(sample.get(k)) is int and sample[k] > record.get(k,0) for k in
                    ('peak_rss_bytes','cpu_count','unique_event_bytes','stored_path_units')):
                 continue
             ack[attempt] = digest(sample)
+        # A previous run's terminal telemetry has no current owner. Dispose
+        # of that advisory replay only; no result/attempt/ownership changes.
+        if unmatched:
+            rows=self.store.rows_for(s['job_id'] for s in unmatched)
+            for sample in unmatched:
+                row=rows.get(sample['job_id'])
+                if row is None or (row['host_id']==host and row['attempt_id']!=sample['attempt_id']):
+                    ack[sample['attempt_id']]=digest(sample)
         return ack
 
     def _preparation_forecast(self, host, row):
@@ -5377,7 +5392,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     raise ValueError('Local completion ownership differs')
                 from .rpe_q3_worker import result_bundle_paths
                 local_files = result_bundle_paths(directory)
-                completion_sha = Q.local_result_digest(local_files, local_manifest)
+                local_identities={}
+                completion_sha = Q.local_result_digest(local_files, local_manifest,identities=local_identities)
                 transfer_bytes = sum(item['size'] for item in local_manifest.values())
                 files = None
             else:
@@ -5404,7 +5420,7 @@ class DistributedExecutor(ConcurrentExecutor):
             view.log(event='RESULT_RECEIVED', job=job_id, host_id=host, attempt_id=attempt)
             transfer.mkdir(parents=True, exist_ok=True)
             if local_manifest is not None:
-                Q.install_local_result(transfer,local_files,local_manifest)
+                Q.install_local_result(transfer,local_files,local_manifest,identities=local_identities)
             else:
                 Q.install_files(transfer, files)
             if not (transfer/'REQUEST.json').exists():
@@ -5742,7 +5758,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     return
                 self.store.record_result_reuse(job.name, host)
                 self.state.reused_jobs.add(job.name)
-            self.log(event='RESULT_REUSE', job=job.name, host_id=host)
+            # The queue event is the single durable reuse record; metrics
+            # still read historical PROGRESS rows for old runs.
 
     @staticmethod
     def _outcome_marker(job):

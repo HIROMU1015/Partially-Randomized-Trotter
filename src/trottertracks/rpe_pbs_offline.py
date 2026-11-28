@@ -27,7 +27,7 @@ def export_count(directory):
         return len(read(legacy))
     index = Path(directory)/'RESULTS.sqlite3'
     if index.is_file():
-        with closing(sqlite3.connect(index.resolve().as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
+        with closing(sqlite3.connect(index.resolve().as_uri()+('?mode=rw' if index.with_name(index.name+'-journal').exists() else '?mode=ro'), uri=True, timeout=10)) as db:
             return db.execute('SELECT COALESCE(MAX(seq),0) FROM results').fetchone()[0]
     return 0
 
@@ -171,7 +171,7 @@ def register_local_handoff_completion(plan,directory):
     if read(child/'PROBLEM.json')!=problem or read(child/'ROUND.json')!=running_spec:
         raise ValueError('Local child has a different fixed scope')
     termination=read(child/'SEARCH_TERMINATION.json')
-    if termination.get('reason') not in ('REQUESTED_WIDTH_RULE_EXHAUSTED','Q3_BUDGET_EXHAUSTED','EXPLICIT_STEP_LIMIT','HCHAIN_SCOPE_COMPLETE'):
+    if termination.get('reason') not in ('REQUESTED_WIDTH_RULE_EXHAUSTED','Q3_BUDGET_EXHAUSTED','EXPLICIT_STEP_LIMIT','HCHAIN_SCOPE_COMPLETE','HCHAIN_INPUTS_EXHAUSTED'):
         raise ValueError('Local child has no normal terminal scope')
     if (child/'STOP_REQUESTED.json').exists():raise ValueError('Local child has a STOP requiring review')
     report=read(child/'ROUND_RESULT.json')
@@ -195,7 +195,13 @@ def register_local_handoff_completion(plan,directory):
             job_dir=child/'jobs'/method/job
             request=read(job_dir/'REQUEST.json');outcome=read(job_dir/'OUTCOME.json');returned=read(job_dir/'PROCESS_RETURN.json')
             if (request.get('request_id')!=job or request!=json.loads(row['request']) or digest(request)!=row['request_sha256']
-                    or outcome.get('request_id')!=job or returned.get('returncode')!=0 or returned.get('signal') is not None):
+                    or outcome.get('request_id')!=job or returned.get('signal') is not None):
+                raise ValueError('Local child receipt identity differs')
+            failed_preparation = (spec.get('hchain') and method.startswith('PREPARATION:')
+                                  and termination.get('reason') == 'HCHAIN_INPUTS_EXHAUSTED'
+                                  and outcome.get('status') == 'PREPARATION_FAILED'
+                                  and returned.get('returncode') == 2)
+            if returned.get('returncode') != 0 and not failed_preparation:
                 raise ValueError('Local child receipt identity differs')
             if spec.get('hchain') and not method.startswith('PREPARATION:') and request.get('configuration_id') not in spec['hchain']['case_ids']:
                 raise ValueError('Local child H-chain case outside transferred unit')
@@ -234,7 +240,7 @@ def register_local_handoff_completion(plan,directory):
     return completion
 
 
-def local_handoff_coverage(plan,directory):
+def local_handoff_coverage(plan,directory,*,verified=None):
     """Read exact immutable local handoff view without treating a fence as done."""
     directory=Path(directory);result={}
     for unit in pbs_units(plan):
@@ -247,8 +253,15 @@ def local_handoff_coverage(plan,directory):
         if complete.is_file():
             value=read(complete);child=path/'child-run'
             if value['handoff']!=expected or Path(value['child']).resolve()!=child.resolve():raise ValueError('Local handoff completion identity differs')
-            if any(hashlib.sha256((child/name).read_bytes()).hexdigest()!=sha for name,sha in value['files'].items()):
-                raise ValueError('Local handoff report changed')
+            for name,sha in value['files'].items():
+                report=child/name
+                def identity():
+                    info=report.stat();return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+                before=identity()
+                if verified is not None and verified.get(report)==(sha,before):continue
+                if hashlib.sha256(report.read_bytes()).hexdigest()!=sha or identity()!=before:
+                    raise ValueError('Local handoff report changed')
+                if verified is not None:verified[report]=(sha,before)
             row.update(termination=value['termination'],local_child=str(child))
         result[unit['id']]=row
     return result
@@ -344,7 +357,9 @@ def divide_budget(value, blocks, *, weights=None, minimum_positive=False):
             raise ValueError('Invalid preparation leaf weights')
         total = sum(sizes)
         if total:
-            base=[int(n>0) for n in sizes] if minimum_positive and value>=sum(n>0 for n in sizes) else [0]*count
+            if minimum_positive and value < sum(n>0 for n in sizes):
+                raise ValueError('Preparation budget cannot cover every nonempty partition')
+            base=[int(n>0) for n in sizes] if minimum_positive else [0]*count
             remaining=value-sum(base)
             shares = [Fraction(remaining*n,total) for n in sizes]
             caps = [int(share) for share in shares]
@@ -1370,6 +1385,8 @@ class OfflineSearch:
                         raise
                     incomplete += 1
                     continue  # The next export will recover the intact receipt.
+                if row and row[4]=='CANCELLED':
+                    continue  # positively terminal, never an exportable receipt
                 if not row or row[4] != 'ACCEPTED' or not row[2] or row[0] != digest(request):
                     incomplete += 1
                     continue
@@ -1552,11 +1569,6 @@ class OfflineSearch:
 def advance_independent(worker, control):
     """The node-local search is primary, not a fallback for a broken SSH."""
     search = worker.offline_search
-    best = control.get('partition_best')
-    if best is not None and best != getattr(search,'central_best',None):
-        search.directory.mkdir(parents=True,exist_ok=True)
-        atomic(search.directory/'CENTRAL_SHORTLIST.json',best)
-        search.central_best=best
     marker = worker.directory/'INDEPENDENT_ACTIVE'
     active = False
     coverage = search.directory/'COVERAGE.json'

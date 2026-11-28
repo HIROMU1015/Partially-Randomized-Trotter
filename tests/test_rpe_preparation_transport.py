@@ -805,3 +805,14 @@ def test_new_provider_declared_core_still_requires_observed_dispatch(monkeypatch
     with pytest.raises(ValueError,match='Unsupported'):P._runtime(profile,{'openblas_coretype':'ZEN'})
     monkeypatch.setattr(P.subprocess,'run',lambda *a,**k:SimpleNamespace(returncode=0,stdout=json.dumps(probe),stderr='Core: Haswell\n'))
     with pytest.raises(ValueError,match='actual OpenBLAS'):P._runtime(profile,need)
+
+
+def test_numpy_dispatch_metadata_records_active_features_without_setting_runtime(tmp_path,monkeypatch):
+    (tmp_path/'numpy.py').write_text('''from types import SimpleNamespace
+__config__=SimpleNamespace(show=lambda:print('synthetic build metadata'))
+core=SimpleNamespace(_multiarray_umath=SimpleNamespace(__cpu_features__={'AVX2':True,'AVX512_SKX':False,'SSE2':True}))
+''')
+    monkeypatch.setenv('PYTHONPATH',str(tmp_path))
+    runtime,_=P._runtime({'interpreter':sys.executable},{'imports':['numpy'],'packages':{}})
+    assert runtime['numpy_cpu_features']==['AVX2','SSE2']
+    assert 'openblas_coretype' not in runtime

@@ -285,7 +285,13 @@ def test_eligibility_event_payload_is_lossless_and_deduplicated(tmp_path):
 def test_split_eligibility_transient_update_preserves_claim_and_base_row(tmp_path):
     from trottertracks.rpe_q3_store import JobStore,digest
     import sqlite3,json
-    store=JobStore(tmp_path/'queue.sqlite3',split_eligibility=True)
+    path=tmp_path/'queue.sqlite3'
+    store=JobStore(path)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='eligibility_ephemeral'").fetchone() is None
+        # Historical split-schema fixture, not a newly selectable format.
+        db.execute('CREATE TABLE eligibility_ephemeral(job_id TEXT PRIMARY KEY,value TEXT NOT NULL)')
+    store=JobStore(path)
     request={'request_id':'job','route':{'kind':'synthetic'}}
     facts={'runtime':'fixed'}
     decision={'request_sha256':digest(request),'eligible_host_ids':['host'],'host_fingerprints':{'host':digest(facts)},
@@ -304,3 +310,19 @@ def test_split_eligibility_transient_update_preserves_claim_and_base_row(tmp_pat
     assert reopened.events()[-1]['detail']['eligibility']==changed
     claimed=reopened.claim('host',1,host_fingerprints={'job':facts})
     assert len(claimed)==1 and claimed[0]['eligibility']==changed
+
+
+def test_local_result_verified_inode_skips_rehash_and_detects_replacement(tmp_path,monkeypatch):
+    import hashlib,pytest
+    from trottertracks import rpe_q3_coordinator as Q
+    source=tmp_path/'source';raw=b'fixed result';source.write_bytes(raw);source.chmod(0o444)
+    files={'raw':source};manifest={'raw':{'size':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}}
+    identities={};Q.local_result_digest(files,manifest,identities=identities)
+    monkeypatch.setattr(hashlib,'file_digest',lambda *a: (_ for _ in ()).throw(AssertionError('redundant hash')))
+    target=tmp_path/'job';target.mkdir()
+    Q.install_local_result(target,files,manifest,identities=identities)
+    assert source.samefile(target/'raw')
+    source.unlink();source.write_bytes(raw);source.chmod(0o444)
+    other=tmp_path/'second';other.mkdir()
+    with pytest.raises(ValueError,match='Changed local result'):
+        Q.install_local_result(other,files,manifest,identities=identities)

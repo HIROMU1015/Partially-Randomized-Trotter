@@ -205,3 +205,27 @@ def test_startup_failure_is_consumed_not_prelaunch(tmp_path):
     assert hchain_startup_failure(tmp_path, request, 'unrelated tail') is None
     marker.unlink()
     assert hchain_startup_failure(tmp_path, request, 'StartupMismatch: HCHAIN_STARTUP_MISMATCH: binding') == result
+
+
+def test_legacy_startup_hold_groups_batch_packets(tmp_path):
+    from trottertracks.rpe_preparation_worker import hchain_startup_hold
+    profile=dict(work_dir=str(tmp_path),host_id='local',interpreter='python')
+    request=dict(preparation=dict(provider='HCHAIN_SCOPED',source={'commit':'fixed'}),
+                 original_contract=dict(scope_owner='owner',binding={'system':'H8'},plan_sha256='a'))
+    facts=dict(input_artifacts={'PLAN.json':'a'},runtime_paths={},runtime={},tools={})
+    first=hchain_startup_hold(profile,request,facts)
+    request['original_contract']['plan_sha256']='b'
+    facts['input_artifacts']['PLAN.json']='b'
+    assert hchain_startup_hold(profile,request,facts)==first
+
+
+def test_prefix_startup_compares_only_declared_selected_prefix(tmp_path):
+    cell=dict(id='signal',method='FULL',R_outer=None,prefix=7)
+    plan=dict(cases=[dict(rounds=[cell])],scope=dict(price_paths=1),owner='owner',binding={'system':'FAKE'},target=-1,compiler='fixed',provider_contract={'startup_prefixes':True}, verified_saved_preparations={'7':'a','8':'b'})
+    state=SimpleNamespace(binding=plan['binding'],target=-1,compiler='fixed',cases=plan['cases'],preparation_sources={7:'a'})
+    provider=SimpleNamespace(startup=lambda *args,**kw:state)
+    assert hchain.run(plan,'signal',[['signal',0]],tmp_path,tmp_path,provider,check_startup=True)['leaf_calls']==0
+    def fail(*args,**kw):raise ValueError('fixture startup mismatch')
+    provider.startup=fail
+    with pytest.raises(hchain.StartupMismatch,match='startup_exception'):
+        hchain.run(plan,'signal',[['signal',0]],tmp_path,tmp_path,provider,check_startup=True)

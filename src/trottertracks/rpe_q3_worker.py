@@ -284,7 +284,8 @@ def host_fingerprints(profile, challenges, *, q3_parallel=1, preparation_paralle
     runtime_cache=None
     if (len(challenges)>1 or view_cache is not None) and 'runtime_cache' in inspect.signature(current_host_fingerprint).parameters:
         from .rpe_plan_readiness import RuntimeProbeBatch
-        runtime_cache=RuntimeProbeBatch(shared_view=view_cache) if view_cache is not None else RuntimeProbeBatch()
+        try:runtime_cache=RuntimeProbeBatch(shared_view=view_cache) if view_cache is not None else RuntimeProbeBatch()
+        except TypeError:runtime_cache=RuntimeProbeBatch()  # legacy pinned readiness constructor
     fingerprints, errors = {}, {}
     deployment = deployment or profile.get('pbs') or profile
     def check(assignment):
@@ -542,14 +543,14 @@ def result_bundle(attempt):
 
 def local_result_manifest(attempt):
     """A finalized local result can be transferred by immutable inode, not base64."""
-    from .rpe_preparation_artifacts import file_digest
     files = {}
     for name,path in result_bundle_paths(attempt).items():
         if path.is_symlink() or path.resolve() != path.absolute():
             raise ValueError('Symlink in local result bundle')
         before = path.stat()
         path.chmod(before.st_mode & ~0o222)
-        files[name] = dict(sha256=file_digest(path),size=before.st_size)
+        with path.open('rb') as stream:
+            files[name] = dict(sha256=hashlib.file_digest(stream,'sha256').hexdigest(),size=before.st_size)
         after = path.stat()
         if (before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_ino,after.st_size,after.st_mtime_ns):
             raise ValueError('Local result changed after completion')
@@ -578,7 +579,7 @@ class Worker:
         self.source_sha = head(self.root)
         self.eligibility_challenges = []
         self.stop = threading.Event(); self.processes = {}; self.reported = {}; self.records = {}
-        self.outside_current_run = set()
+        self.outside_current_run = {}
         self.resource_report = None
         self.mixed_task_class_quotas = False
         self._terminal_resources = {}
@@ -615,33 +616,51 @@ class Worker:
             if assignment.get('host_id', self.host_id) != self.host_id:
                 raise ValueError('Spool belongs to another host ID')
             self.records[path.parent] = assignment
-        event(self.profile, 'WORKER_START', source_sha=self.source_sha, slots=self.slots)
+        if controller!='http://127.0.0.1:1':  # one-shot mailbox is not a daemon start
+            event(self.profile, 'WORKER_START', source_sha=self.source_sha, slots=self.slots)
 
     def _open_indexed_spool(self,path):
-        """A new exclusive writer profile, never a migration of a mixed spool."""
-        identity=dict(host_id=self.host_id,source=self.source_sha)
+        """Recover the advisory index under the existing exclusive writer lock."""
+        saved=None
         if path.is_file():
-            saved=read(path)
-            if saved.get('schema')!='RPE_MAILBOX_ACTIVE_V1' or saved.get('identity')!=identity:
-                raise ValueError('Indexed mailbox spool writer/source differs')
-            for name in saved.get('active',[]):
-                parts=name.split('/')
-                if len(parts)!=2 or any(safe_id(part)!=part for part in parts):raise ValueError('Invalid indexed mailbox path')
-                self._indexed_active.add(name)
-            self._terminal_class_resources={row.get('resource_class'):row for row in saved.get('resources',[])}
-            self._terminal_prefixes.update(saved.get('prefixes',[]))
-            for name,sample in saved.get('observations',{}).items():
-                parts=name.split('/')
-                if len(parts)!=2 or any(safe_id(part)!=part for part in parts):raise ValueError('Invalid indexed observation path')
-                self._terminal_preparation_observations[self.work/name]=sample
-        else:
-            if next(self.work.glob('*/*/ASSIGNMENT.json'),None) is not None:
-                raise ValueError('Indexed mailbox requires a fresh dedicated spool; preserve mixed-writer history')
-            self._save_indexed_spool()
+            try:saved=read(path)
+            except (OSError,ValueError):pass
+        if isinstance(saved,dict) and isinstance(saved.get('identity'),dict):
+            identity=saved['identity']
+            if identity.get('host_id')!=self.host_id:
+                raise ValueError('Indexed mailbox spool belongs to another host ID')
+            if saved.get('schema')=='RPE_MAILBOX_ACTIVE_V1' and identity.get('source')==self.source_sha:
+                try:
+                    def valid(name):
+                        parts=name.split('/')
+                        if len(parts)!=2 or any(safe_id(part)!=part for part in parts):raise ValueError('Invalid indexed mailbox path')
+                        return name
+                    active={valid(name) for name in saved['active']}
+                    observations={self.work/valid(name):sample for name,sample in saved['observations'].items()}
+                    resources={row.get('resource_class'):row for row in saved['resources']}
+                    prefixes=set(saved['prefixes'])
+                except (ValueError,KeyError,TypeError,AttributeError):pass
+                else:
+                    self._indexed_active=active
+                    self._terminal_class_resources=resources
+                    self._terminal_prefixes.update(prefixes)
+                    self._terminal_preparation_observations.update(observations)
+                    return
+        # Missing, malformed, or older-source index: one authoritative scan.
+        # The old source was an index identity, not scientific ownership.
+        for assignment_path in self.work.glob('*/*/ASSIGNMENT.json'):
+            name=str(assignment_path.parent.relative_to(self.work))
+            assignment=read(assignment_path)
+            if (assignment.get('host_id',self.host_id)!=self.host_id
+                    or name!=f"{safe_id(assignment['job_id'])}/{safe_id(assignment['attempt_id'])}"):
+                raise ValueError('Indexed mailbox assignment owner/path differs')
+            self._indexed_active.add(name)
+        self._save_indexed_spool()
 
-    def _save_indexed_spool(self):
+    def _save_indexed_spool(self, *, required=True):
         if not getattr(self,'_indexed_spool',False):return
-        atomic(self.work/'MAILBOX_ACTIVE_V1.json',dict(schema='RPE_MAILBOX_ACTIVE_V1',
+        writer=atomic if required else diagnostic_atomic
+        writer(self.work/'MAILBOX_ACTIVE_V1.json',dict(schema='RPE_MAILBOX_ACTIVE_V1',
             identity=dict(host_id=self.host_id,source=self.source_sha),active=sorted(self._indexed_active),
             resources=list(getattr(self,'_terminal_class_resources',{}).values()),prefixes=sorted(self._terminal_prefixes),
             observations={str(path.relative_to(self.work)):sample for path,sample in self._terminal_preparation_observations.items()}))
@@ -660,12 +679,27 @@ class Worker:
         index=self.work/'TERMINAL_METADATA.jsonl';entries={}
         if not index.is_file():return entries
         try:
+            count=0
             with index.open('r+b') as stream:
                 while raw:=stream.readline():
                     if not raw.endswith(b'\n'):
                         stream.seek(-len(raw),1);stream.truncate();break
-                    row=json.loads(raw);entries[row['path']]=row
-        except (OSError,ValueError,KeyError):return {}
+                    row=json.loads(raw);entries[row['path']]=row;count+=1
+            # Advisory metadata under WORKER.lock. Bound duplicate rows;
+            # authoritative ASSIGNMENT/STATE remain available to rebuild it.
+            if count>max(128,2*len(entries)):
+                temporary=index.with_suffix('.tmp')
+                try:
+                    with temporary.open('w') as stream:
+                        for row in entries.values():
+                            stream.write(json.dumps(row,separators=(',',':'))+'\n')
+                    temporary.replace(index)
+                finally:temporary.unlink(missing_ok=True)
+        except (ValueError,KeyError,TypeError):
+            try:index.unlink(missing_ok=True)
+            except OSError:pass
+            return {}
+        except OSError:pass
         return entries
 
     def _append_terminal_index(self,attempt,job,prefix,observation):
@@ -674,7 +708,7 @@ class Worker:
                  job=job,prefix=prefix,observation=observation)
         try:
             with (self.work/'TERMINAL_METADATA.jsonl').open('a') as stream:
-                stream.write(json.dumps(row,separators=(',',':'))+'\n');stream.flush();os.fsync(stream.fileno())
+                stream.write(json.dumps(row,separators=(',',':'))+'\n')
         except OSError:pass # advisory index, authoritative spool remains intact
 
     @property
@@ -686,17 +720,19 @@ class Worker:
         ack = response.get('preparation_observation_ack') or {}
         terminal = getattr(self, '_terminal_preparation_observations', {})
         if ack:
+            changed=False
             for path, sample in list(terminal.items()):
                 if ack.get(sample.get('attempt_id')) == digest(sample):
                     if isinstance(path,Path) and not diagnostic_atomic(
                             path/'PREPARATION_OBSERVATION_ACK.json',{'sha256':digest(sample)}):
                         continue
-                    terminal.pop(path, None)
-                    self._save_indexed_spool()
+                    terminal.pop(path, None);changed=True
+            if changed:self._save_indexed_spool(required=False)
         feedback = response.get('capacity_feedback')
         if feedback is not None and (self.profile.get('slot_policy') or {}).get('mode') == 'auto':
             self.mixed_task_class_quotas = feedback.get('mixed_task_class_quotas') is True
-            atomic(self.capacity_state_dir / 'CAPACITY_FEEDBACK.json', feedback)
+            path=self.capacity_state_dir/'CAPACITY_FEEDBACK.json'
+            if not path.is_file() or read(path)!=feedback:diagnostic_atomic(path,feedback)
 
     def resource_snapshot(self):
         return Resources.resource_snapshot(self.profile)
@@ -720,6 +756,7 @@ class Worker:
             return
         job = dict(state='TRANSFERRED')
         if (self.profile.get('slot_policy') or {}).get('mode') == 'auto':
+            job['terminal_success']=Resources.successful_terminal_sample(attempt)
             saved = read(attempt/'WORKER_PROFILE.json')
             path = attempt/'OWNED_RESOURCES.json'
             previous = read(path) if path.is_file() else {}
@@ -730,7 +767,7 @@ class Worker:
                 peak_rss_bytes=max(previous.get('peak_rss_bytes',0),Resources.terminal_q3_peak(attempt,assignment,saved)),
                 observed_cpu_cores=previous.get('observed_cpu_cores',0))
             observation = Resources.owned_preparation_observation(attempt, assignment, saved, job['peak_rss_bytes'])
-            if observation is not None:
+            if observation is not None and observation.get('completed') is True:
                 marker=attempt/'PREPARATION_OBSERVATION_ACK.json'
                 try:ack=read(marker) if marker.is_file() else {}
                 except (OSError,ValueError):ack={}
@@ -740,7 +777,7 @@ class Worker:
         self._append_terminal_index(attempt,job,assignment.get('prefix_key'),self._terminal_preparation_observations.get(attempt))
         if getattr(self,'_indexed_spool',False):
             self._indexed_active.discard(str(attempt.relative_to(self.work)))
-            self._save_indexed_spool()
+            self._save_indexed_spool(required=False)
 
     def _cache_terminal_summary(self,attempt,job,prefix,observation):
         self._terminal_resources[attempt] = job
@@ -748,9 +785,10 @@ class Worker:
         classes=getattr(self,'_terminal_class_resources',None)
         if classes is None:classes=self._terminal_class_resources={}
         kind=job.get('resource_class')
-        summary=classes.setdefault(kind,dict(state='TRANSFERRED',resource_class=kind))
-        for key in ('peak_rss_bytes','observed_cpu_cores','dp_workers'):
-            summary[key]=max(summary.get(key,0),job.get(key,0))
+        if job.get('terminal_success') is True:
+            summary=classes.setdefault(kind,dict(state='TRANSFERRED',resource_class=kind,terminal_success=True))
+            for key in ('peak_rss_bytes','observed_cpu_cores','dp_workers'):
+                summary[key]=max(summary.get(key,0),job.get(key,0))
         if prefix:self._terminal_prefixes.add(prefix)
 
     def _cached_prefixes(self):
@@ -818,7 +856,10 @@ class Worker:
                        peak_rss_bytes=peak,current_rss_bytes=sample['rss_bytes'],
                        rss_high_water_sum_bytes=max(previous.get('rss_high_water_sum_bytes',0),sample.get('rss_high_water_sum_bytes',0)),
                        **cpu_observation)
-            if state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN') and resource!='EXITED':
+            if resource in ('COMPLETED_PENDING_TRANSFER','TRANSFERRED'):
+                job['terminal_success']=Resources.successful_terminal_sample(attempt)
+            if (state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN') and resource!='EXITED'
+                    and Resources.owned_sample_changed(previous,job)):
                 diagnostic_atomic(path,dict(observed,**job))
             if type(saved.get('task_memory_bytes')) is int and saved['task_memory_bytes']>0:
                 job['declared_memory_bytes']=saved['task_memory_bytes']
@@ -843,7 +884,8 @@ class Worker:
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
                       reasons=report['reasons'], limits=report['limits'],
                       dp_workers_per_q3=report['dp_workers_per_q3'], feedback=report['feedback'])
-            if state!=previous and not diagnostic_atomic(state_path,state):
+            comparable = lambda value: {key:item for key,item in value.items() if key not in ('decision_clock','monotonic')}
+            if comparable(state)!=comparable(previous) and not diagnostic_atomic(state_path,state):
                 report.update(slots=0,storage_persist_error=True)
             if self.profile.get('persist_resource_offer') is True:
                 offer_path=self.work/'RESOURCE_OFFER.json'
@@ -906,6 +948,8 @@ class Worker:
             self._save_indexed_spool()
         # ASSIGNMENT becomes visible only after the exact request/profile are durable.
         selected_profile = select_host_profile(self.profile, assignment)
+        if not Preparation.is_preparation(assignment):
+            selected_profile['host_prefix_cache_directories']=list(Storage.prefix_caches(self.profile))
         if 'pbs' in self.profile:
             selected_profile['pbs'] = deepcopy(self.profile['pbs'])
         atomic(attempt / 'ORIGINAL_REQUEST.json', assignment['request'])
@@ -1032,12 +1076,15 @@ class Worker:
         cache=getattr(self,'_readiness_view_cache',None)
         if len(challenges)>1 or cache is not None:
             from .rpe_plan_readiness import RuntimeProbeBatch
-            if cache is None:cache=self._readiness_view_cache=RuntimeProbeBatch(view_ttl=30.)
+            if cache is None:
+                try:cache=self._readiness_view_cache=RuntimeProbeBatch(view_ttl=30.)
+                except TypeError:cache=None  # old fixed overlay has no shared-view cache
         elif challenges:
             key=challenges[0].get('request',{}).get('route',{}).get('view_commit')
             if key and key==getattr(self,'_last_readiness_view',None):
                 from .rpe_plan_readiness import RuntimeProbeBatch
-                cache=self._readiness_view_cache=RuntimeProbeBatch(view_ttl=30.)
+                try:cache=self._readiness_view_cache=RuntimeProbeBatch(view_ttl=30.)
+                except TypeError:cache=None
             self._last_readiness_view=key
         return host_fingerprints(self.profile,challenges,q3_parallel=parallel,**({'view_cache':cache} if cache is not None else {}))
 
@@ -1112,20 +1159,34 @@ class Worker:
 
     def _receive_assignment(self, assignment):
         self._acquire(assignment)
-        outside=getattr(self,'outside_current_run',set())
+        outside=getattr(self,'outside_current_run',{})
         if outside:
             attempt=self.work/assignment['job_id']/assignment['attempt_id']
             if attempt in outside:
-                outside.discard(attempt)
+                outside.pop(attempt,None)
                 self.reported.pop(attempt,None)
         getattr(self, '_native_proofs', {}).pop(assignment['job_id'], None)
 
     def _service_attempt(self, attempt, assignment, *, transfer=True):
         outside=getattr(self,'outside_current_run',None)
         if outside is None:
-            outside=self.outside_current_run=set()
+            outside=self.outside_current_run={}
         if attempt in outside:
-            return  # a fresh exact assignment clears this advisory suppression
+            now=time.monotonic()
+            if now<outside[attempt]:return
+            # A durable owner can reappear after controller reattachment even
+            # without another ASSIGNED dispatch. Query only exact ownership;
+            # never launch or upload while the current run is still foreign.
+            outside[attempt]=now+30
+            try:
+                response=self._post('/v1/attempt',{key:assignment[key] for key in ('job_id','attempt_id','request_sha256')})
+            except (KeyError,OSError,ValueError,urllib.error.URLError):return
+            response=response or {}
+            if not (response.get('ok') is True and (response.get('state') in ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER') or
+                    response.get('disposition')=='STATE_ALREADY_ACCEPTED')):return
+            # An unlaunched assignment still requires an exact redispatch.
+            if self._reconcile(attempt,assignment)['state']=='ASSIGNED':return
+            outside.pop(attempt,None);self.reported.pop(attempt,None)
         state = self._reconcile(attempt, assignment)
         if state['state'] == 'ASSIGNED':
             self._launch(attempt); state = read(attempt / 'WORKER_STATE.json')
@@ -1138,7 +1199,7 @@ class Worker:
                 response=self._post('/v1/state', payload)
                 self.reported[attempt] = state
                 if (response or {}).get('disposition')=='STATE_OUTSIDE_CURRENT_RUN':
-                    outside.add(attempt)
+                    outside[attempt]=time.monotonic()+30
                     return
             except (OSError, ValueError, urllib.error.URLError) as error:
                 if getattr(error,'code',None)==409:
@@ -1150,7 +1211,7 @@ class Worker:
                     except (KeyError,OSError,ValueError,urllib.error.URLError):
                         response={}
                     if (response or {}).get('disposition')=='STATE_OUTSIDE_CURRENT_RUN':
-                        outside.add(attempt)
+                        outside[attempt]=time.monotonic()+30
                         return
                 event(self.profile, 'STATE_OFFLINE', job_id=assignment['job_id'], reason=str(error))
         if transfer and state['state'] == 'COMPLETED_PENDING_TRANSFER':
@@ -1259,7 +1320,12 @@ class Worker:
                 for attempt, future in list(pending.items()):
                     if future.done():
                         del pending[attempt]
-                        future.result()
+                        try:future.result()
+                        except OSError as error:
+                            if error.errno not in (errno.ENOSPC,errno.EDQUOT):raise
+                            # The authoritative attempt remains in the spool.
+                            # Retry the ordinary receipt/launch reconciliation.
+                            continue
             # A cold-start slot count must not freeze the service pool at two
             # threads after the measured capacity has grown. Launches are
             # separate from result IO, so a completed transfer cannot delay an

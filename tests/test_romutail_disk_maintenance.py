@@ -85,3 +85,18 @@ def test_archive_ended_cache_and_restore_on_resume(tmp_path, monkeypatch, manife
     result=cold.restore_for_resume(run,target)
     assert result['status']=='RESTORED_FROM_COLD_STORAGE' and not source.is_symlink() and path.read_bytes()==raw
     assert cold.restore_for_resume(run,target)['status']=='LOCAL_CACHE'
+
+
+def test_compaction_does_not_prune_unselected_loose_objects_in_alternate(tmp_path):
+    repo=tmp_path/'repo';repo.mkdir();alt=tmp_path/'alt';alt.mkdir()
+    for path in (repo,alt):call_git(path,'init','-q')
+    call_git(repo,'remote','add','origin','git@github.com:HIROMU1015/synthetic.git')
+    raw=b'alternate only fixture';oid=call_git(repo,'hash-object','-w','--stdin',input=raw).decode().strip()
+    assert call_git(alt,'hash-object','-w','--stdin',input=raw).decode().strip()==oid
+    call_git(alt,'pack-objects',str(alt/'.git/objects/pack/pack'),input=(oid+'\n').encode())
+    (repo/'.git/objects/info/alternates').write_text(str(alt/'.git/objects')+'\n')
+    common=random.Random(23).randbytes(256*1024)
+    for i in range(5):call_git(repo,'hash-object','-w','--stdin',input=common+bytes([i]))
+    result=compact(repo,tmp_path/'maintenance',min_age=0,minimum_object_bytes=1000,force=True,min_free=0,workers=2)
+    assert result['reclaimed_bytes']>0
+    assert (repo/'.git/objects'/oid[:2]/oid[2:]).is_file()

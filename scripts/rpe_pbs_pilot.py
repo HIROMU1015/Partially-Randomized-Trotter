@@ -22,7 +22,7 @@ import rpe_pbs_gateway as gateway
 from rpe_pbs_gateway import atomic, read, safe_id
 
 
-TERMINAL = {'F', 'X', 'SUBMIT_REJECTED', 'SUBMIT_LOST','RELEASED_UNSUBMITTED'}
+TERMINAL = {'F', 'X', 'SUBMIT_REJECTED', 'SUBMIT_LOST','RELEASED_UNSUBMITTED', 'HISTORY_ABSENT_NODE_LOCK_FREE'}
 SUBMIT_RECHECK_SECONDS = 30
 POOL_NAME = 'shared-node'
 RESOURCES = dict(queue='workq', ncpus=96, mem='350gb', walltime='24:00:00')
@@ -73,14 +73,50 @@ def physical(pool, token, finished=None, *, scheduler=None, force=False, commit_
                 row['status']='RELEASED_UNSUBMITTED'
                 return row
     if row['status']=='SUBMIT_AMBIGUOUS_HOLD':
-        # A missing qsub response is not permission to submit again. Only
-        # positive, uniquely named scheduler evidence can recover the ID.
-        try:jobs=owned_jobs_by_name(token)
-        except (OSError,subprocess.CalledProcessError,RuntimeError):return row
-        matches=[job for job,detail in jobs.items() if detail.get('Job_Name')=='RPE'+token[:12]]
-        if len(matches)==1:
-            atomic(directory/'JOB_ID.json',dict(job_id=matches[0],recovered=True))
-            return gateway.snapshot(pool,finished,[directory],scheduler=scheduler,force=True)[0]
+        # snapshot already performs the exact named lookup. Do not repeat it
+        # on every exchange. Absence alone is never permission to resubmit.
+        if read(directory/'SPEC.json', {}).get('run_managed') is True and (directory/'RELEASE.json').is_file():
+            loss = read(directory/'SUBMIT_LOST.json')
+            if loss is not None:
+                if (loss.get('token') != token or loss.get('receipt') is not None
+                        or any((session/'SESSION_START.json').exists() for session in sessions(directory))):
+                    raise ValueError('Released ambiguous submission evidence differs')
+                row['status'] = 'SUBMIT_LOST'
+            elif commit_loss:
+                with (directory/'SUBMIT.lock').open('a') as lock:
+                    try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    except BlockingIOError:return row
+                    fresh = gateway.snapshot(pool,finished,[directory],scheduler=scheduler,force=True)[0]
+                    if fresh['status'] != 'SUBMIT_AMBIGUOUS_HOLD':return fresh
+                    if not any((session/'SESSION_START.json').exists() for session in sessions(directory)):
+                        for session in sessions(directory):end(session,'RELEASED_SUBMISSION_ABSENT')
+                        atomic(directory/'SUBMIT_LOST.json',dict(token=token,receipt=None,
+                            job_name='RPE'+token[:12],history_checked_epoch=time.time(),reason='EXPLICIT_RELEASE_AND_NAMED_ABSENCE'))
+                        row['status']='SUBMIT_LOST'
+        return row
+    if (row['status']=='HISTORY_MISSING_RECONCILE_SPOOL'
+            and read(directory/'SPEC.json', {}).get('run_managed') is True):
+        ended = read(directory/'HISTORY_ABSENT.json')
+        if ended is not None:
+            if ended.get('job_id') != row['job_id'] or not (directory/'RELEASE.json').is_file():
+                raise ValueError('Expired physical reservation evidence differs')
+            row['status']='HISTORY_ABSENT_NODE_LOCK_FREE'
+        elif commit_loss and row.get('job_id'):
+            # A history miss is insufficient. Reuse the predecessor proof:
+            # a positive live-query absence, exact allocation receipt, and
+            # an acquired node lock. The caller owns POOL.lock; fence before
+            # releasing NODE.lock. Never classify an attempt as accepted.
+            job_id=row['job_id']
+            if read(directory/'ALLOCATION.json',{}).get('job_id') != job_id:return row
+            try:
+                with (directory/'NODE.lock').open('r') as lock:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    if job_id in owned_live_jobs():return row
+                    atomic(directory/'RELEASE.json',dict(epoch=time.time(),reason='HISTORY_ABSENT_NODE_LOCK_FREE'))
+                    for session in sessions(directory):end(session,'HISTORY_ABSENT_NODE_LOCK_FREE')
+                    atomic(directory/'HISTORY_ABSENT.json',dict(job_id=job_id,epoch=time.time()))
+                    row['status']='HISTORY_ABSENT_NODE_LOCK_FREE'
+            except (OSError,subprocess.CalledProcessError,RuntimeError):return row
         return row
     if row['status'] == 'SUBMIT_REJECTED':
         # Even a nonzero qsub exit can be a lost connection after submission.
@@ -101,7 +137,8 @@ def physical(pool, token, finished=None, *, scheduler=None, force=False, commit_
             # A returned nonzero qsub with no matching scheduler record is
             # distinct from an absent response; only the former can end an
             # unstarted managed generation after this checked history lookup.
-            jobs = owned_jobs_by_name(token)
+            jobs = owned_jobs_by_name(token) if scheduler is None else scheduler.discover(
+                lambda: owned_jobs_by_name(token), key=('managed_submission',token), force=force or commit_loss)
         else:
             jobs = owned_live_jobs() if scheduler is None else scheduler.discover(owned_live_jobs, force=force)
         matches = [job for job, detail in jobs.items()
@@ -318,6 +355,8 @@ def predecessor_finished(pool, predecessor):
         raise ValueError('Wrong predecessor job ID')
     if row['status'] in ('F', 'X'):
         return row['status']
+    if row['status']=='HISTORY_ABSENT_NODE_LOCK_FREE':
+        return 'ABSENT_FROM_LIVE_QUEUE_AND_NODE_LOCK_FREE'
     # PBS can purge an expired job while its successor is still queued.
     # Check both the scheduler's live set and the lock held by the old node.
     if row['status'] == 'HISTORY_MISSING_RECONCILE_SPOOL':
@@ -345,7 +384,8 @@ def end(directory, reason, **detail):
 
 
 def stop_session(directory):
-    atomic(directory/'CONTROL.json', dict(stop=True, release_when_idle=True))
+    prior=read(directory/'CONTROL.json',{})
+    atomic(directory/'CONTROL.json', dict(prior,stop=True, release_when_idle=True))
     if not (directory/'SESSION_START.json').exists():
         end(directory, 'DETACHED_BEFORE_START')
 
@@ -805,11 +845,14 @@ def session_snapshot(root, finished=None, *, scheduler=None, force=False):
     current = read(pool/'CURRENT.json', {}).get('token')
     handover = read(pool/'allocations'/safe_id(current)/'HANDOVER.json', {}) if current else {}
     retained = handover.get('retained_predecessor') if handover.get('state') == 'ACTIVE' else None
-    legacy, shared = [], []
+    legacy, shared, cached_rows = [], [], []
+    cache = getattr(scheduler,'terminal_session_rows',{}) if scheduler is not None else {}
     for directory in sorted((root/'allocations').glob('*')):
-        if (directory/'SPEC.json').exists():
+        if not force and directory in cache:
+            cached_rows.append(cache[directory])
+        elif (directory/'SPEC.json').exists():
             (shared if (directory/'PILOT.json').exists() else legacy).append(directory)
-    result = gateway.snapshot(root, finished, legacy, scheduler=scheduler, force=force)
+    result = cached_rows + gateway.snapshot(root, finished, legacy, scheduler=scheduler, force=force)
     observations = {}
     ended_sessions = {directory: read(directory/'SESSION_END.json') for directory in shared}
     terminal_sessions = {}
@@ -826,11 +869,20 @@ def session_snapshot(root, finished=None, *, scheduler=None, force=False):
         if key not in observations:
             observations[key] = physical(physical_pool, token, finished, scheduler=scheduler,
                                          force=force or token in terminal_sessions)
-            if (observations[key]['status'] == 'SUBMIT_LOST'
-                    and not (physical_pool/'allocations'/token/'SUBMIT_LOST.json').exists()):
-                with locked(physical_pool):
-                    observations[key] = physical(physical_pool, token, finished, scheduler=scheduler,
-                                                 force=True, commit_loss=True)
+            generation=physical_pool/'allocations'/token
+            status=observations[key]['status']
+            if ((status == 'SUBMIT_LOST' and not (generation/'SUBMIT_LOST.json').exists())
+                    or status == 'HISTORY_MISSING_RECONCILE_SPOOL'
+                    or status == 'SUBMIT_AMBIGUOUS_HOLD' and (generation/'RELEASE.json').is_file()):
+                def reconcile():
+                    with locked(physical_pool):
+                        return physical(physical_pool,token,finished,scheduler=scheduler,force=True,commit_loss=True)
+                reconciled = reconcile() if scheduler is None else scheduler.discover(
+                    reconcile,key=('physical_reconcile',str(physical_pool),token),force=force)
+                # A cached previous live observation cannot supersede a
+                # newer history miss. Only positive terminal evidence can.
+                if reconciled['status'] in TERMINAL or reconciled['status']==status:
+                    observations[key]=reconciled
             if token in terminal_sessions:
                 scheduler.terminal_sessions.update(terminal_sessions[token])
         row = dict(observations[key])
@@ -838,7 +890,7 @@ def session_snapshot(root, finished=None, *, scheduler=None, force=False):
                    allocation=read(directory/'ALLOCATION.json'), worker=read(directory/'STATE.json'))
         gateway.record_scheduler_end(directory, row.get('job_id'), row.get('scheduler') or {}, physical_token=token)
         ended = ended_sessions[directory]
-        if row['status'] == 'SUBMIT_LOST':
+        if row['status'] in ('SUBMIT_LOST','HISTORY_ABSENT_NODE_LOCK_FREE'):
             ended = read(directory/'SESSION_END.json')
         if ended:
             row.update(status='F', exit_status=ended.get('returncode'), session_end=ended)
@@ -850,6 +902,10 @@ def session_snapshot(root, finished=None, *, scheduler=None, force=False):
         if binding.get('managed_host') is None and retained == token and control.get('stop'):
             row['retained_replacement'] = current
         row['session_status'] = row['status']
+        if scheduler is not None and ended and row['reservation_status'] in TERMINAL:
+            cache[directory]=row
+        else:
+            cache.pop(directory,None)
         result.append(row)
     return result
 

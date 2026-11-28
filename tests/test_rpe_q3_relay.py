@@ -796,3 +796,46 @@ class PortableRelayBranches(unittest.TestCase):
 
 if __name__=='__main__':
     unittest.main()
+
+
+def test_legacy_batch_compatibility_falls_back_without_metadata_fast(tmp_path):
+    import hashlib
+    module=tmp_path/'legacy_worker.py'
+    module.write_text('''import json
+class Worker:
+    def __init__(self,profile,controller):pass
+def read(path):return json.loads(open(path).read())
+def mailbox(profile,action,assignment):return {'ok':True}
+''')
+    script=tmp_path/'worker.py';script.write_text('from legacy_worker import read,mailbox\n')
+    profile=tmp_path/'profile.json';profile.write_text('{}')
+    source='def _mailbox_submit(*args):pass\ndef mailbox_submit_batch(profile,assignments):\n    Worker(profile,"unused",metadata_fast=True)\n    raise AssertionError("old worker must use legacy path")\n'
+    assignments=[dict(job_id='job'+str(i),attempt_id='a'+str(i)) for i in range(2)]
+    result=subprocess.run([sys.executable,'-c',R.MAILBOX_SUBMIT_BATCH,str(script),str(profile),
+        hashlib.sha256(module.read_bytes()).hexdigest(),source],input=json.dumps(assignments),
+        env=dict(os.environ,PYTHONPATH=str(tmp_path)),text=True,capture_output=True,check=True)
+    assert all(row['batch_mode']=='LEGACY' and row['result']['ok'] for row in json.loads(result.stdout))
+
+
+def test_relay_unchanged_state_and_ack_retry_do_not_resend_result(monkeypatch):
+    relay=R.Relay.__new__(R.Relay);relay.reported_states={};relay.pending_acks={};relay.reported_unowned=set()
+    relay.retry_max_seconds=30;relay.log=lambda *a,**k:None;relay._recover_artifacts=lambda *a:None
+    clock=[100.];monkeypatch.setattr(R.time,'monotonic',lambda:clock[0]);calls=[]
+    def post(path,payload):calls.append(path);return {'ok':True}
+    relay.post=post
+    def remote(worker,action,payload):
+        calls.append(action)
+        if action=='ack' and calls.count('ack')==1:raise OSError('lost ACK')
+        return {'ok':True},0.
+    relay.remote=remote
+    owner=dict(host_id='host',job_id='j',attempt_id='a')
+    assert relay._report_attempt(owner,'RUNNING',{}) and relay._report_attempt(owner,'RUNNING',{})
+    assert calls==['/v1/state']
+    attempt=dict(job_id='j',attempt_id='a',request_sha256='fixed',state='COMPLETED_PENDING_TRANSFER',files={'raw':'fixture'})
+    status={'host_id':'host','metadata_only':True}
+    assert not relay._recover_attempts({}, {}, status, None,[attempt],0.)
+    assert calls.count('/v1/complete')==1 and calls.count('ack')==1
+    assert not relay._recover_attempts({}, {}, status, None,[attempt],0.)
+    clock[0]+=2
+    assert relay._recover_attempts({}, {}, status,None,[attempt],0.)
+    assert calls.count('/v1/complete')==1 and calls.count('ack')==2

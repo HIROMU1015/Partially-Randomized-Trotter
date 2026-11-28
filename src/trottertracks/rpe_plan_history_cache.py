@@ -260,11 +260,11 @@ def optimizer_history_directory(run, executor):
         registered=Path(registry[run.name]['run_directory']).resolve(strict=True)
         if registered!=run or state.stat().st_uid!=os.getuid():
             return fallback
-        # Separate incompatible exact parser/validator contexts. The
-        # executor_root is itself a retained validation-context field.
+        # Share storage between continuations with the same validator.
+        # The exact route/context check still decides whether a cached row
+        # can be reused; a different checkout path need not create a DB.
         identity=dict(schema=SCHEMA,python=list(sys.version_info[:2]),
-                      validator=_validator_sources(_validator(executor)),
-                      executor_root=str(Path(executor.root).resolve()))
+                      validator=_validator_sources(_validator(executor)))
         namespace=hashlib.sha256(_json(identity).encode()).hexdigest()
         cache=state/'cache'/'prior-q3-v1'/namespace
         cache.mkdir(mode=0o700,parents=True,exist_ok=True)

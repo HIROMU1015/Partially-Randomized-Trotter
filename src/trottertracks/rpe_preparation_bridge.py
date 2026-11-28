@@ -425,14 +425,28 @@ def collect_required_paths(documents, controller_paths=None):
     return found
 
 
-def build_preparation_git_bundle(root, ref, prerequisites, locators, path, workspace_objects=()):
+def build_preparation_git_bundle(root, ref, prerequisites, locators, path, workspace_objects=(), *, direct_header=False):
     """Write the same Git bundle format used by the preparation transport."""
     revisions = [ref, *('^' + commit for commit in prerequisites)]
     # Git's bundle command emits thin packs. Keep the increment, but
     # require a pack whose deltas never depend on omitted Git objects.
-    subprocess.run(['git', '-c', 'pack.window=0', '-c', 'pack.reuseDeltas=false',
-                    '-c', 'pack.reuseObjects=false', 'bundle', 'create', str(path), *revisions], cwd=root,
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if direct_header and subprocess.check_output(['git','rev-parse','--show-object-format'],cwd=root).strip()==b'sha1':
+        # Git bundle v2: the actual revision boundaries are prerequisites,
+        # not necessarily every excluded revision. No discarded first pack.
+        history=subprocess.check_output(['git','rev-list','--boundary','--pretty=oneline',*revisions],cwd=root)
+        boundaries=[line for line in history.split(b'\n') if re.match(rb'^-[0-9a-f]{40}(?: |$)',line)]
+        tip=subprocess.check_output(['git','rev-parse',ref],cwd=root).strip()
+        header=b'\n'.join([b'# v2 git bundle',*boundaries,tip+b' '+ref.encode(),b'',b''])
+    else:
+        subprocess.run(['git', '-c', 'pack.window=0', '-c', 'pack.reuseDeltas=false',
+                        '-c', 'pack.reuseObjects=false', 'bundle', 'create', str(path), *revisions], cwd=root,
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        with path.open('rb') as original:
+            header = bytearray()
+            for line in original:
+                header.extend(line)
+                if line == b'\n':
+                    break
     # Give pack-objects path names so it can compress similar objects
     # within this pack. Use an explicit object set and no external deltas.
     changed = subprocess.check_output(['git', 'rev-list', '--objects', *revisions], cwd=root)
@@ -453,12 +467,6 @@ def build_preparation_git_bundle(root, ref, prerequisites, locators, path, works
         objects = subprocess.check_output(['git', 'rev-parse', *expressions], cwd=root).splitlines()
         for oid, name in zip(objects, expressions.values(), strict=True):
             entries.setdefault(oid, name.encode())
-    with path.open('rb') as original:
-        header = bytearray()
-        for line in original:
-            header.extend(line)
-            if line == b'\n':
-                break
     data = b''.join(oid + (b' ' + name if name else b'') + b'\n' for oid, name in sorted(entries.items()))
     with path.open('wb') as packed:
         packed.write(header)
@@ -1673,15 +1681,16 @@ class DistributedPreparationBridge:
         providers=getattr(getattr(self,'executor',None),'local_shared_preparation_providers',set())
         if (not self.settings.get('local_shared_git_inputs') and provider not in providers) or not input_hashes:
             return False
-        if not os.environ.get('GIT_ALTERNATE_OBJECT_DIRECTORIES'):
-            return False
+        directories=getattr(getattr(self,'executor',None),'local_shared_git_object_directories',None) or os.environ.get('GIT_ALTERNATE_OBJECT_DIRECTORIES')
+        if not directories:return False
         expressions = [source+'^{commit}', *sorted({row['commit']+':'+row['path']
                                                    for row in input_hashes})]
         with tempfile.TemporaryDirectory(prefix='rpe-shared-git-check-') as temporary:
             subprocess.run(['git','init','--bare','--quiet',temporary],check=True,
                            capture_output=True)
             result = subprocess.run(['git','--git-dir='+temporary,'cat-file','--batch-check'],
-                input='\n'.join(expressions)+'\n',text=True,capture_output=True,check=True)
+                input='\n'.join(expressions)+'\n',text=True,capture_output=True,check=True,
+                env=dict(os.environ,GIT_ALTERNATE_OBJECT_DIRECTORIES=directories))
             rows = result.stdout.splitlines()
             return (len(rows)==len(expressions) and
                     all(len(row.split())==3 and row.split()[1] in ('commit','blob','tree')
@@ -1705,7 +1714,7 @@ class DistributedPreparationBridge:
             # One common first input base per fixed run/source, including
             # ordinary fixed-source preparations, not just max-width callers.
             shared_base = True
-        shared_locators=()
+        shared_locators=();segmented=False
         if shared_base:
             # Private callers use the provider's fixed checkout. Carry the
             # first request's fixed locator history in one common base bundle
@@ -1718,6 +1727,7 @@ class DistributedPreparationBridge:
                     key=digest(identity)
                     saved=read(saved_path) if stable and saved_path.is_file() else {}
                     base=saved.get(key)
+                    segmented=False
                     if base is None:
                         tip=self._input_tip(root,head,resolved)
                         locators=deepcopy(input_hashes)
@@ -1725,14 +1735,16 @@ class DistributedPreparationBridge:
                             ref='refs/rpe-preparation/input-bundles/base-'+tip
                             subprocess.run(['git','update-ref',ref,tip],cwd=root,check=True)
                             from .rpe_q3_coordinator import atomic_json
-                            saved[key]=dict(tip=tip,locators=locators)
+                            segmented=True
+                            saved[key]=dict(tip=tip,locators=locators,segmented=True)
                             saved_path.parent.mkdir(parents=True,exist_ok=True)
                             atomic_json(saved_path,saved)
                     else:
                         tip,locators=base['tip'],base['locators']
+                        segmented=base.get('segmented') is True
                         subprocess.run(['git','cat-file','-e',tip+'^{commit}'],cwd=root,check=True,capture_output=True)
-                    self.shared_bundle_heads[identity]=(tip,locators)
-                head,shared_locators=self.shared_bundle_heads[identity]
+                    self.shared_bundle_heads[identity]=(tip,locators,segmented)
+                head,shared_locators,segmented=self.shared_bundle_heads[identity]
         bundles = []
         namespace = 'refs/rpe-preparation/input-bundles/'
         # With an explicit common bundle, the worker receives this prerequisite
@@ -1744,9 +1756,31 @@ class DistributedPreparationBridge:
             ref = namespace + 'base-' + head
             with self.lock:
                 subprocess.run(['git', 'update-ref', ref, head], cwd=root, check=True)
-            bundles.append(self._pack_bundle(root, ref, [source], shared_locators, not input_hashes))
+            bundles.append(self._pack_bundle(root, ref, [source], shared_locators, not input_hashes,direct_header=segmented))
         if not input_hashes:
             return bundles
+        if shared_base and segmented:
+            # Deterministic generations, not a moving current base: an old
+            # request recreates exactly the same chain after later publishes.
+            # Partition the common producer first-parent history into reusable
+            # packs. Keep original locator commits, including merge ancestry.
+            # Historical static locators are usually ancestors of either
+            # the base or the new producer. They must not pin the generation
+            # boundary back to the original SOURCE.
+            maximal=[tip for tip in subprocess.check_output(
+                ['git','merge-base','--independent',head,*resolved],cwd=root,text=True).splitlines() if tip!=head]
+            common = maximal[0] if len(maximal)==1 else (subprocess.run(
+                ['git','merge-base','--octopus',*maximal],cwd=root,text=True,
+                capture_output=True).stdout.strip() if maximal else '')
+            if common:
+                chain=subprocess.check_output(['git','rev-list','--first-parent','--reverse',common,'^'+head],
+                                              cwd=root,text=True).splitlines()
+                for tip in chain[15::16]:
+                    ref=namespace+'base-'+tip
+                    with self.lock:
+                        subprocess.run(['git','update-ref',ref,tip],cwd=root,check=True)
+                    bundles.append(self._pack_bundle(root,ref,list(dict.fromkeys([source,head])),(),False,direct_header=True))
+                    head=tip
         # The per-request bundle reaches every declared producer commit even
         # when they belong to different branches. The common base is imported
         # first without replacing the scientific provider checkout.
@@ -1755,7 +1789,7 @@ class DistributedPreparationBridge:
         with self.lock:
             subprocess.run(['git','update-ref',ref,tip],cwd=root,check=True)
         prerequisites = [source] if fixed_source_only else list(dict.fromkeys([source, head]))
-        bundles.append(self._pack_bundle(root,ref,prerequisites,input_hashes,tracked_workspace))
+        bundles.append(self._pack_bundle(root,ref,prerequisites,input_hashes,tracked_workspace,direct_header=segmented))
         return bundles
 
     def _saved_bundle(self, key):
@@ -1792,14 +1826,15 @@ class DistributedPreparationBridge:
                 # isolates any last incomplete record after a controller crash.
                 with path.open('a') as stream:
                     stream.write('\n'+json.dumps(dict(key=key,sha256=sha),separators=(',',':'))+'\n')
-                    stream.flush();os.fsync(stream.fileno())
+                    # This index is disposable; the CAS bytes were already published.
                 self.saved_bundle_hashes[key]=sha
             except OSError:
                 pass  # the verified CAS object is already durable
 
-    def _pack_bundle(self, root, ref, prerequisites, input_hashes, checkout, workspace_objects=()):
+    def _pack_bundle(self, root, ref, prerequisites, input_hashes, checkout, workspace_objects=(), *, direct_header=False):
         locators = sorted({(row['commit'], row['path']) for row in input_hashes})
         key = (str(Path(root).resolve()),ref, tuple(prerequisites), tuple(locators), tuple(workspace_objects))
+        if direct_header:key=(*key,'direct_header')
         with self.lock:
             lock=self.bundle_locks.setdefault(key,threading.Lock())
         with lock:
@@ -1826,7 +1861,7 @@ class DistributedPreparationBridge:
                 if sha is None:
                     with tempfile.TemporaryDirectory(prefix='rpe-preparation-git-') as temporary:
                         path = Path(temporary) / 'input.bundle'
-                        build_preparation_git_bundle(root, ref, prerequisites, locators, path, workspace_objects)
+                        build_preparation_git_bundle(root, ref, prerequisites, locators, path, workspace_objects,direct_header=direct_header)
                         from .rpe_preparation_artifacts import file_digest
                         sha = file_digest(path)
                         cache.put_file(path,sha)

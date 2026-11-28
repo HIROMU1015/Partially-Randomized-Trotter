@@ -1644,6 +1644,7 @@ def test_pbs_state_heartbeat_debounce_never_delays_material_owner_update(tmp_pat
     manager.state={'allocations':{'token':{'status':'R','clock':{'t':1}}},'heartbeat':{'t':1}}
     manager.save()
     with patch.object(P,'atomic',wraps=P.atomic) as save:
+        manager._last_state_save_monotonic -= 5
         manager.state['heartbeat']={'t':2}
         manager.state['allocations']['token']['clock']={'t':2}
         manager.save()
@@ -1729,9 +1730,10 @@ def test_old_gateway_or_failed_fence_does_not_wedge_harvest(tmp_path):
         m._harvest(dict(token='tok',host_id='pbs-1',status='F',job_id='9.pbs'),fetched=(data,{}))
         if legacy:
             assert m.state['allocations']['tok']['harvested'] and rpcs
-            assert 'fence_unstarted' not in actions
+            assert 'fence_unstarted' in actions  # old gateway gets one capability-compatible probe
         else:
             assert not m.state['allocations']['tok']['harvested'] and not rpcs
+            assert m.harvest_retry_after['tok'] > P.time.monotonic()
 
 
 def test_bulk_timeout_reduces_future_chunk_and_stream_atomic(tmp_path):
@@ -1751,7 +1753,23 @@ def test_bulk_timeout_reduces_future_chunk_and_stream_atomic(tmp_path):
     assert not cache.path(sha).exists()
     cache.put_stream(sha,lambda sink:manager._read_owned_bulk(None,'a','artifact',sha,sink=sink))
     assert cache.path(sha).read_bytes()==raw and seen==[4*1024*1024,2*1024*1024]
+    assert manager._bulk_chunk_limit==4*1024*1024
     other='0'*64
     with unittest.TestCase().assertRaisesRegex(ValueError,'Captured artifact changed'):
         cache.put_stream(other,lambda sink:sink.write(raw))
     assert not cache.path(other).exists()
+
+
+def test_new_state_interns_repeated_preparation_profiles_and_restores_allocation(tmp_path):
+    import json
+    from trottertracks.rpe_pbs_state import read_pbs_state,PROFILE_TABLE
+    manager=object.__new__(P.PbsManager);manager.path=tmp_path/'STATE.json';manager.settings={}
+    profile={'signal':{'source':'x'*10000}}
+    manager.state={'allocations':{str(i):{'status':'F','spec':{'profile':{'host_id':str(i),'preparation_profiles':deepcopy(profile)}}} for i in range(78)}}
+    manager.save();raw=json.loads(manager.path.read_bytes())
+    assert len(raw[PROFILE_TABLE])==1
+    assert manager.path.stat().st_size < len(json.dumps(manager.state))//10
+    restored=read_pbs_state(manager.path)
+    assert restored==manager.state
+    restored['allocations']['0']['spec']['profile']['preparation_profiles']['signal']['source']='changed'
+    assert restored['allocations']['1']['spec']['profile']['preparation_profiles']==profile

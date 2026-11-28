@@ -186,7 +186,7 @@ class HistoryJournal:
 
 _verified_family_files={}
 
-def externalize_family_metadata(state, directory):
+def externalize_family_metadata(state, directory, *, new_schema=True):
     """Optional new-round checkpoint layout; keep old full snapshots readable."""
     import hashlib
     from .rpe_q3_coordinator import atomic_json
@@ -213,14 +213,21 @@ def externalize_family_metadata(state, directory):
                 _verified_family_files[target]=identity()
             copy[field]={'family_metadata_sha256':digest}
     out['families']=families;out['family_metadata_storage']='RPE_FAMILY_STATIC_V1'
+    if new_schema and out.get('schema')=='RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V1':
+        out['schema']='RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V2'
     return out
 
 
 def hydrate_family_metadata(state,directory):
-    if 'family_metadata_storage' not in state:return state
+    if 'family_metadata_storage' not in state:
+        if state.get('schema')=='RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V2':
+            raise ValueError('V2 family metadata layout is missing')
+        return state
     if state['family_metadata_storage']!='RPE_FAMILY_STATIC_V1':raise ValueError('Unknown family metadata layout')
     import hashlib,re
     result=dict(state);families={};directory=Path(directory)
+    if result.get('schema')=='RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V2':
+        result['schema']='RPE_REQUESTED_WIDTH_SCHEDULE_STATE_V1'
     for key,family in state.get('families',{}).items():
         copy=dict(family);families[key]=copy
         for field in ('configuration','template'):

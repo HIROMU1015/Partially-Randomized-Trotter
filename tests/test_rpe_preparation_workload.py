@@ -304,3 +304,33 @@ def test_local_preparation_upload_links_cas_without_base64(tmp_path):
     Worker._upload_artifacts(worker,attempt,{'request':{'route':{'kind':'preparation'},'preparation':{}}})
     assert central.path(sha).samefile(cache.path(sha))
     assert endpoints==['/v1/artifacts/missing']*2
+
+
+def test_capture_hashes_while_copying_and_keeps_workspace_private(tmp_path, monkeypatch):
+    from trottertracks import rpe_preparation_artifacts as A
+    source=tmp_path/'source';source.mkdir();file=source/'raw';raw=b'fixture'*1000;file.write_bytes(raw)
+    cache=A.ArtifactCache(tmp_path/'cache');sha=hashlib.sha256(raw).hexdigest()
+    # The first installation must not reread the workspace or staged copy.
+    with monkeypatch.context() as patch:
+        patch.setattr(A,'file_digest',lambda path: (_ for _ in ()).throw(AssertionError('redundant hash')))
+        assert cache.capture(source,['raw'])=={'raw':sha}
+    file.write_bytes(b'changed workspace')
+    assert cache.path(sha).read_bytes()==raw
+    assert not file.samefile(cache.path(sha))
+    wrong=hashlib.sha256(b'another file').hexdigest()
+    import pytest
+    with pytest.raises(ValueError,match='Captured artifact changed'):
+        cache.put_file(file,wrong)
+    assert not cache.path(wrong).exists()
+
+
+def test_acknowledge_foreign_terminal_telemetry_without_adopting_result():
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    from trottertracks.rpe_q3_coordinator import digest
+    from types import SimpleNamespace
+    completed=dict(job_id='old',attempt_id='old-attempt',request_sha256='fixed',completed=True)
+    owner=dict(job_id='live',attempt_id='live-attempt',request_sha256='same',completed=True)
+    executor=SimpleNamespace(preparation_observations={},store=SimpleNamespace(rows_for=lambda jobs:{
+        'live':{'host_id':'host','attempt_id':'live-attempt'}}))
+    assert DistributedExecutor._preparation_observation_ack(executor,'host',{'preparation_observations':[completed,owner]})=={'old-attempt':digest(completed)}
+    assert executor.preparation_observations=={}

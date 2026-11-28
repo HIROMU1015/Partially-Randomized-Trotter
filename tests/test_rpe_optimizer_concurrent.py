@@ -526,3 +526,21 @@ class SchedulerTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main(verbosity=2)
+
+
+def test_advisory_wait_does_not_recompute_on_every_telemetry_notification():
+    cv=C.RevisionCondition();task=types.SimpleNamespace(job=Path('artificial'),event=threading.Event())
+    calls=[]
+    executor=types.SimpleNamespace(state=types.SimpleNamespace(cv=cv),log=lambda **_:None,
+        ready_pending=lambda:(calls.append(time.monotonic()),False)[1],completion_pending=None,
+        standby=None,_can_take_ready_candidates=lambda:False,_standby_can_fill=lambda:False)
+    def telemetry():
+        end=time.monotonic()+.35
+        while time.monotonic()<end:
+            with cv:cv.notify_all()
+            time.sleep(.005)
+        with cv:task.event.set();cv.notify_all()
+    thread=threading.Thread(target=telemetry);thread.start()
+    try:assert C.ConcurrentExecutor._wait_for_task(executor,task)
+    finally:thread.join()
+    assert 1<=len(calls)<=3

@@ -181,14 +181,25 @@ with contextlib.redirect_stdout(sys.stderr):
     for name in requirements['imports']:
         importlib.import_module(name)
 numpy_build = None
+numpy_cpu_features = None
 if 'numpy' in sys.modules:
     import io
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
         sys.modules['numpy'].__config__.show()
     numpy_build = output.getvalue()
-print(json.dumps(dict(executable=sys.executable, version=sys.version,
-    version_info=list(sys.version_info), platform=platform.platform(), packages=packages,numpy_build=numpy_build)))
+    # Metadata only: report the CPU dispatcher actually available to NumPy;
+    # do not disable features or change the scientific runtime.
+    try:
+        features = sys.modules['numpy'].core._multiarray_umath.__cpu_features__
+        numpy_cpu_features = sorted(name for name,enabled in features.items() if enabled)
+    except (AttributeError, TypeError):
+        pass
+runtime = dict(executable=sys.executable, version=sys.version,
+    version_info=list(sys.version_info), platform=platform.platform(), packages=packages,numpy_build=numpy_build)
+if numpy_cpu_features is not None:
+    runtime['numpy_cpu_features'] = numpy_cpu_features
+print(json.dumps(runtime))
 """
     core=requirements.get('openblas_coretype')
     declared=requirements.get('declared_openblas_coretype')
@@ -563,7 +574,7 @@ def hchain_startup_hold(profile, request, fingerprint):
     # packets; a plan-wide startup mismatch must hold their shared owner,
     # not just the single packet that first detected it.
     plan = dict(owner=contract.get('scope_owner'), binding=contract.get('binding'),
-                fixed_plan=contract.get('fixed_plan_sha256') or contract.get('plan_sha256'))
+                fixed_plan=contract.get('fixed_plan_sha256'))
     if not plan['owner']:
         plan['packet'] = fingerprint['input_artifacts'].get('PLAN.json')
     key = digest(dict(host=os.environ.get('RPE_Q3_MEASUREMENT_HOST_ID') or profile['host_id'], source=spec['source'], plan=plan,
@@ -1093,7 +1104,7 @@ def execute(assignment, base_profile, directory):
             # Only a plan-wide binding mismatch blocks other batches. A single
             # schedule mismatch does not prove that other cells are invalid.
             hold = hchain_startup_hold(profile, request, fingerprint)
-            if hold is not None and field in ('binding', 'target', 'compiler', 'verified_saved_preparations'):
+            if hold is not None and field in ('binding', 'target', 'compiler', 'verified_saved_preparations', 'startup_exception'):
                 put(hold, dict(job_id=request['request_id'], request_sha256=assignment['request_sha256'],
                                field=field, automatic_retry=False))
     outcome.update(status='PREPARATION_COMPLETE'if process.returncode==0 else'PREPARATION_FAILED',

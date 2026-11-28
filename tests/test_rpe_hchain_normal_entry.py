@@ -359,7 +359,8 @@ def test_hchain_independent_parent_and_child_use_exact_cases(tmp_path, monkeypat
         _, cases = hchain.selected_plan(child["hchain"], child_problem, child["methods"])
         children.extend(case["id"] for case in cases)
     assert Counter(children) == Counter(HOSTS)
-    manager = SimpleNamespace(independent_finished=lambda: True, detached=False)
+    manager = SimpleNamespace(independent_finished=lambda: True, detached=False,
+        independent_coverage=lambda: {part['id']: {'termination': {'reason': 'HCHAIN_SCOPE_COMPLETE'}} for part in offline.pbs_units(partition)})
     executor = SimpleNamespace(pbs_manager=manager, _user_stop_requested=lambda: False, finish=Mock())
     factory = Mock(return_value=(executor, None))
     hchain.run_round(ROOT, run, problem, spec, [], make_executor=factory)
@@ -763,3 +764,32 @@ def test_fixed_startup_checks_saved_export_at_controller_without_provider(tmp_pa
     verify_startup_contract(settings,plan,{})
     path.write_text('{}')
     with pytest.raises(ValueError,match='export hash differs'):verify_startup_contract(settings,plan,{})
+
+
+def test_parent_partition_reports_exhausted_child(tmp_path):
+    from types import SimpleNamespace
+    import run_rpe_hchain_round as hchain
+    plan={'parts':[{'id':'a','owner':'pbs'},{'id':'b','owner':'pbs'}]}
+    coverage={'a':{'termination':{'reason':'HCHAIN_SCOPE_COMPLETE'}},
+              'b':{'termination':{'reason':'HCHAIN_INPUTS_EXHAUSTED','scientific_scope_complete':False}}}
+    hchain.finish_parent_partition(tmp_path,SimpleNamespace(independent_coverage=lambda:coverage),plan)
+    saved=central.load(tmp_path/'SEARCH_TERMINATION.json')
+    assert saved['reason']=='HCHAIN_INPUTS_EXHAUSTED' and saved['scientific_scope_complete'] is False
+    assert saved['partitions']['b']=='HCHAIN_INPUTS_EXHAUSTED'
+
+
+def test_exhaustion_only_excludes_exact_single_host_prelaunch_exit():
+    from types import SimpleNamespace
+    from copy import deepcopy
+    import run_rpe_hchain_round as hchain
+    row=dict(job_id='j',attempt_id='attempt',request_sha256='fixed',host_id='local',state='UNKNOWN',
+             request={'preparation':{'provider':'HCHAIN_SCOPED'}},
+             detail=dict(reason='ValueError: Existing adapter dry-check failed',automatic_retry=False,resource_released=True,
+                         prelaunch_rejection=dict(kind='FAILED_DRY_CHECK_BEFORE_EXECUTION',job_id='j',attempt_id='attempt',request_sha256='fixed',returncode=2,signal=None)))
+    store=SimpleNamespace(idle_revision=lambda:None,resume_rows=lambda:([row],[]))
+    withheld={'j':{'status':'UNKNOWN'}}
+    assert hchain.exhausted_preparation_counts(store,withheld,{},set(),['local'])=={'PRELAUNCH_HELD':1}
+    assert hchain.exhausted_preparation_counts(store,withheld,{},set(),['local','pbs']) is None
+    row['detail']['prelaunch_rejection']['attempt_id']='wrong'
+    assert hchain.exhausted_preparation_counts(store,withheld,{},set(),['local']) is None
+    assert row['state']=='UNKNOWN'

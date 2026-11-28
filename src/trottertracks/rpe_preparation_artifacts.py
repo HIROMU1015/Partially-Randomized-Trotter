@@ -262,18 +262,33 @@ class ArtifactCache:
                     raise ValueError('Changed immutable input artifact: '+name)
             finally:temporary.unlink(missing_ok=True)
 
-    def put_file(self, source, sha):
-        """Install an immutable file without building a whole-file byte/base64 copy."""
-        path = self.path(sha)
-        if not self.missing([sha]):return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + '.transfer-' + uuid.uuid4().hex)
+    def put_file(self, source, sha=None):
+        """Hash while copying into private CAS staging, then publish once.
+
+        Workspaces may be changed by subsequent Git/provider operations, so
+        do not share their writable inodes with accepted CAS evidence.
+        """
+        if sha is not None and not self.missing([sha]):return sha
+        source=Path(source)
+        before=self._identity(source)
+        self.root.mkdir(parents=True,exist_ok=True)
+        temporary=self.root/('.capture-'+uuid.uuid4().hex)
+        checksum=hashlib.sha256()
         try:
-            copy_file(source, temporary)
-            if file_digest(temporary) != sha:raise ValueError('Captured artifact changed: '+sha)
-            try:os.link(temporary, path)
+            with source.open('rb') as reader, temporary.open('xb') as output:
+                for block in iter(lambda:reader.read(1<<20),b''):
+                    output.write(block);checksum.update(block)
+                actual=checksum.hexdigest()
+                if (sha is not None and actual!=sha) or self._identity(source)!=before:
+                    raise ValueError('Captured artifact changed: '+str(source))
+                sha=actual
+                if not self.missing([sha]):return sha
+                output.flush();os.fsync(output.fileno())
+            path=self.path(sha);path.parent.mkdir(parents=True,exist_ok=True)
+            try:os.link(temporary,path)
             except FileExistsError:
                 if self.missing([sha]):raise ValueError('Concurrent artifact install failed')
+            return sha
         finally:temporary.unlink(missing_ok=True)
 
     def put_stream(self, sha, receive):
@@ -338,8 +353,7 @@ class ArtifactCache:
                 inode = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
                 sha = files.get(inode)
                 if sha is None:
-                    sha = file_digest(item)
-                    self.put_file(item, sha);files[inode] = sha
+                    sha = self.put_file(item);files[inode] = sha
                 manifest[rel] = sha
         return manifest
 

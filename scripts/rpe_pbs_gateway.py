@@ -39,7 +39,7 @@ def offline_index(directory, after=None, key=None):
     if not index.is_file() or legacy.is_file():
         rows = read(legacy, {})
         return (rows if key is None else rows.get(key)), None
-    with closing(sqlite3.connect(index.resolve().as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
+    with closing(sqlite3.connect(index.resolve().as_uri()+('?mode=rw' if index.with_name(index.name+'-journal').exists() else '?mode=ro'), uri=True, timeout=10)) as db:
         if key is not None:
             row = db.execute('SELECT record FROM results WHERE key=?',(key,)).fetchone()
             return (json.loads(row[0]) if row else None), None
@@ -201,6 +201,7 @@ class SchedulerCache:
         self.seconds = seconds
         self.observed = {}
         self.terminal_sessions = set()
+        self.terminal_session_rows = {}
         self.discoveries = {}
 
     def discover(self, lookup, *, force=False, key=None):
@@ -800,9 +801,11 @@ def fence_unstarted_partition(root,value,now=None):
                     if profile is None:raise ValueError('Unconfirmed allocation profile')
                     pbs=profile.get('pbs',{})
                     if (pbs.get('offline_plan') or {}).get('sha256')!=sha:raise ValueError('Allocation has another fixed partition plan')
-                    # Even ended sessions must be positively bound to the
-                    # new protocol; an old or missing worker record is not
-                    # evidence that a later replacement honors the fence.
+                    # A positively ended managed session cannot start a
+                    # new partition. Do not require a worker STATE/contact
+                    # from a session which finished before ever starting.
+                    if (allocation/'SESSION_END.json').is_file() and (allocation/'PILOT.json').is_file():
+                        continue
                     state=read(allocation/'STATE.json',{})
                     control=read(allocation/'CONTROL.json',{})
                     protocol=settings.get('partition_contact_protocol',1)

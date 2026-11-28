@@ -196,7 +196,11 @@ def duplicate_original_request(attempt, request):
         return False
     return path.read_bytes()==(json.dumps(request,default=str,allow_nan=False)+'\n').encode()
 
-def local_result_digest(files, manifest):
+def _local_result_identity(info):
+    return info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_mode
+
+
+def local_result_digest(files, manifest, *, identities=None):
     """Verify local source bytes and reproduce the *legacy* base64 completion digest.
 
     Stream groups divisible by three, never build a base64 document in memory.
@@ -219,18 +223,25 @@ def local_result_digest(files, manifest):
                 checksum.update(block);digest_state.update(base64.b64encode(block))
         digest_state.update(b'"')
         after=path.lstat()
-        if (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns) or checksum.hexdigest()!=expected.get('sha256'):
+        if (_local_result_identity(before)!=_local_result_identity(after) or before.st_ctime_ns!=after.st_ctime_ns
+                or checksum.hexdigest()!=expected.get('sha256')):
             raise ValueError('Local result content differs: '+name)
+        if identities is not None:identities[name]=(*_local_result_identity(after),after.st_ctime_ns)
     digest_state.update(b'}')
     return digest_state.hexdigest()
 
 
-def install_local_result(job, files, manifest):
+def install_local_result(job, files, manifest, *, identities=None):
     """Install finalized files at trusted owned paths, retaining exact content."""
-    import shutil
-    job=Path(job)
+    job=Path(job);linked_identities={}
     for name,source in files.items():
         source=Path(source)
+        original_identity=identities.get(name) if identities is not None else None
+        verified=linked_identities.get(original_identity,original_identity)
+        if verified is not None:
+            info=source.lstat()
+            if (*_local_result_identity(info),info.st_ctime_ns)!=verified:
+                raise ValueError('Changed local result during transfer: '+name)
         target=_artifact_destination(job,name)
         target.parent.mkdir(parents=True,exist_ok=True)
         temporary=target.with_name(target.name+'.local-transfer')
@@ -249,16 +260,26 @@ def install_local_result(job, files, manifest):
                 os.link(source,temporary)
             except OSError as error:
                 if error.errno != errno.EXDEV:raise
+                checksum=hashlib.sha256()
                 with source.open('rb') as original, temporary.open('xb') as copy:
-                    shutil.copyfileobj(original,copy,1<<20)
+                    for block in iter(lambda:original.read(1<<20),b''):
+                        copy.write(block);checksum.update(block)
                     copy.flush();os.fsync(copy.fileno())
                 temporary.chmod(temporary.stat().st_mode & ~0o222)
-            with temporary.open('rb') as stream:
-                checksum=hashlib.file_digest(stream,'sha256').hexdigest()
-                os.fsync(stream.fileno())
-            if checksum!=manifest[name]['sha256']:
-                raise ValueError('Changed local result during transfer: '+name)
+                if checksum.hexdigest()!=manifest[name]['sha256']:
+                    raise ValueError('Changed local result during transfer: '+name)
+            else:
+                with temporary.open('rb') as stream:
+                    if verified is not None:
+                        if _local_result_identity(os.fstat(stream.fileno()))!=verified[:-1]:
+                            raise ValueError('Changed local result during transfer: '+name)
+                    elif hashlib.file_digest(stream,'sha256').hexdigest()!=manifest[name]['sha256']:
+                        raise ValueError('Changed local result during transfer: '+name)
+                    os.fsync(stream.fileno())
             temporary.replace(target)
+            if original_identity is not None and source.samefile(target):
+                info=target.lstat()
+                linked_identities[original_identity]=(*_local_result_identity(info),info.st_ctime_ns)
             _sync_directory(target.parent)
         finally:
             temporary.unlink(missing_ok=True)

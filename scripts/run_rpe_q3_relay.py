@@ -184,7 +184,7 @@ def scp_prefix(worker, ssh):
 
 # Use the existing remote worker validation and durable spool for each request.
 # One SSH call carries the list while each receipt keeps its own job and attempt.
-MAILBOX_SUBMIT_BATCH = """import hashlib, json, runpy, sys
+MAILBOX_SUBMIT_BATCH = """import hashlib, inspect, json, runpy, sys
 from pathlib import Path
 worker_script, profile, *compatibility = sys.argv[1:]
 api = runpy.run_path(worker_script)
@@ -199,7 +199,8 @@ if submit_batch is None and compatibility:
         namespace = vars(module).copy()
         exec(compile(source, '<fixed-mailbox-batch>', 'exec'), namespace)
         candidate = namespace.get('mailbox_submit_batch')
-        if callable(candidate) and callable(namespace.get('_mailbox_submit')):
+        if (callable(candidate) and callable(namespace.get('_mailbox_submit'))
+                and ('metadata_fast' not in source or 'metadata_fast' in inspect.signature(module.Worker).parameters)):
             submit_batch = candidate
             batch_mode = 'FIXED_COMPATIBILITY'
 if submit_batch is not None:
@@ -263,6 +264,8 @@ class Relay:
         self.mailbox_locks = {item['host_id']: threading.Lock() for item in self.config['workers']}
         self.deployed_workers={}
         self.reported_unowned = set()
+        self.reported_states = {}
+        self.pending_acks = {}
         self.readiness_probe_counts = {}
         self.bundle_prefetch_counts = {}
         started = time.time()
@@ -725,6 +728,12 @@ class Relay:
             self.log('MAILBOX_ATTEMPT_OUTSIDE_RUN', **owner)
 
     def _report_attempt(self, owner, state, detail):
+        key=(owner['host_id'],owner['job_id'],owner['attempt_id'])
+        cache=getattr(self,'reported_states',None)
+        if cache is None:cache=self.reported_states={}
+        signature=(state,json.dumps(detail,sort_keys=True,separators=(',',':')))
+        now=time.monotonic();previous=cache.get(key)
+        if previous and previous[0]==signature and now<previous[1]:return True
         try:
             response = self.post('/v1/state', dict(owner, state=state, detail=detail))
         except HTTPError as error:
@@ -738,20 +747,37 @@ class Relay:
             if reason not in ('ValueError: Different execution host/attempt',
                               'ValueError: Unknown job or different execution host/attempt'):
                 raise ValueError(reason) from error
-            self._log_unowned_attempt(owner)
+            cache.pop(key,None);self._log_unowned_attempt(owner)
             return False
         if response.get('disposition') == 'STATE_OUTSIDE_CURRENT_RUN':
-            self._log_unowned_attempt(owner)
+            cache.pop(key,None);self._log_unowned_attempt(owner)
             return False
+        cache[key]=(signature,now+30)  # refresh even after same-port controller reattachment
         return True
 
     def _recover_attempts(self, worker, info, status, owned, attempts, download_seconds):
         host = status['host_id']
         recovered = False
+        pending=getattr(self,'pending_acks',None)
+        if pending is None:pending=self.pending_acks={}
         for attempt in attempts:
             state = attempt['state']
-            if state == 'TRANSFERRED': continue
             owner = dict(host_id=host, job_id=attempt['job_id'], attempt_id=attempt['attempt_id'])
+            key=(host,owner['job_id'],owner['attempt_id']);ack_key=(*key,attempt.get('request_sha256'))
+            if state=='TRANSFERRED':
+                pending.pop(ack_key,None);getattr(self,'reported_states',{}).pop(key,None);continue
+            if ack_key in pending:
+                due,delay=pending[ack_key];now=time.monotonic()
+                if now<due:continue
+                info['phase']='MAILBOX_ACK'
+                try:
+                    acknowledgement,_=self.remote(worker,'ack',owner)
+                    if acknowledgement.get('ok') is not True:raise ValueError('Worker refused completion acknowledgement')
+                    pending.pop(ack_key,None);getattr(self,'reported_states',{}).pop(key,None);recovered=True
+                except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as error:
+                    pending[ack_key]=(now+delay,min(delay*2,getattr(self,'retry_max_seconds',30)))
+                    self.log('MAILBOX_RESULT_PENDING',**owner,phase=info['phase'],error=str(error))
+                continue
             if owned is not None and (owner['job_id'], owner['attempt_id']) not in owned:
                 self._log_unowned_attempt(owner)
                 continue
@@ -772,9 +798,13 @@ class Relay:
                     response = self.post('/v1/complete', dict(owner, request_sha256=attempt['request_sha256'], files=attempt['files']))
                     if response.get('ok') is not True: raise ValueError('Controller refused completion')
                     upload_seconds = time.monotonic()-started
+                    # The exact original completion was durably accepted.
+                    # A lost ACK retries only the acknowledgement, not the bytes.
+                    pending[ack_key]=(time.monotonic()+1,2)
                     info['phase'] = 'MAILBOX_ACK'
                     acknowledgement, ack_seconds = self.remote(worker, 'ack', owner)
                     if acknowledgement.get('ok') is not True: raise ValueError('Worker refused completion acknowledgement')
+                    pending.pop(ack_key,None);getattr(self,'reported_states',{}).pop(key,None)
                     recovered = True
                     timing = dict(upload_roundtrip_seconds=upload_seconds, ssh_status_download_seconds=download_seconds,
                                   ssh_ack_roundtrip_seconds=ack_seconds,
@@ -963,9 +993,12 @@ class Relay:
                     self.log('TELEMETRY_PENDING', **owner, error=str(error))
             if refused:
                 raise ValueError('; '.join(refused))
-        if feedback is not None and (status.get('resource_report') or {}).get('mode') == 'AUTO':
+        observation_ack = response.get('preparation_observation_ack')
+        if observation_ack or (feedback is not None and (status.get('resource_report') or {}).get('mode') == 'AUTO'):
             try:
-                self.remote(worker, 'resources', dict(capacity_feedback=feedback, **({'cached_storage':True} if host in getattr(self,'storage_supported',()) else {})))
+                self.remote(worker, 'resources', dict(capacity_feedback=feedback,
+                    preparation_observation_ack=observation_ack,
+                    **({'cached_storage':True} if host in getattr(self,'storage_supported',()) else {})))
             except Exception as error:
                 self.log('RESOURCE_FEEDBACK_PENDING', host_id=host, error=str(error))
 

@@ -153,3 +153,16 @@ def test_incremental_group_maxima_match_full_reference(tmp_path):
     resumed=M.MemoryLearner(tmp_path/'stats.json',pbs)
     assert len(resumed.observations)==80
     assert pbs['q3_learned_memory']==M.envelopes(samples,M.learning_policy(True),pbs)
+
+
+def test_resume_v1_memory_learner_does_not_change_fixed_format(tmp_path):
+    import json
+    host,runtime,pbs,req=setup();M.apply_policy({'pbs':pbs},True)
+    path=tmp_path/'old.json';path.write_text(json.dumps(dict(schema='RPE_Q3_MEMORY_LEARNING_V1',observations={},owners={})))
+    learner=M.MemoryLearner(path,pbs)
+    item=dict(host=host,measurement_key='fixture',memory_class_key='same',method=req['method'],
+        route_kind=req['route']['kind'],dp_workers=3,task_cpu_count=4,job_id='job',attempt_id='attempt',peak_rss_bytes=1024**2)
+    assert learner.update(item,[],pbs)
+    assert json.loads(path.read_text())['schema']=='RPE_Q3_MEMORY_LEARNING_V1'
+    assert not path.with_suffix('.jsonl').exists()
+    assert M.MemoryLearner(path,pbs).observations=={'attempt':item}
