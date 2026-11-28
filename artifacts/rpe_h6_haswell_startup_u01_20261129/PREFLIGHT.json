@@ -1,0 +1,158 @@
+{
+  "status": "STATIC_CHECK_PASS",
+  "common_commit": "9df832d6d61784336991859a9fed9e1a04f33be7",
+  "settings_path": "/home/abe/Project/Partially Randomized Trotter/.rpe-central/deployment/romutail-hchain-common-158eb1647b23-20261129/HCHAIN_PREPARATION_CANDIDATES/resource-preview-9df832d6d6/H6_HCHAIN.preview.json",
+  "settings_sha256": "f5a0779fde9c05fafa0dd9b69f9a90e9878e135fe713bb45729990530093cfbb",
+  "plan_path": "/home/abe/Project/Partially Randomized Trotter/.rpe-central/deployment/romutail-h6-pilot-20261125/migration/legacy/PLAN.json",
+  "plan_sha256": "a69a1dcbdb446616ec5ab561c4139cf1051dcc03f26b9c8ad664e688df620105",
+  "scope": {
+    "system": "H6",
+    "h": "0.1",
+    "M": 12,
+    "calibration_max_m": 5,
+    "price_paths": 8,
+    "methods": {
+      "FULL_PF": {
+        "formulas": [
+          "2nd",
+          "4th",
+          "4th(m5_best)"
+        ],
+        "width_over_h": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ]
+      },
+      "TRUNCATED_PF": {
+        "formulas": [
+          "2nd",
+          "4th",
+          "4th(m5_best)"
+        ],
+        "prefixes": "all",
+        "width_over_h": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ]
+      },
+      "PR_DF": {
+        "formulas": [
+          "2nd"
+        ],
+        "prefixes": "all",
+        "width_over_h": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "kappas": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32,
+          64
+        ],
+        "K": 2
+      }
+    },
+    "scaled_shots": {
+      "grid": {
+        "min_k": -12,
+        "max_k": 16,
+        "divisor": 4
+      },
+      "compare_paper": false
+    }
+  },
+  "binding": {
+    "T": 0.8,
+    "basis": "STO-3G",
+    "compiler": "1239304c14c65cde2e66ac783646abae19455ad8af6ce0cafd157557eeabb33b",
+    "control": "symmetric_directional",
+    "geometry": "linear_1Angstrom",
+    "hamiltonian": "223628b06c794f4a2a7a84db532e19ed60915f7e86898de66347129a5aeaffa9",
+    "profile": "4e32bb9ba57c38280562390100ebf916e9858218534504ead1519625a609bd75",
+    "profile_is_reference_only": true,
+    "rank": 19,
+    "rank_is_saved_observation_not_generation_argument": true,
+    "rank_policy": "tol_only_1e-8",
+    "series": "H6_TOL_ONLY_DF19",
+    "snapshot": "99440a59d903dfd6330e786d84a956f1dd8a687a592295a1cd771c839769b005",
+    "state": "664c63350c2510518b0ec561f804641447d39f75e68b960192c31d37540265f3",
+    "system": "H6"
+  },
+  "target": -3.2360662799087647,
+  "compiler": "1239304c14c65cde2e66ac783646abae19455ad8af6ce0cafd157557eeabb33b",
+  "provider": "/home/abe/Project/Partially Randomized Trotter/.rpe-central/deployment/romutail-h8-operations-b4f4492888/code/scripts/h6_fixed_run",
+  "provider_commit": "9aa6d186b45201fda02178edd62e2a5d89cc8d7c",
+  "provider_files_verified": 13,
+  "assets": "/home/abe/Project/Partially Randomized Trotter/.rpe-central/planning/h6-independent-pbs-20261122",
+  "asset_files_verified": 4,
+  "legacy_manifest": "/home/abe/Project/Partially Randomized Trotter/.rpe-central/deployment/romutail-h6-pilot-20261125/migration/legacy/LEGACY.json",
+  "legacy_manifest_sha256": "7d831b6329fba77f82d999d8efd8b1931568407edc317d63705df1aea422f337",
+  "legacy_owner": "4b451555cfd3cfe62c8853c04e77bc228f93288deead5f29a8550a758b6a707a",
+  "legacy_price_receipts_listed": 17392,
+  "legacy_price_receipts_available": 0,
+  "saved_references": [
+    {
+      "path": "/home/abe/Project/Partially Randomized Trotter/.rpe-central/planning/h6-independent-pbs-20261122/payload-bound/PRICE-INPUTS.json",
+      "sha256": "190340e961d84f2903f7ab36eef2784d8554b705630ce4835f7e0b32442c329e",
+      "manifest_sha256": "45ca327d1f66e4fd89ee48416af5f081a336fe070d2a3091a3105c62d8dbb50c",
+      "kind": "fixed earlier price inputs",
+      "hashes": {
+        "7": "00df05ca58c97cc1be8ced7f3df2a6a103b9e44a47d2197f30b4e1119df3a28a",
+        "19": "1de5325d85ac3c95b7957bc6414097fb52fdac2a6d8294ff1623bcd105b73648"
+      }
+    },
+    {
+      "path": "/home/abe/Project/Partially Randomized Trotter/.rpe-central/planning/h6-independent-pbs-20261122/representative-prices/PREPARATIONS.json",
+      "sha256": "c17f7bf2b3d42a7f140523c7eb9180228bd5026b76152af9525bdf2752edd7b0",
+      "kind": "independent representative price cohort",
+      "hashes": {
+        "7": "44a7af0600ff548661380e31aa83dc4ffb5276cf7e7bc64a7e5bb0d070cda2c6",
+        "15": "42032d68379522032c1ba735a7e03db620433aa429a35d41125cb6aa48a7e3a5"
+      },
+      "provider": "c31ef424175c02379eafebe8fc6c7548c1d9aabe",
+      "independent_pr_pricing_cohort": true
+    },
+    {
+      "path": "/home/abe/Project/Partially Randomized Trotter/.rpe-central/planning/h6-independent-pbs-20261122/representative-prices-r2/PREPARATIONS.json",
+      "sha256": "c17f7bf2b3d42a7f140523c7eb9180228bd5026b76152af9525bdf2752edd7b0",
+      "kind": "independent representative price cohort",
+      "hashes": {
+        "7": "44a7af0600ff548661380e31aa83dc4ffb5276cf7e7bc64a7e5bb0d070cda2c6",
+        "15": "42032d68379522032c1ba735a7e03db620433aa429a35d41125cb6aa48a7e3a5"
+      },
+      "provider": "c31ef424175c02379eafebe8fc6c7548c1d9aabe",
+      "independent_pr_pricing_cohort": true
+    }
+  ],
+  "authorized_startup_calls": 1,
+  "authorized_leaf_calls": 0,
+  "openblas_coretype": "HASWELL"
+}

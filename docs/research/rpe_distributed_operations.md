@@ -1072,3 +1072,11 @@ U22の共通版統合では、native workerのみとrelay併用の照合を同�
 - U16。HCHAIN_SCOPED準備は実際の `task_cpu_count` でCPU予約する。旧profileに残るQ3用 `dp_workers` を準備のCPU数に加算しない。通常worker・PBS worker・中央のclass別予約で共通の計算を使い、他providerとQ3の従来のCPU会計を保持する。
 - U21。中央の通常事前確認でも既存のdisposable履歴cacheを利用し、H-chainのlegacyファイル照合は同じrunの `LEGACY_HASH_CACHE.json` を本実行と共有する。通常のexact reuseでは固定route・期待identity・validatorが同じならcheckoutの配置名で失効させず、結果のjob pathは呼出元に合わせて再構成する。探索的な異route比較は従来のroot依存条件を維持する。初回・変更時の厳密な事前確認と破損時のHOLDを保持する。
 - U01。新規H6の候補設定は既存の `openblas_coretype` 宣言をHCHAIN_SCOPEDの全stageに揃え、NumPyとSciPyのdispatchを既存のruntime確認で照合する。RomuTailのimport metadata確認では両ライブラリがHaswell。legacyとの数値startup一致を確認してから採用する。実行中のprofile、PLAN、legacy evidenceは変更しない。
+
+#### U01 H6 HASWELL startup診断（2026-11-29 JST、利用者許可済み1回）
+
+固定線形H6（1 Å、STO-3G、tol-only 1e-8保存DF19、prefix 0〜19、h=0.1、M=12、固定PLAN範囲width/h 1〜10、PR-DF K=2）について、RomuTailのNumPy 1.26.4・SciPy 1.14.1・Qiskit 1.3.0、HASWELL、BLAS/OMP/MKL各1 threadで共通の全PLAN startup identity照合を1回実施した。固定PLAN SHA `a69a1dcbdb446616ec5ab561c4139cf1051dcc03f26b9c8ad664e688df620105`、provider `9aa6d186b4`、SOURCE 13ファイルと固定assets 4ファイルを事前照合した。startup 5.99秒、終了コード0、`HCHAIN_STARTUP_IDENTITY_PASS`。binding・target・compiler、全1,930 case・2,370 calibration design、およびsignal 12,181、compile 5,143、audit 474 schedule entryが一致。葉計算0回。
+
+全20 prefixの準備hashを保存した。同一binding・compilerの保存代表価格cohort（独立cohortおよびそのr2）に対しprefix 7・15は完全一致。固定旧価格入力のprefix 19も完全一致。固定旧価格入力のprefix 7は不一致（旧 `00df05ca…`、HASWELL `44a7af06…`、代表価格cohortと一致）。現在のlegacy manifestは価格receipt 17,392件を列挙するmetadata-only保存で、原本のローカル存在は0件。従って旧価格cohortとの全面的な数値同一性は未検収で、今回の全PLAN照合PASSを価格原本との一致に転用しない。HASWELL候補の採用・既存価格混合・追加startupは行っていない。
+
+証拠：[固定入力の照合](../../artifacts/rpe_h6_haswell_startup_u01_20261129/PREFLIGHT.json)、[全prefixの観測と比較](../../artifacts/rpe_h6_haswell_startup_u01_20261129/RESULT.json)、[startup log](../../artifacts/rpe_h6_haswell_startup_u01_20261129/STARTUP.log)。今回の1回の数値startup許可は消費済み。
