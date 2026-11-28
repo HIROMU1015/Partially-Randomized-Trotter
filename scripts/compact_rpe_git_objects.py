@@ -55,6 +55,21 @@ def flat_object_stores(repository, objects):
     return sorted(stores)
 
 
+def loose_shard_signature(objects):
+    """Observe additions/removals without statting every immutable loose object."""
+    rows = []
+    for shard in sorted(objects.iterdir()):
+        if not re.fullmatch('[0-9a-f]{2}', shard.name):
+            continue
+        try:
+            info = shard.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            rows.append([shard.name, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns])
+    return rows
+
+
 def inventory(objects, *, min_age, minimum_object_bytes, rejected, flat_stores=()):
     groups = defaultdict(list)
     cutoff = time.time() - min_age
@@ -165,11 +180,28 @@ def compact(repository, state, *, min_age=600, minimum_object_bytes=10*1024**2,
             rejected = {oid: at for oid, at in old.items() if time.time()-at < 6*3600}
         except (OSError, ValueError, AttributeError, TypeError):
             rejected = {}
+        starting = free_bytes(objects)
+        pressure = starting < shutil.disk_usage(objects).total * pressure_fraction
+        signature = loose_shard_signature(objects)
+        policy = [str(objects), min_age, minimum_object_bytes, batch_bytes, proactive_bytes, pressure]
+        try:
+            previous = json.loads(report_path.read_text())
+        except (OSError, ValueError):
+            previous = {}
+        if not isinstance(previous, dict):
+            previous = {}
+        scanned = previous.get('inventory_scanned_epoch', 0)
+        # Only reuse a negative scan. A positive inventory and all object
+        # deletion checks always use current data. Periodically revisit old
+        # shards as new objects age into eligibility or links change.
+        if (not force and not multi_pack_index and previous.get('status') == 'NO_COMPACTION_NEEDED'
+                and previous.get('inventory_policy') == policy
+                and previous.get('inventory_signature') == signature
+                and isinstance(scanned, (int, float)) and 0 <= time.time() - scanned < max(60, min_age)):
+            return dict(previous, inventory_reused=True, available_after_bytes=starting)
         worklist = batches(inventory(objects, min_age=min_age, minimum_object_bytes=minimum_object_bytes,
                                     rejected=rejected, flat_stores=flat_object_stores(repository, objects)), batch_bytes)
-        starting = free_bytes(objects)
         allocated = sum(row[1] for _, _, rows in worklist for row in rows)
-        pressure = starting < shutil.disk_usage(objects).total * pressure_fraction
         report = dict(status='RUNNING', available_before_bytes=starting, planned_loose_bytes=allocated,
                       planned_objects=sum(len(rows) for _, _, rows in worklist), reclaimed_bytes=0, batches=[],
                       pack_before=pack_inventory(objects))
@@ -180,6 +212,9 @@ def compact(repository, state, *, min_age=600, minimum_object_bytes=10*1024**2,
             atomic_json(report_path, report)
 
         if not worklist or (not force and not pressure and allocated < proactive_bytes):
+            if signature == loose_shard_signature(objects):
+                report.update(inventory_signature=signature, inventory_policy=policy,
+                              inventory_scanned_epoch=time.time())
             if multi_pack_index and not report['pack_before']['multi_pack_index']:
                 report['multi_pack_index'] = refresh_multi_pack_index(objects)
             save('NO_COMPACTION_NEEDED')

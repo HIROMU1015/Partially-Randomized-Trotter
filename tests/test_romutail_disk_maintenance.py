@@ -100,3 +100,48 @@ def test_compaction_does_not_prune_unselected_loose_objects_in_alternate(tmp_pat
     result=compact(repo,tmp_path/'maintenance',min_age=0,minimum_object_bytes=1000,force=True,min_free=0,workers=2)
     assert result['reclaimed_bytes']>0
     assert (repo/'.git/objects'/oid[:2]/oid[2:]).is_file()
+
+
+def test_negative_compaction_scan_is_reused_until_loose_inventory_changes(tmp_path, monkeypatch):
+    import compact_rpe_git_objects as git_compact
+    from unittest.mock import Mock
+    repo = tmp_path/'repo'; repo.mkdir()
+    call_git(repo, 'init', '-q')
+    call_git(repo, 'remote', 'add', 'origin', 'git@github.com:HIROMU1015/synthetic.git')
+    call_git(repo, 'hash-object', '-w', '--stdin', input=b'first')
+    storage = tmp_path/'maintenance'
+    inventory = Mock(wraps=git_compact.inventory)
+    monkeypatch.setattr(git_compact, 'inventory', inventory)
+    options = dict(min_age=0, minimum_object_bytes=10**9)
+    assert compact(repo, storage, **options)['status'] == 'NO_COMPACTION_NEEDED'
+    assert compact(repo, storage, **options)['inventory_reused'] is True
+    assert inventory.call_count == 1
+    call_git(repo, 'hash-object', '-w', '--stdin', input=b'new object')
+    assert compact(repo, storage, **options)['status'] == 'NO_COMPACTION_NEEDED'
+    assert inventory.call_count == 2
+    report_path = storage/'GIT_COMPACTION.json'
+    report = json.loads(report_path.read_text())
+    report['inventory_scanned_epoch'] -= 1000
+    report_path.write_text(json.dumps(report))
+    compact(repo, storage, **options)
+    assert inventory.call_count == 3
+
+
+def test_central_maintenance_enumerates_stopped_runs_once(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import run_romutail_disk_maintenance as maintenance
+    state = tmp_path/'state'; state.mkdir()
+    candidates = [(state/'runs/old', {'invocation_id':'fixture'})]
+    stopped = Mock(return_value=iter(candidates))
+    duplicates, replies = Mock(return_value={}), Mock(return_value={})
+    monkeypatch.setattr(maintenance, 'stopped_runs', stopped)
+    monkeypatch.setattr(maintenance, 'deduplicate_old_artifacts', duplicates)
+    monkeypatch.setattr(maintenance, 'compact_readonly_pbs_replies', replies)
+    monkeypatch.setattr(maintenance, 'free_bytes', lambda _:0)
+    monkeypatch.setattr(maintenance, 'compact', lambda *a:None)
+    monkeypatch.setattr(maintenance, 'archive_old', lambda *a:{'status':'ARTIFICIAL'})
+    monkeypatch.setattr('sys.argv', ['maintenance','--repository',str(tmp_path),'--state-directory',str(state)])
+    maintenance.main()
+    stopped.assert_called_once_with(state)
+    assert duplicates.call_args.kwargs['runs'] is replies.call_args.kwargs['runs']
+    assert duplicates.call_args.kwargs['runs'] == candidates

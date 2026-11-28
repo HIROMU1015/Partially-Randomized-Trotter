@@ -165,7 +165,7 @@ def preparation_environment(profile,*,declared_core=None):
     return env
 
 
-def _runtime(profile, requirements):
+def _runtime(profile, requirements, *, runtime_cache=None):
     python=profile['interpreter']
     if not Path(python).is_absolute() or not Path(python).is_file():raise ValueError('Preparation Python missing: '+python)
     probe = """
@@ -210,22 +210,32 @@ print(json.dumps(runtime))
             raise ValueError('Preparation fixed OpenBLAS profile differs')
         if 'numpy' not in imports:imports.append('numpy')
         env['OPENBLAS_VERBOSE']='2'
-    result=subprocess.run([python,'-B','-c',probe],input=json.dumps(dict(
-        packages=list(requirements.get('packages', {})), imports=imports)),
-        text=True,capture_output=True,env=env)
-    if result.returncode:raise ValueError('Preparation runtime/package probe failed: '+result.stderr.strip()[-1500:])
-    runtime=json.loads(result.stdout)
-    if core is not None:
-        # Metadata-only import probe: require actual OpenBLAS dispatch
-        # evidence, not merely the environment variable selecting it.
-        observed=[line.split(':',1)[1].strip().upper() for line in result.stderr.splitlines()
-                  if line.startswith('Core:')]
-        if not observed or any(value!=core for value in observed):
-            raise ValueError('Preparation actual OpenBLAS core differs or unavailable')
-        runtime['openblas_coretype']=core
-    if runtime['executable']!=python:
-        actual=Path(runtime['executable']).resolve()
-        runtime.update(interpreter_invocation=python,launcher_sha256=hashlib.sha256(Path(python).read_bytes()).hexdigest(),actual_executable_realpath=str(actual),actual_binary_sha256=hashlib.sha256(actual.read_bytes()).hexdigest())
+    def inspect_runtime():
+        result=subprocess.run([python,'-B','-c',probe],input=json.dumps(dict(
+            packages=list(requirements.get('packages', {})), imports=imports)),
+            text=True,capture_output=True,env=env)
+        if result.returncode:raise ValueError('Preparation runtime/package probe failed: '+result.stderr.strip()[-1500:])
+        runtime=json.loads(result.stdout)
+        if core is not None:
+            # Metadata-only import probe: require actual OpenBLAS dispatch
+            # evidence, not merely the environment variable selecting it.
+            observed=[line.split(':',1)[1].strip().upper() for line in result.stderr.splitlines()
+                      if line.startswith('Core:')]
+            if not observed or any(value!=core for value in observed):
+                raise ValueError('Preparation actual OpenBLAS core differs or unavailable')
+            runtime['openblas_coretype']=core
+        if runtime['executable']!=python:
+            actual=Path(runtime['executable']).resolve()
+            runtime.update(interpreter_invocation=python,launcher_sha256=hashlib.sha256(Path(python).read_bytes()).hexdigest(),actual_executable_realpath=str(actual),actual_binary_sha256=hashlib.sha256(actual.read_bytes()).hexdigest())
+        return runtime
+    if runtime_cache is None:
+        runtime = inspect_runtime()
+    else:
+        # Share metadata only within a single readiness/supervision batch.
+        # Include the effective environment and imports, not just Python.
+        key = ('preparation', tuple(requirements.get('packages', {})), tuple(imports),
+               digest(env), core)
+        runtime = runtime_cache.get(python, key, inspect_runtime)
     prefix=requirements.get('version_info_prefix',[])
     if runtime['version_info'][:len(prefix)]!=prefix:raise ValueError('Preparation Python version differs')
     for name,expected in requirements.get('packages',{}).items():
@@ -585,7 +595,7 @@ def hchain_startup_hold(profile, request, fingerprint):
     return Path(profile['work_dir'])/'HCHAIN_STARTUP_HOLDS'/(key+'.json')
 
 
-def current_preparation_fingerprint(assignment, base_profile, *, check_workspace=False):
+def current_preparation_fingerprint(assignment, base_profile, *, check_workspace=False, runtime_cache=None):
     request=assignment['request'];spec=request['preparation'];profile=select_preparation_profile(base_profile,assignment)
     pauli_calibration_manifest(spec)
     if spec.get('stage')not in STAGES:raise ValueError('Unknown preparation stage')
@@ -638,7 +648,8 @@ def current_preparation_fingerprint(assignment, base_profile, *, check_workspace
         for name,sha in adapter['files'].items():
             path=adapter_root.joinpath(*artifact_path(name).parts)
             if not path.is_file()or fixed_file_sha(path)!=sha:raise ValueError('Preparation adapter SOURCE hash differs: '+name)
-    runtime,tools=_runtime(profile,spec.get('runtime_requirements',{}))
+    runtime,tools=_runtime(profile,spec.get('runtime_requirements',{}),
+                           **({'runtime_cache': runtime_cache} if runtime_cache is not None else {}))
     inputs=input_manifest(request)
     for bundle in spec.get('input_git_bundles',[]):artifact_hash(bundle['sha256'])
     command=spec.get('command')

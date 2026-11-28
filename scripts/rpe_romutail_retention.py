@@ -40,11 +40,11 @@ def identity(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def deduplicate_old_artifacts(state, *, minimum_bytes=1024**2):
+def deduplicate_old_artifacts(state, *, minimum_bytes=1024**2, runs=None):
     """Only immutable content-addressed blobs, preserving every original path."""
     seen, checked = {}, set()
     links = reclaimed = 0
-    for run, launch in stopped_runs(state):
+    for run, launch in stopped_runs(state) if runs is None else runs:
         cache = run/'distributed/artifacts'
         if cache.is_symlink() or not cache.is_dir():
             continue
@@ -84,7 +84,7 @@ def deduplicate_old_artifacts(state, *, minimum_bytes=1024**2):
     return dict(shared_files=links, reclaimed_bytes=reclaimed)
 
 
-def compact_readonly_pbs_replies(state, *, minimum_bytes=1024**2, progress=None):
+def compact_readonly_pbs_replies(state, *, minimum_bytes=1024**2, progress=None, runs=None):
     """Discard old GET response copies only when every blob remains in the CAS.
 
     The old dispatcher can regenerate a deleted read-only reply. New releases
@@ -92,7 +92,7 @@ def compact_readonly_pbs_replies(state, *, minimum_bytes=1024**2, progress=None)
     """
     reclaimed = count = 0
     known = set()
-    for run, launch in stopped_runs(state):
+    for run, launch in stopped_runs(state) if runs is None else runs:
         replies = run/'distributed/pbs/responses'
         cache = run/'distributed/artifacts'
         for path in replies.glob('*/*.json'):

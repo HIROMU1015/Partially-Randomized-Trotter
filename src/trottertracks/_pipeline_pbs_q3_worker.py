@@ -197,12 +197,15 @@ def select_host_profile(profile, assignment):
     return Preparation.select_preparation_profile(profile, assignment) if Preparation.is_preparation(assignment) else _select_q3_profile(profile, assignment)
 
 
-def validate_assignment(profile, assignment, *, input_hash_cache=None):
+def validate_assignment(profile, assignment, *, input_hash_cache=None, runtime_cache=None):
     """Verify scientific content before resolving the host's execution paths."""
     base_profile = profile
     profile = select_host_profile(profile, assignment)
     if Preparation.is_preparation(assignment):
-        Preparation.current_preparation_fingerprint(assignment, base_profile)
+        import inspect
+        kwargs = ({'runtime_cache': runtime_cache} if runtime_cache is not None and
+                  'runtime_cache' in inspect.signature(Preparation.current_preparation_fingerprint).parameters else {})
+        Preparation.current_preparation_fingerprint(assignment, base_profile, **kwargs)
         return deepcopy(assignment['request'])
     root = Path(profile['root']).resolve()
     request = assignment['request']
@@ -256,6 +259,11 @@ def validate_assignment(profile, assignment, *, input_hash_cache=None):
 def host_fingerprints(profile, challenges, *, q3_parallel=1, preparation_parallel=1, deployment=None):
     """Read current execution identities; never acquire or launch a job."""
     from .rpe_host_eligibility import current_host_fingerprint
+    import inspect
+    preparation_cache = None
+    if len(challenges)>1 and 'runtime_cache' in inspect.signature(Preparation.current_preparation_fingerprint).parameters:
+        from .rpe_plan_readiness import RuntimeProbeBatch
+        preparation_cache = RuntimeProbeBatch()
     fingerprints, errors = {}, {}
     deployment = deployment or profile.get('pbs') or profile
     def check(assignment):
@@ -264,7 +272,8 @@ def host_fingerprints(profile, challenges, *, q3_parallel=1, preparation_paralle
             if assignment.get('attempt_id') is None and assignment.get('required_release'):
                 from .rpe_release_deployment import prepare_worker_assignment
                 prepare_worker_assignment(profile, assignment, deployment)
-            fact = (Preparation.current_preparation_fingerprint(assignment, profile, check_workspace=True)
+            fact = (Preparation.current_preparation_fingerprint(assignment, profile, check_workspace=True,
+                        **({'runtime_cache': preparation_cache} if preparation_cache is not None else {}))
                     if Preparation.is_preparation(assignment) else current_host_fingerprint(assignment, profile))
             return job, fact, None
         except Exception as error:
@@ -437,13 +446,19 @@ def supervise(attempt):
                   dict(pid=os.getpid(), session_id=os.getsid(0), epoch=time.time()))
         PBSAttempt.register(profile, attempt, assignment, exclusive)
         fixed_git_blobs = {}
-        resolved = validate_assignment(profile, assignment, input_hash_cache=fixed_git_blobs)
+        runtime_cache = None
+        if Preparation.is_preparation(assignment):
+            import inspect
+            if 'runtime_cache' in inspect.signature(Preparation.current_preparation_fingerprint).parameters:
+                from .rpe_plan_readiness import RuntimeProbeBatch
+                runtime_cache = RuntimeProbeBatch()
+        resolved = validate_assignment(profile, assignment, input_hash_cache=fixed_git_blobs, **({'runtime_cache':runtime_cache} if runtime_cache is not None else {}))
         exclusive(attempt / 'RESOLVED_REQUEST.json', resolved)
         dry = attempt / '_dry_check'; dry.mkdir()
         if _run_adapter(profile, attempt, 'dry-check', dry) != 0 or read(dry / 'DRY_CHECK.json').get('status') != 'DRY_CHECK_PASS':
             raise ValueError('Existing adapter dry-check failed')
         # Recheck the supplied fixed bytes immediately before the scientific launch.
-        validate_assignment(profile, assignment, input_hash_cache=fixed_git_blobs)
+        validate_assignment(profile, assignment, input_hash_cache=fixed_git_blobs, **({'runtime_cache':runtime_cache} if runtime_cache is not None else {}))
         PBSAttempt.before_launch(attempt, PBSAttempt.local_supervisor(attempt), exclusive)
         exclusive(attempt / 'SCIENTIFIC_STARTING.json', dict(epoch=time.time(), automatic_retry=False))
         _run_adapter(profile, attempt, 'execute', attempt)

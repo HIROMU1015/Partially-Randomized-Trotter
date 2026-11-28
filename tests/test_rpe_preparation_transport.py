@@ -834,3 +834,50 @@ def test_hchain_runtime_checks_numpy_and_scipy_dispatch(monkeypatch):
         returncode=0,stdout=json.dumps(probe),stderr='Core: Haswell\nCore: Prescott\n'))
     with pytest.raises(ValueError,match='actual OpenBLAS'):
         P._runtime(profile,need)
+
+
+def test_preparation_runtime_metadata_shared_only_for_same_batch_and_environment(monkeypatch):
+    from trottertracks.rpe_plan_readiness import RuntimeProbeBatch
+    from types import SimpleNamespace
+    import pytest
+    cache = RuntimeProbeBatch()
+    profile = {'interpreter':sys.executable,'openblas_coretype':'HASWELL'}
+    need = {'openblas_coretype':'HASWELL','imports':['numpy','scipy.linalg'],'packages':{'numpy':'1.26.4'}}
+    calls = []
+    def run(*args, **kwargs):
+        calls.append(kwargs)
+        probe=dict(executable=sys.executable,version_info=[3,11],packages={'numpy':'1.26.4'})
+        return SimpleNamespace(returncode=0,stdout=json.dumps(probe),stderr='Core: '+kwargs['env']['OPENBLAS_CORETYPE']+'\n')
+    monkeypatch.setattr(P.subprocess,'run',run)
+    assert P._runtime(profile,need,runtime_cache=cache) == P._runtime(profile,need,runtime_cache=cache)
+    assert len(calls)==1
+    with pytest.raises(ValueError,match='package version differs'):
+        P._runtime(profile,dict(need,packages={'numpy':'0.0'}),runtime_cache=cache)
+    assert len(calls)==1
+    P._runtime(dict(profile,openblas_coretype='NEHALEM'),dict(need,openblas_coretype='NEHALEM'),runtime_cache=cache)
+    assert len(calls)==2
+    P._runtime(profile,need,runtime_cache=RuntimeProbeBatch())
+    assert len(calls)==3
+    P._runtime(profile,need)
+    assert len(calls)==4  # the actual execution process performs a fresh probe
+
+
+def test_native_preparation_readiness_batch_reuses_runtime_probe(monkeypatch):
+    from types import SimpleNamespace
+    profile = {'interpreter': sys.executable}
+    calls = []
+    def run(*args, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(dict(
+            executable=sys.executable, version_info=[3,11], packages={})), stderr='')
+    def fingerprint(assignment, profile, *, check_workspace=False, runtime_cache=None):
+        assert check_workspace
+        return P._runtime(profile, {'imports':[]}, runtime_cache=runtime_cache)[0]
+    monkeypatch.setattr(P.subprocess, 'run', run)
+    monkeypatch.setattr(P, 'current_preparation_fingerprint', fingerprint)
+    challenges = [dict(job_id=job, request={'route':{'kind':'preparation'}}) for job in ('a','b','c')]
+    first = W.host_fingerprints(profile, challenges, preparation_parallel=3)
+    assert set(first['host_fingerprints']) == {'a','b','c'} and not first['readiness_errors']
+    assert len(calls) == 1
+    W.host_fingerprints(profile, challenges, preparation_parallel=3)
+    assert len(calls) == 2  # each independent batch observes its current runtime

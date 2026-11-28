@@ -6,7 +6,7 @@ import time
 
 from compact_rpe_git_objects import GIB, compact, free_bytes
 from rpe_romutail_cold_storage import archive_old
-from rpe_romutail_retention import deduplicate_old_artifacts, compact_readonly_pbs_replies
+from rpe_romutail_retention import deduplicate_old_artifacts, compact_readonly_pbs_replies, stopped_runs
 from trottertracks.rpe_q3_coordinator import atomic_json
 
 
@@ -19,8 +19,12 @@ def main():
     maintenance.mkdir(parents=True,exist_ok=True)
     if free_bytes(args.state_directory) < 120*GIB:
         try:
-            retention = dict(duplicates=deduplicate_old_artifacts(args.state_directory.resolve()),
-                             replies=compact_readonly_pbs_replies(args.state_directory.resolve()))
+            state = args.state_directory.resolve()
+            # The mutating operations still recheck protection under their
+            # stopped-run locks. The candidate enumeration is advisory.
+            runs = list(stopped_runs(state))
+            retention = dict(duplicates=deduplicate_old_artifacts(state, runs=runs),
+                             replies=compact_readonly_pbs_replies(state, runs=runs))
         except Exception as error:
             retention = dict(status='RETENTION_DEFERRED', reason=str(error)[:350])
         atomic_json(maintenance/'RETENTION.json', dict(retention, epoch=time.time()))

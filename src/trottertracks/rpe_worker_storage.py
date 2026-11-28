@@ -651,14 +651,17 @@ def compact_failed_preparation_workspaces(attempt):
         with lock.open('r+b') as owner:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
             state = json.loads((attempt/'WORKER_STATE.json').read_bytes())
-            assignment = json.loads((attempt/'ASSIGNMENT.json').read_bytes())
-            if (state.get('state') != 'TRANSFERRED' or assignment['request']['route']['kind'] != 'preparation'
-                    or (assignment['job_id'], assignment['attempt_id']) != (attempt.parent.name, attempt.name)):
+            if state.get('state') != 'TRANSFERRED':
                 return 0
             outcome = json.loads((attempt/'OUTCOME.json').read_bytes())
+            if outcome.get('status') != 'PREPARATION_FAILED':
+                return 0
+            assignment = json.loads((attempt/'ASSIGNMENT.json').read_bytes())
+            if (assignment['request']['route']['kind'] != 'preparation'
+                    or (assignment['job_id'], assignment['attempt_id']) != (attempt.parent.name, attempt.name)):
+                return 0
             receipt = json.loads((attempt/'PROCESS_RETURN.json').read_bytes())
-            if (outcome['status'] != 'PREPARATION_FAILED'
-                    or outcome['request_id'] != assignment['job_id']
+            if (outcome['request_id'] != assignment['job_id']
                     or outcome['request_sha256'] != assignment['request_sha256']
                     or (receipt.get('returncode') in (None, 0) and receipt.get('signal') is None)):
                 return 0
@@ -928,15 +931,20 @@ def _reclaim(spools, roots, used, target, *, du_timeout=10, excluded_paths=(), r
         for spool in sorted({Path(path).resolve() for path in spools}):
             if not any(spool.is_relative_to(root) for root in monitored):
                 continue
-            for marker in spool.glob('*/*/WORKER_STATE.json'):
-                layout = marker.parent/'FAILED_WORKSPACE_LAYOUT.json'
+            # Only preparation attempts with a retained Git workspace can
+            # reclaim source files. Ordinary Q3 and prelaunch failures have
+            # no such directory, so do not open their receipts at all.
+            attempts = {path.parent.parent for path in spool.glob('*/*/workspace/.git') if path.is_dir()}
+            attempts.update(path.parent.parent.parent for path in spool.glob('*/*/workspaces/*/.git') if path.is_dir())
+            for attempt in sorted(attempts):
+                layout = attempt/'FAILED_WORKSPACE_LAYOUT.json'
                 if layout.is_file():
                     try:
                         if json.loads(layout.read_bytes()).get('_cleanup_complete'):
                             continue
                     except (OSError, ValueError):
                         continue
-                if compact_failed_preparation_workspaces(marker.parent):
+                if compact_failed_preparation_workspaces(attempt):
                     compacted += 1
                     removed += 1
                     if compacted >= 8:
@@ -1461,29 +1469,46 @@ class BackgroundStorage:
         self.measured = None
         self.measured_at = float('-inf')
         self.cleanup_error = None
+        self.cleanup_after = float('-inf')
+        self.physical_pressure = False
 
     def poll(self):
         now = time.monotonic()
         if self.cleanup is not None and self.cleanup.done():
             try:
-                self.cleanup.result()
+                result = self.cleanup.result()
                 self.cleanup_error = None
+                if not isinstance(result, dict) or not any(result.get(key, 0) for key in
+                        ('copied_files', 'shared_files', 'shared_bytes', 'evicted_prefix_checkpoints')):
+                    self.cleanup_after = now + 60
+                else:
+                    self.cleanup_after = float('-inf')
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 self.cleanup_error = str(error)
+                self.cleanup_after = now + 60
             self.cleanup = None
         if self.sample is not None and self.sample.done():
+            fresh = False
             try:
                 observation=self.sample.result()
-                if observation.get('reason')!='STORAGE_MEASUREMENT_PENDING' or self.measured is None:
+                available = observation.get('reason') != 'STORAGE_MEASUREMENT_PENDING'
+                fresh = available and not observation.get('measurement_in_progress')
+                if available or self.measured is None:
                     self.measured=observation
                     self.measured_at=now-observation.get('measurement_age_seconds',0)
             except (OSError, ValueError, subprocess.SubprocessError):
                 self.measured = None
                 self.measured_at = now
             self.sample = None
-            if self.measured and self.cleanup is None and duplicate_reclaim_target(self.measured):
-                self.cleanup = self.pool.submit(reclaim_from_measurement, self.policy, self.measured,
-                    spools=self.spools, cache_directories=self.caches, du_timeout=10)
+            if fresh and self.measured:
+                free = self.measured.get('filesystem_free_bytes')
+                pressure = free is not None and free < self.measured.get('filesystem_min_free_bytes', 0)
+                newly_low = pressure and not self.physical_pressure
+                self.physical_pressure = pressure
+                if (self.cleanup is None and (now >= self.cleanup_after or newly_low)
+                        and duplicate_reclaim_target(self.measured)):
+                    self.cleanup = self.pool.submit(reclaim_from_measurement, self.policy, self.measured,
+                        spools=self.spools, cache_directories=self.caches, du_timeout=10)
         if self.sample is None and now-self.measured_at >= .8*SAMPLE_SECONDS:
             self.sample = self.pool.submit(report, self.policy, spools=self.spools,
                 cache_directories=self.caches, proactive=True, measurement_only=True, refresh=True,nonblocking=True)

@@ -306,3 +306,62 @@ def test_background_cleanup_is_not_repeated_for_same_measurement(tmp_path):
             for _ in range(10):lane.poll()
             assert reclaim.call_count==1
         finally:lane.close()
+
+
+def test_background_cleanup_waits_after_no_savings_but_reacts_to_new_pressure(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from trottertracks import rpe_worker_storage as storage
+
+    class InlinePool:
+        def submit(self, fn, *args, **kwargs):
+            future = Future()
+            future.set_result(fn(*args, **kwargs))
+            return future
+
+    clock = [100.0]
+    monkeypatch.setattr(storage.time, 'monotonic', lambda: clock[0])
+    policy = dict(limit_bytes=100, roots=[str(tmp_path)], sample_path=str(tmp_path/'sample.json'))
+    observation = dict(limit_bytes=100, used_bytes=90, accepting_new_jobs=True, reason=None,
+                       filesystem_free_bytes=1000, filesystem_min_free_bytes=10)
+    monkeypatch.setattr(storage, 'report', lambda *a, **k: dict(observation))
+    calls = []
+    monkeypatch.setattr(storage, 'reclaim_from_measurement', lambda *a, **k: calls.append(clock[0]) or
+                        dict(status='CHECKED', copied_files=0, shared_bytes=0, evicted_prefix_checkpoints=0))
+    lane = storage.BackgroundStorage(policy)
+    lane.pool.shutdown()
+    lane.pool = InlinePool()
+    lane.poll(); lane.poll(); lane.poll()
+    assert calls == [100]
+    for tick in (105, 110, 115, 120):
+        clock[0] = tick
+        lane.poll(); lane.poll()
+    assert calls == [100]
+    observation.update(filesystem_free_bytes=1, reason='FILESYSTEM_SPACE_LOW')
+    clock[0] = 125
+    lane.poll(); lane.poll(); lane.poll()
+    assert calls == [100, 125]
+    observation.update(reason=None, measurement_in_progress=True, measurement_age_seconds=5)
+    clock[0] = 200
+    lane.poll(); lane.poll()
+    assert calls == [100, 125]  # a reused low-water sample is not a fresh measurement
+    observation.update(reason='STORAGE_MEASUREMENT_PENDING')
+    clock[0] = 210
+    lane.poll(); lane.poll()
+    assert calls == [100, 125]  # a stale measurement cannot trigger cleanup
+
+
+def test_failed_workspace_reclamation_only_opens_attempts_with_git_workspaces(tmp_path, monkeypatch):
+    from trottertracks import rpe_worker_storage as storage
+    for index in range(120):
+        attempt = tmp_path/'spool'/f'job-{index}'/'attempt'
+        attempt.mkdir(parents=True)
+        (attempt/'WORKER_STATE.json').write_text('{}')
+    spool = tmp_path/'spool'
+    first, second = spool/'job-4'/'attempt', spool/'job-5'/'attempt'
+    (first/'workspace/.git').mkdir(parents=True)
+    (second/'workspaces/provider/.git').mkdir(parents=True)
+    monkeypatch.setattr(storage, '_acknowledged_copies', lambda *_: [])
+    examined = []
+    monkeypatch.setattr(storage, 'compact_failed_preparation_workspaces', lambda path: examined.append(path) or 0)
+    assert storage._reclaim([str(spool)], [str(spool)], 100, 0, remeasure=False) == (100, 0)
+    assert examined == [first, second]

@@ -104,3 +104,9 @@
 修正後は、マージ後の追加転送で96.7%、連続5 requestの総転送で50.7%減少した。マージ後を初めて取り込む条件では1.1%増えた。計測はbundle本体のバイト数で、通信方式のオーバーヘッドと実機性能は範囲外。既存workerのメタデータ取込み経路で固定SOURCEと全locatorのSHAを確認した。worker側で生bundleを除去したあとも取込み済みGitオブジェクトを再利用できる。別publish後やcontroller側CASの削除後にも、従来方式と新方式の両方で同じrequestのbundle SHAが一致した。
 
 ローカル回帰は準備bridge、transport、workload、H-chain準備入口、PBSの人工offline経路、保存データ互換、候補完了の7ファイルで203件合格、12サブテスト合格。失敗0件。
+
+### T31・T37・T47のローカル追加改善
+
+- T31。測定中の低水位サンプルや測定待ちを新規測定として扱わず、回収結果が0件・0 byteまたは失敗の場合は次の整理開始まで60秒待つ。新しい実測で物理空き容量の圧迫が発生した場合は待機を解除する。失敗workspaceの選別は、既存の `workspace/.git` または `workspaces/*/.git` があるattemptに限定してから受領・失敗・所有を確認する。120件の人工spoolで候補2件だけを詳しく確認する。既存の削除条件・lock・実測admissionは維持する。
+- T37。同じ保守passの停止run一覧をCAS重複整理とread-only reply整理で共有する。交換時の既存lock下の照合は維持。Gitの既存 `GIT_COMPACTION.json` の回収不要結果を、loose shardのdirectory identityと同一policyに限って期限内に再利用し、全loose objectのlstatを省略する。新しいobject・policy・圧迫状態の変化、期限経過、forceの場合は再走査する。旧timerは変更していない（新規installerは既に5分）。
+- T47。既存 `RuntimeProbeBatch` を同一readiness batchと同一supervisor内での準備runtime import probeにも使用。interpreter identity、環境、package集合、imports、coreが一致する場合だけ使う。package・tool・SOURCE・固定入力の確認と実行processにおける新しいruntime確認は維持する。合成3challengeでimportは3回から1回、異なるbatchでは再照合。RomuTailの5回のNumPy/SciPy import metadata検査は別々0.558秒、同一batch 0.104秒で観測内容一致（科学計算なし、探索全体の倍率ではない）。今回は利用者が選択したruntime照合の改善を対象とし、proofの圧縮形式やreadiness CASの初回送信方式は従来仕様を維持する。

@@ -138,7 +138,9 @@ def archive_one(state, run, archive_root, *, min_age=86400, minimum_bytes=GIB, p
     record['parked'] = str(parked)
     atomic_json(local, record)
     with stopped_lock(state, run, launch, protect_references=True):
-        if eligible(state, run, min_age) != launch or not same_inventory(items, inventory(source)):
+        # The registry lock has just rechecked the protected set. Recheck
+        # the remaining eligibility and immutable inventory without rescanning it.
+        if eligible(state, run, min_age, protected=set()) != launch or not same_inventory(items, inventory(source)):
             return None
         if parked.exists() or parked.is_symlink():
             raise ValueError('Previous cold-artifact exchange requires reconciliation')
