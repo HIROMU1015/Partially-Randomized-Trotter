@@ -7,6 +7,7 @@ launch; running scientific workers are never cancelled to discard lookahead.
 from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from fractions import Fraction
 from io import BytesIO
 from copy import copy, deepcopy
 import fcntl
