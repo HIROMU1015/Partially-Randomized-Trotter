@@ -74,9 +74,12 @@ def test_hchain_sigkill_exact_owner_reconciliation(tmp_path, local_only):
     central.write(r/'invocations'/inv/'EXIT.json',ended)
     if local_only:
         spec=central.load(r/'ROUND.json')
-        spec['executor']['distributed']={'local_worker':{'host_id':'local-fixture'}}
-        central.write(r/'ROUND.json',spec)
-        with pytest.raises(central.RequestError,match='owner outside the fixed local host'):
+        spec['executor']['distributed']={'local_worker':{'host_id':'local-fixture','slots':1}}
+        for name in ('ROUND.json','ROUND.requested.json'):
+            central.write(r/name,spec)
+        central.write(r/'APPLIED_SCOPE.json',dict(entry='method',round_requested_sha256=central.digest(spec)))
+        central.write(r/'distributed/ENDPOINT.json',dict(pid=2147483646,url='http://127.0.0.1:8763'))
+        with pytest.raises(central.RequestError,match='owner is outside the fixed execution hosts'):
             central.reconcile_controller_kill(r,launch,ended,inv)
         with sqlite3.connect(r/'distributed/QUEUE.sqlite3') as db:
             db.execute("UPDATE jobs SET host_id='local-fixture'")

@@ -880,7 +880,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             if future is not None:
                 results.update(future.result())
         for method, result in results.items():
-            if result["stop_reason"] != "UNKNOWN_RESULT" and any(
+            if result["stop_reason"] not in HCHAIN_LIMIT_STOPS | {"UNKNOWN_RESULT"} and any(
                     row["method"] == method and not row["ready"] and cid not in excluded for cid, row in rows.items()):
                 result.update(hchain_search_stop=result["stop_reason"], stop_reason="WAITING_FOR_INPUTS")
         report(final=True)
@@ -898,9 +898,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     if partition is not None:
         from trottertracks.rpe_pbs_offline import publish_partition_view
         publish_partition_view(run)
-    if complete and ('case_ids' in settings or partition is not None) and not (run / "STOP_REQUESTED.json").exists():
+    if complete and not (run / "STOP_REQUESTED.json").exists():
         exhausted = None
-        if not pending and any(row["stop_reason"] == "WAITING_FOR_INPUTS" for row in results.values()):
+        if (('case_ids' in settings or partition is not None) and not pending
+                and any(row["stop_reason"] == "WAITING_FOR_INPUTS" for row in results.values())):
             exhausted = exhausted_preparation_counts(executor.store, withheld, rows, excluded,
                 distributed.get("execution_hosts"))
         if partition is None:

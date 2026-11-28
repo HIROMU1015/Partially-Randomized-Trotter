@@ -238,6 +238,56 @@ class Tests(unittest.TestCase):
         saved = load(run/'stop-history'/('controller_kill-'+invocation+'.json'))
         self.assertEqual(saved['held_attempts'], [dict(job_id='artificial-job', attempt_id=before['attempt_id'])])
 
+    def test_normal_hchain_resume_preserves_wsl_attempt_without_schedule_state(self):
+        import signal
+        from trottertracks.rpe_q3_store import JobStore
+
+        for returncode in (-signal.SIGKILL, -signal.SIGTERM, 1, None):
+            with self.subTest(returncode=returncode):
+                invoked = []
+                config = dict(self.config, state_directory=str(self.home/str(returncode)))
+                gateway = Gateway(config, preflight=lambda *_: {'status': 'PASS'},
+                                  launch=lambda run, *_: invoked.append(run))
+                run = pathlib.Path(gateway.handle(dict(request(4, 6), action='prepare'))['run_directory'])
+                spec = load(run/'ROUND.requested.json')
+                spec['hchain'] = {'fixture': True}
+                spec['executor']['distributed'] = dict(port=0, local_worker=dict(host_id='local', slots=1),
+                    relay=dict(workers=[dict(host_id='local0-wsl')]), execution_hosts=['local', 'local0-wsl'])
+                for name in ('ROUND.requested.json', 'ROUND.json'):
+                    write(run/name, spec)
+                scope = load(run/'APPLIED_SCOPE.json')
+                write(run/'APPLIED_SCOPE.json', dict(scope, entry='method', round_requested_sha256=digest(spec)))
+                invocation = 'c'*32
+                launch = dict(invocation_id=invocation, pid=2147483647)
+                ended = dict(invocation_id=invocation, returncode=returncode)
+                history = run/'invocations'/invocation
+                for place in (run, history):
+                    write(place/'LAUNCH.json', launch)
+                    if returncode is not None:
+                        write(place/'EXIT.json', ended)
+                write(run/'NORMAL_DRIVER.json', launch)
+                write(run/'distributed/ENDPOINT.json', dict(pid=launch['pid'], url='http://127.0.0.1:30551'))
+                write(run/'distributed/relay/LAUNCH.json', dict(pid=launch['pid']))
+                (run/'distributed/relay/RELAY.lock').touch()
+                (run/'FAST_DRIVER.lock').touch()
+                queue = JobStore(run/'distributed/QUEUE.sqlite3')
+                payload = dict(route=dict(kind='artificial'))
+                queue.reserve('PR_PAULI', 'owned', payload, 2, True)
+                owner, = queue.claim('local0-wsl', 1)
+                queue.update('local0-wsl', 'owned', owner['attempt_id'], 'UNKNOWN',
+                             dict(automatic_retry=False, resource_released=True))
+                write(run/'jobs/PR_PAULI/owned/REQUEST.json', payload)
+                before = queue.row('owned')
+                claim = dict(action='resume', run_id=run.name, instruction='Resume artificial H-chain')
+                stop = run/'STOP_REQUESTED.json'
+                write(stop, dict(reason='USER_REQUESTED_STOP'))
+                with self.assertRaisesRegex(RequestError, 'STOP_OR_SEARCH_TERMINATION'):
+                    gateway.handle(claim)
+                stop.unlink()
+                self.assertEqual(gateway.handle(claim)['status'], 'STARTED')
+                self.assertEqual(invoked, [run])
+                self.assertEqual(queue.row('owned'), before)
+
     def test_killed_fixed_endpoint_reattaches_original_attempt(self):
         import signal
         from trottertracks.rpe_local0_search import reconcile_controller_kill

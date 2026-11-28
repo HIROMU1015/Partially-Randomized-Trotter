@@ -1036,10 +1036,10 @@ H4、H6、H8などの運用機能（中央制御・最適化器の実行管理�
 
 人工入力によるローカル回帰は13ファイルで402件合格、27サブテスト合格。H6価格スクリーニングは通常の非PBS入口で合成した固定PLANと採択データを使って照合した。準備の再配送と公開は一つのSQLite予約で確認した。実機の配置変更と数値startup照合は別途扱う。
 
-### 非PBS H-chainのrelay付き通常Resume（U22）
+### 非PBS H-chainの通常Resume（U22）
 
 - 同じrunの通常Resumeで、SIGKILL・SIGTERM・controller例外、またはEXIT発行前の中断を共通の照合経路で扱う。終了を確認したlauncherとdriver、保存済みの実行設定、endpoint、SQLite上のrequest・host・attemptを照合する。明示STOPや探索終端がある場合は従来の保留を維持する。
-- 初回にport 0で割り当てられたendpointを、同じrunの再接続でも使用する。relayとlocal workerが残っている場合は、保存済み設定・版・接続先に一致するプロセスだけを引き継ぐ。relayは既存の所有lockも確認する。
+- relayあり・native workerのみの両方で、初回にport 0で割り当てられたendpointを同じrunの再接続でも使用する。relayとlocal workerが残っている場合は、保存済み設定・版・接続先に一致するプロセスだけを引き継ぐ。relayは既存の所有lockも確認する。
 - 復旧の照合はキューを読み取る。通常Resumeで既存の予約、attempt ID、UNKNOWNを引き継ぐ。無人復旧は従来どおり同じStartのSIGKILLに対する1回枠を用いる。この変更の検証対象は非PBSのローカル人工入力。
 
 人工試験では通常Resumeの4種類の中断、保存先ごとのEXIT発行順、1回の無人復旧、STOP・所有lock・不一致による保留を確認した。模擬daemonが生きたまま同じloopback portを使い、relayとlocal workerのPIDを引き継ぐ経路も確認した。回帰は6ファイルで201件合格、12サブテスト合格。
@@ -1051,3 +1051,10 @@ H4、H6、H8などの運用機能（中央制御・最適化器の実行管理�
 - 人工試験で拒否2件の後ろにある正常2件が次の巡回で回収され、一時的な失敗は待機後に同じattemptで復旧することを確認した。今回の対策はrelay内の再試行制御であり、恒久拒否をSQLiteへ永続化する方式は導入していない。
 
 relay・worker・中央のローカル回帰試験は139件合格、12サブテスト合格（人工入力）。
+
+U22の共通版統合では、native workerのみとrelay併用の照合を同じ経路にまとめた。新規起動のpollerは元のloopback endpointで再接続し、固定版・profile・所有lockが一致する場合に限って引き継ぐ。既に親PIDを指定して起動した旧pollerの終了処理も維持する。別作業のbudget・step終端判定と、未準備入力の判定も統合した。
+
+### H-chain method入口における候補単位の保留（U26）
+
+- `HOST_ELIGIBILITY_HOLD`、`NO_ROUTE_ADAPTER`、`STALE_JOB_NEEDS_REVIEW` は候補単位の保留として通常Resumeを許可する。既存の探索器が台帳と保存ownerを再照合して同じ候補を保留し、独立した方式の探索を続けられる。
+- `UNKNOWN_RESULT`、明示された探索終端、既存の固定入力・所有・予算の照合は維持する。新規runへの置換や未解決attemptの自動再配送は行わない。

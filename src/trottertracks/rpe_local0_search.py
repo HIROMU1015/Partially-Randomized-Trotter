@@ -916,10 +916,9 @@ class Gateway:
             authorization = load(run/'AUTHORIZATION.json')
             scope, spec = load(run/'APPLIED_SCOPE.json'), load(run/'ROUND.requested.json')
             distributed = spec.get('executor', {}).get('distributed') or {}
-            hchain_resume = (scope['entry'] == 'method' and spec.get('hchain')
-                             and (hchain_relay_resume(scope, spec) or
-                                  (not distributed.get('relay')
-                                   and (distributed.get('pbs') or distributed.get('local_worker')))))
+            hchain_resume = (hchain_non_pbs_resume(scope, spec)
+                             or (scope['entry'] == 'method' and spec.get('hchain')
+                                 and distributed.get('pbs') and not distributed.get('relay')))
             if ((scope['entry'] != 'schedule' and not hchain_resume) or not distributed
                     or spec.get('science_approved') is not True
                     or authorization.get('scope_signature') != scope['signature']
@@ -940,7 +939,7 @@ class Gateway:
         state = load(run/'LAUNCH.json') if (run/'LAUNCH.json').exists() else None
         completed=load(run/'EXIT.json') if (run/'EXIT.json').exists() else {}
         detached = None
-        relay_recovery = None
+        fleet_recovery = None
         matching_exit = state and state.get('invocation_id') and completed.get('invocation_id') == state['invocation_id']
         if state and not matching_exit:
             pid = state.get('pid')
@@ -951,23 +950,25 @@ class Gateway:
                 except FileNotFoundError:
                     pass
         if (request.get('action') == 'resume' and state
-                and (not matching_exit or completed.get('returncode') in HCHAIN_RELAY_INTERRUPTED_CODES)):
+                and (not matching_exit or completed.get('returncode') in HCHAIN_INTERRUPTED_CODES)):
             scope = load(run/'APPLIED_SCOPE.json')
             spec = load(run/'ROUND.requested.json')
-            if hchain_relay_resume(scope, spec):
+            if hchain_non_pbs_resume(scope, spec):
                 if digest(spec) != scope['round_requested_sha256'] or load(run/'ROUND.json') != spec:
                     raise RequestError('run', 'saved applied settings changed')
-                relay_recovery = reconcile_hchain_relay_interruption(
+                fleet_recovery = reconcile_hchain_interruption(
                     run, state, completed if matching_exit else None,
                     spec['executor']['distributed'], Path(self.config['code_root']),
                 )
-        if state and not matching_exit and relay_recovery is None:
-            if request.get('action') == 'resume' and self.resume_controller_kill == state.get('invocation_id'):
-                detached = reconcile_controller_detachment(run, state, self.resume_controller_kill)
-            elif request.get('action') != 'resume' or not restore_pre_dispatch_launch(run, state, completed):
-                raise RequestError('run', 'previous launch has no completion receipt; existing STOP/UNKNOWN is preserved')
-            else:
+        if state and not matching_exit and fleet_recovery is None:
+            invocation = state.get('invocation_id')
+            resume = request.get('action') == 'resume'
+            if resume and invocation and self.resume_controller_kill == invocation:
+                detached = reconcile_controller_detachment(run, state, invocation)
+            elif resume and restore_pre_dispatch_launch(run, state, completed):
                 state = load(run/'LAUNCH.json')
+            else:
+                raise RequestError('run', 'previous launch has no completion receipt; existing STOP/UNKNOWN is preserved')
         stop_request = run/'STOP_REQUESTED.json'
         user_interrupted = (request.get('action') == 'resume' and completed.get('returncode') == -signal.SIGINT
                             and stop_request.is_file() and load(stop_request).get('reason') == 'USER_REQUESTED_STOP')
@@ -978,17 +979,19 @@ class Gateway:
                 ('dispatch', self.resume_dispatch_failure), ('ast', self.resume_ast_failure),
                 ('controller_kill', self.resume_controller_kill))
              if invocation), (None, None))
-        if relay_recovery is not None:
-            recovery_kind, recovered_stop = 'hchain_relay_interruption', relay_recovery
-            recovery_invocation = state['invocation_id']
+        if fleet_recovery is not None:
+            recovery_kind = ('hchain_relay_interruption' if fleet_recovery['reason'] == 'HCHAIN_RELAY_INTERRUPTED_REATTACHED'
+                             else 'hchain_controller_exit')
+            recovered_stop, recovery_invocation = fleet_recovery, state['invocation_id']
         elif detached is not None:
             recovery_kind, recovered_stop = 'controller_detachment', detached
+            recovery_invocation = detached['invocation_id']
         elif completed and completed.get('returncode') != 0 and not user_interrupted:
             stop_path = run/'KAPPA_STATE.json'
             stop = (load(stop_path).get('stop') or {}).get('reason') if stop_path.exists() else None
             if request['action'] != 'resume' or not recovery_invocation:
                 raise RequestError('run', 'failed invocation requires reconciliation: '+str(stop or completed.get('returncode')))
-            if recovery_kind == 'controller_kill':
+            elif recovery_kind == 'controller_kill':
                 recovered_stop = reconcile_controller_kill(run, state, completed, recovery_invocation)
             else:
                 recovered_stop = reconcile_runtime_failure(run, state, completed, recovery_invocation, recovery_kind)
@@ -999,11 +1002,19 @@ class Gateway:
             holds={'UNKNOWN_RESULT','STALE_JOB_NEEDS_REVIEW','NO_ROUTE_ADAPTER','HOST_ELIGIBILITY_HOLD'}
             stop_file = run/'KAPPA_STATE.json'
             stop = (load(stop_file).get('stop') or {}).get('reason') if stop_file.is_file() else None
-            unresolved_tasks_only = stop in ('SCOPE_HELD_Q3', 'SCOPE_HELD_INPUTS', 'WAITING_FOR_INPUTS')
+            settings=load(run/'ROUND.requested.json')
+            hchain_method_resume = (request['action'] == 'resume' and settings.get('hchain')
+                                    and load(run/'APPLIED_SCOPE.json')['entry'] == 'method')
+            # H-chain method optimizers reconstruct candidate-local holds from
+            # the same queue and saved owners on Resume, just as schedule entry does.
+            unresolved_tasks_only = (hchain_method_resume or
+                                     stop in ('SCOPE_HELD_Q3', 'SCOPE_HELD_INPUTS', 'WAITING_FOR_INPUTS'))
             fatal = (reasons & {'UNKNOWN_RESULT'}) if unresolved_tasks_only else (reasons & holds)
             if fatal:raise RequestError('run','existing scientific hold/STOP is preserved: '+','.join(sorted(fatal)))
             from .rpe_scaled_shots import GRID_COMPLETE_STOPS
-            settings=load(run/'ROUND.requested.json')
+            if (hchain_method_resume and (run/'SEARCH_TERMINATION.json').exists()
+                    and not user_interrupted):
+                return 'REUSED_COMPLETED'
             if settings.get('search_to_rule_stop'):
                 final=run/'SEARCH_TERMINATION.json'
                 if final.exists() and not user_interrupted:
@@ -1699,7 +1710,7 @@ def reconcile_hchain_preparation_setup(run, history, driver):
     return dict(reason='HCHAIN_PREPARATION_SETUP_EXIT_WITH_NO_NEW_ASSIGNMENT', invocation_id=history.name)
 
 
-def verify_reattachable_attempts(run, db):
+def verify_reattachable_attempts(run, db, *, hosts=None):
     from .rpe_q3_store import digest as request_digest
 
     rows = db.execute("""SELECT job_id, method, state, host_id, attempt_id, request_sha256, request
@@ -1715,6 +1726,8 @@ def verify_reattachable_attempts(run, db):
             continue
         if state not in ('ASSIGNED', 'STARTING', 'RUNNING', 'COMPLETED_PENDING_TRANSFER', 'UNKNOWN') or not host or not attempt:
             raise ValueError('queue ownership is incomplete: '+job)
+        if hosts is not None and host not in hosts:
+            raise ValueError('queue owner is outside the fixed execution hosts: '+job)
         marker = directory/'LAUNCH.json'
         if marker.is_file():
             launched = load(marker)
@@ -1722,16 +1735,16 @@ def verify_reattachable_attempts(run, db):
                 raise ValueError('saved launch owner differs from the queue: '+job)
 
 
-HCHAIN_RELAY_INTERRUPTED_CODES = frozenset((-signal.SIGKILL, -signal.SIGTERM, 1))
+HCHAIN_INTERRUPTED_CODES = frozenset((-signal.SIGKILL, -signal.SIGTERM, 1))
 
 
-def hchain_relay_resume(scope, spec):
+def hchain_non_pbs_resume(scope, spec):
     distributed = spec.get('executor', {}).get('distributed') or {}
     return (scope.get('entry') == 'method' and bool(spec.get('hchain'))
-            and bool(distributed.get('relay')) and not distributed.get('pbs'))
+            and bool(distributed.get('relay') or distributed.get('local_worker')) and not distributed.get('pbs'))
 
 
-def reconcile_hchain_relay_interruption(run, launch, ended, distributed, code_root):
+def reconcile_hchain_interruption(run, launch, ended, distributed, code_root):
     """Verify a non-PBS H-chain invocation before its ordinary same-run Resume."""
     import sqlite3
 
@@ -1760,7 +1773,8 @@ def reconcile_hchain_relay_interruption(run, launch, ended, distributed, code_ro
         # top-level status. A crash between those writes can leave only this copy.
         ended = saved_exit
         if ended is not None and (ended['invocation_id'] != invocation
-                                  or ended['returncode'] not in HCHAIN_RELAY_INTERRUPTED_CODES):
+                                  or type(ended['returncode']) is not int
+                                  or ended['returncode'] not in HCHAIN_INTERRUPTED_CODES):
             raise ValueError('the exit is outside the supported interruption path')
         if (run/'STOP_REQUESTED.json').exists() or (run/'SEARCH_TERMINATION.json').exists():
             raise ValueError('STOP_OR_SEARCH_TERMINATION')
@@ -1777,11 +1791,15 @@ def reconcile_hchain_relay_interruption(run, launch, ended, distributed, code_ro
             if pid_is_live(owner):
                 raise BlockingIOError(name+' still has a live process')
 
-        hosts = {worker['host_id'] for worker in distributed['relay'].get('workers', [])}
-        if local := distributed.get('local_worker'):
-            hosts.add(local['host_id'])
-        if 'execution_hosts' in distributed:
-            hosts.intersection_update(distributed['execution_hosts'])
+        settings = distributed.get('relay') or {}
+        if distributed.get('local_worker'):
+            from .rpe_hchain_scope import pbs_profiles
+            hosts = set(pbs_profiles(distributed, 0))
+        else:
+            hosts = {worker['host_id'] for worker in settings.get('workers', [])
+                     if worker.get('enabled', True) is not False}
+            if 'execution_hosts' in distributed:
+                hosts.intersection_update(distributed['execution_hosts'])
         if not hosts:
             raise ValueError('no fixed execution hosts')
         relay = run/'distributed/relay'
@@ -1799,7 +1817,9 @@ def reconcile_hchain_relay_interruption(run, launch, ended, distributed, code_ro
                     # The ordinary executor already reuses this same local
                     # relay on a fixed endpoint. Verify it before allowing
                     # the saved ephemeral endpoint to be rebound too.
-                    config = controller_relay_configuration(run, distributed['relay'], port)
+                    if not settings:
+                        raise BlockingIOError('a relay owns a run without a fixed relay configuration')
+                    config = controller_relay_configuration(run, settings, port)
                     relay_pid, script = bound_controller_relay(relay, config)
                     expected = Path(distributed.get('relay_script', code_root/'scripts/run_rpe_q3_relay.py'))
                     if script != expected.resolve():
@@ -1826,21 +1846,43 @@ def reconcile_hchain_relay_interruption(run, launch, ended, distributed, code_ro
                 db.execute('BEGIN')
                 if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
                     raise ValueError('H-chain queue integrity check failed')
-                verify_reattachable_attempts(run, db)
+                verify_reattachable_attempts(run, db, hosts=hosts)
                 rows = db.execute("SELECT job_id, host_id, attempt_id, state FROM jobs "
                                   "WHERE state NOT IN ('ACCEPTED', 'CANCELLED', 'QUEUED') ORDER BY job_id").fetchall()
-                if any(host not in hosts for _, host, _, _ in rows):
-                    raise ValueError('H-chain queue has an owner outside the fixed execution hosts')
-        return dict(reason='HCHAIN_RELAY_INTERRUPTED_REATTACHED', invocation_id=invocation,
+        reason = ('HCHAIN_RELAY_INTERRUPTED_REATTACHED' if settings
+                  else 'HCHAIN_CONTROLLER_INTERRUPTED_LOCAL_REATTACHED')
+        receipt = dict(reason=reason, invocation_id=invocation,
                     returncode=ended['returncode'] if ended is not None else None,
                     reattached_attempts=[dict(job_id=job, host_id=host, attempt_id=attempt, state=state)
                                          for job, host, attempt, state in rows if state != 'UNKNOWN'],
                     held_attempts=[dict(job_id=job, host_id=host, attempt_id=attempt)
                                    for job, host, attempt, state in rows if state == 'UNKNOWN'])
+        if not settings:
+            receipt.update(execution_hosts=sorted(hosts), allocations=[])
+        return receipt
     except BlockingIOError as error:
-        raise RequestError('runtime_ownership', 'H-chain relay Resume: '+str(error)) from error
+        raise RequestError('runtime_ownership', 'H-chain fleet Resume: '+str(error)) from error
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
-        raise RequestError('run', 'H-chain relay Resume: '+str(error)) from error
+        raise RequestError('run', 'H-chain fleet Resume: '+str(error)) from error
+
+
+def reconcile_saved_hchain_interruption(run, launch, ended, invocation):
+    scope_path, spec_path = run/'APPLIED_SCOPE.json', run/'ROUND.json'
+    if not scope_path.is_file() or not spec_path.is_file():
+        return None
+    scope, spec = load(scope_path), load(spec_path)
+    if not hchain_non_pbs_resume(scope, spec):
+        return None
+    if launch.get('invocation_id') != invocation:
+        raise RequestError('run', 'the selected H-chain invocation differs')
+    try:
+        if load(run/'ROUND.requested.json') != spec or digest(spec) != scope['round_requested_sha256']:
+            raise ValueError('saved applied settings changed')
+        config = load(run/'CONTROLLER_CONFIG.json') if (run/'CONTROLLER_CONFIG.json').is_file() else {}
+        code_root = Path(config.get('code_root', Path(__file__).resolve().parents[2]))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise RequestError('run', str(error)) from error
+    return reconcile_hchain_interruption(run, launch, ended, spec['executor']['distributed'], code_root)
 
 
 def reconcile_controller_detachment(run, launch, invocation):
@@ -1848,6 +1890,8 @@ def reconcile_controller_detachment(run, launch, invocation):
     import re
     import sqlite3
 
+    if recovered := reconcile_saved_hchain_interruption(run, launch, None, invocation):
+        return recovered
     try:
         history = run/'invocations'/invocation
         if (not re.fullmatch(r'[0-9a-f]{32}', invocation) or launch['invocation_id'] != invocation
@@ -1920,13 +1964,14 @@ def reconcile_controller_kill(run, launch, ended, invocation):
     """Resume an ended controller; reattach exactly owned work on a fixed endpoint."""
     import sqlite3
 
+    if recovered := reconcile_saved_hchain_interruption(run, launch, ended, invocation):
+        return recovered
     try:
         archived = run/'invocations'/invocation
         driver = load(run/'NORMAL_DRIVER.json')
         spec = load(run/'ROUND.json')
         distributed = spec.get('executor', {}).get('distributed', {})
-        if (spec.get('hchain') and (distributed.get('pbs') or distributed.get('local_worker'))
-                and not distributed.get('relay')
+        if (spec.get('hchain') and distributed.get('pbs') and not distributed.get('relay')
                 and load(run/'APPLIED_SCOPE.json')['entry'] == 'method'):
             # A deliberate controller-only interruption preserves the PBS
             # workers, their spools, and every durable attempt. This is not
@@ -1950,29 +1995,18 @@ def reconcile_controller_kill(run, launch, ended, invocation):
                     pass
             local_worker_for_reattachment(run)
             with ExitStack() as locks:
-                names = ['FAST_DRIVER.lock']
-                allocations = []
-                if distributed.get('pbs'):
-                    names.append('distributed/pbs/MANAGER.lock')
-                for name in names:
+                for name in ('FAST_DRIVER.lock', 'distributed/pbs/MANAGER.lock'):
                     fcntl.flock(locks.enter_context((run/name).open('rb')), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if distributed.get('pbs'):
-                    pbs = load(run/'distributed/pbs/STATE.json')
-                    allocations = [a for a in pbs['allocations'].values() if a['status'] in ('Q', 'R')]
-                    if not allocations or any(not (a.get('observed') or {}).get('job_id') for a in allocations):
-                        raise ValueError('existing H-chain PBS allocation ownership is missing')
+                pbs = load(run/'distributed/pbs/STATE.json')
+                allocations = [a for a in pbs['allocations'].values() if a['status'] in ('Q', 'R')]
+                if not allocations or any(not (a.get('observed') or {}).get('job_id') for a in allocations):
+                    raise ValueError('existing H-chain PBS allocation ownership is missing')
                 queue = (run/'distributed/QUEUE.sqlite3').resolve().as_uri()+'?mode=ro'
                 with sqlite3.connect(queue, uri=True) as db:
                     if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
                         raise ValueError('H-chain queue integrity check failed')
                     verify_reattachable_attempts(run, db)
-                    if not distributed.get('pbs'):
-                        host = distributed['local_worker'].get('host_id')
-                        if not host or db.execute("SELECT 1 FROM jobs WHERE state NOT IN ('QUEUED','ACCEPTED','CANCELLED') "
-                            "AND (host_id IS NULL OR host_id != ?) LIMIT 1",(host,)).fetchone():
-                            raise ValueError('H-chain local-only resume has an owner outside the fixed local host')
-            return dict(reason=('HCHAIN_CONTROLLER_INTERRUPTED_PBS_REATTACHED' if distributed.get('pbs')
-                                else 'HCHAIN_CONTROLLER_INTERRUPTED_LOCAL_REATTACHED'),
+            return dict(reason='HCHAIN_CONTROLLER_INTERRUPTED_PBS_REATTACHED',
                         invocation_id=invocation, returncode=ended['returncode'],
                         allocations=[a['observed']['job_id'] for a in allocations])
         relay = load(run/'distributed/relay/STATUS.json')

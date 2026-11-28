@@ -1591,7 +1591,8 @@ class DistributedExecutor(ConcurrentExecutor):
                         self.log(event='Q3_MEMORY_OBSERVATION_FAILED',reason=str(error),batch_size=len(samples))
             endpoint = run/'distributed/ENDPOINT.json'
             port = distributed.get('port', 8763)
-            if (port == 0 and distributed.get('hchain_initialize_priority') and distributed.get('relay')
+            if (port == 0 and distributed.get('hchain_initialize_priority')
+                    and (distributed.get('relay') or distributed.get('local_worker'))
                     and not distributed.get('pbs') and endpoint.is_file()):
                 # Same-run Resume needs the original endpoint even when its
                 # first invocation acquired an ephemeral loopback port.
@@ -1793,10 +1794,10 @@ class DistributedExecutor(ConcurrentExecutor):
                    '--controller', self.controller_url, '--poll-seconds', '.1']
         if self.distributed.get('controller_queue_first'):
             command = ['nice', '-n', '10', *command]
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
         with (directory/'LOCAL_WORKER.log').open('a') as log:
             self.local_worker = subprocess.Popen(command, cwd=self.root, stdin=subprocess.DEVNULL,
-                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
         self.local_worker_pid = self.local_worker.pid
         atomic_json(daemon, dict(pid=self.local_worker_pid, profile=str(profile_path),
                                  worker_script=str(self.worker_script), profile_sha256=profile_digest))
