@@ -205,7 +205,8 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         # a consumed attempt, not as a prelaunch rejection or retry grant.
         print(json.dumps(dict(event='HCHAIN_STARTUP_EXCEPTION', error=type(error).__name__,
                               detail=str(error)), default=str), flush=True)
-        raise StartupMismatch('startup_exception', 'successful fixed startup', str(error)) from error
+        field = 'startup_io_error' if isinstance(error, OSError) else 'startup_exception'
+        raise StartupMismatch(field, 'successful fixed startup', str(error)) from error
     def mismatch(field, expected, observed):
         if observed != expected:
             # Keep exact evidence in the body log; no tolerance or retry.
@@ -217,7 +218,8 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     if 'verified_saved_preparations' in plan:
         expected = plan['verified_saved_preparations']
         if prefixes is not None:
-            expected = {str(prefix): expected[str(prefix)] for prefix in prefixes}
+            requested = {str(prefix) for prefix in prefixes}
+            expected = {key: value for key, value in expected.items() if key in requested}
         mismatch('verified_saved_preparations', expected,
                  {str(key): value for key, value in state.preparation_sources.items()})
     restored_plan = {"cases": state.cases}

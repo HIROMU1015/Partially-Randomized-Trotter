@@ -947,13 +947,15 @@ class Gateway:
                 except FileNotFoundError:
                     pass
             invocation = state.get('invocation_id')
-            if request.get('action') == 'resume' and invocation and (
-                    self.resume_controller_kill == invocation or hchain_local_fleet(run)):
+            resume = request.get('action') == 'resume'
+            if resume and invocation and self.resume_controller_kill == invocation:
                 detached = reconcile_controller_detachment(run, state, invocation)
-            elif request.get('action') != 'resume' or not restore_pre_dispatch_launch(run, state, completed):
-                raise RequestError('run', 'previous launch has no completion receipt; existing STOP/UNKNOWN is preserved')
-            else:
+            elif resume and restore_pre_dispatch_launch(run, state, completed):
                 state = load(run/'LAUNCH.json')
+            elif resume and invocation and hchain_local_fleet(run):
+                detached = reconcile_controller_detachment(run, state, invocation)
+            else:
+                raise RequestError('run', 'previous launch has no completion receipt; existing STOP/UNKNOWN is preserved')
         stop_request = run/'STOP_REQUESTED.json'
         user_interrupted = (request.get('action') == 'resume' and completed.get('returncode') == -signal.SIGINT
                             and stop_request.is_file() and load(stop_request).get('reason') == 'USER_REQUESTED_STOP')
@@ -970,7 +972,7 @@ class Gateway:
         elif completed and completed.get('returncode') != 0 and not user_interrupted:
             stop_path = run/'KAPPA_STATE.json'
             stop = (load(stop_path).get('stop') or {}).get('reason') if stop_path.exists() else None
-            if request['action'] == 'resume' and not recovery_invocation and hchain_local_fleet(run):
+            if request['action'] == 'resume' and state and not recovery_invocation and hchain_local_fleet(run):
                 recovery_kind, recovery_invocation = 'hchain_controller_exit', state['invocation_id']
                 recovered_stop = reconcile_hchain_local_exit(run, state, completed, recovery_invocation)
             elif request['action'] != 'resume' or not recovery_invocation:
@@ -989,6 +991,7 @@ class Gateway:
             unresolved_tasks_only = stop in ('SCOPE_HELD_Q3', 'SCOPE_HELD_INPUTS', 'WAITING_FOR_INPUTS')
             fatal = (reasons & {'UNKNOWN_RESULT'}) if unresolved_tasks_only else (reasons & holds)
             if fatal:raise RequestError('run','existing scientific hold/STOP is preserved: '+','.join(sorted(fatal)))
+            from .rpe_scaled_shots import GRID_COMPLETE_STOPS
             settings=load(run/'ROUND.requested.json')
             if settings.get('search_to_rule_stop'):
                 final=run/'SEARCH_TERMINATION.json'
@@ -998,7 +1001,7 @@ class Gateway:
                             'SCOPE_HELD_INPUTS', 'SCOPE_HELD_Q3', 'MAX_CYCLES'):
                         return 'REUSED_COMPLETED'
                     suspended_marker = final
-            elif not user_interrupted and reasons and reasons <= {'NO_IMPROVING_PROPOSAL','NO_FEASIBLE_POINT_IN_RANGE','Q3_BUDGET_EXHAUSTED','STEP_LIMIT','NEW_Q3_REQUIRED_OUTSIDE_APPROVED_BUDGET','NO_CANDIDATE_LEFT_IN_RANGE','SCHEDULE_WIDE_RULE_EXHAUSTED','SCALED_SHOT_GRID_COMPLETE','EXPLORATORY_GRID_COMPLETE'}:
+            elif not user_interrupted and reasons and reasons <= {'NO_IMPROVING_PROPOSAL','NO_FEASIBLE_POINT_IN_RANGE','Q3_BUDGET_EXHAUSTED','STEP_LIMIT','NEW_Q3_REQUIRED_OUTSIDE_APPROVED_BUDGET','NO_CANDIDATE_LEFT_IN_RANGE','SCHEDULE_WIDE_RULE_EXHAUSTED'} | GRID_COMPLETE_STOPS:
                 return 'REUSED_COMPLETED'
         spec = load(run/'ROUND.requested.json'); problem = load(run/'PROBLEM.json')
         applied = load(run/'APPLIED_SCOPE.json')

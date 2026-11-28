@@ -555,7 +555,8 @@ def hchain_startup_failure(directory, request, summary):
         # Historical fixed providers emitted just the traceback.
         field = summary.split('HCHAIN_STARTUP_MISMATCH: ', 1)[1]
     if field:
-        return dict(phase='HCHAIN_STARTUP_IDENTITY', field=field, leaf_started=False,
+        phase = 'HCHAIN_STARTUP_IO' if field == 'startup_io_error' else 'HCHAIN_STARTUP_IDENTITY'
+        return dict(phase=phase, field=field, leaf_started=False,
                     numerical_startup=True, automatic_retry=False, budget_disposition='CONSUMED_STARTUP')
     return None
 

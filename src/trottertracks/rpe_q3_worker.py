@@ -654,7 +654,15 @@ class Worker:
             if (assignment.get('host_id',self.host_id)!=self.host_id
                     or name!=f"{safe_id(assignment['job_id'])}/{safe_id(assignment['attempt_id'])}"):
                 raise ValueError('Indexed mailbox assignment owner/path differs')
-            self._indexed_active.add(name)
+            attempt = assignment_path.parent
+            try:
+                transferred = read(attempt / 'WORKER_STATE.json')['state'] == 'TRANSFERRED'
+            except (FileNotFoundError, ValueError, TypeError, KeyError):
+                transferred = False
+            if transferred:
+                self._remember_terminal(attempt, assignment, persist_index=False)
+            else:
+                self._indexed_active.add(name)
         self._save_indexed_spool()
 
     def _save_indexed_spool(self, *, required=True):
@@ -750,7 +758,7 @@ class Worker:
         self.resource_report = report
         return report
 
-    def _remember_terminal(self, attempt, assignment):
+    def _remember_terminal(self, attempt, assignment, *, persist_index=True):
         """A TRANSFERRED attempt cannot consume resources again in this spool."""
         if attempt in self._terminal_resources:
             return
@@ -777,7 +785,8 @@ class Worker:
         self._append_terminal_index(attempt,job,assignment.get('prefix_key'),self._terminal_preparation_observations.get(attempt))
         if getattr(self,'_indexed_spool',False):
             self._indexed_active.discard(str(attempt.relative_to(self.work)))
-            self._save_indexed_spool(required=False)
+            if persist_index:
+                self._save_indexed_spool(required=False)
 
     def _cache_terminal_summary(self,attempt,job,prefix,observation):
         self._terminal_resources[attempt] = job

@@ -974,14 +974,19 @@ def test_indexed_spool_rebuilds_legacy_history_and_after_source_change(tmp_path)
     attempt=Path(profile['work_dir'])/assignment['job_id']/assignment['attempt_id'];attempt.mkdir(parents=True)
     W.atomic(attempt/'ASSIGNMENT.json',assignment)
     W.atomic(attempt/'WORKER_STATE.json',{'state':'TRANSFERRED','detail':{}})
-    first=W.Worker(profile,'http://unused',metadata_fast=True)
-    try:first._resource_offer()
-    finally:first.close()
     index=Path(profile['work_dir'])/'MAILBOX_ACTIVE_V1.json'
+    first=W.Worker(profile,'http://unused',metadata_fast=True)
+    try:
+        assert not first.records and W.read(index)['active'] == []
+        assert first._cached_prefixes() == [assignment['prefix_key']]
+        assert first._resource_offer()['occupied'] == 0
+    finally:first.close()
     saved=W.read(index);saved['identity']['source']='old-source';W.atomic(index,saved)
     second=W.Worker(profile,'http://unused',metadata_fast=True)
     try:
-        assert attempt in second.records
+        assert attempt not in second.records
+        assert W.read(index)['active'] == []
+        assert second._cached_prefixes() == [assignment['prefix_key']]
         assert second._resource_offer()['occupied']==0
     finally:second.close()
     index.write_text('corrupt fixture')
