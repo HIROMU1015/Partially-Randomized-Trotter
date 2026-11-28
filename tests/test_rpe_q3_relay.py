@@ -819,7 +819,7 @@ def mailbox(profile,action,assignment):return {'ok':True}
 
 def test_relay_unchanged_state_and_ack_retry_do_not_resend_result(monkeypatch):
     relay=R.Relay.__new__(R.Relay);relay.reported_states={};relay.pending_acks={};relay.reported_unowned=set()
-    relay.retry_max_seconds=30;relay.log=lambda *a,**k:None;relay._recover_artifacts=lambda *a:None
+    relay.poll_seconds=1;relay.completion_retries={};relay.retry_max_seconds=30;relay.log=lambda *a,**k:None;relay._recover_artifacts=lambda *a:None
     clock=[100.];monkeypatch.setattr(R.time,'monotonic',lambda:clock[0]);calls=[]
     def post(path,payload):calls.append(path);return {'ok':True}
     relay.post=post
@@ -839,3 +839,93 @@ def test_relay_unchanged_state_and_ack_retry_do_not_resend_result(monkeypatch):
     clock[0]+=2
     assert relay._recover_attempts({}, {}, status,None,[attempt],0.)
     assert calls.count('/v1/complete')==1 and calls.count('ack')==2
+
+
+def test_rejected_completions_do_not_starve_other_recovery_lanes(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    class InlinePool:
+        def submit(self, function, *args):
+            future = Future()
+            future.set_result(function(*args))
+            return future
+
+    configuration = tmp_path/'relay.json'
+    write(configuration, dict(state_directory=str(tmp_path/'relay'), controller={},
+                              workers=[dict(host_id='host')], poll_seconds=1,
+                              retry_backoff_max_seconds=1))
+    relay = R.Relay(configuration)
+    relay.recovery_pool = InlinePool()
+    relay.log = lambda *a, **k: None
+    relay._recover_artifacts = lambda *a: None
+    clock = [100.]
+    monkeypatch.setattr(R.time, 'monotonic', lambda: clock[0])
+    downloads, uploads, acks = [], [], []
+
+    def post(path, payload):
+        if path == '/v1/complete':
+            uploads.append(payload['job_id'])
+            if payload['job_id'] in ('a', 'b'):
+                raise ValueError('artificial completion rejection')
+        return {'ok': True}
+
+    def remote(worker, action, payload):
+        if action == 'result':
+            downloads.append(payload['job_id'])
+            return {'files': {'raw': 'fixture'}}, 0.
+        assert action == 'ack'
+        acks.append(payload['job_id'])
+        return {'ok': True}, 0.
+
+    relay.post, relay.remote = post, remote
+    attempts = [dict(job_id=job, attempt_id=job, request_sha256='fixed-'+job,
+                     state='COMPLETED_PENDING_TRANSFER') for job in 'abcd']
+    status = dict(host_id='host', metadata_only=True, attempts=attempts)
+    relay._schedule_recovery({}, {}, status, None, 0.)
+    assert downloads == uploads == ['a', 'b']
+    assert not acks
+    # Even with the maximum retry delay equal to the poll interval, a
+    # previously failed attempt must not consume a lane ahead of fresh work.
+    clock[0] += 1
+    relay._schedule_recovery({}, {}, status, None, 0.)
+    assert downloads == uploads == ['a', 'b', 'c', 'd']
+    assert acks == ['c', 'd']
+
+
+def test_completion_retry_waits_then_recovers_without_acknowledging_failure(monkeypatch, tmp_path):
+    configuration = tmp_path/'relay.json'
+    write(configuration, dict(state_directory=str(tmp_path/'relay'), controller={},
+                              workers=[], poll_seconds=1, retry_backoff_max_seconds=4))
+    relay = R.Relay(configuration)
+    relay.log = lambda *a, **k: None
+    relay._recover_artifacts = lambda *a: None
+    clock = [100.]
+    monkeypatch.setattr(R.time, 'monotonic', lambda: clock[0])
+    uploads, actions = [], []
+
+    def post(path, payload):
+        if path == '/v1/complete':
+            uploads.append(clock[0])
+            if len(uploads) < 3:
+                raise OSError('temporary controller failure')
+        return {'ok': True}
+
+    def remote(worker, action, payload):
+        actions.append(action)
+        return {'files': {'raw': 'fixture'}, 'ok': True}, 0.
+
+    relay.post, relay.remote = post, remote
+    attempt = dict(job_id='job', attempt_id='attempt', request_sha256='fixed',
+                   state='COMPLETED_PENDING_TRANSFER')
+    status = dict(host_id='host', metadata_only=True)
+    for moment in (100, 100.5, 101, 102):
+        clock[0] = moment
+        assert not relay._recover_attempts({}, {}, status, None, [attempt], 0.)
+    assert uploads == [100, 101]
+    assert actions == ['result', 'result']
+    clock[0] = 103
+    assert relay._recover_attempts({}, {}, status, None, [attempt], 0.)
+    assert uploads == [100, 101, 103]
+    assert actions == ['result', 'result', 'result', 'ack']
+    assert not relay.completion_retries
+    assert not relay.pending_acks

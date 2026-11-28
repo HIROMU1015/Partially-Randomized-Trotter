@@ -266,6 +266,7 @@ class Relay:
         self.reported_unowned = set()
         self.reported_states = {}
         self.pending_acks = {}
+        self.completion_retries = {}
         self.readiness_probe_counts = {}
         self.bundle_prefetch_counts = {}
         started = time.time()
@@ -765,7 +766,9 @@ class Relay:
             owner = dict(host_id=host, job_id=attempt['job_id'], attempt_id=attempt['attempt_id'])
             key=(host,owner['job_id'],owner['attempt_id']);ack_key=(*key,attempt.get('request_sha256'))
             if state=='TRANSFERRED':
-                pending.pop(ack_key,None);getattr(self,'reported_states',{}).pop(key,None);continue
+                pending.pop(ack_key,None);getattr(self,'reported_states',{}).pop(key,None)
+                self.completion_retries.pop(ack_key, None)
+                continue
             if ack_key in pending:
                 due,delay=pending[ack_key];now=time.monotonic()
                 if now<due:continue
@@ -778,6 +781,10 @@ class Relay:
                     pending[ack_key]=(now+delay,min(delay*2,getattr(self,'retry_max_seconds',30)))
                     self.log('MAILBOX_RESULT_PENDING',**owner,phase=info['phase'],error=str(error))
                 continue
+            if state == 'COMPLETED_PENDING_TRANSFER':
+                due, delay = self.completion_retries.get(ack_key, (0, self.poll_seconds))
+                if time.monotonic() < due:
+                    continue
             if owned is not None and (owner['job_id'], owner['attempt_id']) not in owned:
                 self._log_unowned_attempt(owner)
                 continue
@@ -800,6 +807,7 @@ class Relay:
                     upload_seconds = time.monotonic()-started
                     # The exact original completion was durably accepted.
                     # A lost ACK retries only the acknowledgement, not the bytes.
+                    self.completion_retries.pop(ack_key, None)
                     pending[ack_key]=(time.monotonic()+1,2)
                     info['phase'] = 'MAILBOX_ACK'
                     acknowledgement, ack_seconds = self.remote(worker, 'ack', owner)
@@ -816,6 +824,9 @@ class Relay:
                     try: self.post('/v1/transfer-metric', dict(owner, timing=timing))
                     except Exception as error: self.log('TELEMETRY_PENDING', **owner, error=str(error))
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+                if state == 'COMPLETED_PENDING_TRANSFER' and ack_key not in pending:
+                    self.completion_retries[ack_key] = (time.monotonic() + delay,
+                                                       min(delay * 2, self.retry_max_seconds))
                 self.log('MAILBOX_RESULT_PENDING', **owner, phase=info['phase'], error=str(error))
         return recovered
 
@@ -837,7 +848,14 @@ class Relay:
         # Offers can be sampled just before an ACK. Refresh those offers and
         # keep ownership of every in-flight attempt until its recovery ends.
         active = []
-        for attempt in status['attempts']:
+        # A failing transfer must not occupy a lane ahead of a fresh result.
+        # Skip retries before submission, including ACK-only retries, so they
+        # cannot repeatedly consume all the bounded recovery lanes.
+        def retry_due(attempt):
+            key = (host, attempt['job_id'], attempt['attempt_id'], attempt.get('request_sha256'))
+            return (self.pending_acks.get(key) or self.completion_retries.get(key) or (0, 0))[0]
+
+        for attempt in sorted(status['attempts'], key=retry_due):
             identity = attempt['job_id'], attempt['attempt_id']
             if attempt['state'] != 'COMPLETED_PENDING_TRANSFER':
                 active.append(attempt)
@@ -845,7 +863,8 @@ class Relay:
             if owned is not None and identity not in owned:
                 self._log_unowned_attempt(dict(host_id=host, job_id=identity[0], attempt_id=identity[1]))
                 continue
-            if identity in finished or identity in pending or len(pending) >= self.recovery_width:
+            if (identity in finished or identity in pending or len(pending) >= self.recovery_width
+                    or retry_due(attempt) > time.monotonic()):
                 continue
             pending[identity] = self.recovery_pool.submit(
                 self._recover_attempts, worker, info.copy(), status, owned, [attempt], download_seconds)
