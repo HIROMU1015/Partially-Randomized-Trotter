@@ -556,6 +556,7 @@ def test_distinct_molecules_can_start_independently_and_shared_host_waits(tmp_pa
         start('H6',['local'])
     b=start('H6',['local0-wsl'])
     assert a['run_id']!=b['run_id'] and len(launched)==2
+    assert central.load(state/'CURRENT_TARGET.json')['run_id']==a['run_id']
     # Target changes do not alter the first run's fixed scope or ownership.
     assert central.load(first/'ROUND.requested.json')['executor']['distributed']['execution_hosts']==['local']
     assert central.load(first/'LAUNCH.json')['invocation_id']==first.name
@@ -575,6 +576,18 @@ def test_distinct_molecules_can_start_independently_and_shared_host_waits(tmp_pa
     assert conflicting_hosts(state,Path(b['run_directory']),d)==[]
     d['local_worker']['work_dir']=str(tmp_path/'H8'/'local')
     assert conflicting_hosts(state,Path(b['run_directory']),d)[0]['reason']=='SHARED_WORK_DIR'
+
+
+def test_active_overlay_relay_is_a_host_owner_even_if_not_in_saved_round(tmp_path):
+    from trottertracks.rpe_run_hosts import conflicting_hosts
+    peer=tmp_path/'old'; target=tmp_path/'new'; peer.mkdir()
+    central.write(tmp_path/'RUNS.json',{'old':dict(run_directory=str(peer))})
+    central.write(peer/'LAUNCH.json',{'invocation_id':'active'})
+    central.write(peer/'ROUND.requested.json',{'executor':{'distributed':{'local_worker':{'host_id':'local','slots':1}}}})
+    central.write(peer/'distributed/relay/CONFIG.json',{'workers':[{'host_id':'local0-wsl','profile':'/old/PROFILE.json'}]})
+    new={'exclusive_non_pbs_hosts':True,'execution_hosts':['local0-wsl'],
+         'relay':{'workers':[{'host_id':'local0-wsl','profile':'/new/PROFILE.json'}]}}
+    assert conflicting_hosts(tmp_path,target,new)==[dict(run_id='old',host_id='local0-wsl',reason='HOST_NOT_DRAINED')]
 
 
 def test_staged_parallel_profiles_use_distinct_remote_paths_and_ephemeral_ports(tmp_path):

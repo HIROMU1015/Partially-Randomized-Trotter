@@ -897,7 +897,13 @@ class Gateway:
                 if self.config.get('release'):immutable(run/'RELEASE.json',self.config['release'])
                 registry[run_id]=dict(run_directory=str(run),evaluation_identity=evaluation,signature=signature)
                 write(registry_path, registry)
-            if not self.config.get('keep_current_target'):
+            preserve_current = self.config.get('keep_current_target')
+            if (spec.get('executor', {}).get('distributed') or {}).get('exclusive_non_pbs_hosts') and current.is_file():
+                from .rpe_run_hosts import invocation_active
+                selected_run = Path(load(current)['run_directory'])
+                if selected_run.resolve() != run.resolve() and invocation_active(selected_run):
+                    preserve_current = True
+            if not preserve_current:
                 write(current, dict(run_id=run_id,run_directory=str(run)))
             if request['action']=='planonly':return self.result(run,self.plan_only(run))
             if request['action']=='prepare':return self.result(run,'PREPARED_NO_EXECUTION_GRANT')

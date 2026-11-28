@@ -118,6 +118,43 @@ def _spool(distributed, host):
     return profile.get('work_dir')
 
 
+def invocation_active(run):
+    launch = run/'LAUNCH.json'
+    if not launch.is_file(): return False
+    ended = run/'EXIT.json'
+    return not ended.is_file() or _load(ended).get('invocation_id') != _load(launch).get('invocation_id')
+
+
+def _active_host_layout(peer, pinned):
+    """Older runs can select a compatible operations overlay on Resume."""
+    other = dict(pinned)
+    selected = _chosen(other)
+    local = peer/'distributed/LOCAL_WORKER.json'
+    if local.is_file():
+        other['local_worker'] = _load(local)
+        selected.update(non_pbs_hosts({'local_worker':other['local_worker']}))
+    relay = peer/'distributed/relay/CONFIG.json'
+    if relay.is_file():
+        observed = _load(relay)
+        # Reserve both pinned and actually deployed active endpoints. The
+        # actual relay file is authoritative for current spool/profile paths.
+        configured = {w['host_id']:w for w in (other.get('relay') or {}).get('workers',())}
+        configured.update({w['host_id']:w for w in observed.get('workers',())})
+        other['relay'] = {'workers':list(configured.values())}
+        selected.update(non_pbs_hosts({'relay':observed}))
+    other['execution_hosts'] = sorted(selected)
+    return other
+
+
+def _same_spool(first, second, host):
+    spool = _spool(first, host)
+    if spool is not None and spool == _spool(second, host): return True
+    def remote_profile(d):
+        return next((w.get('profile') for w in (d.get('relay') or {}).get('workers',()) if w['host_id']==host),None)
+    profile = remote_profile(first)
+    return profile is not None and profile == remote_profile(second)
+
+
 def conflicting_hosts(state, run, distributed):
     """Return overlaps with active peers; a pause is sufficient only after drain.
 
@@ -132,10 +169,7 @@ def conflicting_hosts(state, run, distributed):
     conflicts = []
     for run_id, entry in _load(registry).items():
         peer = Path(entry['run_directory']).resolve()
-        if peer == run.resolve() or not (peer/'LAUNCH.json').is_file(): continue
-        launch = _load(peer/'LAUNCH.json')
-        if (peer/'EXIT.json').is_file() and _load(peer/'EXIT.json').get('invocation_id') == launch.get('invocation_id'):
-            continue
+        if peer == run.resolve() or not invocation_active(peer): continue
         # An active legacy deployment may use ROUND.json rather than the
         # normal pinned requested document.
         settings = peer/'ROUND.requested.json'
@@ -143,9 +177,9 @@ def conflicting_hosts(state, run, distributed):
         other = _load(settings).get('executor', {}).get('distributed') or {}
         if not (distributed.get('exclusive_non_pbs_hosts') or other.get('exclusive_non_pbs_hosts')):
             continue
+        other = _active_host_layout(peer, other)
         for host in sorted(selected & _chosen(other)):
-            spool = _spool(distributed, host)
-            same_spool = spool is not None and spool == _spool(other, host)
+            same_spool = _same_spool(distributed, other, host)
             if same_spool or not _paused_and_drained(peer, host):
                 conflicts.append(dict(run_id=run_id, host_id=host,
                                       reason='SHARED_WORK_DIR' if same_spool else 'HOST_NOT_DRAINED'))
