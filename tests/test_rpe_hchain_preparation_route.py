@@ -229,3 +229,40 @@ def test_prefix_startup_compares_only_declared_selected_prefix(tmp_path):
     provider.startup=fail
     with pytest.raises(hchain.StartupMismatch,match='startup_exception'):
         hchain.run(plan,'signal',[['signal',0]],tmp_path,tmp_path,provider,check_startup=True)
+
+
+def test_prefix_startup_allows_unsaved_prefix_but_requires_exact_saved_key_set(tmp_path):
+    cells = [dict(id=str(p), method='FULL', R_outer=None, prefix=p) for p in (7, 8)]
+    plan = dict(cases=[dict(rounds=cells)], scope=dict(price_paths=1), owner='fixture',
+                binding={'system': 'FAKE'}, target=-1, compiler='fixed',
+                provider_contract={'startup_prefixes': True}, verified_saved_preparations={'7': 'fixed'})
+    state = SimpleNamespace(binding=plan['binding'], target=-1, compiler='fixed',
+                            cases=plan['cases'], preparation_sources={7: 'fixed'})
+
+    def startup(*args, prefixes):
+        assert prefixes == (7, 8)
+        return state
+
+    args = (plan, 'signal', [['7', 0], ['8', 0]], tmp_path, tmp_path, SimpleNamespace(startup=startup))
+    assert hchain.run(*args, check_startup=True)['leaf_calls'] == 0
+    for sources in ({}, {7: 'fixed', 8: 'not in plan'}):
+        state.preparation_sources = sources
+        with pytest.raises(hchain.StartupMismatch, match='verified_saved_preparations'):
+            hchain.run(*args, check_startup=True)
+
+
+def test_startup_oserror_is_consumed_with_io_diagnostic(tmp_path):
+    from trottertracks.rpe_preparation_worker import hchain_startup_failure
+    cell = dict(id='fixture', method='FULL', R_outer=None, prefix=7)
+    plan = dict(cases=[dict(rounds=[cell])], scope=dict(price_paths=1), owner='fixture')
+
+    def startup(*args):
+        raise OSError('fixture transient I/O')
+
+    with pytest.raises(hchain.StartupMismatch, match='startup_io_error') as failure:
+        hchain.run(plan, 'signal', [['fixture', 0]], tmp_path, tmp_path, SimpleNamespace(startup=startup))
+    result = hchain_startup_failure(tmp_path, {'preparation': {'provider': 'HCHAIN_SCOPED'}},
+                                   'StartupMismatch: ' + str(failure.value))
+    assert result['phase'] == 'HCHAIN_STARTUP_IO'
+    assert result['budget_disposition'] == 'CONSUMED_STARTUP'
+    assert result['automatic_retry'] is False

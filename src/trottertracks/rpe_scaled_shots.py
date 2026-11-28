@@ -5,6 +5,10 @@ from hashlib import sha256
 import json
 
 RULE = 'RPE_SCALED_SHOTS_V1'
+GRID_COMPLETE_STOPS = frozenset({
+    'SCALED_SHOT_GRID_COMPLETE', 'EXPLORATORY_GRID_COMPLETE',
+    'SCALED_SHOT_GRID_COMPLETE_WITH_INCONCLUSIVE', 'EXPLORATORY_GRID_COMPLETE_WITH_INCONCLUSIVE',
+})
 EPSILON = '0.00159360010199040'
 DEFAULT = dict(M=[11, 12, 13], grid=dict(min_k=-12, max_k=16, divisor=4), compare_paper=True)
 
@@ -455,15 +459,29 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     def summarize():
         rows = []
         winners = []
+        unresolved_rows = False
+        dominated_inconclusive = 0
         unresolved = {'PENDING', 'INPUT_WAITING', 'TECHNICAL_HOLD', 'IN_PROGRESS', 'UNKNOWN', 'INCONCLUSIVE'}
         for group in groups.values():
             c = group['candidate']
             pending_allocations(group)
             best = best_for(group, True)
             compare = best_for(group, False)
-            blockers = [r for r in group['rows'] if r['smallest_grid_k'] is not None and r['status'] in unresolved
-                        and (best is None or r['cost'] is None
-                             or (r['cost'], r['smallest_grid_k']) < (best['cost'], best['smallest_grid_k']))]
+            blockers = []
+            for allocation in group['rows']:
+                status = allocation['status']
+                if status not in unresolved:
+                    continue
+                k = allocation['smallest_grid_k']
+                cost = allocation['cost']
+                if k is not None and (best is None or cost is None
+                                      or (cost, k) < (best['cost'], best['smallest_grid_k'])):
+                    blockers.append(allocation)
+                elif k is not None and status in ('INCONCLUSIVE', 'TECHNICAL_HOLD'):
+                    if status == 'INCONCLUSIVE':
+                        dominated_inconclusive += 1
+                    continue
+                unresolved_rows = True
             verdict = ('EVALUATED_MINIMUM' if blockers else 'GRID_MINIMUM_CONFIRMED') if best is not None else (
                 'NO_CONFIRMED_GRID_POINT' if blockers else 'NO_GRID_POINT_MEETS_LIMIT')
             feasible = None
@@ -541,13 +559,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             stop = requested_stop
         elif budget_exhausted:
             stop = 'Q3_BUDGET_EXHAUSTED'
-        elif (not rows or coverage['missing_count']) or any(r['status'] in unresolved for g in rows for r in g['allocations']) or (
+        elif (not rows or coverage['missing_count']) or unresolved_rows or (
                 exploratory and any(row.get('mse_feasible') is not None and row.get('cost_status') == 'UNAVAILABLE' for row in rows)):
             stop = 'UNRESOLVED_SCALED_SCOPE'
         elif any(row['minimum_status'] == 'OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN' for row in rows):
             stop = 'SCALED_SCOPE_INCLUDES_UNSUPPORTED_HORIZON'
         else:
             stop = 'EXPLORATORY_GRID_COMPLETE' if exploratory else 'SCALED_SHOT_GRID_COMPLETE'
+            if dominated_inconclusive:
+                stop += '_WITH_INCONCLUSIVE'
         horizon_requests = {}
         for row in rows:
             missing = row.get('required_rounds')
@@ -581,7 +601,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         return dict(rule=RULE, incumbent_scope='CONFIGURATION_AND_HORIZON', incumbent=winning,
                     input_requests=input_requests,
                     trace=trace, held=holds, dispatch_wait=list(deferred.values()), pending_request=pending if pending is None or pending['status'] == 'PENDING' else None, new_calls=used, stop_reason=stop,
-                    by_configuration=rows, scaled_shots=dict(policy=policy, scope_coverage=coverage, M12_best=external(baseline),
+                    by_configuration=rows, scaled_shots=dict(policy=policy, scope_coverage=coverage,
+                        dominated_inconclusive=dominated_inconclusive, M12_best=external(baseline),
                         M12_minimum_status=scope_status(baseline, [r for r in rows if r['M'] == 12]),
                         all_M_best=external(winning), all_M_minimum_status=scope_status(winning, rows),
                         comparison_only_best=reference,

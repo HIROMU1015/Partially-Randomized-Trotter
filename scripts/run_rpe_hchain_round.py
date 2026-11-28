@@ -437,26 +437,61 @@ def wait_partition(run, executor):
     return False
 
 
-HCHAIN_TERMINAL = {"SCALED_SHOT_GRID_COMPLETE", "EXPLORATORY_GRID_COMPLETE",
-                   "Q3_BUDGET_EXHAUSTED", "STEP_LIMIT"}
+HCHAIN_LIMIT_STOPS = {"Q3_BUDGET_EXHAUSTED", "STEP_LIMIT"}
+
+
+def termination_reason(methods, *, exhausted=False):
+    reasons = set(methods.values())
+    if reasons - (scaled.GRID_COMPLETE_STOPS | HCHAIN_LIMIT_STOPS | {"WAITING_FOR_INPUTS"}):
+        return None
+    if "WAITING_FOR_INPUTS" in reasons and not exhausted:
+        return None
+    if exhausted:
+        return "HCHAIN_INPUTS_EXHAUSTED"
+    if "STEP_LIMIT" in reasons:
+        return "EXPLICIT_STEP_LIMIT"
+    if "Q3_BUDGET_EXHAUSTED" in reasons:
+        return "Q3_BUDGET_EXHAUSTED"
+    return "HCHAIN_SCOPE_COMPLETE"
 
 
 def finish_block(run, results, methods, *, exhausted=None):
-    if set(results) == set(methods) and all(r.get("stop_reason") in HCHAIN_TERMINAL for r in results.values()):
-        write(run / "SEARCH_TERMINATION.json", dict(reason="HCHAIN_SCOPE_COMPLETE",
-              methods={method: row["stop_reason"] for method, row in results.items()}))
-    elif (exhausted and set(results)==set(methods)
-          and any(r.get('stop_reason')=='WAITING_FOR_INPUTS' for r in results.values())
-          and all(r.get('stop_reason') in HCHAIN_TERMINAL|{'WAITING_FOR_INPUTS'} for r in results.values())):
-        # Operational terminal, never a claim that held science completed.
-        write(run/'SEARCH_TERMINATION.json',dict(reason='HCHAIN_INPUTS_EXHAUSTED',
-              methods={method:row['stop_reason'] for method,row in results.items()},
-              withheld=exhausted,scientific_scope_complete=False))
+    if set(results) != set(methods):
+        return
+    stops = {method: row.get("stop_reason") for method, row in results.items()}
+    withheld = exhausted if "WAITING_FOR_INPUTS" in stops.values() else None
+    reason = termination_reason(stops, exhausted=bool(withheld))
+    if reason is not None:
+        record = dict(reason=reason, methods=stops, scientific_scope_complete=reason == "HCHAIN_SCOPE_COMPLETE")
+        if withheld:
+            record["withheld"] = withheld
+        write(run / "SEARCH_TERMINATION.json", record)
+
+
+REWATCHABLE_PREPARATION_STATES = {"QUEUED", "ASSIGNED", "STARTING", "RUNNING",
+                                 "COMPLETED_PENDING_TRANSFER", "ACCEPTED"}
+
+
+def rewatch_preparations(store, withheld, pending):
+    """Follow the same reserved job after the existing prelaunch redispatch."""
+    unknown = [job for job, receipt in withheld.items() if receipt["status"] == "UNKNOWN"]
+    if not unknown:
+        return False
+    states = store.preparation_states(unknown)
+    resumed = {job for job, (_, state) in states.items() if state in REWATCHABLE_PREPARATION_STATES}
+    pending.update(resumed)
+    for job in resumed:
+        del withheld[job]
+    return bool(resumed)
 
 
 def exhausted_preparation_counts(store, withheld, rows, excluded, execution_hosts):
     """Classify a held single-host block without changing its queue or budget."""
     from trottertracks.rpe_q3_store import proven_prelaunch_exit
+    # An ACCEPTED result can race the final watcher poll. Never publish an
+    # exhaustion marker from old UNKNOWN receipts in that case.
+    if rewatch_preparations(store, dict(withheld), set()):
+        return None
     counts = Counter(receipt.get('status', 'UNKNOWN') for receipt in withheld.values())
     counts.update('CANDIDATE_ASSEMBLY_HOLD' for cid,row in rows.items()
                   if cid not in excluded and not row['ready'] and row.get('preparation_hold'))
@@ -478,23 +513,48 @@ def exhausted_preparation_counts(store, withheld, rows, excluded, execution_host
     return {key:value for key,value in counts.items() if value}
 
 
-def finish_parent_partition(run, manager, partition, results=None):
-    """An operationally terminal partition is not necessarily complete science."""
+def finish_parent_partition(run, manager, partition, results=None, *, exhausted=None):
+    """Publish parent completion only after classifying every child and local method."""
     from trottertracks.rpe_pbs_offline import all_parts_finished, pbs_units
     coverage = manager.independent_coverage()
     if coverage is None or not all_parts_finished(partition, coverage):
         return
-    reasons = {unit['id']: coverage[unit['id']]['termination']['reason'] for unit in pbs_units(partition)}
-    exhausted = any(reason == 'HCHAIN_INPUTS_EXHAUSTED' or
-                    coverage[unit]['termination'].get('scientific_scope_complete') is False
-                    for unit, reason in reasons.items())
-    methods = {method: row['stop_reason'] for method, row in (results or {}).items()}
-    if any(reason not in HCHAIN_TERMINAL | {'WAITING_FOR_INPUTS'} for reason in methods.values()):
+
+    reasons = {}
+    for unit in pbs_units(partition):
+        ident = unit["id"]
+        record = coverage[ident]["termination"]
+        reason = record["reason"]
+        if reason == "HCHAIN_SCOPE_COMPLETE":
+            # Legacy coverage may label budget/step cutoffs as completion.
+            reason = termination_reason(record.get("methods", {}))
+            if reason is None:
+                return
+            if reason == "HCHAIN_SCOPE_COMPLETE" and record.get("scientific_scope_complete") is False:
+                reason = "HCHAIN_INPUTS_EXHAUSTED"
+        reasons[ident] = reason
+
+    methods = {method: row["stop_reason"] for method, row in (results or {}).items()}
+    local_withheld = exhausted if "WAITING_FOR_INPUTS" in methods.values() else None
+    local_reason = termination_reason(methods, exhausted=bool(local_withheld))
+    if local_reason is None:
         return
-    exhausted = exhausted or 'WAITING_FOR_INPUTS' in methods.values()
-    write(run/'SEARCH_TERMINATION.json', dict(
-        reason='HCHAIN_INPUTS_EXHAUSTED' if exhausted else 'HCHAIN_SCOPE_COMPLETE',
-        scientific_scope_complete=not exhausted, partitions=reasons, methods=methods))
+    outcomes = {*reasons.values(), local_reason}
+    if "HCHAIN_INPUTS_EXHAUSTED" in outcomes:
+        reason = "HCHAIN_INPUTS_EXHAUSTED"
+    elif "EXPLICIT_STEP_LIMIT" in outcomes:
+        reason = "EXPLICIT_STEP_LIMIT"
+    elif "Q3_BUDGET_EXHAUSTED" in outcomes:
+        reason = "Q3_BUDGET_EXHAUSTED"
+    elif outcomes == {"HCHAIN_SCOPE_COMPLETE"}:
+        reason = "HCHAIN_SCOPE_COMPLETE"
+    else:
+        return
+    record = dict(reason=reason, scientific_scope_complete=reason == "HCHAIN_SCOPE_COMPLETE",
+                  partitions=reasons, methods=methods)
+    if local_withheld:
+        record["withheld"] = local_withheld
+    write(run / "SEARCH_TERMINATION.json", record)
 
 
 def stream_ready_in_wave(screen, settings, spec, executor):
@@ -652,8 +712,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 workers.append(dict(declaration, profile=profile))
             distributed["pbs"] = dict(pbs, workers=workers)
         spec = dict(spec, executor=dict(spec["executor"], distributed=distributed))
-    screen = (price_screen(provider, plan, run, settings, full_plan=full_plan)
-              if "case_ids" in settings else price_screen(provider, plan, run, settings))
+    screen = price_screen(provider, plan, run, settings, full_plan=full_plan)
     excluded = screen.update() if screen is not None else set()
     if legacy is not None:
         legacy_io.seed_local_worker(legacy, distributed)
@@ -715,6 +774,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             initial_ready = {row["method"] for row in rows.values() if row["ready"]
                              and spec["max_new_q3_per_method"][row["method"]] == "UNLIMITED"}
             while not executor._user_stop_requested():
+                rewatch_preparations(executor.store, withheld, pending)
                 for job in executor.ready_preparations(pending, wait=False, stop_requested=executor._user_stop_requested):
                     receipt = publish_preparation(executor, job, run)
                     if receipt is None:
@@ -795,7 +855,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                                  methods=methods, extra_results=extra,
                                                  max_new=spec["max_new_q3_per_method"], science_approved=True, **options)
                 if future is None and not pending:
-                    break
+                    with executor.state.cv:
+                        if not rewatch_preparations(executor.store, withheld, pending):
+                            break
                 if 'case_ids' in settings and hasattr(executor.store,'idle_revision'):
                     # Only the independent package driver knows that no
                     # selector is active. The scheduler rechecks the queue
@@ -837,11 +899,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         from trottertracks.rpe_pbs_offline import publish_partition_view
         publish_partition_view(run)
     if complete and ('case_ids' in settings or partition is not None) and not (run / "STOP_REQUESTED.json").exists():
+        exhausted = None
+        if not pending and any(row["stop_reason"] == "WAITING_FOR_INPUTS" for row in results.values()):
+            exhausted = exhausted_preparation_counts(executor.store, withheld, rows, excluded,
+                distributed.get("execution_hosts"))
         if partition is None:
-            exhausted=None
-            if not pending and hasattr(executor.store,'idle_revision'):
-                exhausted=exhausted_preparation_counts(executor.store, withheld, rows, excluded,
-                    spec.get('executor',{}).get('distributed',{}).get('execution_hosts'))
-            finish_block(run, results, spec["methods"],exhausted=exhausted)
+            finish_block(run, results, spec["methods"], exhausted=exhausted)
         elif set(results) == set(spec["methods"]):
-            finish_parent_partition(run, executor.pbs_manager, partition, results)
+            finish_parent_partition(run, executor.pbs_manager, partition, results, exhausted=exhausted)

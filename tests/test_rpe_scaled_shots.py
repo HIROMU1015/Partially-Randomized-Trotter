@@ -918,3 +918,28 @@ def test_price_service_runs_during_the_same_selector_invocation():
     result=entry.run_selector_with_service(selector,service,lambda error:received.set())
     assert starts==['selector']
     assert result=={'FULL_PF':'unchanged','PR_DF':'price-ready'}
+
+
+def test_dominated_inconclusive_and_technical_holds_do_not_hide_a_confirmed_minimum():
+    candidate = dict(configuration_id='fixture', name='fixture', method='FULL_PF', key={},
+                     M=0, ready=True, needs=[], prices=[F(1), F(1)])
+    search = {'scaled_shots': dict(M=[0], grid=dict(min_k=-1, max_k=0, divisor=1), compare_paper=False)}
+    passed = dict(status=O.PASS, MSE_lower=0, MSE_upper=TAU, source='fixture')
+    inconclusive = dict(status='INCONCLUSIVE', MSE_lower=0, MSE_upper=2*TAU, source='fixture')
+    pass_key = ('fixture', (6, 6))
+    hold = dict(configuration_id='fixture', N_X=[11], N_Y=[11])
+
+    report = S.run('FULL_PF', [candidate], {pass_key: passed, ('fixture', (11, 11)): inconclusive},
+                   None, search, TAU, 0, science_approved=False)
+    assert report['stop_reason'] == 'SCALED_SHOT_GRID_COMPLETE_WITH_INCONCLUSIVE'
+    assert report['scaled_shots']['dominated_inconclusive'] == 1
+    assert report['by_configuration'][0]['minimum_status'] == 'GRID_MINIMUM_CONFIRMED'
+
+    report = S.run('FULL_PF', [candidate], {pass_key: passed}, None, search, TAU, 0,
+                   science_approved=False, held=[hold])
+    assert report['stop_reason'] == 'SCALED_SHOT_GRID_COMPLETE'
+    assert report['by_configuration'][0]['unresolved_competitors'] == 0
+    report = S.run('FULL_PF', [candidate], {('fixture', (11, 11)): passed}, None, search, TAU, 0,
+                   science_approved=False, held=[dict(hold, N_X=[6], N_Y=[6])])
+    assert report['stop_reason'] == 'UNRESOLVED_SCALED_SCOPE'
+    assert report['by_configuration'][0]['unresolved_competitors'] == 1

@@ -119,7 +119,8 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     calls = []
     executor = SimpleNamespace(
         _user_stop_requested=lambda: False, state=SimpleNamespace(cv=Condition(), failure=None),
-        artifact_cache=ArtifactCache(run/"cas"), source_manifest={"commit":"fixture","files":{}}, finish=lambda: None)
+        artifact_cache=ArtifactCache(run/"cas"), source_manifest={"commit":"fixture","files":{}},
+        store=SimpleNamespace(), finish=lambda: None)
     provider = SimpleNamespace(
         select_cases=lambda plan, cases: dict(plan, cases=cases), price_models=lambda *args, **kwargs: ({}, []),
         ready_batch=lambda plan, run, methods, installed, **kwargs: dict(cases=[
@@ -786,10 +787,131 @@ def test_exhaustion_only_excludes_exact_single_host_prelaunch_exit():
              request={'preparation':{'provider':'HCHAIN_SCOPED'}},
              detail=dict(reason='ValueError: Existing adapter dry-check failed',automatic_retry=False,resource_released=True,
                          prelaunch_rejection=dict(kind='FAILED_DRY_CHECK_BEFORE_EXECUTION',job_id='j',attempt_id='attempt',request_sha256='fixed',returncode=2,signal=None)))
-    store=SimpleNamespace(idle_revision=lambda:None,resume_rows=lambda:([row],[]))
+    store=SimpleNamespace(idle_revision=lambda:None,resume_rows=lambda:([row],[]),
+        preparation_states=lambda jobs:{'j':('PREPARATION:signal',row['state'])})
     withheld={'j':{'status':'UNKNOWN'}}
     assert hchain.exhausted_preparation_counts(store,withheld,{},set(),['local'])=={'PRELAUNCH_HELD':1}
     assert hchain.exhausted_preparation_counts(store,withheld,{},set(),['local','pbs']) is None
     row['detail']['prelaunch_rejection']['attempt_id']='wrong'
     assert hchain.exhausted_preparation_counts(store,withheld,{},set(),['local']) is None
     assert row['state']=='UNKNOWN'
+
+
+@pytest.mark.parametrize('method_stop, reason', [
+    ('STEP_LIMIT', 'EXPLICIT_STEP_LIMIT'),
+    ('Q3_BUDGET_EXHAUSTED', 'Q3_BUDGET_EXHAUSTED'),
+    ('SCALED_SHOT_GRID_COMPLETE_WITH_INCONCLUSIVE', 'HCHAIN_SCOPE_COMPLETE'),
+])
+def test_hchain_terminal_records_distinguish_limited_and_complete(tmp_path, method_stop, reason):
+    method = 'FULL_PF'
+    results = {method: {'stop_reason': method_stop}}
+    hchain.finish_block(tmp_path, results, [method])
+    saved = central.load(tmp_path / 'SEARCH_TERMINATION.json')
+    assert saved == {
+        'reason': reason, 'methods': {method: method_stop},
+        'scientific_scope_complete': reason == 'HCHAIN_SCOPE_COMPLETE',
+    }
+
+
+def test_hchain_parent_reads_old_budget_limited_coverage(tmp_path):
+    plan = {'parts': [{'id': 'child', 'owner': 'pbs'}]}
+    coverage = {'child': {'termination': {
+        'reason': 'HCHAIN_SCOPE_COMPLETE', 'methods': {'FULL_PF': 'Q3_BUDGET_EXHAUSTED'},
+    }}}
+    manager = SimpleNamespace(independent_coverage=lambda: coverage)
+    hchain.finish_parent_partition(tmp_path, manager, plan, {'FULL_PF': {'stop_reason': 'WAITING_FOR_INPUTS'}})
+    assert not (tmp_path / 'SEARCH_TERMINATION.json').exists()
+    hchain.finish_parent_partition(tmp_path, manager, plan)
+    saved = central.load(tmp_path / 'SEARCH_TERMINATION.json')
+    assert saved['partitions'] == {'child': 'Q3_BUDGET_EXHAUSTED'}
+    assert saved['reason'] == 'Q3_BUDGET_EXHAUSTED'
+    assert saved['scientific_scope_complete'] is False
+
+    marker = tmp_path / 'SEARCH_TERMINATION.json'
+    marker.unlink()
+    coverage['child']['termination']['methods']['FULL_PF'] = 'UNKNOWN_RESULT'
+    hchain.finish_parent_partition(tmp_path, manager, plan)
+    assert not marker.exists()
+
+
+def test_non_pbs_round_reuses_adopted_h6_price_screen(tmp_path, monkeypatch):
+    legacy = tmp_path / 'legacy'
+    legacy.mkdir()
+    screen = dict(scope_owner='fixed', input_sha256='fixed-screen', excluded=['excluded'],
+                  skip_price_cells=['skipped'])
+    central.write(legacy / 'PURE_RTE_COST_SCREEN.json', screen)
+    full = dict(owner='fixed', scope={'system': 'H6'}, cases=[{'id': 'excluded'}, {'id': 'requested'}],
+                designs=[], pure_rte_screen_sha256='fixed-screen')
+    provider = SimpleNamespace(select_cases=lambda plan, cases: dict(plan, cases=cases))
+    monkeypatch.setattr(hchain, 'selected_plan', lambda *_: (full, full['cases']))
+    monkeypatch.setattr(hchain, 'candidate', lambda *_: {})
+    monkeypatch.setattr(hchain.scope, 'provider_root', lambda *_: tmp_path)
+    monkeypatch.setattr(hchain, 'load_provider', lambda *_: (provider, None))
+    monkeypatch.setattr(hchain.legacy_io, 'checked', lambda *_, **__: None)
+    run = tmp_path / 'run'
+    run.mkdir()
+    spec = dict(science_approved=True, methods=['FULL_PF'],
+                hchain={'legacy': {'directory': str(legacy)}, 'saved_price_screen': True},
+                executor={'distributed': {}})
+
+    class BeforeExecutorCreation(Exception):
+        pass
+
+    def make_executor(*_):
+        evidence = central.load(run / 'PURE_RTE_COST_SCREEN_INHERITED.json')
+        assert evidence['excluded'] == ['excluded']
+        assert evidence['skip_price_cells'] == ['skipped']
+        raise BeforeExecutorCreation
+
+    with pytest.raises(BeforeExecutorCreation):
+        hchain.run_round(ROOT, run, {}, spec, [], make_executor=make_executor)
+
+
+def test_accepted_prelaunch_redispatch_is_published_by_preparation_watcher(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore, digest
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    run = tmp_path / 'run'
+    store = JobStore(run / 'QUEUE.sqlite3')
+    cache = ArtifactCache(run / 'cas')
+    job, method = 'prep-fixture', 'PREPARATION:signal'
+    name = 'signals/fixture.json'
+    request = dict(request_id=job, route={'kind': 'preparation'},
+                   preparation={'provider': 'HCHAIN_SCOPED', 'outputs': [name], 'artificial': True})
+    assert store.reserve(method, job, request, 1, True)
+    original = store.claim('first', 1)[0]
+    proof = {key: original[key] for key in ('job_id', 'attempt_id', 'request_sha256')}
+    store.update('first', job, original['attempt_id'], 'UNKNOWN', dict(
+        reason='ValueError: Existing adapter dry-check failed', automatic_retry=False, resource_released=True,
+        prelaunch_rejection=dict(proof, kind='FAILED_DRY_CHECK_BEFORE_EXECUTION', returncode=2, signal=None),
+    ))
+    pending, withheld = set(), {job: {'status': 'UNKNOWN'}}
+    assert not hchain.rewatch_preparations(store, withheld, pending)
+
+    facts = {'fixture': 'second host'}
+    decision = dict(request_sha256=digest(request), eligible_host_ids=['replacement'],
+                    host_fingerprints={'replacement': digest(facts)})
+    assert store.requeue_prelaunch(job, original['attempt_id'], 'replacement', decision, facts)
+    replacement = store.claim('replacement', 1, host_fingerprints={job: facts})[0]
+    result_bytes = b'{"fixture":"accepted"}'
+    raw = tmp_path / 'signal.json'
+    raw.write_bytes(result_bytes)
+    sha = cache.put_file(raw)
+    store.complete('replacement', job, replacement['attempt_id'], digest(request), {'fixture': 'validated'})
+    outcome = run / 'jobs' / method / job / 'OUTCOME.json'
+    outcome.parent.mkdir(parents=True)
+    central.write(outcome, dict(status='PREPARATION_COMPLETE', artifacts={name: sha}))
+
+    assert hchain.exhausted_preparation_counts(store, withheld, {}, set(), ['local']) is None
+    assert hchain.rewatch_preparations(store, withheld, pending)
+    assert pending == {job} and not withheld
+    executor = SimpleNamespace(store=store, run_dir=run, artifact_cache=cache,
+                               state=SimpleNamespace(closed=False, failure=None, tasks={}),
+                               _preparation_request=lambda req: req['preparation'],
+                               adopt_preparation=store.adopt)
+    executor.preparation_result = lambda job, **kw: DistributedExecutor.preparation_result(executor, job, **kw)
+    ready = DistributedExecutor.ready_preparations(executor, pending, wait=False, stop_requested=lambda: False)
+    for item in ready:
+        assert hchain.publish_preparation(executor, item, run)['status'] == 'PREPARATION_COMPLETE'
+        pending.remove(item)
+    assert not pending and (run / name).read_bytes() == result_bytes
+    assert store.row(job)['adopted_epoch'] is not None and store.counts(method) == 1
