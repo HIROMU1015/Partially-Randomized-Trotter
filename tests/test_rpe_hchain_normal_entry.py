@@ -607,6 +607,22 @@ def test_staged_parallel_profiles_use_distinct_remote_paths_and_ephemeral_ports(
         assert central.load(target/'local0-wsl.PROFILE.json')==d['preparation_profiles']['local0-wsl']
 
 
+def test_two_molecular_worker_locks_can_coexist_without_launching_science(tmp_path):
+    from trottertracks.rpe_run_hosts import isolated_profile
+    from trottertracks.rpe_q3_worker import Worker
+    profile={'host_id':'local','root':str(ROOT),'interpreter':sys.executable,'slots':1,
+             'work_dir':str(tmp_path/'spool')}
+    a=Worker(isolated_profile(profile,'H6'),'http://127.0.0.1:1')
+    try:
+        b=Worker(isolated_profile(profile,'H8'),'http://127.0.0.1:1')
+        try:
+            assert a.work!=b.work and not a.records and not b.records
+            with pytest.raises(ValueError,match='Another polling worker'):
+                Worker(isolated_profile(profile,'H6'),'http://127.0.0.1:1')
+        finally:b.close()
+    finally:a.close()
+
+
 def test_molecule_profile_separation_preserves_shared_physical_storage_limit():
     from trottertracks.rpe_run_hosts import isolated_profile
     base={'work_dir':'/worker/spool','artifact_cache_directory':'/worker/artifacts',

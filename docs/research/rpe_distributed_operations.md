@@ -735,7 +735,7 @@ RSS上限を初期参考値とし、現行の実測と1.5倍の余裕を常に�
 - 新規H4・H-chainの通常scopeの `execution_hosts` に、設定済みの非PBS host IDを明示できる。例えば別runで `['local']` と `['local0-wsl']` を選べば、二つの独立した中央controller、キュー、所有、予算を保持しつつ併走できる。選択外のworker/relay/PBSを起動しない。H6/H8のWSL単独scopeも選択できる。各host内のCPU・RAM・容量の既存自動資源会計を維持する。
 - 専用hostを割り当てたrunと他の稼働runが同一hostを使う場合、通常Start/Resumeで既存のrun登録・受付・所有台帳を照合する。同じwork_dir、またはまだ受付中・所有中のhostが重なる場合は新規起動を保留する。別runに引き渡す際は元runの該当hostだけ通常Pauseし、未回収・未確定attemptを保持して枠が解放されたことを確認する。引渡し先のrunが使用中のhostは元runで受付再開しない。分子ごとの独立した運用であり、一台の物理hostの空きCPU/RAMを複数controllerで同時細分化する方式ではない。
 - `scripts/prepare_rpe_parallel_host_profiles.py` で未採用の非PBS候補ROUNDから分子別のspool、artifact/cache、metadata、容量sampleを分離した候補profileとremote配置先を生成できる。元profile・固定SOURCE・既存runは変更しない。同じ物理hostの既存データと新しい分子用データをまとめて同じ50 GiB制限で測る。配置・通常Preview・既存結果照合が通ってから別個にStartする。既存fixed profileを切り替えない。古いprofileへhostを返す場合も、新しい分子用領域を含めた容量の実測を確認する。
-- 常時同時運用でのStatus/Stop/Resumeには対象 `run_id` を明示する。科学条件、prior history、予算、明示STOPの照合を省略しない。
+- 既に稼働中の既定操作対象は、独立runの準備・Startで差し替えない。常時同時運用でのStatus/Stop/Resumeには対象 `run_id` を明示する。科学条件、prior history、予算、明示STOPの照合を省略しない。
 
 ### 2026-11-27: 分子間の運用改善の共有
 
