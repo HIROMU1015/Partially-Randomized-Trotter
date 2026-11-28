@@ -504,6 +504,30 @@ def test_new_local_only_scope_needs_no_pbs_gateway(tmp_path):
     assert 'pbs_offline_search' not in spec['hchain']
 
 
+def test_new_non_pbs_scope_selects_only_explicit_relay_hosts(tmp_path):
+    _, options = fixed_scope(tmp_path)
+    options['pbs_nodes'] = 0
+    round_path = tmp_path / 'template.json'
+    selected = dict(local_worker=dict(host_id='local', slots=1), execution_hosts=['local', 'local0-wsl'],
+                    relay={'workers': [{'host_id':'local0-wsl', 'transport':'ssh-wsl'},
+                                       {'host_id':'unselected-fixture', 'transport':'ssh'},
+                                       {'host_id':'disabled-fixture', 'enabled':False}]})
+    def preview(distributed):
+        central.write(round_path, dict(max_new_q3_per_method={'FULL_PF':0}, executor=dict(
+            scheduler='concurrent', distributed=distributed)))
+        return scope.resolve(dict(hchain=options, round=str(round_path)),
+                             dict(scope=dict(system='H8'), action='preview'))
+    _, spec, canonical = preview(selected)
+    assert canonical['execution_hosts'] == ['local', 'local0-wsl']
+    assert [w['host_id'] for w in spec['executor']['distributed']['relay']['workers']] == ['local0-wsl']
+    for invalid in (['local0-wsl'], ['local','disabled-fixture'], ['local','absent'], ['local','local']):
+        with pytest.raises(central.RequestError, match='Non-PBS H-chain hosts'):
+            preview(dict(selected, execution_hosts=invalid))
+    _, spec, canonical = preview({k:v for k,v in selected.items() if k != 'execution_hosts'})
+    assert canonical['execution_hosts'] == ['local']
+    assert 'relay' not in spec['executor']['distributed']
+
+
 def test_hchain_disposition_applies_shared_queue_policy(tmp_path):
     _, options = fixed_scope(tmp_path)
     round_path = tmp_path/'template.json'

@@ -43,7 +43,21 @@ def pbs_profiles(distributed, node_count):
         local = distributed.get("local_worker") or {}
         if not local.get("host_id") or local.get("slots", 0) < 1:
             raise ValueError("A local-only H-chain scope requires a local worker")
-        return [local["host_id"]]
+        # Retain the legacy local-only default. A new non-PBS template may
+        # explicitly select the local worker plus already configured relays.
+        selected = distributed.get("execution_hosts")
+        if selected is None:
+            return [local["host_id"]]
+        relay = distributed.get("relay") or {}
+        workers = relay.get("workers", [])
+        available = [local["host_id"], *(worker["host_id"] for worker in workers
+                                        if worker.get("enabled", True) is not False)]
+        if (not isinstance(selected, list) or not selected
+                or any(not isinstance(host, str) for host in selected)
+                or len(set(selected)) != len(selected) or len(set(available)) != len(available)
+                or local["host_id"] not in selected or not set(selected) <= set(available)):
+            raise ValueError("Non-PBS H-chain hosts must select the local worker and configured enabled relays")
+        return list(selected)
     pbs = distributed["pbs"]
     workers = pbs["workers"]
     hosts = [worker["host_id"] for worker in workers]
@@ -144,6 +158,15 @@ def resolve(config, requested):
         if not uses_pbs:
             settings.pop("pbs_offline_search", None)
             distributed["execution_hosts"] = host_ids
+            # The relay itself polls its configured workers even when the
+            # central queue never assigns them. Do not contact a host outside
+            # this new scope's explicit execution selection.
+            relay = distributed.get("relay")
+            if relay is not None:
+                relay["workers"] = [worker for worker in relay.get("workers", [])
+                                    if worker["host_id"] in host_ids and worker.get("enabled", True) is not False]
+                if not relay["workers"]:
+                    distributed.pop("relay")
         if uses_pbs and policy.get("pbs_preparation_resources"):
             from .rpe_pbs import apply_preparation_resources
             apply_preparation_resources(distributed, policy["pbs_preparation_resources"])

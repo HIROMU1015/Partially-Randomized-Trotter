@@ -1013,3 +1013,7 @@ H4、H6、H8などの運用機能（中央制御・最適化器の実行管理�
 - `rpe_romutail_retention.py --compact-provider-sources --run-id ... --legacy-provider-restore` は停止が確認され、所有未確定がない旧run向けの明示選択機能。新Gatewayは通常Start/Resumeの固定入力・所有照合後、preflight前に復元する。旧Gatewayの場合は先に `--restore-saved-layout --run-id ...` で復元し、従来の入口を使う。固定版自身を更新しない。既存の標準compact経路は維持する。
 - `--pack-diagnostics ARCHIVE --run-id ...` で検証済みarchiveを準備し、`--retire-diagnostics ARCHIVE --run-id ...` では全jobsがsettledで、ACCEPTEDのjob側に同一bytesがある診断transferだけを除去する。科学receipt・異なる診断は対象外。復元は上記の保存layout経路を使用する。`compress-file SOURCE ARCHIVE` / `restore-file ARCHIVE DESTINATION --sha256 ...` は旧rawのbyte一致を保つcold copy/復元であり、元のrawを削除しない。
 - これらの追加経路は隔離fixtureでの実装・検証のみ。既存稼働版、実データ、実alternate、PBS予約を変更していない。
+
+### 非PBS H-chainの明示ホスト選択
+
+- 新規H-chain通常入口で `pbs_nodes=0` のとき、round template の `executor.distributed.execution_hosts` に local worker と有効な設定済みrelayだけを明示指定できる。未指定は従来のlocalのみ。指定外・無効relayは起動設定から除き、割当だけでなく状態照会も行わない。既存固定runのROUND・所有・予算・STOPは変更しない。
