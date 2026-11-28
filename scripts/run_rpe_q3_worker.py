@@ -2,6 +2,7 @@
 """Pull independent Q3 jobs over the coordinator's loopback/SSH-forwarded API."""
 import argparse
 import json
+import os
 from pathlib import Path
 import signal
 import sys
@@ -49,7 +50,9 @@ def main():
     worker = Worker(read(args.profile), args.controller, poll_seconds=args.poll_seconds)
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, lambda *_: worker.stop.set())
-    worker.run(once=args.once, drain=args.drain)
+    owner = os.environ.get('RPE_NATIVE_CONTROLLER_PID')
+    worker.run(once=args.once, drain=args.drain,
+               controller_owner_pid=int(owner) if owner else None)
     return 0
 
 

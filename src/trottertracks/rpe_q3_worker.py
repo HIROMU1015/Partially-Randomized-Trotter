@@ -1392,12 +1392,13 @@ class Worker:
     def _readiness_delivered(self, response):
         """The next poll sends any finished proof for its current challenges."""
 
-    def run(self, *, once=False, drain=False):
+    def run(self, *, once=False, drain=False, controller_owner_pid=None):
         polled = False
         try:
             if type(self) is Worker and not once and not drain:
                 self._open_native_lanes()
-            while True:
+            # Attempt supervisors survive a controller exit and keep the spool.
+            while controller_owner_pid is None or os.getppid() == controller_owner_pid:
                 acquire = not drain and not self.stop.is_set() and not (once and polled)
                 self.tick(acquire=acquire)
                 if acquire:

@@ -551,6 +551,32 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(rows['zero']['allocations'][0]['status'],'TECHNICAL_HOLD')
         self.assertEqual(rows['independent']['minimum_status'],'GRID_MINIMUM_CONFIRMED')
 
+    def test_inconclusive_grid_points_only_block_a_possible_minimum(self):
+        policy = dict(M=[0], grid=dict(min_k=-2, max_k=-1, divisor=2), compare_paper=False)
+        for first_passes in (True, False):
+            candidate = self.candidate('one', [1, 1])
+
+            completed = {
+                ('one', (6, 6)): dict(status=O.PASS if first_passes else 'INCONCLUSIVE',
+                                      MSE_lower=0, MSE_upper=TAU if first_passes else TAU*2, calls=0, source='ARTIFICIAL'),
+                ('one', (8, 8)): dict(status='INCONCLUSIVE' if first_passes else O.PASS,
+                                      MSE_lower=0, MSE_upper=TAU*2 if first_passes else TAU, calls=0, source='ARTIFICIAL'),
+                ('one', (11, 11)): dict(status=O.FAIL, MSE_lower=2*TAU, MSE_upper=2*TAU, calls=0, source='ARTIFICIAL'),
+            }
+
+            def read_completed(proposal_for):
+                while completed:
+                    key, answer = completed.popitem()
+                    self.assertIsNotNone(proposal_for(key))
+                    yield key, answer
+
+            result = S.run('PR_PAULI', [candidate], {}, None,
+                           dict(scaled_shots=policy), TAU, None, read_completed=read_completed)
+            expected = 'SCALED_SHOT_GRID_COMPLETE' if first_passes else 'UNRESOLVED_SCALED_SCOPE'
+            self.assertEqual(result['stop_reason'], expected)
+            self.assertIsNone(result['pending_request'])
+            self.assertEqual(result['scaled_shots']['inconclusive_count'], 1)
+
     def test_no_host_does_not_consume_the_work_slice_or_repeat_a_proposal(self):
         candidates = [self.candidate('a', [1, 1]), self.candidate('b', [3, 3])]
         asked = []

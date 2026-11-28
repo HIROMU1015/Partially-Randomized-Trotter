@@ -119,7 +119,7 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     calls = []
     executor = SimpleNamespace(
         _user_stop_requested=lambda: False, state=SimpleNamespace(cv=Condition(), failure=None),
-        artifact_cache=ArtifactCache(run/"cas"), source_manifest={"commit":"fixture","files":{}}, finish=lambda: None)
+        store=SimpleNamespace(), artifact_cache=ArtifactCache(run/"cas"), source_manifest={"commit":"fixture","files":{}}, finish=lambda: None)
     provider = SimpleNamespace(
         select_cases=lambda plan, cases: dict(plan, cases=cases), price_models=lambda *args, **kwargs: ({}, []),
         ready_batch=lambda plan, run, methods, installed, **kwargs: dict(cases=[
@@ -129,6 +129,11 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     from threading import Event
     import time
     active=Event();received=[];screen_updates=[]
+    def price_screen(_provider, _selected, _run, _settings, *, full_plan):
+        assert full_plan == plan
+        return screen if screened else None
+
+    monkeypatch.setattr(hchain, 'price_screen', price_screen)
     if screened:
         executor.supports_nonblocking_prefetch=True
         def update(*_):
@@ -136,7 +141,6 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
             screen_updates.append(1)
             return set()
         screen=SimpleNamespace(update=update,state={'skip_price_cells':set()})
-        monkeypatch.setattr(hchain,'price_screen',lambda *_a,**_k:screen)
     monkeypatch.setattr(scope, "provider_root", lambda settings: ROOT)
     monkeypatch.setattr(hchain, "load_provider", lambda path: (provider, worker))
     monkeypatch.setattr(hchain, "prepared_case", lambda provider, run, plan, case, models, **kwargs: (
@@ -786,10 +790,36 @@ def test_exhaustion_only_excludes_exact_single_host_prelaunch_exit():
              request={'preparation':{'provider':'HCHAIN_SCOPED'}},
              detail=dict(reason='ValueError: Existing adapter dry-check failed',automatic_retry=False,resource_released=True,
                          prelaunch_rejection=dict(kind='FAILED_DRY_CHECK_BEFORE_EXECUTION',job_id='j',attempt_id='attempt',request_sha256='fixed',returncode=2,signal=None)))
-    store=SimpleNamespace(idle_revision=lambda:None,resume_rows=lambda:([row],[]))
+    store=SimpleNamespace(idle_revision=lambda:None,resume_rows=lambda:([row],[]),
+                          preparation_states=lambda _: {'j': ('PREPARATION:signal', row['state'])})
     withheld={'j':{'status':'UNKNOWN'}}
     assert hchain.exhausted_preparation_counts(store,withheld,{},set(),['local'])=={'PRELAUNCH_HELD':1}
     assert hchain.exhausted_preparation_counts(store,withheld,{},set(),['local','pbs']) is None
     row['detail']['prelaunch_rejection']['attempt_id']='wrong'
     assert hchain.exhausted_preparation_counts(store,withheld,{},set(),['local']) is None
     assert row['state']=='UNKNOWN'
+
+
+@pytest.mark.parametrize(('stop', 'reason'), [
+    ('STEP_LIMIT', 'EXPLICIT_STEP_LIMIT'), ('Q3_BUDGET_EXHAUSTED', 'Q3_BUDGET_EXHAUSTED'),
+])
+def test_hchain_bound_survives_block_and_legacy_parent(tmp_path, stop, reason):
+    child, parent = tmp_path/'child', tmp_path/'parent'
+    hchain.finish_block(child, {'FULL_PF': {'stop_reason': stop}}, ['FULL_PF'])
+    terminal = central.load(child/'SEARCH_TERMINATION.json')
+    assert terminal['reason'] == reason and terminal['scientific_scope_complete'] is False
+    plan = {'parts': [{'id': 'child', 'owner': 'pbs'}]}
+    legacy = dict(terminal, reason='HCHAIN_SCOPE_COMPLETE', scientific_scope_complete=True)
+    manager = SimpleNamespace(independent_coverage=lambda: {'child': {'termination': legacy}})
+    hchain.finish_parent_partition(parent, manager, plan)
+    combined = central.load(parent/'SEARCH_TERMINATION.json')
+    assert combined['reason'] == combined['partitions']['child'] == reason
+    assert combined['scientific_scope_complete'] is False
+
+
+def test_accepted_preparation_is_no_longer_exhausted():
+    states = {'j': ('PREPARATION:signal', 'ACCEPTED')}
+    store = SimpleNamespace(idle_revision=lambda: 10, preparation_states=lambda _: states)
+    withheld = {'j': {'status': 'UNKNOWN'}}
+    assert hchain.changed_preparations(store, withheld) == {'j'}
+    assert hchain.exhausted_preparation_counts(store, withheld, {}, set(), ['local']) is None

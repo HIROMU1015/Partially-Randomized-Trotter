@@ -1087,7 +1087,8 @@ class Relay:
         # stopped=True must not satisfy this new daemon's status/stop checks.
         atomic_json(self.directory/'STATUS.json', self._state_snapshot())
         try:
-            while not (self.directory/'STOP').exists():
+            owner = self.config.get('controller_owner_pid')
+            while not (self.directory/'STOP').exists() and (owner is None or os.getppid() == owner):
                 self.cycle()
                 time.sleep(self.poll_seconds)
         finally:
