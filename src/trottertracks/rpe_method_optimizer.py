@@ -616,6 +616,12 @@ def contract_digest(problem):
     return hashlib.sha256(json.dumps([problem['accuracy'], problem['target']['energy_ha'], problem['rpe']], sort_keys=True).encode()).hexdigest()[:16]
 
 
+@lru_cache(maxsize=12)
+def _inline_input_sha256(text):
+    """Memoize exact immutable JSON text, not the caller's claimed hash."""
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
 @lru_cache(maxsize=32)
 def _ten_to(digits):
     return 10 ** digits
@@ -804,8 +810,13 @@ class Executor:
                 raise ValueError('Unknown H-chain input storage')
             for item in entry.values():
                 sha = artifact_hash(item['sha256'])
-                if storage is None and hashlib.sha256(item['json'].encode('utf-8')).hexdigest() != sha:
-                    raise ValueError('Prepared H-chain input hash differs')
+                if storage is None:
+                    text=item['json']
+                    # Old inline routes repeat the same three immutable
+                    # inputs. Do not retain large legacy payloads in RAM.
+                    actual=(_inline_input_sha256(text) if len(text)<=256*1024 else
+                            hashlib.sha256(text.encode('utf-8')).hexdigest())
+                    if actual!=sha:raise ValueError('Prepared H-chain input hash differs')
                 if storage == HCHAIN_CAS_INPUTS and set(item) != {'sha256'}:
                     raise ValueError('Invalid H-chain CAS reference')
             entry = {name: {'sha256': item['sha256']} for name, item in entry.items()}

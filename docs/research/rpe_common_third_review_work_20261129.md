@@ -117,3 +117,12 @@
 - `save_record` はdedup用に既に生成したJSONをそのままjournalのrecordへ使い、候補全体の再エンコードを廃止。event schema・バイト表現・fsync・checkpoint/replay条件は従来どおり。人工828,953 byte eventで新旧出力のバイト一致を確認し、各20回×5組の中央値でJSON生成時間8.830→4.361 ms（50.6%減）。ディスク書込みや実run全体の速度向上率ではない。
 - 残る全量保存は初回・journal集約・構造変更（metadata repair）で必要なため維持。READY静的メタデータのcanonical JSON/SHA再計算は、変更検知のための追加コピー/cacheが必要になり得るので従来方針どおり残す。固定メタデータの差替え・科学的identityの検証は省略しない。
 - 人工fixtureで価格処理中の実checkpoint・同一候補の別laneからの処理要求・正常commitと復元、別候補の並列準備、古いrecordへの上書き防止、非ASCII/エスケープを含む差分journal復元を検証。`test_pr_candidate_completion.py`, `test_pr_candidate_isolation.py`, `test_pr_width_completion.py`, `test_rpe_continuous_flow.py`, `test_pr_multiwidth_launch_contracts.py`, `test_rpe_optimizer_concurrent.py`, `test_rpe_failure_continuity.py` の141件、10 subtests合格。科学計算・PBS・外部サーバー接続なし（人工loopbackのみ）。登録稼働版 `romutail-pbs-independent-f37e1ebd0963`、固定SOURCE・実データを変更していない。
+
+### T68・T30の追加効率化（台帳・固定入力・状態保存）
+
+- 基点 `36c61d7b34`。T39は既存 `optimizer_history_directory` と exact context比較が通常の異なるcheckout root間でcache hitすることを既存testで確認し、重複修正しない。exploratory context、validatorの違い、固定入力差の再照合は維持。
+- T68: `set_eligibility` は必要なstate/request/eligibility列だけを読み、canonical decisionの比較に既存の格納済み文字列を利用する。変更時も同一SQLite接続で `BEGIN IMMEDIATE` と再読取りを行い、読み取りと書込みの間に割当・取消されたjobは変更しない。requestの完全なdecode・digest照合、host fingerprint、予算、受理済み所有、旧split schema、eventの完全復元は維持。変更済み判断のevent payloadは既存のSHA索引を再利用し、同じ内容の再圧縮を省く。人工約330KB request/約250KB decisionを2種交互に40回更新×3組の中央値で7.309→4.858 ms/update（33.5%減、実機全体の速度ではない）。接続2→1、全row decode 2回→requestだけのdecode 1回。
+- T68: 旧inline H-chain入力の値そのもの（不変の文字列）でSHAの計算をprocess内memo。申告SHAを鍵にせず、内容変更・申告SHA不一致を従来どおり拒否する。256 Ki文字以下×最大12件のLRUに限定し、大きい入力とCAS参照経路は従来どおり。人工200KBの同じ3文字列を300回照合したSHA計算単体は84.948→0.343 ms（同じ文字列objectの温cache、JSON読込みや実探索時間は含まない）。validator SOURCEの変更に伴い旧validatorのvalidated history cacheは再検証が必要になり得る。既存のnamespaceを削除・移行しない。
+- T30: heartbeatが異なる場合、同じ差異を見つけるための全state比較を先に行わない。30秒間隔のtelemetry保存、その他の実状態の即時保存、従来のcompact profile/state journal・旧形式の読取りは維持する。全体dirty管理の追加は行わない。人工fixtureでheartbeat後の比較省略、profile変更の即時保存、30秒経過後のheartbeat保存を確認。
+- 人工回帰（Q3 store、H-chain Q3 route、history、optimizer concurrent、continuous flow、preparation completion bridge/transport、H-chain leaf reuse/normal entry、failure continuity）257件・13 subtests合格。科学計算・PBS・外部サーバー接続なし。登録稼働版 `romutail-pbs-independent-f37e1ebd0963`、固定SOURCE・実データは未変更。別作業のホスト限定保守更新 `75a4a5d97d` との変更ファイル重複なし。
+- 追加のPBS人工管理/managed gateway/pilot回帰113件・3 subtests合格。実scheduler・SSH・科学workerは使用していない。

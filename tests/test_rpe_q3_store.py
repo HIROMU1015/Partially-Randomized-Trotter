@@ -270,8 +270,12 @@ def test_eligibility_event_payload_is_lossless_and_deduplicated(tmp_path):
     first=dict(request_sha256=digest(request),eligible_host_ids=['a'],host_fingerprints={'a':digest(facts)})
     changed=dict(first, observation='a'*20000)
     assert store.reserve('METHOD','real',request,1,True,eligibility=first)
-    for decision in (changed,first,changed):
-        assert store.set_eligibility('real',decision)
+    from unittest.mock import patch
+    from trottertracks import rpe_q3_store as S
+    with patch.object(S.zlib,'compress',wraps=S.zlib.compress) as compress:
+        for decision in (changed,first,changed):
+            assert store.set_eligibility('real',decision)
+        assert compress.call_count==2
     with sqlite3.connect(store.path) as db:
         assert db.execute('SELECT count(*) FROM eligibility_event_payloads').fetchone()[0]==2
         assert db.execute('SELECT max(length(compressed)) FROM eligibility_event_payloads').fetchone()[0]<1000
@@ -326,3 +330,44 @@ def test_local_result_verified_inode_skips_rehash_and_detects_replacement(tmp_pa
     other=tmp_path/'second';other.mkdir()
     with pytest.raises(ValueError,match='Changed local result'):
         Q.install_local_result(other,files,manifest,identities=identities)
+
+
+def test_eligibility_refresh_uses_one_connection_and_only_request_decode(tmp_path):
+    from unittest.mock import patch
+    from trottertracks import rpe_q3_store as S
+    store=S.JobStore(tmp_path/'queue.sqlite3')
+    request={'route':{'kind':'synthetic'},'input':'x'*10000}
+    decision={'request_sha256':S.digest(request),'eligible_host_ids':['a'],'host_fingerprints':{'a':'fixed'}}
+    assert store.reserve('METHOD','job',request,1,True,eligibility=decision)
+    for updated in (decision,dict(decision,observation='x'*10000)):
+        with patch.object(store,'_connection',wraps=store._connection) as connection, \
+             patch.object(S.json,'loads',wraps=S.json.loads) as decode:
+            assert store.set_eligibility('job',updated)
+            assert connection.call_count==1
+            assert decode.call_count==1
+    assert store.row('job')['eligibility']==updated
+    assert [e['event'] for e in store.events()]==['RESERVE','HOST_ELIGIBILITY_UPDATED']
+
+
+def test_eligibility_write_rechecks_assignment_on_same_connection(tmp_path):
+    from contextlib import contextmanager
+    store=JobStore(tmp_path/'queue.sqlite3');other=JobStore(store.path)
+    request={'route':{'kind':'synthetic'}};facts={'runtime':'fixed'}
+    decision={'request_sha256':digest(request),'eligible_host_ids':['a'],'host_fingerprints':{'a':digest(facts)}}
+    assert store.reserve('METHOD','job',request,1,True,eligibility=decision)
+    connect=store._connection;claimed=[]
+    @contextmanager
+    def interleave(**kwargs):
+        with connect(**kwargs) as db:
+            def trace(sql):
+                if sql=='BEGIN IMMEDIATE':
+                    claimed.extend(other.claim('a',1,host_fingerprints={'job':facts}))
+            db.set_trace_callback(trace)
+            yield db
+    store._connection=interleave
+    assert not store.set_eligibility('job',dict(decision,eligible_host_ids=[]))
+    store._connection=connect
+    assert len(claimed)==1
+    row=store.row('job')
+    assert row['state']=='ASSIGNED' and row['attempt_id']==claimed[0]['attempt_id']
+    assert row['eligibility']==decision

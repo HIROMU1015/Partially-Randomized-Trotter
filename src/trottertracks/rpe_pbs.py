@@ -1116,12 +1116,16 @@ class PbsManager:
     def save(self):
         previous=getattr(self,'_last_saved_state',None)
         present=self.path.is_file()
-        if present and previous==self.state:return
         now=time.monotonic()
-        if (present and previous is not None
-                and now-getattr(self,'_last_state_save_monotonic',0)<30.0
-                and self._state_without_heartbeat(previous)==self._state_without_heartbeat(self.state)):
-            return
+        if present and previous is not None:
+            # A changed heartbeat already proves the full state is different.
+            # Avoid traversing large, repeated allocation profiles just to
+            # discover that same telemetry difference a second time.
+            if previous.get('heartbeat')==self.state.get('heartbeat') and previous==self.state:
+                return
+            if (now-getattr(self,'_last_state_save_monotonic',0)<30.0
+                    and self._state_without_heartbeat(previous)==self._state_without_heartbeat(self.state)):
+                return
         if getattr(self,'settings',{}).get('state_delta_journal') is True:
             from .rpe_pbs_state import StateJournal
             if not hasattr(self,'_state_journal'):

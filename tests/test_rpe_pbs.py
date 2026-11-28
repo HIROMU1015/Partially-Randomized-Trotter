@@ -1773,3 +1773,29 @@ def test_new_state_interns_repeated_preparation_profiles_and_restores_allocation
     assert restored==manager.state
     restored['allocations']['0']['spec']['profile']['preparation_profiles']['signal']['source']='changed'
     assert restored['allocations']['1']['spec']['profile']['preparation_profiles']==profile
+
+
+def test_pbs_changed_heartbeat_skips_redundant_exact_state_comparison(tmp_path):
+    class CountedState(dict):
+        comparisons=0
+        def __eq__(self, other):
+            self.comparisons+=1
+            return super().__eq__(other)
+    manager=object.__new__(P.PbsManager);manager.path=tmp_path/'STATE.json'
+    manager.state={'allocations':{'token':{'status':'R','spec':{'profile':{'preparation_profiles':{'x':[1,2,3]}}}}},'heartbeat':1}
+    manager.save()
+    previous=CountedState(manager._last_saved_state);manager._last_saved_state=previous
+    with patch.object(P,'atomic',wraps=P.atomic) as save:
+        manager.state['heartbeat']=2
+        manager.save()
+        assert previous.comparisons==0 and save.call_count==0
+        manager.state['allocations']['token']['spec']['profile']['preparation_profiles']['x'].append(4)
+        manager.save()
+        assert save.call_count==1
+        manager.state['heartbeat']=3
+        manager._last_state_save_monotonic-=31
+        manager.save()
+        assert save.call_count==2
+        manager.save()
+        assert save.call_count==2
+        assert P.read(manager.path)['heartbeat']==3

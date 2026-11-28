@@ -563,26 +563,40 @@ class JobStore:
 
     def set_eligibility(self, job_id, eligibility):
         """Refresh only an unassigned decision; never reassign a prior attempt."""
-        encoded=canonical(eligibility)
+        persistent,transient=self._eligibility_parts(eligibility)
+        encoded=canonical(eligibility) if self.split_eligibility else persistent
+        columns='state,request,eligibility'
+        if self.split_eligibility:columns+=',eligibility_ephemeral'
+        query=f'SELECT {columns} FROM {self._read_jobs} WHERE job_id=?'
+        def same(raw):
+            return (raw['eligibility']==persistent and
+                    (not self.split_eligibility or raw['eligibility_ephemeral']==transient))
         with self._connection() as db:
-            old=self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?',(job_id,)).fetchone())
-            if old is None or old['state']!='QUEUED':return False
-            if canonical(old['eligibility'])==encoded:return self.eligible(old['request'],eligibility)
-        with self._connection(write=True) as db:
-            raw=db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?',(job_id,)).fetchone()
-            old=self._decoded(raw)
-            if old is None or old['state']!='QUEUED':return False
-            available=self.eligible(old['request'],eligibility);state='QUEUED' if available else 'CANCELLED'
-            if canonical(old['eligibility'])!=encoded or old['state']!=state:
-                persistent,transient=self._eligibility_parts(eligibility)
-                if raw['eligibility']!=persistent or old['state']!=state:
-                    db.execute('UPDATE jobs SET eligibility=?,state=?,updated_epoch=? WHERE job_id=?',(persistent,state,time.time(),job_id))
-                if self.split_eligibility and raw['eligibility_ephemeral']!=transient:
-                    self._write_eligibility_ephemeral(db,job_id,transient)
-                data=encoded.encode();key=hashlib.sha256(data).hexdigest()
-                db.execute('INSERT OR IGNORE INTO eligibility_event_payloads VALUES (?,?)',(key,zlib.compress(data,level=1)))
-                self._event(db,job_id,'HOST_ELIGIBILITY_UPDATED' if available else 'HOST_ELIGIBILITY_HOLD',dict(eligibility_sha256=key))
-            return available
+            raw=db.execute(query,(job_id,)).fetchone()
+            if raw is None or raw['state']!='QUEUED':return False
+            # The stored decision is canonical JSON. No full row decode or
+            # write transaction is needed for the usual unchanged decision.
+            if same(raw):return self.eligible(json.loads(raw['request']),eligibility)
+            # Upgrade on the same connection, then re-read under the write
+            # lock: another process may have claimed/cancelled the job.
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                raw=db.execute(query,(job_id,)).fetchone()
+                if raw is None or raw['state']!='QUEUED':return False
+                available=self.eligible(json.loads(raw['request']),eligibility)
+                state='QUEUED' if available else 'CANCELLED'
+                if not same(raw) or raw['state']!=state:
+                    if raw['eligibility']!=persistent or raw['state']!=state:
+                        db.execute('UPDATE jobs SET eligibility=?,state=?,updated_epoch=? WHERE job_id=?',(persistent,state,time.time(),job_id))
+                    if self.split_eligibility and raw['eligibility_ephemeral']!=transient:
+                        self._write_eligibility_ephemeral(db,job_id,transient)
+                    data=encoded.encode();key=hashlib.sha256(data).hexdigest()
+                    # Repeated host decisions already have a lossless event
+                    # payload; do not compress the same bytes again.
+                    if not db.execute('SELECT 1 FROM eligibility_event_payloads WHERE sha256=?',(key,)).fetchone():
+                        db.execute('INSERT INTO eligibility_event_payloads VALUES (?,?)',(key,zlib.compress(data,level=1)))
+                    self._event(db,job_id,'HOST_ELIGIBILITY_UPDATED' if available else 'HOST_ELIGIBILITY_HOLD',dict(eligibility_sha256=key))
+                return available
 
     def cancel(self, method, job_id):
         with self._connection(write=True) as db:

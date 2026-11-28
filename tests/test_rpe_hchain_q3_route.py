@@ -207,3 +207,30 @@ def test_worker_acquires_cas_once_before_durable_attempt(tmp_path, monkeypatch, 
     assert json.loads((attempt/"ORIGINAL_REQUEST.json").read_text())==request
     daemon._acquire(assignment)
     assert len(calls)==3
+
+
+def test_prior_route_inline_hash_cache_is_exact_and_bounded(tmp_path):
+    from copy import deepcopy
+    route=prepared(tmp_path,'candidate')
+    ex=optimizer.Executor.__new__(optimizer.Executor)
+    cache=optimizer._inline_input_sha256
+    cache.cache_clear()
+    try:
+        expected=ex.prior_route_fields(route,'candidate')
+        assert cache.cache_info().misses==3
+        assert ex.prior_route_fields(deepcopy(route),'candidate')==expected
+        assert cache.cache_info().hits==3
+        changed=deepcopy(route);entry=changed['configurations']['candidate']['signal_packet']
+        entry['json']+=' '
+        with pytest.raises(ValueError,match='input hash differs'):
+            ex.prior_route_fields(changed,'candidate')
+        entry['json']+=' '*(256*1024)
+        entry['sha256']=hashlib.sha256(entry['json'].encode()).hexdigest()
+        before=cache.cache_info()
+        ex.prior_route_fields(changed,'candidate')
+        assert cache.cache_info().misses==before.misses
+        assert cache.cache_info().currsize<=12
+        entry['sha256']='0'*64
+        with pytest.raises(ValueError,match='input hash differs'):
+            ex.prior_route_fields(changed,'candidate')
+    finally:cache.cache_clear()
