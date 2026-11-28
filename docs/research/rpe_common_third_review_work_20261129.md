@@ -133,3 +133,64 @@
 - 人工旧spool 1,500件（assignmentに4 KiBの人工payload、すべてTRANSFERRED）で、5回のduplicate ACKの中央値は45.199→2.856 ms（93.7%減）。人工50件で全履歴glob、他assignment、終端indexにアクセスしないこと、初回ACKと重複ACK、owner不一致拒否を確認。実ネットワークの時間を含まない。旧spoolのmetadata-only status自体は互換性のため従来のidentity確認を残す。
 - T69: bundle recipeのlockを使用中・待機中だけ保持し、出来上がったbundleのprocess内cache hit時はlockの取得・生成を不要とした。同一recipeを2threadが並行要求してもpack生成は1回、完了後のrecipe lockは0件。CAS欠損後の再生成・永続index・固定Git locator照合は既存の経路を維持する。`cold_class_drain_seconds` と `q3_resource_compatible_sources` は資源判定で実際に使われ既定も文書化済みなので撤去しない。複数runのCAS共有・旧固定形式の互換性を損なう一律のcache削除はしない。
 - 人工回帰8ファイル（Q3 worker/relay、preparation completion bridge/transport/workload、H-chain Q3/preparation route、continuous flow）最終219件・17 subtests合格。初回は人工relay CLI stop試験の一時directory削除時にENOTEMPTYが1件発生（本体のassertionは成功）、単独再試験および全回帰再実行で解消。既存実装に変更を加える必要はないと判断した。科学計算・実PBS・外部サーバー接続なし。登録稼働版 `romutail-pbs-independent-f37e1ebd0963`、固定SOURCE・実データは未変更。
+
+## 第3回レビューの残件再整理（2026-11-29 JST、追加実装の終了判定）
+
+対象はこのチャットへ明示添付された第3回報告（2026-11-29 00:48 JST、レビュー基点 `158eb1647b`）のX2〜X9。第4回報告は今回の作業対象としない。ローカル共通版 `35f1a916e2`、最後に取得されているorigin ref `75a4a5d97d` を確認。ネットワーク照会はしない。以下は既存の実装・人工検証記録と選択した現行コードの再確認による**次の対応方針**で、すべての実機検収の完了を示すものではない。登録稼働版 `romutail-pbs-independent-f37e1ebd0963` は別であり、変更していない。
+
+### 第3回の新規58指摘（T01–23、T30–54、T60–69）
+
+| 主な残作業・終了判断 | 件数 | ID（先頭のTを省略せず列挙） | 根拠・条件 |
+|---|---:|---|---|
+| 追加実装終了でよい | 26 | T06,T08,T13,T14,T15,T18,T19,T22,T31,T32,T33,T34,T35,T40,T41,T45,T46,T49,T50,T60,T61,T62,T64,T65,T68,T69 | 各節の修正・人工回帰を根拠とする。旧経路の必要な互換動作を残し、全量dirty管理、追加cache、設定名のための管理層は作らない。実機効果は未測定。 |
+| PBS実機確認が主な残作業 | 13 | T01,T04,T11,T12,T17,T21,T23,T30,T38,T43,T44,T48,T67 | 既存コード・人工検証を維持。例：T01は親の終端理由集計を実装済み。T67の旧固定経路の撤去は相互運用検収後のみ。AVX等の来歴はT21の実機確認を待つ。 |
+| 停止run・実データ・配置の判断待ち | 11 | T02,T05,T07,T16,T37,T39,T51,T52,T53,T54,T63 | T02/T07は共有版に修正あり、稼働固定版の更新は未実施。T05/T63の最小object stagingは人工検証済み、実移行は別。T37/T52の既存timer・drop-inも未変更。T39のexact root横断cache hitは解消済み、旧namespace実削除は容量逼迫時のみ検討。 |
+| 固定provider・将来の条件変更時のみ検討 | 4 | T09,T10,T20,T47 | hold・startupの人工経路は対応済み。実固定provider・新systemの計算は別許可が必要。T47のprobe削減は済み、gzip→XZ・初回CAS転送の追加方式は現時点で見送り。 |
+| 残る具体的な検証・実装課題 | 4 | T03,T36,T42,T66 | 下記。T36/T66は同じPBS子への引継ぎ課題なので2件で1作業。 |
+| 合計 | 58 | | 欠番T24–29、T55–59を数えない。 |
+
+具体的な残り：
+
+- **T03（優先度High、PBS復帰前）**：`rpe_pbs.PbsManager._independent_demand` は現在も `termination` のない区分をすべて `pending` として数える。`exhausted_preparation_counts`、組立HOLD、予算不足、handoff終端に関する既存修正は維持。待機区分が本当に追加資源を必要としないことを既存の準備revision・所有・coverageで確認できる場面だけ予約需要から除外する余地がある。UNKNOWNを完了に読み替えることや新規の自動再投入は不可。現在PBSへの接続禁止、実機変更なし。次のPBS利用前に人工graphから需要停止まで確認する価値がある。
+- **T36/T66（PBS復帰前）**：旧probe互換、退避診断の補完、batch来歴記録などは対応済み。PBS子の `prior_run_dirs` と新旧handoffを通した原本の再利用は残る。PBS子に固有でない葉の再計算削減は重要だが、未固定kernelのrawを流用しない。旧batch再利用の削除を先に行わない。
+- **T42（ローカル検証可能）**：既存の非同期replay、明示STEP_LIMIT/予算終端の回収待ちは維持。別方式が継続sliceを持つときにreplayを待って全方式が停止しない、という組合せの通し試験が残る。既存 `test_nonblocking_replay_keeps_pending_exact_owner_and_late_parent_hold` 等を活用し、実不具合がある場合だけ修正を追加する。
+
+### 再評価された前回57指摘（N01–43、S01–14）
+
+| 次の対応方針 | 件数 | ID |
+|---|---:|---|
+| 既存修正を採用し追加実装は終了 | 26 | N03,N04,N05,N06,N07,N08,N09,N10,N11,N12,N18,N19,N20,N22,N23,N24,N25,N26,N28,N29,N36,N37,N38,N39,N40,N41 |
+| PBS実機を待つ | 8 | N13,N15,N16,N21,N31,N32,N33,N34 |
+| 固定provider・将来の条件変更時に確認 | 4 | N01,N14,N30,N35 |
+| 残る改善・検証候補 | 4 | N02（T01/T03）、N17、N27（T42）、N43 |
+| 保存データの総括 | 1 | N42（S01–14参照） |
+| 新規経路の修正・不要writer撤去を採用 | 7 | S03,S04,S06,S07,S09,S13,S14 |
+| 実保存データ・配置での判断待ち | 5 | S01,S08,S10,S11,S12 |
+| PBS互換検収待ち | 1 | S02 |
+| 容量の再測定で必要性を判断 | 1 | S05 |
+| 合計 | 57 | |
+
+N17については `run_rpe_schedule_search.py` の `recovery_revision` が通常の待機では `RESERVE`,`HOST_ELIGIBILITY_UPDATED` とhost offerを含める。exact replayの単独所有待ちに限った `owner_only` 判定は既存。通常の所有待ちでも無関係イベントによる全体再計画が生じるか人工fixtureで調べる価値がある。ただし価格・入力・host適格性待ちの回復シグナルを一律に除去しない。N03の固定locator cacheは満杯になると新規登録しないが、容量を増やす・LRUにすることが常に有利とは限らず、現在の上限を保持し実利用で再測定する。N43は修正別の現実的なfixtureを多数追加済み。第三回の旧失敗19件は元報告にもファイル名一覧がなく、根拠なくtestを削除しない。必要な人工testについてのみ、最新コードでの実失敗を特定する。全133ファイルの再実行や全失敗解消とは主張しない。
+
+### 参考DM指摘（DM-25は欠番、39件）
+
+DMは第3回X2.3の参考再評価で、58件・57件の計数に加えない。個々の再検収ではなく、既存対応との対応関係と今後の実用性によってまとめる。
+
+| 判断 | ID |
+|---|---|
+| 既存の容量・I/O修正を利用し、残りは測定依存 | DM-07,09,12,13,14,15,16,18,19,22,24,26,27,28,29,30,33,35,36,37 |
+| 停止run・実ストレージ・稼働版の問題、実適用を伴う | DM-01,02,03,04,05,08,10,21,31 |
+| PBS実機と旧固定経路が関係する | DM-06,32,39,40 |
+| 回帰の現実性に関する確認 | DM-11（N43） |
+| 具体的な残余のローカル効率化候補 | DM-17,20,23 |
+| 研究方針・固定providerの変更を伴うため保留 | DM-34,38 |
+
+特にDM-20は前回未再評価だったが現行コードで `queue_wait_signature` は揺らぐCPU・容量計測値を除外済み。一方 `compact_queue_reasons` は全jobの待機理由が反転した場合、現在も全件を保存する。人工10,000件の20文字job IDで、同じ理由から別の共通理由へ一斉変更すると1行570,013 byte、同じ理由のままなら99 byteだった（compact JSON、理由部分のみ）。H-chain規模ではまだ有用な容量削減候補であり、**最優先のローカル追加実装候補**。診断の旧readerと正確な理由mapの復元を保つ簡単な共通理由表現を検討する。DM-23も60秒ごとの失敗時刻変更により `save_preparation_readiness` がrequest/decision全体を再書込みする経路が残る。旧 `PREPARATION_PENDING.json` の上書きを保持するためNULLは削除マーカーとして必要な場合があり、一律削除はしない。失敗の内容が同じときだけ時刻をprocess内で更新する等の小さい変更を優先。DM-17は新規REQUESTの絞込みが既に入っているため実容量の再測定なしに多段参照を増やさない。DM-34の区分軸やDM-38の価格イベント原本は研究条件・来歴の判断が必要なので無断変更しない。DM-32のpipeline/native統合はPBS未検収の状態では変更リスクが効果を上回る。
+
+### 優先順位・今回の確認
+
+1. ローカルで価値が高いのはDM-20の診断ログの共通理由圧縮。次いでN17/T42の待機・非同期replayの人工通し確認、DM-23の失敗状態書込み節約。これらを新たな実装対象にするか利用者へ提案する。
+2. PBSが使えるようになってからT03とT36/T66、それに実機検収待ち項目を同じ実運用条件で確認する。次回停止時のT02/T07/T37/T52等の実データ・固定配置変更は別の明示指示を待つ。
+3. それ以外の小さな机上の最適化を継続する必要はなく、ここで第3回レビューの追加実装の一巡を終了と判断する。
+
+重点人工再確認：`tests/test_rpe_hchain_normal_entry.py tests/test_rpe_pbs_offline.py tests/test_rpe_hchain_preparation_route.py tests/test_rpe_saved_data_migration.py tests/test_rpe_failure_continuity.py` に `-k 'exhaust or parent_partition or hchain_parent or positive_preparation_budget or prelaunch or input_wait or startup or stage_object_store or object_only_view or legacy_source_and_diagnostic or stopped_layout or exact_replay or local_handoff_completion or old_gateway_explicit_restore'` を指定、**29 passed、125 deselected**。実PBS・外部接続・科学計算・実データ変更なし。今回の判断は調査と記録のみで、コードは変更していない。
