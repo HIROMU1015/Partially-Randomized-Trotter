@@ -849,6 +849,8 @@ class Executor:
                     continue
                 if marker == 'OUTCOME.json' and self.same_route(job, proposal['configuration_id']):
                     return job
+                if marker == 'LAUNCH.json' and self.accepted_summary(job,proposal) is not None:
+                    return job
                 if fallback is None:
                     fallback = job
         return fallback
@@ -891,7 +893,26 @@ class Executor:
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
             return False
 
+    def accepted_summary(self, job, proposal, *, request=None):
+        if (job/'OUTCOME.json').exists() or not (job/'REQUEST.json').is_file():return None
+        if any((Path(hold['parent_directory'])/'jobs'/hold['method']/hold['job_id']).resolve()==job.resolve()
+               for hold in getattr(self,'prior_q3_holds',())):return None
+        from .rpe_accepted_history import accepted_summary
+        try:
+            if request is None:request=load_json(job/'REQUEST.json')
+            if (request.get('configuration_id')!=proposal['configuration_id'] or
+                    interleave(request['N_X'],request['N_Y'])!=tuple(proposal['vector']) or
+                    self.job_dir(proposal).name!=job.name):return None
+            result=accepted_summary(job,request=request,root=self.root)
+            if result is not None and self.prior_same_route(job,proposal['configuration_id'],request=request):
+                return result
+        except (OSError,ValueError,KeyError,TypeError):pass
+        return None
+
     def ingest_prior(self, job, proposal):
+        if not (job/'OUTCOME.json').exists():
+            summary=self.accepted_summary(job,proposal)
+            if summary is not None:return summary
         result=self.ingest(job, proposal, calls=0)
         if (result.get('status')=='UNKNOWN' and self.prior_terminal_unknown(job,load_json(job/'REQUEST.json'))):
             return dict(result,status='TECHNICAL_HOLD',failure_scope='CONFIGURATION',
@@ -930,8 +951,8 @@ class Executor:
         held_jobs = {(Path(item['parent_directory'])/'jobs'/item['method']/item['job_id']).resolve()
                      for item in getattr(self,'prior_q3_holds', ())}
         for base in self.prior_run_dirs:
-            for job in sorted((base / 'jobs' / self.method).glob('*/OUTCOME.json')):
-                job = job.parent
+            directory=base/'jobs'/self.method
+            for job in sorted({p.parent for marker in ('*/OUTCOME.json','*/LAUNCH.json') for p in directory.glob(marker)}):
                 if held_jobs and job.resolve() in held_jobs:
                     refused.append(dict(job=str(job), reason='PRIOR_Q3_PERSISTENCE_HOLD'))
                     continue
@@ -956,12 +977,15 @@ class Executor:
                 proposal = dict(configuration_id=c['configuration_id'], vector=interleave(q['N_X'], q['N_Y']))
                 if self.job_dir(proposal).name != job.name or not self.prior_same_route(job, c['configuration_id'], request=q):
                     refused.append(dict(job=str(job), reason='DIFFERENT_JOB_KEY_OR_ROUTE'));continue
-                r = self.ingest_prior(job, proposal)
+                if (job/'OUTCOME.json').exists(): r=self.ingest_prior(job,proposal)
+                else:
+                    r=self.accepted_summary(job,proposal,request=q)
+                    if r is None:continue
                 if r['status'] not in (PASS, FAIL, 'INCONCLUSIVE'):
                     refused.append(dict(job=str(job), reason='PRIOR_Q3_PERSISTENCE_HOLD'
                                         if r.get('failure_kind')=='PRIOR_RUN_UNKNOWN'
                                         else r['status'] + ':' + str(r.get('reason'))));continue
-                known[(c['configuration_id'], proposal['vector'])] = dict(r, source='PRIOR_ROUND_JOB',
+                known[(c['configuration_id'], proposal['vector'])] = dict(r, source=r['source'] if r.get('source')=='ACCEPTED_CENTRAL_SUMMARY' else 'PRIOR_ROUND_JOB',
                     cost=None if c['prices'] is None else cost(proposal['vector'], c['prices']))
         return known, refused
 
@@ -1026,6 +1050,7 @@ class Executor:
             self.events[job].wait()
         if (job / 'OUTCOME.json').exists():
             return self.ingest(job, proposal, calls=self.take_count(job))
+        if (summary:=self.accepted_summary(job,proposal)) is not None:return summary
         if not (job / 'LAUNCH.json').exists():
             prior = self.prior_job(proposal)
             if prior is not None:
@@ -1034,6 +1059,7 @@ class Executor:
                                 reason='PRIOR_OWNER_ROUTE_OR_SOURCE_UNRESOLVED_REVIEW_REQUIRED')
                 if (prior / 'OUTCOME.json').exists():
                     return dict(self.ingest_prior(prior, proposal), source='PRIOR_ROUND_JOB')
+                if (summary:=self.accepted_summary(prior,proposal)) is not None:return summary
                 if self.prior_terminal_unknown(prior,load_json(prior/'REQUEST.json')):
                     return dict(status='TECHNICAL_HOLD',job=str(prior),calls=0,source='PRIOR_ROUND_JOB',
                                 failure_scope='CONFIGURATION',failure_kind='PRIOR_RUN_UNKNOWN',reason='PRIOR_RUN_UNKNOWN')

@@ -751,7 +751,7 @@ class JobStore:
             self._event(db,job_id,'REUSE_PARTITION_PREPARATION',origin)
             return True
 
-    def adopt(self, job_id):
+    def adopt(self, job_id, *, summary=None):
         with self._connection(write=True) as db:
             old = db.execute('SELECT state,adopted_epoch FROM jobs WHERE job_id=?', (job_id,)).fetchone()
             if old is None or old['state'] != 'ACCEPTED':
@@ -759,5 +759,5 @@ class JobStore:
             if old['adopted_epoch'] is not None:
                 return False
             db.execute('UPDATE jobs SET adopted_epoch=? WHERE job_id=?', (time.time(), job_id))
-            self._event(db, job_id, 'ADOPT')
+            self._event(db, job_id, 'ADOPT', {'accepted_summary':summary} if summary is not None else None)
             return True

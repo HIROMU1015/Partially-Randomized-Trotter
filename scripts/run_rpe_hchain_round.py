@@ -66,6 +66,7 @@ def preflight_context(problem, spec, *, run=None):
                          or (distributed.get("relay") or {}).get("workers")
                          or spec["hchain"].get("pbs_offline_search", {}).get("mode") != "independent"):
         raise ValueError("Metadata-only preflight requires a PBS-only independent scope")
+    legacy_io.verify_summary_predecessors(spec['hchain'], cases)
     legacy = legacy_io.checked(spec["hchain"], plan, verify_files=True, metadata_only=metadata_only,
                                cache_path=Path(run)/"LEGACY_HASH_CACHE.json" if run is not None else None)
     if legacy is not None:
@@ -676,6 +677,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     expected, results, withheld = {}, {}, {}
     selected = set(rows)
     inherited = {}
+    legacy_io.verify_summary_predecessors(settings, cases)
     legacy = legacy_io.checked(settings, full_plan, verify_files=True,
                                receipt_plan=plan if "case_ids" in settings else None,
                                cache_path=run/"LEGACY_HASH_CACHE.json")
@@ -686,12 +688,28 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             holds = [r for r in history["holds"] if r["configuration_id"] in selected]
             spent = dict(Counter(rows[r["configuration_id"]]["method"] for r in (*records, *holds)))
             legacy = directory, dict(history, records=records, holds=holds, spent=spent)
-        legacy_io.restore_receipts(run, legacy, plan=plan if "case_ids" in settings else None)
+        legacy_io.restore_receipts(run, legacy, plan=plan if "case_ids" in settings else None,
+                                   available_only=legacy_io.summary_continuation(settings))
         legacy_io.install(plan, legacy, rows, routes, expected)
         history = legacy[1]
         inherited = dict(source_job=history["source_job"], spent=history["spent"],
                          recovered=len(history["records"]), held=len(history["holds"]))
-        extra = [*extra, *(record for record in history["records"] if record["configuration_id"] in selected)]
+        if legacy_io.summary_continuation(settings):
+            # Only adopt summary values for candidates whose exact prepared
+            # packets can be installed. Other previously tried allocations
+            # remain holds, while independent allocations can continue.
+            unavailable = [record for record in history['records'] if record['configuration_id'] in selected
+                           and record['configuration_id'] not in history['cases']]
+            additional_holds = [dict(configuration_id=r['configuration_id'],N_X=r['N_X'],N_Y=r['N_Y'],
+                method=rows[r['configuration_id']]['method'], job_id=Path(r.get('job') or 'accepted-summary').name,
+                parent_directory=str(legacy[0]),reason='ACCEPTED_SUMMARY_INPUTS_UNAVAILABLE') for r in unavailable]
+            extra = [*extra, *(dict(record, source='ACCEPTED_CENTRAL_SUMMARY') for record in history['records']
+                               if record['configuration_id'] in selected and record['configuration_id'] in history['cases'])]
+            inherited.update(accepted_summary_continuation=True,summary_inputs_unavailable=len(unavailable),
+                             recovered=inherited['recovered']-len(unavailable))
+            legacy = legacy[0], dict(history, holds=[*history['holds'],*additional_holds])
+        else:
+            extra = [*extra, *(record for record in history["records"] if record["configuration_id"] in selected)]
         spec = dict(spec, max_new_q3_per_method=legacy_io.remaining(spec["max_new_q3_per_method"], history))
     distributed = spec["executor"]["distributed"]
     if partition is not None:
@@ -737,12 +755,20 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     try:
         budgets = distributed["preparation"]["budgets"]
         graph_path = run / "distributed" / "PREPARATION_GRAPH.json"
+        preparation_plan = plan
+        if legacy_io.summary_continuation(settings) and not graph_path.exists():
+            # Prepared candidate packets already carry their fixed prices and
+            # signals. Only the leaf closure needed by remaining candidates is
+            # demanded again; shared leaves for those candidates are retained.
+            preparation_plan = provider.select_cases(plan,[case for case in plan['cases']
+                                                          if not rows[case['id']]['ready']])
         if not graph_path.exists() and settings.get("reuse_preparation_leaves") is True:
             from rpe_hchain_preparation_reuse import reuse_prior_leaves
-            reuse_prior_leaves(executor,plan,settings,budgets,run)
+            reuse_prior_leaves(executor,preparation_plan,settings,budgets,run)
         from trottertracks.rpe_preparation_queue import load_preparation_graph
         graph = (load_preparation_graph(graph_path) if graph_path.exists()
-                 else task_graph(executor, plan, run, worker, settings, budgets))
+                 else task_graph(executor, preparation_plan, run, worker, settings, budgets)
+                 if preparation_plan["cases"] else dict(tasks=[]))
         # Preserve the frozen graph and its budget. The old H8 worker's
         # nearest-ready-candidate priority is an execution order only.
         small_price_size = settings.get("small_price_priority_size", 64)

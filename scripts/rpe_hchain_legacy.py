@@ -12,10 +12,54 @@ from rpe_hchain_q3 import METHOD_LABELS, prepared_route, request_inputs
 from trottertracks import rpe_method_optimizer as optimizer
 
 
+def summary_continuation(settings):
+    """New explicitly selected continuation; old PBS metadata-only stays fixed."""
+    return (settings.get('legacy') or {}).get('reuse_accepted_summary') is True
+
+
+def verify_summary_predecessors(settings, cases):
+    """Ownership, not raw scientific evidence, remains a continuation condition.
+
+    Independent packages can own future candidates after the central driver
+    exits. Use only the existing local session/harvest/partition records.
+    """
+    if not summary_continuation(settings): return
+    from trottertracks.rpe_pbs_state import read_pbs_state
+    selected = {case['id'] for case in cases}
+    for location in settings['legacy'].get('predecessor_run_dirs', []):
+        parent = Path(location).resolve()
+        partition = json.loads((parent/'PBS_PARTITION_STATUS.json').read_bytes())
+        relevant = {p['id'] for p in partition['parts'] if selected.intersection(p['case_ids'])}
+        if not relevant: continue
+        launch = json.loads((parent/'LAUNCH.json').read_bytes())
+        ended = json.loads((parent/'EXIT.json').read_bytes()) if (parent/'EXIT.json').is_file() else {}
+        state = read_pbs_state(parent/'distributed/pbs/STATE.json')
+        allocations = state.get('allocations', {})
+        if (not launch.get('invocation_id') or launch['invocation_id'] != ended.get('invocation_id')
+                or not allocations or any(row.get('status') != 'F' or row.get('harvested') is not True
+                                         for row in allocations.values())):
+            raise ValueError('Previous independent exploration ownership not settled: '+str(parent))
+        packages = [p for p in partition['packages'] if relevant.intersection(p['members'])]
+        for package in packages:
+            coverage = partition['coverage'].get(package['id'])
+            if not coverage or not isinstance(coverage.get('counts'), dict):
+                raise ValueError('Previous independent package has no final ownership inventory: '+package['id'])
+            # A final harvest may have stopped before scientific completion;
+            # only unresolved attempts, rather than unevaluated rows, forbid
+            # moving the scope to a new owner.
+            if any(counts.get(state, 0) for counts in coverage['counts'].values()
+                   for state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER')):
+                raise ValueError('Previous independent package has unresolved attempts: '+package['id'])
+
+
 def checked(settings, plan, *, verify_files=False, metadata_only=False, receipt_plan=None, cache_path=None):
     if "legacy" not in settings:
         return None
     fixed = settings["legacy"]
+    summary = summary_continuation(settings)
+    if summary and fixed.get("controller_metadata_only"):
+        raise ValueError("Choose accepted summary continuation or the fixed PBS metadata-only mode")
+    metadata_only = metadata_only or summary
     root = Path(fixed["directory"]).resolve()
     raw = (root / "LEGACY.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != fixed["sha256"]:
@@ -31,6 +75,18 @@ def checked(settings, plan, *, verify_files=False, metadata_only=False, receipt_
         needed = ({name for files in history["cases"].values() for name in files.values()} |
                   {folder + "/REQUEST.json" for folder in history["jobs"]} |
                   {"PLAN.json", "PURE_RTE_COST_SCREEN.json"}) if metadata_only else None
+        summary_cases, summary_jobs = None, None
+        if summary:
+            # Original computation receipts and individual source artifacts are
+            # not inputs to the selector. Retain exact prepared packet groups
+            # and the requests that are available for scientific identity checks.
+            # Missing packets are candidate-local, not a reason to stop others.
+            summary_cases = {cid:files for cid,files in history['cases'].items()
+                             if all((root/name).is_file() for name in files.values())}
+            summary_jobs = [folder for folder in history['jobs'] if (root/folder/'REQUEST.json').is_file()]
+            needed = ({name for files in summary_cases.values() for name in files.values()} |
+                      {folder+'/REQUEST.json' for folder in summary_jobs} | {'PLAN.json'})
+            if (root/'PURE_RTE_COST_SCREEN.json').is_file(): needed.add('PURE_RTE_COST_SCREEN.json')
         allowed_receipts = receipt_names(receipt_plan) if receipt_plan is not None else None
         verified = set()
         # Disposable run-local cache, never part of the legacy evidence.
@@ -91,7 +147,7 @@ def checked(settings, plan, *, verify_files=False, metadata_only=False, receipt_
             # charges are still checked below, independent of the block.
             selected_jobs = []
             all_jobs = set(history["jobs"])
-            for folder in history["jobs"]:
+            for folder in (summary_jobs if summary else history["jobs"]):
                 name = folder + "/REQUEST.json"
                 if verify(name,request_identity=True) in selected:
                     selected_jobs.append(folder)
@@ -132,6 +188,17 @@ def checked(settings, plan, *, verify_files=False, metadata_only=False, receipt_
                 atomic(cache_path,dict(binding=cache_binding,files=updated))
             except OSError:
                 pass
+        if summary:
+            for record in history['records']:
+                if (record.get('status') not in (optimizer.PASS, optimizer.FAIL, 'INCONCLUSIVE')
+                        or record.get('MSE_lower') is None or record.get('MSE_upper') is None):
+                    raise ValueError('Legacy accepted summary contains an unresolved or incomplete result')
+                for vector in (record['N_X'],record['N_Y']):
+                    if len(vector) != plan['scope']['M']+1 or any(type(n) is not int or n<1 for n in vector):
+                        raise ValueError('Legacy accepted summary allocation differs from fixed PLAN')
+            history = dict(history, cases=summary_cases, jobs=summary_jobs,
+                           summary_unavailable_cases=sorted(set(history['cases'])-set(summary_cases)),
+                           accepted_summary_continuation=True)
         if selected_jobs is not None:
             history = dict(history, jobs=selected_jobs)
     return root, history
@@ -175,15 +242,28 @@ def receipt_names(plan):
     return allowed
 
 
-def restore_receipts(run, legacy, *, plan=None):
+def restore_receipts(run, legacy, *, plan=None, available_only=False):
     root, history = legacy
     allowed = receipt_names(plan) if plan is not None else None
     for name, expected in history["files"].items():
         if not name.startswith(("signals/", "prices/")) or (allowed is not None and name not in allowed):
             continue
+        source = root / name
+        if available_only:
+            # A missing old receipt is not evidence corruption. Do not copy a
+            # half-available price/sidecar pair or an unverified receipt.
+            if not source.is_file(): continue
+            if name.startswith('prices/'):
+                if name.endswith('.events.json.xz'):
+                    receipt = source.with_name(source.name.removesuffix('.events.json.xz')+'.json')
+                    if not receipt.is_file(): continue
+                elif name.endswith('.json'):
+                    sidecar = str(Path(name).with_suffix('.events.json.xz'))
+                    if sidecar in history['files'] and not (root/sidecar).is_file(): continue
+            if source.is_symlink() or digest(source) != expected:
+                raise ValueError('Available legacy receipt differs: '+name)
         target = run / name
         target.parent.mkdir(exist_ok=True)
-        source = root / name
         if not target.exists():
             try:
                 os.link(source, target)

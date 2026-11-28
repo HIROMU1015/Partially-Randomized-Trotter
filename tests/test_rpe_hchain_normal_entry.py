@@ -714,6 +714,64 @@ def test_hchain_disposition_applies_shared_queue_policy(tmp_path):
     assert spec['hchain']['worker_policy_disposition']['not_applied'] == ['calibration_workers']
 
 
+def test_accepted_legacy_summary_reuses_available_cases_and_preserves_charges_without_raw(tmp_path):
+    import rpe_hchain_legacy as legacy
+    plan,options=fixed_scope(tmp_path)
+    root=tmp_path/'summary';root.mkdir()
+    files={};cases={};jobs=[]
+    for i,case in enumerate(plan['cases']):
+        cid=case['id'];pieces={}
+        for role in ('configuration','signal_packet','registered_prices'):
+            name=f'cases/{cid}/{role}.json';pieces[role]=name;files[name]=hashlib.sha256(b'fixture').hexdigest()
+            if i==0:
+                path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'fixture')
+        cases[cid]=pieces
+        folder=f'ancestors/0/jobs/FULL_PF/{cid}';jobs.append(folder)
+        files[folder+'/OUTCOME.json']='e'*64
+        files[folder+'/REQUEST.json']='f'*64
+    # One available preparation leaf and one missing old receipt.
+    signal='signals/available.json';path=root/signal;path.parent.mkdir();path.write_bytes(b'fixture')
+    files[signal]=hashlib.sha256(b'fixture').hexdigest();files['signals/missing.json']='a'*64
+    records=[dict(configuration_id=c['id'],N_X=[1],N_Y=[1],status=optimizer.PASS,
+                  MSE_lower=1,MSE_upper=1,source='RECONCILED',job=c['id']) for c in plan['cases']]
+    m=dict(schema='RPE_HCHAIN_LEGACY_V1',owner=plan['owner'],plan_sha256=options['plan']['sha256'],
+           records=records,holds=[],spent={'FULL_PF':2},cases=cases,jobs=jobs,files=files,source_job='fixture')
+    central.write(root/'LEGACY.json',m)
+    options['legacy']=dict(directory=str(root),sha256=hashlib.sha256((root/'LEGACY.json').read_bytes()).hexdigest())
+    with pytest.raises(OSError):legacy.checked(options,plan,verify_files=True)
+    options['legacy']['reuse_accepted_summary']=True
+    directory,history=legacy.checked(options,plan,verify_files=True)
+    assert history['accepted_summary_continuation'] and len(history['records'])==2
+    assert history['summary_unavailable_cases']==[plan['cases'][1]['id']]
+    assert list(history['cases'])==[plan['cases'][0]['id']]
+    assert legacy.remaining({'FULL_PF':3},history)=={'FULL_PF':1}
+    run=tmp_path/'run';run.mkdir();legacy.restore_receipts(run,(directory,history),available_only=True)
+    assert (run/signal).read_bytes()==b'fixture' and not (run/'signals/missing.json').exists()
+    # A present but changed prepared input cannot be recovered as accepted.
+    (root/cases[plan['cases'][0]['id']]['configuration']).write_text('tampered')
+    with pytest.raises(ValueError,match='evidence changed'):legacy.checked(options,plan,verify_files=True)
+
+
+def test_summary_continuation_does_not_take_unsettled_independent_package(tmp_path):
+    import rpe_hchain_legacy as legacy
+    plan,options=fixed_scope(tmp_path)
+    peer=tmp_path/'old';options['legacy']={'reuse_accepted_summary':True,'predecessor_run_dirs':[str(peer)]}
+    central.write(peer/'LAUNCH.json',{'invocation_id':'old'});central.write(peer/'EXIT.json',{'invocation_id':'old'})
+    partition={'parts':[{'id':'block','case_ids':[plan['cases'][0]['id']]}],
+               'packages':[{'id':'package','members':['block']}],
+               'coverage':{'package':{'counts':{'FULL_PF':{'ACCEPTED':1,'QUEUED':1}}}}}
+    central.write(peer/'PBS_PARTITION_STATUS.json',partition)
+    state=peer/'distributed/pbs/STATE.json'
+    central.write(state,{'allocations':{'old':{'status':'R','harvested':False}}})
+    with pytest.raises(ValueError,match='ownership not settled'):legacy.verify_summary_predecessors(options,plan['cases'])
+    legacy.verify_summary_predecessors(options,plan['cases'][1:])
+    central.write(state,{'allocations':{'old':{'status':'F','harvested':True}}})
+    legacy.verify_summary_predecessors(options,plan['cases'])
+    partition['coverage']['package']['counts']['FULL_PF']['UNKNOWN']=1
+    central.write(peer/'PBS_PARTITION_STATUS.json',partition)
+    with pytest.raises(ValueError,match='unresolved attempts'):legacy.verify_summary_predecessors(options,plan['cases'])
+
+
 def test_legacy_digest_remains_content_bound_on_file_change(tmp_path):
     import rpe_hchain_legacy as legacy
     path = tmp_path/'legacy.json'

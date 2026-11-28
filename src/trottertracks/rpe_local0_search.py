@@ -1272,6 +1272,8 @@ class Gateway:
             for path in Path(directory).glob('jobs/*/*/REQUEST.json'):
                 job=path.parent
                 if (job/'OUTCOME.json').exists():continue
+                from .rpe_accepted_history import accepted_summary
+                if str(job.resolve()) not in prior_holds and accepted_summary(job,root=root) is not None:continue
                 if job.resolve() in retired_preparation:continue
                 if (job/'LAUNCH.json').exists() or (job/'STARTING.json').exists():
                     if load(path).get('configuration_id') in ids and str(job.resolve()) not in prior_holds:

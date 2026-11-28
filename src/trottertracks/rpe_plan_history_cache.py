@@ -710,9 +710,9 @@ class HistoryCache:
                 matching.update(job.name for job in held if job.parent == directory.resolve())
                 stats['indexed_out_of_scope'] += len(index.names) - len(matching & index.names.keys())
                 jobs = [(directory/name, None) for name in sorted(matching)
-                        if (directory/name/'OUTCOME.json').is_file()]
+                        if (directory/name/'OUTCOME.json').is_file() or (directory/name/'LAUNCH.json').is_file()]
             else:
-                jobs = [(outcome.parent, None) for outcome in sorted(directory.glob('*/OUTCOME.json'))]
+                jobs = [(job,None) for job in sorted({p.parent for marker in ('*/OUTCOME.json','*/LAUNCH.json') for p in directory.glob(marker)})]
             pending = {}
             for offset, (job, observed_request) in enumerate(jobs):
                 if offset % 16 == 0:
@@ -744,6 +744,20 @@ class HistoryCache:
                     continue
                 stats['scanned_jobs'] += 1
                 if 'OUTCOME.json' not in present:
+                    # Do not convert raw persistence absence into a new trial
+                    # when an existing central adoption and summary match.
+                    try:
+                        if job.resolve() not in held and hasattr(executor,'accepted_summary'):
+                            q=O.load_json(request_path);cid=q['configuration_id'];candidate=ready.get(cid)
+                            if candidate is not None:
+                                proposal=dict(configuration_id=cid,vector=O.interleave(q['N_X'],q['N_Y']))
+                                record=executor.accepted_summary(job,proposal,request=q)
+                                if record is not None:
+                                    known[cid,proposal['vector']]=dict(record,cost=None if candidate['prices'] is None else
+                                                                      O.cost(proposal['vector'],candidate['prices']))
+                                    if record_reuse is not None:record_reuse(job)
+                                    continue
+                    except (OSError,ValueError,KeyError,TypeError):pass
                     stats['current_unresolved'].append(_current_unresolved(job))
                     continue
                 if held and job.resolve() in held:

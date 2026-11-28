@@ -34,6 +34,57 @@ class SavedHistoryDeltas(unittest.TestCase):
         self.cache = HistoryCache(self.cachefile)
         self.addCleanup(lambda: self.cache.close())
 
+    def test_adopted_central_summary_continues_without_raw_outcome(self):
+        import sqlite3
+        from trottertracks.rpe_q3_store import JobStore, digest
+        from trottertracks.rpe_accepted_history import accepted_summary
+        job=self.evidence(1,outcome=False)
+        q=json.loads((job/'REQUEST.json').read_text())
+        store=JobStore(self.prior/'distributed/QUEUE.sqlite3')
+        store.reserve('FULL_PF',job.name,q,10,True)
+        assignment,=store.claim('fixture',1)
+        store.complete_hashed('fixture',job.name,assignment['attempt_id'],digest(q),'a'*64)
+        store.adopt(job.name)
+        with sqlite3.connect(store.path) as db:
+            db.execute('UPDATE jobs SET detail=? WHERE job_id=?',(json.dumps({'outcome_status':O.PASS}),job.name))
+        record=dict(job=str(job),configuration_id='cfg',N_X=[1],N_Y=[1],status=O.PASS,
+                    MSE_lower=O.enc(Fraction(1,17)),MSE_upper=O.enc(Fraction(1,13)))
+        summary=self.prior/'ROUND_RESULT.json'
+        summary.write_text(json.dumps({'methods':{'FULL_PF':{'resume_records':[record]}}}))
+        value=accepted_summary(job,root=self.root)
+        self.assertEqual(value['source'],'ACCEPTED_CENTRAL_SUMMARY')
+        self.assertEqual(value['MSE_upper'],Fraction(1,13))
+        known,_=self.executor.prior_records(self.candidates)
+        self.assertEqual(known['cfg',(1,1)]['source'],'ACCEPTED_CENTRAL_SUMMARY')
+        cached,_,_=self.cache.prior_records(self.executor,self.candidates)
+        self.assertEqual(known,cached)
+        self.assertEqual(self.executor.answer(dict(configuration_id='cfg',vector=(1,1)),allow_new=False)['calls'],0)
+        # A different request, an unresolved owner, or a contradictory report
+        # cannot use the fallback. No raw evidence is synthesized.
+        self.assertIsNone(accepted_summary(job,request=dict(q,N_X=[2]),root=self.root))
+        with sqlite3.connect(store.path) as db:
+            db.execute("UPDATE jobs SET state='UNKNOWN' WHERE job_id=?",(job.name,))
+        self.assertIsNone(accepted_summary(job,root=self.root))
+        with sqlite3.connect(store.path) as db:
+            db.execute("UPDATE jobs SET state='ACCEPTED',adopted_epoch=NULL WHERE job_id=?",(job.name,))
+        self.assertIsNone(accepted_summary(job,root=self.root))
+        self.assertFalse((job/'OUTCOME.json').exists())
+
+    def test_new_adoption_event_is_enough_without_raw_or_full_report(self):
+        from trottertracks.rpe_q3_store import JobStore,digest
+        from trottertracks.rpe_accepted_history import accepted_summary
+        job=self.evidence(1,outcome=False);q=json.loads((job/'REQUEST.json').read_text())
+        store=JobStore(self.prior/'distributed/QUEUE.sqlite3');store.reserve('FULL_PF',job.name,q,5,True)
+        assignment,=store.claim('fixture',1)
+        store.complete_hashed('fixture',job.name,assignment['attempt_id'],digest(q),'a'*64)
+        self.assertTrue(store.adopt(job.name,summary=dict(status=O.PASS,MSE_lower=O.enc(Fraction(1,9)),MSE_upper=O.enc(Fraction(1,7)))))
+        self.assertFalse(store.adopt(job.name,summary=dict(status=O.FAIL,MSE_lower=2,MSE_upper=3)))
+        r=accepted_summary(job,root=self.root)
+        self.assertEqual(r['MSE_upper'],Fraction(1,7))
+        self.assertEqual(self.executor.answer(dict(configuration_id='cfg',vector=(1,1)),allow_new=False)['status'],O.PASS)
+        self.assertFalse((job/'OUTCOME.json').exists())
+        self.assertFalse((self.prior/'ROUND_RESULT.json').exists())
+
     def test_registered_continuations_share_disposable_validated_cache(self):
         from trottertracks.rpe_plan_history_cache import optimizer_history_directory
         state=self.root/'state';state.mkdir()

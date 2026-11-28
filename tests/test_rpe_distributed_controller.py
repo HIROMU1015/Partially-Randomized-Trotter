@@ -1345,6 +1345,27 @@ class ControllerFailures(unittest.TestCase):
         view.refresh_scaled_completions({'early'})
         self.assertEqual(list(view.read_scaled_completions(lambda key: proposal)), [])
 
+    def test_resume_adopted_summary_without_original_transfer(self):
+        import shutil
+        first=self.executor(); task=self.enqueue(first,'summary-only')
+        assignment,=self.poll(first)['assignments']
+        first.rpc('/v1/complete',self.completion(assignment))
+        view=first.for_method('PR_PAULI');proposal=self.proposal('summary-only')
+        answer=view.answer(proposal)
+        self.assertEqual(answer['status'],O.PASS)
+        self.assertIsNotNone(first.store.row(task.job.name)['adopted_epoch'])
+        # Simulate unavailable original result/transfer in an artificial run.
+        self.close_one(first)
+        (task.job/'OUTCOME.json').unlink()
+        shutil.rmtree(self.run/'distributed/transfers'/task.job.name/assignment['attempt_id'])
+        resumed=self.executor()
+        found=resumed.for_method('PR_PAULI').answer(proposal,allow_new=False)
+        self.assertEqual(found['source'],'ACCEPTED_CENTRAL_SUMMARY')
+        self.assertEqual(found['MSE_upper'],answer['MSE_upper'])
+        self.assertEqual(found['calls'],0)
+        self.assertEqual(resumed.store.counts('PR_PAULI'),1)
+        self.assertFalse((task.job/'OUTCOME.json').exists())
+
     def test_scaled_adoption_with_two_hosts_and_resume(self):
         from run_rpe_method_optimizer import make_executor
 

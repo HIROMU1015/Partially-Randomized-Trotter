@@ -425,6 +425,7 @@ class ConcurrentExecutor(O.Executor):
                     if self._ended_incompatible_prior(job, proposal):
                         retired.add(job)
                         continue
+                if marker=='LAUNCH.json' and self.accepted_summary(job,proposal) is not None:return job
                 if fallback is None:
                     fallback = job
         return fallback
@@ -533,6 +534,8 @@ class ConcurrentExecutor(O.Executor):
             return False
 
     def ingest_prior(self, job, proposal):
+        if not (job/'OUTCOME.json').exists():
+            if (summary:=self.accepted_summary(job,proposal)) is not None:return summary
         cid = proposal['configuration_id']
         if self.same_route(job, cid):
             return super().ingest_prior(job, proposal)
@@ -1134,6 +1137,7 @@ class ConcurrentExecutor(O.Executor):
             return dict(status='UNKNOWN',reason=task.error,source='EXECUTOR_FAILURE',calls=self.take_count(job),
                         MSE_lower=None,MSE_upper=None,job=str(job))
         if(job/'OUTCOME.json').exists():answer=self._ingest_current_answer(job,proposal,calls=self.take_count(job))
+        elif (summary:=self.accepted_summary(job,proposal)) is not None:answer=summary
         else:
             prior = self.prior_job(proposal) if task is None and not (job/'LAUNCH.json').exists() else None
             if prior is not None:
@@ -5595,6 +5599,14 @@ class DistributedExecutor(ConcurrentExecutor):
 
         job = self.run_dir/'jobs'/row['method']/row['job_id']
         stage = self.run_dir/'distributed'/'transfers'/row['job_id']/row['attempt_id']
+        if (startup and not row['method'].startswith('PREPARATION:') and not (job/'OUTCOME.json').is_file()
+                and (not (stage/'OUTCOME.json').is_file() or not (stage/'PROCESS_RETURN.json').is_file())):
+            from .rpe_accepted_history import accepted_summary
+            if accepted_summary(job,root=self.root) is not None:
+                # Already adopted. Keep the raw absence explicit, never
+                # manufacture an outcome file or repeat the calculation.
+                self.log(event='ADOPTED_SUMMARY_RECOVERY',job=row['job_id'])
+                return
         if not stage.exists():
             if (job/'OUTCOME.json').exists(): return
             raise ValueError('Accepted completion is missing its transfer directory')
@@ -5665,7 +5677,12 @@ class DistributedExecutor(ConcurrentExecutor):
     def _adopt_answer(self, job, proposal, answer):
         current = self.store.row(job.name)
         if current and current['state'] == 'ACCEPTED':
-            if not self.store.adopt(current['job_id']):
+            summary=None
+            if (answer.get('status') in (O.PASS,O.FAIL,'INCONCLUSIVE') and
+                    answer.get('MSE_lower') is not None and answer.get('MSE_upper') is not None):
+                summary=dict(status=answer['status'],MSE_lower=O.enc(answer['MSE_lower']),
+                             MSE_upper=O.enc(answer['MSE_upper']))
+            if not self.store.adopt(current['job_id'],summary=summary):
                 with self.state.cv:
                     self.state.scaled_completions[self.method].pop(job, None)
                 return
