@@ -8,7 +8,7 @@ Stopping this relay leaves all received jobs running independently.
 import argparse
 import ast
 import base64
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from contextlib import closing, nullcontext
 import threading
 try:
@@ -605,22 +605,50 @@ class Relay:
             self.pending_bundles[host] = self.bundle_pool.submit(self._deliver_challenge_artifacts, worker, batch)
         return self._readiness_batch(worker, ready, cached, slots=slots)
 
+    def _schedule_storage_sample(self, worker, *, force=False):
+        host = worker['host_id']
+        with self.storage_lock:
+            future = self.storage_futures.get(host)
+            if future is not None and not future.done():
+                return future, False
+            if not force and time.monotonic() < self.storage_next.get(host, 0):
+                return future, False
+            if future is not None:
+                try: future.result()
+                except Exception as error: self.log('STORAGE_SAMPLE_PENDING', host_id=host, error=str(error))
+            if self.storage_pool is None:
+                self.storage_pool = ThreadPoolExecutor(max_workers=max(1, len(self.config['workers'])), thread_name_prefix='rpe-mailbox-storage')
+            self.storage_next[host] = time.monotonic() + 5
+            future = self.storage_pool.submit(self.remote, worker, 'storage-sample', {})
+            self.storage_futures[host] = future
+            return future, True
+
     def _mailbox_status(self, worker):
         host = worker['host_id']
         # Older fixed mailbox deployments do not advertise this capability.
         supported = host in getattr(self,'storage_supported',())
-        if supported:
-            with self.storage_lock:
-                future=self.storage_futures.get(host)
-                if (future is None or future.done()) and time.monotonic()>=self.storage_next.get(host,0):
-                    if future is not None:
-                        try:future.result()
-                        except Exception as error:self.log('STORAGE_SAMPLE_PENDING',host_id=host,error=str(error))
-                    if self.storage_pool is None:
-                        self.storage_pool=ThreadPoolExecutor(max_workers=max(1,len(self.config['workers'])),thread_name_prefix='rpe-mailbox-storage')
-                    self.storage_next[host]=time.monotonic()+5
-                    self.storage_futures[host]=self.storage_pool.submit(self.remote,worker,'storage-sample',{})
-        status, seconds = self.remote(worker,'status',dict(metadata_only=True,**({'cached_storage':True} if supported else {})))
+        future, scheduled = self._schedule_storage_sample(worker) if supported else (None, False)
+        payload = dict(metadata_only=True, **({'cached_storage': True} if supported else {}))
+        status, seconds = self.remote(worker, 'status', payload)
+        storage = (status.get('resource_report') or {}).get('storage') or {}
+        if supported and storage.get('reason') == 'STORAGE_MEASUREMENT_PENDING':
+            # Above the cleanup watermark the worker deliberately expires a
+            # sample after five seconds. The status RPC can race the next
+            # asynchronous sample on every poll. Refresh immediately and
+            # re-read admission after a fast measurement, without relaxing
+            # either quota or the sample age. A slow measurement stays async.
+            future = future if scheduled else self._schedule_storage_sample(worker, force=True)[0]
+            try:
+                measured, _ = future.result(timeout=1.)
+            except FutureTimeout:
+                pass
+            except Exception as error:
+                self.log('STORAGE_SAMPLE_PENDING', host_id=host, error=str(error))
+            else:
+                fresh = (measured or {}).get('storage') or {}
+                if type(fresh.get('used_bytes')) is int:
+                    status, retry_seconds = self.remote(worker, 'status', payload)
+                    seconds += retry_seconds
         if status.get('storage_async_supported') is True and hasattr(self,'storage_supported'):
             self.storage_supported.add(host)
         elif supported:

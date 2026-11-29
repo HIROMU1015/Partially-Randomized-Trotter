@@ -348,6 +348,48 @@ class DiscoveryTests(unittest.TestCase):
                 release.set()
                 if relay.storage_pool:relay.storage_pool.shutdown(wait=True)
 
+    def test_expired_high_water_sample_is_refreshed_before_reporting_slots(self):
+        # The old mailbox loop could always read the five-second-old sample
+        # just before the next asynchronous measurement completed.
+        for used, accepting in ((46, True), (50, False)):
+            with self.subTest(used=used), tempfile.TemporaryDirectory() as temporary:
+                relay = self.relay(Path(temporary), [{'host_id':'fixture'}])
+                worker = relay.config['workers'][0]
+                relay.storage_supported.add('fixture')
+                calls=[]
+                def remote(_worker, action, payload):
+                    calls.append(action)
+                    if action=='storage-sample':
+                        return {'storage': {'used_bytes':used, 'accepting_new_jobs':accepting}}, .1
+                    self.assertTrue(payload['cached_storage'])
+                    stale=calls.count('status') == 1
+                    reason='STORAGE_MEASUREMENT_PENDING' if stale else (None if accepting else 'STORAGE_LIMIT_REACHED')
+                    return {'host_id':'fixture','storage_async_supported':True,
+                            'slots':int(accepting and not stale),
+                            'resource_report':{'storage':{'reason':reason}}}, .1
+                try:
+                    with patch.object(relay,'remote',side_effect=remote):
+                        status, _ = relay._mailbox_status(worker)
+                    self.assertEqual(calls.count('storage-sample'),1)
+                    self.assertEqual(calls.count('status'),2)
+                    self.assertEqual(status['slots'],int(accepting))
+                finally:
+                    if relay.storage_pool:relay.storage_pool.shutdown(wait=True)
+
+    def test_pending_storage_measurement_never_manufactures_an_offer(self):
+        from concurrent.futures import Future
+        with tempfile.TemporaryDirectory() as temporary:
+            relay=self.relay(Path(temporary),[{'host_id':'fixture'}]);worker=relay.config['workers'][0]
+            relay.storage_supported.add('fixture')
+            pending=Future();relay.storage_futures['fixture']=pending
+            status={'host_id':'fixture','storage_async_supported':True,'slots':0,
+                    'resource_report':{'storage':{'reason':'STORAGE_MEASUREMENT_PENDING'}}}
+            with patch.object(relay,'remote',return_value=(status,.1)) as remote:
+                result,_=relay._mailbox_status(worker)
+            self.assertEqual(result['slots'],0)
+            self.assertEqual(remote.call_count,1)
+            self.assertFalse(pending.done())
+
     def test_all_ready_host_offers_precede_claims_even_when_wsl_listed_first(self):
         with tempfile.TemporaryDirectory()as temporary:
             workers=[dict(host_id='wsl',transport='wsl'),dict(host_id='a'),dict(host_id='b')]
