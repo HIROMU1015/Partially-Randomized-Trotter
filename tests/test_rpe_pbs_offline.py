@@ -295,7 +295,9 @@ def test_regular_width_driver_only_seeds_central_partition(tmp_path,monkeypatch)
 
 
 def test_packages_supply_multiple_widths_and_publish_global_minimum(tmp_path):
-    from trottertracks.rpe_pbs_offline import pbs_units,unit_members,part_documents,merge_partition_reports
+    from trottertracks.rpe_pbs_offline import (
+        merge_partition_reports, part_documents, pbs_units, publish_partition_view, unit_members,
+    )
     run=tmp_path/'run';plan=independent_fixture(run)
     # One 96-CPU reservation can receive several method/width blocks at once.
     settings=dict(plan['settings'],packages_per_node=1)
@@ -322,6 +324,21 @@ def test_packages_supply_multiple_widths_and_publish_global_minimum(tmp_path):
     assert not merged['partitioned_search']['pbs_complete']
     coverage={packages[0]['id']:{'termination':{'reason':'REQUESTED_WIDTH_RULE_EXHAUSTED'}}}
     assert merge_partition_reports(plan,central,remote,coverage)['partitioned_search']['pbs_complete']
+
+    plan['round']['hchain'] = {'fixture': True}
+    atomic(run/'PBS_PARTITION_PLAN.json', plan)
+    atomic(run/'APPLIED_SCOPE.json', dict(run_id=run.name, applied=dict(requested=dict(
+        hchain_scope=dict(system='H6', methods={'PR_PAULI': {'kappas': [1]}})))))
+    atomic(run/'PROBLEM.json', dict(problem=dict(system='H6')))
+    atomic(run/'ROUND_RESULT_CENTRAL.json', central)
+    remote_path = run/'distributed'/'pbs'/'offline-history'/'reports'/packages[0]['id']
+    remote_path.mkdir(parents=True)
+    atomic(remote_path/'ROUND_RESULT.json', remote[packages[0]['id']])
+    publish_partition_view(run)
+    view = read(run/'SEARCH_MAP_SUMMARY.json')
+    assert view['system'] == 'H6'
+    assert view['methods'][0]['candidates'][0]['configuration_id'] == 'remote'
+    assert view['methods'][0]['candidates'][0]['cost'] == '10'
 
 
 def test_independent_manager_starts_node_without_central_queue_and_slows_exchange(tmp_path):

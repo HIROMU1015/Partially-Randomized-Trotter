@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>H-chain RPE 探索マップ</title>
+<style>
+:root{color-scheme:light;--ink:#17263c;--muted:#495e75;--line:#d7e0ea;--blue:#185cba}
+*{box-sizing:border-box}body{margin:0;background:#f3f6fa;color:var(--ink);font:15px/1.55 system-ui,sans-serif}
+main{max-width:1320px;margin:auto;padding:28px 20px 56px}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 24px}
+h1,h2,h3,h4,p{margin:.5em 0}h2,dd,td{overflow-wrap:anywhere}
+article{background:white;border:1px solid var(--line);border-radius:10px;margin:14px 0;padding:16px}
+section{border-top:1px solid var(--line);margin-top:16px;padding-top:10px}
+button,summary{font:inherit;font-weight:600;cursor:pointer;color:var(--blue)}
+button{border:1px solid #899fb9;background:white;border-radius:6px;padding:6px 12px}
+button:disabled{cursor:wait;opacity:.65}
+dl{display:flex;flex-wrap:wrap;gap:6px 20px;margin:8px 0}dt,.muted{color:var(--muted)}dd{margin:0}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top}th{background:#f5f8fc}
+</style>
+</head>
+<body>
+<main>
+<header><h1>H-chain RPE 探索マップ</h1><button id="refresh" type="button">最新の保存結果を取得</button></header>
+<p id="status" class="muted" role="status">保存結果を取得しています。</p>
+<div id="runs"></div>
+<noscript>保存結果の表示にはJavaScriptが必要です。</noscript>
+</main>
+<script>
+'use strict';
+
+const runs = document.querySelector('#runs');
+const statusMessage = document.querySelector('#status');
+const refresh = document.querySelector('#refresh');
+const methods = {FULL_PF: 'Full PF', TRUNCATED_PF: 'Truncated PF (B0I)', PR_DF: 'PR DF', PR_PAULI: 'PR Pauli'};
+const labels = {
+    MODEL_BOUND_MEETS_ADOPTED_THRESHOLD: '適合', MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD: '不適合',
+    INCONCLUSIVE: '判定保留', WAITING_FOR_INPUTS: '入力待ち', PBS_BLOCKS_PENDING: 'PBS分割探索に残件あり',
+    USER_REQUESTED_STOP: '利用者指示で停止', GRID_MINIMUM_CONFIRMED: 'グリッド内の最小値を確認',
+    EVALUATED_MINIMUM: '評価済み点での最小値', PROVISIONAL_EVALUATED_MINIMUM: '評価済み点での暫定最小値',
+    PROVISIONAL_GRID_MINIMUM: 'グリッド内の暫定最小値', MSE_PASS_COST_UNAVAILABLE: 'MSE適合・費用未確定'
+};
+
+function element(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+}
+
+function definitions(fields) {
+    const list = element('dl');
+    for (const [key, value] of Object.entries(fields)) {
+        if (value === null || value === undefined || value === '') continue;
+        const item = element('div');
+        item.append(element('dt', key), element('dd', value));
+        list.append(item);
+    }
+    return list;
+}
+
+function named(value) {
+    return value == null ? '—' : labels[value] ?? value;
+}
+
+async function getJSON(path) {
+    const response = await fetch(path, {cache: 'no-store'});
+    if (!response.ok) throw new Error(response.status);
+    return response.json();
+}
+
+function candidateDetails(entry, methodIndex, candidateIndex) {
+    const panel = element('details');
+    const description = element('div');
+    panel.append(element('summary', '評価の詳細'), description);
+    let loaded = false;
+    let loading = false;
+    panel.addEventListener('toggle', async () => {
+        if (!panel.open || loaded || loading) return;
+        loading = true;
+        description.textContent = '取得中…';
+        try {
+            const path = `/api/detail/${entry.index}/${methodIndex}/${candidateIndex}?revision=${entry.revision}`;
+            const detail = await getJSON(path);
+            description.replaceChildren(definitions({
+                'MSE判定': named(detail.status), 'MSE下界': detail.mse_lower, 'MSE上界': detail.mse_upper,
+                'Xショット': detail.shots_x.join(', '), 'Yショット': detail.shots_y.join(', ')
+            }));
+            loaded = true;
+        } catch (error) {
+            description.textContent = error.message === '409'
+                ? '保存結果が更新されました。ページ上部のボタンで再取得してください。'
+                : '詳細を取得できませんでした。閉じて開き直すと再試行します。';
+        } finally {
+            loading = false;
+        }
+    });
+    return panel;
+}
+
+function candidateTable(entry, method, methodIndex) {
+    const scroll = element('div', undefined, 'scroll');
+    const table = element('table');
+    const heading = method.cost_stage === 'EXPLORATORY_SHORTLIST' ? '概算総RZ' : '保存総RZ';
+    const head = table.createTHead().insertRow();
+    for (const title of ['構成', heading, '探索判定', '評価記録']) {
+        const th = element('th', title);
+        th.scope = 'col';
+        head.append(th);
+    }
+    const body = table.createTBody();
+    method.candidates.forEach((candidate, index) => {
+        const row = body.insertRow();
+        const coordinates = {...candidate.configuration};
+        if (candidate.M != null) coordinates.M = candidate.M;
+        const configuration = row.insertCell();
+        configuration.append(definitions(coordinates));
+        if (candidate.configuration_id) configuration.append(element('small', candidate.configuration_id));
+        row.insertCell().textContent = candidate.cost;
+        row.insertCell().textContent = named(candidate.minimum_status);
+        row.insertCell().append(candidateDetails(entry, methodIndex, index));
+    });
+    scroll.append(table);
+    return scroll;
+}
+
+function renderRun(entry) {
+    const article = element('article');
+    article.append(element('h2', entry.system ? `${entry.system} · ${entry.run}` : entry.run));
+    if (!entry.available) {
+        article.append(element('p', '表示用データの保存待ちです。', 'muted'));
+        return article;
+    }
+    const savedAt = new Intl.DateTimeFormat('ja-JP', {
+        timeZone: 'Asia/Tokyo', dateStyle: 'medium', timeStyle: 'medium'
+    }).format(new Date(entry.saved_at));
+    let caption = `中央の結果保存 ${savedAt} JST`;
+    if (!entry.live) caption += ' · 保存時点のスナップショット';
+    if (entry.stale) caption += ' · 新しい結果の要約を保存待ち';
+    article.append(element('p', caption, 'muted'), definitions(entry.metadata));
+    entry.methods.forEach((method, index) => {
+        const section = element('section');
+        section.append(element('h3', methods[method.name] ?? method.name), definitions(method.scope), definitions({
+            '保存時の状態': named(method.stop_reason), '指定範囲の構成': method.requested,
+            '指定範囲内の収録構成': method.represented, '結果に収録された構成': method.reported_configurations,
+            '評価記録': method.evaluated, '保存されたMSE適合構成': method.mse_feasible_configurations
+        }));
+        if (method.candidates.length) {
+            section.append(element('h4', method.cost_stage === 'EXPLORATORY_SHORTLIST' ? '概算総RZの上位候補' : '保存時点の最良候補'),
+                candidateTable(entry, method, index));
+        } else {
+            section.append(element('p', '価格付きの適合候補はまだ保存されていません。', 'muted'));
+        }
+        article.append(section);
+    });
+    return article;
+}
+
+async function load() {
+    refresh.disabled = true;
+    statusMessage.textContent = '保存結果を取得しています。';
+    try {
+        const entries = await getJSON('/api/summary');
+        runs.replaceChildren(...entries.map(renderRun));
+        statusMessage.textContent = '';
+    } catch {
+        statusMessage.textContent = runs.childElementCount
+            ? '更新できませんでした。前回取得した内容を表示しています。'
+            : 'RomuTailから保存結果を取得できませんでした。接続を確認してください。';
+    } finally {
+        refresh.disabled = false;
+    }
+}
+
+refresh.addEventListener('click', load);
+load();
+</script>
+</body>
+</html>

@@ -20,6 +20,7 @@ from trottertracks import rpe_hchain_scope as scope
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks import rpe_scaled_shots as scaled
 from trottertracks.rpe_local0_search import write
+from trottertracks.rpe_search_view import publish_search_view
 
 
 def selected_plan(settings, problem, methods):
@@ -760,7 +761,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         if not final and settings.get("compact_intermediate_reports") is True:
             from rpe_hchain_reporting import intermediate_report
             document=intermediate_report(document)
-        write(result_path, optimizer.jsonable(document), compact=True, only_changed=True)
+        saved_document = optimizer.jsonable(document)
+        write(result_path, saved_document, compact=True, only_changed=True)
+        if partition is None:
+            publish_search_view(result_path, saved_document)
     try:
         budgets = distributed["preparation"]["budgets"]
         graph_path = run / "distributed" / "PREPARATION_GRAPH.json"

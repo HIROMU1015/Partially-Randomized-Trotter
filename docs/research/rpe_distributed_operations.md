@@ -1098,3 +1098,40 @@ U22の共通版統合では、native workerのみとrelay併用の照合を同�
 
 - U14。workerが実行とローカル回収を完了して `COMPLETED_PENDING_TRANSFER` を報告した行は、通常の新規計算枠の上限計算から除く。元attemptの所有、結果回収、ストレージ予約、および明示したホスト受付上限・固定全体上限は維持する。
 - U23（相互所有照合）。既存H-chainの通常Resumeは固定roundの過去run一覧にない同一evaluation identityの後続runも確認する。方式が重なり、終了記録が未確定の後続runは通常の§10.5保留理由に含める。run identity・固定予算・保存roundは変更しない。
+
+### 保存済みH-chain探索結果のHTML表示
+
+`scripts/build_rpe_hchain_search_map.py` は H-chain の保存済み探索範囲と構成別結果を、単独で開けるHTMLにまとめる。元runの `APPLIED_SCOPE.json` と `PROBLEM.json` に対応する `ROUND_RESULT.json` を指定する。PBS分割探索では統合済みの `ROUND_RESULT.json` を使う。
+
+```bash
+python3 scripts/build_rpe_hchain_search_map.py --system H8 \
+  --result /path/to/search-run/ROUND_RESULT.json --output /path/to/h8-search-map.html
+```
+
+方式別のrunを一つのページに載せるには、同じ分子の `--result` を繰り返す。集計はrunごとに表示する。確認済みのMSE判定・最良候補・総RZは保存値を使用し、MSE上下界は表示用の近似表記とする。HTMLから元記録を開ける。H₄の既存公開マップと定期同期は従来の経路を使う。
+
+### ブラウザで中央の保存結果を確認
+
+対応版のH-chain探索は通常の結果保存に合わせて `SEARCH_MAP_SUMMARY.json` を更新する。PBS分割探索では中央が統合した結果から更新する。表示用の保存に失敗しても探索は継続し、画面には表示中の保存時刻と、結果との差がある場合の待ち表示が出る。
+
+RomuTailで閲覧対象のrunディレクトリを指定して、閲覧用サーバーを起動する。`--run` は複数指定でき、同じ画面でH₄・H₆・H₈などを確認できる。
+
+```bash
+python3 -B scripts/serve_rpe_search_map.py --run /path/to/search-run --port 8765
+```
+
+サーバーはRomuTailのループバックで待ち受ける。別PCから見る場合は既存のRomuTail向けSSH接続にポート転送を加えてから、ブラウザで `http://127.0.0.1:8765/` を開く。下の `romutail` は実際の接続先名に置き換える。
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 romutail
+```
+
+ページを開いたときと「最新の保存結果を取得」を押したときに要約を取得する。上位候補のMSE上下界とショット配分は「評価の詳細」を開いたときに取得する。候補の並びと概算総RZは保存値を使う。閲覧サーバーが読むのは表示用JSONと元結果の更新時刻で、探索計算や結果回収は実行しない。
+
+既存版で終了・停止したrunは、必要に応じて保存済み結果から別の場所に表示用のスナップショットを1回作る。この操作では元結果全体を読む。
+
+```bash
+python3 -B scripts/serve_rpe_search_map.py --snapshot /path/to/search-run/ROUND_RESULT.json \
+  --output /path/to/saved-view.json
+python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.json
+```

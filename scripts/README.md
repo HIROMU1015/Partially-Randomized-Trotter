@@ -24,6 +24,8 @@
 
 `check_rpe_distributed_prefix.py`：固定SOURCEを指定し、分散worker経由の既存guarded DPを人工表で検査。host別cacheのHIT・逐次exact一致・再開0を確認する。実H4を評価しない。
 
+[H-chain探索マップ](../docs/research/rpe_distributed_operations.md#ブラウザで中央の保存結果を確認)：`serve_rpe_search_map.py` で中央の最新の保存結果を閲覧。
+
 [run_rpe_schedule_search.py](run_rpe_schedule_search.py)：PR複数要求幅と共通queue/DP cache、PF/B0Iの元method CLIへのdispatch。[統合HANDOFF](../docs/research/pr_width_throughput_integration_20261117/HANDOFF.md)。
 
 `collect_saved_rpe_costs.py`：[固定入力と同一commandによるH4保存比較](../docs/research/h4_saved_rpe_cost_catalog_20261116/HANDOFF.md)。INPUTS.sourcesに固定SHA/pathを追加して再実行。出力は候補CATALOG/方式別最安/REPORT。Q3/価格の計算、solverや探索は起動しない。

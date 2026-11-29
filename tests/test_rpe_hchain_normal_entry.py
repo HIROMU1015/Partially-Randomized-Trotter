@@ -157,6 +157,9 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
                            max_new_q3_per_method={"FULL_PF": "UNLIMITED"}))
     problem, spec, _ = scope.resolve(dict(hchain=options, round=str(cfg)), dict(action="start",
         scope=dict(system="H8", preparation_budgets=dict(signal="UNLIMITED"))))
+    central.write(run / "APPLIED_SCOPE.json", dict(run_id=run.name, applied=dict(requested=dict(
+        hchain_scope=dict(system="H8", methods={"FULL_PF": {"width_over_h": [1]}})))))
+    central.write(run / "PROBLEM.json", problem)
     calls = []
     executor = SimpleNamespace(
         _user_stop_requested=lambda: False, state=SimpleNamespace(cv=Condition(), failure=None),
@@ -238,6 +241,8 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     assert calls == ([(HOSTS[0],)] if screened else [(HOSTS[0],), HOSTS])
     if screened:assert len(screen_updates)>=2
     assert set(central.load(run/"ROUND_RESULT.json")["ready"]) == set(HOSTS)
+    view = central.load(run/"SEARCH_MAP_SUMMARY.json")
+    assert view["system"] == "H8" and view["methods"][0]["scope"] == {"Δ/h": "1"}
 
 
 def test_two_allocations_sample_and_recover_their_own_artifacts(tmp_path, monkeypatch):

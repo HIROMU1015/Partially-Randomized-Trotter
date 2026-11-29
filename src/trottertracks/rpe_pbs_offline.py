@@ -1856,7 +1856,11 @@ def publish_partition_view(run, *, locked=False):
     winners={}
     if local_report or remote_reports:
         result=merge_partition_reports(plan,local_report,remote_reports,coverage,scope_map)
-        atomic(run/'ROUND_RESULT.json',result)
+        result_path = run/'ROUND_RESULT.json'
+        atomic(result_path,result)
+        if plan['round'].get('hchain'):
+            from .rpe_search_view import publish_search_view
+            publish_search_view(result_path,result)
         write_partition_table(run/'PER_METHOD.csv',result['methods'])
         winners={method:(entry.get('scaled_shots') or {}).get('all_M_best')
                  for method,entry in result['methods'].items()}
