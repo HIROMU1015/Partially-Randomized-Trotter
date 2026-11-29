@@ -154,6 +154,57 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual(offer['capacity'],1)
             self.assertIn('Allocation boundary detection incomplete',' '.join(offer['reasons']))
 
+    def test_hybrid_wsl_uses_v1_cpu_and_memory_limits(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            proc, group = base/'proc', base/'cgroup'
+            write(proc/'self/cgroup', '5:memory:/init.scope\n2:cpu:/init.scope\n1:cpuset:/\n0::/init.scope\n')
+            write(proc/'meminfo', 'MemTotal: 16000000 kB\nMemAvailable: 12000000 kB\n')
+            write(group/'unified/cgroup.controllers', '')
+            write(group/'unified/init.scope/cgroup.controllers', '')
+            for directory in (group/'cpu', group/'cpu/init.scope'):
+                write(directory/'cpu.cfs_quota_us', '-1')
+                write(directory/'cpu.cfs_period_us', '100000')
+            for directory in (group/'memory', group/'memory/init.scope'):
+                write(directory/'memory.limit_in_bytes', '9223372036854771712')
+            write(group/'cpuset/cpuset.cpus', '0-15')
+            got = R.resource_snapshot(profile(), proc_root=proc, cgroup_root=group,
+                                      affinity=set(range(16)), environ={})
+            self.assertEqual(got['cgroup_version'], 'hybrid')
+            self.assertTrue(got['allocation_bounds_complete'])
+            self.assertEqual(got['missing_controls'], [])
+            self.assertEqual(got['allowed_cpu_count'], 16)
+            self.assertEqual(got['allowed_memory_bytes'], 16000000*1024)
+            jobs = [dict(state='TRANSFERRED', terminal_success=True, peak_rss_bytes=1000000000)]
+            state, _ = R.decide_slots(profile(), {}, got, jobs, feedback(0, 0), now=0)
+            _, offer = R.decide_slots(profile(), state, got, jobs, feedback(1, 10), now=10)
+            self.assertEqual(offer['capacity'], 2)
+            # A genuinely unreadable v1 boundary must still prohibit expansion.
+            (group/'cpu/cpu.cfs_period_us').unlink()
+            (group/'cpu/init.scope/cpu.cfs_period_us').unlink()
+            incomplete = R.resource_snapshot(profile(), proc_root=proc, cgroup_root=group,
+                                             affinity=set(range(16)), environ={})
+            self.assertFalse(incomplete['allocation_bounds_complete'])
+            self.assertIn('cpu', incomplete['missing_controls'])
+
+    def test_hybrid_split_controllers_preserve_finite_limits(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            proc, group = base/'proc', base/'cgroup'
+            write(proc/'self/cgroup', '2:cpu:/scope\n0::/scope\n')
+            write(proc/'meminfo', 'MemTotal: 1000000 kB\nMemAvailable: 900000 kB\n')
+            write(group/'cpu/cpu.cfs_quota_us', '200000')
+            write(group/'cpu/cpu.cfs_period_us', '100000')
+            write(group/'unified/cgroup.controllers', 'memory')
+            write(group/'unified/scope/memory.max', '128000000')
+            write(group/'unified/scope/memory.current', '28000000')
+            got = R.resource_snapshot(profile(), proc_root=proc, cgroup_root=group,
+                                      affinity=set(range(16)), environ={})
+            self.assertTrue(got['allocation_bounds_complete'])
+            self.assertEqual(got['allowed_cpu_count'], 2)
+            self.assertEqual(got['allowed_memory_bytes'], 128000000)
+            self.assertEqual(got['remaining_group_memory_bytes'], 100000000)
+
     def test_owned_tree_reads_only_explicit_supervisor_and_children(self):
         with tempfile.TemporaryDirectory()as temporary:
             base=Path(temporary)

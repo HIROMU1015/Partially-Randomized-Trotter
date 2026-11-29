@@ -98,54 +98,60 @@ def resource_snapshot(profile, *, proc_root='/proc', cgroup_root='/sys/fs/cgroup
             group_path = parts[2].lstrip('/')
         elif parts[1]:
             v1.append((parts[1].split(','),parts[2].lstrip('/')))
-    version = 'v1' if v1 and not any(line.startswith('0::') for line in memberships) else 'v2'
+    has_v2 = any(line.startswith('0::') for line in memberships)
+    v1_controllers = {controller for controllers, _ in v1 for controller in controllers}
+    version = 'hybrid' if v1 and has_v2 else 'v1' if v1 else 'v2'
     boundary_reads = dict(cpu=False,memory=False)
     missing_controls = []
-    selected = groups/group_path
-    # cgroup v2 limits can be imposed by any ancestor of this process's group.
+    # In hybrid layouts (including WSL), the unified hierarchy often lives
+    # below /sys/fs/cgroup/unified. A controller attached to v1 does not
+    # expose its limits in that hierarchy.
+    v2_root = groups/'unified' if version == 'hybrid' and (groups/'unified').is_dir() else groups
+    selected = v2_root/group_path
     ancestors = []
-    if selected.is_relative_to(groups):
-        ancestors = [selected] + [p for p in selected.parents if p.is_relative_to(groups)]
+    if version != 'v1' and selected.is_relative_to(v2_root):
+        ancestors = [selected] + [p for p in selected.parents if p.is_relative_to(v2_root)]
     memory_bounds, memory_remaining = [], []
     for directory in ancestors:
-        cpu_set = _read(directory/'cpuset.cpus.effective')
+        cpu_set = _read(directory/'cpuset.cpus.effective') if 'cpuset' not in v1_controllers else None
         if cpu_set:
             try:
                 count = len(_cpus(cpu_set))
                 if count: cpu_bounds.append(dict(kind='CGROUP_CPUSET', value=count, path=str(directory)))
             except ValueError:
                 pass
-        cpu_raw = _read(directory/'cpu.max')
-        quota = (cpu_raw or '').split()
-        if len(quota) == 2 and _positive(quota[1]) and (quota[0] == 'max' or _positive(quota[0])):
-            boundary_reads['cpu'] = True
-            if quota[0] != 'max':
-                cpu_bounds.append(dict(kind='CGROUP_CPU_QUOTA', value=float(quota[0])/float(quota[1]), path=str(directory)))
-        elif version == 'v2' and memberships and cpu_raw is None:
-            # The v2 mount root has no cpu.max. Other groups expose it
-            # precisely when their parent delegates the CPU controller.
-            enabled = _read(directory.parent/'cgroup.subtree_control')
-            if directory == groups:
-                readable = _read(directory/'cgroup.controllers') is not None
-            else:
-                readable = enabled is not None and 'cpu' not in enabled.split() and directory.is_dir()
-            if readable:
+        if 'cpu' not in v1_controllers:
+            cpu_raw = _read(directory/'cpu.max')
+            quota = (cpu_raw or '').split()
+            if len(quota) == 2 and _positive(quota[1]) and (quota[0] == 'max' or _positive(quota[0])):
                 boundary_reads['cpu'] = True
-            else:
+                if quota[0] != 'max':
+                    cpu_bounds.append(dict(kind='CGROUP_CPU_QUOTA', value=float(quota[0])/float(quota[1]), path=str(directory)))
+            elif has_v2 and cpu_raw is None:
+                # The v2 mount root has no cpu.max. Other groups expose it
+                # precisely when their parent delegates the CPU controller.
+                enabled = _read(directory.parent/'cgroup.subtree_control')
+                if directory == v2_root:
+                    readable = _read(directory/'cgroup.controllers') is not None
+                else:
+                    readable = enabled is not None and 'cpu' not in enabled.split() and directory.is_dir()
+                if readable:
+                    boundary_reads['cpu'] = True
+                else:
+                    missing_controls.append('cpu')
+            elif cpu_raw is not None:
                 missing_controls.append('cpu')
-        elif cpu_raw is not None:
-            missing_controls.append('cpu')
-        memory_raw = _read(directory/'memory.max')
-        if memory_raw is not None:boundary_reads['memory']=True
-        maximum = _positive(memory_raw)
-        if maximum:
-            memory_bounds.append(dict(kind='CGROUP_MEMORY_MAX', value=int(maximum), path=str(directory)))
-            used_raw = _read(directory/'memory.current')
-            if used_raw is None:missing_controls.append('memory_usage')
-            used = _positive(used_raw) or 0
-            memory_remaining.append(max(0, int(maximum-used)))
-    if version == 'v1':
-        boundary_reads = dict(cpu=False,memory=False)
+        if 'memory' not in v1_controllers:
+            memory_raw = _read(directory/'memory.max')
+            if memory_raw is not None:boundary_reads['memory']=True
+            maximum = _positive(memory_raw)
+            if maximum:
+                memory_bounds.append(dict(kind='CGROUP_MEMORY_MAX', value=int(maximum), path=str(directory)))
+                used_raw = _read(directory/'memory.current')
+                if used_raw is None:missing_controls.append('memory_usage')
+                used = _positive(used_raw) or 0
+                memory_remaining.append(max(0, int(maximum-used)))
+    if v1:
         for controllers,relative in v1:
             for controller in ('cpu','cpuset','memory'):
                 if controller not in controllers:continue
