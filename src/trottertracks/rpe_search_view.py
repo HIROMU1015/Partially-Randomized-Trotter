@@ -7,6 +7,8 @@ from functools import lru_cache
 import json
 import logging
 
+from .rpe_kappa_schedule import _frac
+
 SUMMARY = 'SEARCH_MAP_SUMMARY.json'
 RESULT = 'ROUND_RESULT.json'
 PASS = 'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD'
@@ -19,7 +21,7 @@ SCOPE_FIELDS = {
     'configuration_ids': '構成ID',
 }
 CONFIG_FIELDS = {
-    'formula': '公式', 'width_over_h': 'Δ/h', 'p': 'p', 'L_D': 'L_D',
+    'formula': '公式', 'delta_over_h': 'Δ/h', 'width_over_h': 'Δ/h', 'p': 'p', 'L_D': 'L_D',
     'absolute_kappa': 'κ', 'kappa': 'κ', 'K': 'K', 'M': 'M',
     'delta_pf': 'Δ', 'requested_delta_pf': '指定Δ',
 }
@@ -92,7 +94,13 @@ def summarize_method(entry, scope, *, merged):
         if outcome.get('cost') is None or display(outcome['cost']) != cost:
             outcome = candidate
         config = row.get('configuration') or candidate.get('configuration') or {}
-        candidates.append(dict(configuration_id=key[0], configuration=fields(config, CONFIG_FIELDS),
+        coordinates = fields(config, CONFIG_FIELDS)
+        if 'Δ/h' not in coordinates and config.get('delta_pf') is not None and config.get('h') is not None:
+            with suppress(ValueError, TypeError, KeyError, ZeroDivisionError):
+                h = _frac(config['h'])
+                if h > 0:
+                    coordinates['Δ/h'] = str(_frac(config['delta_pf']) / h)
+        candidates.append(dict(configuration_id=key[0], configuration=coordinates,
                                M=key[1], cost=cost, minimum_status=row.get('minimum_status')))
         details.append(dict(
             status=outcome.get('status') or PASS,

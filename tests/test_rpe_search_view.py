@@ -63,13 +63,19 @@ def browser_server():
         server.server_close()
 
 
-def test_browser_routes_read_summary_only_and_show_new_saved_results(tmp_path, browser_server, monkeypatch):
+@pytest.mark.parametrize('width', [
+    {'width_over_h': '3/2'},
+    {'delta_over_h': '3/2'},
+    {'delta_pf': {'numerator': 3, 'denominator': 20}, 'h': {'numerator': 1, 'denominator': 10}},
+])
+def test_browser_routes_read_summary_only_and_show_new_saved_results(tmp_path, browser_server, monkeypatch, width):
     result = saved_run(tmp_path, 'H8')
     summary = result.with_name(SUMMARY)
     get = browser_server([(summary, result.parent)])
     assert get('/api/summary')[1] == [dict(run=result.parent.name, available=False)]
 
     first = report()
+    first['methods']['PR_DF']['by_configuration'][0]['configuration'] = dict(width, L_D=2)
     write(result, first)
     publish_search_view(result, first)
     mtime = summary.stat().st_mtime_ns
@@ -92,6 +98,7 @@ def test_browser_routes_read_summary_only_and_show_new_saved_results(tmp_path, b
     assert entry['methods'][0]['mse_feasible_configurations'] == 1
     candidate, = entry['methods'][0]['candidates']
     assert candidate['cost'] == '9007199254740993931'
+    assert candidate['configuration']['Δ/h'] == '3/2'
     detail = '/api/detail/0/0/0?revision=' + entry['revision']
     assert get(detail)[1] == dict(status=PASS, mse_lower=None, mse_upper='1.0000000E-4',
                                   shots_x=['123'], shots_y=[str(2**80)])
