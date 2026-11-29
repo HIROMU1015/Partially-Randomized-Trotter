@@ -596,6 +596,11 @@ def apply_worker_trial(spec, trial, *, run_dir=None):
         distributed['preparation']['failed_preparation_recalculations'] = plans
         if core := (spec.get('candidate_completion') or {}).get('df_price_openblas_coretype'):
             distributed['preparation']['df_price_openblas_coretype'] = core
+    if 'automatic_technical_preparation_recovery' in trial:
+        enabled = trial['automatic_technical_preparation_recovery']
+        if type(enabled) is not bool:
+            raise ValueError('Automatic technical preparation recovery must be a boolean')
+        distributed['preparation']['automatic_technical_preparation_recovery'] = enabled
     if placements := trial.get('preparation_request_hosts'):
         if any(not job.startswith('prep-') or not hosts or any(
                 host not in distributed['preparation_profiles'] for host in hosts)

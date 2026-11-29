@@ -1074,6 +1074,15 @@ class DistributedPreparationBridge:
         elif (proof.get('pre_science_failure') and proof.get('action') == 'PRESERVE_FAILED_ATTEMPT'
                 and proof.get('state') == 'ACCEPTED' and self.approved):
             reason = 'VERIFIED_PRE_SCIENCE_WORKSPACE_FAILURE'
+        elif (self.approved and self.settings.get('automatic_technical_preparation_recovery') is True
+                and proof['action'] == 'PRESERVE_FAILED_ATTEMPT'
+                and job not in self.settings.get('failed_preparation_recalculations', {})):
+            from .rpe_preparation_queue import ended_technical_preparation, technical_preparation_successor
+            failure = ended_technical_preparation(self.executor, job)
+            if not failure or failure['artifacts']:
+                return None
+            request = technical_preparation_successor(failure)
+            return dict(request=request, source=submitted['source'], automatic_retry=False)
         else:
             return None
         preparation['supersedes_preparation'] = dict(job_id=job, attempt_id=proof['attempt_id'], reason=reason)

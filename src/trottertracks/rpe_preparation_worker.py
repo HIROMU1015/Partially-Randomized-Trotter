@@ -1081,7 +1081,7 @@ def execute(assignment, base_profile, directory):
                            source=spec['source']['commit'],host_id=profile['host_id'])
         receipt['resource_measurement']=measurement
         outcome['resource_measurement']=measurement
-    if process.returncode == -signal.SIGTERM and spec.get('provider') == 'DF_CALIBRATION':
+    if process.returncode != 0:
         receipt['provider_session_drained'] = calibration_session_drained(directory)
     put(directory/'PREPARATION_RECEIPT.json',receipt)
     outputs=list(spec['outputs']);bundles=[]
@@ -1166,6 +1166,13 @@ def failed_preparation_outputs(directory, spec):
         elif provider == 'DF_SIGNALS':
             paths.update((base/'df_signals/RESULT.json', base/'df_signals/STOP.json'))
             paths.update((base/'df_signals/raw').glob('m[0-9]*.json'))
+        elif provider == 'HCHAIN_SCOPED':
+            paths.add(base)
+        elif provider in ('PF_COMPILE', 'PF_HOLDOUT_COMPILE'):
+            phase = 'calibration' if provider == 'PF_COMPILE' else 'holdout'
+            raw = base/phase/'run01'
+            paths.update(raw/name for name in (
+                'RESULT.json', 'PRICES.json', 'SIDECARS_UNBOUND.json', 'IMPLEMENTATION_EVIDENCE.json'))
     return sorted(path.relative_to(directory).as_posix() for path in paths
                   if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(directory))
 

@@ -31,6 +31,46 @@ from trottertracks.rpe_q3_store import JobStore
 
 
 class CompletionBridgeTests(unittest.TestCase):
+    def test_fixed_legacy_stage_recovers_only_an_enabled_terminal_technical_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stage = 'PF_COMPILE'
+            source = {'commit': 'fixed', 'files': {}}
+            request = normalize_preparation_request(dict(route={'kind':'preparation'},
+                original_contract={'automatic_retry':False}, preparation=dict(
+                    stage='compile', provider=stage, source=source,
+                    inputs={}, outputs=['workspace/batch'], command=['fixed-python', 'fixed-compile'])))
+            job = request['request_id']
+            marker = dict(job_id=job, source=source['commit'], request=request)
+            row = dict(job_id=job, request=request, request_sha256=W.digest(request), state='ACCEPTED',
+                       attempt_id='failed', host_id='local', completion_sha256='accepted',
+                       method='PREPARATION:compile', detail={'outcome_status':'PREPARATION_FAILED'})
+            folder = root/'jobs'/row['method']/job
+            process = dict(returncode=2, signal=None, automatic_retry=False)
+            outcome = dict(request_id=job, request_sha256=row['request_sha256'], source_manifest=source,
+                stage='compile', status='PREPARATION_FAILED', artifacts={}, failure_summary='MemoryError',
+                failure_diagnostic=dict(phase='PROVIDER_RETURN', provider=stage, returncode=2,
+                                        signal=None, scientific_body_started=True))
+            C.put(root/(stage+'.DISTRIBUTED.json'), marker)
+            C.put(folder/'LAUNCH.json', dict(host_id='local', attempt_id='failed'))
+            C.put(folder/'OUTCOME.json', outcome)
+            C.put(folder/'PROCESS_RETURN.json', process)
+            C.put(folder/'PREPARATION_RECEIPT.json', dict(process, source=source, provider_session_drained=True))
+            executor = SimpleNamespace(run_dir=root, store=SimpleNamespace(row=lambda _:row),
+                                       _user_stop_requested=lambda:False)
+            bridge = B.DistributedPreparationBridge(executor, root, approved=True)
+            self.assertIsNone(bridge._transport_repair(root, stage, marker))
+            bridge.settings['automatic_technical_preparation_recovery'] = True
+            successor = bridge._transport_repair(root, stage, marker)['request']
+            self.assertEqual(successor, bridge._transport_repair(root, stage, marker)['request'])
+            self.assertEqual(successor['preparation'].pop('supersedes_preparation'),
+                             dict(job_id=job, attempt_id='failed', reason='TECHNICAL_MEMORY_ERROR',
+                                  inherit_host_placement=True))
+            self.assertEqual(normalize_preparation_request(successor), request)
+            outcome['artifacts'] = {'workspace/batch/PRICES.json':'a'*64}
+            C.put(folder/'OUTCOME.json', outcome)
+            self.assertIsNone(bridge._transport_repair(root, stage, marker))
+
     def test_recalculation_restores_verified_objects_from_prior_run(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

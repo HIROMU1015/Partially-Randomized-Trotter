@@ -15,7 +15,7 @@ import time
 
 from rpe_hchain_q3 import prepared_case
 import rpe_hchain_legacy as legacy_io
-from run_rpe_hchain_preparation import planned_inputs, preparation_request, publish_preparation
+from run_rpe_hchain_preparation import planned_inputs, preparation_request, publish_preparation, recover_failed_batch
 from trottertracks import rpe_hchain_scope as scope
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks import rpe_scaled_shots as scaled
@@ -792,6 +792,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             small_price_size=small_price_size, descriptors=priority_descriptors)
         last_priority_refresh = time.monotonic()
         priority_dirty = False
+        skip = None
         if screen is not None:
             def skip(request):
                 return pruned_price_batch(request, screen.state["skip_price_cells"])
@@ -819,10 +820,20 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     receipt = publish_preparation(executor, job, run)
                     if receipt is None:
                         continue
+                    if receipt['status'] == 'PREPARATION_FAILED':
+                        receipt = recover_failed_batch(executor, job, run, budgets, skip=skip) or receipt
                     pending.remove(job)
                     priority_dirty = True
                     refresh = True
-                    if receipt["status"] != "PREPARATION_COMPLETE":
+                    if receipt['status'] == 'TECHNICAL_RETRY_PENDING':
+                        replacement = receipt['job_id']
+                        pending.add(replacement)
+                        if screen is not None:
+                            requests[replacement] = receipt['request']
+                        continue
+                    if receipt['status'] == 'PREPARATION_PRUNED':
+                        executor.log(event='HCHAIN_PRICE_PRUNED', job=job)
+                    elif receipt["status"] != "PREPARATION_COMPLETE":
                         withheld[job] = receipt
                 if priority_dirty and time.monotonic() - last_priority_refresh >= 30:
                     install_preparation_priorities(executor, preparation_priorities(graph, executor, plan, run, worker, screen,

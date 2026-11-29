@@ -2700,10 +2700,15 @@ class DistributedExecutor(ConcurrentExecutor):
             adapter = 'private/pf-transport/scripts/run_pf_preparation_stage.py'
             if adapter not in preparation.get('inputs', {}):
                 providers = self.distributed['pf_legacy_compile_hosts']
-        placements = (self.distributed.get('preparation_request_hosts') or {}).get(request.get('request_id'))
+        request_hosts = self.distributed.get('preparation_request_hosts') or {}
+        placements = request_hosts.get(request.get('request_id'))
+        predecessor = preparation.get('supersedes_preparation') or {}
+        inherited_placements = (request_hosts.get(predecessor.get('job_id'))
+                                if predecessor.get('inherit_host_placement') is True else None)
         return ((capabilities is None or stage in capabilities)
                 and (providers is None or host in providers)
-                and (placements is None or host in placements))
+                and (placements is None or host in placements)
+                and (inherited_placements is None or host in inherited_placements))
 
     def _hchain_q3_headroom(self, host, queue, rows, owners, pool, profile, settings):
         """Let one ready Q3 accumulate its existing reservation on a PBS node."""

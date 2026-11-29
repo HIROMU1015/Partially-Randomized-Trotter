@@ -1,4 +1,5 @@
 """A fixed H-chain plan yields the ordinary preparation graph and leaf outputs."""
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -69,6 +70,142 @@ def test_publish_preparation_adopts_after_the_complete_price_pair(tmp_path):
     with pytest.raises(ValueError, match="output names differ"):
         hchain.publish_preparation(executor, "job", tmp_path)
     assert calls == []
+
+
+@pytest.mark.parametrize('system,stage', [('H4', 'signal'), ('H6', 'audit'), ('H8', 'compile')])
+@pytest.mark.parametrize('retry_fails', [False, True])
+def test_technical_recovery_queues_only_missing_targets_and_keeps_original(tmp_path, system, stage, retry_fails):
+    from run_rpe_hchain_round import pruned_price_batch, rewatch_preparations
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+    from trottertracks.rpe_q3_coordinator import digest
+
+    cache = ArtifactCache(tmp_path/'cas')
+
+    def save(value):
+        path = tmp_path/'input.json'
+        path.write_text(json.dumps(value))
+        return cache.put_file(path)
+
+    cells = [dict(id=name, method='FULL', R_outer=2) for name in ('a', 'b', 'c')]
+    designs = [dict(anchors=[cell] if stage == 'compile' else [],
+                    holdout=cell if stage == 'audit' else None) for cell in cells]
+    plan = dict(cases=[dict(rounds=cells)], designs=designs,
+                scope=dict(system=system, price_paths=1), owner='fixed', binding={'system':system})
+    request = normalize_preparation_request(hchain.preparation_request(
+        plan, save(plan), stage, [[cell['id'], 0] for cell in cells], source={'commit':'a'*40, 'files':{}}, assets={}))
+    job = request['request_id']
+    spec = request['preparation']
+    mid = len(spec['outputs']) // len(cells)
+    complete_outputs, missing_outputs = spec['outputs'][:mid], spec['outputs'][mid:]
+    row = dict(job_id=job, method='PREPARATION:'+stage, state='ACCEPTED',
+               attempt_id='first', host_id='local', completion_sha256='receipt',
+               request=request, request_sha256=digest(request))
+    original = tmp_path/'jobs'/row['method']/job
+    original.mkdir(parents=True)
+    receipt = dict(returncode=1, signal=None, automatic_retry=False)
+    artifact = save(dict(owner=plan['owner'], signal=[1,2]))
+    partial = dict.fromkeys(complete_outputs, artifact)
+    if mid == 2:  # A price receipt alone is unusable without its event sidecar.
+        partial[missing_outputs[0]] = artifact
+    outcome = dict(status='PREPARATION_FAILED', request_id=job, request_sha256=row['request_sha256'],
+                   source_manifest=spec['source'], stage=stage, artifacts=partial,
+                   failure_summary='OSError: [Errno 28] No space left on device',
+                   failure_diagnostic=dict(phase='PROVIDER_RETURN', provider='HCHAIN_SCOPED',
+                       returncode=1, signal=None, scientific_body_started=True))
+
+    def record(name, value):
+        (original/name).write_text(json.dumps(value))
+
+    record('LAUNCH.json', dict(host_id='local', attempt_id='first'))
+    record('PROCESS_RETURN.json', receipt)
+    record('PREPARATION_RECEIPT.json', dict(receipt, source=spec['source'], provider_session_drained=True))
+    record('OUTCOME.json', outcome)
+    reservations, results, adopted = {}, {job:outcome}, []
+    rows = {job:row}
+
+    def submit(request, *, budget, approved, contract, dependencies):
+        assert (budget, approved, contract, dependencies) == (3, True, row['request']['original_contract'], [])
+        request = normalize_preparation_request(request)
+        job = request['request_id']
+        reservations.setdefault(job, request)
+        rows.setdefault(job, dict(request=request, state='QUEUED'))
+        return job
+
+    store = SimpleNamespace(row=rows.get, preparation_states=lambda jobs: {
+        key:(row['method'], rows[key]['state']) for key in jobs})
+    executor = SimpleNamespace(run_dir=tmp_path, store=store, artifact_cache=cache,
+        state=SimpleNamespace(approved=True), _user_stop_requested=lambda:False,
+        preparation_result=lambda job, **kwargs:results.get(job), submit_preparation=submit,
+        adopt_preparation=adopted.append)
+    output = tmp_path/'results'
+    budgets = {stage:3}
+
+    def skip(request):
+        return pruned_price_batch(request, {'b', 'c'})
+
+    if stage != 'signal':
+        assert not skip(request)
+        assert hchain.recover_failed_batch(executor, job, output, budgets, skip=skip)['status'] == 'PREPARATION_PRUNED'
+        assert not reservations
+    retry = hchain.recover_failed_batch(executor, job, output, budgets)
+    replacement = retry['job_id']
+    assert retry['status'] == 'TECHNICAL_RETRY_PENDING'
+    assert all((output/name).is_file() for name in complete_outputs)
+    assert not any((output/name).exists() for name in missing_outputs)
+    saved = reservations[replacement]['preparation']
+    assert saved['outputs'] == missing_outputs
+    assert json.loads(saved['command'][saved['command'].index('--targets')+1]) == [['b', 0], ['c', 0]]
+    assert saved['inputs'] == spec['inputs']
+    assert saved['supersedes_preparation'] == dict(job_id=job, attempt_id='first', reason='TECHNICAL_ERRNO_28',
+                                                  inherit_host_placement=True)
+    results[replacement] = dict(status='UNKNOWN', job_id=replacement)
+    rows[replacement]['state'] = 'UNKNOWN'
+    resumed = hchain.recover_failed_batch(executor, job, output, budgets, skip=skip)
+    assert (resumed['status'], resumed['job_id']) == ('TECHNICAL_RETRY_PENDING', replacement)
+    withheld = {replacement:hchain.publish_preparation(executor, replacement, output)}
+    assert not rewatch_preparations(store, withheld, set())
+    assert len(reservations) == 1
+    rows[replacement]['state'] = 'ACCEPTED'
+    pending = set()
+    assert rewatch_preparations(store, withheld, pending) and pending == {replacement}
+    if retry_fails:
+        replacement_dir = original.with_name(replacement)
+        replacement_dir.mkdir()
+        for name in ('LAUNCH.json', 'PROCESS_RETURN.json', 'PREPARATION_RECEIPT.json'):
+            (replacement_dir/name).write_bytes((original/name).read_bytes())
+        retry_request = reservations[replacement]
+        retry_sha = digest(retry_request)
+        rows[replacement] = dict(row, job_id=replacement, request=retry_request, request_sha256=retry_sha)
+        failed_retry = dict(outcome, request_id=replacement, request_sha256=retry_sha,
+                            artifacts=dict.fromkeys(missing_outputs[:mid], artifact))
+        (replacement_dir/'OUTCOME.json').write_text(json.dumps(failed_retry))
+        assert hchain.recover_failed_batch(executor, replacement, output, budgets) is None
+        assert all((output/name).is_file() for name in missing_outputs[:mid])
+        assert not any((output/name).exists() for name in missing_outputs[mid:])
+        assert len(reservations) == 1 and not adopted
+    else:
+        results[replacement] = dict(status='PREPARATION_COMPLETE', artifacts=dict.fromkeys(missing_outputs, artifact))
+        assert hchain.publish_preparation(executor, replacement, output)['status'] == 'PREPARATION_COMPLETE'
+        assert all((output/name).is_file() for name in missing_outputs)
+        assert adopted == [replacement]
+    assert json.loads((original/'OUTCOME.json').read_text()) == outcome
+
+    results.pop(replacement)
+    reservations.clear()
+    executor._user_stop_requested = lambda:True
+    assert hchain.recover_failed_batch(executor, job, output, budgets) is None
+    executor._user_stop_requested = lambda:False
+    for explanation in ('ValueError: NUMERICAL_GATE', 'ValueError: Native STOP; preserve partial results, no retry'):
+        record('OUTCOME.json', dict(outcome, failure_summary=explanation))
+        assert hchain.recover_failed_batch(executor, job, output, budgets) is None
+    record('OUTCOME.json', outcome)
+    row['state'] = 'UNKNOWN'
+    assert hchain.recover_failed_batch(executor, job, output, budgets) is None
+    row['state'] = 'ACCEPTED'
+    assert hchain.recover_failed_batch(executor, job, output, {stage:0}) is None
+    record('PREPARATION_RECEIPT.json', dict(receipt, source=spec['source'], provider_session_drained=False))
+    assert hchain.recover_failed_batch(executor, job, output, budgets) is None
+    assert not reservations
 
 
 def test_startup_mismatch_reports_exact_values_before_any_leaf(tmp_path, capsys):

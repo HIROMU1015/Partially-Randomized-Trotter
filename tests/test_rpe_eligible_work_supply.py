@@ -116,6 +116,21 @@ def test_four_host_compile_admission_preserves_legacy_request_placement():
     assert not executor._host_supports_stage('server1', request)
 
 
+def test_technical_preparation_successor_preserves_original_host_placement():
+    executor = object.__new__(DistributedExecutor)
+    placements = {'prep-first':['local', 'local0-wsl']}
+    executor.distributed = dict(preparation_request_hosts=placements)
+    request = dict(request_id='prep-retry', preparation=dict(stage='compile',
+        supersedes_preparation=dict(job_id='prep-first', inherit_host_placement=True)))
+    assert executor._host_supports_stage('local', request)
+    assert executor._host_supports_stage('local0-wsl', request)
+    assert not executor._host_supports_stage('pbs-0', request)
+    placements['prep-retry'] = ['local0-wsl', 'pbs-0']
+    assert executor._host_supports_stage('local0-wsl', request)
+    assert not executor._host_supports_stage('local', request)
+    assert not executor._host_supports_stage('pbs-0', request)
+
+
 def test_portable_pf_request_ships_verified_wrapper_and_snapshot(tmp_path):
     import hashlib
     import json

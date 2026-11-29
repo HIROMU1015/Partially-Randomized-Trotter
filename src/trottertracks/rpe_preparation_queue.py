@@ -1,6 +1,8 @@
 """Canonical preparation identities, shared by planning, dry-check and dispatch."""
 from copy import deepcopy
+import json
 from pathlib import Path
+import re
 from .rpe_q3_coordinator import digest
 from .rpe_preparation_artifacts import input_manifest,artifact_path
 
@@ -36,6 +38,77 @@ def normalize_preparation_request(request, *, source_manifest=None, dependencies
 
 def preparation_job_id(request, *, source_manifest=None, dependencies=()):
     return normalize_preparation_request(request,source_manifest=source_manifest,dependencies=dependencies)['request_id']
+
+
+def ended_technical_preparation(executor, job_id):
+    """Return an evidenced operational failure of a completed queue attempt."""
+    row = executor.store.row(job_id)
+    if (not row or row['state'] != 'ACCEPTED' or not row['attempt_id'] or not row['completion_sha256']
+            or digest(row['request']) != row['request_sha256']):
+        return None
+    request = row['request']
+    preparation = request['preparation']
+    if (preparation.get('optional_price_validation') or preparation.get('dry_check_only')
+            or preparation.get('artificial')):
+        return None
+    directory = executor.run_dir/'jobs'/row['method']/job_id
+    try:
+        launch, outcome, adapter = (json.loads((directory/name).read_bytes()) for name in (
+            'LAUNCH.json', 'OUTCOME.json', 'PROCESS_RETURN.json'))
+        if ((launch['host_id'], launch['attempt_id']) != (row['host_id'], row['attempt_id'])
+                or outcome.get('status') != 'PREPARATION_FAILED' or outcome.get('request_id') != job_id
+                or outcome.get('request_sha256') != row['request_sha256']
+                or outcome.get('source_manifest') != preparation['source']
+                or outcome.get('stage') != preparation['stage']
+                or type(adapter.get('returncode')) is not int or adapter['returncode'] == 0
+                or adapter.get('signal') is not None or adapter.get('automatic_retry') is not False
+                or outcome.get('git_bundles')):
+            return None
+        artifacts = outcome.get('artifacts', {})
+        if any(Path(name).name.endswith('STOP.json') for name in artifacts):
+            return None
+        workspace_error = outcome.get('workspace_error') or {}
+        if (workspace_error.get('scientific_body_started') is False
+                and workspace_error.get('step') in ('git owned workspace', 'git sparse-checkout add')
+                and type(workspace_error.get('returncode')) is int and workspace_error['returncode'] > 0
+                and not artifacts):
+            return dict(row=row, reason='VERIFIED_PRE_SCIENCE_WORKSPACE_FAILURE', artifacts=artifacts)
+        provider = json.loads((directory/'PREPARATION_RECEIPT.json').read_bytes())
+        if (provider.get('source') != preparation['source'] or provider.get('provider_session_drained') is not True
+                or type(provider.get('returncode')) is not int or provider['returncode'] == 0
+                or provider.get('signal') is not None or provider.get('automatic_retry') is not False):
+            return None
+        diagnostic = outcome.get('failure_diagnostic') or {}
+        if (diagnostic.get('phase') != 'PROVIDER_RETURN' or diagnostic.get('field')
+                or diagnostic.get('provider') != preparation.get('provider')
+                or diagnostic.get('scientific_body_started') is not True):
+            return None
+        if diagnostic.get('returncode') != provider['returncode'] or diagnostic.get('signal') is not None:
+            return None
+        # Use the terminal exception, never infer OOM from SIGKILL or a
+        # nonzero exit code. Numerical/implementation gates keep their STOP.
+        summary = outcome.get('failure_summary', '')
+        errno_match = re.match(r'^(?:OSError|BlockingIOError|TimeoutError): \[Errno (11|12|28|110|122)\]', summary)
+        if errno_match:
+            reason = 'TECHNICAL_ERRNO_'+errno_match[1]
+        elif re.fullmatch(r'(?:MemoryError|numpy(?:\.[\w]+)*\._ArrayMemoryError)(?::.*)?', summary):
+            reason = 'TECHNICAL_MEMORY_ERROR'
+        else:
+            return None
+        return dict(row=row, reason=reason, artifacts=artifacts)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def technical_preparation_successor(failure):
+    """Use the normal queue's deterministic successor identity."""
+    row = failure['row']
+    request = deepcopy(row['request'])
+    request.pop('request_id')
+    request['preparation']['supersedes_preparation'] = dict(
+        job_id=row['job_id'], attempt_id=row['attempt_id'], reason=failure['reason'],
+        inherit_host_placement=True)
+    return request
 
 
 def submit_registered_horizons(runtime, candidates, policy, source_M):

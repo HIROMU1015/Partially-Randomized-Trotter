@@ -109,6 +109,73 @@ def preparation_graph(plan, plan_sha, ordered_batches, *, source, assets, budget
     return dict(tasks=tasks)
 
 
+def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
+    """Preserve complete leaves and queue the missing targets of one ended failure."""
+    from trottertracks.rpe_preparation_queue import (
+        ended_technical_preparation, preparation_job_id, technical_preparation_successor)
+
+    failure = ended_technical_preparation(executor, job_id)
+    if failure is None:
+        return None
+    row = failure['row']
+    if row['request']['original_contract'].get('automatic_retry') is False:
+        return None
+    request = technical_preparation_successor(failure)
+    spec = request['preparation']
+    if spec['provider'] != 'HCHAIN_SCOPED':
+        return None
+    budget = budgets.get(spec['stage'], 0)
+    try:
+        plan_sha = spec['inputs']['PLAN.json']
+        if executor.artifact_cache.missing([plan_sha]):
+            return None
+        plan = json.loads(executor.artifact_cache.path(plan_sha).read_bytes())
+        targets_pos = spec['command'].index('--targets') + 1
+        targets = json.loads(spec['command'][targets_pos])
+        selected = list(leaves(plan, spec['stage'], targets))
+    except (OSError, KeyError, IndexError, TypeError, ValueError):
+        return None
+    saved = failure['artifacts']
+    if not set(saved) <= set(spec['outputs']):
+        return None
+    missing, reused, remaining = [], {}, []
+    for target, (_, _, name) in zip(targets, selected, strict=True):
+        event_name = str(Path(name).with_suffix('.events.json.xz'))
+        outputs = [name, event_name] if event_name in spec['outputs'] else [name]
+        if all(path in saved for path in outputs):
+            try:
+                value = json.loads(executor.artifact_cache.path(saved[name]).read_bytes())
+                if value.get('owner') != plan['owner']:
+                    return None
+            except (OSError, ValueError, AttributeError):
+                return None
+            reused.update((path, saved[path]) for path in reversed(outputs))
+        else:
+            missing.append(target)
+            remaining.extend(outputs)
+    if reused:
+        try:
+            executor.artifact_cache.materialize(reused, directory, immutable=True)
+        except (OSError, ValueError):
+            return None
+    if not missing:
+        return dict(status='PREPARATION_COMPLETE', job_id=job_id, artifacts=reused)
+    if (row['request']['preparation'].get('supersedes_preparation') or executor._user_stop_requested()
+            or not executor.state.approved or budget == 0):
+        return None
+    spec['command'][targets_pos] = json.dumps(missing, separators=(',', ':'))
+    spec['outputs'] = remaining
+    if skip is not None and skip(request):
+        replacement = preparation_job_id(request)
+        if (executor.store.row(replacement) or {}).get('state') in (None, 'CANCELLED'):
+            return dict(status='PREPARATION_PRUNED', job_id=job_id)
+    replacement = executor.submit_preparation(request, budget=budget, approved=True,
+        contract=request['original_contract'], dependencies=spec['dependencies'])
+    # Let the normal watcher process the replacement under its own identity,
+    # even if its outcome is already available on Resume.
+    return dict(status='TECHNICAL_RETRY_PENDING', job_id=replacement, request=request)
+
+
 def publish_preparation(executor, job_id, directory, *, wait=False):
     """Expose an accepted batch to the existing scoped candidate assembler."""
     result = executor.preparation_result(job_id, wait=wait, adopt=False)
