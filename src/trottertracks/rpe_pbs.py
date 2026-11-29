@@ -207,7 +207,11 @@ class Gateway:
             if (capabilities.get('managed_keeper') is not True
                     or capabilities.get('worker_session_replacement') is not True):
                 raise ValueError('Selected PBS gateway does not support retained managed worker sessions')
+            self._capabilities = capabilities
             self.managed_gateway_verified = True
+        if (payload.get('action') == 'ensure' and 'managed_handoff' in payload['spec']
+                and (self._capabilities or {}).get('managed_run_handoff') is not True):
+            raise ValueError('Selected PBS gateway does not support managed RUN handoff')
         try:
             self.process.stdin.write(json.dumps(payload, separators=(',', ':'))+'\n')
             self.process.stdin.flush()
@@ -951,6 +955,68 @@ def namespaced_remote_root(settings, run_dir):
     return root
 
 
+def managed_run_handoff(run, settings, prior_runs):
+    """Resolve explicit predecessor sessions from existing central records."""
+    handoff = settings.get('managed_run_handoff')
+    if handoff is None:
+        return {}
+    from contextlib import closing
+    import sqlite3
+    from .rpe_pbs_state import read_pbs_state
+    from .rpe_q3_worker import safe_id
+
+    run = run.resolve()
+    parent = run.parent/safe_id(handoff['parent_run_id'])
+    sessions = handoff['sessions']
+    hosts = {worker['host_id'] for worker in settings['workers']}
+    if (not settings.get('namespace_by_run', True) or parent == run
+            or parent not in {Path(path).resolve() for path in prior_runs}
+            or not isinstance(sessions, dict) or not sessions or not sessions.keys() <= hosts):
+        raise ValueError('PBS handoff requires a distinct prior RUN and explicit configured hosts')
+    launch, ended = read(parent/'LAUNCH.json'), read(parent/'EXIT.json')
+    if (not launch.get('invocation_id') or launch['invocation_id'] != ended.get('invocation_id')
+            or read(parent/'STOP_REQUESTED.json').get('reason') != 'USER_REQUESTED_STOP'):
+        raise ValueError('PBS handoff requires the previous RUN to finish its normal Stop')
+    if read(parent/'PROBLEM.json') != read(run/'PROBLEM.json'):
+        raise ValueError('PBS handoff requires the same fixed problem')
+    pbs = parent/'distributed/pbs'
+    previous = read(pbs/'SETTINGS.json')
+    old_root = Path(previous['remote_root'])
+    if (str(old_root) != namespaced_remote_root(settings, parent)
+            or previous.get('ssh_alias') != settings.get('ssh_alias')):
+        raise ValueError('PBS handoff requires the same gateway host and reservation namespace')
+    allocations = read_pbs_state(pbs/'STATE.json')['allocations']
+    queue_path = parent/'distributed/QUEUE.sqlite3'
+    with closing(sqlite3.connect(queue_path.as_uri()+'?mode=ro', uri=True)) as db:
+        incomplete = {host for (host,) in db.execute(
+            "SELECT DISTINCT host_id FROM jobs WHERE attempt_id IS NOT NULL "
+            "AND state NOT IN ('ACCEPTED', 'CANCELLED')")}
+    result = {}
+    for host, token in sessions.items():
+        token = safe_id(token)
+        record = allocations[token]
+        profile = record['spec']['profile']
+        observed = record.get('observed') or {}
+        if (profile['host_id'] != host or host in incomplete or observed.get('host_id') != host
+                or observed.get('token') != token or not observed.get('job_id')
+                or not observed.get('pilot_token')):
+            raise ValueError('PBS predecessor session or attempt ownership is unresolved: '+host)
+        # Independent package attempts are tracked outside the central task
+        # queue. Use their existing coverage before lending the reservation.
+        if (profile.get('pbs') or {}).get('independent_root'):
+            coverage = read(parent/'PBS_PARTITION_STATUS.json')
+            packages = coverage['coverage']
+            if (not record.get('harvested') or any(
+                    unit['id'] not in packages or not isinstance(packages[unit['id']].get('counts'), dict)
+                    or any(counts.get(state, 0) for counts in packages[unit['id']]['counts'].values()
+                           for state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER'))
+                    for unit in coverage['packages'])):
+                raise ValueError('PBS independent package ownership is unresolved: '+host)
+        result[host] = dict(namespace=old_root.name, session=token,
+                            pilot_token=observed['pilot_token'], job_id=observed['job_id'])
+    return result
+
+
 def prefix_cache_path(remote_root, host):
     return remote_root+'/cache/'+host+'/dp'
 
@@ -959,6 +1025,8 @@ class PbsManager:
     def __init__(self, executor, settings, *, gateway=None):
         self.executor = executor
         self.settings = deepcopy(settings)
+        self.managed_handoffs = managed_run_handoff(executor.run_dir, settings,
+                                                    getattr(executor, 'prior_run_dirs', ()))
         original = deepcopy(getattr(executor, 'distributed', {}).get('pbs_pinned_settings', settings))
         for configuration in (self.settings, original):
             configuration['remote_root'] = namespaced_remote_root(configuration, executor.run_dir)
@@ -2938,6 +3006,12 @@ class PbsManager:
         spec = dict(token=token, profile=profile, resources=resources,
             python=interpreter, transport_root=self.settings['transport_root'],
             run_id=str(self.executor.run_dir), reason=demand)
+        if (handoff := getattr(self, 'managed_handoffs', {}).get(host)) and not any(
+                row['spec']['profile']['host_id'] == host and 'managed_handoff' in row['spec']
+                for row in self.state['allocations'].values()):
+            estimates = [n for request in requests if (n := task_estimate(request, self.settings, host))]
+            minimum = math.ceil(min(estimates, default=0) + self.settings.get('drain_seconds', 30))
+            spec['managed_handoff'] = dict(handoff, minimum_remaining_seconds=minimum)
         # Save intent BEFORE making the remote call. On lost qsub/SSH response
         # the same token is reconciled, never replaced with a new submission.
         started = stamp()
@@ -3329,7 +3403,8 @@ class PbsManager:
             try:
                 replace_unsubmitted = (token in self.reconcile_dispatch_intents
                     or self.live_harvest and self.storage_launcher_paths and record['spec']['python'] not in self.storage_launcher_paths)
-                if (replace_unsubmitted and self.gateway.call(dict(action='intent_present', token=token))['present'] is False):
+                if (replace_unsubmitted and 'managed_handoff' not in record['spec']
+                        and self.gateway.call(dict(action='intent_present', token=token))['present'] is False):
                     record['status'] = 'SUPERSEDED_UNSUBMITTED'
                     self.save()
                     self.log('PBS_UNSUBMITTED_INTENT_SUPERSEDED', token=token)

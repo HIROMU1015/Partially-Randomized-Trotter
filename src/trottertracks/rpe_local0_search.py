@@ -1193,6 +1193,14 @@ class Gateway:
         retired_preparation = verify_retired_preparation_attempts(run)
         pbs_rejections = verify_pbs_prelaunch_rejections(run, spec.get('executor',{}).get('prior_run_dirs',[]))
         reconciled = reconciled_prior_runs(spec)
+        pbs_settings = (spec.get('executor', {}).get('distributed') or {}).get('pbs') or {}
+        handoff = {}
+        if pbs_settings.get('managed_run_handoff') is not None:
+            from .rpe_pbs import managed_run_handoff
+            try:
+                handoff = managed_run_handoff(run, pbs_settings, spec['executor'].get('prior_run_dirs', ()))
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                raise RequestError('managed_run_handoff', str(error)) from error
         scoped = CLI.price_overrides(CLI.scoped(problem,spec.get('method_overrides')),spec)
         if spec.get('search_to_rule_stop') or spec.get('live_ready_refill'):
             from .rpe_schedule_search import requested_widths
@@ -1295,6 +1303,8 @@ class Gateway:
             reconciled_prior_runs={str(path): held for path, held in reconciled.items()},
             checked_prior_run_dirs=spec.get('executor',{}).get('prior_run_dirs',[]),
             normal_ingest='Executor.prior_records/ingest',scientific_calls=0)
+        if handoff:
+            report['managed_pbs_handoff'] = handoff
         if (legacy := context.get('legacy')) is not None:
             report['hchain_legacy'] = dict(job=legacy['source_job'], completed=len(legacy['records']),
                                            held=len(legacy['holds']), spent=legacy['spent'])
@@ -2406,6 +2416,11 @@ def execute_run(config, run, invocation, *, schedule_resume=None):
     if auth['scope_signature']!=scope['signature'] or auth['kind']!='EXPLICIT_USER_START':raise RequestError('authorization','scope binding differs')
     if digest(load(run/'PROBLEM.json'))!=scope['problem_sha256'] or digest(spec)!=scope['round_requested_sha256']:
         raise RequestError('run','applied settings differ before normal entry')
+    if 'managed_pbs_handoff' in preflight:
+        from .rpe_pbs import managed_run_handoff
+        options = spec['executor']
+        if managed_run_handoff(run, options['distributed']['pbs'], options.get('prior_run_dirs', ())) != preflight['managed_pbs_handoff']:
+            raise RequestError('managed_run_handoff', 'PBS predecessor changed before launch')
     if spec.get('continuation'):
         from .rpe_search_continuation import verify
         if verify(run, load(run/'PROBLEM.json'), spec) != load(run/'CONTINUATION_PREFLIGHT.json'):

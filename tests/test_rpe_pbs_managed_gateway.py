@@ -94,6 +94,142 @@ def test_replacement_waits_for_drain_then_reuses_same_job_and_keeps_stop_fence(t
     assert not (gen/'RELEASE.json').exists()
 
 
+def test_continuation_reuses_keeper_with_separate_spools_and_fences_old_owner(tmp_path, scheduler):
+    old, new, other = (tmp_path/name for name in ('old-run','new-run','other-run'))
+    host = 'pbs-h8-0'
+    first = spec(old,'old-session',host)
+    pilot = ensure(old, first)['pilot']
+    gen = scheduler.submissions[0]
+    job = scheduler.jobs['1.prism']
+    job['job_state'] = 'R'
+    previous = old/'allocations'/'old-session'
+    assert P.claim(P.managed_pool(old,host),gen,'1.prism') == previous
+    transfer = dict(namespace=old.name,session='old-session',job_id='1.prism',
+                    pilot_token=pilot,minimum_remaining_seconds=120)
+    second = dict(spec(new,'new-session',host,version='v2'), managed_handoff=transfer)
+    with pytest.raises(ValueError, match='has not drained'):
+        ensure(new,second)
+    G.handle(old,dict(action='delete',token='old-session'))
+    P.end(previous,'WORKER_EXIT',returncode=0)
+    job['resources_used'] = {'walltime':'11:59:59'}
+    with pytest.raises(ValueError, match='remaining walltime'):
+        ensure(new,second)
+    assert not (new/'allocations'/'new-session'/'PILOT.json').exists()
+    job['resources_used'] = {'walltime':'04:00:00'}
+    oversized = dict(second,resources=dict(second['resources'],mem='65gb'))
+    with pytest.raises(ValueError, match='lacks CPU, RAM'):
+        ensure(new,oversized)
+    assert ensure(new,second)['pilot'] == pilot
+    assert ensure(new,second)['existing']
+    assert ensure(old,first)['existing']
+    with pytest.raises(ValueError, match='belongs to the continuation'):
+        ensure(old,spec(old,'late',host))
+    with pytest.raises(ValueError, match='already been handed'):
+        ensure(other,dict(spec(other,'other-session',host),managed_handoff=transfer))
+    with pytest.raises(ValueError, match='belongs to another run'):
+        G.handle(old,dict(action='release_managed_node',host_id=host))
+    successor = new/'allocations'/'new-session'
+    assert P.claim(P.managed_pool(old,host),gen,'1.prism') == successor
+    assert G.read(successor/'PROFILE.json')['work_dir'] == str(new/'workers'/host)
+    assert snapshot(new)[0]['job_id'] == snapshot(old)[0]['job_id'] == '1.prism'
+    assert snapshot(old)[0]['status'] == 'F'
+    P.end(successor,'WORKER_EXIT',returncode=0)
+    assert ensure(new,spec(new,'next-session',host))['pilot'] == pilot
+    next_session = P.claim(P.managed_pool(old,host),gen,'1.prism')
+    assert next_session == new/'allocations'/'next-session'
+    P.end(next_session,'WORKER_EXIT',returncode=0)
+    latest = dict(transfer,namespace=new.name,session='next-session')
+    assert ensure(other,dict(spec(other,'third',host),managed_handoff=latest))['pilot'] == pilot
+    assert snapshot(other)[0]['job_id'] == '1.prism'
+    assert len(scheduler.submissions) == 1 and not scheduler.deletions
+
+
+def test_run_handoff_replays_owner_commit_after_lost_response(tmp_path,scheduler,monkeypatch):
+    old,new=tmp_path/'old-run',tmp_path/'new-run'
+    host='pbs-0'
+    pilot=ensure(old,spec(old,'old',host))['pilot']
+    gen=scheduler.submissions[0]
+    scheduler.jobs['1.prism']['job_state']='R'
+    previous=P.claim(P.managed_pool(old,host),gen,'1.prism')
+    P.end(previous,'WORKER_EXIT',returncode=0)
+    transfer=dict(namespace=old.name,session='old',pilot_token=pilot,job_id='1.prism',
+                  minimum_remaining_seconds=30)
+    request=dict(spec(new,'new',host),managed_handoff=transfer)
+    write=P.atomic
+
+    def interrupt(path,value):
+        if path == new/'allocations/new/PILOT.json':
+            raise OSError('fixture after owner commit')
+        write(path,value)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(P,'atomic',interrupt)
+        with pytest.raises(OSError,match='after owner commit'):
+            ensure(new,request)
+    with pytest.raises(ValueError,match='intent is still being reconciled'):
+        ensure(new,spec(new,'competing-intent',host))
+    scheduler.jobs['1.prism']['job_state']='F'
+    assert ensure(new,request)['pilot']==pilot
+    assert len(scheduler.submissions)==1 and not scheduler.deletions
+
+
+def test_controller_attaches_new_run_using_existing_predecessor_records(tmp_path, scheduler):
+    import sqlite3
+    from contextlib import closing
+    from trottertracks.rpe_pbs import PbsManager, managed_run_handoff, namespaced_remote_root
+
+    parent = tmp_path/'controller'/'search-old'
+    run = parent.with_name('search-new')
+    host = 'pbs-0'
+    settings = dict(remote_root=str(tmp_path/'gateway'), python=sys.executable,
+                    transport_root=str(tmp_path/'transport-v2'), transport_source='v2',
+                    workers=[dict(host_id=host, profile={})],
+                    resources=dict(queue='workq',ncpus=16,mem='64gb',walltime='12:00:00'),
+                    managed_run_handoff=dict(parent_run_id=parent.name,sessions={host:'old'}))
+    previous_root = Path(namespaced_remote_root(settings, parent))
+    new_root = Path(namespaced_remote_root(settings, run))
+    old_spec = spec(previous_root, 'old', host)
+    pilot = ensure(previous_root,old_spec)['pilot']
+    gen = scheduler.submissions[0]
+    scheduler.jobs['1.prism']['job_state'] = 'R'
+    previous = P.claim(P.managed_pool(previous_root,host),gen,'1.prism')
+    P.end(previous,'WORKER_EXIT',returncode=0)
+    pbs = parent/'distributed/pbs'
+    for path,value in [
+        (parent/'LAUNCH.json',{'invocation_id':'one'}),
+        (parent/'EXIT.json',{'invocation_id':'one','returncode':0}),
+        (parent/'STOP_REQUESTED.json',{'reason':'USER_REQUESTED_STOP'}),
+        (parent/'PROBLEM.json',{'problem':{'system':'ARTIFICIAL'}}),
+        (run/'PROBLEM.json',{'problem':{'system':'ARTIFICIAL'}}),
+        (pbs/'SETTINGS.json',{'remote_root':str(previous_root)}),
+        (pbs/'STATE.json',{'allocations':{'old':{'spec':old_spec,'observed':snapshot(previous_root)[0]}}}),
+    ]:
+        G.atomic(path,value)
+    with closing(sqlite3.connect(parent/'distributed/QUEUE.sqlite3')) as db:
+        db.execute('CREATE TABLE jobs (host_id TEXT, state TEXT, attempt_id TEXT)')
+        db.execute('INSERT INTO jobs VALUES (?, ?, ?)', (host,'COMPLETED_PENDING_TRANSFER','attempt'))
+        db.commit()
+        with pytest.raises(ValueError,match='ownership is unresolved'):
+            managed_run_handoff(run,settings,[parent])
+        db.execute("UPDATE jobs SET state='ACCEPTED'")
+        db.commit()
+    with pytest.raises(ValueError,match='distinct prior RUN'):
+        managed_run_handoff(run,settings,[])
+    gateway = SimpleNamespace(call=lambda value:G.handle(new_root,value))
+    manager = PbsManager(SimpleNamespace(run_dir=run,prior_run_dirs=[parent]),settings,gateway=gateway)
+    try:
+        submitted = manager._submit(host, manager.configured[host], {})
+    finally:
+        manager.lock.close()
+    assert submitted['managed_handoff']['pilot_token'] == pilot
+    replacement = P.claim(P.managed_pool(previous_root,host),gen,'1.prism')
+    assert replacement == new_root/'allocations'/submitted['token']
+    assert G.read(replacement/'SPEC.json')['run_id'] == str(run)
+    assert G.read(replacement/'PROFILE.json')['pbs']['worker_source'] == 'v2'
+    assert snapshot(new_root)[0]['job_id'] == '1.prism'
+    assert len(scheduler.submissions) == 1 and not scheduler.deletions
+
+
 def test_explicit_release_does_not_cancel_live_worker_or_use_qdel_on_running_node(tmp_path,scheduler):
     root=tmp_path/'run'; host='pbs-0'; ensure(root,spec(root,'old',host)); gen=scheduler.submissions[0]
     scheduler.jobs['1.prism']['job_state']='R'; d=root/'allocations'/'old'
@@ -120,29 +256,34 @@ def test_legacy_token_is_not_converted_or_resubmitted(tmp_path,scheduler):
     assert G.read(d/'SPEC.json')==s
 
 
-def test_keeper_runs_two_artificial_workers_in_one_reservation(tmp_path,scheduler,monkeypatch):
-    root=tmp_path/'run'; host='pbs-h8-0'; a=spec(root,'old',host); b=spec(root,'new',host,version='v2')
+@pytest.mark.parametrize('new_run', [False, True])
+def test_keeper_runs_two_artificial_workers_in_one_reservation(tmp_path,scheduler,monkeypatch,new_run):
+    root=tmp_path/'run'; next_root=tmp_path/'continuation' if new_run else root
+    host='pbs-h8-0'; a=spec(root,'old',host); b=spec(next_root,'new',host,version='v2')
     # Actual harmless child command under each distinct version root.
     for s in (a,b):
         script=Path(s['transport_root'])/'scripts'/'run_rpe_pbs_worker.py';script.parent.mkdir(parents=True)
         script.write_text('import argparse,json\nfrom pathlib import Path\np=argparse.ArgumentParser();p.add_argument("--profile");a=p.parse_args();d=Path(a.profile).parent\nassert json.loads((d/"ALLOCATION.json").read_text())["job_id"]=="1.prism"\n(d/"ARTIFICIAL_RETURN.json").write_text(json.dumps({"job":"1.prism","version":json.loads(Path(a.profile).read_text())["pbs"]["worker_source"]}))\n(d/"STATE.json").write_text(json.dumps({"state":"EXITED","accepting":False}))\n')
-    ensure(root,a);gen=scheduler.submissions[0];scheduler.jobs['1.prism']['job_state']='R'
+    pilot=ensure(root,a)['pilot'];gen=scheduler.submissions[0];scheduler.jobs['1.prism']['job_state']='R'
+    if new_run:
+        b['managed_handoff']=dict(namespace=root.name,session='old',pilot_token=pilot,
+                                  job_id='1.prism',minimum_remaining_seconds=30)
     actual=dict(job_id='1.prism',ncpus=16,memory_bytes=64*1024**3,walltime_seconds=43200,remaining_seconds=43200)
     monkeypatch.setattr(G,'record_allocation',lambda directory:actual)
     monkeypatch.setattr(P.ctypes,'CDLL',lambda *a,**k:SimpleNamespace(prctl=lambda *a:0))
     waitpid=P.os.waitpid
     monkeypatch.setattr(P.os,'waitpid',lambda pid,*a: (_ for _ in ()).throw(ChildProcessError()) if pid == -1 else waitpid(pid,*a))
     def idle(_):
-        if (root/'allocations'/'new'/'SESSION_END.json').exists():
-            G.handle(root,dict(action='release_managed_node',host_id=host))
+        if (next_root/'allocations'/'new'/'SESSION_END.json').exists():
+            G.handle(next_root,dict(action='release_managed_node',host_id=host))
         elif (root/'allocations'/'old'/'SESSION_END.json').exists():
-            ensure(root,b)
+            ensure(next_root,b)
         else:raise AssertionError('Unexpected idle interval')
     monkeypatch.setattr(P.time,'sleep',idle)
     P.serve(gen)
     assert len(scheduler.submissions)==1 and not scheduler.deletions
-    for sess,ver in [('old','v1'),('new','v2')]:
-        d=root/'allocations'/sess
+    for namespace,sess,ver in [(root,'old','v1'),(next_root,'new','v2')]:
+        d=namespace/'allocations'/sess
         assert G.read(d/'ARTIFICIAL_RETURN.json')==dict(job='1.prism',version=ver)
         assert G.read(d/'SESSION_END.json')['returncode']==0
 
@@ -175,6 +316,8 @@ def test_controller_checks_capability_before_any_ensure(tmp_path):
                 assert log.read_text().splitlines()==['managed_capabilities']
             else:
                 g.call(dict(action='ensure',spec={}))
+                with pytest.raises(ValueError,match='does not support managed RUN handoff'):
+                    g.call(dict(action='ensure',spec={'managed_handoff':{}}))
                 g.call(dict(action='ensure',spec={}))
                 assert log.read_text().splitlines()==['managed_capabilities','ensure','ensure']
         finally:g.close()

@@ -147,7 +147,8 @@ def submit_async(directory):
 
 def ensure(root, spec):
     directory = root/'allocations'/safe_id(spec['token'])
-    if (directory/'PILOT.json').exists() or not (directory/'SPEC.json').exists():
+    if ('managed_handoff' in spec or (directory/'PILOT.json').exists()
+            or not (directory/'SPEC.json').exists()):
         from rpe_pbs_pilot import attach_managed
         return attach_managed(root, spec)
     # Historical direct submissions retain their original, frozen intent.
@@ -834,7 +835,10 @@ def fence_unstarted_partition(root,value,now=None):
 def handle(root, value, finished=None, scheduler=None):
     action = value['action']
     if action == 'managed_capabilities':
-        return dict(managed_keeper=True, mode='run-per-host', worker_session_replacement=True, managed_afterany_successor=True, response_consumption_receipts=True, partition_handoff_protocol=1, partition_contact_protocols=[1,2], unstarted_fence=True)
+        return dict(managed_keeper=True, mode='run-per-host', worker_session_replacement=True,
+                    managed_run_handoff=True, managed_afterany_successor=True,
+                    response_consumption_receipts=True, partition_handoff_protocol=1,
+                    partition_contact_protocols=[1,2], unstarted_fence=True)
     if action in ('attempt_stop', 'attempt_status'):
         return attempt_control(root, value)
     if action == 'intent_present':
