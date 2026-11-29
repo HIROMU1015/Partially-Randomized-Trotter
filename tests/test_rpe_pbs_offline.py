@@ -294,7 +294,7 @@ def test_regular_width_driver_only_seeds_central_partition(tmp_path,monkeypatch)
     assert read(run/'ROUND.json')['methods']==plan['round']['methods']
 
 
-def test_packages_supply_multiple_widths_and_publish_global_minimum(tmp_path):
+def test_packages_supply_multiple_widths_and_publish_global_minimum(tmp_path, monkeypatch):
     from trottertracks.rpe_pbs_offline import (
         merge_partition_reports, part_documents, pbs_units, publish_partition_view, unit_members,
     )
@@ -334,8 +334,44 @@ def test_packages_supply_multiple_widths_and_publish_global_minimum(tmp_path):
     remote_path = run/'distributed'/'pbs'/'offline-history'/'reports'/packages[0]['id']
     remote_path.mkdir(parents=True)
     atomic(remote_path/'ROUND_RESULT.json', remote[packages[0]['id']])
+
+    from trottertracks import rpe_local0_search, rpe_search_view
+    original_write = rpe_local0_search.write
+    original_read = rpe_search_view.read_report
+    attempts = []
+    reads = []
+
+    def temporarily_block_summary(path, value, **kwargs):
+        if path.name == 'SEARCH_MAP_SUMMARY.json':
+            attempts.append(path)
+            if len(attempts) <= 2:
+                raise OSError('temporary failure writing the display summary')
+        original_write(path, value, **kwargs)
+
+    def track_report_reads(path):
+        if path == run/'ROUND_RESULT.json':
+            reads.append(path)
+        return original_read(path)
+
+    monkeypatch.setattr(rpe_local0_search, 'write', temporarily_block_summary)
+    monkeypatch.setattr(rpe_search_view, 'read_report', track_report_reads)
+    publish_partition_view(run)
+    result_path = run/'ROUND_RESULT.json'
+    original_revision = rpe_search_view.report_revision(result_path.stat())
+    assert not (run/'SEARCH_MAP_SUMMARY.json').exists()
+
+    publish_partition_view(run)
+    assert not (run/'SEARCH_MAP_SUMMARY.json').exists()
     publish_partition_view(run)
     view = read(run/'SEARCH_MAP_SUMMARY.json')
+    assert view['revision'] == original_revision == rpe_search_view.report_revision(result_path.stat())
+    publish_partition_view(run)
+    assert len(attempts) == 3 and len(reads) == 1
+
+    original_write(run/'SEARCH_MAP_SUMMARY.json', dict(view, revision='older'))
+    publish_partition_view(run)
+    assert read(run/'SEARCH_MAP_SUMMARY.json') == view
+    assert len(attempts) == 4 and len(reads) == 1
     assert view['system'] == 'H6'
     assert view['methods'][0]['candidates'][0]['configuration_id'] == 'remote'
     assert view['methods'][0]['candidates'][0]['cost'] == '10'

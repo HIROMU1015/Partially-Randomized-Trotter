@@ -15,6 +15,7 @@ import subprocess
 import time
 
 from .rpe_q3_worker import atomic, digest, read
+from .rpe_search_view import publish_search_view
 
 
 def delta_export_enabled(plan):
@@ -1837,10 +1838,14 @@ def publish_partition_view(run, *, locked=False):
     revision = [[str(path),path.stat().st_mtime_ns,path.stat().st_size] for path in files if path.is_file()]
     revision += [[key,row.get('termination')] for key,row in sorted(coverage.items()) if row.get('termination')]
     status=optional(run/'PBS_PARTITION_STATUS.json') or {}
+    result_path = run/'ROUND_RESULT.json'
+    hchain = plan['round'].get('hchain')
     if status.get('publication_revision')==revision:
         updated=dict(status,coverage=coverage,pbs_complete=all_parts_finished(plan,coverage))
         if updated!=status:
             atomic(run/'PBS_PARTITION_STATUS.json',updated)
+        if hchain and result_path.is_file():
+            publish_search_view(result_path)
         return
     for part,path in report_paths:
         if value:=optional(path/'SCOPE_MAP.json'):
@@ -1856,10 +1861,8 @@ def publish_partition_view(run, *, locked=False):
     winners={}
     if local_report or remote_reports:
         result=merge_partition_reports(plan,local_report,remote_reports,coverage,scope_map)
-        result_path = run/'ROUND_RESULT.json'
         atomic(result_path,result)
-        if plan['round'].get('hchain'):
-            from .rpe_search_view import publish_search_view
+        if hchain:
             publish_search_view(result_path,result)
         write_partition_table(run/'PER_METHOD.csv',result['methods'])
         winners={method:(entry.get('scaled_shots') or {}).get('all_M_best')

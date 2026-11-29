@@ -9,12 +9,13 @@ from build_rpe_hchain_search_map import PASS, bound, configuration_rows, render
 
 
 def test_saved_partition_allocations_and_exact_shot_deduplication():
-    point = dict(configuration_id='c', N_X=[12], N_Y=[13], status=PASS)
-    outside_grid = dict(point, N_Y=[15])
-    other_horizon = dict(point, N_X=[12, 12], N_Y=[13, 13])
-    configuration = dict(configuration_id='c', M=1, allocations=[point])
-    result = dict(by_configuration=[configuration], evaluated=[point, outside_grid, other_horizon])
-    assert list(configuration_rows(result)) == [(configuration, [point, outside_grid])]
+    point = dict(configuration_id='c', N_X=[12]*13, N_Y=[13]*13, status=PASS)
+    outside_grid = dict(point, N_Y=[15]*13)
+    explicit = dict(point, M=12, N_Y=[16]*13)
+    other_horizon = dict(point, N_X=[12]*12, N_Y=[13]*12)
+    configuration = dict(configuration_id='c', M=12, allocations=[point])
+    result = dict(by_configuration=[configuration], evaluated=[point, outside_grid, explicit, other_horizon])
+    assert list(configuration_rows(result)) == [(configuration, [point, outside_grid, explicit])]
     assert configuration['allocations'] == [point]
     assert bound(dict(numerator='1', denominator='10000')) == '1.0000000E-4'
 

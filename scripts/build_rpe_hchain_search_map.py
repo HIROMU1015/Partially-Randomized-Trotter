@@ -87,8 +87,10 @@ def configuration_rows(method):
     """Use saved allocation classifications and any evaluations outside that grid."""
     extra = defaultdict(list)
     for point in method.get('evaluated') or ():
-        shots = point.get('N_X') or ()
-        horizon = point.get('M', len(shots) if shots else None)
+        horizon = point.get('M')
+        shots = point.get('N_X') or point.get('N_Y')
+        if horizon is None and shots:
+            horizon = len(shots) - 1  # The saved votes cover rounds 0 through M.
         extra[point.get('configuration_id'), horizon].append(point)
     for config in method.get('by_configuration') or ():
         info = config.get('configuration') or {}

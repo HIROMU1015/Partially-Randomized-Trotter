@@ -3,9 +3,9 @@
 from contextlib import suppress
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
+from functools import lru_cache
 import json
 import logging
-from pathlib import Path
 
 SUMMARY = 'SEARCH_MAP_SUMMARY.json'
 RESULT = 'ROUND_RESULT.json'
@@ -138,7 +138,19 @@ def project_search_view(run, report, stat, document):
                 saved_at=datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat())
 
 
-def publish_search_view(report, document):
+@lru_cache(maxsize=4)
+def _recover_search_view(report, revision):
+    """Cache the small projection while retrying writes of the same saved result."""
+    stat = report.stat()
+    if report_revision(stat) != revision:
+        raise ValueError('Result changed before rebuilding its display summary')
+    summary = project_search_view(report.parent, report, stat, read_report(report))
+    if report_revision(report.stat()) != revision:
+        raise ValueError('Result changed while rebuilding its display summary')
+    return summary
+
+
+def publish_search_view(report, document=None):
     """Optional view of the saved result. A display failure must not stop the search."""
     from .rpe_local0_search import write
 
@@ -147,12 +159,16 @@ def publish_search_view(report, document):
             return
         target = report.with_name(SUMMARY)
         stat = report.stat()
+        revision = report_revision(stat)
         # The ordinary report writer can leave an unchanged report in place.
         with suppress(FileNotFoundError, ValueError):
             previous = read_report(target)
-            if isinstance(previous, dict) and previous.get('revision') == report_revision(stat):
+            if isinstance(previous, dict) and previous.get('revision') == revision:
                 return
-        summary = project_search_view(report.parent, report, stat, document)
+        if document is None:
+            summary = _recover_search_view(report, revision)
+        else:
+            summary = project_search_view(report.parent, report, stat, document)
         if summary is not None:
             write(target, summary, compact=True)
     except (OSError, TypeError, ValueError, KeyError, AttributeError, ArithmeticError):
