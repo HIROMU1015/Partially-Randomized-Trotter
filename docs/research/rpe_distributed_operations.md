@@ -786,6 +786,13 @@ H4、H6、H8などの運用機能（中央制御・最適化器の実行管理�
 - 共通releaseでは `scripts/build_rpe_pbs_independent_gateway.py` の既定（run-per-host管理型）を使用する。明示的な共有pool用途では `--shared-pilot` を選ぶ。中央は新しいgateway接続から最初の予約要求を渡す前に `managed_capabilities` を確認する。旧gatewayへの暗黙の直接起動フォールバックは行わない。
 - 現存する固定run・旧直接worker・PBS予約・受付設定・既存成果をこの方針で遡及変更しない。旧直接runの終了後またはユーザーが指定する次回scopeから適用する。新共通releaseの配置・切替と実機検収は、既存runから分離して行う。
 
+### RUN未定の複数ノードを先行予約する
+
+- 標準の管理型gatewayで `managed_capabilities.named_reservations` が有効な版を使う。Codexは既定のPBS run基点の直下にある `reserved-nodes` をgatewayの `--root` に指定する。たとえば `{"action":"reserve_nodes","slots":["node-a","node-b"],"resources":{"queue":"workq","ncpus":96,"mem":"350gb","walltime":"24:00:00"}}` は、指定資源のkeeperを1台ずつ独立に予約し、`place=exclhost` でホストの専有を要求する。RUN、科学入力、workerはこの時点では指定しない。同じ名前と資源で再送すると同じ物理予約を参照する。[PBS Professionalの配置設定](https://help.altair.com/2024.1.0/PBS%20Professional/PBSReferenceGuide2024.1.pdf)
+- `{"action":"reserved_nodes_status"}` で各名前のPBS job ID、状態、資源、所有RUNのPBS名前空間を照会する。`Q` は待機、`R` は確保済み。確保後の待機も残りwalltimeを消費する。
+- 通常Preview／Startのscopeに `"pbs_reservations":{"pbs-0":"node-a"}` を指定する。左辺は選択releaseに設定済みの論理host、右辺は先行予約の名前。別RUNでは同じ論理host名で別の予約名を指定できる。列挙したPBS hostだけを選択し、同じ物理予約は一度に一つのRUNが所有する。既存の資源照合に加え、接続時に予約の状態、CPU、RAM、残りwalltimeを確認する。指定予約の失効時は割当を保留する。
+- 同じRUNの通常Stop／Resumeでは予約を保持する。接続中に中断した場合も元のsessionを照合し、停止済みで未登録のsessionは次の起動対象から除く。旧共有pilot用の単一ノード保持設定は名前付き予約を選んだときには適用しない。中央制御更新などで後継RUNへ移す場合は、後継側でそのhostの `pbs_reservations` 指定に代えて下記の `managed_run_handoff` を使う。未割当予約の解放は `{"action":"release_reserved_node","slot":"node-a"}`、割当後の解放は所有RUNの `release_managed_node` を使う。解放・失効後の新規先行予約には新しい名前を使う。
+
 ### 中央制御・worker更新に伴う後継RUNへのPBS予約引継ぎ
 
 - 同じ問題の継続版を用意し、後継RUNの `executor.prior_run_dirs` に元RUNを含める。予約を引き継ぐ論理hostごとに、後継版の `executor.distributed.pbs.managed_run_handoff` へ `{"parent_run_id":"search-…","sessions":{"pbs-0":"元セッションtoken"}}` を設定する。元のセッションtokenは中央の `distributed/pbs/STATE.json` で確認する。PBS job IDと物理予約tokenは元RUNの観測から取得する。

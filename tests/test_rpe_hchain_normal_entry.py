@@ -104,7 +104,8 @@ def test_older_hchain_run_cannot_resume_over_later_unresolved_owner(tmp_path, mo
     assert gateway.handle(dict(action='resume',run_id=original.name,instruction='Artificial only'))['status']=='STARTED'
 
 
-def test_normal_start_resume_pin_the_same_two_worker_round(tmp_path, monkeypatch):
+@pytest.mark.parametrize('named', [False, 'one', 'two'])
+def test_normal_start_resume_pin_the_same_two_worker_round(tmp_path, monkeypatch, named):
     _, hchain_options = fixed_scope(tmp_path)
     round_path = tmp_path / "template.json"
     central.write(round_path, dict(max_new_q3_per_method={"FULL_PF": 0}, executor=dict(scheduler="concurrent",
@@ -129,8 +130,22 @@ def test_normal_start_resume_pin_the_same_two_worker_round(tmp_path, monkeypatch
 
     gateway = central.Gateway(config, launch=launch)
     request = dict(scope=dict(system="H8"), instruction="Synthetic H8 only")
+    chosen = list(HOSTS)
+    if named:
+        # The legacy shared-pilot hold setting must not restrict named slots.
+        template = central.load(round_path)
+        template['executor']['distributed']['pbs_hold_node'] = True
+        central.write(round_path, template)
+        config['release_worker_policy'] = {'pbs_hold_node':True}
+    if named == 'one':
+        chosen = [HOSTS[1]]
+        request['scope']['pbs_reservations'] = {HOSTS[1]:'standby-1'}
+    elif named == 'two':
+        request['scope']['pbs_reservations'] = dict(zip(HOSTS,['standby-0','standby-1']))
     preview = gateway.handle(dict(request, action="preview"))
-    assert preview["applied"]["execution_hosts"] == list(HOSTS)
+    assert preview["applied"]["execution_hosts"] == chosen
+    if named:
+        assert preview['applied']['pbs_reservations'] == request['scope']['pbs_reservations']
     started = gateway.handle(dict(request, action="start"))
     assert started["status"] == "STARTED"
     assert started["preflight"]["status"] == "PASS"
@@ -142,6 +157,11 @@ def test_normal_start_resume_pin_the_same_two_worker_round(tmp_path, monkeypatch
     assert calls[0] == calls[1]
     assert calls[1][0] == run
     assert calls[1][2]["executor"]["distributed"]["pbs"]["allocation_sizing"]["fixed_node_resources"]
+    if named:
+        pbs = calls[1][2]['executor']['distributed']['pbs']
+        assert pbs['managed_reservations'] == request['scope']['pbs_reservations']
+        assert [worker['host_id'] for worker in pbs['workers']] == chosen
+        assert not calls[1][2]['executor']['distributed'].get('pbs_hold_node')
     assert len(list((run / "stop-history").glob("*.json"))) == 1
 
 

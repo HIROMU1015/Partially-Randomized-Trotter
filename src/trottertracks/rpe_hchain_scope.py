@@ -128,7 +128,7 @@ def resolve(config, requested):
 
     keys(requested, {"scope", "instruction", "action", "release", "run_id"}, "request")
     scope = requested["scope"]
-    keys(scope, {"system", "methods", "stop", "preparation_budgets", "execution_hosts"}, "scope")
+    keys(scope, {"system", "methods", "stop", "preparation_budgets", "execution_hosts", "pbs_reservations"}, "scope")
     try:
         settings = deepcopy(config["hchain"])
         from .rpe_release_registry import common_worker_policy
@@ -149,13 +149,18 @@ def resolve(config, requested):
         distributed = spec["executor"]["distributed"]
         if spec["executor"].get("scheduler") != "concurrent":
             raise ValueError("A shared distributed executor is required")
-        if "execution_hosts" in scope:
+        configured_preparation = set((distributed.get('preparation_profiles') or {}).keys())
+        if "pbs_reservations" in scope:
+            from .rpe_pbs import select_named_pbs_reservations
+            selected = select_named_pbs_reservations(distributed, scope["pbs_reservations"],
+                                                     scope.get("execution_hosts"))
+            settings["pbs_nodes"] = len(selected)
+        elif "execution_hosts" in scope:
             if settings.get("pbs_nodes", 0) != 0:
                 raise ValueError("Explicit non-PBS host partitions require a non-PBS deployment")
             distributed["execution_hosts"] = scope["execution_hosts"]
         host_ids = pbs_profiles(distributed, settings.get("pbs_nodes", 0))
         uses_pbs = bool((distributed.get("pbs") or {}).get("workers"))
-        configured_preparation = set((distributed.get('preparation_profiles') or {}).keys())
         if not uses_pbs:
             from .rpe_run_hosts import select_non_pbs_hosts
             settings.pop("pbs_offline_search", None)
@@ -239,6 +244,8 @@ def resolve(config, requested):
             raise ValueError('Declare batch_sizes for the fixed preparation stages')
         canonical = dict(system=system, methods=methods, hchain_scope=frozen, execution_hosts=host_ids,
                          preparation_budgets=prep, stop=stop)
+        if "pbs_reservations" in scope:
+            canonical["pbs_reservations"] = scope["pbs_reservations"]
         return problem, spec, canonical
     except (OSError, KeyError, ValueError, TypeError) as error:
         if isinstance(error, RequestError):

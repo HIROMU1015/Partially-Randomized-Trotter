@@ -65,7 +65,7 @@ def atomic(path, value):
 
 
 def safe_id(value):
-    if not isinstance(value, str) or not re.match(r'^[A-Za-z0-9_-]{1,120}$', value):
+    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', value):
         raise ValueError('Unsafe PBS submission/RPC ID')
     return value
 
@@ -78,7 +78,7 @@ def seconds(value):
 
 
 def memory_bytes(value):
-    match = re.match(r'^(\d+)([kmgt]?b)?$', str(value).lower())
+    match = re.fullmatch(r'(\d+)([kmgt]?b)?', str(value).lower())
     if not match:
         raise ValueError('Unsupported PBS memory quantity')
     return int(match.group(1))*{'b':1,'kb':1024,'mb':1024**2,'gb':1024**3,'tb':1024**4}[match.group(2) or 'b']
@@ -147,7 +147,7 @@ def submit_async(directory):
 
 def ensure(root, spec):
     directory = root/'allocations'/safe_id(spec['token'])
-    if ('managed_handoff' in spec or (directory/'PILOT.json').exists()
+    if ('managed_handoff' in spec or 'managed_reservation' in spec or (directory/'PILOT.json').exists()
             or not (directory/'SPEC.json').exists()):
         from rpe_pbs_pilot import attach_managed
         return attach_managed(root, spec)
@@ -836,9 +836,12 @@ def handle(root, value, finished=None, scheduler=None):
     action = value['action']
     if action == 'managed_capabilities':
         return dict(managed_keeper=True, mode='run-per-host', worker_session_replacement=True,
-                    managed_run_handoff=True, managed_afterany_successor=True,
+                    managed_run_handoff=True, managed_afterany_successor=True, named_reservations=True,
                     response_consumption_receipts=True, partition_handoff_protocol=1,
                     partition_contact_protocols=[1,2], unstarted_fence=True)
+    if action in ('reserve_nodes', 'reserved_nodes_status', 'release_reserved_node'):
+        from rpe_pbs_pilot import reserved_nodes_action
+        return reserved_nodes_action(root, value)
     if action in ('attempt_stop', 'attempt_status'):
         return attempt_control(root, value)
     if action == 'intent_present':
@@ -849,6 +852,9 @@ def handle(root, value, finished=None, scheduler=None):
             return dict(present=any(path.name != 'CONTROL.json' for path in directory.iterdir()))
         return dict(present=directory.exists() or directory.is_symlink())
     if action == 'ensure':
+        from rpe_pbs_pilot import RESERVED_NODES
+        if root.name == RESERVED_NODES:
+            raise ValueError('Use an ordinary RUN namespace for worker sessions')
         return ensure(root, value['spec'])
     if action == 'exchange':
         from rpe_pbs_pilot import managed_exchange

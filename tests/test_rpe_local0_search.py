@@ -873,6 +873,16 @@ class Tests(unittest.TestCase):
         self.assertNotIn('local_worker', pinned)
         self.assertNotIn('relay', pinned)
 
+        value['scope']['pbs_reservations'] = {'pbs-0':'standby-a'}
+        named = gateway.handle(dict(value, action='preview'))
+        self.assertNotEqual(named['run_id'], preview['run_id'])
+        self.assertEqual(named['applied']['pbs_reservations'], value['scope']['pbs_reservations'])
+        gateway.handle(dict(value, action='prepare'))
+        run = self.home/'state'/'runs'/named['run_id']
+        pinned = load(run/'ROUND.requested.json')['executor']['distributed']
+        self.assertEqual(pinned['pbs']['managed_reservations'], {'pbs-0':'standby-a'})
+        self.assertEqual(pinned['execution_hosts'], ['pbs-0'])
+
     def test_non_pbs_scope_can_partition_h4_onto_an_explicit_host(self):
         path = pathlib.Path(self.config['round'])
         spec = load(path)

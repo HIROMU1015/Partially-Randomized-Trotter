@@ -25,6 +25,7 @@ from rpe_pbs_gateway import atomic, read, safe_id
 TERMINAL = {'F', 'X', 'SUBMIT_REJECTED', 'SUBMIT_LOST','RELEASED_UNSUBMITTED', 'HISTORY_ABSENT_NODE_LOCK_FREE'}
 SUBMIT_RECHECK_SECONDS = 30
 POOL_NAME = 'shared-node'
+RESERVED_NODES = 'reserved-nodes'
 RESOURCES = dict(queue='workq', ncpus=96, mem='350gb', walltime='24:00:00')
 SUCCESSOR_RESOURCES = dict(RESOURCES, walltime='72:00:00')
 
@@ -205,7 +206,7 @@ def reserve_locked(pool, *, replace_job_id=None, alongside_search_job_id=None, a
 
 
 def prepare_generation(pool, resources, predecessor=None, *, after_exit=False, when_available=False,
-                       managed_host=None):
+                       managed_host=None, exclusive_host=False):
     token = uuid.uuid4().hex
     directory = pool/'allocations'/token
     directory.mkdir(parents=True)
@@ -214,6 +215,8 @@ def prepare_generation(pool, resources, predecessor=None, *, after_exit=False, w
     script = ['#!/bin/bash', '#PBS -N RPE' + token[:12], '#PBS -q ' + resources['queue'],
               '#PBS -l select=1:ncpus={ncpus}:mem={mem}'.format(**resources),
               '#PBS -l walltime=' + resources['walltime'], '#PBS -r n']
+    if exclusive_host:
+        script.append('#PBS -l place=exclhost')
     if after_exit:
         job_id = predecessor['job_id']
         if not re.fullmatch(r'[0-9]+\.[A-Za-z0-9.-]+', job_id):
@@ -487,13 +490,39 @@ def session_pool(root, binding):
     if host is None:
         return root.parent/POOL_NAME
     origin = binding.get('managed_origin')
-    return managed_pool(root.parent/safe_id(origin) if origin is not None else root, host)
+    return managed_pool(root.parent/safe_id(origin) if origin is not None else root,
+                        binding.get('managed_origin_host', host))
 
 
 def current_managed_pool(root, host):
     local = managed_pool(root, host)
     origin = read(local/'ORIGIN.json')
-    return local if origin is None else managed_pool(root.parent/safe_id(origin['namespace']), host)
+    return local if origin is None else managed_pool(root.parent/safe_id(origin['namespace']),
+                                                      origin.get('host', host))
+
+
+def managed_binding(root, host, pool, token):
+    binding = dict(token=token, managed_host=host)
+    if pool != managed_pool(root, host):
+        binding['managed_origin'] = pool.parents[1].name
+        if pool.name != host:
+            binding['managed_origin_host'] = pool.name
+    return binding
+
+
+def record_managed_origin(local_pool, pool):
+    origin = dict(namespace=pool.parents[1].name)
+    if local_pool.name != pool.name:
+        origin['host'] = pool.name
+    atomic(local_pool/'ORIGIN.json', origin)
+
+
+def reserved_node_pool(root, slot):
+    return managed_pool(root.parent/RESERVED_NODES, slot)
+
+
+def named_reservation_pool(pool):
+    return pool.parents[1].name == RESERVED_NODES
 
 
 def managed_owner(pool):
@@ -515,13 +544,14 @@ def bind_run_handoff(root, local_pool, pool, source, spec):
     owner = managed_owner(pool)
     if owner != target and owner['namespace'] != source.parents[1].name:
         raise ValueError('Managed PBS reservation has already been handed to another run')
-    if (local_pool/'CURRENT.json').exists() or current_managed_pool(root, pool.name) not in (local_pool,pool):
+    host = local_pool.name
+    if (local_pool/'CURRENT.json').exists() or current_managed_pool(root, host) not in (local_pool,pool):
         raise ValueError('Successor host already has another managed PBS reservation')
     current = read(pool/'CURRENT.json', {}).get('token')
     if current != transfer['pilot_token']:
         raise ValueError('The selected PBS reservation is no longer current')
     generation = pool/'allocations'/safe_id(current)
-    binding = dict(token=current, managed_host=pool.name, managed_origin=pool.parents[1].name)
+    binding = managed_binding(root, host, pool, current)
     if owner == target:
         return binding  # Finish a committed handoff even if the node expired meanwhile.
     if read(root/'allocations'/spec['token']/'CONTROL.json', {}).get('stop'):
@@ -565,9 +595,122 @@ def bind_run_handoff(root, local_pool, pool, source, spec):
         raise ValueError('The selected PBS reservation lacks CPU, RAM or remaining walltime')
     # Record the locator before changing ownership. A retry after either
     # write has the same durable request and cannot steal a later owner.
-    atomic(local_pool/'ORIGIN.json', dict(namespace=pool.parents[1].name))
+    record_managed_origin(local_pool, pool)
     atomic(pool/'OWNER.json', target)
     return binding
+
+
+def bind_reserved_node(root, local_pool, pool, spec):
+    """Assign a pre-reserved node to this run, without submitting a new job."""
+    slot = pool.name
+    session = spec['token']
+    owner = managed_owner(pool)
+    if owner['namespace'] not in (RESERVED_NODES, root.name):
+        raise ValueError('Named PBS reservation already belongs to another run')
+    if ((local_pool/'CURRENT.json').exists()
+            or current_managed_pool(root, local_pool.name) not in (local_pool, pool)):
+        raise ValueError('Run host already has a different PBS reservation')
+    current = read(pool/'CURRENT.json', {}).get('token')
+    if current is None:
+        raise ValueError('Named PBS reservation has not been requested')
+    binding = managed_binding(root, local_pool.name, pool, current)
+    generation = pool/'allocations'/safe_id(current)
+    target = dict(namespace=root.name, session=session, reservation=slot,
+                  logical_host=local_pool.name)
+    if owner == target:
+        return binding  # The ownership write committed before the session intent.
+    if owner['namespace'] == root.name:
+        if current_managed_pool(root, local_pool.name) != pool:
+            raise ValueError('Named PBS reservation already belongs to another logical host')
+        if owner.get('logical_host', local_pool.name) != local_pool.name:
+            raise ValueError('Named PBS reservation already belongs to another logical host')
+    if read(root/'allocations'/session/'CONTROL.json', {}).get('stop'):
+        raise ValueError('The named reservation session has been stopped')
+    if (generation/'RELEASE.json').exists() or any(
+            not (directory/'SESSION_END.json').exists() for directory in sessions(generation)):
+        raise ValueError('Named PBS reservation is released or has an active worker session')
+    if owner['namespace'] == root.name and not (generation/'sessions'/(owner['session']+'.json')).is_file():
+        previous = root/'allocations'/safe_id(owner['session'])
+        if ((previous/'SESSION_START.json').exists()
+                or not read(previous/'CONTROL.json', {}).get('stop')):
+            raise ValueError('Original named reservation assignment is still being reconciled')
+        end(previous, 'DETACHED_BEFORE_START')
+    row = physical(pool, current, force=True)
+    if (row['status'] not in ('Q','H','W','R') or not row.get('job_id')
+            or row['scheduler'].get('Job_Name') != 'RPE'+current[:12]):
+        raise ValueError('Named PBS reservation is unavailable')
+    replay = (spec.get('reason') or {}).get('replay_pilot')
+    if replay and (row['status'] != 'R' or (current, row['job_id']) != (replay['token'], replay['job_id'])):
+        raise ValueError('Original named PBS reservation is unavailable for replay')
+    actual = row['scheduler']['Resource_List']
+    have = read(generation/'SPEC.json')['resources']
+    need = spec['resources']
+    used = row['scheduler'].get('resources_used', {}).get('walltime')
+    if row['status'] == 'R' and used is None:
+        raise ValueError('PBS has not reported the named reservation walltime usage')
+    minimum = (spec.get('managed_reservation') or {}).get('minimum_remaining_seconds', 0)
+    remaining = gateway.seconds(actual['walltime']) - gateway.seconds(used or '00:00:00')
+    if (type(minimum) is not int or minimum < 0 or remaining <= minimum
+            or not compatible_resources(have, need) or int(actual['ncpus']) < need['ncpus']
+            or gateway.memory_bytes(actual['mem']) < gateway.memory_bytes(need['mem'])):
+        raise ValueError('Named PBS reservation lacks CPU, RAM or remaining walltime')
+    record_managed_origin(local_pool, pool)
+    atomic(pool/'OWNER.json', target)
+    return binding
+
+
+def reserved_node_snapshot(root, slots, *, resources=None):
+    """Submit at most one keeper for each explicit name, or list existing nodes."""
+    result = {}
+    pools = {slot:reserved_node_pool(root, slot) for slot in slots}
+    with managed_pool_locks(*pools.values()):
+        for slot, pool in pools.items():
+            current = read(pool/'CURRENT.json', {}).get('token')
+            if (resources is not None and current and
+                    read(pool/'allocations'/safe_id(current)/'SPEC.json')['resources'] != resources):
+                raise ValueError('Named PBS reservation has different fixed resources: '+slot)
+        for slot, pool in pools.items():
+            current = read(pool/'CURRENT.json', {}).get('token')
+            if current is None:
+                if resources is None:
+                    continue
+                current = prepare_generation(pool, resources, managed_host=slot, exclusive_host=True)
+                atomic(pool/'CURRENT.json', dict(token=current))
+            generation = pool/'allocations'/safe_id(current)
+            fixed = read(generation/'SPEC.json')['resources']
+            if resources is not None:
+                gateway.submit_once(generation)
+            row = physical(pool, current, force=True)
+            owner = managed_owner(pool)
+            result[slot] = dict(token=current, job_id=row.get('job_id'), status=row['status'],
+                                resources=fixed, owner=None if owner['namespace']==RESERVED_NODES else owner['namespace'],
+                                release_requested=(generation/'RELEASE.json').is_file())
+    return result
+
+
+def reserved_nodes_action(root, value):
+    if root.name != RESERVED_NODES:
+        raise ValueError('Use the named PBS reservation namespace')
+    if value['action'] == 'release_reserved_node':
+        return release_managed_node(root, safe_id(value['slot']))
+    if value['action'] == 'reserved_nodes_status':
+        return reserved_node_snapshot(root, sorted(path.parent.name for path in
+            (root/'managed-nodes').glob('*/CURRENT.json')))
+    slots = value['slots']
+    if not isinstance(slots, list) or not slots:
+        raise ValueError('Supply distinct named PBS reservation slots')
+    slots = [safe_id(slot) for slot in slots]
+    if len(set(slots)) != len(slots):
+        raise ValueError('Supply distinct named PBS reservation slots')
+    resources = value['resources']
+    if (not isinstance(resources, dict) or set(resources) != {'queue','ncpus','mem','walltime'}
+            or resources['queue'] not in ('workq','large') or type(resources['ncpus']) is not int
+            or resources['ncpus'] < 1 or gateway.memory_bytes(resources['mem']) < 1
+            or not isinstance(resources['walltime'],str)
+            or not re.fullmatch(r'[0-9]+:[0-5][0-9]:[0-5][0-9]',resources['walltime'])
+            or gateway.seconds(resources['walltime']) < 1):
+        raise ValueError('Supply explicit PBS queue, CPU, RAM and walltime')
+    return reserved_node_snapshot(root, slots, resources=resources)
 
 
 def fence_unstarted(root, value):
@@ -695,6 +838,8 @@ def stage_managed_successor(root, value):
     if host is None:
         raise ValueError('Expected a run-managed session')
     pool = session_pool(root, binding)
+    if named_reservation_pool(pool):
+        raise ValueError('Named PBS reservations require an explicitly reserved replacement')
     with locked(pool):
         owner = managed_owner(pool)
         if owner['namespace'] != root.name:
@@ -754,6 +899,9 @@ def attach_managed(root, spec):
         raise ValueError('Unconfigured queue')
     local_pool = managed_pool(root, host)
     transfer = spec.get('managed_handoff')
+    reserved = spec.get('managed_reservation')
+    if transfer is not None and reserved is not None:
+        raise ValueError('Select a named reservation or a managed RUN handoff')
     source = None
     if transfer is not None:
         predecessor = root.parent/safe_id(transfer['namespace'])
@@ -764,8 +912,11 @@ def attach_managed(root, spec):
         if old_binding.get('managed_host') != host:
             raise ValueError('Managed PBS predecessor is not bound to this host')
         pool = session_pool(predecessor, old_binding)
+    elif reserved is not None:
+        pool = reserved_node_pool(root, safe_id(reserved['slot']))
     else:
         pool = current_managed_pool(root, host)
+    named = named_reservation_pool(pool)
     directory = root/'allocations'/token
     with managed_pool_locks(local_pool, pool):
         prior = read(directory/'SPEC.json')
@@ -778,8 +929,18 @@ def attach_managed(root, spec):
             raise ValueError('Existing allocation belongs to a different managed pool')
         if binding is not None and session_pool(root, binding) != pool:
             raise ValueError('Existing allocation belongs to a different physical pool')
+        if (named and not (directory/'SESSION_START.json').exists()
+                and read(directory/'CONTROL.json', {}).get('stop')):
+            stop_session(directory)
+            if prior is None:
+                return dict(token=token, stopped_before_registration=True)
         if binding is None and source is not None:
             binding = bind_run_handoff(root, local_pool, pool, source, spec)
+            atomic(directory/'PILOT.json', binding)
+        elif binding is None and named:
+            if reserved is None and managed_owner(pool)['namespace'] != root.name:
+                raise ValueError('Named PBS reservation already belongs to another run')
+            binding = bind_reserved_node(root, local_pool, pool, spec)
             atomic(directory/'PILOT.json', binding)
         if current_managed_pool(root, host) != pool:
             raise ValueError('Managed PBS pool changed during attachment')
@@ -805,6 +966,8 @@ def attach_managed(root, spec):
                                or observed['status'] != 'R'):
                     raise ValueError('Original managed PBS reservation is unavailable for replay')
                 if observed['status'] in TERMINAL:
+                    if named:
+                        raise ValueError('Named PBS reservation ended; select another reservation for the next run')
                     successor = read(generation/'SUCCESSOR.json')
                     if successor is not None:
                         target = pool/'allocations'/safe_id(successor['token'])
@@ -825,13 +988,18 @@ def attach_managed(root, spec):
             elif replay:
                 raise ValueError('Original managed PBS reservation is unavailable for replay')
             if current is None:
+                if named:
+                    raise ValueError('Named PBS reservation has not been requested')
                 current = prepare_generation(pool, resources, managed_host=host)
                 atomic(pool/'CURRENT.json', dict(token=current))
-            binding = dict(token=current, managed_host=host)
-            if pool != local_pool:
-                binding['managed_origin'] = pool.parents[1].name
+            binding = managed_binding(root, host, pool, current)
             atomic(directory/'PILOT.json', binding)
         generation = pool/'allocations'/safe_id(binding['token'])
+        if (named and owner['session'] != token
+                and not (generation/'sessions'/(token+'.json')).is_file()):
+            if (directory/'SESSION_END.json').is_file():
+                return dict(token=token, stopped_before_registration=True)
+            raise ValueError('A later named PBS session owns the reservation')
         # A repeated ensure does not overwrite a running session's fixed files
         # or restart a completed session. Complete only an interrupted intent.
         if prior is None:
@@ -853,7 +1021,7 @@ def attach_managed(root, spec):
                 raise ValueError('Previous managed worker session is still owned')
             atomic(entry, locator)
         # Reconcile the same durable reservation on any lost response.
-        if transfer is None:
+        if transfer is None and not named:
             gateway.submit_async(generation)
     return dict(token=token, existing=prior is not None, pilot=binding['token'])
 
@@ -954,7 +1122,8 @@ def detach_managed_session(root, directory):
         # Existing controller cancellation of an unstarted queued submission
         # may still withdraw its unused reservation. Never qdel a running node
         # merely to replace a worker.
-        if (binding.get('managed_host') is not None and managed_owner(pool)['namespace'] == root.name
+        if (binding.get('managed_host') is not None and not named_reservation_pool(pool)
+                and managed_owner(pool)['namespace'] == root.name
                 and not (directory/'SESSION_START.json').exists()):
             generation = pool/'allocations'/safe_id(binding['token'])
             if not any(not (s/'SESSION_END.json').exists() for s in sessions(generation)):
@@ -1014,7 +1183,10 @@ def session_snapshot(root, finished=None, *, scheduler=None, force=False):
                    allocation=read(directory/'ALLOCATION.json'), worker=read(directory/'STATE.json'))
         started = (directory/'SESSION_START.json').is_file()
         if binding.get('managed_host') is not None:
+            row['host_id'] = binding['managed_host']
             row['session_started'] = started
+            if named_reservation_pool(physical_pool):
+                row['named_reservation'] = physical_pool.name
         gateway.record_scheduler_end(directory, row.get('job_id'), row.get('scheduler') or {}, physical_token=token)
         ended = ended_sessions[directory]
         if row['status'] in ('SUBMIT_LOST','HISTORY_ABSENT_NODE_LOCK_FREE'):
@@ -1043,8 +1215,8 @@ def handle(root, value, finished, scheduler=None):
     if action == 'managed_capabilities':
         return dict(managed_keeper=True, mode='shared-pool', worker_session_replacement=True)
     if action == 'ensure':
-        if 'managed_handoff' in value['spec']:
-            raise ValueError('Managed RUN handoff requires the standard keeper gateway')
+        if 'managed_handoff' in value['spec'] or 'managed_reservation' in value['spec']:
+            raise ValueError('Managed RUN handoff and named reservations require the standard keeper gateway')
         return attach(root, pool, value['spec'])
     if action == 'snapshot':
         return dict(allocations=session_snapshot(root, finished, scheduler=scheduler, force=True))

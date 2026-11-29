@@ -147,7 +147,7 @@ def resolve(config, request):
     keys(request, {'scope', 'instruction', 'action', 'release', 'run_id'}, 'request')
     scope = deepcopy(request.get('scope') or {})
     keys(scope, {'system', 'methods', 'per_method', 'shots', 'stop', 'preparation_budgets', 'scaled_shots',
-                 'pbs_walltime_overrides', 'execution_hosts', 'exploration_order'}, 'scope')
+                 'pbs_walltime_overrides', 'execution_hosts', 'exploration_order', 'pbs_reservations'}, 'scope')
     problem = load(config['problem']); spec = load(config['round'])
     if config.get('release_worker_policy'):
         from .rpe_release_registry import common_worker_policy
@@ -224,7 +224,15 @@ def resolve(config, request):
     if 'max_new_q3_per_method' in spec:
         spec['max_new_q3_per_method'] = {m: spec['max_new_q3_per_method'].get(m, 0) for m in methods}
     canonical = dict(methods=methods, per_method={}, shots=scope.get('shots', 'auto'), stop=scope.get('stop', {}))
-    if 'execution_hosts' in scope:
+    if 'pbs_reservations' in scope:
+        from .rpe_pbs import select_named_pbs_reservations
+        try:
+            canonical['execution_hosts'] = select_named_pbs_reservations(
+                executor.get('distributed') or {}, scope['pbs_reservations'], scope.get('execution_hosts'))
+        except (TypeError, ValueError) as error:
+            raise RequestError('scope.pbs_reservations', str(error)) from error
+        canonical['pbs_reservations'] = scope['pbs_reservations']
+    elif 'execution_hosts' in scope:
         hosts = scope['execution_hosts']
         distributed = executor.get('distributed') or {}
         from .rpe_run_hosts import non_pbs_hosts, select_non_pbs_hosts
@@ -502,6 +510,8 @@ def summarize(problem, spec, canonical):
     execution = spec.get('executor', {})
     if 'execution_hosts' in canonical:
         result['execution_hosts'] = canonical['execution_hosts']
+    if 'pbs_reservations' in canonical:
+        result['pbs_reservations'] = canonical['pbs_reservations']
     worker_limits = (execution.get('distributed') or {}).get('worker_storage_limits_bytes')
     if worker_limits:
         result['worker_storage_limits_bytes'] = worker_limits

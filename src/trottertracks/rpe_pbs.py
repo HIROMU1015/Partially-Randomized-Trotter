@@ -212,6 +212,9 @@ class Gateway:
         if (payload.get('action') == 'ensure' and 'managed_handoff' in payload['spec']
                 and (self._capabilities or {}).get('managed_run_handoff') is not True):
             raise ValueError('Selected PBS gateway does not support managed RUN handoff')
+        if (payload.get('action') == 'ensure' and 'managed_reservation' in payload['spec']
+                and (self._capabilities or {}).get('named_reservations') is not True):
+            raise ValueError('Selected PBS gateway does not support named reservations')
         try:
             self.process.stdin.write(json.dumps(payload, separators=(',', ':'))+'\n')
             self.process.stdin.flush()
@@ -672,7 +675,8 @@ def packed_resources(requests, profile, settings, host, *, selected=None):
 def apply_common_worker_knobs(distributed, policy):
     """Shared operational PBS settings, independent of molecular adapters."""
     applied=set()
-    if policy.get('pbs_hold_node') is True and distributed.get('pbs'):
+    if (policy.get('pbs_hold_node') is True and distributed.get('pbs')
+            and not distributed['pbs'].get('managed_reservations')):
         distributed['pbs_hold_node']=True
         applied.add('pbs_hold_node')
     if policy.get('pbs_storage_launcher'):
@@ -955,6 +959,46 @@ def namespaced_remote_root(settings, run_dir):
     return root
 
 
+def managed_reservation_slots(settings):
+    slots = settings.get('managed_reservations')
+    if slots is None:
+        return {}
+    workers = settings.get('workers', ())
+    configured = {worker['host_id'] for worker in workers}
+    if (not settings.get('namespace_by_run', True) or not isinstance(slots, dict) or not slots
+            or len(configured) != len(workers) or set(slots) != configured or any(not isinstance(slot, str)
+                or not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', slot) for slot in slots.values())
+            or len(set(slots.values())) != len(slots)
+            or slots.keys() & (settings.get('managed_run_handoff') or {}).get('sessions', {}).keys()):
+        raise ValueError('Map each selected PBS logical host to a distinct named reservation')
+    return slots
+
+
+def select_named_pbs_reservations(distributed, slots, execution_hosts=None):
+    """Freeze the explicit PBS placement without starting a reservation."""
+    pbs = distributed.get('pbs') or {}
+    workers = [worker for worker in pbs.get('workers', ())
+               if isinstance(slots, dict) and worker['host_id'] in slots]
+    selection = dict(pbs, workers=workers, managed_reservations=slots)
+    hosts = list(managed_reservation_slots(selection))
+    if not hosts or (execution_hosts is not None
+                     and (not isinstance(execution_hosts, list) or len(execution_hosts) != len(hosts)
+                          or any(not isinstance(host, str) for host in execution_hosts)
+                          or set(execution_hosts) != set(hosts))):
+        raise ValueError('Execution hosts must match the named PBS reservations')
+    if selection.get('allocation_sizing'):
+        selection['allocation_sizing'] = dict(selection['allocation_sizing'], fixed_node_resources=True)
+    distributed['pbs'] = selection
+    distributed['execution_hosts'] = hosts = sorted(hosts)
+    distributed.pop('pbs_hold_node', None)
+    distributed.pop('local_worker', None)
+    distributed.pop('relay', None)
+    distributed['required_hosts'] = [host for host in distributed.get('required_hosts', ()) if host in hosts]
+    distributed['preparation_profiles'] = {
+        host: profile for host, profile in (distributed.get('preparation_profiles') or {}).items() if host in hosts}
+    return hosts
+
+
 def managed_run_handoff(run, settings, prior_runs):
     """Resolve explicit predecessor sessions from existing central records."""
     handoff = settings.get('managed_run_handoff')
@@ -1025,6 +1069,7 @@ class PbsManager:
     def __init__(self, executor, settings, *, gateway=None):
         self.executor = executor
         self.settings = deepcopy(settings)
+        self.managed_reservations = managed_reservation_slots(settings)
         self.managed_handoffs = managed_run_handoff(executor.run_dir, settings,
                                                     getattr(executor, 'prior_run_dirs', ()))
         original = deepcopy(getattr(executor, 'distributed', {}).get('pbs_pinned_settings', settings))
@@ -3014,10 +3059,14 @@ class PbsManager:
         spec = dict(token=token, profile=profile, resources=resources,
             python=interpreter, transport_root=self.settings['transport_root'],
             run_id=str(self.executor.run_dir), reason=demand)
-        if handoff:
+        reservation = getattr(self, 'managed_reservations', {}).get(host)
+        if handoff or reservation:
             estimates = [n for request in requests if (n := task_estimate(request, self.settings, host))]
             minimum = math.ceil(min(estimates, default=0) + self.settings.get('drain_seconds', 30))
+        if handoff:
             spec['managed_handoff'] = dict(handoff, minimum_remaining_seconds=minimum)
+        elif reservation:
+            spec['managed_reservation'] = dict(slot=reservation, minimum_remaining_seconds=minimum)
         # Save intent BEFORE making the remote call. On lost qsub/SSH response
         # the same token is reconciled, never replaced with a new submission.
         started = stamp()
@@ -3034,7 +3083,11 @@ class PbsManager:
             source = self.directory/'offline-plans'/f'{sha}.json'
             self.gateway.stage_artifact(source, reference['path'], sha)
             self.offline_staged.add(sha)
-        return self.gateway.call(dict(action='ensure', spec=spec))
+        result = self.gateway.call(dict(action='ensure', spec=spec))
+        if isinstance(result, dict) and result.get('stopped_before_registration') is True:
+            self.state['allocations'][spec['token']]['status'] = 'SUPERSEDED_UNSUBMITTED'
+            self.save()
+        return result
 
     def _rollover_storage_launcher(self, allocation, record):
         """Drain an obsolete idle worker session, not its physical reservation."""
@@ -3129,8 +3182,6 @@ class PbsManager:
 
     def _assigned_pilot_replay(self, host, owned):
         """Select a closed session's live node for durable assignment replay only."""
-        if not self.hold_node:
-            return None
         attempts = [row for row in owned if row['host_id'] == host]
         if not attempts or any(row['state'] != 'ASSIGNED' for row in attempts):
             return None
@@ -3138,6 +3189,8 @@ class PbsManager:
         if not closed:
             return None
         previous = max(closed, key=lambda a: a['session_end']['epoch'])
+        if not self.hold_node and not previous.get('named_reservation'):
+            return None
         if (previous.get('status') != 'F' or not previous.get('pilot_token') or not previous.get('job_id')
                 or (previous.get('scheduler') or {}).get('job_state') != 'R'
                 or (previous.get('worker') or {}).get('state') != 'EXITED'):
@@ -3370,6 +3423,7 @@ class PbsManager:
         """New scopes may request an afterany keeper when real demand no longer fits."""
         if (self.settings.get('managed_afterany_successor') is not True
                 or allocation.get('status') != 'R' or not allocation.get('pilot_token')
+                or allocation.get('named_reservation')
                 or record.get('managed_successor') or record.get('resize_requested')
                 or record.get('launcher_rollover_requested')
                 or record.get('storage_maintenance_requested')
@@ -3405,14 +3459,15 @@ class PbsManager:
         for token, record in self.state['allocations'].items():
             if record['status'] != 'INTENT' or time.monotonic() < self.ensure_retry_after.get(token, 0):
                 continue
-            if ('managed_handoff' in record['spec']
+            retained = 'managed_handoff' in record['spec'] or 'managed_reservation' in record['spec']
+            if (retained
                     and (self.executor._user_stop_requested() or self.stop.is_set() or self.executor.state.closed)):
                 continue
             self.ensure_retry_after[token] = time.monotonic() + self.settings.get('request_timeout_seconds', 20)
             try:
                 replace_unsubmitted = (token in self.reconcile_dispatch_intents
                     or self.live_harvest and self.storage_launcher_paths and record['spec']['python'] not in self.storage_launcher_paths)
-                if (replace_unsubmitted and 'managed_handoff' not in record['spec']
+                if (replace_unsubmitted and not retained
                         and self.gateway.call(dict(action='intent_present', token=token))['present'] is False):
                     record['status'] = 'SUPERSEDED_UNSUBMITTED'
                     self.save()

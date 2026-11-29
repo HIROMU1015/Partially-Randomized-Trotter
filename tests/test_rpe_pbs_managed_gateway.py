@@ -70,6 +70,135 @@ def test_standard_gateway_keeps_two_nodes_and_isolates_runs(tmp_path, scheduler)
     assert {x['host_id'] for x in snapshot(root)}=={'pbs-h8-0','pbs-h8-1'}
 
 
+def test_named_reservations_are_independent_of_runs_and_preserve_a_keeper_on_handoff(tmp_path, scheduler, monkeypatch):
+    admin = tmp_path/P.RESERVED_NODES
+    old, other, next_run = (tmp_path/name for name in ('h4', 'h8', 'h4-v2'))
+    logical = 'pbs-0'
+    reserve = dict(action='reserve_nodes', slots=['node-a','node-b'],
+                   resources=spec(old,'old',logical)['resources'])
+    reserved = G.handle(admin,reserve)
+    assert set(reserved) == {'node-a','node-b'}
+    assert all(row['owner'] is None and row['status']=='Q' for row in reserved.values())
+    assert G.handle(admin,reserve) == reserved and len(scheduler.submissions)==2
+    assert all('#PBS -l place=exclhost\n' in (path/'worker.pbs').read_text() for path in scheduler.submissions)
+    with pytest.raises(ValueError,match='different fixed resources'):
+        G.handle(admin,dict(reserve,slots=['new','node-b'],resources=dict(reserve['resources'],ncpus=32)))
+    assert len(scheduler.submissions)==2
+
+    def named(root, token, slot):
+        return dict(spec(root,token,logical),managed_reservation=dict(slot=slot,minimum_remaining_seconds=300))
+
+    first = named(old,'old','node-a')
+
+    def interrupt_binding(path, value):
+        if path == old/'allocations'/'old'/'PILOT.json':
+            raise OSError('interrupted attachment')
+        G.atomic(path, value)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(P, 'atomic', interrupt_binding)
+        with pytest.raises(OSError,match='interrupted attachment'):
+            ensure(old,first)
+    with pytest.raises(ValueError,match='another run'):
+        ensure(other,named(other,'conflict','node-a'))
+    assert ensure(old,first)['pilot'] == reserved['node-a']['token']
+    assert ensure(old,first)['existing']
+    assert ensure(other,named(other,'other','node-b'))['pilot'] == reserved['node-b']['token']
+    with pytest.raises(ValueError,match='another run'):
+        G.handle(admin,dict(action='release_reserved_node',slot='node-a'))
+    G.handle(old,dict(action='delete',token='old'))
+    assert not scheduler.deletions  # Stop while still queued retains the standby node.
+
+    scheduler.jobs['1.prism']['job_state']='R'
+    assert ensure(old,named(old,'resumed','node-a'))['pilot'] == reserved['node-a']['token']
+    generation = scheduler.submissions[0]
+    pool = P.reserved_node_pool(old,'node-a')
+    original = P.claim(pool,generation,'1.prism')
+    assert original == old/'allocations'/'resumed'
+    handoff = dict(namespace=old.name, session='resumed', job_id='1.prism',
+                   pilot_token=reserved['node-a']['token'], minimum_remaining_seconds=300)
+    newer = dict(spec(next_run,'next',logical,version='v2'),managed_handoff=handoff)
+    with pytest.raises(ValueError,match='has not drained'):
+        ensure(next_run,newer)
+    G.handle(old,dict(action='delete',token='resumed'))
+    P.end(original,'WORKER_EXIT',returncode=0)
+    assert ensure(next_run,newer)['pilot'] == reserved['node-a']['token']
+    assert P.claim(pool,generation,'1.prism') == next_run/'allocations'/'next'
+    assert snapshot(next_run)[0]['job_id'] == '1.prism'
+    assert snapshot(next_run)[0]['host_id'] == logical
+    assert snapshot(next_run)[0]['named_reservation'] == 'node-a'
+    status = G.handle(admin,dict(action='reserved_nodes_status'))
+    assert status['node-a']['owner'] == next_run.name and status['node-b']['owner'] == other.name
+    assert len(scheduler.submissions)==2 and not scheduler.deletions
+
+
+def test_named_reservation_never_falls_back_to_a_new_submission(tmp_path, scheduler):
+    admin = tmp_path/P.RESERVED_NODES
+    root = tmp_path/'run'
+    request = spec(root,'first','pbs-0')
+    allocation = dict(request,managed_reservation=dict(slot='standby',minimum_remaining_seconds=300))
+    with pytest.raises(ValueError,match='has not been requested'):
+        ensure(root,allocation)
+    assert not scheduler.submissions
+    G.handle(admin,dict(action='reserve_nodes',slots=['standby'],resources=request['resources']))
+    scheduler.jobs['1.prism']['job_state'] = 'R'
+    scheduler.jobs['1.prism']['resources_used'] = {'walltime':'11:59:00'}
+    with pytest.raises(ValueError,match='remaining walltime'):
+        ensure(root,allocation)
+    status = G.handle(admin,dict(action='reserved_nodes_status'))
+    assert status['standby']['owner'] is None
+    scheduler.jobs['1.prism']['job_state'] = 'F'
+    with pytest.raises(ValueError,match='unavailable'):
+        ensure(root,allocation)
+    assert len(scheduler.submissions)==1
+
+
+def test_named_reconnect_preserves_ownership_and_recovers_stopped_intent(tmp_path,scheduler,monkeypatch):
+    admin, root = tmp_path/P.RESERVED_NODES, tmp_path/'run'
+    host = 'pbs-0'
+    first = spec(root,'first',host)
+    G.handle(admin,dict(action='reserve_nodes',slots=['standby'],resources=first['resources']))
+    reservation = dict(slot='standby',minimum_remaining_seconds=30)
+    first['managed_reservation'] = reservation
+    ensure(root,first)
+    G.handle(root,dict(action='delete',token='first'))
+    second = dict(spec(root,'second',host),managed_reservation=reservation)
+    third = dict(spec(root,'third',host),managed_reservation=reservation)
+
+    def interrupt(path,value):
+        if path == root/'allocations'/'second'/'PILOT.json':
+            raise OSError('lost attachment')
+        G.atomic(path,value)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(P,'atomic',interrupt)
+        with pytest.raises(OSError,match='lost attachment'):
+            ensure(root,second)
+    with pytest.raises(ValueError,match='still being reconciled'):
+        ensure(root,third)
+    G.handle(root,dict(action='exchange',controls={'second':dict(stop=True)}))
+    assert ensure(root,second)['stopped_before_registration']
+    assert ensure(root,third)['pilot'] == ensure(root,first)['pilot']
+    assert ensure(root,second)['stopped_before_registration']
+    scheduler.jobs['1.prism']['job_state']='R'
+    pool = P.reserved_node_pool(root,'standby')
+    assert P.claim(pool,scheduler.submissions[0],'1.prism') == root/'allocations'/'third'
+    assert not (root/'allocations'/'second'/'SESSION_START.json').exists()
+    assert len(scheduler.submissions)==1 and not scheduler.deletions
+
+
+def test_named_controller_retires_stopped_unregistered_intent(tmp_path):
+    from trottertracks.rpe_pbs import PbsManager
+    manager = object.__new__(PbsManager)
+    manager.state = dict(allocations={'stopped':dict(status='INTENT')})
+    manager.gateway = SimpleNamespace(call=lambda value:dict(stopped_before_registration=True))
+    saves = []
+    manager.save = lambda:saves.append(True)
+    manager._ensure_spec(dict(token='stopped'))
+    assert manager.state['allocations']['stopped']['status']=='SUPERSEDED_UNSUBMITTED'
+    assert saves == [True]
+
+
 def test_replacement_waits_for_drain_then_reuses_same_job_and_keeps_stop_fence(tmp_path,scheduler):
     root=tmp_path/'run'; host='pbs-h6-0'; a=spec(root,'old',host); old=ensure(root,a)
     gen=scheduler.submissions[0]; scheduler.jobs['1.prism']['job_state']='R'
@@ -183,7 +312,8 @@ def test_run_handoff_replays_owner_commit_after_lost_response(tmp_path,scheduler
     assert len(scheduler.submissions)==1 and not scheduler.deletions
 
 
-def test_controller_attaches_new_run_using_existing_predecessor_records(tmp_path, scheduler):
+@pytest.mark.parametrize('named', [False, True])
+def test_controller_attaches_new_run_using_existing_predecessor_records(tmp_path, scheduler, named):
     import sqlite3
     from contextlib import closing
     from trottertracks.rpe_pbs import PbsManager, managed_run_handoff, namespaced_remote_root
@@ -198,11 +328,29 @@ def test_controller_attaches_new_run_using_existing_predecessor_records(tmp_path
                     managed_run_handoff=dict(parent_run_id=parent.name,sessions={host:'old'}))
     previous_root = Path(namespaced_remote_root(settings, parent))
     new_root = Path(namespaced_remote_root(settings, run))
-    old_spec = spec(previous_root, 'old', host)
-    pilot = ensure(previous_root,old_spec)['pilot']
+    if named:
+        admin = previous_root.parent/P.RESERVED_NODES
+        reserved = G.handle(admin,dict(action='reserve_nodes',slots=['standby'],resources=settings['resources']))
+        old_settings = dict(settings, managed_reservations={host:'standby'})
+        del old_settings['managed_run_handoff']
+        old_gateway = SimpleNamespace(call=lambda value:G.handle(previous_root,value))
+        manager = PbsManager(SimpleNamespace(run_dir=parent),old_settings,gateway=old_gateway)
+        try:
+            old_spec = manager._submit(host,manager.configured[host],{})
+        finally:
+            manager.lock.close()
+        assert old_spec['managed_reservation']['slot'] == 'standby'
+        pilot = reserved['standby']['token']
+        physical_pool = P.reserved_node_pool(previous_root,'standby')
+    else:
+        old_spec = spec(previous_root, 'old', host)
+        pilot = ensure(previous_root,old_spec)['pilot']
+        physical_pool = P.managed_pool(previous_root,host)
+    old_token = old_spec['token']
+    settings['managed_run_handoff']['sessions'][host] = old_token
     gen = scheduler.submissions[0]
     scheduler.jobs['1.prism']['job_state'] = 'R'
-    previous = P.claim(P.managed_pool(previous_root,host),gen,'1.prism')
+    previous = P.claim(physical_pool,gen,'1.prism')
     P.end(previous,'WORKER_EXIT',returncode=0)
     pbs = parent/'distributed/pbs'
     for path,value in [
@@ -211,8 +359,8 @@ def test_controller_attaches_new_run_using_existing_predecessor_records(tmp_path
         (parent/'STOP_REQUESTED.json',{'reason':'USER_REQUESTED_STOP'}),
         (parent/'PROBLEM.json',{'problem':{'system':'ARTIFICIAL'}}),
         (run/'PROBLEM.json',{'problem':{'system':'ARTIFICIAL'}}),
-        (pbs/'SETTINGS.json',{'remote_root':str(previous_root)}),
-        (pbs/'STATE.json',{'allocations':{'old':{'spec':old_spec,'observed':snapshot(previous_root)[0]}}}),
+        (pbs/'SETTINGS.json',G.read(pbs/'SETTINGS.json',{'remote_root':str(previous_root)})),
+        (pbs/'STATE.json',{'allocations':{old_token:{'spec':old_spec,'observed':snapshot(previous_root)[0]}}}),
     ]:
         G.atomic(path,value)
     with closing(sqlite3.connect(parent/'distributed/QUEUE.sqlite3')) as db:
@@ -239,7 +387,7 @@ def test_controller_attaches_new_run_using_existing_predecessor_records(tmp_path
     finally:
         manager.lock.close()
     assert submitted['managed_handoff']['pilot_token'] == pilot
-    replacement = P.claim(P.managed_pool(previous_root,host),gen,'1.prism')
+    replacement = P.claim(physical_pool,gen,'1.prism')
     assert replacement == new_root/'allocations'/submitted['token']
     assert G.read(replacement/'SPEC.json')['run_id'] == str(run)
     assert G.read(replacement/'PROFILE.json')['pbs']['worker_source'] == 'v2'
@@ -275,9 +423,16 @@ def test_legacy_token_is_not_converted_or_resubmitted(tmp_path,scheduler):
 
 
 @pytest.mark.parametrize('new_run', [False, True])
-def test_keeper_runs_two_artificial_workers_in_one_reservation(tmp_path,scheduler,monkeypatch,new_run):
+@pytest.mark.parametrize('named', [False, True])
+def test_keeper_runs_two_artificial_workers_in_one_reservation(tmp_path,scheduler,monkeypatch,new_run,named):
     root=tmp_path/'run'; next_root=tmp_path/'continuation' if new_run else root
     host='pbs-h8-0'; a=spec(root,'old',host); b=spec(next_root,'new',host,version='v2')
+    if named:
+        G.handle(tmp_path/P.RESERVED_NODES,dict(action='reserve_nodes',slots=['standby'],resources=a['resources']))
+        reservation = dict(slot='standby',minimum_remaining_seconds=30)
+        a['managed_reservation'] = reservation
+        if not new_run:
+            b['managed_reservation'] = reservation
     # Actual harmless child command under each distinct version root.
     for s in (a,b):
         script=Path(s['transport_root'])/'scripts'/'run_rpe_pbs_worker.py';script.parent.mkdir(parents=True)
@@ -336,6 +491,8 @@ def test_controller_checks_capability_before_any_ensure(tmp_path):
                 g.call(dict(action='ensure',spec={}))
                 with pytest.raises(ValueError,match='does not support managed RUN handoff'):
                     g.call(dict(action='ensure',spec={'managed_handoff':{}}))
+                with pytest.raises(ValueError,match='does not support named reservations'):
+                    g.call(dict(action='ensure',spec={'managed_reservation':{}}))
                 g.call(dict(action='ensure',spec={}))
                 assert log.read_text().splitlines()==['managed_capabilities','ensure','ensure']
         finally:g.close()
