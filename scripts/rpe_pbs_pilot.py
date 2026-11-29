@@ -524,6 +524,8 @@ def bind_run_handoff(root, local_pool, pool, source, spec):
     binding = dict(token=current, managed_host=pool.name, managed_origin=pool.parents[1].name)
     if owner == target:
         return binding  # Finish a committed handoff even if the node expired meanwhile.
+    if read(root/'allocations'/spec['token']/'CONTROL.json', {}).get('stop'):
+        raise ValueError('The continuation worker session has been stopped')
     fixed = read(generation/'SPEC.json', {})
     if fixed.get('run_handoff') is not True:
         raise ValueError('The physical PBS reservation predates managed RUN handoff')
@@ -550,7 +552,9 @@ def bind_run_handoff(root, local_pool, pool, source, spec):
             or observed['scheduler'].get('Job_Name') != 'RPE'+current[:12]):
         raise ValueError('The selected physical PBS reservation is no longer running')
     resources = observed['scheduler'].get('Resource_List', {})
-    used = observed['scheduler'].get('resources_used', {}).get('walltime', '00:00:00')
+    used = observed['scheduler'].get('resources_used', {}).get('walltime')
+    if used is None:
+        raise ValueError('PBS has not reported the selected reservation walltime usage')
     remaining = gateway.seconds(resources['walltime']) - gateway.seconds(used)
     need = spec['resources']
     minimum = transfer['minimum_remaining_seconds']
@@ -1008,13 +1012,16 @@ def session_snapshot(root, finished=None, *, scheduler=None, force=False):
         row = dict(observations[key])
         row.update(token=directory.name, directory=str(directory), pilot_token=token, reservation_status=row['status'],
                    allocation=read(directory/'ALLOCATION.json'), worker=read(directory/'STATE.json'))
+        started = (directory/'SESSION_START.json').is_file()
+        if binding.get('managed_host') is not None:
+            row['session_started'] = started
         gateway.record_scheduler_end(directory, row.get('job_id'), row.get('scheduler') or {}, physical_token=token)
         ended = ended_sessions[directory]
         if row['status'] in ('SUBMIT_LOST','HISTORY_ABSENT_NODE_LOCK_FREE'):
             ended = read(directory/'SESSION_END.json')
         if ended:
             row.update(status='F', exit_status=ended.get('returncode'), session_end=ended)
-        elif row['status'] == 'R' and not (directory/'SESSION_START.json').exists():
+        elif row['status'] == 'R' and not started:
             row['status'] = 'Q'  # Another run may still be draining on this node.
         control=read(directory/'CONTROL.json',{})
         if control.get('stop') or control.get('pause'):

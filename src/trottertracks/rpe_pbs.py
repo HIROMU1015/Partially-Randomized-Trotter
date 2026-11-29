@@ -2856,6 +2856,14 @@ class PbsManager:
         return estimate()
 
     def _submit(self, host, worker, demand, requests=()):
+        handoff = getattr(self, 'managed_handoffs', {}).get(host)
+        if handoff:
+            prior = next((row for row in self.state['allocations'].values()
+                          if row['spec']['profile']['host_id'] == host and 'managed_handoff' in row['spec']), None)
+            if prior is not None:
+                if (prior.get('observed') or {}).get('session_started') is not True:
+                    raise ValueError('Selected PBS reservation ended before the continuation worker started')
+                handoff = None  # Later allocations follow the normal policy once attachment worked.
         token = uuid.uuid4().hex
         if self.hold_node and (alongside:=known_independent_search_jobs(self.executor.run_dir)):
             demand=dict(demand,alongside_search_job_ids=alongside)
@@ -3006,9 +3014,7 @@ class PbsManager:
         spec = dict(token=token, profile=profile, resources=resources,
             python=interpreter, transport_root=self.settings['transport_root'],
             run_id=str(self.executor.run_dir), reason=demand)
-        if (handoff := getattr(self, 'managed_handoffs', {}).get(host)) and not any(
-                row['spec']['profile']['host_id'] == host and 'managed_handoff' in row['spec']
-                for row in self.state['allocations'].values()):
+        if handoff:
             estimates = [n for request in requests if (n := task_estimate(request, self.settings, host))]
             minimum = math.ceil(min(estimates, default=0) + self.settings.get('drain_seconds', 30))
             spec['managed_handoff'] = dict(handoff, minimum_remaining_seconds=minimum)
@@ -3398,6 +3404,9 @@ class PbsManager:
             self._advance_deferred_evidence()
         for token, record in self.state['allocations'].items():
             if record['status'] != 'INTENT' or time.monotonic() < self.ensure_retry_after.get(token, 0):
+                continue
+            if ('managed_handoff' in record['spec']
+                    and (self.executor._user_stop_requested() or self.stop.is_set() or self.executor.state.closed)):
                 continue
             self.ensure_retry_after[token] = time.monotonic() + self.settings.get('request_timeout_seconds', 20)
             try:

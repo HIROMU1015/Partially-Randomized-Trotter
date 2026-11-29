@@ -525,6 +525,17 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(gateway.calls[0]['spec']['token'], token)
             self.assertEqual(P.read(manager.path)['allocations'][token]['status'], 'INTENT')
 
+    def test_stop_skips_retry_of_pending_managed_run_handoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager, executor, gateway = self.manager(directory)
+            token = self.submit(manager)
+            manager.state['allocations'][token]['spec']['managed_handoff'] = {'session':'parent'}
+            executor._user_stop_requested = lambda: True
+            gateway.calls.clear()
+            with patch.object(manager, '_demand', return_value=([], [], 0, 0)):
+                manager.cycle()
+            self.assertFalse(any(call['action']=='ensure' for call in gateway.calls))
+
     def test_confirmed_shared_pilot_replays_owned_assignment_with_no_queued_work(self):
         with tempfile.TemporaryDirectory() as directory:
             manager, executor, gateway = self.manager(directory)

@@ -789,7 +789,7 @@ H4、H6、H8などの運用機能（中央制御・最適化器の実行管理�
 
 - 同じ問題の継続版を用意し、後継RUNの `executor.prior_run_dirs` に元RUNを含める。予約を引き継ぐ論理hostごとに、後継版の `executor.distributed.pbs.managed_run_handoff` へ `{"parent_run_id":"search-…","sessions":{"pbs-0":"元セッションtoken"}}` を設定する。元のセッションtokenは中央の `distributed/pbs/STATE.json` で確認する。PBS job IDと物理予約tokenは元RUNの観測から取得する。
 - 元RUNを通常Stopし、旧workerと子プロセスの終了、対象hostの試行の回収と所有を確認してから後継RUNを通常Startする。開始時の既存照合に加え、引継ぎ先の通常割当で同じPBS job ID、キュー、CPU、RAM、残りwalltimeを再確認する。対象の予約は一度に一つのRUNが使用し、両RUNのspoolと試行記録は各RUNに残す。
-- 引継ぎ対応gatewayから作成した管理型予約が対象。指定した予約が満了した場合や資源・所有の照合が通らない場合は、そのhostの引継ぎ要求を保留する。別の予約を選ぶときは継続版の配置を明示的に選び直す。予約の引継ぎが完了した後の解放は、現在の所有RUNで行う。
+- 引継ぎ対応gatewayから作成した管理型予約が対象。keeperが後継セッションを取得する前に指定予約が満了した場合や資源・所有の照合が通らない場合は、そのhostの引継ぎ要求を保留する。別の予約を選ぶときは継続版の配置を明示的に選び直す。予約の引継ぎが完了した後の解放は、現在の所有RUNで行う。
 
 ### 2026-11-27: 共通保存方針（H-chain）
 

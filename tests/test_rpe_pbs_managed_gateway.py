@@ -24,7 +24,8 @@ def scheduler(monkeypatch):
             job = f'{len(submissions)+1}.prism'
             submissions.append(directory)
             jobs[job] = dict(Job_Name='RPE'+directory.name[:12], job_state='Q',
-                             Resource_List=G.read(directory/'SPEC.json')['resources'])
+                             Resource_List=G.read(directory/'SPEC.json')['resources'],
+                             resources_used={'walltime':'00:00:00'})
             return subprocess.CompletedProcess(cmd, 0, job, '')
         if cmd[0] == '/opt/pbs/bin/qdel':
             deletions.append(cmd[1]); jobs[cmd[1]]['job_state']='F'
@@ -111,6 +112,14 @@ def test_continuation_reuses_keeper_with_separate_spools_and_fences_old_owner(tm
         ensure(new,second)
     G.handle(old,dict(action='delete',token='old-session'))
     P.end(previous,'WORKER_EXIT',returncode=0)
+    G.handle(other,dict(action='exchange',controls={'stopped':dict(stop=True)}))
+    stopped = dict(spec(other,'stopped',host),managed_handoff=transfer)
+    with pytest.raises(ValueError,match='has been stopped'):
+        ensure(other,stopped)
+    assert P.managed_owner(P.managed_pool(old,host))['namespace'] == old.name
+    del job['resources_used']
+    with pytest.raises(ValueError,match='has not reported.*walltime'):
+        ensure(new,second)
     job['resources_used'] = {'walltime':'11:59:59'}
     with pytest.raises(ValueError, match='remaining walltime'):
         ensure(new,second)
@@ -170,6 +179,7 @@ def test_run_handoff_replays_owner_commit_after_lost_response(tmp_path,scheduler
         ensure(new,spec(new,'competing-intent',host))
     scheduler.jobs['1.prism']['job_state']='F'
     assert ensure(new,request)['pilot']==pilot
+    assert snapshot(new)[0]['session_started'] is False
     assert len(scheduler.submissions)==1 and not scheduler.deletions
 
 
@@ -219,6 +229,13 @@ def test_controller_attaches_new_run_using_existing_predecessor_records(tmp_path
     manager = PbsManager(SimpleNamespace(run_dir=run,prior_run_dirs=[parent]),settings,gateway=gateway)
     try:
         submitted = manager._submit(host, manager.configured[host], {})
+        # A persisted binding can become terminal before the keeper claims
+        # the new session. The next controller allocation must still hold.
+        record = manager.state['allocations'][submitted['token']]
+        record.update(status='F',observed=snapshot(new_root)[0])
+        assert record['observed']['session_started'] is False
+        with pytest.raises(ValueError, match='ended before the continuation'):
+            manager._submit(host, manager.configured[host], {})
     finally:
         manager.lock.close()
     assert submitted['managed_handoff']['pilot_token'] == pilot
@@ -227,6 +244,7 @@ def test_controller_attaches_new_run_using_existing_predecessor_records(tmp_path
     assert G.read(replacement/'SPEC.json')['run_id'] == str(run)
     assert G.read(replacement/'PROFILE.json')['pbs']['worker_source'] == 'v2'
     assert snapshot(new_root)[0]['job_id'] == '1.prism'
+    assert snapshot(new_root)[0]['session_started'] is True
     assert len(scheduler.submissions) == 1 and not scheduler.deletions
 
 
