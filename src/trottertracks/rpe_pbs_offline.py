@@ -15,7 +15,6 @@ import subprocess
 import time
 
 from .rpe_q3_worker import atomic, digest, read
-from .rpe_search_view import publish_search_view
 
 
 def delta_export_enabled(plan):
@@ -1840,6 +1839,9 @@ def publish_partition_view(run, *, locked=False):
     status=optional(run/'PBS_PARTITION_STATUS.json') or {}
     result_path = run/'ROUND_RESULT.json'
     hchain = plan['round'].get('hchain')
+    if hchain:
+        # Worker launchers also bundle this module, but only the controller publishes the view.
+        from .rpe_search_view import publish_search_view
     if status.get('publication_revision')==revision:
         updated=dict(status,coverage=coverage,pbs_complete=all_parts_finished(plan,coverage))
         if updated!=status:

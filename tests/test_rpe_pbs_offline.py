@@ -643,12 +643,14 @@ def test_selected_bundled_offline_module_is_not_shadowed_by_pinned_root(tmp_path
     import run_rpe_pbs_storage_worker as launcher
     packed=tmp_path/'selected.pyz'
     with zipfile.ZipFile(packed,'w') as archive:
-        archive.writestr('trottertracks/rpe_pbs_offline.py','RELEASE = "selected"\n')
+        archive.write(fixed.__file__,'trottertracks/rpe_pbs_offline.py')
     name='trottertracks.rpe_pbs_offline'
     monkeypatch.setitem(sys.modules,name,fixed)
     monkeypatch.setattr(trottertracks,'rpe_pbs_offline',fixed)
+    # The pinned checkout can predate the central search view.
+    monkeypatch.setitem(sys.modules,'trottertracks.rpe_search_view',None)
     result=launcher.load_bundled_offline(packed)
-    assert result.RELEASE=='selected'
+    assert result.OfflineSearch is not fixed.OfflineSearch
     assert result.__file__.startswith(str(packed))
     assert sys.modules[name] is result and trottertracks.rpe_pbs_offline is result
 
