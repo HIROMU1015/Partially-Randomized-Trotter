@@ -143,10 +143,15 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 expected=preparation_request(packet,packet_sha,stage,batch,source=settings['provider_source'],
                     assets=settings['assets'],spectral_signals=bool(settings.get('spectral_signals')),
                     openblas_coretype=core)['preparation']
-                # The additional scipy.linalg import was a metadata probe,
-                # not a change in the fixed provider or scientific command.
+                # These additional imports are metadata/readiness probes,
+                # not changes in the fixed provider or scientific command.
                 old_runtime=dict(prep['runtime_requirements']);new_runtime=dict(expected['runtime_requirements'])
-                if old_runtime.get('imports')==['numpy'] and new_runtime.get('imports')==['numpy','scipy.linalg']:
+                old_imports=old_runtime.get('imports',[]);new_imports=new_runtime.get('imports',[])
+                if (old_imports in ([],['numpy'],['numpy','scipy.linalg'])
+                        and new_imports in (['numpy','scipy.linalg'],
+                                            ['matplotlib.pyplot','openfermionpyscf'],
+                                            ['matplotlib.pyplot','openfermionpyscf','numpy','scipy.linalg'])
+                        and set(old_imports)<=set(new_imports)):
                     old_runtime['imports']=new_runtime['imports']
                 if old_runtime!=new_runtime or prep['command']!=expected['command']:
                     rejected['RUNTIME_OR_COMMAND_DIFFERS']+=1;continue

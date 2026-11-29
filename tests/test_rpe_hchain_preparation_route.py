@@ -88,6 +88,41 @@ def test_startup_mismatch_reports_exact_values_before_any_leaf(tmp_path, capsys)
     assert not (tmp_path/'signals').exists()
 
 
+def test_legacy_provider_dependency_checks_preserve_blas_probe():
+    cell=dict(id='signal',method='FULL',R_outer=None)
+    plan=dict(cases=[dict(rounds=[cell])],scope=dict(system='H8',price_paths=1),
+              owner='fixture',binding={'system':'H8'})
+    request=hchain.preparation_request(plan,'a'*64,'signal',[['signal',0]],
+        source={'commit':'b'*40},assets={},openblas_coretype='HASWELL')
+    runtime=request['preparation']['runtime_requirements']
+    assert runtime['imports']==['matplotlib.pyplot','openfermionpyscf','numpy','scipy.linalg']
+    assert runtime['packages']=={'numpy':'1.26.4','qiskit':'1.3.0'}
+
+
+def test_cli_preserves_startup_failure_even_with_provider_package_shadowing(tmp_path):
+    import hashlib,json,os,subprocess
+    provider=tmp_path/'provider';provider.mkdir()
+    (provider/'trottertracks').mkdir()
+    (provider/'trottertracks/__init__.py').write_text('')
+    (provider/'h6_scope_worker.py').write_text(
+        'def startup(*args):\n    import trottertracks\n    raise ModuleNotFoundError("fixture original dependency missing")\n')
+    plan=tmp_path/'PLAN.json'
+    plan.write_text(json.dumps(dict(cases=[dict(rounds=[dict(id='leaf',method='FULL',R_outer=None)])],
+                        scope=dict(price_paths=1),owner='fixture')))
+    output=tmp_path/'out'
+    env=dict(os.environ);env.pop('PYTHONPATH',None)
+    result=subprocess.run([sys.executable,'-B',str(ROOT/'scripts/run_rpe_hchain_preparation.py'),
+        '--provider',str(provider),'--assets',str(tmp_path),'--plan',str(plan),'--output',str(output),
+        '--stage','signal','--targets','[["leaf",0]]'],env=env,capture_output=True,text=True)
+    assert result.returncode!=0
+    assert 'fixture original dependency missing' in result.stderr
+    assert 'StartupMismatch: HCHAIN_STARTUP_MISMATCH: startup_exception' in result.stderr
+    receipt=json.loads((output/'HCHAIN_STARTUP_FAILURE.json').read_text())
+    assert receipt['plan_sha256']==hashlib.sha256(plan.read_bytes()).hexdigest()
+    assert receipt['budget_disposition']=='CONSUMED_STARTUP' and not receipt['automatic_retry']
+    assert not (output/'signals').exists()
+
+
 def test_startup_hold_is_shared_by_batches_of_the_same_fixed_owner(tmp_path):
     from trottertracks.rpe_preparation_worker import hchain_startup_hold
     profile = dict(work_dir=str(tmp_path), host_id='local', interpreter='fixed-python')

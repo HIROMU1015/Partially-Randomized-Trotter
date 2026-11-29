@@ -56,12 +56,17 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     if plan.get('provider_contract') is not None:
         from rpe_hchain_q3 import declared_provider_contract
         runtime['packages']=declared_provider_contract(plan['binding'],plan['provider_contract'])['packages']
+    elif plan['scope'].get('system') in ('H6', 'H8'):
+        # Historical frozen providers eagerly import these dependencies via
+        # trotterlib.__init__. Check them before starting numerical startup.
+        runtime['imports'] = ['matplotlib.pyplot', 'openfermionpyscf']
     if openblas_coretype is not None:
         from trottertracks.rpe_preparation_worker import valid_openblas_core
         declared=(plan.get('provider_contract') or {}).get('openblas_coretype')
         if not valid_openblas_core(openblas_coretype,declared) or (declared is not None and declared!=openblas_coretype):
             raise ValueError("Unsupported fixed H-chain OpenBLAS core")
-        runtime.update(openblas_coretype=openblas_coretype,imports=["numpy","scipy.linalg"])
+        runtime.update(openblas_coretype=openblas_coretype,
+                       imports=[*runtime.get('imports', []), "numpy", "scipy.linalg"])
         if declared is not None:runtime['declared_openblas_coretype']=declared
     request = dict(method="HCHAIN", route=dict(kind="preparation"),
                 original_contract=dict(scope_owner=plan["owner"], binding=plan["binding"], plan_sha256=plan_sha),
@@ -321,12 +326,19 @@ def main():
     except StartupMismatch as error:
         # Numerical startup has already executed; never classify this as a
         # prelaunch rejection or authorize another scientific call.
-        from trottertracks.rpe_preparation_worker import put
         try:
-            put(args.output/'HCHAIN_STARTUP_FAILURE.json', dict(
+            # The pinned provider can prepend a different trottertracks
+            # package to sys.path. Do not import transport code from inside
+            # the provider's exception handler or mask the original failure.
+            receipt = dict(
                 schema='HCHAIN_STARTUP_FAILURE_V1', plan_sha256=hashlib.sha256(plan_bytes).hexdigest(),
                 stage=args.stage, field=error.field, numerical_startup=True, leaf_started=False,
-                automatic_retry=False, budget_disposition='CONSUMED_STARTUP'))
+                automatic_retry=False, budget_disposition='CONSUMED_STARTUP')
+            args.output.mkdir(parents=True, exist_ok=True)
+            path = args.output/'HCHAIN_STARTUP_FAILURE.json'
+            temporary = path.with_name(path.name+'.tmp-'+str(os.getpid()))
+            temporary.write_text(json.dumps(receipt,indent=2)+'\n')
+            temporary.replace(path)
         except OSError as write_error:
             print('Startup diagnostic write failed: '+str(write_error), file=sys.stderr, flush=True)
         raise
