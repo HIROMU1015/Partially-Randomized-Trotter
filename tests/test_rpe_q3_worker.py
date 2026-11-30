@@ -103,6 +103,7 @@ class WorkerTests(unittest.TestCase):
         from concurrent.futures import Future
         from types import SimpleNamespace
         worker=object.__new__(W.Worker);worker._native_proofs={};worker._native_probes={}
+        worker.profile = {}
         worker.eligibility_challenges=[dict(job_id=j,request={'route':{'kind':'artificial'}}) for j in ('fast','slow')]
         submitted={}
         def submit(fn,item,report):

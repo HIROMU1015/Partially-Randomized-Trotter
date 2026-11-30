@@ -3457,7 +3457,7 @@ class DistributedExecutor(ConcurrentExecutor):
         return request.get('preparation') if request.get('route', {}).get('kind') == 'preparation' else None
 
     def _preparation_dependency_outcome(self, predecessor):
-        row = self.store.row(predecessor)
+        row = self.store.attempt_owner(predecessor)
         if row is None or row['state'] != 'ACCEPTED':
             raise ValueError('Preparation dependency is not accepted: '+predecessor)
         path = self.run_dir/'jobs'/row['method']/predecessor/'OUTCOME.json'
@@ -3726,6 +3726,9 @@ class DistributedExecutor(ConcurrentExecutor):
         modified = set()
         for job_id, (record, checked, error) in reports.items():
             old=rows.get(job_id)
+            if old is not None and (old['state'] not in ('QUEUED', 'CANCELLED')
+                                    or old['detail'].get('prelaunch_recovery') is True):
+                continue
             # Identical successful metadata reports do not change a queued
             # reservation. Avoid taking the global lock and DB write per poll.
             if (error is None and checked is not None and old is not None
@@ -3738,12 +3741,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     break
                 if self.preparation_pending.get(job_id) is not record:
                     continue
-                old = rows.get(job_id)
                 owner = self.store.attempt_owner(job_id)
                 if owner is not None and owner['state'] not in ('QUEUED', 'CANCELLED'):
-                    continue
-                if old is not None and (old['state'] not in ('QUEUED', 'CANCELLED')
-                                        or old['detail'].get('prelaunch_recovery') is True):
                     continue
                 decision=deepcopy(record['decision']);changed=False
                 try:
@@ -4848,7 +4847,6 @@ class DistributedExecutor(ConcurrentExecutor):
             self.log(event='DISTRIBUTED_RPC_LOCK_HELD', endpoint=path, host_id=host, seconds=held)
 
     def rpc(self, path, value):
-        from . import rpe_q3_coordinator as Q
         if path in ('/v1/complete','/v1/state') and value.get('job_id') and value.get('attempt_id'):
             owner=self.store.attempt_owner(value['job_id'])
             if owner is not None and (value.get('host_id'),value['attempt_id'])==(owner['host_id'],owner['attempt_id']):
@@ -4901,26 +4899,20 @@ class DistributedExecutor(ConcurrentExecutor):
                 # Direct HTTP acquisition does not consume the advisory list.
                 response['artifact_inventory_ack']=revision
             return response
-        with self._rpc_queue_lock(path, host):
-            row = self.store.row(value['job_id'])
-            attempt = value['attempt_id']
-            if row is None or row['host_id'] != host or row['attempt_id'] != attempt:
-                if path == '/v1/state':
+        if path == '/v1/state':
+            with self._rpc_queue_lock(path, host):
+                row = self.store.report_worker_state(host, value)
+                if row is None:
                     # Shared spools can contain an earlier attempt of the
                     # same job. Acknowledge the notification without adopting it.
                     return dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
-                raise ValueError('Different execution host/attempt')
-            job = self.run_dir/'jobs'/row['method']/row['job_id']
-            task = s.tasks.get(job)
-            if path == '/v1/state':
-                if value.get('request_sha256', row['request_sha256']) != row['request_sha256']:
-                    return dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
                 if row['state'] == 'ACCEPTED' and 'request_sha256' in value:
                     return dict(ok=True, disposition='STATE_ALREADY_ACCEPTED', completion_sha256=row['completion_sha256'])
-                if row['state'] != 'ACCEPTED':
-                    updated = self.store.update(host, row['job_id'], value['attempt_id'], value['state'], value.get('detail'))
-                    if (value['state'] == 'UNKNOWN' and not s.closed and not s.failure
-                            and not self._user_stop_requested() and self._restore_pbs_unstarted(updated)):
+                if row['state'] == 'UNKNOWN':
+                    job = self.run_dir/'jobs'/row['method']/row['job_id']
+                    task = s.tasks.get(job)
+                    if (not s.closed and not s.failure and not self._user_stop_requested()
+                            and self._restore_pbs_unstarted(row)):
                         if task and task.status == 'RUNNING':
                             transition_task(s,task,'QUEUED')
                             task.started,task.error=False,None
@@ -4931,11 +4923,11 @@ class DistributedExecutor(ConcurrentExecutor):
                         self.uncounted.discard(job)
                         s.cv.notify_all()
                         return dict(ok=True, disposition='REQUEUED_PROVED_UNSTARTED')
-                    if value['state'] == 'UNKNOWN' and task and task.status == 'RUNNING':
+                    if task and task.status == 'RUNNING':
                         task.error = 'WORKER_UNKNOWN:'+str(value.get('detail'))
                         self._finished(task, None, row['assigned_epoch'])
                 return dict(ok=True)
-            raise ValueError('Unknown Q3 RPC endpoint')
+        raise ValueError('Unknown Q3 RPC endpoint')
 
     def _poll(self, host, value):
         started = checkpoint = time.monotonic()
@@ -5258,10 +5250,9 @@ class DistributedExecutor(ConcurrentExecutor):
                                  host_admission=admission, waiting_for_discovery=unknown)
         # Prefix locality is considered only among eligible hosts for
         # the same first dispatchable task, never an unsupported host.
-        if eligible and not self._preparation_request(self.store.row(eligible[0].job.name)['request']) and time.monotonic()-eligible[0].enqueue < self.distributed.get('affinity_wait_seconds', .2):
+        if eligible and time.monotonic()-eligible[0].enqueue < self.distributed.get('affinity_wait_seconds', .2):
             first = self.store.row(eligible[0].job.name)
-            key = Q.prefix_key(first['request'])
-            if key not in value.get('cached_prefixes', []):
+            if first and not self._preparation_request(first['request']) and (key := Q.prefix_key(first['request'])) not in value.get('cached_prefixes', []):
                 preferred = [h for h, info in self.hosts.copy().items() if h != host and info['slots'] > 0
                     and self._host_rank(h) <= self._host_rank(host)
                     and self._host_new_slots(h, info.get('reported_slots', info['slots']),
@@ -5318,18 +5309,18 @@ class DistributedExecutor(ConcurrentExecutor):
             # predicted writes conservatively until a terminal receipt arrives.
             reserved_storage = reserved_memory = new_memory = 0
             resource_owners = self._resource_owners(host, owned_now, value.get('resource_report'))
+            host_owners = [row for row in owned_now if row['host_id'] == host]
+            owner_rows = self.store.rows_for(row['job_id'] for row in host_owners)
             storage = (value.get('resource_report') or {}).get('storage') or {}
             excluded = {tuple(Path(path).parts[-2:]) for path in storage.get('excluded_paths', ())}
             current_owners = {row['attempt_id'] for row in resource_owners}
-            for owned in owned_now:
-                if owned['host_id'] != host:
-                    continue
-                old = self.store.row(owned['job_id'])
+            for owned in host_owners:
+                old = owner_rows[owned['job_id']]
                 existing_forecast = self._preparation_forecast(host, old)
                 # PBS storage is shared between physical allocations. Release
                 # forecast bytes only for an explicitly excluded attempt path.
                 if (owned['job_id'], owned['attempt_id']) not in excluded:
-                    saved_reservation = json.loads(owned['detail']).get('storage_reservation_bytes', 0)
+                    saved_reservation = old['detail'].get('storage_reservation_bytes', 0)
                     reserved_storage += max(saved_reservation, existing_forecast.get('storage_bytes', 0))
                 if owned['attempt_id'] in current_owners:
                     reserved_memory += existing_forecast.get('memory_bytes', 0)
@@ -5343,7 +5334,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 free_memory = resource_pool['memory_bytes'] - GIB
                 for owned in resource_owners:
                     if self._uses_pbs_task_resources(owned):
-                        old = self.store.row(owned['job_id'])
+                        old = owner_rows[owned['job_id']]
                         if (launch_fit := standby_owners.get(owned['job_id'])) is not None:
                             standby_cpu += launch_fit['cpu']
                             standby_memory += launch_fit['memory_bytes']
@@ -5472,6 +5463,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     phase='ASSIGNED',pbs_standby=standby,
                     provider=(row['request'].get('preparation') or {}).get('provider'),
                     eligible_hosts=(row['eligibility'] or {}).get('eligible_host_ids'))))
+        mark('claim_assignments')
         # SQLite ownership was committed in one transaction. File publication
         # and progress logging no longer serialize unrelated worker polls.
         for row, view, event in publications:

@@ -42,6 +42,26 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(new,old)
         self.assertEqual([e['event'] for e in self.store.events()].count('RUNNING'),1)
 
+    def test_worker_report_keeps_owner_and_launch_reservation(self):
+        self.reserve()
+        reservation = dict(cpu=2, memory_bytes=100)
+        row, = self.store.claim('worker', 1, assignment_detail={'pbs_launch_resources': reservation})
+        report = {key: row[key] for key in ('job_id', 'attempt_id', 'request_sha256')}
+        report.update(state='RUNNING', detail={'pid': 42})
+        self.assertIsNone(self.store.report_worker_state('foreign', report))
+        self.assertIsNone(self.store.report_worker_state('worker', dict(report, request_sha256=None)))
+        self.assertEqual(self.store.row('j1')['state'], 'ASSIGNED')
+
+        updated = self.store.report_worker_state('worker', report)
+        self.assertEqual(updated['detail'], dict(pid=42, pbs_launch_resources=reservation))
+        self.assertEqual(self.store.report_worker_state('worker', report), updated)
+        self.assertEqual([event['event'] for event in self.store.events()].count('RUNNING'), 1)
+
+        self.complete(row)
+        accepted = self.store.report_worker_state('worker', report)
+        self.assertEqual(accepted['state'], 'ACCEPTED')
+        self.assertEqual(accepted['completion_sha256'], self.store.row('j1')['completion_sha256'])
+
     def test_delta_snapshot_tracks_changed_jobs_not_whole_queue(self):
         self.reserve('a');self.reserve('b')
         rev,changed,rows=self.store.queue_rows_delta(['a','b'],None,{})

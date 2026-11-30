@@ -290,6 +290,7 @@ PBSの容量計測を同梱したworkerは、セッションを作る前に実�
 - PBSの信号は、要求登録から割当までの時間をbundle転送、固定入力照合、受付・予算待ちに分けて記録する。大きな既存bundleの先行配置は、対象runの要求、PBSの残容量、転送前後のSHA-256を確認する。保存入力の木（tree）を照合するときは、既存の `git show` 表示に対するハッシュを継承する。
 - PBSの固定PFランタイムは、worker profileが選択した `runs/preparation-metadata-cache` を自動で書き込み可能にする。共有キャッシュは各workerの容量集計に含める。ランタイムを配置・更新するときは、保存要求を使い、個別のキャッシュ指定を足さずに事前検査が通ることを確認する。
 - 結果の展開・ハッシュと入力の検証は割当の共有ロック外で行う。割当と結果受理は、固定REQUESTと元attemptを再照合して台帳へ一度だけ反映する。`DISTRIBUTED_RPC_LOCK_WAIT` と `DISTRIBUTED_RPC_LOCK_HELD` で、照会が待った時間と各RPCがロックを保持した時間を照合する。 読込確認が必要な候補は、workerの空きと照合枠に合わせて照会ごとに巡回する。候補の照合はworker側で行い、中央は実割当の既存の固定版検査を通す。
+- worker状態の所有確認と更新は同じSQLiteトランザクションで行う。次の割当に必要な既存attemptの行はまとめて読み、ストレージ・CPU・メモリの会計で共有する。`POLL_PHASE_TIMING` の `claim_assignments` で割当確定までの時間を確認できる。
 - PBSは、adapter終了とローカル回収が済んだ全工程について、CPU・RAMの予約を次の割当に使う。受理までjobとattemptの所有を保持する。大きい準備結果の転送中も、別attemptの起動と状態通知を進める。稼働中の回収が遅れた場合は、固定gatewayで保存済み成果を複数件まとめて回収し、通常の受理経路で照合する。
 - PBS workerの配置は、対象の固定checkoutと固定Python・profileで `--check-imports` を通してから切り替える。workerが異常終了した場合は、子プロセスの終了後に元セッションの終了記録を保存し、同じノードで待機する。以前の投入意図は、gatewayにSTOP通知だけが残り、PBSジョブやworkerセッションの生成記録がない場合に差し替えられる。既存予約と結果は元の所有に沿って照合する。
 - PBSが直接実行する `.pyz` は、固定Pythonを指定するshebangと所有者の実行権限を付けて配置し、配置先でファイル自体を実行して `--check-imports` を通す。切替後はworkerセッションの開始と最初の割当を確認する。起動直後に終了した場合はPBSの `SESSION_END.json` と `PBS.stderr` を照合する。

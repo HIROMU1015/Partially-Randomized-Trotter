@@ -736,35 +736,56 @@ class JobStore:
             raise ValueError('Unsupported worker state: ' + str(state))
         with self._connection(write=True) as db:
             old = self._owned(db, host_id, job_id, attempt_id)
-            if state != old['state'] and state not in _TRANSITIONS.get(old['state'], set()):
-                raise ValueError('Worker state regression: ' + old['state'] + ' -> ' + state)
-            now = time.time()
-            started = old['started_epoch']
-            if started is None and state in ('STARTING', 'RUNNING', 'COMPLETED_PENDING_TRANSFER'):
-                started = now
-            if state == old['state'] == 'UNKNOWN':
-                previous = json.loads(old['detail'])
-                for field in ('prelaunch_rejection', 'pbs_admission_exit', 'pbs_attempt_exit', 'technical_q3_exit'):
-                    if previous.get(field) and not (detail or {}).get(field):
-                        detail = previous  # an older poll cannot discard a verified exit
-                        break
-            # Preserve the exact operational envelope while replay is still
-            # possible. A worker's status detail is not a new assignment.
-            previous = json.loads(old['detail'])
-            detail = dict(detail or {})
-            if state == 'ASSIGNED' and 'preparation_workload' in previous:
-                detail['preparation_workload'] = previous['preparation_workload']
-            for field in ('pbs_launch_resources', 'pbs_allocation_token', 'storage_reservation_bytes'):
-                if field in previous:
-                    detail[field] = previous[field]
-            value = canonical(detail)
-            if state == old['state'] and value == old['detail'] and started == old['started_epoch']:
-                return self._decoded(old)
-            db.execute('UPDATE jobs SET state=?,detail=?,updated_epoch=?,started_epoch=? WHERE job_id=?',
-                       (state, value, now, started, job_id))
-            if state != old['state'] or value != old['detail']:
-                self._event(db, job_id, state, detail)
-            return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone())
+            return self._decoded(self._update_worker_row(db, old, state, detail))
+
+    def report_worker_state(self, host_id, report):
+        """Validate a worker report and apply the transition in one transaction."""
+        with self._connection(write=True) as db:
+            old = db.execute(
+                'SELECT job_id,method,host_id,attempt_id,request_sha256,state,detail,'
+                'assigned_epoch,started_epoch,updated_epoch,completion_sha256 FROM jobs WHERE job_id=?',
+                (report['job_id'],)).fetchone()
+            if (old is None or not report['attempt_id']
+                    or (host_id, report['attempt_id']) != (old['host_id'], old['attempt_id'])
+                    or report.get('request_sha256', old['request_sha256']) != old['request_sha256']):
+                return None
+            row = old
+            if old['state'] != 'ACCEPTED':
+                state = report['state']
+                if state not in _TRANSITIONS:
+                    raise ValueError('Unsupported worker state: ' + str(state))
+                row = self._update_worker_row(db, old, state, report.get('detail'))
+            return dict(row, detail=json.loads(row['detail']))
+
+    def _update_worker_row(self, db, old, state, detail):
+        if state != old['state'] and state not in _TRANSITIONS.get(old['state'], set()):
+            raise ValueError('Worker state regression: ' + old['state'] + ' -> ' + state)
+        now = time.time()
+        started = old['started_epoch']
+        if started is None and state in ('STARTING', 'RUNNING', 'COMPLETED_PENDING_TRANSFER'):
+            started = now
+        previous = json.loads(old['detail'])
+        if state == old['state'] == 'UNKNOWN':
+            for field in ('prelaunch_rejection', 'pbs_admission_exit', 'pbs_attempt_exit', 'technical_q3_exit'):
+                if previous.get(field) and not (detail or {}).get(field):
+                    detail = previous  # an older poll cannot discard a verified exit
+                    break
+        # Preserve the exact operational envelope while replay is still
+        # possible. A worker's status detail is not a new assignment.
+        detail = dict(detail or {})
+        if state == 'ASSIGNED' and 'preparation_workload' in previous:
+            detail['preparation_workload'] = previous['preparation_workload']
+        for field in ('pbs_launch_resources', 'pbs_allocation_token', 'storage_reservation_bytes'):
+            if field in previous:
+                detail[field] = previous[field]
+        value = canonical(detail)
+        if state == old['state'] and value == old['detail'] and started == old['started_epoch']:
+            return dict(old)
+        db.execute('UPDATE jobs SET state=?,detail=?,updated_epoch=?,started_epoch=? WHERE job_id=?',
+                   (state, value, now, started, old['job_id']))
+        if state != old['state'] or value != old['detail']:
+            self._event(db, old['job_id'], state, detail)
+        return dict(old, state=state, detail=value, updated_epoch=now, started_epoch=started)
 
     def complete(self, host_id, job_id, attempt_id, request_sha256, files):
         """Commit validated transferred artifacts exactly once.
