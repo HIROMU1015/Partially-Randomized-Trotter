@@ -40,6 +40,29 @@ def test_one_body_endpoint_plan_is_not_pure_rte(base):
     assert len(plan['jobs'])==13 and all(j['physical_context']['physical_candidate']['prefix']==0 for j in plan['jobs'])
 
 
+def test_disjoint_scope_without_legacy_grid_width_uses_saved_base(base, monkeypatch):
+    import run_rpe_schedule_search as entry
+    from types import SimpleNamespace
+    from trottertracks import rpe_schedule_search as schedule
+
+    width=Fraction(.1)*11
+    loc={'commit':'SAVED_FIXTURE','path':'configuration.json'}
+    key=schedule.width_family_key('PR_DF',7,'2nd',width)
+    families={key:dict(method='PR_DF',L_D=7,formula='2nd',K=2,requested_delta_pf=W.encode(width),
+                      base_source=loc,status='UNSUPPORTED_MAPPER',reason='Nonintegral PF grid'),
+              'missing-split':dict(method='PR_DF',L_D=4,status='FAMILY_PREPARATION_PENDING',
+                                   preparation_request={'method':'PR_DF','design':{'L_D':4}})}
+    driver=SimpleNamespace(spec={'candidate_completion':dict(df_max_width_source='ARTIFICIAL_TEST',
+        df_max_width_code_root=str(ROOT),saved_df_descriptors={'0':None})},state={'families':families},
+        admit_generated_family=entry.WidthDriver.admit_generated_family,log=lambda **kw:None,save=lambda:None)
+    monkeypatch.setattr(entry.O,'Reader',lambda *_:SimpleNamespace(read=lambda *_:deepcopy(base)))
+    entry.WidthDriver.admit_max_width_families(driver)
+    assert families[key]['status']=='READY_METADATA'
+    assert families[key]['mapper_source']=='ARTIFICIAL_TEST'
+    assert W.exact(families[key]['configuration']['spec']['delta_pf'])==width
+    assert families['missing-split']['preparation_request']['df_max_width_source']=='ARTIFICIAL_TEST'
+
+
 def test_step_registry_accepts_explicit_physical_binary64_only(base):
     from trottertracks.pr_step_price_registry import price_api
     cfg=config(base,7,3);row=next(r for r in cfg['rounds'] if W.exact(r['T'])!=r['q_PF']*W.exact(r['actual_delta_pf']))

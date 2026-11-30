@@ -1370,6 +1370,21 @@ class WidthDriver:
         families=self.state['families']
         bases={f['L_D']:f for f in families.values() if f['method']=='PR_DF' and f['status']=='READY_METADATA'
                and not maximum.selected(f['configuration'])}
+        # A disjoint scope can contain only nonintegral legacy-grid widths.
+        # The same-split saved base remains a valid metadata template even
+        # though none of the newly selected widths passed the legacy mapper.
+        reader = O.Reader(ROOT)
+        for f in families.values():
+            ld = f.get('L_D')
+            if f.get('method') != 'PR_DF' or not ld or ld in bases or not f.get('base_source'):
+                continue
+            base = reader.read(f['base_source'])
+            base = base.get('configuration', base)
+            if base['spec']['split']['L_D'] == ld:
+                bases[ld] = dict(configuration=base, base_source=f['base_source'])
+        for f in families.values():
+            if f.get('method') == 'PR_DF' and f.get('status') == 'FAMILY_PREPARATION_PENDING' and f.get('preparation_request'):
+                f['preparation_request']['df_max_width_source'] = source
         if not bases:return
         descriptor=settings['saved_df_descriptors']['0']
         from importlib.util import spec_from_file_location, module_from_spec
@@ -1579,6 +1594,10 @@ class WidthDriver:
                     raise ValueError('FAMILY_PREPARATION_MAPPER_MISMATCH')
                 f.update(status='READY_METADATA',configuration=config,rows=KS.encode_rows(rows),
                          source=result.get('configuration_source'),metadata_kappa_not_a_scientific_candidate=True)
+                if request.get('df_max_width_source'):
+                    f['mapper_source'] = request['df_max_width_source']
+                    if result.get('tail_descriptor'):
+                        f['tail_descriptor'] = result['tail_descriptor']
                 f.pop('reason',None)  # the fulfilled preparation need is no longer a blocking reason
             except(ValueError,KeyError,TypeError)as exc:
                 f.update(status='HELD_FAMILY_MISMATCH',reason=str(exc))
