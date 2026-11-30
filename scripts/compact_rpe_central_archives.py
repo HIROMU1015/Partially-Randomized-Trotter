@@ -121,7 +121,8 @@ def compact(state, batch, *, allow_partial=False):
     last = state/'maintenance'/'ARCHIVE_COMPACTION.json'
     if marker.exists():
         return {'status':'ALREADY_ARCHIVED'}
-    if last.is_file() and load(last).get('batch') == key and load(last)['status'] in ('NO_SAVINGS','INPUT_OR_RESULT_HOLD'):
+    if (not allow_partial and last.is_file() and load(last).get('batch') == key
+            and load(last)['status'] in ('NO_SAVINGS','INPUT_OR_RESULT_HOLD')):
         return load(last)
     with tempfile.TemporaryDirectory(prefix='.rpe-compact-',dir=root) as temporary:
         temporary = Path(temporary)
@@ -136,7 +137,8 @@ def compact(state, batch, *, allow_partial=False):
             command = [sys.executable,'-B',__file__,'--verify',str(built),'--state-directory',str(state),
                        '--request',row['request'],'--sha256',row['sha256']]
             try:
-                completed = subprocess.run(command,text=True,capture_output=True,check=True,timeout=150)
+                completed = subprocess.run(command,text=True,capture_output=True,check=True,
+                                           timeout=None if allow_partial else 150)
                 checks[row['sha256']] = json.loads(completed.stdout)
             except (OSError,ValueError,subprocess.SubprocessError) as error:
                 return dict(status='INPUT_OR_RESULT_HOLD',batch=key,job_id=row['job_id'],reason=str(error)[:350])

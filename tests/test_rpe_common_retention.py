@@ -471,6 +471,7 @@ def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path):
     original_run = subprocess.run
     def verify_fixture(command, *args, **kwargs):
         if '--verify' in command:
+            assert kwargs['timeout'] is None
             return SimpleNamespace(stdout=json.dumps({'input_check':'PASS','saved_result_replay':'PASS'}))
         return original_run(command,*args,**kwargs)
     with patch('compact_rpe_central_archives.subprocess.run',side_effect=verify_fixture):
