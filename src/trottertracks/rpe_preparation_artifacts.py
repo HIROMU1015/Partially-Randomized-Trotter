@@ -83,18 +83,25 @@ class ArtifactCache:
         return self.root / sha[:2] / sha
 
     def _archived(self, sha):
+        # The allocation launcher overlays this CAS class on older fixed
+        # workers; those workers have no central archive catalog.
+        if __name__.endswith('._pipeline_preparation_artifacts'):
+            return None
+        roots = (self.root, *self.prior_roots)
+        if not any(root.name == 'artifacts' and root.parent.name == 'distributed' for root in roots):
+            return None
         from .rpe_preparation_retention import archive_directories, archived_bundle
         if self._archive_directories is None:
             self._archive_directories = {
-                root: archive_directories(root) for root in (self.root, *self.prior_roots)
+                root: archive_directories(root) for root in roots
             }
         return archived_bundle(self._archive_directories, sha)
 
     def _restore_archived(self, sha):
-        from .rpe_preparation_retention import restore_archived_bundle
         archived = self._archived(sha)
         if archived is None:
             return False
+        from .rpe_preparation_retention import restore_archived_bundle
         root, item = archived
         restore_archived_bundle(item, root, sha, self.root)
         return True
@@ -174,7 +181,7 @@ class ArtifactCache:
                 except FileExistsError:
                     pass
                 except OSError as error:
-                    if error.errno != errno.EXDEV:
+                    if error.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK):
                         raise
                     temporary = path.with_name(path.name + '.prior-' + uuid.uuid4().hex)
                     try:

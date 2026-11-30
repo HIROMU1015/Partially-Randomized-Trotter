@@ -58,7 +58,7 @@ def install(repository, deployment):
     source=Path(__file__).resolve().parents[1]
     support=deployment/'src/trottertracks'
     support.mkdir(parents=True,exist_ok=True)
-    for name in ('__init__.py','rpe_q3_coordinator.py','rpe_preparation_artifacts.py','rpe_dry_check_recovery.py'):
+    for name in ('__init__.py','rpe_q3_coordinator.py','rpe_preparation_artifacts.py','rpe_preparation_retention.py','rpe_dry_check_recovery.py'):
         original=source/'src/trottertracks'/name
         target=support/name
         if original.resolve() != target.resolve():

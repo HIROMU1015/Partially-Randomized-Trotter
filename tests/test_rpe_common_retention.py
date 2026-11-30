@@ -484,3 +484,35 @@ def test_partial_archive_candidates_preserve_unsettled_and_other_run_references(
     selected = archive_candidates([old,other],None,rows,allow_partial=True)
     assert [row['sha256'] for row in selected['candidates']]==[safe]
     assert all(cache.path(sha).is_file() for sha in (safe,blocked,external))
+
+
+def test_worker_transport_overlay_needs_no_new_archive_module(tmp_path):
+    import importlib.util
+    import sys
+    from trottertracks import rpe_preparation_artifacts as native
+
+    name = 'trottertracks._pipeline_preparation_artifacts'
+    spec = importlib.util.spec_from_file_location(name,native.__file__)
+    transport = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(transport)
+    # A fixed worker may predate the central archive reader entirely.
+    with patch.dict(sys.modules,{'trottertracks.rpe_preparation_retention':None}):
+        cache = transport.ArtifactCache(tmp_path/'part/distributed/artifacts')
+        data = b'worker fixture'
+        sha = hashlib.sha256(data).hexdigest()
+        assert not cache.available([sha])
+        assert cache.missing([sha])==[sha]
+        cache.put({sha:base64.b64encode(data).decode()})
+        assert cache.get([sha])=={sha:base64.b64encode(data).decode()}
+
+
+
+def test_archive_compaction_defers_unended_independent_pbs(tmp_path):
+    from compact_rpe_central_archives import archive_writers_active
+
+    run = tmp_path/'independent'
+    run.mkdir()
+    (run/'LAUNCH.json').write_text('{"mode":"PBS_FILE_ASSIGNMENT","invocation_id":"remote"}')
+    assert archive_writers_active([run])
+    (run/'EXIT.json').write_text('{"invocation_id":"remote","returncode":0}')
+    assert not archive_writers_active([run])

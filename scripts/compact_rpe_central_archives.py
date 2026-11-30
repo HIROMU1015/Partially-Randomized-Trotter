@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-from recover_stopped_rpe_run import load, live_driver, read_rows
+from recover_stopped_rpe_run import load, live_driver, optional, read_rows
 
 
 def allocated(path):
@@ -88,13 +88,24 @@ def run_catalog(state):
     return {run_id:Path(row['run_directory']).resolve() for run_id,row in keys.items()}
 
 
+def archive_writers_active(runs):
+    for run in runs:
+        if live_driver(run):
+            return True
+        launch = optional(run/'LAUNCH.json')
+        if launch.get('mode') == 'PBS_FILE_ASSIGNMENT':
+            if not launch.get('invocation_id') or optional(run/'EXIT.json').get('invocation_id') != launch['invocation_id']:
+                return True
+    return False
+
+
 def compact(state, batch, *, allow_partial=False):
     from archive_rpe_preparation_inputs import archive_inputs, file_sha256, sync_path
     from run_rpe_central_maintenance import archive_candidates, save
 
     current = load(state/'CURRENT_TARGET.json')['run_id']
     registry = run_catalog(state)
-    if any(live_driver(run) for run in registry.values()):
+    if archive_writers_active(registry.values()):
         return {'status':'DEFERRED_ACTIVE_CONTROLLER'}
     catalog = archive_candidates(registry.values(),registry.get(current), allow_partial=allow_partial)
     candidates = catalog['candidates'][:batch]
@@ -132,7 +143,7 @@ def compact(state, batch, *, allow_partial=False):
         with ExitStack() as stack:
             gate = stack.enter_context((state/'REGISTRY.lock').open('rb'))
             fcntl.flock(gate,fcntl.LOCK_EX)
-            if registry != run_catalog(state) or any(live_driver(run) for run in registry.values()):
+            if registry != run_catalog(state) or archive_writers_active(registry.values()):
                 return {'status':'DEFERRED_OWNERSHIP_CHANGED'}
             current = load(state/'CURRENT_TARGET.json')['run_id']
             now = archive_candidates(registry.values(),registry.get(current), allow_partial=allow_partial)

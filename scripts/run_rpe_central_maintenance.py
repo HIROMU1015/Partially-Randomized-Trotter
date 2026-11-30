@@ -2,6 +2,7 @@
 """Run collection-only checks and nominate recoverable central archive candidates."""
 import argparse
 from collections import Counter
+from contextlib import closing
 import fcntl
 import hashlib
 import json
@@ -110,7 +111,7 @@ def archive_snapshot(run, ended, cache=None, *, allow_partial=False):
     saved = (cache or {}).get(key) if ended and not allow_partial else None
     if saved is not None and saved.get('signature') == signature:
         return set(saved['hashes']), saved['candidates']
-    with sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True) as db:
+    with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute('BEGIN')
         hashes = {row[0] for row in db.execute("SELECT DISTINCT json_extract(b.value,'$.sha256') "
@@ -173,7 +174,7 @@ def archive_candidates(runs, current, rows=None, *, cache=None, allow_partial=Fa
                 database = run/'distributed/QUEUE.sqlite3'
                 if not database.is_file():
                     continue
-                with sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True) as db:
+                with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True)) as db:
                     blocked.update(row[0] for row in db.execute(
                         "SELECT DISTINCT t.value FROM jobs j, json_tree(j.request) t "
                         "WHERE j.state NOT IN ('ACCEPTED','CANCELLED') "
