@@ -686,6 +686,8 @@ class Executor:
         self.wait_for_running, self.poll_seconds = wait_for_running, poll_seconds
         # Completed jobs of earlier rounds (same job key, same route for the configuration) answer without a new Q3.
         self.prior_run_dirs, self.launch_disabled = [Path(d) for d in prior_run_dirs], launch_disabled
+        from .rpe_pbs_ended_handoff import reusable_history_roots
+        self.retired_pbs_history_roots = reusable_history_roots(self.prior_run_dirs,problem)
         self.pf_template_reader, self.pf_template_cache = Reader(self.root), {}
         # READY refreshes consult the same prior jobs with a different candidate subset.
         # Only cache the identity used to skip unrelated requests; validate matching jobs afresh.
@@ -829,9 +831,21 @@ class Executor:
             old = json.loads((job / 'REQUEST.json').read_text()) if request is None else request
             now = self.route(cid) or {}
             before = old.get('route') or {}
-            return (old.get('configuration_id') == cid and before.get('kind') == now.get('kind')
-                    and old.get('expected') == json.loads(json.dumps(self.expected_for(cid, now), default=str))
-                    and self.prior_route_fields(before, cid) == self.prior_route_fields(now, cid)
+            if (old.get('configuration_id')!=cid or before.get('kind')!=now.get('kind') or
+                    old.get('expected')!=json.loads(json.dumps(self.expected_for(cid,now),default=str))):
+                return False
+            before_fields, now_fields = self.prior_route_fields(before,cid), self.prior_route_fields(now,cid)
+            if (before_fields != now_fields and Path(job).parents[2].resolve() in
+                    getattr(self,'retired_pbs_history_roots',()) and
+                    before.get('kind') == now.get('kind') == 'prdf_d2_common_entry' and
+                    before.get('view_commit') and before['view_commit'] == now.get('view_commit')):
+                # The ended PBS result came from the exact fixed view. Match
+                # every scientific locator and binding; host paths alone
+                # are not a different numerical route.
+                for fields in (before_fields,now_fields):
+                    fields['route'].pop('interpreter',None)
+                    fields['route'].pop('view',None)
+            return (before_fields == now_fields
                     and (now.get('kind') != 'pf_b_pf6'
                          or self.pf_template_source(before, cid) == self.pf_template_source(now, cid)))
         except (OSError,ValueError,KeyError,TypeError,subprocess.CalledProcessError):

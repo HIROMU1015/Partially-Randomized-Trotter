@@ -1255,6 +1255,9 @@ class Gateway:
                                               verify_pbs_prelaunch_rejections, verify_prior_q3_holds,
                                               verify_retired_preparation_attempts)
         prior_holds = verify_prior_q3_holds(root,run,problem,spec)
+        from .rpe_pbs_ended_handoff import prior_failed_preparations
+        prior_pbs_failures = prior_failed_preparations(
+            [(root / path).resolve() for path in spec.get('executor', {}).get('prior_run_dirs', [])], problem)
         retired_preparation = verify_retired_preparation_attempts(run)
         pbs_rejections = verify_pbs_prelaunch_rejections(run, spec.get('executor',{}).get('prior_run_dirs',[]))
         reconciled = reconciled_prior_runs(spec)
@@ -1368,6 +1371,9 @@ class Gateway:
             reconciled_prior_runs={str(path): held for path, held in reconciled.items()},
             checked_prior_run_dirs=spec.get('executor',{}).get('prior_run_dirs',[]),
             normal_ingest='Executor.prior_records/ingest',scientific_calls=0)
+        if prior_pbs_failures:
+            report['prior_pbs_failed_preparation'] = [
+                {k:v for k,v in item.items() if k!='request'} for item in prior_pbs_failures]
         if handoff:
             report['managed_pbs_handoff'] = handoff
         if (legacy := context.get('legacy')) is not None:
@@ -2504,6 +2510,11 @@ def execute_run(config, run, invocation, *, schedule_resume=None):
         holds = verify_prior_q3_holds(root,run,load(run/'PROBLEM.json'),spec)
         if list(holds.values()) != preflight.get('prior_q3_holds'):
             raise RequestError('continuation','prior Q3 holds changed before launch')
+    from .rpe_pbs_ended_handoff import prior_failed_preparations
+    prior_pbs_failures = prior_failed_preparations(
+        [(root/path).resolve() for path in spec.get('executor',{}).get('prior_run_dirs',[])],load(run/'PROBLEM.json'))
+    if [{k:v for k,v in item.items() if k!='request'} for item in prior_pbs_failures] != preflight.get('prior_pbs_failed_preparation', []):
+        raise RequestError('continuation','Prior PBS preparation holds changed before launch')
     command=[config['python'],'-B',str(Path(config['code_root'])/'scripts'/ENTRIES[scope['entry']]),
         '--problem',str(run/'PROBLEM.json'),'--round',str(run/'ROUND.json'),'--run-dir',str(run)]
     if schedule_resume is not None:

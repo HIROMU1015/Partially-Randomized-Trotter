@@ -1479,6 +1479,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 distributed = dict(distributed, pbs=self.distributed['pbs'])
         from .rpe_search_continuation import verify_retired_preparation_attempts
         self.retired_preparation_attempts = set(verify_retired_preparation_attempts(run).values())
+        from .rpe_pbs_ended_handoff import prior_failed_preparations
+        problem = args[4] if len(args)>4 else kwargs['problem']
+        self.prior_pbs_failed_preparation = prior_failed_preparations(kwargs.get('prior_run_dirs', ()), problem)
+        # For the same hash-bound numerical input, moving the Git locator to
+        # the local continuation checkout does not authorize another attempt.
+        self.prior_pbs_failed_signal_keys = {key[1:]: row for row in self.prior_pbs_failed_preparation
+                                             if (key := max_width_signal_key(row['request'])) is not None}
+        self.prior_pbs_failed_job_ids = {row['job_id']: row for row in self.prior_pbs_failed_preparation}
         from .rpe_preparation_artifacts import ArtifactCache
         self.artifact_cache = ArtifactCache(run/'distributed'/'artifacts',
             prior_roots=[Path(base)/'distributed'/'artifacts' for base in kwargs.get('prior_run_dirs', ())])
@@ -3942,6 +3950,19 @@ class DistributedExecutor(ConcurrentExecutor):
             row = self.store.row(job_id)
             if row is None and self._reuse_partition_preparation(request,method,task_contract):
                 return job_id
+            if row is None:
+                prior = getattr(self, 'prior_pbs_failed_job_ids', {}).get(job_id)
+                if prior is not None and Q.digest(request)!=prior['request_sha256']:
+                    raise ValueError('Retired PBS preparation request identity differs')
+                keys = getattr(self, 'prior_pbs_failed_signal_keys', {})
+                if prior is None and keys:
+                    key = max_width_signal_key(request)
+                    prior = keys.get(key[1:]) if key is not None else None
+                if prior is not None:
+                    self.preparation_holds[job_id] = dict(status='PREPARATION_HOLD',
+                        reason='PRIOR_PBS_PREPARATION_FAILED_NO_AUTOMATIC_RETRY', original_job_id=prior['job_id'],
+                        original_attempt_id=prior['attempt_id'])
+                    return job_id
             if (row is None or row.get('attempt_id') is None or
                     row['state'] == 'ACCEPTED' and row.get('adopted_epoch') is None):
                 owner = max_width_signal_owner(self.store, request)
