@@ -689,9 +689,10 @@ def apply_worker_trial(spec, trial, *, run_dir=None):
         bind_pf_continuation_release(distributed, provider, root)
     if selection := trial.get('df_max_width'):
         for host, path in selection.get('relay_profiles', {}).items():
-            worker=next(w for w in distributed['relay']['workers'] if w['host_id']==host)
-            worker['profile']=path
-        if selection.get('pbs_adapter'):
+            worker=next((w for w in distributed.get('relay', {}).get('workers', ()) if w['host_id']==host), None)
+            if worker is not None:
+                worker['profile']=path
+        if distributed.get('pbs') and selection.get('pbs_adapter'):
             from trottertracks.rpe_pbs import apply_q3_adapter
             apply_q3_adapter(distributed,selection['pbs_adapter'])
     from trottertracks.rpe_pbs import apply_common_artifact_staging
