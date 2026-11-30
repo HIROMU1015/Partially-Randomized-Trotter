@@ -395,3 +395,25 @@ PBS照会と共有spoolの配送だけを担当する。`prepare_rpe_pbs_readine
 worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resumeで新sessionを接続する。
 明示的な物理解放は通常のworker detachと別操作である。旧固定runへ遡及適用しない。
 詳細は [分散探索の共通運用ルール](../docs/research/rpe_distributed_operations.md)。
+
+### PBSだけで完結するRUNのファイル割当（2026-11-30）
+
+新規PBS単独探索では `rpe_pbs_file_assignment.py` をRomuTail上で使用する。
+通常Prepareで固定したRUNを対象に、明示的な開始指示のもと `--prepare RUN --output PACKET
+--remote-packet REPORT_DIRECTORY --remote-script GATEWAY.pyz --instruction ...` を実行する。
+通常Startのpreflightと所有確認を経て、PBS全候補を1つの独立packageにまとめる。
+`ASSIGNMENT_PREPARED` はローカルの割当準備完了であり、計算開始ではない。
+
+- 新しいkeeperは物理予約generationの `assignments/<session-token>` のファイルを処理する。
+  `--remote-packet` はその `assignments` ディレクトリを指定する。
+  `--publish PACKET` はSSH/SCPによる短時間の操作でpacketを公開し、Pythonは計算ノード内で動く。
+- 既存固定keeperには、アップロード済みの新gateway zipappを呼ぶ `attach.pbs` を利用する。
+  `--remote-packet` は専用packet保存ディレクトリ、`--remote-script` は新zipappの固定パスを指定し、
+  `--publish PACKET --legacy-submit` で短時間の割当専用PBSジョブを投入する。既存物理予約は解放も再取得もしない。
+  新規zipapp・必要runtime・入力は事前にファイル転送し、計算ノードで確認する。
+- `--status PACKET` は保存済みの割当・開始・終了receiptを一度だけ取得し、
+  `--stop PACKET` はSTOPを共有ファイルに配送する。いずれもログインノードでPythonを実行しない。
+  終了receiptだけで科学結果の回収・所有解除を完了扱いにしない。
+
+通常のログインgateway・定期回収はこの方式に使用しない。旧keeperとの互換制御ジョブの
+実スケジューラ受付と結果の差分回収は別途実機確認する。人工試験は科学実行を含まない。

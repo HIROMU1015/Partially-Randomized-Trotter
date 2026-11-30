@@ -912,7 +912,11 @@ def main():
     parser.add_argument('--submit', type=Path)
     parser.add_argument('--record-allocation', type=Path)
     parser.add_argument('--serve', type=Path, help='Serve a retained physical PBS reservation')
+    parser.add_argument('--apply-assignment', type=Path, help='Apply an independent assignment inside a PBS job')
     args = parser.parse_args()
+    if args.apply_assignment:
+        from rpe_pbs_file_assignment import apply_command
+        apply_command(args.apply_assignment); return
     if args.serve:
         from rpe_pbs_pilot import serve
         serve(args.serve.resolve()); return

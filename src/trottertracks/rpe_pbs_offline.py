@@ -295,13 +295,11 @@ def publish_result_file(source, target):
 
 def partition_round(round_spec, problem=None, *, independent=False):
     if independent and round_spec.get('hchain'):
-        from .rpe_hchain_scope import fixed_plan
+        from run_rpe_hchain_round import selected_plan
 
-        _, plan = fixed_plan(round_spec['hchain'])
+        _, cases = selected_plan(round_spec['hchain'], problem, round_spec['methods'])
         groups = {}
-        for case in plan['cases']:
-            if case['method'] not in round_spec['methods']:
-                continue
+        for case in cases:
             width = case['width_over_h']
             value = Fraction(width['numerator'], width['denominator']) if isinstance(width, dict) else Fraction(str(width))
             groups.setdefault((case['method'], value), []).append(case['id'])
@@ -427,9 +425,8 @@ def exact_hchain_preparation_weights(plan, parts, settings, budgets, run, provid
 
 
 def prepare_plan(run, settings, *, round_spec=None):
-    scope, problem, saved = (read(run/name) for name in
-                              ('APPLIED_SCOPE.json', 'PROBLEM.json', 'ROUND.json'))
-    round_spec = deepcopy(round_spec if round_spec is not None else saved)
+    scope, problem = (read(run/name) for name in ('APPLIED_SCOPE.json', 'PROBLEM.json'))
+    round_spec = deepcopy(round_spec if round_spec is not None else read(run/'ROUND.json'))
     if round_spec.get('science_approved') is not True:
         raise ValueError('PBS continuation requires the fixed normal search scope')
     for name in ('code_root', 'interpreter'):

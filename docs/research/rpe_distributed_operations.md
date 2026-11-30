@@ -1149,3 +1149,16 @@ python3 -B scripts/serve_rpe_search_map.py --snapshot /path/to/search-run/ROUND_
   --output /path/to/saved-view.json
 python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.json
 ```
+
+## PBS単独探索とログインノードの利用制限（2026-11-30）
+
+新規PBS探索は原則1計算ノードにつき1分子・1 RUNとし、最適化器・worker・準備計算・Q3・結果保存・容量計測を計算ノード内で完結する。ログインノードは必要時の短時間のqsub、qstat、qdel、小さな制御ファイル操作とファイル転送に限定する。Python gateway、常設保守、逐次回収、Git展開、容量走査はログインノードに置かない。RomuTailは必要時だけ結果を回収する。接続復旧の明示的な監視は失敗後5分以上待つ。
+
+### ファイルによるRUN割当
+
+- `scripts/rpe_pbs_file_assignment.py` の準備処理はRomuTailの通常Startの固定scope・前RUN所有・予算のpreflightを再利用し、元のPBS managerが作るsession SPECと独立PLANをファイルに出力する。準備結果は `ASSIGNMENT_PREPARED` であり、計算開始ではない。既存の未確定所有を保全するため割当意図をRUNのLAUNCHに記録する。旧実行の終了を意味しない。
+- 新版keeperは計算ノード側からgenerationの `assignments/<session-token>` を読み、既存の `attach_managed` を使用する。SSH/SCPでファイルを送り、共有ファイル上でatomicに公開するだけで割当できる。明示候補IDのあるH-chainも元の範囲全体を1packageとし、除外済み候補を復活させない。
+- 既に確保した旧keeperを維持する場合は短時間のPBS制御ジョブから同じ `attach_managed` を呼ぶ。割当対象は既存の予約または照合済みのRUN handoffであり、新しい探索用予約は取得しない。制御ジョブ自身のscheduler受付は必要である。ログインノード上のPythonは使わない。
+- `--stop` は元のsession tokenにSTOPを配送し、`--status` は固定receiptだけを必要時に読む。計算ノード上のSESSION_ENDは実行終了であり、科学成果の中央回収・所有解除は別に確認する。常設中央保守からこのRUNへ接続しない。
+
+この実装は人工試験で既存keeperのSESSION登録、同一要求の再利用、固定PLANの検証、STOPと短時間のファイル操作を検証する。PBSでの実機接続・制御ジョブ受付・科学計算・差分結果回収の新経路は未検収である。既存の停止中の予約・RUNを自動的に変更しない。

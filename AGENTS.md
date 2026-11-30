@@ -92,3 +92,10 @@ without updating all references and provenance records.
 - 共通releaseのgatewayは固定版として配置し、予約投入前の `managed_capabilities` 照合を通常入口で行う。worker更新は元sessionを通常Stop/drainし、結果回収・所有の照合後に通常Resumeで同じ物理予約へ新版sessionを接続する。物理予約の解放とは分離する。
 - 既存の稼働中の探索・固定SOURCE・PBS予約・worker・受付設定をこの更新で変更しない。新規科学計算を許可するものではない。
 - 詳細は [分散探索の共通運用ルール](docs/research/rpe_distributed_operations.md) を参照する。
+
+## PBS単独探索とログインノードの利用制限（利用者指示、2026-11-30 JST）
+
+- 今後のPBSでの最適化はPBS内で完結する独立探索を標準とする。原則1計算ノードにつき1分子・1 RUNとし、最適化器、worker、信号生成、compile・audit、Q3、候補選択、checkpoint、結果保存、容量計測・整理は割当済み計算ノード内で実行する。RomuTailの常時稼働する中央制御やworker配分を使用しない。
+- PBSログインノードでは原則として利用者の処理を一切動かさない。必要時の短時間のPBSジョブ管理、最小限の制御ファイル操作、ファイル転送だけを許容する。Python gateway、最適化器、保守、Git展開・容量走査、常駐・バックグラウンド処理は計算ノード外で実行しない。
+- 物理予約とRUN切替は分離し、所有と固定科学条件を保全する。通常の独立探索中はRomuTailから定期ポーリング・自動再接続・常設保守・逐次回収を行わない。利用者が接続復旧監視を指示した場合には失敗後5分以上待つ。
+- この方針は2026-11-27の新規PBS予約標準に優先する。既存固定版の原本・STOP・未確定所有は変更しない。詳細は上記運用ルールと `scripts/rpe_pbs_file_assignment.py` を参照する。新規科学実行の許可は別に必要である。

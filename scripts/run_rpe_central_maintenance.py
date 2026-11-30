@@ -327,6 +327,9 @@ def run_pass(state, *, offline=False, resume_interrupted=False, publication_only
             run = runs[run_id]
             report = report_dir/(run_id+'.json')
             previous = optional(report)
+            if optional(run/'LAUNCH.json').get('mode') == 'PBS_FILE_ASSIGNMENT':
+                save(report, dict(status='PBS_INDEPENDENT_MANUAL_COLLECTION', new_scientific_calls=0))
+                continue
             source = Path(__file__).with_name('recover_stopped_rpe_run.py')
             cmd = [sys.executable,'-B',str(source),'--state-directory',str(state),'--run-id',run_id]
             if offline:

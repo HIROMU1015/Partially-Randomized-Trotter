@@ -2900,7 +2900,10 @@ class PbsManager:
             return outstanding, pending + unreserved, len(ready) + len(unreserved), len(matched)
         return estimate()
 
-    def _submit(self, host, worker, demand, requests=()):
+    def _submit(self, host, worker, demand, requests=(), *, intent_only=False):
+        if intent_only and (not demand.get('independent_blocks') or not self.offline_plan
+                            or host not in self.managed_reservations and host not in self.managed_handoffs):
+            raise ValueError('Offline assignment requires an independent named or retained reservation')
         handoff = getattr(self, 'managed_handoffs', {}).get(host)
         if handoff:
             prior = next((row for row in self.state['allocations'].values()
@@ -2913,7 +2916,7 @@ class PbsManager:
         if self.hold_node and (alongside:=known_independent_search_jobs(self.executor.run_dir)):
             demand=dict(demand,alongside_search_job_ids=alongside)
         profile = deepcopy(worker['profile'])
-        if self.settings.get('response_consumption_receipts') is True:
+        if not intent_only and self.settings.get('response_consumption_receipts') is True:
             capabilities=self.gateway.call(dict(action='managed_capabilities'))
             if capabilities.get('response_consumption_receipts') is True:
                 profile.setdefault('pbs',{})['response_consumption_receipts']=True
@@ -3051,7 +3054,7 @@ class PbsManager:
         interpreter = self.settings['python']
         launcher = self.future_storage_launcher or self.storage_launcher
         if launcher and profile.get('storage_limit'):
-            if launcher['path'] not in self.verified_launchers:
+            if not intent_only and launcher['path'] not in self.verified_launchers:
                 self.gateway.verify_storage_launcher(launcher)
                 self.verified_launchers.add(launcher['path'])
                 self.storage_launcher_verified = True
@@ -3073,7 +3076,8 @@ class PbsManager:
         self.state['allocations'][token] = dict(spec=spec, status='INTENT', clock=started, submitted_clock=started)
         self.save()
         self.log('PBS_SUBMISSION_INTENT', token=token, host_id=host, resources=spec['resources'], reason=demand)
-        self._ensure_spec(spec)
+        if not intent_only:
+            self._ensure_spec(spec)
         return spec
 
     def _ensure_spec(self, spec):

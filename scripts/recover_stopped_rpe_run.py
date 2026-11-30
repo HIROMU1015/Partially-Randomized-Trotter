@@ -530,10 +530,13 @@ def recover_live_attempts(run, launch, rows, cache):
 
 
 def recover(state, run, *, remote=True):
+    launch = optional(run/'LAUNCH.json')
+    if launch.get('mode') == 'PBS_FILE_ASSIGNMENT':
+        return dict(run_id=run.name, status='PBS_INDEPENDENT_MANUAL_COLLECTION',
+                    jobs=[], repaired_inputs=[], new_scientific_calls=0)
     pin, validate_preparation = fixed_modules(run)
     from trottertracks.rpe_preparation_artifacts import ArtifactCache
     from trottertracks.rpe_q3_store import JobStore
-    launch = optional(run/'LAUNCH.json')
     rows = read_rows(run, request_mode='recovery')
     cache = ArtifactCache(run/'distributed/artifacts')
     report = dict(run_id=run.name, invocation_id=launch.get('invocation_id'), epoch=time.time(),

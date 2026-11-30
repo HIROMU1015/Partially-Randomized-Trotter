@@ -1306,6 +1306,10 @@ def serve(generation):
                 return
         while time.monotonic() < deadline and not (generation/'RELEASE.json').exists():
             try:
+                # New keepers receive a file packet on shared storage.  All
+                # assignment validation and registration run here, on PBS.
+                from rpe_pbs_file_assignment import process_inbox
+                process_inbox(generation)
                 directory = claim(pool, generation, job_id)
             except OSError as error:
                 # A transient shared-filesystem error is not an ownership
@@ -1371,12 +1375,17 @@ def main():
     group.add_argument('--root', type=Path)
     group.add_argument('--serve', type=Path)
     group.add_argument('--pool', type=Path)
+    group.add_argument('--apply-assignment', type=Path)
     parser.add_argument('--action', choices=('reserve','reacquire','status','release','stage-72h',
                         'stage-after-exit','stage-when-available'), default='status')
     parser.add_argument('--replace-job-id')
     parser.add_argument('--alongside-search-job-id')
     args = parser.parse_args()
     os.umask(0o077)
+    if args.apply_assignment:
+        from rpe_pbs_file_assignment import apply_command
+        apply_command(args.apply_assignment)
+        return
     if args.alongside_search_job_id and args.action != 'reacquire':
         parser.error('--alongside-search-job-id is only valid for reacquire')
     if args.action in ('stage-72h', 'stage-after-exit', 'stage-when-available'):

@@ -411,7 +411,8 @@ def retire_pruned_batches(executor, pending, requests, skip_cells):
 def partition_for_run(run, spec):
     from trottertracks.rpe_pbs_offline import prepare_plan
     settings = spec["hchain"].get("pbs_offline_search")
-    if "case_ids" in spec["hchain"] or not settings or settings.get("mode") != "independent":
+    # Children remove pbs_offline_search. A parent may also select exact IDs.
+    if not settings or settings.get("mode") != "independent":
         return None
     marker = run / "PBS_PARTITION_PLAN.json"
     if marker.is_file():

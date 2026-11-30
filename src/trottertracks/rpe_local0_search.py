@@ -1145,7 +1145,10 @@ class Gateway:
         phase='PREPARED'
         if complete:phase='COMPLETE'if finished.get('returncode')==0 else'FAILED'
         elif launch:phase='RUNNING'if alive else'RECONCILIATION_REQUIRED'
-        if(run/'STOP_REQUESTED.json').exists():phase='STOP_REQUESTED_DRAINING'if alive else'STOPPED'
+        if launch.get('mode') == 'PBS_FILE_ASSIGNMENT' and not complete:
+            phase = 'PBS_ASSIGNMENT_PREPARED_OR_REMOTE'
+        if(run/'STOP_REQUESTED.json').exists():
+            phase='STOP_REQUESTED_DRAINING'if alive or (launch.get('mode')=='PBS_FILE_ASSIGNMENT' and not complete) else'STOPPED'
         actual=Path(self.config['artificial_controller_directory'])/'run'if self.config.get('artificial_controller_directory')else run
         result=run/'ROUND_RESULT.json'
         reasons={method:value.get('stop_reason')for method,value in load(result).get('methods',{}).items()}if result.exists()else{}
@@ -1358,6 +1361,14 @@ class Gateway:
 
     def stop(self,run):
         write(run/'STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',requested_epoch=time.time()))
+        launch=load(run/'LAUNCH.json') if (run/'LAUNCH.json').exists() else {}
+        if launch.get('mode') == 'PBS_FILE_ASSIGNMENT':
+            # No local PID does not prove a remote worker has stopped.
+            from rpe_pbs_file_assignment import request_stop
+            try:
+                return request_stop(launch['packet'])['status']
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                return 'PBS_STOP_DELIVERY_PENDING'
         marker=load(run/'NORMAL_DRIVER.json')if(run/'NORMAL_DRIVER.json').exists()else{}
         pid=marker.get('pid');cmd=Path('/proc')/str(pid)/'cmdline'
         try:arguments=cmd.read_bytes().split(b'\0') if pid else ()
