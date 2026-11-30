@@ -138,7 +138,35 @@ def ended_pbs_assignment(run, launch, receipt):
         return False
 
 
-def archive_writers_active(runs, pbs_end_receipts=None):
+def ended_pbs_fleet(run, launch):
+    """Use the ordinary collected multi-node inventory, never contact PBS here.
+
+    This establishes only that the selected fleet is no longer a writer.
+    Its own data still need the ordinary EXIT/ownership and candidate checks.
+    """
+    try:
+        from rpe_pbs_file_assignment import selected_packets
+        from trottertracks.rpe_pbs import settled_file_assignment_inventory
+        from trottertracks.rpe_pbs_state import read_pbs_state
+
+        if not launch.get('invocation_id') or not launch.get('sessions'):
+            return False
+        selected, multi, packets = selected_packets(Path(launch['packet']))
+        if not multi or selected.resolve() != run.resolve():
+            return False
+        recovery = load(run/'PBS_FILE_ASSIGNMENT_RECOVERY.json')
+        plan = load(run/'PBS_PARTITION_PLAN.json')
+        allocations = read_pbs_state(run/'distributed/pbs/STATE.json')['allocations']
+        if ({host: spec['token'] for host, _, _, spec, _ in packets} != launch['sessions']
+                or any(allocations[spec['token']]['spec'] != spec for _, _, _, spec, _ in packets)):
+            return False
+        settled_file_assignment_inventory(launch,recovery,plan,allocations,packets[0][4].name)
+        return True
+    except (OSError,KeyError,TypeError,ValueError,IndexError):
+        return False
+
+
+def archive_writers_active(runs, pbs_end_receipts=None, *, allow_partial=False):
     pbs_end_receipts=pbs_end_receipts or {}
     for run in runs:
         if live_driver(run):
@@ -146,7 +174,9 @@ def archive_writers_active(runs, pbs_end_receipts=None):
         launch = optional(run/'LAUNCH.json')
         if launch.get('mode') == 'PBS_FILE_ASSIGNMENT':
             if not launch.get('invocation_id') or optional(run/'EXIT.json').get('invocation_id') != launch['invocation_id']:
-                if not ended_pbs_assignment(run,launch,pbs_end_receipts.get(run.name,{})):
+                terminal = (allow_partial and ended_pbs_fleet(run,launch) if 'sessions' in launch
+                            else ended_pbs_assignment(run,launch,pbs_end_receipts.get(run.name,{})))
+                if not terminal:
                     return True
     return False
 
@@ -168,7 +198,7 @@ def compact(state, batch, *, allow_partial=False, stage_only=None, staged_archiv
             return {'status':'DEFERRED_EXISTING_STAGE'}
         if any(stage_only.is_relative_to(p) for p in [*registry.values(),state.parent/'archives',state]):
             raise ValueError('Stage must be outside registered runs and the live archive catalog')
-    if stage_only is None and archive_writers_active(registry.values(),pbs_end_receipts):
+    if stage_only is None and archive_writers_active(registry.values(),pbs_end_receipts,allow_partial=allow_partial):
         return {'status':'DEFERRED_ACTIVE_CONTROLLER'}
     catalog = archive_candidates(registry.values(),registry.get(current), allow_partial=allow_partial)
     if staged_archive is None:
@@ -262,7 +292,7 @@ def compact(state, batch, *, allow_partial=False, stage_only=None, staged_archiv
         with ExitStack() as stack:
             gate = stack.enter_context((state/'REGISTRY.lock').open('rb'))
             fcntl.flock(gate,fcntl.LOCK_EX)
-            if registry != run_catalog(state) or archive_writers_active(registry.values(),pbs_end_receipts):
+            if registry != run_catalog(state) or archive_writers_active(registry.values(),pbs_end_receipts,allow_partial=allow_partial):
                 return {'status':'DEFERRED_OWNERSHIP_CHANGED'}
             current = load(state/'CURRENT_TARGET.json')['run_id']
             now = archive_candidates(registry.values(),registry.get(current), allow_partial=allow_partial)
@@ -318,15 +348,22 @@ def stage_batches(state,directory,batch,*,skip_staged=(),verify_workers=1):
 
 def compact_batches(state,batch,*,verify_workers=1,pbs_end_receipts=None):
     """Apply the normal verified compaction transaction, one batch at a time."""
-    excluded=set()
+    excluded=set();held=set();no_savings=set()
     while True:
         result=compact(state,batch,allow_partial=True,verify_workers=verify_workers,
                        pbs_end_receipts=pbs_end_receipts,exclude_hashes=excluded,continue_holds=True)
         print(json.dumps(result),flush=True)
-        excluded.update(row['sha256'] for row in result.get('holds',[]))
+        failures={row['sha256'] for row in result.get('holds',[])}
+        held.update(failures);excluded.update(failures)
         if result['status']=='ARCHIVED':continue
         if result['status'] in ('NO_SAVINGS','PRESERVED_BATCH_HOLDS') and result.get('excluded_hashes'):
+            if result['status']=='NO_SAVINGS':no_savings.update(result['excluded_hashes'])
             excluded.update(result['excluded_hashes']);continue
+        if result['status']=='NO_COMPACTION_BATCH' and excluded:
+            result=dict(status='COMPACTION_FINISHED_WITH_PRESERVED_CANDIDATES',
+                        verification_holds=len(held),no_savings=len(no_savings),
+                        other_candidates=result['candidates'])
+            print(json.dumps(result),flush=True)
         return result
 
 
@@ -351,9 +388,9 @@ def main():
     parser.add_argument('--skip-staged',action='append',type=Path,default=[],
                         help='Exclude an already staged archive from the next stage-only batch')
     parser.add_argument('--verify-workers',type=int,default=1,
-                        help='Parallel isolated replay checks for explicit staging')
+                        help='Parallel isolated replay checks for explicit compaction or staging')
     parser.add_argument('--pbs-ended-status',nargs=2,action='append',default=[],
-                        metavar=('RUN_ID','STATUS_JSON'),help='Explicitly collected terminal file-assignment status')
+                        metavar=('RUN_ID','STATUS_JSON'),help='Explicitly collected terminal legacy single-node file-assignment status')
     args = parser.parse_args()
     state = args.state_directory.resolve(strict=True)
     if args.verify:

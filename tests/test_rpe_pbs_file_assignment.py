@@ -580,6 +580,22 @@ def test_end_inventory_handoff_needs_all_sessions_and_packages(tmp_path, monkeyp
     assert merged==[run]
     assert (run/'distributed/pbs/offline-history/reports'/part.name/'ROUND_RESULT.json').read_bytes()==(reports/'ROUND_RESULT.json').read_bytes()
     assert not (run/'EXIT.json').exists()  # summary transfer is not raw result adoption
+    # Archive maintenance may recognize the positively ended fleet without
+    # treating its summary inventory as a local EXIT or accepted raw result.
+    from compact_rpe_central_archives import archive_writers_active
+    assert archive_writers_active([run])  # automatic maintenance is unchanged
+    assert not archive_writers_active([run],allow_partial=True)
+    recovery=run/'PBS_FILE_ASSIGNMENT_RECOVERY.json'
+    original=recovery.read_bytes()
+    for change in ('missing_host','unresolved','wrong_plan'):
+        bad=json.loads(original)
+        if change=='missing_host':bad['sessions'].pop(next(iter(bad['sessions'])))
+        elif change=='unresolved':next(iter(bad['packages'].values()))['unresolved']=[{'job_id':'held'}]
+        else:bad['plan_sha256']='0'*64
+        recovery.write_text(json.dumps(bad))
+        assert archive_writers_active([run],allow_partial=True)
+    recovery.write_bytes(original)
+    assert not (run/'EXIT.json').exists()
     # Exercise the ordinary handoff reader after simulated explicit raw-result
     # reconciliation, not by turning report collection into an EXIT writer.
     put(run/'STOP_REQUESTED.json', {'reason':'USER_REQUESTED_STOP'})

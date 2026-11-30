@@ -386,9 +386,9 @@ python3 scripts/restore_rpe_preparation_bundle.py --request "$request_file" --sh
 
 多数の候補は `--allow-partial --stage-batches DIRECTORY --batch N --verify-workers W` で、既に作成したbatchを除外しながら逐次準備できる。検証は候補ごとの一時作業領域で独立して行い、既存探索・SSD空き容量・実メモリ・I/O負荷を考慮して並列度を設定する。候補不足・検証不合格時は原本を保持して停止する。探索中の旧provider領域は `rpe_romutail_retention.py --inventory-provider-sources --run-id RUN_ID` で、既存のSOURCE共有と同じ固定Git blob・実ファイル照合を読み取り専用で実施し、共有可能な容量を計測できる。実際の共有には従来の所有・参照・停止の照合が必要である。
 
-PBSの独立探索ではローカル `EXIT.json` を生成しない方式がある。明示的な旧データ整理時に限り、通常の `rpe_pbs_file_assignment.py --status PACKET` で取得した終了receiptを `--pbs-ended-status RUN_ID STATUS_JSON` として渡せる。対象の停止指示・割当token・keeperとジョブID・正常終了時刻を照合し、元RUNの終了ファイルや試行所有を書き換えない。`--allow-partial --compact-batches --batch N --verify-workers W` は同じ検証と所有照合を各batchで実施する。新規計算やPBSの予約変更は行わない。
+PBSの独立探索ではローカル `EXIT.json` を生成しない方式がある。明示的な旧データ整理時に限り、旧単独ノード版では通常の `rpe_pbs_file_assignment.py --status PACKET` で取得した終了receiptを `--pbs-ended-status RUN_ID STATUS_JSON` として渡せる。対象の停止指示・割当token・keeperとジョブID・正常終了時刻を照合する。複数ノード版は `--collect-reports` が保存した `PBS_FILE_ASSIGNMENT_RECOVERY.json` の全session・packageの確定済みinventoryを、通常の割当・所有照合と同じ検証関数で確認する。単なる一部ノードの終了やstatusの集約フラグだけでは整理を許さない。いずれも稼働writerがないことの確認に限定し、元RUNの `EXIT.json` や試行所有を書き換えない。そのRUN自身の配送データを対象にするには従来の終了・採用照合が必要である。`--allow-partial --compact-batches --batch N --verify-workers W` は同じ検証と所有照合を各batchで実施する。新規計算やPBSの予約変更は行わない。
 
-旧PF providerの固定SOURCEが元ROUNDの一覧にない場合には、保存済み `PROVIDER_SOURCE.json` が指定する元の固定viewを使う。REQUESTのcommit、固定viewのHEAD、宣言されたSOURCEファイルのSHA-256がすべて一致する場合に限り復元検証を続ける。明示的な一括整理では不合格のbundleを原本に残し、独立に復元合格したbundleだけをまとめて整理する。アーカイブの占有量を含め純削減が正でない場合は元コピーを保持する。
+旧PF providerの固定SOURCEが元ROUNDの一覧にない場合には、保存済み `PROVIDER_SOURCE.json` が指定する元の固定viewを使う。REQUESTのcommit、固定viewのHEAD、宣言されたSOURCEファイルのSHA-256がすべて一致する場合に限り復元検証を続ける。明示的な一括整理では不合格のbundleを原本に残し、独立に復元合格したbundleだけをまとめて整理する。アーカイブの占有量を含め純削減が正でない場合は元コピーを保持する。保留・削減効果なしの件数は最終結果にも区別して返す。固定RUNの通常Resumeで読み込み互換性だけを更新する場合は、既存の操作版選択で `rpe_preparation_retention` と `pf_distributed_preparation` を指定できる。科学条件や元の固定SOURCEを変更しない。
 
 
 ```bash

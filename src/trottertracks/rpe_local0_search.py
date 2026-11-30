@@ -2383,7 +2383,7 @@ def schedule_driver(config, run, selection):
     if preparation is not None:
         required = set(SCHEDULE_PREPARATION_MODULES)
         optional = {'saved_rpe_cost_catalog', 'pr_step_price_registry', 'pr_candidate_completion', 'pf_optimizer_connection',
-                    'rpe_q3_timing', 'rpe_worker_storage'}
+                    'rpe_q3_timing', 'rpe_worker_storage', 'rpe_preparation_retention', 'pf_distributed_preparation'}
         if not required <= set(preparation) <= required | optional:
             raise RequestError('schedule_resume', 'Preparation operations selection is incomplete')
         for name in preparation:
@@ -2550,7 +2550,8 @@ def execute_run(config, run, invocation, *, schedule_resume=None):
             if recovered and load(run/'EXIT.json').get('invocation_id') == recovered:
                 runtime_trial = dict(trial or {}, recovered_failure=dict(kind=kind, invocation=recovered))
         operations = [(name, str(driver.parents[1]/'src/trottertracks'/(name+'.py')))
-                      for name in ('pf_optimizer_connection', *SCHEDULE_PREPARATION_MODULES,
+                      for name in ('pf_optimizer_connection', 'rpe_preparation_artifacts', 'rpe_preparation_retention',
+                                   'pf_distributed_preparation', 'rpe_preparation_bridge', 'rpe_completion_acceptance',
                                    'pr_step_price_registry', 'pr_candidate_completion')
                       if name in (preparation or {})]
         if 'q3_store_sha256' in schedule_resume:

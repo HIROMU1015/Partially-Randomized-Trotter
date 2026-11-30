@@ -413,7 +413,8 @@ def test_archived_predecessor_bundle_restores_on_demand(tmp_path, cold_cache):
     assert not current.path(sha).exists()
 
 
-def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path):
+@pytest.mark.parametrize('partial_success',[False,True])
+def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path,partial_success):
     from archive_rpe_preparation_inputs import archive_inputs
     from trottertracks.rpe_preparation_retention import restore
     from pytest import raises
@@ -432,10 +433,12 @@ def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path):
     run = tmp_path/'run'
     cache = ArtifactCache(run/'distributed/artifacts')
     bundles = []
-    for kind in ('base','inputs'):
-        ref = 'refs/rpe-preparation/input-bundles/'+kind+'-'+tip
+    refs=[('base',tip),('inputs',tip)]
+    if partial_success:refs.append(('inputs','f'*40 if tip!='f'*40 else 'e'*40))
+    for kind,ref_id in refs:
+        ref = 'refs/rpe-preparation/input-bundles/'+kind+'-'+ref_id
         git('update-ref',ref,tip)
-        path = tmp_path/(kind+'.bundle')
+        path = tmp_path/(kind+'-'+ref_id+'.bundle')
         git('bundle','create',str(path),ref)
         sha = cache.put_file(path)
         bundles.append(dict(ref=ref,sha256=sha))
@@ -508,36 +511,44 @@ def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path):
     with patch('compact_rpe_central_archives.subprocess.run',side_effect=verify_fixture):
         (current/'LAUNCH.json').write_text('{"mode":"PBS_FILE_ASSIGNMENT","invocation_id":"remote"}')
         staged = tmp_path/'staging'/'verified-archive'
-        result = compact(state,2,allow_partial=True,stage_only=staged,verify_workers=2)
+        batch=len(bundles)
+        result = compact(state,batch,allow_partial=True,stage_only=staged,verify_workers=2)
         assert result['status']=='STAGED' and staged.is_dir()
         assert result['potential_net_allocated_bytes']>0
         assert all(cache.path(row['sha256']).exists() for row in bundles)
         assert not (state.parent/'archives').exists()
-        assert compact(state,2,allow_partial=True,stage_only=tmp_path/'another',
+        assert compact(state,batch,allow_partial=True,stage_only=tmp_path/'another',
                        skip_staged=[staged])['status']=='NO_COMPACTION_BATCH'
-        assert stage_batches(state,tmp_path/'batch-dir',2,skip_staged=[staged],
+        assert stage_batches(state,tmp_path/'batch-dir',batch,skip_staged=[staged],
                              verify_workers=2)['status']=='NO_COMPACTION_BATCH'
-        assert compact(state,2,allow_partial=True,staged_archive=staged)['status']=='DEFERRED_ACTIVE_CONTROLLER'
+        assert compact(state,batch,allow_partial=True,staged_archive=staged)['status']=='DEFERRED_ACTIVE_CONTROLLER'
         (current/'EXIT.json').write_text('{"invocation_id":"remote","returncode":0}')
         def verify_one_hold(command,*args,**kwargs):
             if '--verify' in command and command[command.index('--sha256')+1]==bundles[0]['sha256']:
                 raise subprocess.CalledProcessError(1,command,stderr='fixture mismatch')
             return verify_fixture(command,*args,**kwargs)
         with patch('compact_rpe_central_archives.subprocess.run',side_effect=verify_one_hold):
-            held=compact(state,2,allow_partial=True,staged_archive=staged,continue_holds=True)
-        assert held['status']=='PRESERVED_BATCH_HOLDS' and all(cache.path(row['sha256']).exists() for row in bundles)
+            held=compact(state,batch,allow_partial=True,staged_archive=staged,continue_holds=True)
         assert held['holds'][0]['reason']=='fixture mismatch'
-        compacted = compact(state,2,allow_partial=True,staged_archive=staged)
+        if partial_success:
+            assert held['status']=='ARCHIVED' and held['bundles']==2
+            compacted=held
+        else:
+            assert held['status']=='PRESERVED_BATCH_HOLDS' and all(cache.path(row['sha256']).exists() for row in bundles)
+            compacted = compact(state,batch,allow_partial=True,staged_archive=staged)
     assert compacted['status']=='ARCHIVED'
     assert compacted['net_allocated_bytes']>0
-    assert all(not cache.path(row['sha256']).exists() for row in bundles)
+    held_sha=bundles[0]['sha256'] if partial_success else None
+    assert all(cache.path(row['sha256']).exists()==(row['sha256']==held_sha) for row in bundles)
+    marker=Path(compacted['archive']).with_name(Path(compacted['archive']).name+'.reclaimed.json')
+    assert set(json.loads(marker.read_text())['bundles'])=={row['sha256'] for row in bundles if row['sha256']!=held_sha}
     assert cache.path(blocked).is_file() and store.row('pending')['state']=='QUEUED'
     successor = ArtifactCache(current/'distributed/artifacts',prior_roots=[cache.root])
     for bundle in bundles:
         sha = bundle['sha256']
         assert successor.missing([sha])==[]
         assert hashlib.sha256(successor.path(sha).read_bytes()).hexdigest()==sha
-        assert not cache.path(sha).exists()
+        assert cache.path(sha).exists()==(sha==held_sha)
 
 
 def test_prior_cache_copies_verified_bytes_across_filesystems(tmp_path):
@@ -557,6 +568,22 @@ def test_prior_cache_copies_verified_bytes_across_filesystems(tmp_path):
     with patch('trottertracks.rpe_preparation_artifacts.os.link',side_effect=cross_device):
         assert current.missing([sha])==[]
     assert current.path(sha).read_bytes()==raw and not current.path(sha).samefile(old.path(sha))
+
+
+def test_compaction_batch_reports_preserved_candidates(tmp_path):
+    from compact_rpe_central_archives import compact_batches
+    results=[{'status':'ARCHIVED','holds':[{'sha256':'a'*64}]},
+             {'status':'NO_SAVINGS','excluded_hashes':['b'*64]},
+             {'status':'NO_COMPACTION_BATCH','candidates':1}]
+    seen=[]
+    def fixture(*args,**kwargs):
+        seen.append(set(kwargs['exclude_hashes']))
+        return results.pop(0)
+    with patch('compact_rpe_central_archives.compact',side_effect=fixture):
+        result=compact_batches(tmp_path,8)
+    assert seen==[set(),{'a'*64},{'a'*64,'b'*64}]
+    assert result==dict(status='COMPACTION_FINISHED_WITH_PRESERVED_CANDIDATES',
+                        verification_holds=1,no_savings=1,other_candidates=1)
 
 
 def test_partial_archive_candidates_preserve_unsettled_and_other_run_references(tmp_path):
