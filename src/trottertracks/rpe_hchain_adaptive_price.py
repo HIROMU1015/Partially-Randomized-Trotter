@@ -1,0 +1,93 @@
+"""Small, same-step compilation probes for the opt-in H-chain price policy."""
+from copy import deepcopy
+from fractions import Fraction
+from importlib import import_module
+
+
+VALIDATION_Q = (4, 6, 9, 14, 21, 32)
+VALIDATION_TOLERANCE = Fraction(1, 20)
+
+
+def designs(cases, worker):
+    """Build deterministic probes through the fixed provider's physical mapper."""
+    mapper = import_module(worker.calibration_design.__module__)
+    all_cells = {cell['id']: cell for case in cases for cell in case['rounds']}
+    output = []
+    for key, cells in mapper.grouped_rows(cases).items():
+        template = min(cells.values(), key=lambda cell: (cell['q'], cell['R_outer'] or 0, cell['id']))
+        step = key[3]
+        pr = key[0] == 'PR'
+        minimum = mapper.FORMULAS[template['formula']] if pr else None
+
+        def probe(q, r):
+            cell = dict(template, m=None, T=float(step*q), delta=float(step), q=q, R_outer=r,
+                        actual_step=mapper.enc(step), calibration_only=True)
+            cell['id'] = mapper.physical_id(cell)
+            return all_cells.get(cell['id'], cell)
+
+        # A singleton physical circuit can reuse its exact direct price.
+        if len(cells) == 1 and template['q'] <= 32 and not pr:
+            output.append(dict(mode='DIRECT', target_step=mapper.enc(step), calibration_step=mapper.enc(step),
+                               anchors=[template], holdout=None, adaptive_holdouts=[]))
+            continue
+        anchors = [probe(1, minimum), probe(2, minimum)]
+        if pr:
+            anchors.append(probe(1, minimum+1))
+        holdouts = [probe(q, minimum+1 if pr else None) for q in VALIDATION_Q]
+        output.append(dict(mode='AFFINE_QR' if pr else 'AFFINE_Q',
+                           target_step=mapper.enc(step), calibration_step=mapper.enc(step),
+                           anchors=anchors, holdout=holdouts[0], adaptive_holdouts=holdouts))
+    return output
+
+
+def allowed_designs(cases, worker):
+    """All bounded calibration targets, for the worker's normal identity check."""
+    result = []
+    for design in designs(cases, worker):
+        result.append(design)
+        for holdout in design['adaptive_holdouts'][1:]:
+            result.append(dict(design, anchors=[], holdout=holdout))
+    return result
+
+
+def progress(provider, plan, run, *, cache=None):
+    """Reconstruct the active design solely from validated saved receipts.
+
+    A failed independent check becomes a calibration point for the next fit.
+    The next check uses a different point, up to the explicit q ceiling.
+    """
+    active = deepcopy(plan['designs'])
+    for index, design in enumerate(active):
+        identity = tuple(cell['id'] for cell in design['anchors'] + design['adaptive_holdouts'])
+        if cache is not None and identity in cache:
+            active[index] = deepcopy(cache[identity])
+            continue
+        if design['mode'] == 'DIRECT':
+            design['adaptive_status'] = 'DIRECT'
+            if cache is not None:
+                cache[identity] = deepcopy(design)
+            continue
+        for holdout in design['adaptive_holdouts']:
+            design['holdout'] = holdout
+            if run is not None and any(
+                    not (run/'prices'/f"{cell['id']}-{i}.json").is_file()
+                    for cell in (*design['anchors'], holdout)
+                    for i in range(provider.path_count(plan, cell))):
+                design['adaptive_status'] = 'WAITING_FOR_VALIDATION'
+                break
+            fitted, errors = provider.price_models(dict(plan, designs=[design]), run, require_holdout=True)
+            checks = [model.get('holdout') for model in fitted.values()]
+            if len(checks) != 2 or any(not check or check.get('relative_error') is None for check in checks):
+                design['adaptive_status'] = 'CALIBRATION_OR_VALIDATION_UNADMITTED'
+                design['adaptive_reason'] = errors or 'X/Y independent comparisons unavailable'
+                break
+            if all(abs(provider.exact(check['relative_error'])) <= VALIDATION_TOLERANCE for check in checks):
+                design['adaptive_status'] = 'VALIDATED'
+                break
+            if holdout == design['adaptive_holdouts'][-1]:
+                design['adaptive_status'] = 'VALIDATION_LIMIT_REACHED'
+                break
+            design['anchors'].append(holdout)
+        if cache is not None and design['adaptive_status'] in ('VALIDATED', 'VALIDATION_LIMIT_REACHED'):
+            cache[identity] = deepcopy(design)
+    return dict(plan, designs=active)

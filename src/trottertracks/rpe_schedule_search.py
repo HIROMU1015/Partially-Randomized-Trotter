@@ -39,6 +39,19 @@ DEFAULTS = dict(ladder_ratio='4', explore_ratio='2', refine_ratio='33/32', explo
 TINY = Fraction(1, 10 ** 12)
 
 
+def width_ratios_to_two(h, increment=1):
+    """Return the positive requested-width grid, in units of the fixed h.
+
+    The endpoint is exact, including when the fixed increment does not divide
+    two. The physical mapper still computes q and T/q in the usual way.
+    """
+    h, increment = KS._frac(h), KS._frac(increment)
+    if h <= 0 or increment <= 0:
+        raise ValueError('Positive h and width increment are required')
+    upper = Fraction(2) / h
+    return sorted({increment * i for i in range(1, math.floor(upper / increment) + 1)} | {upper})
+
+
 def coarse_axes(scope):
     """Initial alternating coordinates and the final endpoint for each axis."""
     axes = {}
@@ -131,6 +144,85 @@ def kappa_allowed(s, value):
     grid, bounds = kappa_values(s), kappa_bounds(s)
     return ((grid is None or value in grid) and
             (bounds is None or bounds[0] <= value <= bounds[1]))
+
+
+def adaptive_kappa_points(points):
+    """Endpoint expansion and local refinement on the exact 0.1 grid.
+
+    Points belong to a single fixed width/formula/split and carry the
+    completed shot search's cheapest feasible cost. Waiting or withheld
+    points cannot establish a new endpoint decision.
+    """
+    by_kappa = {KS._frac(p['kappa']): p for p in points}
+    initial = (Fraction(1), Fraction(2), Fraction(4))
+    missing = [k for k in initial if k not in by_kappa]
+    if missing:
+        return [(k, 'ADAPTIVE_INITIAL') for k in missing], 'OPEN'
+    if any(p['status'] not in ('FEASIBLE', 'NO_FEASIBLE_FOUND') for p in points):
+        return [], 'WAITING_FOR_POINT'
+    feasible = [p for p in points if p['status'] == 'FEASIBLE' and p.get('best') is not None]
+    if not feasible:
+        return [], 'NO_FEASIBLE_OBSERVED'
+    best = KS._frac(min(feasible, key=lambda p: (KS._frac(p['best']), KS._frac(p['kappa'])))['kappa'])
+    ordered = sorted(by_kappa)
+    if best == ordered[-1]:
+        return [(2 * best, 'ADAPTIVE_EXTEND_UP')], 'OPEN'
+    index = ordered.index(best)
+    intervals = []
+    if index:
+        intervals.append((ordered[index - 1], best))
+    if index + 1 < len(ordered):
+        intervals.append((best, ordered[index + 1]))
+    choices = []
+    for lo, hi in intervals:
+        # All new refined values are exact decimal tenths. Search both sides
+        # of the best, preferring the side with the cheaper evaluated neighbour.
+        lower, upper = math.floor(10 * lo) + 1, math.ceil(10 * hi) - 1
+        if lower > upper:
+            continue
+        middle = (lower + upper) // 2
+        neighbour = by_kappa[hi if lo == best else lo]
+        cost = neighbour.get('best')
+        choices.append((cost is None, Fraction(0) if cost is None else KS._frac(cost),
+                        -(hi-lo), Fraction(middle, 10)))
+    if not choices:
+        return [], 'REFINED_TO_TENTHS'
+    return [(item[-1], 'ADAPTIVE_REFINE') for item in sorted(choices)], 'OPEN'
+
+
+def plan_adaptive(families, points, s):
+    """Shared policy; the ordinary family dispatcher owns numerical generation."""
+    proposals, decisions, report = [], [], {}
+    for key in sorted(families, key=str):
+        mine = [p for p in points if p['family'] == key]
+        choices, status = adaptive_kappa_points(mine)
+        represented = {families[key].R(KS._frac(p['kappa'])): p for p in mine}
+        selected_schedules = set()
+        for kappa, reason in choices:
+            if kappa_allowed(s, kappa):
+                schedule = families[key].R(kappa)
+                previous = represented.get(schedule)
+                if previous is not None:
+                    if previous['status'] in ('FEASIBLE', 'NO_FEASIBLE_FOUND'):
+                        proposals.append(dict(family=key, kappa=kappa, reason='ADAPTIVE_PHYSICAL_ALIAS',
+                                              alias_kappa=KS._frac(previous['kappa'])))
+                        decisions.append(dict(family=key, decision='ADAPTIVE_PHYSICAL_ALIAS', kappa=str(kappa)))
+                    else:
+                        status = 'WAITING_FOR_POINT'
+                    continue
+                if schedule in selected_schedules:
+                    continue
+                selected_schedules.add(schedule)
+                proposals.append(dict(family=key, kappa=kappa, reason=reason))
+                decisions.append(dict(family=key, decision=reason, kappa=str(kappa)))
+        report[key] = dict(family=key, sampled=len(mine), refinement=status,
+                           evaluated_kappas=sorted({KS._frac(p['kappa']) for p in mine}))
+    feasible = [KS._frac(p['best']) for p in points if p['family'] in families
+                and p['status'] == 'FEASIBLE' and p.get('best') is not None]
+    waiting = any(row['refinement'] == 'WAITING_FOR_POINT' for row in report.values())
+    return proposals[:settings(s)['per_decision']], decisions, dict(
+        stop=None if proposals else 'WAIT_FOR_PENDING' if waiting else 'RULE_EXHAUSTED',
+        global_best=min(feasible, default=None), families=report)
 
 
 def plan_grid(families, points, s):
@@ -253,6 +345,8 @@ def _log(x):
 def plan_wide(families, points, s=None, price_floor=None, *, price_floor_best=None):
     """families: {key: Family}; points: dicts(family, kappa (Fraction), status, best (Fraction|None), min_lower_over_tau).
     Returns (proposals, decisions, report)."""
+    if (s or {}).get('adaptive_kappa') is True:
+        return plan_adaptive(families, points, s)
     if kappa_values(s) is not None:
         return plan_grid(families, points, s)
     bounds = kappa_bounds(s)

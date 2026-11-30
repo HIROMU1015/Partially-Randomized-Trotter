@@ -127,7 +127,7 @@ def request_service(config, request):
         return config
     absolute = [m for m in methods if m in ('PR_PAULI', 'PR_DF')
                 and isinstance(per_method.get(m), dict) and isinstance(per_method[m].get('kappa'), dict)
-                and per_method[m]['kappa'].get('mode') == 'absolute']
+                and per_method[m]['kappa'].get('mode') in ('absolute', 'adaptive_absolute')]
     route = config.get('absolute_kappa_route')
     if route and absolute:
         if len(methods) > 1 and not config.get('combined_width_search'):
@@ -146,7 +146,7 @@ def resolve(config, request):
         return resolve_hchain(config, request)
     keys(request, {'scope', 'instruction', 'action', 'release', 'run_id'}, 'request')
     scope = deepcopy(request.get('scope') or {})
-    keys(scope, {'system', 'methods', 'per_method', 'shots', 'stop', 'preparation_budgets', 'scaled_shots',
+    keys(scope, {'system', 'methods', 'per_method', 'shots', 'stop', 'preparation_budgets', 'scaled_shots', 'widths_to_two',
                  'pbs_walltime_overrides', 'execution_hosts', 'exploration_order', 'pbs_reservations'}, 'scope')
     problem = load(config['problem']); spec = load(config['round'])
     if config.get('release_worker_policy'):
@@ -256,6 +256,19 @@ def resolve(config, request):
                 if host in hosts
             }
         canonical['execution_hosts'] = hosts
+    if 'widths_to_two' in scope:
+        # Use the release's exact base time, not a new scientific constant.
+        from .rpe_schedule_search import width_ratios_to_two
+        try:
+            ratios = width_ratios_to_two(config['absolute_kappa_defaults']['h'], scope['widths_to_two'])
+        except (KeyError, TypeError, ValueError, ZeroDivisionError) as error:
+            raise RequestError('scope.widths_to_two', str(error)) from error
+        per_method = scope.setdefault('per_method', {})
+        for method in methods:
+            values = per_method.setdefault(method, {})
+            if {'delta_over_h', 'delta_over_h_values', 'delta_pf'} & values.keys():
+                raise RequestError('scope.widths_to_two', 'choose generated or explicitly requested widths')
+            values['delta_over_h_values'] = [str(value) for value in ratios]
     fragment_count = problem['problem']['hamiltonian_data']['expected']['fragment_count']
     for method, values in scope.get('per_method', {}).items():
         if method not in methods: raise RequestError('scope.per_method.' + method, 'method is not selected')
@@ -330,7 +343,7 @@ def resolve(config, request):
         if 'kappa' in values:
             k = values['kappa']; keys(k, {'mode', 'min', 'max', 'values'}, method + '.kappa')
             mode = k.get('mode')
-            if mode not in ('absolute', 'multiplier'): raise RequestError(method + '.kappa.mode', 'absolute or multiplier is required')
+            if mode not in ('absolute', 'multiplier', 'adaptive_absolute'): raise RequestError(method + '.kappa.mode', 'absolute, adaptive_absolute or multiplier is required')
             # Existing multiplier generation is not a restriction on all saved
             # candidates. Never advertise it as an enforced search interval.
             if mode == 'multiplier':
@@ -339,6 +352,21 @@ def resolve(config, request):
             combined=config.get('combined_width_search') and physical_schedule and method=='PR_PAULI'
             single_df = physical_schedule and method == 'PR_DF' and (
                 methods == ['PR_DF'] or config.get('combined_width_search'))
+            if mode == 'adaptive_absolute':
+                if not single_df or set(k) != {'mode'}:
+                    raise RequestError(method + '.kappa', 'adaptive_absolute requires the PR-DF physical schedule entry without a fixed kappa grid')
+                search = spec.setdefault('search_overrides', {})
+                wide = search.setdefault('schedule_wide_by_method', {})
+                adaptive = dict(wide.get(method, search.get('schedule_wide', {})))
+                for key in ('kappa_bounds', 'kappa_values', 'max_kappa'):
+                    adaptive.pop(key, None)
+                wide[method] = dict(adaptive, adaptive_kappa=True)
+                override.update(absolute_kappa_bounds=None, absolute_kappa_values=None)
+                search['kappa_neighbourhood'] = dict(outer_planner='SCHEDULE_WIDE_V1')
+                spec['kappa_families'] = override.get('L_D_values', spec.get('kappa_families'))
+                observed['kappa'] = dict(mode=mode)
+                canonical['per_method'][method] = observed
+                continue
             if (config.get('entry') != 'neighbourhood' and not physical_schedule) or (methods != ['PR_PAULI'] and not combined and not single_df):
                 raise RequestError(method + '.kappa.absolute', 'absolute min/max needs a supported PR schedule entry')
             discrete = None

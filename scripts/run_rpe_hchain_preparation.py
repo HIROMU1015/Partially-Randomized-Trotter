@@ -326,7 +326,11 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                     restored_cases=len(state.cases),restored_designs=len(restored_plan["designs"]),
                     schedules=counts)
     if stage != "signal":
-        restored_plan["designs"] = provider.calibration_design(state.cases, plan["scope"]).values()
+        if plan.get('adaptive_price_calibration') is True:
+            from trottertracks.rpe_hchain_adaptive_price import allowed_designs
+            restored_plan["designs"] = allowed_designs(state.cases, provider)
+        else:
+            restored_plan["designs"] = provider.calibration_design(state.cases, plan["scope"]).values()
     restored = planned_inputs(restored_plan, stage)
     for cell, _, _ in selected:
         mismatch('schedule:'+cell['id'], cell, restored.get(cell['id']))

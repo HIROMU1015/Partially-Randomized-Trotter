@@ -1662,6 +1662,9 @@ class WidthDriver:
             best=min(costs)if costs else None
             status=('FEASIBLE'if best is not None else 'NO_FEASIBLE_FOUND'if p['status']=='EVALUATED'
                     else 'UNAVAILABLE'if p['status']in('HELD','PRUNED')else'PENDING')
+            if self.wide_for(p['method']).get('adaptive_kappa') is True:
+                if p.get('adaptive_shots_unresolved') or p.get('promising'):
+                    status='UNAVAILABLE' if p['status'] in ('HELD','PRUNED') else 'PENDING'
             points.append(dict(family=p['family'],kappa=Fraction(p['kappa']),status=status,
                 best=best,min_lower_over_tau=p.get('min_lower_over_tau')))
         # The existing rule chooses schedules within each method. An incumbent
@@ -1694,6 +1697,16 @@ class WidthDriver:
         for proposal in proposals:
             family=proposal['family']
             if self.point(family,proposal['kappa'])is not None:continue
+            if 'alias_kappa' in proposal:
+                source=self.point(family, proposal['alias_kappa'])
+                # Same exact event schedule within the same physical family.
+                # Preserve a logical point but reuse its completed Q3/price.
+                point=deepcopy(source)
+                point.pop('completion_request', None)
+                point.update(kappa=str(proposal['kappa']), request_reason=proposal['reason'],
+                             adaptive_alias_kappa=str(proposal['alias_kappa']))
+                self.state['points'].append(point)
+                continue
             f=self.state['families'][family]
             request=dict(method=f['method'],selection=dict(rule=W.RULE,family=family,reason=proposal['reason']),
                 design=dict(L_D=f['L_D'],formula=f['formula'],K=f['K'],delta_pf=f['requested_delta_pf'],
@@ -3182,11 +3195,15 @@ class WidthDriver:
                     best_N_Y=None if best is None else O.split(best['vector'])[1],
                     best_MSE_upper=None if best is None else best.get('MSE_upper'),
                     promising=b.get('promising'))
+                if self.wide_for(p['method']).get('adaptive_kappa') is True:
+                    p['adaptive_shots_unresolved'] = bool(b.get('adaptive_shots', {}).get('wait') or
+                        b.get('minimum_status') in ('NO_CONFIRMED_GRID_POINT', 'MSE_PASS_COST_UNAVAILABLE',
+                            'OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN'))
 
     def loop(self):
         previous=self.state.get('stop',{}).get('reason')
         transient={'USER_REQUESTED_STOP','REQUESTED_WIDTH_METADATA_ONLY','WAITING_FOR_INPUTS','SCOPE_HELD_INPUTS',
-                   'SCOPE_HELD_Q3','MAX_CYCLES','BOUNDED_SCHEDULE_PLAN_ONLY','DISCRETE_SCHEDULE_PLAN_ONLY'}
+                   'SCOPE_HELD_Q3','MAX_CYCLES','BOUNDED_SCHEDULE_PLAN_ONLY','DISCRETE_SCHEDULE_PLAN_ONLY','ADAPTIVE_SCHEDULE_PLAN_ONLY'}
         trial = selected_worker_policy(self.spec)
         recovery = trial.get('recovered_failure')
         if recovery is None and trial.get('resumed_ast_failure'):
@@ -3204,7 +3221,8 @@ class WidthDriver:
         if previous:self.state.pop('stop')
         bounded={method:W.kappa_bounds(self.wide_for(method)) for method in self.widths} if self.a.plan_only else {}
         grids={method:W.kappa_values(self.wide_for(method)) for method in self.widths} if self.a.plan_only else {}
-        if self.a.plan_only and (any(bounded.values()) or any(grids.values())):
+        adaptive_plan = self.a.plan_only and any(self.wide_for(m).get('adaptive_kappa') is True for m in self.widths)
+        if self.a.plan_only and (any(bounded.values()) or any(grids.values()) or adaptive_plan):
             # Native physical schedule selection only. Missing family/input
             # preparation remains explicit; no Completion, Executor or worker.
             self.state['cycle'] += 1
@@ -3219,7 +3237,7 @@ class WidthDriver:
                                for k,v in self.state['families'].items()},
                 preparation_pending=[k for k,v in self.state['families'].items() if v['status']!='READY_METADATA'],
                 scientific_calls=0, queue_operations=0, dry_check_calls=0)
-            self.state['stop'] = dict(reason='DISCRETE_SCHEDULE_PLAN_ONLY' if any(grids.values())
+            self.state['stop'] = dict(reason='ADAPTIVE_SCHEDULE_PLAN_ONLY' if adaptive_plan else 'DISCRETE_SCHEDULE_PLAN_ONLY' if any(grids.values())
                                      else 'BOUNDED_SCHEDULE_PLAN_ONLY',UTC=K.now())
             self.save()
             return

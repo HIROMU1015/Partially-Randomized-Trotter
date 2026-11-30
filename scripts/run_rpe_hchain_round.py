@@ -162,31 +162,55 @@ def batches(plan, run, worker, sizes, budgets):
         yield pending
 
 
+def batch_definition(executor, plan, batch, settings, budgets):
+    metadata = {k: plan[k] for k in (
+        "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations", "provider_contract",
+        "adaptive_price_calibration") if k in plan}
+    stage = batch[0][0]
+    cells = {cell["id"]: cell for _, cell, _ in batch}
+    packet = dict(metadata, cases=[], designs=[])
+    if stage == "signal":
+        packet["cases"] = [dict(rounds=list(cells.values()))]
+    elif stage == "compile":
+        packet["designs"] = [dict(anchors=list(cells.values()), holdout=None)]
+    else:
+        packet["designs"] = [dict(anchors=[], holdout=cell) for cell in cells.values()]
+    raw = json.dumps(packet, separators=(",", ":"), sort_keys=True).encode()
+    checksum = hashlib.sha256(raw).hexdigest()
+    executor.artifact_cache.put({checksum: base64.b64encode(raw).decode()})
+    targets = [[cell["id"], index] for _, cell, index in batch]
+    request = preparation_request(packet, checksum, stage, targets, source=settings["provider_source"],
+                                  assets=settings["assets"], spectral_signals=settings.get("spectral_signals", False),
+                                  openblas_coretype=settings.get("openblas_coretype"),fixed_plan_sha256=settings["plan"]["sha256"])
+    contract = dict(request["original_contract"], fixed_plan_sha256=settings["plan"]["sha256"])
+    return dict(request=request, contract=contract, approved=True, budget=budgets[stage])
+
+
 def task_graph(executor, plan, run, worker, settings, budgets):
     definitions = []
-    metadata = {k: plan[k] for k in (
-        "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations", "provider_contract") if k in plan}
     for batch in batches(plan, run, worker, settings["batch_sizes"], budgets):
-        stage = batch[0][0]
-        cells = {cell["id"]: cell for _, cell, _ in batch}
-        packet = dict(metadata, cases=[], designs=[])
-        if stage == "signal":
-            packet["cases"] = [dict(rounds=list(cells.values()))]
-        elif stage == "compile":
-            packet["designs"] = [dict(anchors=list(cells.values()), holdout=None)]
-        else:
-            packet["designs"] = [dict(anchors=[], holdout=cell) for cell in cells.values()]
-        raw = json.dumps(packet, separators=(",", ":"), sort_keys=True).encode()
-        checksum = hashlib.sha256(raw).hexdigest()
-        executor.artifact_cache.put({checksum: base64.b64encode(raw).decode()})
-        targets = [[cell["id"], index] for _, cell, index in batch]
-        request = preparation_request(packet, checksum, stage, targets, source=settings["provider_source"],
-                                      assets=settings["assets"], spectral_signals=settings.get("spectral_signals", False),
-                                      openblas_coretype=settings.get("openblas_coretype"),fixed_plan_sha256=settings["plan"]["sha256"])
-        contract = dict(request["original_contract"], fixed_plan_sha256=settings["plan"]["sha256"])
-        definitions.append(dict(name=f"hchain-{stage}-{len(definitions)}", request=request, contract=contract,
-                                approved=True, budget=budgets[stage]))
+        task = batch_definition(executor, plan, batch, settings, budgets)
+        definitions.append(dict(name=f"hchain-{batch[0][0]}-{len(definitions)}", **task))
     return dict(tasks=definitions)
+
+
+def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests):
+    """Submit only the next missing independent validation point of each model."""
+    if not budgets.get('audit') or executor._user_stop_requested():
+        return
+    designs = [d for d in plan['designs'] if d.get('adaptive_status') == 'WAITING_FOR_VALIDATION']
+    for design in sorted(designs, key=lambda d: circuit_size(d['holdout'])):
+        cell = design['holdout']
+        for index in range(provider.path_count(plan, cell)):
+            key = ('audit', cell['id'], index)
+            if key in seen or (run/'prices'/f"{cell['id']}-{index}.json").is_file():
+                continue
+            task = batch_definition(executor, plan, [('audit', cell, index)], settings, budgets)
+            request = task['request']
+            job = executor.submit_preparation(request, budget=task['budget'], approved=True, contract=task['contract'])
+            seen.add(key)
+            pending.add(job)
+            requests[job] = request
 
 
 def approximate_price_priorities(plan, worker, screen):
@@ -313,12 +337,26 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     model_dir = run / "price_models"
     model_dir.mkdir(exist_ok=True)
     def models_for(subset):
+        adaptive_price = subset.get('adaptive_price_calibration') is True
+        if adaptive_price:
+            subset = dict(subset, designs=[d for d in subset['designs']
+                           if d.get('adaptive_status') in ('DIRECT', 'VALIDATED')])
         models,_=provider.price_models(subset,run,require_holdout=not final)
         for key,model in list(models.items()):
             try:
                 if model['estimate'] is not None:
+                    if adaptive_price:
+                        declaration = model['estimate']['design_source']
+                        declaration.pop('maximum_direct_round', None)
+                        declaration['maximum_direct_q'] = 32
+                    # candidate_inputs references the provider's group path.
+                    # A validated design is terminal; never replace its proof.
                     path=model_dir/(provider.digest(str(key))+'.json')
-                    if path.exists():models[key]=provider.read(path)
+                    if path.exists():
+                        saved=provider.read(path)
+                        if adaptive_price and saved != model:
+                            raise ValueError('Saved price model differs from the validated adaptive design')
+                        models[key]=saved
                     else:provider.retain(path,model)
             except (OSError,ValueError,KeyError,subprocess.CalledProcessError):
                 models.pop(key)  # never replace a saved model with a new one
@@ -679,7 +717,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             return
     provider, worker = load_provider(scope.provider_root(settings), *( [plan["provider_contract"]] if plan.get("provider_contract") else []))
     full_plan = plan
+    if settings.get('adaptive_price_calibration') is True:
+        from trottertracks.rpe_hchain_adaptive_price import designs
+        plan = dict(plan, adaptive_price_calibration=True, designs=designs(plan['cases'], worker))
     plan = provider.select_cases(plan, cases)
+    initial_price_plan = plan if settings.get('adaptive_price_calibration') is True else None
     routes = {method: [] for method in spec["methods"]}
     expected, results, withheld = {}, {}, {}
     selected = set(rows)
@@ -755,10 +797,23 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         write(run / "HCHAIN_INHERITED.json", inherited)
     sigint = signal.signal(signal.SIGINT, lambda *_: None) if (run / "CONTROLLER_CONFIG.json").exists() else None
     result_path = run / ("ROUND_RESULT_CENTRAL.json" if partition is not None else "ROUND_RESULT.json")
+    adaptive_price_cache = {}
     def report(*,final=False):
         document=dict(methods=results, scope_owner=plan["owner"],
               ready=[cid for cid, row in rows.items() if row["ready"]], held_tasks=withheld, inherited=inherited,
               price_pruned=sorted(excluded))
+        if settings.get('adaptive_kappa_planning') is True:
+            from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
+            document['adaptive_kappa_frontier'] = kappa_frontier(cases, results)
+        if initial_price_plan is not None:
+            designs = {d['anchors'][0]['id']: d for d in initial_price_plan['designs']}
+            designs.update({d['anchors'][0]['id']: d for d in plan['designs']})
+            designs.update({d['anchors'][0]['id']: d for d in adaptive_price_cache.values()})
+            document['adaptive_price_calibration'] = [
+                dict(anchor_ids=[cell['id'] for cell in d['anchors']],
+                     validation_q=None if d['holdout'] is None else d['holdout']['q'],
+                     status=d.get('adaptive_status', 'NOT_STARTED'), reason=d.get('adaptive_reason'))
+                for d in designs.values()]
         if not final and settings.get("compact_intermediate_reports") is True:
             from rpe_hchain_reporting import intermediate_report
             document=intermediate_report(document)
@@ -803,7 +858,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                        or (executor.store.row(job) or {}).get("state") not in (None, "CANCELLED")}
             retire_pruned_batches(executor, pending, requests, screen.state["skip_price_cells"])
         else:
-            pending = set(executor.configure_preparation_graph(graph).values())
+            mapping = executor.configure_preparation_graph(graph)
+            pending = set(mapping.values())
+            requests = {mapping[task["name"]]: task["request"] for task in graph["tasks"]}
+        seen_audits = {(stage, cid, index) for _, stage, targets in priority_descriptors
+                       for cid, index in targets}
         install_preparation_priorities(executor, ranks)
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool:
             future = None
@@ -837,7 +896,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     elif receipt["status"] != "PREPARATION_COMPLETE":
                         withheld[job] = receipt
                 if priority_dirty and time.monotonic() - last_priority_refresh >= 30:
-                    install_preparation_priorities(executor, preparation_priorities(graph, executor, plan, run, worker, screen,
+                    install_preparation_priorities(executor, preparation_priorities(graph, executor, initial_price_plan or plan, run, worker, screen,
                         small_price_size=small_price_size, descriptors=priority_descriptors))
                     last_priority_refresh = time.monotonic()
                     priority_dirty = False
@@ -855,6 +914,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         initial_ready.update(method for method in spec['methods'] if live_source.has_new(method))
                     future = None
                     live_source = None
+                if initial_price_plan is not None and refresh:
+                    from trottertracks.rpe_hchain_adaptive_price import progress
+                    selected = provider.select_cases(initial_price_plan, [c for c in initial_price_plan['cases']
+                                                     if c['id'] not in excluded and not rows[c['id']]['ready']])
+                    plan = progress(provider, selected, run, cache=adaptive_price_cache)
+                    adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen_audits, pending, requests)
                 if (future is not None and live_source is not None and refresh
                         and (not pending or time.monotonic()-last_ready_install>=1)):
                     last_ready_install=time.monotonic()

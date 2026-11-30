@@ -128,9 +128,18 @@ def resolve(config, requested):
 
     keys(requested, {"scope", "instruction", "action", "release", "run_id"}, "request")
     scope = requested["scope"]
-    keys(scope, {"system", "methods", "stop", "preparation_budgets", "execution_hosts", "pbs_reservations"}, "scope")
+    keys(scope, {"system", "methods", "stop", "preparation_budgets", "execution_hosts", "pbs_reservations",
+                 "adaptive_shots", "adaptive_price_calibration", "adaptive_kappa_planning", "widths_to_two"}, "scope")
     try:
         settings = deepcopy(config["hchain"])
+        if "adaptive_price_calibration" in scope:
+            if type(scope["adaptive_price_calibration"]) is not bool:
+                raise ValueError("adaptive_price_calibration must be a boolean")
+            settings["adaptive_price_calibration"] = scope["adaptive_price_calibration"]
+        if "adaptive_kappa_planning" in scope:
+            if type(scope["adaptive_kappa_planning"]) is not bool:
+                raise ValueError("adaptive_kappa_planning must be a boolean")
+            settings["adaptive_kappa_planning"] = scope["adaptive_kappa_planning"]
         from .rpe_release_registry import common_worker_policy
         policy = common_worker_policy(config.get("release_worker_policy"))
         if settings.get("pbs_nodes", 0) > 0 and "pbs_offline_search" in policy:
@@ -145,6 +154,15 @@ def resolve(config, requested):
             raise ValueError("Choose methods and system in the fixed H-chain plan")
         if len(set(methods)) != len(methods) or any(m not in frozen["methods"] for m in methods):
             raise ValueError("Requested methods differ from the fixed H-chain plan")
+        if "widths_to_two" in scope:
+            from .rpe_hchain_adaptive_scope import seed_scope
+            from .rpe_kappa_schedule import _frac
+            target = seed_scope(frozen, width_increment=scope['widths_to_two'])
+            for method in methods:
+                if set(map(_frac, frozen['methods'][method]['width_over_h'])) != set(map(_frac, target['methods'][method]['width_over_h'])):
+                    raise ValueError('The fixed PLAN must first be generated with widths_to_two')
+            if any(_frac(cell['actual_step']) > 2 for case in plan['cases'] if case['method'] in methods for cell in case['rounds']):
+                raise ValueError('The fixed PLAN includes a physical step greater than two')
         spec = load(config["round"])
         distributed = spec["executor"]["distributed"]
         if spec["executor"].get("scheduler") != "concurrent":
@@ -227,6 +245,10 @@ def resolve(config, requested):
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("A positive optimization step limit is required")
         policy = scaled.settings(dict(frozen["scaled_shots"], M=[frozen["M"]]))
+        if "adaptive_shots" in scope:
+            if type(scope["adaptive_shots"]) is not bool:
+                raise ValueError("adaptive_shots must be a boolean")
+            policy["adaptive_bounds"] = scope["adaptive_shots"]
         problem = dict(problem=dict(system=system, binding=plan["binding"]), rpe=dict(M=frozen["M"]),
                        target=dict(energy_ha=plan["target"]), accuracy=dict(epsilon_E_decimal=scaled.EPSILON),
                        methods={m: dict(frozen["methods"][m], family="PR" if m == "PR_DF" else "PF") for m in methods},
@@ -244,6 +266,14 @@ def resolve(config, requested):
             raise ValueError('Declare batch_sizes for the fixed preparation stages')
         canonical = dict(system=system, methods=methods, hchain_scope=frozen, execution_hosts=host_ids,
                          preparation_budgets=prep, stop=stop)
+        if "adaptive_shots" in scope:
+            canonical["adaptive_shots"] = scope["adaptive_shots"]
+        if "adaptive_price_calibration" in scope:
+            canonical["adaptive_price_calibration"] = scope["adaptive_price_calibration"]
+        if "adaptive_kappa_planning" in scope:
+            canonical["adaptive_kappa_planning"] = scope["adaptive_kappa_planning"]
+        if "widths_to_two" in scope:
+            canonical["widths_to_two"] = scope["widths_to_two"]
         if "pbs_reservations" in scope:
             canonical["pbs_reservations"] = scope["pbs_reservations"]
         return problem, spec, canonical

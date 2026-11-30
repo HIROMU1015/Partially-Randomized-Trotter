@@ -1808,6 +1808,14 @@ def merge_partition_reports(plan, central, remote, coverage, scope_map=None):
             result['report_phase']='INTERMEDIATE'
         result['ready'] = sorted({cid for report in reports for cid in report.get('ready',[])})
         result['price_pruned'] = sorted({cid for report in reports for cid in report.get('price_pruned',[])})
+        # Each report owns its fixed method/width unit; keep adaptive planning
+        # and calibration diagnostics from all returned units, not just the
+        # first one selected above for the report envelope.
+        for field in ('adaptive_kappa_frontier', 'adaptive_price_calibration'):
+            if any(field in report for report in reports):
+                result[field] = [dict(row, partition_owner=owner)
+                    for owner, report in [('central', central or {}), *remote.items()]
+                    for row in report.get(field, [])]
     return result
 
 

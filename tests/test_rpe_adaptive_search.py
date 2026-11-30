@@ -1,0 +1,220 @@
+"""Artificial optimizer decisions, independent of physical providers."""
+from fractions import Fraction as F
+from types import SimpleNamespace
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
+
+from trottertracks import rpe_method_optimizer as O
+from trottertracks import rpe_scaled_shots as S
+from trottertracks import rpe_schedule_search as W
+
+TAU = F(S.EPSILON) ** 2
+
+
+def shot_search(configs, *, known=None):
+    calls = []
+    policy = dict(M=[0], grid=dict(min_k=0, max_k=1, divisor=4), compare_paper=False,
+                  adaptive_bounds=True)
+    candidates = [dict(configuration_id=cid, name=cid, method='FULL_PF', M=0, key={},
+                       ready=True, needs=[], prices=[F(price)] * 2)
+                  for cid, (price, _) in configs.items()]
+
+    def answer(row):
+        cid, n = row['configuration_id'], row['N_X'][0]
+        calls.append((cid, n))
+        feasible = configs[cid][1](n)
+        return dict(status=O.PASS if feasible else O.FAIL, MSE_lower=F(0) if feasible else 2 * TAU,
+                    MSE_upper=TAU if feasible else 2 * TAU, source='ARTIFICIAL', calls=1)
+
+    result = S.run('FULL_PF', candidates, dict(known or {}), SimpleNamespace(answer=answer),
+                   dict(scaled_shots=policy), TAU, None)
+    return calls, result
+
+
+def test_shots_extend_below_feasible_lower_endpoint():
+    calls, result = shot_search({'a': (1, lambda n: n >= 7)})
+    assert calls == [('a', 11), ('a', 10), ('a', 8), ('a', 7), ('a', 6)]
+    assert result['scaled_shots']['all_M_best']['N_X'] == [7]
+
+
+def test_shots_extend_failed_upper_only_below_other_feasible_cost():
+    calls, result = shot_search({'a': (1, lambda n: n >= 16), 'b': (3, lambda n: n >= 11)})
+    assert ('a', 16) in calls
+    assert result['scaled_shots']['all_M_best']['configuration_id'] == 'a'
+    assert result['scaled_shots']['all_M_best']['N_X'] == [16]
+
+
+def test_shots_stop_expensive_failed_tail_and_hold_without_incumbent():
+    calls, result = shot_search({'a': (1, lambda n: False), 'b': (2, lambda n: n >= 11)})
+    assert all(n < 22 for cid, n in calls if cid == 'a')
+    row = next(g for g in result['by_configuration'] if g['configuration_id'] == 'a')
+    assert row['adaptive_shots']['stop']['reason'] == 'METHOD_INCUMBENT_COST'
+    calls, result = shot_search({'a': (1, lambda n: False)})
+    assert calls == [('a', 11), ('a', 14)]
+    assert result['stop_reason'] == 'UNRESOLVED_SCALED_SCOPE'
+
+
+def test_kappa_expands_only_best_endpoint_then_refines_decimal_grid():
+    def point(k, cost):
+        return dict(kappa=F(k), status='FEASIBLE', best=F(cost))
+    choices, reason = W.adaptive_kappa_points([])
+    assert [k for k, _ in choices] == [1, 2, 4]
+    points = [point(1, 7), point(2, 6), point(4, 4)]
+    assert W.adaptive_kappa_points(points)[0] == [(F(8), 'ADAPTIVE_EXTEND_UP')]
+    points.append(point(8, 9))
+    assert {k for k, _ in W.adaptive_kappa_points(points)[0]} == {F(3), F(6)}
+    for _ in range(20):
+        choices, reason = W.adaptive_kappa_points(points)
+        if not choices:
+            break
+        points.extend(point(k, 4 + abs(k - 4)) for k, _ in choices)
+    assert reason == 'REFINED_TO_TENTHS'
+    assert all(10 * p['kappa'] == int(10 * p['kappa']) for p in points)
+
+
+def test_adaptive_kappa_reuses_exact_physical_schedule():
+    family = W.Family('f', [dict(m=0, c=F(1, 100), q=1, J=1)])
+    proposed, _, _ = W.plan_adaptive({'f': family}, [], {})
+    assert [p['kappa'] for p in proposed] == [1]
+    known = [dict(family='f', kappa=F(1), best=F(10), status='FEASIBLE')]
+    proposed, _, _ = W.plan_adaptive({'f': family}, known, {})
+    assert [p['kappa'] for p in proposed] == [2, 4]
+    assert all(p['alias_kappa'] == 1 for p in proposed)
+
+
+def test_common_width_grid_and_fixed_provider_seed_and_frontier():
+    from trottertracks.rpe_hchain_adaptive_scope import seed_scope, kappa_frontier
+    assert W.width_ratios_to_two('0.1') == list(range(1, 21))
+    assert W.width_ratios_to_two('0.3')[-1] == F(20, 3)
+    for system in ('H4', 'H6', 'H8'):
+        original = dict(system=system, h='0.1', M=12, methods=dict(FULL_PF=dict(formulas=['2nd'], width_over_h=[1]),
+            PR_DF=dict(prefixes=[0, 1], formulas=['2nd'], width_over_h=[1], kappas=[8], K=4)))
+        seed = seed_scope(original)
+        assert seed['M'] == original['M'] and seed['methods']['PR_DF']['K'] == 4
+        assert seed['methods']['PR_DF']['kappas'] == ['1', '2', '4']
+        assert seed['methods']['FULL_PF']['width_over_h'][-1] == '20'
+        assert original['methods']['PR_DF']['kappas'] == [8]
+    points = [dict(method='PR_DF', id=str(k), formula='2nd', prefix=1, width_over_h='20', K=4, kappa=k)
+              for k in (1, 2, 4)]
+    results = dict(PR_DF=dict(by_configuration=[dict(configuration_id=str(k), best=dict(cost=10-k),
+        minimum_status='GRID_MINIMUM_CONFIRMED', unresolved_competitors=0) for k in (1, 2, 4)]))
+    assert kappa_frontier(points, results)[0]['next'] == [dict(kappa='8', reason='ADAPTIVE_EXTEND_UP')]
+    results['PR_DF']['by_configuration'][-1]['unresolved_competitors'] = 1
+    assert kappa_frontier(points, results)[0]['next'] == []
+
+
+def test_normal_h4_entry_selects_adaptive_kappa_physical_schedule(tmp_path):
+    import json
+    from trottertracks.rpe_local0_search import resolve, request_service
+    p, r = tmp_path/'P.json', tmp_path/'R.json'
+    p.write_text(json.dumps(dict(problem=dict(hamiltonian_data=dict(expected=dict(fragment_count=10))), rpe=dict(M=0),
+        methods=dict(PR_DF=dict(family='PR', L_D_range=dict(min=1, max_offset_from_fragment_count=-1))),
+        search=dict(max_steps_per_method=10))))
+    r.write_text(json.dumps(dict(methods=['PR_DF'], max_new_q3_per_method=dict(PR_DF=0))))
+    config = dict(problem=str(p), round=str(r), entry='method', absolute_kappa_route=dict(entry='schedule'),
+                  absolute_kappa_defaults=dict(h=dict(numerator=1, denominator=10)))
+    request = dict(action='planonly', scope=dict(methods=['PR_DF'], widths_to_two=1,
+        per_method=dict(PR_DF=dict(L_D=dict(min=4, max=7), kappa=dict(mode='adaptive_absolute')))))
+    selected = request_service(config, request)
+    _, spec, canonical = resolve(selected, request)
+    assert selected['entry'] == 'schedule'
+    assert spec['search_overrides']['schedule_wide_by_method']['PR_DF']['adaptive_kappa']
+    assert spec['search_overrides']['requested_widths']['PR_DF'][-1] == dict(numerator=2, denominator=1)
+    assert canonical['per_method']['PR_DF']['kappa'] == dict(mode='adaptive_absolute')
+
+
+def test_bounded_same_step_price_probes_and_independent_refinement(monkeypatch, tmp_path):
+    import sys
+    from trottertracks import rpe_hchain_adaptive_price as A
+    import hashlib
+    import json
+
+    def enc(value):
+        return dict(numerator=value.numerator, denominator=value.denominator)
+
+    def physical(cell):
+        return hashlib.sha256(json.dumps([cell[k] for k in ('method', 'formula', 'prefix', 'q',
+            'R_outer', 'T', 'K')]).encode()).hexdigest()[:20]
+
+    def calibration_design():
+        pass
+
+    mapper = SimpleNamespace(FORMULAS={'2nd': 1}, enc=enc, physical_id=physical,
+                             grouped_rows=lambda cases: {
+                                 ('PR', '2nd', 2, F(9, 5), 2): {c['id']: c for x in cases for c in x['rounds']}})
+    monkeypatch.setitem(sys.modules, 'artificial_price_mapper', mapper)
+    calibration_design.__module__ = 'artificial_price_mapper'
+    worker = SimpleNamespace(calibration_design=calibration_design)
+    cell = dict(id='physical-large', method='PR', formula='2nd', prefix=2, q=200, R_outer=500,
+                T=360., K=2, actual_step=enc(F(9, 5)), delta=1.8, m=12)
+    planned = A.designs([dict(rounds=[cell])], worker)
+    assert [(p['q'], p['R_outer']) for p in planned[0]['anchors']] == [(1, 1), (2, 1), (1, 2)]
+    assert [p['q'] for p in planned[0]['adaptive_holdouts']] == [4, 6, 9, 14, 21, 32]
+    assert all(p['actual_step'] == cell['actual_step'] for p in planned[0]['adaptive_holdouts'])
+
+    checks = {4: F(6, 100), 6: F(2, 100)}
+
+    def price_models(plan, run, require_holdout):
+        design = plan['designs'][0]
+        q = design['holdout']['q']
+        if q not in checks:
+            return {}, {}
+        assert design['holdout'] not in design['anchors']
+        return {axis: dict(holdout=dict(relative_error=checks[q])) for axis in ('X', 'Y')}, {}
+
+    provider = SimpleNamespace(price_models=price_models, exact=F)
+    plan = dict(cases=[dict(rounds=[cell])], designs=planned, binding={'fixed': True})
+    active = A.progress(provider, plan, None)['designs'][0]
+    assert active['adaptive_status'] == 'VALIDATED'
+    assert active['holdout']['q'] == 6
+    assert active['anchors'][-1]['q'] == 4
+    assert plan['designs'][0]['holdout']['q'] == 4
+
+    # A failed q=4 check schedules only the next q=6 independent check via
+    # the same queue request/packet path, not the rest of the probe ladder.
+    import run_rpe_hchain_round as R
+    (tmp_path/'prices').mkdir()
+    provider.path_count = lambda *_: 2
+    for saved in (*planned[0]['anchors'], planned[0]['holdout']):
+        for i in range(2):
+            (tmp_path/'prices'/f"{saved['id']}-{i}.json").write_text('{}')
+    waiting = A.progress(provider, plan, tmp_path)
+    assert waiting['designs'][0]['adaptive_status'] == 'WAITING_FOR_VALIDATION'
+    assert waiting['designs'][0]['holdout']['q'] == 6
+    queued, packets, seen, pending, requests = [], {}, set(), set(), {}
+
+    def submit(request, **kwargs):
+        queued.append((request, kwargs))
+        return str(len(queued))
+
+    executor = SimpleNamespace(_user_stop_requested=lambda: False,
+        artifact_cache=SimpleNamespace(put=packets.update), submit_preparation=submit)
+    settings = dict(provider_source={'commit': 'fixture'}, assets={}, plan={'sha256':'fixture-plan'})
+    waiting.update(owner='fixture', scope=dict(system='H6', price_paths=2), target=-1., compiler='fixture',
+                   adaptive_price_calibration=True)
+    for _ in range(2):
+        R.adaptive_price_audits(executor, waiting, tmp_path, provider, settings, {'audit': 2}, seen, pending, requests)
+    assert len(queued) == 2 and len(pending) == 2
+    assert all(row[1]['contract']['fixed_plan_sha256'] == 'fixture-plan' for row in queued)
+    import base64
+    for request, _ in queued:
+        packet = json.loads(base64.b64decode(packets[request['preparation']['inputs']['PLAN.json']]))
+        assert packet['designs'][0]['holdout']['q'] == 6
+        assert packet['adaptive_price_calibration'] is True
+
+    # The ordinary worker must rederive the dynamically selected audit leaf,
+    # rather than accepting a cell solely because the central controller sent it.
+    from run_rpe_hchain_preparation import run, StartupMismatch
+    import pytest
+    state = SimpleNamespace(cases=plan['cases'], binding=plan['binding'], target=-1., compiler='fixture')
+    worker.startup = lambda *_: state
+    packet = dict(plan, scope=dict(price_paths=2), target=-1., compiler='fixture',
+                  adaptive_price_calibration=True, cases=[], designs=[dict(anchors=[], holdout=active['holdout'])])
+    target = [[active['holdout']['id'], 0]]
+    assert run(packet, 'audit', target, None, None, worker, check_startup=True)['leaf_calls'] == 0
+    packet['designs'][0]['holdout'] = dict(active['holdout'], R_outer=999)
+    with pytest.raises(StartupMismatch):
+        run(packet, 'audit', target, None, None, worker, check_startup=True)
