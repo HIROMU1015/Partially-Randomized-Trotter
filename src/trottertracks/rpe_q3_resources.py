@@ -435,13 +435,40 @@ def preparation_workload(request):
     if not isinstance(inputs, dict) or not prep.get('controller_root'):
         return None
     candidates = [(name, sha) for name, sha in inputs.items() if name.startswith('workspace/') and
-                  (name.endswith('/df_prices/INPUTS.json') or name.endswith('/PF_COMPILE.INPUT.json'))]
+                  name.endswith(('/df_prices/INPUTS.json', '/PF_COMPILE.INPUT.json', '/PF_HOLDOUT_COMPILE.INPUT.json'))]
     if len(candidates) != 1:
         return None
     name, sha = candidates[0]
     return _workload_from_input(prep['controller_root'], name, sha, prep.get('stage'), prep.get('provider'),
                                 (prep.get('source') or {}).get('commit'), bool(prep.get('parallel_df_price_axes')),
                                 prep.get('df_event_layout'))
+
+
+def fixed_pf_compile_memory_floor(request):
+    """Admission floor for the H4 resource-refined adapter, not other providers.
+
+    Mirror its measured cell-memory envelope and 3 GiB headroom so an
+    impossible assignment does not wait in that adapter forever. The adapter
+    is a fixed scientific transport input and cannot import new controller code.
+    """
+    prep = request.get('preparation') or {}
+    if prep.get('provider') not in ('PF_COMPILE', 'PF_HOLDOUT_COMPILE') or prep.get('inputs', {}).get(
+            'private/pf-transport/scripts/run_pf_preparation_stage.py') != (
+            '8defe58d81bc2125e2999e8ccf5c1b16083583014a254362b3b4b93b2750efb6'):
+        return None
+    workload = preparation_workload(request)
+    if not workload or workload['family'] != 'PF_STEP_COUNT_V1':
+        return None
+    units = workload['peak_units']
+    gib = 1024**3
+    low, high = 6147, 45056
+    if units <= low:
+        cell = max(8*gib, (22*gib*units+low-1)//low)
+    elif units <= high:
+        cell = 22*gib + (8*gib*(units-low)+high-low-1)//(high-low)
+    else:
+        cell = (30*gib*units+high-1)//high
+    return cell + 3*gib
 
 
 @lru_cache(maxsize=2048)

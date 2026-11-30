@@ -264,7 +264,11 @@ def prepare(run, output, remote_packet, remote_script, instruction):
     if (digest(problem) != scope['problem_sha256'] or digest(spec) != scope['round_requested_sha256']):
         raise ValueError('Prepared RUN inputs differ')
     fixed_implementation(config)
-    settings = spec['hchain']['pbs_offline_search']
+    settings = (spec.get('hchain') or {}).get('pbs_offline_search')
+    if settings is None:
+        settings = spec['executor']['distributed'].get('pbs_offline_search')
+        if not settings or settings.get('file_assignment_pbs_only') is not True:
+            raise ValueError('Use the explicit historical PBS-only independent setup')
     distributed = deepcopy(spec['executor']['distributed'])
     hosts = [worker['host_id'] for worker in distributed['pbs']['workers']]
     if (not hosts or len(hosts) != len(set(hosts))

@@ -142,7 +142,8 @@ def kappa_values(s):
 def kappa_allowed(s, value):
     value = KS._frac(value)
     grid, bounds = kappa_values(s), kappa_bounds(s)
-    return ((grid is None or value in grid) and
+    return ((not (s or {}).get('adaptive_absolute_kappa') or value >= 1)
+            and (grid is None or value in grid) and
             (bounds is None or bounds[0] <= value <= bounds[1]))
 
 
@@ -230,6 +231,10 @@ def plan_adaptive(families, points, s):
     return proposals[:settings(s)['per_decision']], decisions, dict(
         stop=None if proposals else 'WAIT_FOR_PENDING' if waiting else 'RULE_EXHAUSTED',
         global_best=min(feasible, default=None), families=report)
+def kappa_seed_allowed(s, value):
+    """Saved evidence becomes a candidate only when the adaptive rule selects it."""
+    return kappa_allowed(s, value) and (not (s or {}).get('adaptive_absolute_kappa')
+                                       or KS._frac(value) in (1, 2, 4))
 
 
 def plan_grid(families, points, s):
@@ -262,6 +267,53 @@ def plan_grid(families, points, s):
     stop = None if proposals else 'WAIT_FOR_PENDING' if pending else 'RULE_EXHAUSTED'
     return proposals, decisions, dict(stop=stop, global_best=min(feasible) if feasible else None,
                                      families=report, requested_kappa_values=list(grid))
+
+
+def plan_adaptive_kappa(families, points, policy):
+    """Use exact tenths to refine the local bracket around the feasible minimum."""
+    prior = {key: {} for key in families}
+    for point in points:
+        if point['family'] in prior:
+            prior[point['family']][point['kappa']] = point
+    reports, scheduled, costs = {}, [], []
+    for key, sampled in sorted(prior.items()):
+        ordered = sorted(sampled)
+        feasible = [p for p in sampled.values() if p['status'] == 'FEASIBLE']
+        best = min(feasible, key=lambda p: (p['best'], p['kappa']), default=None)
+        if best is not None:
+            costs.append(best['best'])
+        proposals = []
+        unresolved = any(p['status'] in ('PENDING', 'IN_PROGRESS', 'UNAVAILABLE') for p in sampled.values())
+        if missing := [Fraction(k) for k in (1, 2, 4) if k not in sampled]:
+            proposals = [(k, 'INITIAL_ABSOLUTE_KAPPA') for k in missing]
+        elif not unresolved and best is not None:
+            kappa = best['kappa']
+            position = ordered.index(kappa)
+            if kappa == ordered[-1]:
+                proposals = [(2*kappa, 'DOUBLE_BEST_UPPER_KAPPA')]
+            else:
+                brackets = ([ordered[position-1]] if position > 0 else []) + [ordered[position+1]]
+                for neighbour in brackets:
+                    left, right = sorted((kappa, neighbour))
+                    # All sampled values and proposed middle points are exact tenths.
+                    midpoint = Fraction((10*left + 10*right)//2, 10)
+                    if left < midpoint < right and midpoint not in sampled:
+                        proposals.append((midpoint, 'REFINE_ABSOLUTE_KAPPA'))
+        scheduled.append([dict(family=key, kappa=k, reason=reason) for k, reason in proposals])
+        reports[key] = dict(family=key, selected_kappa_values=ordered,
+                            evaluated_kappa_values=[k for k in ordered if sampled[k]['status'] in
+                                                    ('FEASIBLE', 'NO_FEASIBLE_FOUND')],
+                            best=None if best is None else dict(kappa=best['kappa'], cost=best['best']),
+                            refinement='OPEN' if proposals or unresolved else 'RESOLVED',
+                            upper_basis='DOUBLE_ONLY_IF_UPPER_IS_BEST', unevaluated_scope='ALL_OTHER_KAPPA',
+                            waiting=unresolved)
+    limit = settings(policy)['per_decision']
+    from itertools import zip_longest
+    choices = [proposal for wave in zip_longest(*scheduled)
+               for proposal in wave if proposal is not None][:limit]
+    stop = None if choices else 'WAIT_FOR_PENDING' if any(r['waiting'] for r in reports.values()) else 'RULE_EXHAUSTED'
+    return choices, [dict(p, decision=p['reason']) for p in choices], dict(
+        families=reports, global_best=min(costs, default=None), stop=stop)
 
 
 def family_rows(lambda_R, h, delta, M=12, J=1):
@@ -354,6 +406,8 @@ def plan_wide(families, points, s=None, price_floor=None, *, price_floor_best=No
     Returns (proposals, decisions, report)."""
     if (s or {}).get('adaptive_kappa') is True:
         return plan_adaptive(families, points, s)
+    if (s or {}).get('adaptive_absolute_kappa') is True:
+        return plan_adaptive_kappa(families, points, s)
     if kappa_values(s) is not None:
         return plan_grid(families, points, s)
     bounds = kappa_bounds(s)

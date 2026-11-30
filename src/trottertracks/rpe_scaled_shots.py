@@ -15,6 +15,9 @@ DEFAULT = dict(M=[11, 12, 13], grid=dict(min_k=-12, max_k=16, divisor=4), compar
 
 def settings(value=None):
     supplied = {} if value is None else value
+    if isinstance(supplied,dict) and 'adaptive_boundaries' in supplied:
+        from .rpe_scaled_shots_h4 import settings as historical_settings
+        return historical_settings(supplied)
     if not isinstance(supplied, dict) or set(supplied) - (set(DEFAULT) | {'adaptive_bounds'}):
         raise ValueError('Expected M, grid, compare_paper and/or adaptive_bounds')
     result = dict(DEFAULT, **supplied)
@@ -155,6 +158,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     if threshold != Fraction(EPSILON)**2:
         raise ValueError('Scaled search must use the exact saved R08 MSE threshold')
     policy = settings(search['scaled_shots'])
+    if policy.get('adaptive_boundaries') is True:
+        from .rpe_scaled_shots_h4 import run as historical_run
+        return historical_run(name,candidates,knowledge,backend,search,threshold,max_new,
+            spent=spent,free=free,science_approved=science_approved,refresh_ready=refresh_ready,
+            submit_standby=submit_standby,held=held,flagged_stop=flagged_stop,
+            read_completed=read_completed,after_drain=after_drain,await_ready=await_ready,
+            method_scope=method_scope,refresh_completions=refresh_completions,answer_now=answer_now,
+            await_dispatch=await_dispatch,on_feasible=on_feasible,price_work_pending=price_work_pending,
+            retire_allocations=retire_allocations)
     adaptive = policy.get('adaptive_bounds') is True
     exploratory = search.get('exploratory_cost') is True
     feasibility_first = search.get('feasibility_first', False) is True and exploratory

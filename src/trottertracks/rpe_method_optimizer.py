@@ -686,6 +686,8 @@ class Executor:
         self.wait_for_running, self.poll_seconds = wait_for_running, poll_seconds
         # Completed jobs of earlier rounds (same job key, same route for the configuration) answer without a new Q3.
         self.prior_run_dirs, self.launch_disabled = [Path(d) for d in prior_run_dirs], launch_disabled
+        from .rpe_pbs_ended_handoff import reusable_history_roots
+        self.retired_pbs_history_roots = reusable_history_roots(self.prior_run_dirs,problem)
         self.pf_template_reader, self.pf_template_cache = Reader(self.root), {}
         # READY refreshes consult the same prior jobs with a different candidate subset.
         # Only cache the identity used to skip unrelated requests; validate matching jobs afresh.
@@ -829,9 +831,21 @@ class Executor:
             old = json.loads((job / 'REQUEST.json').read_text()) if request is None else request
             now = self.route(cid) or {}
             before = old.get('route') or {}
-            return (old.get('configuration_id') == cid and before.get('kind') == now.get('kind')
-                    and old.get('expected') == json.loads(json.dumps(self.expected_for(cid, now), default=str))
-                    and self.prior_route_fields(before, cid) == self.prior_route_fields(now, cid)
+            if (old.get('configuration_id')!=cid or before.get('kind')!=now.get('kind') or
+                    old.get('expected')!=json.loads(json.dumps(self.expected_for(cid,now),default=str))):
+                return False
+            before_fields, now_fields = self.prior_route_fields(before,cid), self.prior_route_fields(now,cid)
+            if (before_fields != now_fields and Path(job).parents[2].resolve() in
+                    getattr(self,'retired_pbs_history_roots',()) and
+                    before.get('kind') == now.get('kind') == 'prdf_d2_common_entry' and
+                    before.get('view_commit') and before['view_commit'] == now.get('view_commit')):
+                # The ended PBS result came from the exact fixed view. Match
+                # every scientific locator and binding; host paths alone
+                # are not a different numerical route.
+                for fields in (before_fields,now_fields):
+                    fields['route'].pop('interpreter',None)
+                    fields['route'].pop('view',None)
+            return (before_fields == now_fields
                     and (now.get('kind') != 'pf_b_pf6'
                          or self.pf_template_source(before, cid) == self.pf_template_source(now, cid)))
         except (OSError,ValueError,KeyError,TypeError,subprocess.CalledProcessError):
@@ -1590,6 +1604,7 @@ def jsonable(value):
 def scope_absolute_kappa(context, problem):
     """Apply the same exact PR design domain to every candidate source."""
     if not any(v.get('absolute_kappa_bounds') is not None or v.get('absolute_kappa_values') is not None
+               or 'adaptive_kappa_selected' in v
                for v in problem['methods'].values()):
         return context
     from .rpe_kappa_schedule import _frac
@@ -1599,7 +1614,8 @@ def scope_absolute_kappa(context, problem):
         setting = problem['methods'][candidate['method']]
         bounds = setting.get('absolute_kappa_bounds')
         grid = setting.get('absolute_kappa_values')
-        if bounds is None and grid is None:
+        selected = setting.get('adaptive_kappa_selected')
+        if bounds is None and grid is None and selected is None:
             kept.append(candidate)
             continue
         meta = saved.get(candidate.get('configuration_id'), {})
@@ -1640,6 +1656,15 @@ def scope_absolute_kappa(context, problem):
         kappa = _frac(value)
         inside_bounds = bounds is None or _frac(bounds[0]) <= kappa <= _frac(bounds[1])
         inside_grid = grid is None or kappa in {_frac(v) for v in grid}
+        if selected is not None:
+            from .rpe_schedule_search import width_family_key
+            finite_K = generated.get('finite_K', meta.get('finite_K')) or 2
+            family = None if ld is None or formula is None or width is None else width_family_key(
+                candidate['method'], ld, formula, width, finite_K)
+            if kappa not in {_frac(v) for v in selected.get(family, ())}:
+                excluded.append(dict(configuration_id=candidate['configuration_id'], kappa=str(kappa),
+                                     reason='ADAPTIVE_KAPPA_NOT_SELECTED'))
+                continue
         if inside_bounds and inside_grid:
             candidate['kappa_value'] = str(kappa)
             kept.append(candidate)

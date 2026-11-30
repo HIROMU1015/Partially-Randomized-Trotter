@@ -152,7 +152,7 @@ def resolve(config, request):
     scope = deepcopy(request.get('scope') or {})
     keys(scope, {'system', 'methods', 'per_method', 'shots', 'stop', 'preparation_budgets', 'scaled_shots', 'widths_to_two',
                  'adaptive_kappa', 'adaptive_shots', 'adaptive_price_calibration', 'adaptive_price_validation',
-                 'pbs_walltime_overrides', 'execution_hosts', 'exploration_order', 'pbs_reservations'}, 'scope')
+                 'pbs_walltime_overrides', 'execution_hosts', 'exploration_order', 'pbs_reservations', 'optimization_rule'}, 'scope')
     problem = load(config['problem']); spec = load(config['round'])
     if config.get('release_worker_policy'):
         from .rpe_release_registry import common_worker_policy
@@ -178,14 +178,30 @@ def resolve(config, request):
             raise RequestError('release_manifest','component versions belong to another release')
         distributed=spec.get('executor',{}).get('distributed')
         if distributed is not None:
-            distributed.update(required_release=reference,release_manifest=config['release_manifest'])
+            # A controller-only update can keep an independently fixed,
+            # already deployed worker fleet. Validate both component bindings;
+            # never silently relabel an old worker as the new controller.
+            worker_manifest = config.get('worker_release_manifest')
+            if worker_manifest:
+                expected = config.get('fixed_settings', {}).get(worker_manifest)
+                if (scope.get('optimization_rule') != 'ADAPTIVE_BOUNDARIES_V1'
+                        or not scope.get('execution_hosts')
+                        or set(scope['execution_hosts']) - {'local', 'local0-wsl'}
+                        or distributed.get('pbs')
+                        or not expected or hashlib.sha256(Path(worker_manifest).read_bytes()).hexdigest() != expected
+                        or distributed.get('release_manifest') != worker_manifest
+                        or distributed.get('required_release') != manifest_reference(load(worker_manifest))):
+                    raise RequestError('worker_release_manifest', 'fixed worker fleet binding differs')
+            else:
+                distributed.update(required_release=reference,release_manifest=config['release_manifest'])
             layouts=config.get('host_layouts',{})
-            if layouts.get('local'):distributed['local_deployment_layout']=layouts['local']
-            for worker in distributed.get('relay',{}).get('workers',[]):
-                if worker.get('enabled',True)and layouts.get(worker['host_id']):
-                    layout=load(layouts[worker['host_id']])
-                    worker['deployment']=dict(entry=str(Path(layout['component_roots']['optimizer'])/'scripts/manage_rpe_release_deployment.py'),
-                        manifest=layout['manifest_path'],layout=layout['layout_path'])
+            if not worker_manifest:
+                if layouts.get('local'):distributed['local_deployment_layout']=layouts['local']
+                for worker in distributed.get('relay',{}).get('workers',[]):
+                    if worker.get('enabled',True)and layouts.get(worker['host_id']):
+                        layout=load(layouts[worker['host_id']])
+                        worker['deployment']=dict(entry=str(Path(layout['component_roots']['optimizer'])/'scripts/manage_rpe_release_deployment.py'),
+                            manifest=layout['manifest_path'],layout=layout['layout_path'])
     if config.get('plan_template'):spec.pop('plan_output',None)
     methods = scope.get('methods', spec['methods'])
     if not isinstance(methods, list) or not methods or any(m not in METHODS for m in methods):
@@ -439,6 +455,44 @@ def resolve(config, request):
             observed['kappa'] = (dict(mode=mode, values=discrete) if discrete is not None else
                                  dict(mode=mode, min=str(a), max=str(b)))
         canonical['per_method'][method] = observed
+    if 'optimization_rule' in scope:
+        if (scope['optimization_rule'] != 'ADAPTIVE_BOUNDARIES_V1'
+                or problem.get('problem', {}).get('system') != 'H4' or config.get('entry') != 'schedule'
+                or config.get('absolute_kappa_schedule') is not True
+                or set(methods) - {'FULL_PF', 'TRUNCATED_PF', 'PR_DF'}):
+            raise RequestError('scope.optimization_rule', 'Adaptive boundaries require the fixed H4 schedule entry')
+        allowed_widths = {str(n) for n in range(1, 21)}
+        for method in methods:
+            widths = canonical['per_method'].get(method, {}).get('delta_over_h_values') or []
+            if not widths or set(widths) - allowed_widths:
+                raise RequestError('scope.optimization_rule', 'Select integer width ratios within 1 through 20 for every method')
+        for method in methods:
+            if problem['methods'][method]['family'] == 'PF':
+                spec['method_overrides'][method]['requested_step_cap'] = '2'
+            else:
+                widths = spec['search_overrides']['requested_widths'][method]
+                for i, raw in enumerate(widths):
+                    value = min(Fraction(raw['numerator'], raw['denominator']), 2)
+                    widths[i] = dict(numerator=value.numerator, denominator=value.denominator)
+        if 'PR_DF' in methods:
+            pr = canonical['per_method']['PR_DF']
+            if 'kappa' in pr:
+                raise RequestError('PR_DF.kappa', 'Adaptive boundaries choose kappa from 1, 2 and 4')
+            wide = spec.setdefault('search_overrides', {}).setdefault('schedule_wide_by_method', {})
+            policy = dict(wide.get('PR_DF', spec['search_overrides'].get('schedule_wide', {})))
+            for field in ('kappa_values', 'kappa_bounds'):
+                policy.pop(field, None)
+            wide['PR_DF'] = dict(policy, adaptive_absolute_kappa=True)
+            override = spec['method_overrides']['PR_DF']
+            for field in ('absolute_kappa_values', 'absolute_kappa_bounds'):
+                override.pop(field, None)
+                problem['methods']['PR_DF'].pop(field, None)
+        requested_shots = deepcopy(scope.get('scaled_shots', {}))
+        if requested_shots.get('grid', dict(min_k=-12, max_k=16, divisor=4)) != dict(min_k=-12, max_k=16, divisor=4):
+            raise RequestError('scope.scaled_shots', 'Adaptive boundaries start with the grid -12 through 16 at divisor 4')
+        requested_shots['adaptive_boundaries'] = True
+        scope['scaled_shots'] = requested_shots
+        canonical['optimization_rule'] = scope['optimization_rule']
     if 'exploration_order' in scope:
         if scope['exploration_order'] != 'coarse_then_intermediate' or config.get('entry') != 'schedule':
             raise RequestError('scope.exploration_order', 'use coarse_then_intermediate with the schedule entry')
@@ -1276,6 +1330,9 @@ class Gateway:
                                               verify_pbs_prelaunch_rejections, verify_prior_q3_holds,
                                               verify_retired_preparation_attempts)
         prior_holds = verify_prior_q3_holds(root,run,problem,spec)
+        from .rpe_pbs_ended_handoff import prior_failed_preparations
+        prior_pbs_failures = prior_failed_preparations(
+            [(root / path).resolve() for path in spec.get('executor', {}).get('prior_run_dirs', [])], problem)
         retired_preparation = verify_retired_preparation_attempts(run)
         pbs_rejections = verify_pbs_prelaunch_rejections(run, spec.get('executor',{}).get('prior_run_dirs',[]))
         reconciled = reconciled_prior_runs(spec)
@@ -1389,6 +1446,9 @@ class Gateway:
             reconciled_prior_runs={str(path): held for path, held in reconciled.items()},
             checked_prior_run_dirs=spec.get('executor',{}).get('prior_run_dirs',[]),
             normal_ingest='Executor.prior_records/ingest',scientific_calls=0)
+        if prior_pbs_failures:
+            report['prior_pbs_failed_preparation'] = [
+                {k:v for k,v in item.items() if k!='request'} for item in prior_pbs_failures]
         if handoff:
             report['managed_pbs_handoff'] = handoff
         if (legacy := context.get('legacy')) is not None:
@@ -2533,6 +2593,11 @@ def execute_run(config, run, invocation, *, schedule_resume=None):
         holds = verify_prior_q3_holds(root,run,load(run/'PROBLEM.json'),spec)
         if list(holds.values()) != preflight.get('prior_q3_holds'):
             raise RequestError('continuation','prior Q3 holds changed before launch')
+    from .rpe_pbs_ended_handoff import prior_failed_preparations
+    prior_pbs_failures = prior_failed_preparations(
+        [(root/path).resolve() for path in spec.get('executor',{}).get('prior_run_dirs',[])],load(run/'PROBLEM.json'))
+    if [{k:v for k,v in item.items() if k!='request'} for item in prior_pbs_failures] != preflight.get('prior_pbs_failed_preparation', []):
+        raise RequestError('continuation','Prior PBS preparation holds changed before launch')
     command=[config['python'],'-B',str(Path(config['code_root'])/'scripts'/ENTRIES[scope['entry']]),
         '--problem',str(run/'PROBLEM.json'),'--round',str(run/'ROUND.json'),'--run-dir',str(run)]
     if schedule_resume is not None:

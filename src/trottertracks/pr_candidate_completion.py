@@ -1214,7 +1214,7 @@ class Completion:
         if persist:self.save_record(record)
         return record
 
-    def refresh_exploratory_prices(self):
+    def refresh_exploratory_prices(self, *, selected_keys=None, configuration_ids=None):
         if not self.settings.get('exploratory_cost'):
             return
         self.ingest_price_results()
@@ -1222,6 +1222,10 @@ class Completion:
             keys = list(self.state['records'])
             for key_ in keys:
                 record = self.state['records'].get(key_)
+                if record and selected_keys is not None and configuration_ids is not None and (
+                        key_ not in selected_keys and not ({record.get('configuration_id'),
+                            record.get('installed_configuration_id')} & configuration_ids)):
+                    continue
                 if record and record['status'] == 'READY_FOR_SEARCH' and record.get('prices') is None:
                     self._refresh_held_candidate(record,error_field='exploratory_price_reason')
 
@@ -2834,8 +2838,12 @@ class Completion:
                     evidence['recovered_axes'] = key(recovered_axes)
                 d=d/('evidence-'+key(evidence))
         d.mkdir(parents=True,exist_ok=True);base=d/'df_prices';inp=base/'INPUTS.json'
-        args=[self.path('PRICE'),'-B','-c',_DF_PRICE_BOOTSTRAP,
-              str(ROOT/'scripts/run_pr_df_candidate_prices.py'),str(self.path('DF_VIEW'))]
+        selected_runner = self.settings.get('df_price_fixed_runner')
+        runner = Path(selected_runner or ROOT/'scripts/run_pr_df_candidate_prices.py').resolve()
+        if selected_runner and runner.read_bytes() != subprocess.check_output(
+                ['git', 'show', self.stage_source('DF_PRICE_PREPARE')+':scripts/run_pr_df_candidate_prices.py'],cwd=ROOT):
+            raise Held('DF_PRICE_FIXED_RUNNER_SOURCE_CHANGED')
+        args=[self.path('PRICE'),'-B','-c',_DF_PRICE_BOOTSTRAP,str(runner),str(self.path('DF_VIEW'))]
         if core := self.settings.get('df_price_openblas_coretype'):
             args.extend(['--openblas-coretype',core])
         descriptor_file=d/'DF_DESCRIPTOR_LOCATOR.json'

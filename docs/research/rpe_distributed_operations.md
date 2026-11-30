@@ -1189,6 +1189,17 @@ U22の共通版統合では、native workerのみとrelay併用の照合を同�
 - RUN切替時の資源実測引継ぎ。同じPBS keeperの過去の終了済みsessionを計算ノード内で自動検出するほか、明示したpredecessor（PBS独立session/packageまたは通常の終了済みrun）も参照する。同一物理host・固定PLAN・科学provider・実行profileに一致する成功終端のCPU/RSSクラス値のみを新runのnative workerに最大値で取り込む。準備adapterの内容が同じでtransportの配置・commitだけが変わる場合も対象。元の占有、slot数、試行中の測定、rateや科学結果・予算・STOPは移さない。同じrunのResumeは元のstateを維持し、異なるhostまたは実行条件にはそのまま適用しない。固定ROUNDへの変更や追加のPBS照会は行わない。
 - U23（相互所有照合）。既存H-chainの通常Resumeは固定roundの過去run一覧にない同一evaluation identityの後続runも確認する。方式が重なり、終了記録が未確定の後続runは通常の§10.5保留理由に含める。run identity・固定予算・保存roundは変更しない。
 
+### H4の選択式探索規則（ADAPTIVE_BOUNDARIES_V1）
+
+新規H4 PLANで `scope.optimization_rule="ADAPTIVE_BOUNDARIES_V1"` を明示する場合のみ適用する。既存RUNのResumeは固定の探索規則に従う。方式、分割位置、積公式、MSE閾値、総RZの算定条件、hの固定数値表現、比較時刻を引き継ぐ。
+
+- Full PF・B0I・PR-DFの要求幅比は1〜20。要求幅は厳密値2以下とし、固定hのbinary64表現で20hが2を僅かに超える場合だけ厳密に2へ制限する。分割数と実刻みは既存のceil mapperを使う。既存所有が未解決の場合は、所有と重複しない部分範囲だけを明示して実行できる。残りの範囲は未評価として扱う。
+- PR-DFは同一分割・公式・要求幅ごとに絶対κ=1、2、4から始める。各κの合格配分の最小費用を比較し、上端が最良なら上端を2倍、内側なら隣接区間を0.1刻みまで絞る。下限は1とし、未選択κの計算結果は選択されたときだけ再利用する。未解決・未選択の範囲を区別する。
+- ショット倍率は初期k=-12〜16、倍率2^(k/4)。下端が合格かつ最良なら、重複整数配分を飛ばして下へ拡張する。初回の不合格・改善不能・全軸1で終了。全点不合格の場合は同一方式・比較時刻・価格規則の合格済み暫定値を下回る次の配分だけ上へ拡張し、初回合格で終了する。価格不明・MSE未確定は完了扱いしない。
+- H4の資源調整済みPF compile adapterについては、実行側の既存メモリ見積もりと一致する条件でホスト配置を判定する。別のadapterや分子へこの見積もりを無条件に適用しない。
+
+非PBSのH4専用PLANでは、中央制御だけを更新し、配置済みworkerの構成を維持できる。その場合は中央の新release manifestとは別に、既存の固定worker manifestを `worker_release_manifest` として指定し、ROUND内のrelease参照と一致させる。workerを新しいSOURCEとして扱わず、通常の配置・所有照合を維持する。
+
 ### 保存済みH-chain探索結果のHTML表示
 
 `scripts/build_rpe_hchain_search_map.py` は H-chain の保存済み探索範囲と構成別結果を、単独で開けるHTMLにまとめる。元runの `APPLIED_SCOPE.json` と `PROBLEM.json` に対応する `ROUND_RESULT.json` を指定する。PBS分割探索では統合済みの `ROUND_RESULT.json` を使う。

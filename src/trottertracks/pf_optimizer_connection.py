@@ -162,7 +162,11 @@ def enumerate_prefixes(root, reader, problem, candidates, methods=None):
                         and width_inside(width, spec)):
                     if frac(width) not in widths[formula]:
                         widths[formula].append(frac(width))
-        for meta in P.candidates(root,formulas=spec['formulas'],widths=widths,p_values=values,base_spec=base_spec):
+        options = {}
+        if 'requested_step_cap' in spec:
+            options['requested_step_cap'] = spec['requested_step_cap']
+        for meta in P.candidates(root, formulas=spec['formulas'], widths=widths, p_values=values,
+                                 base_spec=base_spec, **options):
             # P's p10 canonical alias is already enumerated under Full PF.
             if meta['method']!=method:
                 continue

@@ -469,6 +469,11 @@ def verify_prior_q3_holds(root, run, problem, spec):
             job = parent/'jobs'/method/job_id
             holds[str(job)] = _legacy_failed_return(parent, job, fixed, problem)
             continue
+        if fixed.get('kind') == 'PBS_ENDED_UNKNOWN':
+            from .rpe_pbs_ended_handoff import verify_unknown_q3
+            job = parent/'jobs'/method/job_id
+            holds[str(job)] = verify_unknown_q3(parent, fixed, problem)
+            continue
         if fixed.get('kind') == 'LOCAL_INTERRUPTED_WRITE':
             if fixed.get('replay_exact'):
                 raise ValueError('Prior distributed Q3 replay cannot use a local hold: '+job_id)

@@ -486,7 +486,7 @@ def prepare_plan(run, settings, *, round_spec=None):
     if independent:
         hchain = bool(round_spec.get('hchain'))
         distributed = round_spec['executor'].get('distributed') or {}
-        pbs_only = hchain and not distributed.get('local_worker') and not (
+        pbs_only = (hchain or setup.get('file_assignment_pbs_only') is True) and not distributed.get('local_worker') and not (
             (distributed.get('relay') or {}).get('workers'))
         if not parts or len(parts) < 2 and not pbs_only:
             return None  # No disjoint split; use the ordinary shared queue.

@@ -21,6 +21,30 @@ class PreparationQueue(Base.ControllerFailures):
     def submit(self, executor, stage, name, **kwargs):
         return executor.submit_preparation(self.request(stage,name),approved=True,budget=kwargs.pop('budget',8),**kwargs)
 
+    def test_prior_ended_pbs_failed_preparation_is_not_dispatched(self):
+        from trottertracks.rpe_preparation_queue import normalize_preparation_request
+        from trottertracks.rpe_q3_coordinator import digest
+        ex=self.executor();request=self.request('signal','prior_failed')
+        fixed=normalize_preparation_request(request,source_manifest=ex.source_manifest)
+        job=fixed['request_id']
+        ex.prior_pbs_failed_job_ids={job:dict(job_id=job,attempt_id='old',request_sha256=digest(fixed))}
+        self.assertEqual(ex.submit_preparation(request,approved=True,budget=8),job)
+        self.assertIsNone(ex.store.row(job))
+        result=ex.preparation_result(job)
+        self.assertEqual(result['reason'],'PRIOR_PBS_PREPARATION_FAILED_NO_AUTOMATIC_RETRY')
+        self.assertEqual(result['preparation_calls'],0)
+        self.assertEqual(ex.store.preparation_reservations(),{})
+
+    def test_relocated_failed_pbs_signal_uses_same_numerical_owner(self):
+        from unittest.mock import patch
+        ex=self.executor(); request=self.request('signal','relocated')
+        key=('new/path','input-hash','fixed-source','transport',(), 'contract')
+        ex.prior_pbs_failed_signal_keys={key[1:]:dict(job_id='old-job',attempt_id='old-attempt')}
+        with patch('trottertracks.rpe_optimizer_concurrent.max_width_signal_key',return_value=key):
+            job=ex.submit_preparation(request,approved=True,budget=8)
+        self.assertIsNone(ex.store.row(job))
+        self.assertEqual(ex.preparation_result(job)['original_attempt_id'],'old-attempt')
+
     def poll_host(self,executor,host,slots=1):
         return executor.rpc('/v1/poll',dict(host_id=host,slots=slots,capacity=slots,source_sha=self.source,cached_prefixes=[]))
 

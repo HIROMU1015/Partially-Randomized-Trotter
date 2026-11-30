@@ -238,6 +238,32 @@ def selected_worker_policy(spec):
     return dict(common, **selected)
 
 
+def bind_local_run_spool(distributed, run_dir, binding):
+    """Reuse the verified local profile without scanning another run's spool."""
+    import sqlite3
+    run = Path(run_dir).resolve()
+    local = distributed['local_worker']
+    original = Path(binding['previous_work_dir']).resolve()
+    target = Path(binding['work_dir']).resolve()
+    if (Path(binding['run_directory']).resolve() != run or local.get('host_id') != 'local'
+            or distributed.get('pbs') or target != original/'runs'/run.name
+            or Path(local['work_dir']).resolve() not in (original, target)
+            or not any(target.is_relative_to(Path(p).resolve())
+                       for p in local['storage_limit']['roots'])):
+        raise ValueError('Local spool must belong to the selected run and existing storage accounting')
+    marker = run/'distributed/LOCAL_WORKER.json'
+    old = O.load_json(marker) if marker.is_file() else local
+    queue = run/'distributed/QUEUE.sqlite3'
+    if Path(old['work_dir']).resolve() != target and queue.is_file():
+        with sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True) as db:
+            if db.execute("SELECT 1 FROM jobs WHERE host_id='local' AND attempt_id IS NOT NULL LIMIT 1").fetchone():
+                raise ValueError('Local spool relocation would abandon a previously owned attempt')
+    local['work_dir'] = str(target)
+    # The worker and the controller must select the same verified stage
+    # profile, including its fixed runtime and compiler/provider references.
+    distributed['preparation_profiles']['local'] = deepcopy(local)
+
+
 def apply_worker_trial(spec, trial, *, run_dir=None):
     """Install the selected execution policy in memory after fixed-input checks."""
     import importlib.util
@@ -689,9 +715,10 @@ def apply_worker_trial(spec, trial, *, run_dir=None):
         bind_pf_continuation_release(distributed, provider, root)
     if selection := trial.get('df_max_width'):
         for host, path in selection.get('relay_profiles', {}).items():
-            worker=next(w for w in distributed['relay']['workers'] if w['host_id']==host)
-            worker['profile']=path
-        if selection.get('pbs_adapter'):
+            worker=next((w for w in distributed.get('relay', {}).get('workers', ()) if w['host_id']==host), None)
+            if worker is not None:
+                worker['profile']=path
+        if distributed.get('pbs') and selection.get('pbs_adapter'):
             from trottertracks.rpe_pbs import apply_q3_adapter
             apply_q3_adapter(distributed,selection['pbs_adapter'])
     from trottertracks.rpe_pbs import apply_common_artifact_staging
@@ -765,6 +792,8 @@ def apply_worker_trial(spec, trial, *, run_dir=None):
             distributed.setdefault('preparation_provider_hosts', {}).update(
                 {provider:['local'] for provider in STAGES})
             distributed['preparation']['local_shared_git_inputs'] = True
+    if binding := trial.get('local_run_spool'):
+        bind_local_run_spool(distributed, run_dir, binding)
 
 
 @contextmanager
@@ -1369,6 +1398,21 @@ class WidthDriver:
         families=self.state['families']
         bases={f['L_D']:f for f in families.values() if f['method']=='PR_DF' and f['status']=='READY_METADATA'
                and not maximum.selected(f['configuration'])}
+        # A disjoint scope can contain only nonintegral legacy-grid widths.
+        # The same-split saved base remains a valid metadata template even
+        # though none of the newly selected widths passed the legacy mapper.
+        reader = O.Reader(ROOT)
+        for f in families.values():
+            ld = f.get('L_D')
+            if f.get('method') != 'PR_DF' or not ld or ld in bases or not f.get('base_source'):
+                continue
+            base = reader.read(f['base_source'])
+            base = base.get('configuration', base)
+            if base['spec']['split']['L_D'] == ld:
+                bases[ld] = dict(configuration=base, base_source=f['base_source'])
+        for f in families.values():
+            if f.get('method') == 'PR_DF' and f.get('status') == 'FAMILY_PREPARATION_PENDING' and f.get('preparation_request'):
+                f['preparation_request']['df_max_width_source'] = source
         if not bases:return
         descriptor=settings['saved_df_descriptors']['0']
         from importlib.util import spec_from_file_location, module_from_spec
@@ -1504,7 +1548,7 @@ class WidthDriver:
             family=W.width_family_key(p['method'],p['L_D'],p['formula'],p['delta_pf'],p.get('finite_K')or 2)
             if self.state['families'].get(family,{}).get('status')!='READY_METADATA':continue
             k=KS._frac((p['kappa'].get('value')if isinstance(p['kappa'],dict)and'value'in p['kappa']else p['kappa']))
-            if not W.kappa_allowed(self.wide_for(p['method']), k):
+            if not W.kappa_seed_allowed(self.wide_for(p['method']), k):
                 continue
             same=next((v for v in self.state['points']if v['family']==family and Fraction(v['kappa'])==k),None)
             if same is None:
@@ -1530,7 +1574,7 @@ class WidthDriver:
             method, spec = rec['method'], cfg['spec']
             kappa = KS._frac(spec['kappa']['value'])
             family = W.width_family_key(method, spec['L_D'], spec['formula'], spec['delta_pf'], spec['finite_K'])
-            if not W.kappa_allowed(self.wide_for(method), kappa) or self.state['families'].get(family, {}).get('status') != 'READY_METADATA':
+            if not W.kappa_seed_allowed(self.wide_for(method), kappa) or self.state['families'].get(family, {}).get('status') != 'READY_METADATA':
                 continue
             point = dict(family=family, method=method, L_D=spec['L_D'], kappa=str(kappa),
                          status='REGISTERED', configuration_id=cfg['id'],
@@ -1578,6 +1622,10 @@ class WidthDriver:
                     raise ValueError('FAMILY_PREPARATION_MAPPER_MISMATCH')
                 f.update(status='READY_METADATA',configuration=config,rows=KS.encode_rows(rows),
                          source=result.get('configuration_source'),metadata_kappa_not_a_scientific_candidate=True)
+                if request.get('df_max_width_source'):
+                    f['mapper_source'] = request['df_max_width_source']
+                    if result.get('tail_descriptor'):
+                        f['tail_descriptor'] = result['tail_descriptor']
                 f.pop('reason',None)  # the fulfilled preparation need is no longer a blocking reason
             except(ValueError,KeyError,TypeError)as exc:
                 f.update(status='HELD_FAMILY_MISMATCH',reason=str(exc))
@@ -1665,6 +1713,8 @@ class WidthDriver:
             if self.wide_for(p['method']).get('adaptive_kappa') is True:
                 settled = p['status']=='EVALUATED' and not (p.get('adaptive_shots_unresolved') or p.get('promising'))
                 status = W.adaptive_point_status(best, settled, unavailable=p['status'] in ('HELD','PRUNED'))
+            if self.wide_for(p.get('method', self.state['families'].get(p['family'], {}).get('method'))).get('adaptive_absolute_kappa') is True:
+                status = p.get('adaptive_grid_status', 'UNAVAILABLE' if status == 'UNAVAILABLE' else 'PENDING')
             points.append(dict(family=p['family'],kappa=Fraction(p['kappa']),status=status,
                 best=best,min_lower_over_tau=p.get('min_lower_over_tau')))
         # The existing rule chooses schedules within each method. An incumbent
@@ -2358,6 +2408,12 @@ class WidthDriver:
         problem=deepcopy(self.problem)
         for method,widths in self.widths.items():
             problem['methods'][method]['requested_delta_pf_values']=[O.enc(KS._frac(w['raw'])) for w in widths]
+            if self.wide_for(method).get('adaptive_absolute_kappa') is True:
+                selected = {}
+                for p in self.state['points']:
+                    if p['method'] == method:
+                        selected.setdefault(p['family'], []).append(p['kappa'])
+                problem['methods'][method]['adaptive_kappa_selected'] = selected
         search=dict(problem['search'],**self.spec.get('search_overrides',{}))
         if search.get('exploratory_cost') is True:
             problem['search']=dict(problem['search'],exploratory_cost=True,rule=search['rule'])
@@ -2371,6 +2427,14 @@ class WidthDriver:
         Completion installs and price updates still have one owner in batch.
         """
         from concurrent.futures import ThreadPoolExecutor
+        if any(self.wide_for(method).get('adaptive_absolute_kappa') is True for method in self.widths):
+            # The plan changes the exact selected-family filter. Prepare once
+            # with that filter instead of reconstructing and discarding the
+            # pre-proposal catalog context on every decision wave.
+            proposals, report = self.plan()
+            problem = self.batch_problem()
+            self._prepared_base_context = (problem, self.context(problem))
+            return proposals, report
         problem=self.batch_problem()
         self._prepared_base_context=None
         # Warm the shared saved catalog on its existing owner before overlap.
@@ -2412,6 +2476,17 @@ class WidthDriver:
             accepted={p.get('completion',{}).get('key')for p in self.state['points']if p['status']in('REGISTERED','EVALUATED')}
             accepted.update(horizon_keys.copy())
             return accepted
+        def refresh_selected_prices():
+            if not exploratory or not hasattr(comp, 'refresh_exploratory_prices'):
+                return
+            if any(self.wide_for(method).get('adaptive_absolute_kappa') is True for method in self.widths):
+                ids = {cid for c in context['candidates'] if c['method'] in self.widths
+                       for cid in (c.get('configuration_id'), c.get('source_configuration_id')) if cid}
+                ids.update(cid for p in self.state['points'] for cid in
+                           (p.get('configuration_id'), p.get('evaluation_configuration_id')) if cid)
+                comp.refresh_exploratory_prices(selected_keys=accepted_keys() - {None}, configuration_ids=ids)
+            else:
+                comp.refresh_exploratory_prices()
         def install_ready(current_routes, snapshot=False):
             accepted=accepted_keys()
             if snapshot and hasattr(comp,'install_snapshot_delta'):
@@ -2434,8 +2509,7 @@ class WidthDriver:
                     p['evaluation_configuration_id']=canonical
                     self.checkpoint_point(p)
             return current_routes
-        if exploratory and hasattr(comp, 'refresh_exploratory_prices'):
-            comp.refresh_exploratory_prices()
+        refresh_selected_prices()
         base=None
         if (prepare_during and search.get('controller_parallel') is True
                 and hasattr(comp,'restore_cycle_installation')):
@@ -2926,8 +3000,7 @@ class WidthDriver:
                         producers=[f for f in (pending,pf_future,df_future,bootstrap) if f is not None and not f.done()]
                         wait(producers,timeout=1,return_when=FIRST_COMPLETED)
                 # No other thread now changes Completion or its registry.
-                if exploratory and hasattr(comp, 'refresh_exploratory_prices'):
-                    comp.refresh_exploratory_prices()
+                refresh_selected_prices()
                 routes=install_ready(routes);executor.routes=routes;executor.expected=context['expected']
                 if pf_future is not None:
                     install_pf()
@@ -3199,6 +3272,17 @@ class WidthDriver:
                     p['adaptive_shots_unresolved'] = bool(b.get('adaptive_shots', {}).get('wait') or
                         b.get('minimum_status') in ('NO_CONFIRMED_GRID_POINT', 'MSE_PASS_COST_UNAVAILABLE',
                             'OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN'))
+                if self.wide_for(p['method']).get('adaptive_absolute_kappa') is True:
+                    boundary = b.get('adaptive_boundary_status')
+                    waiting = boundary in ('BOUNDARY_PRICE_PENDING', 'BOUNDARY_INCUMBENT_PENDING')
+                    if best is not None and not b.get('promising') and not waiting:
+                        p['adaptive_grid_status'] = 'FEASIBLE'
+                    else:
+                        rows = [r for r in b.get('allocations', ()) if r['smallest_grid_k'] is not None]
+                        complete = rows and all(r['status'] == O.FAIL or
+                            (r['status'] == 'COST_PRUNED' and r.get('reason') == 'ADAPTIVE_UPPER_INCUMBENT_COST_LIMIT')
+                            for r in rows) and not waiting
+                        p['adaptive_grid_status'] = 'NO_FEASIBLE_FOUND' if complete else 'PENDING'
 
     def loop(self):
         previous=self.state.get('stop',{}).get('reason')
