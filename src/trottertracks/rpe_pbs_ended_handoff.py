@@ -8,6 +8,7 @@ from pathlib import Path
 from contextlib import contextmanager, closing
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -36,12 +37,20 @@ def scheduler_receipt(path):
     return jobs[0]
 
 
+def source_path(path):
+    # A fixed independent PLAN specifies how archived input paths are mounted
+    # on PBS. Do not rewrite the original ended-PBS source evidence.
+    from .rpe_pbs_offline import mapped_paths
+    mapping=json.loads(os.environ.get('RPE_PBS_FIXED_PATH_MAP','{}'))
+    return Path(mapped_paths(str(path),sorted(mapping.items(),key=lambda item:-len(item[0]))))
+
+
 def source_parts(source, problem):
     from .rpe_pbs_offline import independent_plan, pbs_units, unit_members, restrict_round
     from .rpe_search_continuation import _legacy_problem_identity
 
-    parent = Path(source['original_run']).resolve()
-    job = scheduler_receipt(source['scheduler_record'])
+    parent = source_path(source['original_run']).resolve()
+    job = scheduler_receipt(source_path(source['scheduler_record']))
     if (read(parent/'RUN_LINEAGE.json').get('retained_pbs_job_id') != job
             or not any(a.get('observed', {}).get('job_id') == job
                        for a in read(parent/'distributed/pbs/STATE.json')['allocations'].values())
@@ -50,7 +59,7 @@ def source_parts(source, problem):
     plan = read(parent/'PBS_PARTITION_PLAN.json')
     if not independent_plan(plan):
         raise ValueError('Original PBS partition is not independent')
-    snapshot = Path(source['snapshot']).resolve()
+    snapshot = source_path(source['snapshot']).resolve()
     parts = {}
     for unit in pbs_units(plan):
         name = unit['id']; part = snapshot/name
@@ -182,7 +191,7 @@ def reusable_history_roots(prior_dirs, problem):
         if not (path/SOURCE).is_file():continue
         source = read(path/SOURCE); source_parts(source,problem)
         roots.add(path)
-        original = Path(source['original_run']).resolve()/'distributed/pbs/offline-history'
+        original = source_path(source['original_run']).resolve()/'distributed/pbs/offline-history'
         if original.resolve() in prior:roots.add(original.resolve())
     return roots
 

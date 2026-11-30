@@ -826,7 +826,7 @@ def part_documents(plan, part, profile, path):
     if independent_plan(plan):
         if 'verified_prior_q3_holds' in plan:
             spec['executor'].pop('prior_q3_holds', None)
-            spec['executor']['partition_prior_q3_holds'] = [deepcopy(row) for row in plan['verified_prior_q3_holds']
+            spec['executor']['partition_prior_q3_holds'] = [mapped_paths(row,substitutions) for row in plan['verified_prior_q3_holds']
                                                                if row['method'] in spec['methods'] and
                                                                (not spec.get('hchain') or row['configuration_id'] in spec['hchain']['case_ids'])]
         # Every block can read previously exported Q3 receipts on the same
@@ -941,6 +941,7 @@ class OfflineSearch:
             if self.independent and not self.directory.resolve().is_relative_to(root.resolve()):
                 entry = self._durable_entry(root, settings['source'])
             self.environment = input_environment([root, entry.parents[1], *settings.get('input_repositories', ())])
+            self.environment['RPE_PBS_FIXED_PATH_MAP'] = json.dumps(settings.get('path_map',{}))
             self.validated_entry = entry
         return self.validated_entry
 
