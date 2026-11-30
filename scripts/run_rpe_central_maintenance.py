@@ -88,14 +88,26 @@ def _archive_db_signature(database):
     return signatures
 
 
-def archive_snapshot(run, ended, cache=None):
+def archive_reference_hashes(value):
+    """Conservatively include hashes in nested workspace/dependency requests."""
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from archive_reference_hashes(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from archive_reference_hashes(item)
+    elif isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value):
+        yield value
+
+
+def archive_snapshot(run, ended, cache=None, *, allow_partial=False):
     """Read bundle references alone; unchanged ended runs reuse the read-only snapshot."""
     database = run/'distributed/QUEUE.sqlite3'
     if not database.is_file():
         return set(), []
     signature = _archive_db_signature(database)
     key = str(run.resolve())
-    saved = (cache or {}).get(key) if ended else None
+    saved = (cache or {}).get(key) if ended and not allow_partial else None
     if saved is not None and saved.get('signature') == signature:
         return set(saved['hashes']), saved['candidates']
     with sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True) as db:
@@ -103,8 +115,13 @@ def archive_snapshot(run, ended, cache=None):
         db.execute('BEGIN')
         hashes = {row[0] for row in db.execute("SELECT DISTINCT json_extract(b.value,'$.sha256') "
             "FROM jobs j, json_each(j.request,'$.preparation.input_git_bundles') b")}
+        if allow_partial:
+            hashes.update(row[0] for row in db.execute(
+                "SELECT DISTINCT t.value FROM jobs j, json_tree(j.request,'$.preparation') t "
+                "WHERE t.type='text' AND length(t.value)=64"))
         candidates = []
-        if ended and hashes and not db.execute("SELECT 1 FROM jobs WHERE state NOT IN ('ACCEPTED','CANCELLED') LIMIT 1").fetchone():
+        if ended and hashes and (allow_partial or not db.execute(
+                "SELECT 1 FROM jobs WHERE state NOT IN ('ACCEPTED','CANCELLED') LIMIT 1").fetchone()):
             candidates=[]
             for row in db.execute(
                 "SELECT job_id,method,state,request_sha256,adopted_epoch,"
@@ -115,7 +132,7 @@ def archive_snapshot(run, ended, cache=None):
                 item=dict(row);prep={'input_git_bundles':json.loads(item.pop('bundles')),
                     'workspaces':json.loads(item.pop('workspaces') or 'null')}
                 candidates.append(dict(item,request={'preparation':prep},request_projected=True))
-    if cache is not None:
+    if cache is not None and not allow_partial:
         if ended and signature == _archive_db_signature(database):
             cache[key] = dict(signature=signature, hashes=sorted(hashes), candidates=candidates)
         else:
@@ -123,8 +140,9 @@ def archive_snapshot(run, ended, cache=None):
     return hashes, candidates
 
 
-def archive_candidates(runs, current, rows=None, *, cache=None):
+def archive_candidates(runs, current, rows=None, *, cache=None, allow_partial=False):
     """Nominate ended, adopted inputs which no other registered run references."""
+    from trottertracks.rpe_preparation_retention import archive_bundle_ref
     referenced = Counter()
     proposals = []
     for run in runs:
@@ -132,24 +150,45 @@ def archive_candidates(runs, current, rows=None, *, cache=None):
         ended = (run != current and launch.get('invocation_id') and launch['invocation_id'] == finished.get('invocation_id')
                  and finished.get('returncode') == 0 and not live_driver(run))
         if rows is None:
-            bundles, run_rows = archive_snapshot(run, ended, cache)
+            bundles, run_rows = archive_snapshot(run, ended, cache, allow_partial=allow_partial)
         else:
             run_rows = rows.get(run, [])
             bundles = {bundle['sha256'] for row in run_rows
                        for bundle in (row['request'].get('preparation') or {}).get('input_git_bundles', [])}
-            ended = ended and all(row['state'] in ('ACCEPTED','CANCELLED') for row in run_rows)
+            if allow_partial:
+                bundles.update(sha for row in run_rows for sha in archive_reference_hashes(row['request']))
+            ended = ended and (allow_partial or all(row['state'] in ('ACCEPTED','CANCELLED') for row in run_rows))
         pending = read_preparation_readiness(run/'distributed')
-        bundles.update(bundle['sha256'] for row in pending.values()
-                       for bundle in (row['request'].get('preparation') or {}).get('input_git_bundles', []))
+        pending_hashes = {bundle['sha256'] for row in pending.values()
+                          for bundle in (row['request'].get('preparation') or {}).get('input_git_bundles', [])}
+        if allow_partial:
+            pending_hashes.update(archive_reference_hashes(list(pending.values())))
+        bundles.update(pending_hashes)
         referenced.update(bundles)
         if not ended:
             continue
+        blocked = set(pending_hashes)
+        if allow_partial:
+            if rows is None:
+                database = run/'distributed/QUEUE.sqlite3'
+                if not database.is_file():
+                    continue
+                with sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True) as db:
+                    blocked.update(row[0] for row in db.execute(
+                        "SELECT DISTINCT t.value FROM jobs j, json_tree(j.request) t "
+                        "WHERE j.state NOT IN ('ACCEPTED','CANCELLED') "
+                        "AND t.type='text' AND length(t.value)=64"))
+            else:
+                blocked.update(sha for row in run_rows if row['state'] not in ('ACCEPTED','CANCELLED')
+                               for sha in archive_reference_hashes(row['request']))
         for row in run_rows:
             if row['state'] != 'ACCEPTED' or row['adopted_epoch'] is None:
                 continue
             prep = row['request'].get('preparation') or {}
-            bundles = [bundle for bundle in prep.get('input_git_bundles', []) if '/inputs-' in bundle['ref']
-                       and not bundle.get('workspace_objects')]
+            bundles = [bundle for bundle in prep.get('input_git_bundles', [])
+                       if archive_bundle_ref(bundle['ref']) and (allow_partial or '/inputs-' in bundle['ref'])
+                       and not bundle.get('workspace_objects')
+                       and bundle['sha256'] not in blocked]
             if not bundles or prep.get('workspaces'):
                 continue
             job = run/'jobs'/safe_name(row['method'])/safe_name(row['job_id'])

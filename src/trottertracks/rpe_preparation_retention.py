@@ -1,5 +1,6 @@
 """Restore archived preparation inputs for a pinned run."""
 from contextlib import contextmanager
+from functools import lru_cache
 import gzip
 import hashlib
 import json
@@ -71,6 +72,10 @@ def assemble_archive_bundle(archive, recipe, destination):
         target.write(bytes.fromhex(recipe['trailer']))
 
 
+def archive_bundle_ref(ref):
+    return re.fullmatch(r'refs/rpe-preparation/input-bundles/(inputs|base)-([0-9a-f]{40})', ref)
+
+
 def restore(request, sha, repository=None, cache_directory=None, *, archive=None):
     """Rebuild one delivery bundle, optionally publishing it to a cache."""
     sha = artifact_hash(sha)
@@ -79,13 +84,13 @@ def restore(request, sha, repository=None, cache_directory=None, *, archive=None
     if len(rows) != 1 or rows[0].get('workspace_objects'):
         raise ValueError('SHA does not identify a reconstructible input bundle in REQUEST')
     ref = rows[0]['ref']
-    match = re.fullmatch(r'refs/rpe-preparation/input-bundles/inputs-([0-9a-f]{40})', ref)
-    if match is None:
-        raise ValueError('Only declared inputs-* bundles are supported')
+    match = archive_bundle_ref(ref)
+    if match is None or (archive is None and match[1] != 'inputs'):
+        raise ValueError('Only declared inputs-* bundles or archived base-* bundles are supported')
     source = spec['source']['commit']
     if re.fullmatch(r'[0-9a-f]{40}', source) is None:
         raise ValueError('REQUEST must declare a fixed preparation SOURCE')
-    tip = match[1]
+    tip = match[2]
     locators = sorted({(entry['commit'], entry['path']) for entry in spec['input_hashes']})
     with verified_bundle(sha, cache_directory) as (packed, target):
         if archive is not None:
@@ -108,6 +113,79 @@ def restore(request, sha, repository=None, cache_directory=None, *, archive=None
         status = publish_bundle(packed, target, sha)
         return dict(status=status, source=source, ref=ref, input_head=tip, sha256=sha,
                     bytes=packed.stat().st_size, input_locators=len(locators))
+
+
+def archive_directories(cache_root):
+    """Locate the existing central archive catalog for a registered run cache."""
+    root = Path(cache_root)
+    if root.name != 'artifacts' or root.parent.name != 'distributed':
+        return ()
+    run = root.parent.parent
+    directories = []
+    config = run/'CONTROLLER_CONFIG.json'
+    if config.is_file():
+        state = json.loads(config.read_bytes()).get('state_directory')
+        if state:
+            directories.append(Path(state).resolve().parent/'archives/preparation-inputs')
+    # Legacy central releases may have no state_directory binding.
+    directories.extend(parent/'archives/preparation-inputs' for parent in run.parents
+                       if (parent/'archives/preparation-inputs').is_dir())
+    return tuple(dict.fromkeys(directories))
+
+
+@lru_cache(maxsize=16)
+def _archive_catalog(directory, revision):
+    """One index of existing reclamation receipts, refreshed on atomic publication."""
+    catalog = {}
+    for marker in sorted(directory.glob('*.reclaimed.json')):
+        record = json.loads(marker.read_bytes())
+        archive = directory/marker.name.removesuffix('.reclaimed.json')
+        for sha, row in record['bundles'].items():
+            artifact_hash(sha)
+            source = Path(row['source_path'])
+            if source.name != sha or source.parent.name != sha[:2] or not source.is_absolute():
+                raise ValueError('Invalid reclaimed preparation cache path')
+            catalog.setdefault((source.parent.parent, sha), (archive, record['archive'], row))
+    return catalog
+
+
+def archived_bundle(sources, sha):
+    # Several prior runs normally share one archive catalog. Stat and load
+    # it at most once per lookup, retaining the ordered run preference.
+    catalogs = {}
+    for root, directories in sources.items():
+        for directory in directories:
+            if directory not in catalogs:
+                try:
+                    info = directory.stat()
+                except FileNotFoundError:
+                    catalogs[directory] = {}
+                else:
+                    revision = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+                    catalogs[directory] = _archive_catalog(directory, revision)
+            item = catalogs[directory].get((root, sha))
+            if item is not None:
+                return root, item
+    return None
+
+
+def restore_archived_bundle(item, root, sha, destination):
+    """Restore a predecessor's declared bundle directly into the requesting CAS."""
+    archive, declared, row = item
+    run = root.parent.parent
+    request = Path(row['request'])
+    if (archive.is_symlink() or Path(declared).resolve() != archive.resolve()
+            or row['run_id'] != run.name or row['source_path'] != str(root/sha[:2]/sha)
+            or not request.resolve().is_relative_to(run/'jobs')):
+        raise ValueError('Reclaim receipt does not match the original preparation cache: '+sha)
+    receipt = json.loads((archive/'ARCHIVE.json').read_bytes())
+    raw = request.read_bytes()
+    request_sha = hashlib.sha256(raw).hexdigest()
+    if not any(entry['artifact_sha256'] == sha and entry['request'] == str(request)
+               and entry['request_sha256'] == request_sha
+               for entry in receipt['requests']):
+        raise ValueError('Archived preparation REQUEST differs: '+sha)
+    return restore(json.loads(raw), sha, archive=archive, cache_directory=destination)
 
 
 def restore_run(run, archive, cache_directory=None):

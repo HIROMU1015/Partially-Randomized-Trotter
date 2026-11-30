@@ -343,3 +343,144 @@ def test_queue_common_reason_rebase_preserves_exact_old_and_new_rows(tmp_path):
     assert [r['reasons'] for r in read_lines(log)]==expected
     snapshots={}
     assert [expand_queue_reasons(r,snapshots)['reasons'] for r in read_lines(log,expand_queue=False)]==expected
+
+
+def test_archived_predecessor_bundle_restores_on_demand(tmp_path):
+    import gzip
+    from pytest import raises
+    from trottertracks.rpe_preparation_retention import file_sha256
+
+    state = tmp_path/'central/state'
+    predecessor = tmp_path/'historical-release/search-old'
+    successor = tmp_path/'new-release/search-new'
+    for run in (predecessor, successor):
+        run.mkdir(parents=True)
+        (run/'CONTROLLER_CONFIG.json').write_text(json.dumps({'state_directory':str(state)}))
+    old = ArtifactCache(predecessor/'distributed/artifacts')
+    current = ArtifactCache(successor/'distributed/artifacts', prior_roots=[old.root])
+    raw = b'old exact preparation Git pack'
+    sha = hashlib.sha256(raw).hexdigest()
+    # The catalog can be published after the cache is constructed.
+    assert not current.available([sha])
+    archive = state.parent/'archives/preparation-inputs/retained'
+    archive.mkdir(parents=True)
+    request = predecessor/'jobs/PREPARATION:signal/job/REQUEST.json'
+    request.parent.mkdir(parents=True)
+    source = '1'*40
+    ref = 'refs/rpe-preparation/input-bundles/base-'+'2'*40
+    request.write_text(json.dumps({'preparation':{'source':{'commit':source},'input_hashes':[],
+                                                  'input_git_bundles':[{'sha256':sha,'ref':ref}]}}))
+    (archive/'pack-entries.bin').write_bytes(raw)
+    with gzip.open(archive/(sha+'.recipe.json.gz'),'wt') as stream:
+        json.dump(dict(sha256=sha,source=source,ref=ref,header='',trailer='',entries=[[0,len(raw)]]),stream)
+    (archive/'ARCHIVE.json').write_text(json.dumps({'requests':[
+        dict(request=str(request),request_sha256=file_sha256(request),artifact_sha256=sha)]}))
+    (archive.parent/'retained.reclaimed.json').write_text(json.dumps(dict(
+        archive=str(archive),bundles={sha:dict(run_id=predecessor.name,
+            request=str(request),source_path=str(old.path(sha)))})))
+    assert current.available([sha])
+    assert not current.path(sha).exists() and not old.path(sha).exists()
+    assert current.get([sha]) == {sha:base64.b64encode(raw).decode()}
+    assert current.path(sha).read_bytes()==raw and not old.path(sha).exists()
+    # A changed archived byte must not be presented as an ordinary cache miss.
+    current.path(sha).unlink()
+    (archive/'pack-entries.bin').write_bytes(b'x'*len(raw))
+    with raises(ValueError,match='SHA-256 differs'):
+        current.missing([sha])
+    assert not current.path(sha).exists() and not old.path(sha).exists()
+    (archive/'pack-entries.bin').write_bytes(raw)
+    request.write_text('{}')
+    with raises(ValueError,match='REQUEST differs'):
+        current.missing([sha])
+    assert not current.path(sha).exists()
+
+
+def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path):
+    from archive_rpe_preparation_inputs import archive_inputs
+    from trottertracks.rpe_preparation_retention import restore
+    from pytest import raises
+
+    repo = tmp_path/'git-source'
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(['git','-C',str(repo),*args],stderr=subprocess.PIPE,text=True).strip()
+    git('init','-q')
+    (repo/'fixture.txt').write_text('artificial Git data\n')
+    git('add','fixture.txt')
+    git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture')
+    tip = git('rev-parse','HEAD')
+    run = tmp_path/'run'
+    cache = ArtifactCache(run/'distributed/artifacts')
+    bundles = []
+    for kind in ('base','inputs'):
+        ref = 'refs/rpe-preparation/input-bundles/'+kind+'-'+tip
+        git('update-ref',ref,tip)
+        path = tmp_path/(kind+'.bundle')
+        git('bundle','create',str(path),ref)
+        sha = cache.put_file(path)
+        bundles.append(dict(ref=ref,sha256=sha))
+    request = {'preparation':{'source':{'commit':tip},'input_hashes':[],'input_git_bundles':bundles}}
+    request_path = run/'jobs/PREPARATION:signal/job/REQUEST.json'
+    request_path.parent.mkdir(parents=True)
+    request_path.write_text(json.dumps(request))
+    sha = bundles[0]['sha256']
+    archive = tmp_path/'archive'
+    report = archive_inputs([request_path],archive,selected_hashes={sha})
+    assert report['bundle_count']==1
+    assert not (archive/(bundles[1]['sha256']+'.recipe.json.gz')).exists()
+    reconstructed = ArtifactCache(tmp_path/'fresh')
+    assert restore(request,sha,archive=archive,cache_directory=reconstructed.root)['status']=='RESTORED'
+    assert reconstructed.path(sha).read_bytes()==cache.path(sha).read_bytes()
+    with raises(ValueError,match='archived base'):
+        restore(request,sha,repository=repo)
+
+
+def test_prior_cache_copies_verified_bytes_across_filesystems(tmp_path):
+    import errno
+    import os
+
+    old = ArtifactCache(tmp_path/'old')
+    current = ArtifactCache(tmp_path/'current',prior_roots=[old.root])
+    raw = b'cold disk immutable delivery bytes'
+    sha = hashlib.sha256(raw).hexdigest()
+    old.put({sha:base64.b64encode(raw).decode()})
+    link = os.link
+    def cross_device(source, target):
+        if Path(source)==old.path(sha):
+            raise OSError(errno.EXDEV,'different filesystem')
+        return link(source,target)
+    with patch('trottertracks.rpe_preparation_artifacts.os.link',side_effect=cross_device):
+        assert current.missing([sha])==[]
+    assert current.path(sha).read_bytes()==raw and not current.path(sha).samefile(old.path(sha))
+
+
+def test_partial_archive_candidates_preserve_unsettled_and_other_run_references(tmp_path):
+    from run_rpe_central_maintenance import archive_candidates
+
+    old = tmp_path/'old'
+    other = tmp_path/'other'
+    for run in (old,other):
+        run.mkdir()
+        (run/'LAUNCH.json').write_text('{"invocation_id":"fixture"}')
+        (run/'EXIT.json').write_text('{"invocation_id":"fixture","returncode":0}')
+    cache = ArtifactCache(old/'distributed/artifacts')
+    safe, blocked, external = [hashlib.sha256(x).hexdigest() for x in (b'safe',b'blocked',b'external')]
+    for sha, raw in zip((safe,blocked,external),(b'safe',b'blocked',b'external')):
+        cache.put({sha:base64.b64encode(raw).decode()})
+    ref = 'refs/rpe-preparation/input-bundles/base-'+'a'*40
+    request = {'preparation':{'input_git_bundles':[{'sha256':sha,'ref':ref}
+                                                    for sha in (safe,blocked,external)]}}
+    job = old/'jobs/PREPARATION:signal/accepted'
+    job.mkdir(parents=True)
+    (job/'REQUEST.json').write_text(json.dumps(request))
+    (job/'OUTCOME.json').write_text(json.dumps(dict(status='PREPARATION_COMPLETE',request_sha256='saved')))
+    (job/'PREPARATION_RECEIPT.json').write_text('{"returncode":0,"signal":null}')
+    rows = {old:[dict(job_id='accepted',method='PREPARATION:signal',state='ACCEPTED',
+                      adopted_epoch=1,request_sha256='saved',request=request),
+                 dict(state='UNKNOWN',request={'preparation':{'workspaces':{'legacy':{
+                      'input_git_bundles':[{'sha256':blocked,'ref':ref}]}}}})],
+            other:[dict(state='UNKNOWN',request={'preparation':{'inputs':{'packet':external}}})]}
+    assert archive_candidates([old,other],None,rows)['count']==0
+    selected = archive_candidates([old,other],None,rows,allow_partial=True)
+    assert [row['sha256'] for row in selected['candidates']]==[safe]
+    assert all(cache.path(sha).is_file() for sha in (safe,blocked,external))

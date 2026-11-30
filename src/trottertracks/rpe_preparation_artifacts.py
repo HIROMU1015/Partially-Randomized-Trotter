@@ -69,6 +69,7 @@ class ArtifactCache:
         self._verification_lock = threading.Lock()
         self._inventory_lock = threading.Lock()
         self._inventory = {}
+        self._archive_directories = None
 
     @staticmethod
     def _identity(path):
@@ -80,6 +81,23 @@ class ArtifactCache:
     def path(self, sha):
         sha = artifact_hash(sha)
         return self.root / sha[:2] / sha
+
+    def _archived(self, sha):
+        from .rpe_preparation_retention import archive_directories, archived_bundle
+        if self._archive_directories is None:
+            self._archive_directories = {
+                root: archive_directories(root) for root in (self.root, *self.prior_roots)
+            }
+        return archived_bundle(self._archive_directories, sha)
+
+    def _restore_archived(self, sha):
+        from .rpe_preparation_retention import restore_archived_bundle
+        archived = self._archived(sha)
+        if archived is None:
+            return False
+        root, item = archived
+        restore_archived_bundle(item, root, sha, self.root)
+        return True
 
     def available(self, hashes):
         """Cheap advisory presence check; never authorizes content adoption.
@@ -97,7 +115,8 @@ class ArtifactCache:
                     continue
                 break
             else:
-                return False
+                if self._archived(sha) is None:
+                    return False
         return True
 
     def missing(self, hashes):
@@ -114,7 +133,7 @@ class ArtifactCache:
                     identity=self._identity(path)
                 except FileNotFoundError:
                     self._verified.pop(sha,None)
-                    if not self._link_prior(sha, path):
+                    if not self._link_prior(sha, path) and not self._restore_archived(sha):
                         result.append(sha);continue
                     identity=self._identity(path)
                 # Another consumer may materialize a hard link while we read
@@ -142,7 +161,7 @@ class ArtifactCache:
 
     def _link_prior(self, sha, path):
         # The CAS is immutable; sharing a verified inode avoids both upload and
-        # a second physical copy. Cross-device archives use the normal upload.
+        # a second physical copy. Cross-device archives use a verified local copy.
         for root in self.prior_roots:
             source = root/sha[:2]/sha
             try:
@@ -154,6 +173,20 @@ class ArtifactCache:
                     os.link(source, path)
                 except FileExistsError:
                     pass
+                except OSError as error:
+                    if error.errno != errno.EXDEV:
+                        raise
+                    temporary = path.with_name(path.name + '.prior-' + uuid.uuid4().hex)
+                    try:
+                        copy_file(source, temporary)
+                        if file_digest(temporary) != sha or self._identity(source)[:4] != identity[:4]:
+                            raise ValueError('Cold prior artifact changed: '+sha)
+                        try:
+                            os.link(temporary, path)
+                        except FileExistsError:
+                            pass
+                    finally:
+                        temporary.unlink(missing_ok=True)
                 return True
             except (OSError, ValueError):
                 continue

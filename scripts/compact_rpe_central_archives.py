@@ -50,10 +50,18 @@ def verify_result(run, archive, request_file, sha):
         for key in needed:
             target = cache.path(key)
             original = retained.path(key)
-            target.parent.mkdir(parents=True,exist_ok=True)
             if original.is_symlink():
                 raise ValueError('Symlink in retained job inputs')
-            shutil.copyfile(original,target)
+            if original.is_file():
+                target.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(original,target)
+            else:
+                archived = retention.archived_bundle(
+                    {retained.root: retention.archive_directories(retained.root)}, key)
+                if archived is None:
+                    raise ValueError('Retained job input is unavailable: '+key)
+                root, item = archived
+                retention.restore_archived_bundle(item, root, key, cache.root)
         executor = SimpleNamespace(artifact_cache=cache,run_dir=temp)
         repo = temp/'provider'
         subprocess.run(['git','clone','--shared','--no-checkout',baseline,str(repo)],
@@ -80,7 +88,7 @@ def run_catalog(state):
     return {run_id:Path(row['run_directory']).resolve() for run_id,row in keys.items()}
 
 
-def compact(state, batch):
+def compact(state, batch, *, allow_partial=False):
     from archive_rpe_preparation_inputs import archive_inputs, file_sha256, sync_path
     from run_rpe_central_maintenance import archive_candidates, save
 
@@ -88,7 +96,7 @@ def compact(state, batch):
     registry = run_catalog(state)
     if any(live_driver(run) for run in registry.values()):
         return {'status':'DEFERRED_ACTIVE_CONTROLLER'}
-    catalog = archive_candidates(registry.values(),registry.get(current))
+    catalog = archive_candidates(registry.values(),registry.get(current), allow_partial=allow_partial)
     candidates = catalog['candidates'][:batch]
     if len(candidates) < 2:
         return {'status':'NO_COMPACTION_BATCH','candidates':len(candidates)}
@@ -107,7 +115,7 @@ def compact(state, batch):
     with tempfile.TemporaryDirectory(prefix='.rpe-compact-',dir=root) as temporary:
         temporary = Path(temporary)
         built = temporary/name
-        archive_inputs([Path(row['request']) for row in candidates],built)
+        archive_inputs([Path(row['request']) for row in candidates],built, selected_hashes=set(shas))
         retained_bytes = allocated(built)+sum(allocated(p) for p in built.iterdir())
         expected = sum(row['allocated_bytes'] for row in candidates)
         if retained_bytes >= expected:
@@ -127,7 +135,7 @@ def compact(state, batch):
             if registry != run_catalog(state) or any(live_driver(run) for run in registry.values()):
                 return {'status':'DEFERRED_OWNERSHIP_CHANGED'}
             current = load(state/'CURRENT_TARGET.json')['run_id']
-            now = archive_candidates(registry.values(),registry.get(current))
+            now = archive_candidates(registry.values(),registry.get(current), allow_partial=allow_partial)
             if not all(row in now['candidates'] for row in candidates):
                 return {'status':'DEFERRED_REFERENCES_CHANGED'}
             for run in {registry[row['run_id']] for row in candidates}:
@@ -165,6 +173,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-directory',type=Path,required=True)
     parser.add_argument('--batch',type=int,default=8)
+    parser.add_argument('--allow-partial',action='store_true',
+                        help='Include ended runs only for bundles disjoint from unsettled attempts and pending readiness')
     parser.add_argument('--verify',type=Path)
     parser.add_argument('--request',type=Path)
     parser.add_argument('--sha256')
@@ -176,7 +186,7 @@ def main():
     else:
         if args.batch < 2:
             parser.error('--batch needs at least two candidate bundles')
-        print(json.dumps(compact(state,args.batch)))
+        print(json.dumps(compact(state,args.batch,allow_partial=args.allow_partial)))
 
 
 if __name__ == '__main__':

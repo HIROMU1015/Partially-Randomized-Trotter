@@ -1342,12 +1342,11 @@ class DistributedPreparationBridge:
         hashes = [*request['preparation']['inputs'].values(), *metadata_bundle_hashes(request)]
         missing = cache.missing(hashes)
         if missing:
-            prior_cache = ArtifactCache(Path(prior_run)/'distributed'/'artifacts')
-            unavailable=prior_cache.missing(missing)
+            # Rehydrate directly into the current run, leaving the old cache cold.
+            recovery = ArtifactCache(cache.root, prior_roots=[Path(prior_run)/'distributed/artifacts'])
+            unavailable = recovery.missing(missing)
             if unavailable:
                 raise ValueError('Missing cached artifacts: '+','.join(unavailable))
-            for sha in missing:
-                cache.put_file(prior_cache.path(sha), sha)
 
     def reconcile_failed_preparations(self):
         """Reserve exact retries through the existing stage budgets and persist their outcome."""
@@ -1902,7 +1901,7 @@ class DistributedPreparationBridge:
         cache=self.executor.artifact_cache
         with self.lock:
             sha=self.bundle_hashes.get(key)
-        if sha and cache.path(sha).is_file():
+        if sha and not cache.missing([sha]):
             return dict(sha256=sha,ref=ref,checkout_input_head=checkout)
         with self.lock:
             lock=self.bundle_locks.get(key)
@@ -1912,7 +1911,7 @@ class DistributedPreparationBridge:
         with lock:
             with self.lock:
                 sha = self.bundle_hashes.get(key)
-            if not sha or not cache.path(sha).is_file():
+            if not sha or cache.missing([sha]):
                 # The ref is an immutable synthetic tip, but bind its actual
                 # Git identity too. Never reuse a packing recipe for new input.
                 saved_key=None

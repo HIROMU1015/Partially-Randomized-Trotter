@@ -157,7 +157,7 @@ def recover_signal_publication(workspace, commit, owner):
         sha, ref = row['sha256'], row.get('ref', 'HEAD')
         path = cache.path(sha)
         target = result_ref+'/inputs/'+sha
-        if not cache.missing([sha]):
+        if path.is_file() and not cache.missing([sha]):
             fetch(path, ref, target)
             return
         # Retention may have compacted the input bundle after the run ended.
@@ -165,6 +165,13 @@ def recover_signal_publication(workspace, commit, owner):
         # storage, so the original run's archive and cache remain untouched.
         from .rpe_preparation_retention import restore
 
+        with TemporaryDirectory(prefix='rpe-pf-signal-input-') as temporary:
+            recovered = ArtifactCache(temporary, prior_roots=[cache.root])
+            if not recovered.missing([sha]):
+                fetch(recovered.path(sha), ref, target)
+                return
+        # Older manually built archives may have only a recipe, without a
+        # reclamation receipt. Keep the existing exact-request fallback.
         for parent in run.parents:
             archives = parent/'archives/preparation-inputs'
             if not archives.is_dir():

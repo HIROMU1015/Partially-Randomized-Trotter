@@ -157,6 +157,29 @@ class CentralMaintenanceTests(unittest.TestCase):
         self.reserve('c','audit',input_git_bundles=[{'sha256':'new','ref':'refs/inputs-c'}])
         self.assertEqual(archive_snapshot(self.run,True,cache),({'fixture','new'},[]))
 
+    def test_partial_archive_snapshot_does_not_claim_unsettled_bundle(self):
+        safe, blocked = [hashlib.sha256(raw).hexdigest() for raw in (b'safe',b'blocked')]
+        ref = 'refs/rpe-preparation/input-bundles/inputs-'+'a'*40
+        self.reserve('accepted','signal',input_git_bundles=[
+            {'sha256':safe,'ref':ref},{'sha256':blocked,'ref':ref}])
+        row, = self.store.claim('local',1)
+        self.store.complete('local','accepted',row['attempt_id'],row['request_sha256'],{})
+        self.store.adopt('accepted')
+        job = self.run/'jobs/PREPARATION:signal/accepted'
+        write(job/'OUTCOME.json',dict(status='PREPARATION_COMPLETE',request_sha256=row['request_sha256']))
+        write(job/'PREPARATION_RECEIPT.json',dict(returncode=0,signal=None))
+        self.reserve('pending','signal',workspaces={'legacy':{'input_git_bundles':[
+            {'sha256':blocked,'ref':ref}]}})
+        for sha, raw in ((safe,b'safe'),(blocked,b'blocked')):
+            self.cache.put({sha:base64.b64encode(raw).decode()})
+        write(self.run/'LAUNCH.json',{'invocation_id':'ended'})
+        write(self.run/'EXIT.json',{'invocation_id':'ended','returncode':0})
+        self.assertEqual(archive_candidates([self.run],None)['count'],0)
+        report = archive_candidates([self.run],None,allow_partial=True)
+        self.assertEqual([row['sha256'] for row in report['candidates']],[safe])
+        self.assertEqual(self.store.row('pending')['state'],'QUEUED')
+        self.assertTrue(self.cache.path(blocked).is_file())
+
     def test_legacy_run_publishes_with_the_current_resume_publisher(self):
         scripts = self.run.parent/'deployment/scripts'
         scripts.mkdir(parents=True)

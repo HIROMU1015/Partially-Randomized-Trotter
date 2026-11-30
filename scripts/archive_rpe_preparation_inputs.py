@@ -12,7 +12,7 @@ import tempfile
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from trottertracks.rpe_preparation_retention import ArtifactCache, file_sha256, restore
+from trottertracks.rpe_preparation_retention import ArtifactCache, archive_bundle_ref, file_sha256, restore
 
 
 def git(repository, *command, **kwargs):
@@ -61,7 +61,7 @@ def sync_path(path):
         os.close(fd)
 
 
-def archive_inputs(requests, output):
+def archive_inputs(requests, output, *, selected_hashes=None):
     if output.exists():
         raise FileExistsError(output)
     if any(os.environ.get(key) for key in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
@@ -83,7 +83,8 @@ def archive_inputs(requests, output):
                 spec = request['preparation']
                 for row in spec['input_git_bundles']:
                     ref, sha = row['ref'], row['sha256']
-                    if row.get('workspace_objects') or not ref.startswith('refs/rpe-preparation/input-bundles/inputs-'):
+                    if (row.get('workspace_objects') or not archive_bundle_ref(ref)
+                            or selected_hashes is not None and sha not in selected_hashes):
                         continue
                     original = cache.path(sha)
                     if original.is_symlink() or file_sha256(original) != sha:
@@ -111,7 +112,9 @@ def archive_inputs(requests, output):
                     with gzip.open(archive/(sha+'.recipe.json.gz'), 'wt') as stream:
                         json.dump(recipe, stream, separators=(',', ':'))
         if not selected:
-            raise ValueError('No inputs-* bundles were selected')
+            raise ValueError('No declared preparation input bundles were selected')
+        if selected_hashes is not None and set(selected) != set(selected_hashes):
+            raise ValueError('Selected bundle set was not fully archived')
         # Every SHA must rebuild without the original packs, checkout or Git.
         for sha, request in selected.items():
             restore(request, sha, archive=archive)

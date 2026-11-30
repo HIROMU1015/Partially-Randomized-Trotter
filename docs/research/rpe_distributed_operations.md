@@ -368,6 +368,11 @@ python3 scripts/restore_rpe_preparation_bundle.py --request "$request_file" --sh
 
 一時checkoutから独立させる場合は、`archive_rpe_preparation_inputs.py` で元のGit pack内の圧縮済みオブジェクトを一度ずつ保管する。各bundleのヘッダー・部品順序・末尾チェックサムも保持するため、復元時にcheckout、alternates、Gitの再圧縮を使わず、元のバイト列に戻せる。アーカイブ作成時は全件のSHA-256を照合し、元キャッシュを残す。アーカイブの増分も含めて容量が減る対象を選ぶ。
 
+旧runの `base-*` と `inputs-*` の配送bundleは、元のREQUESTに対応するSHA-256を保持した圧縮済みGitオブジェクトの共用形式へ変換できる。継承runでは既存のreclaimed manifestを索引に使い、要求されたbundleだけを現runのCASに復元してSHA-256を照合する。元runのCASは展開し直さない。古いmanifestと旧来の明示復元入口も維持する。別ディスク上の通常CASは元バイト列を照合して現CASにコピーする。
+
+`compact_rpe_central_archives.py --allow-partial` は、通常の自動保守より対象を広げる明示的な旧データ移行用入口である。終了確認のあるrunの採用済みbundleから、未確定attempt・保存済みreadiness・他runの入力参照にあるhashを除外する。稼働中controllerがある場合は実行を保留し、個々の入力・採用結果の復元検証、容量削減の実測、所有と参照の再照合を通過したものだけを整理する。旧版固定のrunを直接再開するときは、旧版が読めない形式のbundleを新しい `restore_rpe_preparation_bundle.py --state-directory STATE_DIR --resume-run RUN_DIRECTORY` で先に復元する。現行の自動保守の全件終了条件は維持する。
+
+
 ```bash
 python3 scripts/archive_rpe_preparation_inputs.py \
   --request "$first_request" --request "$second_request" --output "$archive"
