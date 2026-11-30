@@ -238,6 +238,32 @@ def selected_worker_policy(spec):
     return dict(common, **selected)
 
 
+def bind_local_run_spool(distributed, run_dir, binding):
+    """Reuse the verified local profile without scanning another run's spool."""
+    import sqlite3
+    run = Path(run_dir).resolve()
+    local = distributed['local_worker']
+    original = Path(binding['previous_work_dir']).resolve()
+    target = Path(binding['work_dir']).resolve()
+    if (Path(binding['run_directory']).resolve() != run or local.get('host_id') != 'local'
+            or distributed.get('pbs') or target != original/'runs'/run.name
+            or Path(local['work_dir']).resolve() not in (original, target)
+            or not any(target.is_relative_to(Path(p).resolve())
+                       for p in local['storage_limit']['roots'])):
+        raise ValueError('Local spool must belong to the selected run and existing storage accounting')
+    marker = run/'distributed/LOCAL_WORKER.json'
+    old = O.load_json(marker) if marker.is_file() else local
+    queue = run/'distributed/QUEUE.sqlite3'
+    if Path(old['work_dir']).resolve() != target and queue.is_file():
+        with sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True) as db:
+            if db.execute("SELECT 1 FROM jobs WHERE host_id='local' AND attempt_id IS NOT NULL LIMIT 1").fetchone():
+                raise ValueError('Local spool relocation would abandon a previously owned attempt')
+    local['work_dir'] = str(target)
+    # The worker and the controller must select the same verified stage
+    # profile, including its fixed runtime and compiler/provider references.
+    distributed['preparation_profiles']['local'] = deepcopy(local)
+
+
 def apply_worker_trial(spec, trial, *, run_dir=None):
     """Install the selected execution policy in memory after fixed-input checks."""
     import importlib.util
@@ -766,6 +792,8 @@ def apply_worker_trial(spec, trial, *, run_dir=None):
             distributed.setdefault('preparation_provider_hosts', {}).update(
                 {provider:['local'] for provider in STAGES})
             distributed['preparation']['local_shared_git_inputs'] = True
+    if binding := trial.get('local_run_spool'):
+        bind_local_run_spool(distributed, run_dir, binding)
 
 
 @contextmanager

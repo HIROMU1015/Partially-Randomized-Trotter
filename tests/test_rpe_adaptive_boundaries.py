@@ -164,3 +164,31 @@ def test_price_refresh_only_requotes_selected_and_installed_candidates():
     seen.clear()
     Completion.refresh_exploratory_prices(comp)
     assert seen==list(records)
+
+
+def test_local_run_spool_reuses_verified_worker_profile_and_retains_owned_attempts(tmp_path):
+    import json, sqlite3
+    import pytest
+    from run_rpe_schedule_search import bind_local_run_spool
+    from trottertracks.rpe_preparation_worker import preparation_profile_core, select_preparation_profile
+
+    run=tmp_path/'search-example'; directory=run/'distributed';directory.mkdir(parents=True)
+    old=tmp_path/'spool';old.mkdir();target=old/'runs'/run.name
+    selected=dict(host_id='local',work_dir=str(old),interpreter='/fixed/python',task_cpu_count=3)
+    profile=dict(host_id='local',work_dir=str(old),storage_limit={'roots':[str(old)]},
+                 preparation_profiles=[dict(stage='signal',provider='PF_SIGNALS',source_commit='fixed',profile=selected)])
+    other=dict(profile,preparation_profiles=[dict(stage='signal',provider='PF_SIGNALS',source_commit='fixed',profile=dict(selected,task_cpu_count=1))])
+    distributed=dict(local_worker=profile,preparation_profiles={'local':other})
+    binding=dict(run_directory=str(run),previous_work_dir=str(old),work_dir=str(target))
+    (directory/'LOCAL_WORKER.json').write_text(json.dumps(profile))
+    queue=directory/'QUEUE.sqlite3'
+    with sqlite3.connect(queue) as db:db.execute('create table jobs(host_id text, attempt_id text)')
+    bind_local_run_spool(distributed,run,binding)
+    assert profile['work_dir']==str(target)
+    assert profile['storage_limit']['roots']==[str(old)]
+    request={'preparation':dict(stage='signal',provider='PF_SIGNALS',source={'commit':'fixed'})}
+    assert preparation_profile_core(select_preparation_profile(profile,request))==preparation_profile_core(
+        select_preparation_profile(distributed['preparation_profiles']['local'],request))
+    with sqlite3.connect(queue) as db:db.execute("insert into jobs values('local','owned')")
+    with pytest.raises(ValueError,match='owned attempt'):
+        bind_local_run_spool(distributed,run,binding)
