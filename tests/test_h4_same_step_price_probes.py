@@ -1,0 +1,178 @@
+"""Artificial physical price-only probes and exact adaptive model intake."""
+from copy import deepcopy
+from fractions import Fraction as F
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path[:0]=[str(ROOT/'src'),str(ROOT/'scripts')]
+from trottertracks import rpe_h4_price_probe as P
+from trottertracks import pf_pr_rpe_pipeline as pipeline
+from trottertracks import pr_step_price_registry as registry
+from test_pr_step_price_registry import Documents, implementation, missing_quote, config
+import run_pr_df_candidate_prices as C
+
+
+def fixture():
+    cfg=config(.1,pauli=False);s=cfg['spec'];s['binding']['system']='H4'
+    for row in cfg['rounds']:
+        physical=dict(system='H4',method='PR',formula='2nd',prefix=s['L_D'],T=float(P.exact(row['T'])),
+                      q=row['q_PF'],delta=float(P.exact(row['actual_delta_pf'])),R_outer=row['R_outer'],K=2)
+        physical['id']=pipeline.candidate_id(physical);row['physical_candidate']=physical
+        row['structure']=pipeline.structure(physical)
+    imp=implementation(False)
+    def from_b(cfg,m,physical,*,input_source,execution_source,expected_scalar):
+        row=cfg['rounds'][m]
+        assert row['physical_candidate']==physical
+        pc=dict(physical_candidate=physical,structure=row['structure'],binding=s['binding'],split=s['split'],
+                one_body_policy='DETERMINISTIC',law=row['law_binding'],price_profile=dict(s['profile'],lowering_id=imp['lowering_id']),
+                implementation={'adapter':'PR_CANDIDATE_PRICE_CONTEXT_V1'},preparation_hash=None,
+                expected_scalar=expected_scalar,input_source=input_source,execution_source=execution_source)
+        req=dict(schema='PR_CANDIDATE_PRICE_REQUEST_V1',configuration_id=cfg['id'],m=m,identity={'real_round':m},
+                 law_binding=row['law_binding'],axes=['X','Y'],physical_context=pc,context_key=P.key(pc))
+        req['request_id']=P.key(req);return req
+    cref=dict(commit='ARTIFICIAL',path='configuration.json')
+    template=from_b(cfg,0,cfg['rounds'][0]['physical_candidate'],input_source={'configuration':cref},
+                    execution_source={'commit':'ARTIFICIAL','path':C.CALLER},expected_scalar=.2)
+    return cfg,imp,cref,template,from_b
+
+
+def test_same_step_factory_uses_actual_binary64_piece_times_and_no_rpe_identity():
+    cfg,_,_,template,_=fixture()
+    anchors,holdouts=P.coordinates(template)
+    assert anchors==[(1,1),(2,1),(1,2)]
+    assert holdouts[0]==(4,2) and holdouts[-1]==(32,2)
+    # For binary64 .1 the old T/q kernel cannot represent q=6 at exactly .1.
+    assert (6,2) not in holdouts and (5,2) in holdouts
+    request=P.bind_probe(template,5,2,candidate_api=pipeline)
+    pc=request['physical_context'];c=pc['physical_candidate']
+    assert c['q']==5 and c['R_outer']==2 and c['T']/c['q']==.1
+    assert pc['binding']==template['physical_context']['binding']
+    assert pc['price_profile']==template['physical_context']['price_profile']
+    assert pc['law']['event_mapping']['kind']=='PHYSICAL_SAME_STEP_PRICE_PROBE_V1'
+    assert 'kappa' not in pc['law'] and request['price_probe']['template_round']==0
+    assert c['id']!=cfg['rounds'][0]['physical_candidate']['id']
+    with pytest.raises(ValueError,match='exact compiled'):P.bind_probe(template,6,2,candidate_api=pipeline)
+    with pytest.raises(ValueError):P.bind_probe(template,33,2,candidate_api=pipeline)
+
+
+def test_provider_metadata_builds_real_and_virtual_probes_with_original_path_counts(tmp_path,monkeypatch):
+    cfg,_,cref,_,from_b=fixture()
+    monkeypatch.setattr(C,'ROOT',tmp_path);monkeypatch.setattr(C,'fixed',lambda _:None)
+    monkeypatch.setattr(C,'read',lambda loc:cfg if loc==cref else dict(runtime={},saved_input_files={},local_support={}))
+    monkeypatch.setattr(C,'scalar_metadata',lambda *_:dict(scalar=.2,tail_source={'commit':'fixed','path':'tail'},record={'scalar':.2}))
+    monkeypatch.setattr(C,'runtime',lambda:SimpleNamespace(D=SimpleNamespace(from_b=from_b,p=pipeline),
+        P=SimpleNamespace(trial_seed_function=lambda _:lambda c,cohort,i,j,k:i*10000+j*100+k)))
+    monkeypatch.setattr(C,'probe_api',lambda:P)
+    plan=C.plan_probes(cref,'ARTIFICIAL',list(range(13)))
+    actual=C.prepare_probe(plan,[1,1],'actual','fixture')
+    virtual=C.prepare_probe(plan,[1,2],'virtual','fixture')
+    holdout=C.prepare_probe(plan,[4,2],'holdout','fixture')
+    assert not actual['cells'][0]['request'].get('price_probe')
+    assert virtual['cells'][0]['request']['price_probe']['q']==1
+    assert virtual['max_wrapper_compiles']==8 and holdout['max_wrapper_compiles']==4
+    assert holdout['cells'][0]['role']=='HOLDOUT'
+    assert actual['configuration_id']==virtual['configuration_id']==cfg['id']
+
+
+def test_registry_accepts_adaptive_probe_refit_and_rejects_changed_evidence(monkeypatch):
+    cfg,imp,cref,template,_=fixture();reader=Documents();reader.add(cref['path'],cfg)
+    anchors,holdouts=P.coordinates(template)
+    plan=dict(configuration=cref,configuration_id=cfg['id'],actual_step=cfg['rounds'][0]['actual_delta_pf'],
+              template_request=template,covered_rounds=list(range(13)),anchors=[list(x)for x in anchors],holdouts=[list(x)for x in holdouts])
+    pref=reader.add('PLAN.json',plan)
+    observations=[];known=[];history=[]
+    monkeypatch.setattr(registry,'df_validator',lambda _:lambda cell,index,axis,path,**kw:path)
+    points=plan['anchors']+plan['holdouts'][:2]
+    for i,point in enumerate(points):
+        role='CALIBRATION' if i<3 else 'HOLDOUT';q,r=point;n=4 if role=='CALIBRATION'else 2
+        request=P.bind_probe(template,q,r,candidate_api=pipeline)
+        physical=request['physical_context']['physical_candidate']['id']
+        models=None if role=='CALIBRATION' else P.fit_models(plan,known)
+        rows=[]
+        for axis in ('X','Y'):
+            mean=10+20*q+3*q*r if i<4 else int(P.predict(models,q,r,axis))
+            if i==3:mean+=30
+            paths=[dict(index=j,C=mean,seeds=[i*1000+j]) for j in range(n)]
+            rows.append(dict(axis=axis,q=q,R=r,physical_id=physical,n_paths=n,mean_C=P.enc(mean),paths=paths))
+        cell=dict(m=0,role=role,request=request,indices=list(range(n)))
+        inp=reader.add(f'{i}/INPUTS.json',dict(same_step_probe_plan=plan,probe_point=point,cells=[cell]))
+        mean=reader.add(f'{i}/MEANS.json',dict(point=point,rows=rows))
+        obs=dict(point=point,role=role,inputs_source=inp,means_source=mean,rows=rows)
+        if models is not None:
+            obs['model_source']=reader.add(f'{i}/MODEL.json',dict(status='FROZEN_2_AXIS_MODELS',holdout_not_opened=True,models=models))
+            prices=[dict(m=row['m'],axis=axis,configuration_id=cfg['id'],physical_id=row['physical_candidate']['id'],
+                C_ref=P.enc(P.predict(models,row['q_PF'],row['R_outer'],axis))) for row in cfg['rounds'] for axis in ('X','Y')]
+            obs['price_source']=reader.add(f'{i}/PRICES.json',dict(rows=prices))
+            history.append(P.compare(models,obs))
+        observations.append(obs)
+        if i!=len(points)-1:known.append(obs)
+    assert not history[0]['within'] and history[1]['within']
+    package=dict(kind='PR_DF_ADAPTIVE_STEP_MODEL',configuration_source=cref,implementation=imp,probe_plan_source=pref,
+        inputs_source=pref,observations=observations,model_source=observations[-1]['model_source'],price_source=observations[-1]['price_source'],
+        holdout_source=reader.add('CHECK.json',dict(history=history,final=history[-1])))
+    reg=registry.StepPriceRegistry(reader)
+    assert reg.ingest(package)['status']=='REGISTERED'
+    quote=reg.quote(cfg,imp,missing_quote(cfg,'PR_DF'))
+    assert quote['complete'] and quote['model_validations']==[]
+    changed=deepcopy(package);changed['observations'][-1]['rows'][0]['mean_C']=P.enc(1)
+    with pytest.raises(ValueError):registry.StepPriceRegistry(reader).ingest(changed)
+
+
+def test_shared_actual_step_groups_preserve_existing_evidence_holds():
+    cfg,_,_,_,_=fixture();quote=missing_quote(cfg,'PR_DF')
+    [group]=P.groups(cfg,quote)['groups']
+    assert group['covered_rounds']==list(range(13)) and group['adaptive_price_probe']
+    quote['rows'][0]['direct_alternatives']=[{'source':'original'}]
+    assert P.groups(cfg,quote)['groups']==[]
+
+
+def test_controller_probe_campaign_resumes_and_refits_without_duplicate_acquire(tmp_path,monkeypatch):
+    from trottertracks import pr_candidate_completion as controller
+    cfg,imp,cref,template,_=fixture();anchors,holdouts=P.coordinates(template)
+    plan=dict(covered_rounds=list(range(13)),template_request=template,actual_step=cfg['rounds'][0]['actual_delta_pf'],
+              anchors=[list(p)for p in anchors],holdouts=[list(p)for p in holdouts])
+    monkeypatch.setattr(controller,'ROOT',tmp_path)
+    monkeypatch.setattr(controller,'value',lambda _:cfg)
+    stored={};completed=[];commits=[];real_check=controller.subprocess.check_output
+    def publish(paths,message):
+        files={controller.rel(f):f.read_bytes() for p in paths for f in ([p]if p.is_file()else p.rglob('*')) if f.is_file()}
+        token='commit-'+str(len(commits));commits.append(token)
+        stored.update({token+':'+p:raw for p,raw in files.items()});return token
+    def checkout(cmd,**kw):
+        return stored[cmd[2]] if cmd[:2]==['git','show']else real_check(cmd,**kw)
+    monkeypatch.setattr(controller,'publish',publish);monkeypatch.setattr(controller.subprocess,'check_output',checkout)
+    def call(cmd,d,stage,output=None,**kw):
+        if output is not None and output.exists():return controller.read(output)
+        if stage=='DF_PROBE_PLAN':value=plan
+        elif stage=='DF_PRICE_PREPARE':
+            q,r=__import__('json').loads(cmd[cmd.index('--probe-point')+1]);request=P.bind_probe(template,q,r,candidate_api=pipeline)
+            value=dict(cells=[dict(request=request,axis_evidence={'0':{'X':{'status':'MISSING'},'Y':{'status':'MISSING'}}})],max_wrapper_compiles=8)
+        elif stage in ('DF_CALIBRATION','DF_HOLDOUT'):
+            marker=d/(stage+'.RETURN.json')
+            if not marker.exists():completed.append((d.name,stage));controller.put(marker,dict(returncode=0))
+            return
+        elif stage=='DF_PROBE_MEANS':
+            [cell]=controller.read(d/'df_prices'/'INPUTS.json')['cells'];c=cell['request']['physical_context']['physical_candidate'];q,r=c['q'],c['R_outer']
+            # Deliberately fail the first holdout, then match the subsequent fit.
+            n=4 if [q,r]in plan['anchors']else 2
+            if n==4:mean=10+20*q+3*q*r
+            elif [q,r]==plan['holdouts'][0]:mean=10+20*q+3*q*r+30
+            else:mean=P.predict(controller.read(d/'df_prices'/'FROZEN_MODELS.json')['models'],q,r,'X')
+            value=dict(rows=[dict(axis=a,q=q,R=r,physical_id=c['id'],n_paths=n,mean_C=P.enc(mean))for a in ('X','Y')])
+        else:raise AssertionError(stage)
+        controller.put(output,value);return value
+    worker=SimpleNamespace(settings={},stage_source=lambda _:'test-source',path=lambda p:p,call=call,
+        df_existing_price_attempt=lambda *args:None)
+    reg=tmp_path/'registry.json';controller.put(reg,dict(entries=[dict(name='DF_LD7',implementation=imp)]))
+    group=dict(covered_rounds=plan['covered_rounds'],group_id='fixture')
+    run=tmp_path/'campaign';function=controller.Completion.adaptive_df_price_group
+    package=function(worker,cref,{},run,reg,group)
+    assert len(completed)==5 and len(package['observations'])==5
+    assert controller.Completion.df_execution_leaf(run).name==completed[-1][0]
+    assert controller.read(run/'ADAPTIVE_VALIDATION.json')['history'][0]['within'] is False
+    recovered=function(worker,cref,{},run,reg,group)
+    assert len(completed)==5 and recovered['model_source']==package['model_source']

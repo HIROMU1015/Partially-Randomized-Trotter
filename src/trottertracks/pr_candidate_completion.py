@@ -12,6 +12,7 @@ import hashlib
 import ast
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -995,7 +996,7 @@ class Completion:
         if stage == 'DF_SIGNALS':
             return self.settings.get('df_signal_source', self.source)
         if stage in ('DF_PRICE_PREPARE', 'DF_MAX_WIDTH_PRICE_PREPARE', 'DF_CALIBRATION', 'DF_MODEL_FREEZE',
-                     'DF_HOLDOUT', 'DF_HOLDOUT_COMPARE'):
+                     'DF_HOLDOUT', 'DF_HOLDOUT_COMPARE', 'DF_PROBE_PLAN', 'DF_PROBE_MEANS'):
             return self.settings.get('df_price_source', self.source)
         return self.source
 
@@ -2244,6 +2245,108 @@ class Completion:
         scientific = lambda item: {k: v for k, v in item.items() if k not in metadata}
         return frozen if scientific(frozen) == scientific(prepared) else prepared
 
+    def prior_pauli_price_owner(self,config,group,point,own):
+        """The old Q8 campaign may own the same physical point under another ID."""
+        if point[0]!=8:return None
+        step=dec(group['actual_step']);family=('binding','split','formula','profile','law','finite_K')
+        for root in (self.directory,*self.df_price_owner_roots()):
+            for path in (root/'candidates').glob('*/PAULI_PRICE_REQUEST.json'):
+                if path.parent==own or not any((path.parent/(stage+suffix)).exists() for stage in ('PAULI_COMPILE','PAULI_PRICES') for suffix in ('.DISTRIBUTED.json','.STARTED.json','.RETURN.json')):
+                    continue
+                old=read(path).get('configuration') or {};spec=old.get('spec',{})
+                if not all(spec.get(k)==config['spec'].get(k) for k in family):continue
+                rounds=[r for r in old.get('rounds',()) if dec(r['actual_delta_pf'])==step]
+                if rounds and max(r['R_outer'] for r in rounds)==point[1]:return path
+        return None
+
+    def adaptive_pauli_prices(self,config,cref,prepared,d,registry,quote):
+        """Each point uses the unchanged Pauli path acquisition and P1–P6 audit."""
+        from . import rpe_h4_pauli_price_probe as adaptive
+        source=self.settings['pauli_adaptive_provider_source']
+        runtime=getattr(self,'stage_executor',None)
+        if runtime is None or not all(runtime.handles(stage) for stage in ('PAULI_COMPILE','PAULI_AUDIT')):
+            raise PreparationWait('NO_DISTRIBUTED_PAULI_ADAPTIVE_PROVIDER')
+        # Keep the old signal/price view untouched. New adaptive requests use
+        # a run-owned sparse producer at the selected common source.
+        workspace=self.directory/'pauli-adaptive-provider'
+        marker=self.directory/'PAULI_ADAPTIVE_PROVIDER.json'
+        with self.shared_preparation_lock(dict(stage='PAULI_ADAPTIVE_PROVIDER',source=source)):
+            if not marker.exists():
+                from .pf_distributed_preparation import create_provider_workspace
+                create_provider_workspace(ROOT,workspace,source)
+                put(marker,dict(source=source,workspace=str(workspace)))
+            elif read(marker)!=dict(source=source,workspace=str(workspace)):
+                raise Held('PAULI_ADAPTIVE_PROVIDER_CHANGED_ON_RESUME')
+        for name in ('src/trottertracks/pauli_calibration_request.py','scripts/prepare_pauli_calibration.py'):
+            try:matched=(workspace/name).read_bytes()==subprocess.check_output(['git','show',source+':'+name],cwd=ROOT)
+            except (OSError,subprocess.CalledProcessError):matched=False
+            if not matched:raise Held('PAULI_ADAPTIVE_FIXED_PROVIDER_NOT_DEPLOYED:'+name)
+        try:groups=adaptive.groups(config,quote)
+        except (ValueError,KeyError,TypeError) as error:raise Held('PAULI_ADAPTIVE_PRICE_DOMAIN:'+str(error)) from error
+        for group in groups:
+            gid=group['group_id'];campaign=d/'pauli_price_groups'/gid[:24];owner_rel=Path('pauli-price-owners')/(gid+'.json')
+            with self.shared_preparation_lock(dict(stage='PAULI_ADAPTIVE_PHYSICAL_GROUP',group_id=gid)):
+                owner_file=self.directory/owner_rel
+                candidates=[owner_file,*[root/owner_rel for root in self.df_price_owner_roots()]]
+                prior=next((p for p in candidates if p.is_file()),None)
+                if prior is not None:
+                    original=Path(read(prior)['directory']).resolve()
+                    if not original.is_relative_to(prior.parents[1].resolve()):raise Held('PAULI_ADAPTIVE_ORIGINAL_OWNER_PATH_DIFFERS')
+                    if (original/'PRICE_EVIDENCE.json').is_file():
+                        self.ingest_price_results([read(original/'PRICE_EVIDENCE.json')]);continue
+                    if original!=campaign.resolve():raise PreparationWait('PAULI_ADAPTIVE_ORIGINAL_OWNER:'+str(original))
+                else:put(owner_file,dict(directory=str(campaign.resolve()),group_id=gid))
+                campaign.mkdir(parents=True,exist_ok=True);observations=[];history=[];imp=None
+                for point in group['anchors']+group['holdouts']:
+                    q,rr=point;leaf=campaign/f'probe-q{q}-r{rr}';leaf.mkdir(parents=True,exist_ok=True)
+                    independent=point in group['holdouts'];frozen=None
+                    if independent:
+                        models=adaptive.fit(config,group,observations,imp)
+                        model_path=leaf/'FROZEN_MODEL.json';doc=dict(group=group,observations=observations,models=models,holdout=point)
+                        if model_path.exists() and read(model_path)!=doc:raise Held('PAULI_ADAPTIVE_FROZEN_MODEL_DIFFERS')
+                        put(model_path,doc);source_path=leaf/'FROZEN_MODEL_SOURCE.json'
+                        if source_path.exists():
+                            frozen=read(source_path)
+                            if value(frozen)!=doc:raise Held('PAULI_ADAPTIVE_FIXED_MODEL_SOURCE_DIFFERS')
+                        else:
+                            frozen=dict(commit=publish([model_path],'Freeze common Pauli price before independent probe'),path=rel(model_path));put(source_path,frozen)
+                    relative='docs/research/d2_automatic_price_20261116/'+config['id'][:20]+'/adaptive/'+gid[:20]+'/'+leaf.name
+                    inp=leaf/'PAULI_PRICE_REQUEST.json';out=leaf/'PAULI_PRICE_RESULT.json'
+                    if not inp.exists():
+                        old_owner=self.prior_pauli_price_owner(config,group,point,leaf)
+                        if old_owner is not None:raise PreparationWait('ORIGINAL_PAULI_PRICE_OWNER:'+str(old_owner))
+                        put(inp,dict(configuration_source=cref,configuration=config,prepared_item=prepared,price_quote=quote,
+                            registry_file=str(registry),workspace=str(workspace),directory=relative,
+                            private_root=str(ROOT.parent/'d2-auto-private'/config['id'][:20]/gid[:20]/leaf.name),
+                            d2_view=str(self.path('D2_VIEW')),interpreter=self.path('PRICE'),scoped_registration=True,
+                            execution_source=source,adaptive_probe=point,probe_covered_rounds=group['covered_rounds'],
+                            adaptive_provider_source=source,**({'frozen_adaptive_model':frozen} if frozen else {})))
+                    command=[self.path('PRICE'),'-B',str(ROOT/'scripts/run_pr_pauli_candidate_prices.py'),'--request',str(inp),'--output',str(out),'--execute']
+                    if getattr(self,'stage_executor',None)is not None:
+                        compiled=self.call(command+['--phase','compile','--no-push'],leaf,'PAULI_COMPILE',out,science=True)
+                        if compiled.get('status') not in ('COMPILE_READY_FOR_AUDIT','SCOPED_STEP_MODEL_READY'):
+                            raise Held('PAULI_ADAPTIVE_COMPILE:'+str(compiled.get('status')))
+                        result=self.call(command+['--phase','audit','--no-push'],leaf,'PAULI_AUDIT',out,science=True)
+                    else:result=self.call(command,leaf,'PAULI_PRICES',out,science=True)
+                    if result.get('status')!='SCOPED_STEP_MODEL_READY' or len(result.get('evidence_packages',[]))!=1:
+                        raise Held('PAULI_ADAPTIVE_AUDIT:'+str(result.get('status')))
+                    [package]=result['evidence_packages']
+                    # A temporary intake applies every original P1–P6 gate
+                    # without installing a separate competing legacy model.
+                    self._step_rules().ingest_pauli(package)
+                    if imp is not None and imp!=package['implementation']:raise Held('PAULI_ADAPTIVE_IMPLEMENTATION_DIFFERS')
+                    imp=package['implementation'];obs=adaptive.observe(point,package,value)
+                    if set(seed for o in observations for ss in o['seeds'] for seed in ss)&set(seed for ss in obs['seeds']for seed in ss):
+                        raise Held('PAULI_ADAPTIVE_COHORT_OVERLAP')
+                    observations.append(obs)
+                    if independent:
+                        comparison=adaptive.compare(models,obs);history.append(dict(comparison,model_source=frozen))
+                        if comparison['within']:
+                            evidence=dict(kind='PR_PAULI_ADAPTIVE_STEP_MODEL',configuration_source=cref,implementation=imp,
+                                group=group,observations=observations,history=history,model_source=frozen)
+                            self.ingest_price_results([evidence]);put(campaign/'PRICE_EVIDENCE.json',evidence);break
+                else:raise Held('PAULI_ADAPTIVE_PRICE_VALIDATION_LIMIT_REACHED')
+
     def _price(self,config,cref,prepared,r,d,initial_quote=None):
         registry=d/'PRICE_RULES.json'
         req=dict(configuration=cref,view=str(self.path('D2_VIEW')),registry_file=str(registry),policy='MODEL')
@@ -2272,7 +2375,9 @@ class Completion:
             put(d/'FINAL_QUOTE.json',quote)
             return quote
         if not quote['complete']:
-            if r['method']=='PR_PAULI':
+            if r['method']=='PR_PAULI' and self.settings.get('adaptive_pauli_price_calibration'):
+                self.adaptive_pauli_prices(config,cref,prepared,d,registry,quote)
+            elif r['method']=='PR_PAULI':
                 inp=d/'PAULI_PRICE_REQUEST.json';out=d/'PAULI_PRICE_RESULT.json'
                 workspace=Path(self.settings.get('pauli_workspace',self.path('A_WORKSPACE')))
                 relative='docs/research/d2_automatic_price_20261116/'+config['id'][:20]
@@ -2326,8 +2431,12 @@ class Completion:
             request['exploratory_cost'] = True
             if shortlist:
                 request['shortlist_price_resolution'] = True
-        plan = self.service('df-price-design', request, d,
-                            tag='DF_PRICE_PLAN_'+key(request if exploratory else quote['rows']))
+        if self.settings.get('adaptive_price_calibration') is True and (not exploratory or shortlist):
+            from .rpe_h4_price_probe import groups
+            plan=groups(config,quote)
+        else:
+            plan = self.service('df-price-design', request, d,
+                                tag='DF_PRICE_PLAN_'+key(request if exploratory else quote['rows']))
         prior = d/'DF_PRICE_GROUPS.json'
         if not prior.is_file():
             return plan
@@ -2336,7 +2445,7 @@ class Completion:
             owner = d/'df_price_groups'/group['group_id'][:20]
             leaf = self.df_execution_leaf(owner)
             if ((leaf/'df_prices/INPUTS.json').is_file() and not (owner/'PRICE_EVIDENCE.json').is_file()
-                    and any(leaf.glob('DF_CALIBRATION.*.json'))):
+                    and (any(leaf.glob('DF_CALIBRATION.*.json')) or any(leaf.glob('DF_HOLDOUT.*.json')))):
                 owned.append(group)
         if not owned:
             return plan
@@ -2355,7 +2464,7 @@ class Completion:
         if not marker.is_file():
             return owner
         name = read(marker)['name']
-        if Path(name).name != name or not name.startswith('evidence-'):
+        if Path(name).name != name or not (name.startswith('evidence-') or re.fullmatch(r'probe-q[1-9][0-9]*-r[1-9][0-9]*',name)):
             raise ValueError('Malformed DF price owner leaf')
         return owner/name
 
@@ -2527,8 +2636,10 @@ class Completion:
         patterns = ('*/df_prices/INPUTS.json',
                     '*/df_price_groups/*/df_prices/INPUTS.json',
                     '*/df_price_groups/*/evidence-*/df_prices/INPUTS.json',
+                    '*/df_price_groups/*/probe-*/df_prices/INPUTS.json',
                     '*/price-refresh/*/df_price_groups/*/df_prices/INPUTS.json',
-                    '*/price-refresh/*/df_price_groups/*/evidence-*/df_prices/INPUTS.json')
+                    '*/price-refresh/*/df_price_groups/*/evidence-*/df_prices/INPUTS.json',
+                    '*/price-refresh/*/df_price_groups/*/probe-*/df_prices/INPUTS.json')
         for root in (self.directory, *self.df_price_owner_roots()):
             for path in (p for pattern in patterns for p in (root/'candidates').glob(pattern)):
                 directory=path.parent.parent
@@ -2596,6 +2707,13 @@ class Completion:
                         self.ingest_price_results([package]);packages.append(package)
                         decisions.extend(dict(axis, action='REUSE_PRICE', group_id=gid, new_calculation=False)
                                          for axis in group['axis_keys'])
+                        continue
+                    if group.get('adaptive_price_probe') and (original/'EXECUTION_LEAF.json').is_file():
+                        markers=sorted(original.glob('probe-*/DF_*.DISTRIBUTED.json'))
+                        unresolved=[p for p in markers if self.df_attempt_observation(p).get('state') not in ('ACCEPTED','CANCELLED')]
+                        evidence=dict(original_marker=str(unresolved[0]),recheck_on='ORIGINAL_ATTEMPT_RECEIPT') if unresolved else {}
+                        decisions.extend(dict(axis,action='RECONCILE_ORIGINAL_ATTEMPT',group_id=gid,new_calculation=False,
+                            reason='PRIOR_RUN_ADAPTIVE_PROBE_CAMPAIGN_NOT_ADOPTED:'+str(original),**evidence)for axis in group['axis_keys'])
                         continue
                     recovered_axes = self.df_original_axis_quotes(original)
                     original_leaf = self.df_execution_leaf(original)
@@ -2693,6 +2811,15 @@ class Completion:
 
     def df_price_group(self,cref,quote,d,registry,group,descriptor=None,*,recovered_axes=None,nonblocking=False):
         """One existing DF calibration/holdout campaign per exact actual step."""
+        if group.get('adaptive_price_probe') is True:
+            try:return self.adaptive_df_price_group(cref,quote,d,registry,group,descriptor,nonblocking=nonblocking)
+            except (PreparationWait,DFOriginalPriceAttempt):raise
+            except Held as error:
+                if str(error).startswith(('STAGE_FAILED:DF_PROBE_PLAN:','STAGE_FAILED:DF_PRICE_PREPARE:')):
+                    raise Held(DF_PRICE_UNAVAILABLE+' ADAPTIVE_PROBE_METADATA:'+str(error)) from error
+                raise
+            except (ValueError,KeyError,TypeError) as error:
+                raise Held(DF_PRICE_UNAVAILABLE+' ADAPTIVE_PROBE_MODEL:'+str(error)) from error
         owner=d
         direct=group.get('direct_resolution')
         cohort='D2_AUTO_DF_'+d.name
@@ -2831,6 +2958,114 @@ class Completion:
             inputs_source=dict(commit=inputs,path=rel(inp)),model_source=dict(commit=frozen,path=rel(base/'FROZEN_MODELS.json')),
             price_source=dict(commit=frozen,path=rel(base/'AXIS_PRICES.json')),holdout_source=holdout,
             calibration_compile_axes=compile_axes['CALIBRATION'])
+
+    def adaptive_df_price_group(self,cref,quote,d,registry,group,descriptor=None,*,nonblocking=False):
+        """Common q/qR campaign through the original H4 finite-path worker.
+
+        Each point is an ordinary immutable DF_CALIBRATION/DF_HOLDOUT job;
+        the existing owner locks, resource policies and Resume apply.
+        """
+        from . import rpe_h4_price_probe as adaptive
+        d.mkdir(parents=True,exist_ok=True);source=self.stage_source('DF_PRICE_PREPARE')
+        args=[self.path('PRICE'),'-B','-c',_DF_PRICE_BOOTSTRAP,
+              str(ROOT/'scripts/run_pr_df_candidate_prices.py'),str(self.path('DF_VIEW'))]
+        if core:=self.settings.get('df_price_openblas_coretype'):args.extend(['--openblas-coretype',core])
+        metadata_args=list(args)
+        if self.settings.get('df_max_width_price_helper') and (maximum:=self.max_width_source(cref)):
+            metadata_args[3]=max_width_price_bootstrap(self.settings['df_max_width_code_root'],maximum)
+        descriptor_file=d/'DF_DESCRIPTOR_LOCATOR.json'
+        if descriptor and not descriptor_file.exists():put(descriptor_file,descriptor)
+        plan_file=d/'PROBE_PLAN.json';quote_file=d/'AVAILABLE_PRICE_QUOTE.json'
+        if not quote_file.exists():put(quote_file,quote)
+        self.call(metadata_args+['plan-probes','--source',source,'--configuration',cref['commit']+':'+cref['path'],
+            '--covered-rounds',json.dumps(group['covered_rounds']),'--output',rel(plan_file)] +
+            (['--tail-descriptor',str(descriptor_file)] if descriptor else []),d,'DF_PROBE_PLAN',plan_file)
+        locator_file=d/'PROBE_SOURCES.json';locators=read(locator_file) if locator_file.exists() else {}
+        def retain_source(label,paths,message):
+            if label in locators:
+                commit=locators[label]
+                if any(subprocess.check_output(['git','show',commit+':'+rel(path)],cwd=ROOT)!=Path(path).read_bytes()
+                       for path in paths if Path(path).is_file()):
+                    raise Held('ADAPTIVE_PROBE_SOURCE_DIFFERS_ON_RESUME:'+label)
+                return commit
+            commit=publish(paths,message);locators[label]=commit;put(locator_file,locators);return commit
+        plan=read(plan_file);plan_commit=retain_source('plan',[plan_file],'Retain fixed H4 same-step probe design')
+        plan_source=dict(commit=plan_commit,path=rel(plan_file))
+        cfg=value(cref)
+        observations=[]
+        new_probe_axes=0
+
+        def acquire(point,models=None):
+            nonlocal new_probe_axes
+            q,r=point;leaf=d/f'probe-q{q}-r{r}';base=leaf/'df_prices';inp=base/'INPUTS.json'
+            role='CALIBRATION' if models is None else 'HOLDOUT';stage='DF_'+role
+            self.call(metadata_args+['prepare-probe','--source',source,'--probe-plan',str(plan_file),
+                '--probe-point',json.dumps(point),'--output',rel(base),'--cohort','D2_ADAPTIVE_'+group['group_id'][:20],
+                '--price-quote',str(quote_file)]+(['--parallel-axes'] if self.settings.get('parallel_df_price_axes') is True else []),
+                leaf,'DF_PRICE_PREPARE',inp)
+            inputs=read(inp);[cell]=inputs['cells']
+            if any(v['status'] not in ('MISSING','REUSE') for row in cell['axis_evidence'].values() for v in row.values()):
+                raise Held(DF_PRICE_UNAVAILABLE+' ADAPTIVE_PROBE_SAVED_OWNER_UNRESOLVED')
+            missing={axis for row in cell['axis_evidence'].values() for axis,item in row.items() if item['status']=='MISSING'}
+            if missing and not any((leaf/(stage+suffix)).exists() for suffix in ('.DISTRIBUTED.json','.STARTED.json','.RETURN.json')):
+                previous=self.df_existing_price_attempt(inp,cell,missing)
+                if previous is not None:raise DFOriginalPriceAttempt(previous)
+            token=leaf.name
+            initial=retain_source(token+':inputs',[inp],'Freeze H4 physical probe input')
+            freeze_loc=None;price_loc=None
+            command=args+['acquire','--input',str(inp),'--inputs-commit',initial,'--stage',role.lower(),'--source',source]
+            if models is not None:
+                rows=[]
+                for m in plan['covered_rounds']:
+                    item=cfg['rounds'][m]
+                    for axis in ('X','Y'):
+                        cost=adaptive.predict(models,item['q_PF'],item['R_outer'],axis)
+                        if cost<=0:raise Held(DF_PRICE_UNAVAILABLE+' NONPOSITIVE_ADAPTIVE_PRICE_MODEL')
+                        rows.append(dict(m=m,axis=axis,configuration_id=cfg['id'],physical_id=item['physical_candidate']['id'],
+                                         q=item['q_PF'],R=item['R_outer'],C_ref=adaptive.enc(cost)))
+                model_file=base/'FROZEN_MODELS.json';price_file=base/'AXIS_PRICES.json'
+                model=dict(status='FROZEN_2_AXIS_MODELS',mode='FULL_AFFINE_QR',models=models,
+                           formula='FULL_WRAPPER_C_OFFSET_ZERO_NO_S_ADDITION',holdout_not_opened=True)
+                for path,document in ((model_file,model),(price_file,dict(source=source,rows=rows))):
+                    if path.exists():
+                        if read(path)!=document:raise Held('ADAPTIVE_FROZEN_MODEL_DIFFERS_ON_RESUME')
+                    else:put(path,document)
+                frozen=retain_source(token+':model',[model_file,price_file],'Freeze common price before independent probe')
+                freeze_loc=dict(commit=frozen,path=rel(model_file));price_loc=dict(commit=frozen,path=rel(price_file))
+                command.extend(['--model-commit',frozen])
+            runtime=getattr(self,'stage_executor',None)
+            if missing and nonblocking and not getattr(runtime,'handles',lambda _:False)(stage):
+                raise PreparationWait('NO_DISTRIBUTED_PREPARATION_PROVIDER:'+stage)
+            if missing:put(d/'EXECUTION_LEAF.json',dict(name=leaf.name))
+            self.call(command,leaf,stage,science=bool(missing) or (leaf/(stage+'.DISTRIBUTED.json')).is_file(),
+                      **({'poll':True} if nonblocking and missing else {}))
+            raw=retain_source(token+':raw',[leaf],'Preserve original H4 physical probe receipts')
+            means_file=base/'MEANS.json'
+            self.call(args+['probe-means','--input',str(inp),'--inputs-commit',initial,'--stage',role.lower(),
+                '--source',source,'--raw-commit',raw,'--output',rel(means_file)],leaf,'DF_PROBE_MEANS',means_file)
+            mean_commit=retain_source(token+':means',[means_file],'Record verified H4 finite-cohort probe means')
+            record=dict(point=point,role=role,inputs_source=dict(commit=initial,path=rel(inp)),
+                        means_source=dict(commit=mean_commit,path=rel(means_file)),rows=read(means_file)['rows'])
+            if models is not None:record.update(model_source=freeze_loc,price_source=price_loc)
+            new_probe_axes+=inputs['max_wrapper_compiles']
+            return record
+
+        for point in plan['anchors']:observations.append(acquire(point))
+        history=[]
+        for point in plan['holdouts']:
+            models=adaptive.fit_models(plan,observations)
+            result=acquire(point,models)
+            comparison=adaptive.compare(models,result);history.append(comparison)
+            if comparison['within']:
+                check=d/'ADAPTIVE_VALIDATION.json';put(check,dict(history=history,final=comparison))
+                commit=publish([check],'Save common independent H4 probe comparisons')
+                imp=next(e['implementation']for e in read(registry)['entries']if e['name']=='DF_LD7')
+                return dict(kind='PR_DF_ADAPTIVE_STEP_MODEL',configuration_source=cref,implementation=imp,
+                    probe_plan_source=plan_source,observations=[*observations,result],model_source=result['model_source'],
+                    price_source=result['price_source'],holdout_source=dict(commit=commit,path=rel(check)),
+                    inputs_source=plan_source,calibration_compile_axes=[],probe_compile_axes_planned=new_probe_axes)
+            observations.append(result)
+        raise Held(DF_PRICE_UNAVAILABLE+' ADAPTIVE_PRICE_VALIDATION_LIMIT_REACHED')
 
     def common_route(self,method,cid,configuration,packet,binding, *, view_commits=None):
         """The same fixed worker/contract for newly prepared and saved candidates."""

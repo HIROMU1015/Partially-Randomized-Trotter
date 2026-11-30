@@ -121,11 +121,18 @@ def validate_driver_spec(root, spec):
         if (Fraction(float(step))!=step or domain.get('actual_step_hex')!=float(step).hex() or
                 any(frac(config['rounds'][m]['actual_delta_pf'])!=step for m in covered)):
             raise ValueError('CALIBRATION_EXACT_STEP_DOMAIN_DIFFERS')
-    if (type(cell['q']) is not int or cell['q'] != 8 or type(cell['R']) is not int
-            or cell['R'] < 1 or cell['R'] != anchor_R or Fraction(cell['T']) != step*8 or cell['K'] != 2
+    probe=spec.get('adaptive_probe')
+    if probe is not None:
+        if (domain is None or list(probe)!=[cell['q'],cell['R']] or type(cell['q']) is not int or not 2<=cell['q']<=32
+                or type(cell['R']) is not int or cell['R'] not in (1,2)):
+            raise ValueError('COMMON_PAULI_PRICE_PROBE_DOMAIN_DIFFERS')
+        anchor_R=cell['R']
+    expected_q=8 if probe is None else probe[0]
+    if (type(cell['q']) is not int or cell['q'] != expected_q or type(cell['R']) is not int
+            or cell['R'] < 1 or cell['R'] != anchor_R or Fraction(cell['T']) != step*expected_q or cell['K'] != 2
             or spec['m12'] != dict(id=last['candidate']['id'], q=last['q_PF'], R=last['R_outer'])):
         raise ValueError('CALIBRATION_TEMPLATE_OR_M12_MAPPING_DIFFERS')
-    if cell['cell_id'] != 'Q8R%d' % cell['R'] or not spec.get('cohort'):
+    if cell['cell_id'] != 'Q%dR%d' % (expected_q,cell['R']) or not spec.get('cohort'):
         raise ValueError('CALIBRATION_CELL_OR_COHORT_REQUIRED')
     if not spec.get('base') or not spec.get('private') or not spec.get('old_seed_sources'):
         raise ValueError('FRESH_OUTPUT_LOCATIONS_AND_SEED_SOURCES_REQUIRED')
@@ -164,7 +171,7 @@ def validate_quote(config, quote):
     return reuse, missing
 
 
-def build_spec(root, config, configuration_source, *, execution=None, saved_bindings=SAVED_BINDINGS, covered_rounds=None):
+def build_spec(root, config, configuration_source, *, execution=None, saved_bindings=SAVED_BINDINGS, covered_rounds=None, probe_point=None):
     """One S0-r1 cell from the candidate, with published scientific inputs reused if identical."""
     A = _api(); d = driver(str(Path(root).resolve())); P = d.D3.legacy().B0.connection()
     A.E.p1.b_api(root).validate(config)
@@ -190,7 +197,13 @@ def build_spec(root, config, configuration_source, *, execution=None, saved_bind
         if len(steps)!=1:raise ValueError('ONE_EXACT_STEP_PER_CALIBRATION_REQUIRED')
         step=next(iter(steps));R=max(config['rounds'][m]['R_outer']for m in covered_rounds)
         domain=dict(actual_step=exact(step),actual_step_hex=float(step).hex())
-    cell = dict(cell_id='Q8R%d' % R, q=8, R=R, T=float(step)*8, K=2)
+    q=8
+    if probe_point is not None:
+        if domain is None or len(probe_point)!=2:raise ValueError('GROUPED_PAULI_PROBE_REQUIRED')
+        q,R=probe_point
+        if type(q)is not int or not 2<=q<=32 or type(R)is not int or R not in (1,2) or Fraction(float(step*q))!=step*q:
+            raise ValueError('EXACT_BOUNDED_PAULI_PROBE_REQUIRED')
+    cell = dict(cell_id='Q%dR%d' % (q,R), q=q, R=R, T=float(step*q), K=2)
     request = d.D3.cell_request(P, s, cell, item['payload']['lambda_P'])
     matched = []
     for loc in saved_bindings:
@@ -227,6 +240,7 @@ def build_spec(root, config, configuration_source, *, execution=None, saved_bind
     spec['execution_branch'] = branch
     if domain is not None:
         spec.update(calibration_domain=domain,covered_rounds=sorted(covered_rounds))
+    if probe_point is not None:spec['adaptive_probe']=list(probe_point)
     validate_driver_spec(root, spec)
     return spec, item, old_source
 
@@ -240,7 +254,7 @@ def canonical_preparation(config,source=None):
             structure=r['structure'],mapping=r['mapping'],law_binding=r['law_binding'])for r in config['rounds']])
 
 
-def prepare(root, preparation, quote, *, execution=None, inspect_saved_cell=False):
+def prepare(root, preparation, quote, *, execution=None, inspect_saved_cell=False, probe_point=None, probe_covered=None):
     A = _api(); result = dict(schema='A_PAULI_CALIBRATION_PREPARATION_V1', status='NOT_PREPARED',
         driver_request=None,calibration_requests=[],round_actions=[],reused_prices=[], missing_prices=[], needs=[], science_calls=0,
         path_calls=0, compile_calls=0, fit_calls=0, Q3_calls=0, sufficient_N=None, G=None)
@@ -298,6 +312,8 @@ def prepare(root, preparation, quote, *, execution=None, inspect_saved_cell=Fals
             action=dict(m=r['m'],configuration_id=config['id'],physical_id=r['candidate']['id'],
                 q=r['q_PF'],R=r['R_outer'],T=r['T'],actual_step=r['actual_delta_pf'],missing_axes=axes)
             result['round_actions'].append(action)
+            if probe_point is not None and r['m'] not in probe_covered:
+                action['action']='OTHER_STEP_NOT_SELECTED';continue
             if r['m']not in missing_rounds:
                 action['action']='REUSE_SUPPLIED_PRICES';continue
             reasons=scope_reasons(config,[r['m']],multiple_steps=True)
@@ -308,9 +324,10 @@ def prepare(root, preparation, quote, *, execution=None, inspect_saved_cell=Fals
         for step,needed in grouped.items():
             covered=[r['m']for r in config['rounds']if frac(r['actual_delta_pf'])==step]
             # Preserve the existing .1 whole-schedule request and saved metadata.
-            legacy=len(covered)==13 and step==Fraction(.1)
+            if probe_point is not None and sorted(probe_covered)!=covered:raise ValueError('EXACT_PAULI_PROBE_GROUP_REQUIRED')
+            legacy=probe_point is None and len(covered)==13 and step==Fraction(.1)
             spec,item,old_source=build_spec(root,config,preparation.get('configuration_source'),execution=execution,
-                covered_rounds=None if legacy else covered)
+                covered_rounds=None if legacy else covered,probe_point=probe_point)
             d=driver(str(Path(root).resolve()));binding=d.metadata(spec)
             identifier=binding['request']['candidate_id']
             group=dict(request_id=identifier,status='REUSE_SAVED_CALIBRATION'if old_source else'CALIBRATION_REQUEST_READY_NOT_EXECUTED',
