@@ -1278,3 +1278,10 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 
 - 全sessionの終了とpackageの最終台帳を照合した後、同じ固定科学PLANの旧packageを `hchain.pbs_q3_predecessors` に指定する（既存の準備結果参照と同じ `session_directory`、`pbs_job`、`package`）。過去の参照も引き継ぐ。有限Q3予算の場合は計算ノードで取得した `q3_charges`（seed ID別の確定・再試行消費）を付ける。新packageの予算はこれを含めて再配分する。
 - 後継packageは計算ノードで元の適応κ checkpointを固定mapperで照合し、担当する完全なfamilyだけを復元する。元の確定Q3要求・結果・終了receipt・受理済みtransfer・CAS入力を照合し、同一の準備packet・shot allocation・MSE判定を採用する。競合する結果や未確定所有を新規計算で上書きしない。原本は元packageの保存領域に保持し、ログインノード上の処理や常設回収を必要としない。
+
+### 独立探索の資源実測再利用と台帳処理のまとめ方（2026-12-01）
+
+- Q3の正常終了・結果receipt・同一要求／attempt／計測hostの資源receiptが照合できる場合、科学判定が `INCONCLUSIVE` でも運用上の完了計測として扱う。科学判定、raw結果、採用・再試行条件は変更しない。資源classは評価器・固定view/adapter・DP数・round数・shot規模で従来どおり区別し、実測最大RSSと従来の1.5倍余裕、実際の空きRAM・CPUで追加割当を判断する。失敗・信号終了・未照合の計測は予約の実測根拠にしない。
+- 旧workerの終端メタデータindexは新しい実測判定で再構築する。同一物理ノード・固定plan・互換runtimeの終了済み先行RUNについて、旧slot cacheから漏れた受理済みINCONCLUSIVEの資源receiptも復元する。旧台帳・原本・slot状態は書き換えず、新しいRUNには比較可能な資源classの実測最大値だけを引き継ぐ。
+- ローカルnative workerから並行する通常状態通知を最大32件のSQLite transactionにまとめる。受付API・各attemptの所有、状態遷移、個別応答、原本受理を維持する。UNKNOWNの照合・復帰は従来経路のまま。H-chainの独立した準備完了登録は最大16件ずつ既存の要求・適格性・科学予算・既知の失敗／再利用確認を通して予約し、commit後に計算ノード内の実行キューへ反映する。
+- 実機への配備は固定releaseを用いる通常切替で行う。`ledger_batching` の件数/commit数で実際のまとめ具合も観測できる。比較指標は同じ工程の単位時間当たりの完了件数、CPU使用率、枠待ち・台帳待ち、RAM余裕。人工試験は予約・照合・状態再送の技術的検証であり、実機の改善率は切替後に測定する。

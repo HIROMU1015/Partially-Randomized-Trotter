@@ -773,3 +773,23 @@ def test_hchain_preparation_cpu_footprint_ignores_inherited_q3_workers():
         feedback(1, 1, ready_task_class_order=[kind]*30, ready_task_classes=[kind],
                  mixed_task_class_quotas=True))
     assert offer['capacity'] == 30 and offer['slots'] == 30
+
+
+def test_rebuilt_measured_class_releases_old_isolated_trial_with_ram_guard():
+    kind = 'q3:finite_support:PR_DF:view:adapter:2:26:10'
+    p = profile(separate_task_resources=True,pack_measured_task_classes=True)
+    f = feedback(0,1,ready_task_classes=[kind],ready_task_class_order=[kind]*41,mixed_task_class_quotas=True)
+    running = dict(resource_class=kind,state='RUNNING',dp_workers=2,current_rss_bytes=90_000_000,
+                   peak_rss_bytes=90_000_000)
+    previous = dict(isolated_resource_class=kind,target_slots=1)
+    actual = resources(cpu=48,memory=4_000_000_000,free=2_000_000_000)
+    state, cold = R.decide_slots(p,previous,actual,[running],f,now=1)
+    assert cold['slots']==0 and cold['stage']=='ISOLATED_RESOURCE_CLASS_TRIAL'
+    measured = dict(resource_class=kind,state='TRANSFERRED',terminal_success=True,dp_workers=2,peak_rss_bytes=95_141_888)
+    state, warm = R.decide_slots(p,state,actual,[running,measured],f,now=2)
+    assert warm['stage']=='MEASURED_TASK_HEADROOM'
+    assert 1 < warm['capacity'] <= 24
+    assert 'isolated_resource_class' not in state
+    _, limited = R.decide_slots(p,state,resources(cpu=48,memory=4_000_000_000,free=10_000_000),
+                                [running,measured],f,now=3)
+    assert limited['slots']==0

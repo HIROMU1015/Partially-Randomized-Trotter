@@ -389,14 +389,15 @@ def valid_q3_execution_receipt(sample, request, receipt, outcome, *, policy_host
         return False
 
 
-def successful_terminal_sample(attempt):
-    """A released slot is not evidence of a completed workload."""
+def successful_terminal_sample(attempt, *, validated_q3_peak=0):
+    """Count completed workloads, including receipt-bound inconclusive Q3."""
     try:
         receipt=json.loads((Path(attempt)/'PROCESS_RETURN.json').read_bytes())
         outcome=json.loads((Path(attempt)/'OUTCOME.json').read_bytes())
         return (receipt.get('returncode')==0 and receipt.get('signal') is None
-                and outcome.get('status') in ('PREPARATION_COMPLETE',
-                    'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD'))
+                and (outcome.get('status') in ('PREPARATION_COMPLETE',
+                    'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD')
+                     or outcome.get('status') == 'INCONCLUSIVE' and validated_q3_peak > 0))
     except (OSError,ValueError,AttributeError):
         return False
 
@@ -406,7 +407,10 @@ def terminal_q3_peak(attempt,assignment,profile):
     try:
         def read(name):return json.loads((attempt/name).read_bytes())
         sample=read('Q3_EXECUTION_RESOURCES.json');receipt=read('PROCESS_RETURN.json');outcome=read('OUTCOME.json')
-        from .rpe_host_profiles import q3_measurement_host
+        try:
+            from ._pipeline_host_profiles import q3_measurement_host
+        except ImportError:
+            from .rpe_host_profiles import q3_measurement_host
         host=q3_measurement_host(profile)
         if valid_q3_execution_receipt(sample,assignment['request'],receipt,outcome,
                                       policy_host=host,attempt=assignment['attempt_id']):
@@ -1084,7 +1088,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             if type(drain_after) not in (int,float) or not math.isfinite(drain_after) or drain_after<0:
                 raise ValueError('Invalid cold class drain interval')
             drain_due=bool(cold_head and cold_wait and now-cold_wait['since']>=drain_after)
-            if previous_trial is not None and previous_trial in occupied_classes:
+            if (previous_trial is not None and previous_trial in occupied_classes
+                    and not measured_peaks.get(previous_trial, {}).get('peak_rss_bytes')):
                 isolated = previous_trial
             elif cold_running:
                 isolated = min(cold_running)

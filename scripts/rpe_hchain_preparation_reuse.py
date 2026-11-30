@@ -2,6 +2,7 @@
 import base64
 from collections import Counter
 from contextlib import closing
+from copy import deepcopy
 import hashlib
 import math
 import os
@@ -234,6 +235,57 @@ def _compatible_resource_classes(previous, current, peaks, provider_commit):
     return result
 
 
+def _recover_inconclusive_resource_classes(prior, work, profile):
+    """Re-read accepted operational receipts missing in an older slot cache."""
+    from trottertracks import rpe_q3_resources as resources
+    from trottertracks.rpe_q3_worker import safe_id
+    database = prior/'distributed/QUEUE.sqlite3'
+    result = {}
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+            rows = db.execute("""SELECT job_id,attempt_id,host_id,request_sha256 FROM jobs
+                WHERE state='ACCEPTED' AND method NOT LIKE 'PREPARATION:%'
+                AND (json_extract(detail,'$.outcome_status')='INCONCLUSIVE'
+                     OR json_extract(detail,'$.outcome_status') IS NULL)""")
+            for job_id, attempt_id, host_id, request_sha in rows:
+                try:
+                    attempt = work/safe_id(job_id)/safe_id(attempt_id)
+                    if not (attempt/'Q3_EXECUTION_RESOURCES.json').is_file():
+                        continue
+                    outcome = _read(attempt/'OUTCOME.json')
+                    if outcome.get('status') != 'INCONCLUSIVE':
+                        continue
+                    assignment = _read(attempt/'ASSIGNMENT.json')
+                    runtime = _read(attempt/'WORKER_PROFILE.json')
+                    request = assignment['request']
+                    if ((assignment['job_id'], assignment['attempt_id'], assignment['request_sha256']) !=
+                            (job_id, attempt_id, request_sha) or digest(request) != request_sha
+                            or assignment.get('host_id', host_id) != host_id
+                            or runtime['host_id'] != host_id or host_id != profile['host_id']):
+                        continue
+                    peak = resources.terminal_q3_peak(attempt, assignment, runtime)
+                    if not peak:
+                        continue
+                    kind = resources.measured_resource_class(request, assignment.get('q3_evaluator'), runtime)
+                    sample = result.setdefault(kind, {})
+                    owned = _read(attempt/'OWNED_RESOURCES.json') if (attempt/'OWNED_RESOURCES.json').is_file() else {}
+                    observed = owned.get('observed_cpu_cores', 0)
+                    owned_peak = owned.get('peak_rss_bytes', 0)
+                    if type(owned_peak) is not int or owned_peak < 0:
+                        owned_peak = 0
+                    if type(observed) not in (int,float) or not math.isfinite(observed) or observed < 0:
+                        observed = 0
+                    for key, value in dict(peak_rss_bytes=max(peak, owned_peak),
+                            dp_workers=resources.runtime_cpu_footprint(runtime, request=request),
+                            observed_cpu_cores=observed).items():
+                        sample[key] = max(sample.get(key, 0), value)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+    except (OSError, sqlite3.Error):
+        pass
+    return result
+
+
 def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=()):
     """Reuse successful terminal resource peaks from ended runs on this node.
 
@@ -285,8 +337,17 @@ def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=()):
             if (state.get('task_resource_peak_scope') != 'SUCCESSFUL_TERMINAL_ONLY' or
                     state.get('decision_clock', {}).get('clock_id', '').split(':', 1)[0] != host):
                 continue
-            samples = _compatible_resource_classes(previous, profile, state.get('task_resource_peaks', {}),
-                                                    settings['provider_source']['commit'])
+            peaks = deepcopy(state.get('task_resource_peaks', {}))
+            # Older workers excluded completed INCONCLUSIVE jobs. Recover
+            # their bound resource receipts on this same ended allocation
+            # before applying the existing fixed-runtime class checks.
+            if (_resource_runtime(previous) == _resource_runtime(profile)
+                    and previous.get('route_profiles') == profile.get('route_profiles')):
+                for kind, measured in _recover_inconclusive_resource_classes(prior, old_work, previous).items():
+                    entry = peaks.setdefault(kind, {})
+                    for metric, value in measured.items():
+                        entry[metric] = max(entry.get(metric, 0), value)
+            samples = _compatible_resource_classes(previous, profile, peaks, settings['provider_source']['commit'])
             for kind, sample in samples.items():
                 existing = dict(merged.get(kind, {}))
                 for metric, value in sample.items():

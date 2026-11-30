@@ -5,7 +5,7 @@ Finite budgets include reservations before
 launch; running scientific workers are never cancelled to discard lookahead.
 """
 from collections import Counter, defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from fractions import Fraction
 from io import BytesIO
@@ -1388,6 +1388,8 @@ class DistributedExecutor(ConcurrentExecutor):
         # Serialize retransmissions of the same attempt without blocking other hosts.
         self.transfer_locks = tuple(threading.Lock() for _ in range(32))
         self.launch_marker_lock = threading.Lock()
+        self.worker_state_batch_lock = threading.Lock()
+        self.worker_state_batch = None
         self.eligibility_policy_cache = {}
         self.live_readiness_inflight = {}
         self.live_readiness_partial = {}
@@ -3724,8 +3726,9 @@ class DistributedExecutor(ConcurrentExecutor):
             return
         rows = self.store.rows_for(reports)
         modified = set()
+        ready = []
         for job_id, (record, checked, error) in reports.items():
-            old=rows.get(job_id)
+            old = rows.get(job_id)
             if old is not None and (old['state'] not in ('QUEUED', 'CANCELLED')
                                     or old['detail'].get('prelaunch_recovery') is True):
                 continue
@@ -3736,63 +3739,96 @@ class DistributedExecutor(ConcurrentExecutor):
                     and host not in record.get('failures',{})
                     and record['decision']['host_fingerprints'].get(host)==checked[2]):
                 continue
+            ready.append(job_id)
+
+        def report_pass(job_id, record, changed):
+            if changed:
+                preparation = record['request']['preparation']
+                started = record.get('probe_started_epoch')
+                self.log(event='PREPARATION_HOST_READINESS', job=job_id, host_id=host,
+                    status='PASS', stage=preparation['stage'], provider=preparation.get('provider'),
+                    seconds_since_probe_requested=max(0, time.time()-started) if started else None)
+
+        def report_failure(job_id, record, old, decision, exc):
+            failure=str(exc);failures=record.setdefault('failures',{})
+            changed=failures.get(host)!=failure;failures[host]=failure
+            epochs = record.setdefault('failure_epochs', {})
+            if changed or host not in epochs or time.time() - epochs[host] >= 60:
+                # Persist actual failures/decisions, not periodic retry telemetry.
+                epochs[host] = time.time()
+            if host in decision['eligible_host_ids']:
+                decision['eligible_host_ids'].remove(host);decision['host_fingerprints'].pop(host,None);decision['execution_profiles'].pop(host,None);changed=True
+            decision['reasons']=['NO_MATCHING_PREPARATION_STAGE_HOST']if not decision['eligible_host_ids']else[]
+            changed = changed or decision != record['decision']
+            record['decision']=decision
+            if changed:
+                modified.add(job_id)
+                self.log(event='PREPARATION_HOST_READINESS',job=job_id,host_id=host,status='UNCHECKED',stage=record['request']['preparation']['stage'],reason=failure)
+            if old is not None and old['state']=='QUEUED' and (changed or old['eligibility']!=decision):self.store.set_eligibility(job_id,decision)
+            hold=self._preparation_probe_hold(record)
+            if hold is not None:self.preparation_holds[job_id]=hold
+
+        # Commit fresh H-chain reservations in bounded groups, leaving the queue
+        # lock between groups. All existing submit/ownership checks still run.
+        for offset in range(0, len(ready), 16):
+            group = ready[offset:offset+16]
             with self.state.cv:
                 if self.hosts[host]['poll_started'] != poll_started or self._user_stop_requested():
                     break
-                if self.preparation_pending.get(job_id) is not record:
-                    continue
-                owner = self.store.attempt_owner(job_id)
-                if owner is not None and owner['state'] not in ('QUEUED', 'CANCELLED'):
-                    continue
-                decision=deepcopy(record['decision']);changed=False
-                try:
-                    if error is not None:
-                        raise ValueError(error)
-                    fingerprint,selected,current=checked
-                    changed=decision['host_fingerprints'].get(host)!=current
-                    if host not in decision['eligible_host_ids']:decision['eligible_host_ids'].append(host);changed=True
-                    decision['host_fingerprints'][host]=current;decision['execution_profiles'][host]=selected
-                    if host in record.setdefault('failures',{}):record['failures'].pop(host);changed=True
-                    record.setdefault('failure_epochs', {}).pop(host, None)
-                    record['reports'][host]=fingerprint
-                    decision['reasons']=[]
-                    record['decision']=decision
-                    if changed:
-                        modified.add(job_id)
-                    self.preparation_holds.pop(job_id,None)
-                    # A verified metadata report enables a normal durable reservation;
-                    # readiness itself consumes no attempt or scientific budget.
-                    if old is None or old['state']=='CANCELLED':
-                        self.submit_preparation(record['request'],budget=record['budget'],approved=record['approved'],
-                            contract=record['contract'],eligibility=decision)
-                    elif old['state']=='QUEUED' and (changed or old['eligibility']!=decision):self.store.set_eligibility(job_id,decision)
-                    if changed:
-                        preparation = record['request']['preparation']
-                        started = record.get('probe_started_epoch')
-                        self.log(event='PREPARATION_HOST_READINESS', job=job_id, host_id=host,
-                            status='PASS', stage=preparation['stage'], provider=preparation.get('provider'),
-                            seconds_since_probe_requested=max(0, time.time()-started) if started else None)
-                except (OSError,KeyError,ValueError,TypeError)as exc:
-                    failure=str(exc);failures=record.setdefault('failures',{})
-                    changed=failures.get(host)!=failure;failures[host]=failure
-                    epochs = record.setdefault('failure_epochs', {})
-                    if changed or host not in epochs or time.time() - epochs[host] >= 60:
-                        # The retry interval is process-local telemetry; Resume
-                        # already resets it for unstarted work. Persist actual
-                        # failures/decisions, not the same large request each minute.
-                        epochs[host] = time.time()
-                    if host in decision['eligible_host_ids']:
-                        decision['eligible_host_ids'].remove(host);decision['host_fingerprints'].pop(host,None);decision['execution_profiles'].pop(host,None);changed=True
-                    decision['reasons']=['NO_MATCHING_PREPARATION_STAGE_HOST']if not decision['eligible_host_ids']else[]
-                    changed = changed or decision != record['decision']
-                    record['decision']=decision
-                    if changed:
-                        modified.add(job_id)
-                    if changed:
-                        self.log(event='PREPARATION_HOST_READINESS',job=job_id,host_id=host,status='UNCHECKED',stage=record['request']['preparation']['stage'],reason=failure)
-                    if old is not None and old['state']=='QUEUED' and (changed or old['eligibility']!=decision):self.store.set_eligibility(job_id,decision)
-                    hold=self._preparation_probe_hold(record)
-                    if hold is not None:self.preparation_holds[job_id]=hold
+                current_rows = self.store.rows_for(group)
+                reservations = []
+                deferred = {}
+                for job_id in group:
+                    record, checked, error = reports[job_id]
+                    if self.preparation_pending.get(job_id) is not record:
+                        continue
+                    old = current_rows.get(job_id)
+                    if old is not None and (old['state'] not in ('QUEUED', 'CANCELLED')
+                                            or old['detail'].get('prelaunch_recovery') is True):
+                        continue
+                    decision=deepcopy(record['decision']);changed=False
+                    try:
+                        if error is not None:
+                            raise ValueError(error)
+                        fingerprint,selected,current=checked
+                        changed=decision['host_fingerprints'].get(host)!=current
+                        if host not in decision['eligible_host_ids']:decision['eligible_host_ids'].append(host);changed=True
+                        decision['host_fingerprints'][host]=current;decision['execution_profiles'][host]=selected
+                        if host in record.setdefault('failures',{}):record['failures'].pop(host);changed=True
+                        record.setdefault('failure_epochs', {}).pop(host, None)
+                        record['reports'][host]=fingerprint
+                        decision['reasons']=[]
+                        record['decision']=decision
+                        if changed:
+                            modified.add(job_id)
+                        self.preparation_holds.pop(job_id,None)
+                        if old is None or old['state']=='CANCELLED':
+                            count = len(reservations)
+                            self.submit_preparation(record['request'],budget=record['budget'],approved=record['approved'],
+                                contract=record['contract'],eligibility=decision,_reservation_batch=reservations)
+                            if len(reservations) != count:
+                                deferred[job_id] = (record, old, decision, changed)
+                                continue
+                        elif old['state']=='QUEUED' and (changed or old['eligibility']!=decision):self.store.set_eligibility(job_id,decision)
+                        report_pass(job_id, record, changed)
+                    except (OSError,KeyError,ValueError,TypeError) as exc:
+                        report_failure(job_id, record, old, decision, exc)
+                if reservations and not self._user_stop_requested():
+                    reserved_rows = self.store.reserve_many(reservations)
+                    self.state.metrics['preparation_reservation_batch_items'] += len(reserved_rows)
+                    self.state.metrics['preparation_reservation_batch_commits'] += 1
+                    for item, row in zip(reservations, reserved_rows):
+                        job_id = item['job_id']
+                        record, old, decision, changed = deferred[job_id]
+                        if isinstance(row, Exception):
+                            report_failure(job_id, record, old, decision, row)
+                            continue
+                        try:
+                            self._publish_preparation_reservation(item, row)
+                            report_pass(job_id, record, changed)
+                        except (OSError, KeyError, ValueError, TypeError) as exc:
+                            report_failure(job_id, record, old, decision, exc)
+                    self.state.cv.notify_all()
         if modified:
             with self.state.cv:
                 self._save_preparation_pending(modified)
@@ -3971,7 +4007,7 @@ class DistributedExecutor(ConcurrentExecutor):
         return False
 
     def submit_preparation(self, request, *, budget='UNLIMITED', approved=False, contract=None,
-                           eligibility=None, dependencies=(), expected_job_id=None):
+                           eligibility=None, dependencies=(), expected_job_id=None, _reservation_batch=None):
         """Reserve one exact preparation, independent of candidate aliases/Q3 budget.
 
         Signal and compile callers may submit together; dependency-bearing work
@@ -4067,24 +4103,43 @@ class DistributedExecutor(ConcurrentExecutor):
                             reason=hold['reason'],host_reasons={host:diagnostic_hold_reason(value)
                                 for host,value in hold.get('host_reasons', {}).items()})
                     return job_id
-                if not self.store.reserve(method, job_id, request, budget, approved, contract=task_contract,eligibility=eligibility):
-                    stage = preparation['stage']
-                    hold = dict(status='PREPARATION_BUDGET_OR_PERMISSION_HOLD',
-                                reason='PREPARATION_STAGE_BUDGET_EXHAUSTED' if approved else 'PREPARATION_STAGE_NOT_APPROVED',
-                                stage=stage, budget=budget, reserved=self.store.preparation_reservations().get(stage, 0))
-                    if self.preparation_holds.get(job_id) != hold:
-                        self.log(event='PREPARATION_HOLD', job=job_id, **hold)
-                    self.preparation_holds[job_id] = hold
+                item = dict(method=method, job_id=job_id, request=request, budget=budget, approved=approved,
+                            contract=task_contract, eligibility=eligibility)
+                # H-chain preparation has one exact owner per request. Keep
+                # max-width numerical alias reservations immediate, since their
+                # subsequent owner checks must see each preceding reservation.
+                if (_reservation_batch is not None and preparation.get('provider') == 'HCHAIN_SCOPED'
+                        and max_width_signal_key(request) is None):
+                    _reservation_batch.append(item)
                     return job_id
-                row = self.store.row(job_id)
-                self.preparation_holds.pop(job_id, None)
-                self.eligibility_holds.pop(job_id, None)
-                self.state.metrics['preparation_submitted'] += 1
-                self.for_method(method).log(event='ENQUEUE',job=job_id,configuration=job_id,stage=preparation['stage'],demand=not optional,
-                    optional_price_validation=optional)
-            if row['state'] != 'ACCEPTED': self._restore_task(row, demand=not optional)
+                row = self.store.row(job_id) if self.store.reserve(**item) else None
+                self._publish_preparation_reservation(item, row)
+            elif row['state'] != 'ACCEPTED':
+                self._restore_task(row, demand=not optional)
             self.state.cv.notify_all()
         return job_id
+
+    def _publish_preparation_reservation(self, item, row):
+        """Restore a committed queue row (or preserve its existing budget hold)."""
+        job_id, method = item['job_id'], item['method']
+        preparation = item['request']['preparation']
+        optional = preparation.get('optional_price_validation') is True
+        stage = preparation['stage']
+        if row is None:
+            hold = dict(status='PREPARATION_BUDGET_OR_PERMISSION_HOLD',
+                        reason='PREPARATION_STAGE_BUDGET_EXHAUSTED' if item['approved'] else 'PREPARATION_STAGE_NOT_APPROVED',
+                        stage=stage, budget=item['budget'], reserved=self.store.preparation_reservations().get(stage, 0))
+            if self.preparation_holds.get(job_id) != hold:
+                self.log(event='PREPARATION_HOLD', job=job_id, **hold)
+            self.preparation_holds[job_id] = hold
+            return
+        self.preparation_holds.pop(job_id, None)
+        self.eligibility_holds.pop(job_id, None)
+        self.state.metrics['preparation_submitted'] += 1
+        self.for_method(method).log(event='ENQUEUE',job=job_id,configuration=job_id,stage=stage,demand=not optional,
+            optional_price_validation=optional)
+        if row['state'] != 'ACCEPTED':
+            self._restore_task(row, demand=not optional)
 
     def ready_preparations(self, job_ids, *, wait, stop_requested):
         """Wait for a watched job's result or its terminal eligibility decision."""
@@ -4846,6 +4901,53 @@ class DistributedExecutor(ConcurrentExecutor):
         if held >= 1:
             self.log(event='DISTRIBUTED_RPC_LOCK_HELD', endpoint=path, host_id=host, seconds=held)
 
+    def _batch_local_worker_state(self, host, value):
+        """Coalesce simultaneous local worker RPCs without changing their protocol."""
+        reply = Future()
+        with self.worker_state_batch_lock:
+            batch = self.worker_state_batch
+            leader = batch is None or len(batch) >= 32
+            if leader:
+                batch = []
+                self.worker_state_batch = batch
+            batch.append((value, reply))
+        if leader:
+            # Allow concurrent native lanes a brief opportunity to gather.
+            # While the queue lock is busy, gathering continues up to 32.
+            time.sleep(0.005)
+            try:
+                with self._rpc_queue_lock('/v1/state', host):
+                    with self.worker_state_batch_lock:
+                        if self.worker_state_batch is batch:
+                            self.worker_state_batch = None
+                    rows = self.store.report_worker_states((host, report) for report, _ in batch)
+                    self.state.metrics['worker_state_batch_items'] += len(rows)
+                    self.state.metrics['worker_state_batch_commits'] += 1
+                for (report, result), row in zip(batch, rows):
+                    if isinstance(row, Exception):
+                        result.set_exception(row)
+                    else:
+                        result.set_result(self._worker_state_reply(row, report))
+            except BaseException as error:
+                with self.worker_state_batch_lock:
+                    if self.worker_state_batch is batch:
+                        self.worker_state_batch = None
+                for _, result in batch:
+                    if not result.done():
+                        result.set_exception(error)
+                if not isinstance(error, Exception):
+                    raise
+        return reply.result()
+
+    @staticmethod
+    def _worker_state_reply(row, report):
+        if row is None:
+            # Shared spools may contain a different attempt. Do not adopt it.
+            return dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
+        if row['state'] == 'ACCEPTED' and 'request_sha256' in report:
+            return dict(ok=True, disposition='STATE_ALREADY_ACCEPTED', completion_sha256=row['completion_sha256'])
+        return dict(ok=True)
+
     def rpc(self, path, value):
         if path in ('/v1/complete','/v1/state') and value.get('job_id') and value.get('attempt_id'):
             owner=self.store.attempt_owner(value['job_id'])
@@ -4900,6 +5002,10 @@ class DistributedExecutor(ConcurrentExecutor):
                 response['artifact_inventory_ack']=revision
             return response
         if path == '/v1/state':
+            # UNKNOWN reports retain the original immediate reconciliation path.
+            if (host == (self.distributed.get('local_worker') or {}).get('host_id')
+                    and value.get('state') in ('STARTING', 'RUNNING', 'COMPLETED_PENDING_TRANSFER')):
+                return self._batch_local_worker_state(host, value)
             with self._rpc_queue_lock(path, host):
                 row = self.store.report_worker_state(host, value)
                 if row is None:
@@ -6024,6 +6130,9 @@ class DistributedExecutor(ConcurrentExecutor):
                       for host in sorted(set(self.hosts) | set(admission_policy['hosts']))}
         result.update(distributed=True, by_host=by_host, host_admission=admissions,
                       queue_observer_profile=dict(getattr(self.state,'queue_observer_profile',{})),
+                      ledger_batching={key:self.state.metrics.get(key,0) for key in (
+                          'preparation_reservation_batch_items','preparation_reservation_batch_commits',
+                          'worker_state_batch_items','worker_state_batch_commits')},
                       pbs=self.pbs_manager.metrics() if self.pbs_manager else None,
                       host_admission_error=admission_error,
                       allocation_settings=deepcopy(self.allocation_settings),

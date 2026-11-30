@@ -410,3 +410,45 @@ def test_preparation_readiness_removes_new_records_but_masks_legacy_checkpoint(t
     assert read_preparation_readiness(old.path.parent)=={}
     with old._connection() as db:
         assert tuple(db.execute('SELECT job_id,record FROM preparation_readiness').fetchone())==('job',None)
+
+
+def test_batched_reserves_match_serial_budget_identity_and_eligibility(tmp_path):
+    from unittest.mock import patch
+    store = JobStore(tmp_path/'queue.sqlite')
+    def item(job, **kwargs):
+        return dict(method='PREPARATION:compile',job_id=job,request={'request_id':job,'artificial':True},
+                    budget=2,approved=True,contract='FIXED',**kwargs)
+    first=item('a')
+    items=[first, dict(first,contract='WRONG'), item('b'), item('c'), dict(item('d'),approved=False)]
+    with patch.object(store,'_connection',wraps=store._connection) as connects:
+        rows=store.reserve_many(items)
+        assert connects.call_count==1
+    assert [rows[0]['job_id'],rows[2]['job_id']]==['a','b']
+    assert isinstance(rows[1],ValueError) and rows[3:] == [None,None]
+    assert store.preparation_reservations()=={'compile':2}
+    assert [e['event'] for e in store.events()]==['RESERVE','RESERVE']
+    assert store.reserve_many([first])[0]['job_id']=='a'
+    assert store.preparation_reservations()=={'compile':2}
+
+
+def test_batched_worker_reports_rollback_whole_transaction_on_io_failure(tmp_path):
+    import sqlite3
+    from unittest.mock import patch
+    store=JobStore(tmp_path/'queue.sqlite')
+    for job in ('a','b'):
+        assert store.reserve('TEST', job, {'artificial':True}, 2, True)
+    owners=store.claim('local',2)
+    packets=[('local',dict(job_id=o['job_id'],attempt_id=o['attempt_id'],request_sha256=o['request_sha256'],
+                           state='RUNNING')) for o in owners]
+    original=store._update_worker_row
+    def update(db,row,state,detail):
+        if row['job_id']==owners[1]['job_id']:
+            raise sqlite3.OperationalError('synthetic storage failure')
+        return original(db,row,state,detail)
+    with patch.object(store,'_update_worker_row',side_effect=update):
+        with unittest.TestCase().assertRaises(sqlite3.OperationalError):
+            store.report_worker_states(packets)
+    assert all(store.row(o['job_id'])['state']=='ASSIGNED' for o in owners)
+    assert all(row['state']=='RUNNING' for row in store.report_worker_states(packets))
+    assert all(row['state']=='RUNNING' for row in store.report_worker_states(packets))
+    assert sum(e['event']=='RUNNING' for e in store.events())==2

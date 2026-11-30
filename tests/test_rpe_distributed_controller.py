@@ -1823,3 +1823,47 @@ def test_stale_worker_notification_does_not_repeat_or_discard_result(tmp_path):
     assert calls==['/v1/state','/v1/attempt'] and attempt in worker.outside_current_run
     worker._receive_assignment(assignment)
     assert attempt not in worker.outside_current_run
+
+
+def test_local_state_rpc_coalesces_concurrent_reports(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from trottertracks.rpe_q3_store import JobStore
+    from types import SimpleNamespace
+    ex = DistributedExecutor.__new__(DistributedExecutor)
+    ex.distributed = {'local_worker': {'host_id':'local'}}
+    ex.store = JobStore(tmp_path/'queue.sqlite')
+    from collections import Counter
+    ex.state = SimpleNamespace(cv=threading.Condition(),metrics=Counter())
+    ex.worker_contact_lock=threading.Lock();ex.worker_contact={}
+    ex.worker_state_batch_lock=threading.Lock();ex.worker_state_batch=None
+    ex.log=lambda **_:None
+    for i in range(8):
+        assert ex.store.reserve('TEST',str(i),{'artificial':True},8,True)
+    owners = ex.store.claim('local',8)
+    def packet(row, **extra):
+        return dict({k:row[k] for k in ('job_id','attempt_id','request_sha256','host_id')},state='RUNNING') | extra
+    packets=[packet(row) for row in owners]
+    packets[1]['request_sha256']='foreign'
+    # A state regression in one item must not block independent reports.
+    ex.store.update('local',owners[2]['job_id'],owners[2]['attempt_id'],'COMPLETED_PENDING_TRANSFER')
+    ex.store.complete('local',owners[3]['job_id'],owners[3]['attempt_id'],owners[3]['request_sha256'],{'a':'b'})
+    with patch.object(ex.store,'report_worker_states',wraps=ex.store.report_worker_states) as write, ThreadPoolExecutor(8) as pool:
+        with ex.state.cv:
+            futures=[pool.submit(ex.rpc,'/v1/state',p) for p in packets]
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline:
+                with ex.worker_state_batch_lock:
+                    if len(ex.worker_state_batch or [])==8:break
+                time.sleep(.005)
+            else:raise AssertionError('Fixture did not gather concurrent RPCs')
+        assert futures[0].result(5)=={'ok':True}
+        assert futures[1].result(5)=={'ok':True,'disposition':'STATE_OUTSIDE_CURRENT_RUN'}
+        assert isinstance(futures[2].exception(5),ValueError)
+        assert futures[3].result(5)['disposition']=='STATE_ALREADY_ACCEPTED'
+        assert all(f.result(5)=={'ok':True} for f in futures[4:])
+        assert write.call_count==1
+    assert ex.state.metrics['worker_state_batch_items']==8
+    assert ex.state.metrics['worker_state_batch_commits']==1
+    assert [ex.store.row(o['job_id'])['state'] for o in owners]==[
+        'RUNNING','ASSIGNED','COMPLETED_PENDING_TRANSFER','ACCEPTED']+['RUNNING']*4

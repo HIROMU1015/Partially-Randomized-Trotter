@@ -1663,3 +1663,58 @@ def test_hchain_method_resume_preserves_terminal_marker(tmp_path):
     before = marker.read_bytes()
     assert fixture.gateway.handle(fixture.resume) == 'REUSED_COMPLETED'
     assert marker.read_bytes() == before and not fixture.calls
+
+
+def test_successor_rebuilds_accepted_inconclusive_peaks_from_legacy_slot_cache(tmp_path):
+    from rpe_hchain_preparation_reuse import seed_prior_worker_resources
+    from trottertracks.rpe_q3_store import JobStore
+    from trottertracks.rpe_q3_timing import stamp
+    from trottertracks.rpe_q3_worker import digest, read
+    from trottertracks.rpe_q3_resources import measured_resource_class
+    prior, run = tmp_path/'old', tmp_path/'new'
+    old_work = prior/'worker'
+    old_work.mkdir(parents=True)
+    settings = dict(plan={'sha256':'fixed'}, provider_source={'commit':'a'*40})
+    profile = dict(host_id='local', work_dir=str(old_work), slot_policy={'separate_task_resources':True},
+                   interpreter='/fixed/python', root='/fixed/provider', dp_workers=2,
+                   q3_measurement_host_id='pbs-0', task_cpu_count=2)
+    current = dict(profile,work_dir=str(run/'worker'))
+    central.write(prior/'ROUND.json',{'hchain':settings,'executor':{'distributed':{'local_worker':profile}}})
+    central.write(prior/'LAUNCH.json',{'invocation_id':'ended'})
+    central.write(prior/'EXIT.json',{'invocation_id':'ended'})
+    central.write(old_work/'SLOT_STATE.json',dict(task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',
+        decision_clock=stamp(),task_resource_peaks={},target_slots=1))
+    store = JobStore(prior/'distributed/QUEUE.sqlite3')
+    kind = None
+    for n in range(13):
+        job='job'+str(n)
+        request=dict(request_id=job,method='PR_DF',route={'kind':'hchain_scoped_q3','view_commit':'b'*40},
+                     N_X=[512]*13,N_Y=[512]*13)
+        facts={'fixture':job}
+        eligibility=dict(request_sha256=digest(request),eligible_host_ids=['local'],host_fingerprints={'local':digest(facts)})
+        assert store.reserve('PR_DF',job,request,20,True,eligibility=eligibility)
+        owner,=store.claim('local',1,allowed_jobs=[job],host_fingerprints={job:facts})
+        attempt=old_work/job/owner['attempt_id']
+        attempt.mkdir(parents=True)
+        if n!=12: # the last result is not accepted by the prior controller
+            store.complete_hashed('local',job,owner['attempt_id'],digest(request),'fixture',outcome_status='INCONCLUSIVE')
+        assignment=dict(job_id=job,attempt_id=owner['attempt_id'],host_id='local',request=request,
+                        request_sha256=digest(request),q3_evaluator='RPE_FINITE_SUPPORT_MSE_V1')
+        kind=measured_resource_class(request,assignment['q3_evaluator'],profile)
+        sample=dict(schema='RPE_Q3_EXECUTION_RESOURCES_V1',key='c'*64,policy_host_id='pbs-0',host_id='local',
+            job_id=job,attempt_id=owner['attempt_id'] if n!=11 else 'foreign',
+            request_sha256=digest(request),method='PR_DF',route_kind='hchain_scoped_q3',
+            dp_workers=2,task_cpu_count=2,wall_seconds=2.,samples=4,peak_rss_bytes=95_141_878+n if n<11 else 900_000_000)
+        for name,value in [('ASSIGNMENT.json',assignment),('WORKER_PROFILE.json',profile),
+            ('PROCESS_RETURN.json',dict(returncode=0,signal=None,wall_seconds=2.)),
+            ('OUTCOME.json',dict(request_id=job,status='INCONCLUSIVE')),('Q3_EXECUTION_RESOURCES.json',sample)]:
+            central.write(attempt/name,value)
+    args=(run,settings,{'local_worker':current},[prior])
+    assert seed_prior_worker_resources(*args)==1
+    assert read(run/'worker/SLOT_STATE.json')['task_resource_peaks'][kind]=={
+        'peak_rss_bytes':95_141_888,'dp_workers':2,'observed_cpu_cores':0}
+    assert read(old_work/'SLOT_STATE.json')['task_resource_peaks']=={}
+    assert seed_prior_worker_resources(*args)==0
+    # Changed execution runtime does not inherit the receipt even on the same node.
+    other=tmp_path/'different'
+    assert seed_prior_worker_resources(other,settings,{'local_worker':dict(current,work_dir=str(other/'worker'),dp_workers=4)},[prior])==0

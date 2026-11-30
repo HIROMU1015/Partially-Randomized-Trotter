@@ -1100,3 +1100,64 @@ def test_legacy_submit_batch_uses_existing_terminal_metadata(tmp_path,monkeypatc
         return read(path)
     monkeypatch.setattr(W,'read',no_history)
     assert W.mailbox_submit_batch(profile,[])==[]
+
+
+def test_inconclusive_resource_receipts_rebuild_old_terminal_indexes(tmp_path):
+    """An operational sample is not a scientific PASS or a retry."""
+    from trottertracks import rpe_q3_resources as R
+    for indexed in (False, True):
+        profile, assignment = fixture(str(tmp_path/str(indexed)))
+        profile.update(dp_workers=2, slot_policy=dict(mode='auto', separate_task_resources=True,
+            pack_measured_task_classes=True), mailbox_indexed_spool=indexed)
+        request = assignment['request']
+        request['route'] = dict(kind='hchain_scoped_q3', view_commit='a'*40)
+        assignment.update(request_sha256=W.digest(request), q3_evaluator='RPE_FINITE_SUPPORT_MSE_V1')
+        kind = R.measured_resource_class(request, assignment['q3_evaluator'], profile)
+        attempt = Path(profile['work_dir'])/assignment['job_id']/assignment['attempt_id']
+        attempt.mkdir(parents=True)
+        receipt = dict(returncode=0, signal=None, wall_seconds=2.)
+        outcome = dict(request_id=assignment['job_id'], status='INCONCLUSIVE')
+        sample = dict(schema='RPE_Q3_EXECUTION_RESOURCES_V1', key='b'*64,
+            policy_host_id=profile['host_id'], host_id=profile['host_id'],
+            job_id=assignment['job_id'], attempt_id=assignment['attempt_id'], request_sha256=assignment['request_sha256'],
+            method=request['method'], route_kind=request['route']['kind'], dp_workers=2,
+            task_cpu_count=2, wall_seconds=2., samples=4, peak_rss_bytes=95_141_888)
+        for name, value in [('ASSIGNMENT.json',assignment), ('WORKER_STATE.json',dict(state='TRANSFERRED',detail={})),
+                            ('WORKER_PROFILE.json',profile), ('PROCESS_RETURN.json',receipt), ('OUTCOME.json',outcome),
+                            ('Q3_EXECUTION_RESOURCES.json',sample)]:
+            W.atomic(attempt/name,value)
+        assert not R.successful_terminal_sample(attempt)
+        for change in (dict(attempt_id='old'), dict(policy_host_id='foreign'), dict(request_sha256='wrong'),
+                       dict(samples=1)):
+            W.atomic(attempt/'Q3_EXECUTION_RESOURCES.json',dict(sample,**change))
+            assert R.terminal_q3_peak(attempt,assignment,profile)==0
+        W.atomic(attempt/'Q3_EXECUTION_RESOURCES.json',sample)
+        W.atomic(attempt/'PROCESS_RETURN.json',dict(receipt,returncode=1))
+        assert R.terminal_q3_peak(attempt,assignment,profile)==0
+        W.atomic(attempt/'PROCESS_RETURN.json',receipt)
+        # Model the previous worker's summary, where INCONCLUSIVE was excluded.
+        with patch.object(R,'successful_terminal_sample',return_value=False), patch.object(W,'TERMINAL_RESOURCE_VERSION',1):
+            old = W.Worker(profile,'http://unused',metadata_fast=True)
+            try:
+                old._resource_offer()
+                assert kind not in old._terminal_class_resources
+            finally:
+                old.close()
+        if indexed:
+            path=attempt.parent.parent/'MAILBOX_ACTIVE_V1.json'
+            index=W.read(path);index['identity'].pop('resource_version')
+            W.atomic(path,index)
+        else:
+            path=attempt.parent.parent/'TERMINAL_METADATA.jsonl'
+            entries=[json.loads(line) for line in path.read_text().splitlines()]
+            for entry in entries:
+                entry['identity'][0]=W.digest(profile)
+            path.write_text(''.join(json.dumps(entry)+'\n' for entry in entries))
+        worker = W.Worker(profile,'http://unused',metadata_fast=True)
+        try:
+            worker._resource_offer()
+            assert worker._terminal_class_resources[kind]['peak_rss_bytes']==sample['peak_rss_bytes']
+            assert worker._terminal_class_resources[kind]['terminal_success'] is True
+            assert W.read(attempt/'OUTCOME.json')==outcome
+        finally:
+            worker.close()

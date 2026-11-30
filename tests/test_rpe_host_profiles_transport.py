@@ -149,7 +149,7 @@ class HostProfileTransportTests(unittest.TestCase):
                     self.assertEqual(stored['interpreter'], want)
                     self.assertNotIn('route_profiles', stored)
                     self.assertEqual(stored['work_dir'], str(spool));self.assertEqual(stored['slots'], 3)
-                    self.assertEqual(commands[-1][0], want)  # Detached supervisor uses the same selected recipe.
+                    self.assertEqual(commands[-1][0], sys.executable)  # Transport supervisor; the adapter below uses want.
                     resolved = W.validate_assignment(stored, assignment)
                     self.assertEqual(resolved['route']['interpreter'], want)
                     self.assertEqual(assignment['request']['route']['interpreter'], sys.executable)
@@ -202,7 +202,7 @@ class HostProfileTransportTests(unittest.TestCase):
                 scope='ARTIFICIAL_CONTROLLER_MAILBOX_AND_COMMANDS_ALL_POPEN_MOCKED',
                 official_reference='9d022a0f7', methods=methods, controller_assignments=3,
                 dedicated_profile_methods=['PR_DF'], common_profile_methods=['FULL_PF', 'TRUNCATED_PF'],
-                supervisor_and_execute_interpreter_match=True, wrong_common_profile_rejected=True,
+                supervisor_uses_transport_interpreter=True, execute_uses_selected_interpreter=True, wrong_common_profile_rejected=True,
                 assigned_policy_change_preserves_same_attempt=True, duplicate_and_resume_profile_preserved=True,
                 recorded_supervisor_commands=3, recorded_execute_commands=3, actual_Popen_calls=0,
                 Popen_count_scope='Worker supervisor and adapter launch paths only; read-only Git metadata discovery is outside this count.',

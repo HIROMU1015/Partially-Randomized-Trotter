@@ -590,44 +590,77 @@ class JobStore:
                 WHERE method LIKE 'PREPARATION:%' AND state!='CANCELLED' AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1 GROUP BY method"""))
 
     def reserve(self, method, job_id, request, budget, approved, contract=None, eligibility=None):
+        with self._connection(write=True) as db:
+            return self._reserve(db, method, job_id, request, budget, approved, contract, eligibility)
+
+    def reserve_many(self, reservations):
+        """Reserve independent requests in order, with one durable commit.
+
+        Each reservation still uses the single-request identity, eligibility and
+        budget checks. Return its committed row, None (hold), or input error.
+        """
+        def reserve_one(db, item):
+            if not self._reserve(db, **item):
+                return None
+            return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?',
+                                            (item['job_id'],)).fetchone())
+        return self._write_many(reservations, reserve_one)
+
+    def _write_many(self, items, operation):
+        # Savepoints keep malformed/stale individual requests from discarding
+        # unrelated valid notifications. I/O/transaction failures still fail
+        # the whole group, and no success is returned before the commit.
+        results = []
+        with self._connection(write=True) as db:
+            for item in items:
+                db.execute('SAVEPOINT item')
+                try:
+                    result = operation(db, item)
+                except (ValueError, KeyError, TypeError) as error:
+                    db.execute('ROLLBACK TO item')
+                    result = error
+                db.execute('RELEASE item')
+                results.append(result)
+        return results
+
+    def _reserve(self, db, method, job_id, request, budget, approved, contract=None, eligibility=None):
         if not isinstance(method, str) or not method or not isinstance(job_id, str) or not job_id:
             raise ValueError('Nonempty method and scientific job_id required')
         if budget not in (None, 'UNLIMITED') and (type(budget) is not int or budget < 0):
             raise ValueError('Budget must be a nonnegative integer or UNLIMITED')
         encoded, request_sha = canonical(request), digest(request)
         encoded_contract = canonical(contract)
-        with self._connection(write=True) as db:
-            old = db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone()
-            if old is not None:
-                if (old['method'] != method or old['request_sha256'] != request_sha or
-                        old['contract'] != encoded_contract):
-                    raise ValueError('Scientific job identity/request/contract changed: ' + job_id)
-                if old['state'] != 'CANCELLED':
-                    return True
-            # Existing assigned attempts retain their owner for recovery. New
-            # real jobs need at least one matching dry-check PASS before they
-            # consume a scientific reservation; artificial legacy jobs remain
-            # usable without a host registry.
-            if not self.eligible(request, eligibility):
+        old = db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone()
+        if old is not None:
+            if (old['method'] != method or old['request_sha256'] != request_sha or
+                    old['contract'] != encoded_contract):
+                raise ValueError('Scientific job identity/request/contract changed: ' + job_id)
+            if old['state'] != 'CANCELLED':
+                return True
+        # Existing assigned attempts retain their owner for recovery. New
+        # real jobs need at least one matching dry-check PASS before they
+        # consume a scientific reservation; artificial legacy jobs remain
+        # usable without a host registry.
+        if not self.eligible(request, eligibility):
+            return False
+        if not approved:
+            return False
+        if budget not in (None, 'UNLIMITED'):
+            used = self._counts(db, method)
+            if used >= budget:
                 return False
-            if not approved:
-                return False
-            if budget not in (None, 'UNLIMITED'):
-                used = self._counts(db, method)
-                if used >= budget:
-                    return False
-            now = time.time()
-            persistent,transient=self._eligibility_parts(eligibility)
-            if old is None:
-                db.execute('''INSERT INTO jobs(job_id,method,request,request_sha256,contract,state,enqueued_epoch,updated_epoch,eligibility)
-                              VALUES(?,?,?,?,?,'QUEUED',?,?,?)''',
-                           (job_id, method, encoded, request_sha, encoded_contract, now, now, persistent))
-            else:
-                db.execute("UPDATE jobs SET state='QUEUED',enqueued_epoch=?,updated_epoch=?,eligibility=? WHERE job_id=?",
-                           (now, now, persistent, job_id))
-            self._write_eligibility_ephemeral(db,job_id,transient)
-            self._event(db, job_id, 'RESERVE')
-            return True
+        now = time.time()
+        persistent,transient=self._eligibility_parts(eligibility)
+        if old is None:
+            db.execute('''INSERT INTO jobs(job_id,method,request,request_sha256,contract,state,enqueued_epoch,updated_epoch,eligibility)
+                          VALUES(?,?,?,?,?,'QUEUED',?,?,?)''',
+                       (job_id, method, encoded, request_sha, encoded_contract, now, now, persistent))
+        else:
+            db.execute("UPDATE jobs SET state='QUEUED',enqueued_epoch=?,updated_epoch=?,eligibility=? WHERE job_id=?",
+                       (now, now, persistent, job_id))
+        self._write_eligibility_ephemeral(db,job_id,transient)
+        self._event(db, job_id, 'RESERVE')
+        return True
 
     def set_eligibility(self, job_id, eligibility):
         """Refresh only an unassigned decision; never reassign a prior attempt."""
@@ -741,21 +774,28 @@ class JobStore:
     def report_worker_state(self, host_id, report):
         """Validate a worker report and apply the transition in one transaction."""
         with self._connection(write=True) as db:
-            old = db.execute(
-                'SELECT job_id,method,host_id,attempt_id,request_sha256,state,detail,'
-                'assigned_epoch,started_epoch,updated_epoch,completion_sha256 FROM jobs WHERE job_id=?',
-                (report['job_id'],)).fetchone()
-            if (old is None or not report['attempt_id']
-                    or (host_id, report['attempt_id']) != (old['host_id'], old['attempt_id'])
-                    or report.get('request_sha256', old['request_sha256']) != old['request_sha256']):
-                return None
-            row = old
-            if old['state'] != 'ACCEPTED':
-                state = report['state']
-                if state not in _TRANSITIONS:
-                    raise ValueError('Unsupported worker state: ' + str(state))
-                row = self._update_worker_row(db, old, state, report.get('detail'))
-            return dict(row, detail=json.loads(row['detail']))
+            return self._report_worker_state(db, host_id, report)
+
+    def report_worker_states(self, reports):
+        """Apply independent worker reports in one transaction, preserving dispositions."""
+        return self._write_many(reports, lambda db, pair: self._report_worker_state(db, *pair))
+
+    def _report_worker_state(self, db, host_id, report):
+        old = db.execute(
+            'SELECT job_id,method,host_id,attempt_id,request_sha256,state,detail,'
+            'assigned_epoch,started_epoch,updated_epoch,completion_sha256 FROM jobs WHERE job_id=?',
+            (report['job_id'],)).fetchone()
+        if (old is None or not report['attempt_id']
+                or (host_id, report['attempt_id']) != (old['host_id'], old['attempt_id'])
+                or report.get('request_sha256', old['request_sha256']) != old['request_sha256']):
+            return None
+        row = old
+        if old['state'] != 'ACCEPTED':
+            state = report['state']
+            if state not in _TRANSITIONS:
+                raise ValueError('Unsupported worker state: ' + str(state))
+            row = self._update_worker_row(db, old, state, report.get('detail'))
+        return dict(row, detail=json.loads(row['detail']))
 
     def _update_worker_row(self, db, old, state, detail):
         if state != old['state'] and state not in _TRANSITIONS.get(old['state'], set()):

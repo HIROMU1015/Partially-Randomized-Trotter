@@ -182,7 +182,7 @@ class TwelveHostAssignmentTests(unittest.TestCase):
                                     self.assertEqual(resolved['route']['view'], want['route_views'][resolved['route']['view_commit']])
                                     W.atomic(attempt / 'RESOLVED_REQUEST.json', resolved)
                                     worker._launch(attempt)
-                                    self.assertEqual(commands[-1][0][0], want['interpreter'])
+                                    self.assertEqual(commands[-1][0][0], sys.executable)
                                     self.assertEqual(W._run_adapter(stored, attempt, 'execute', attempt), 0)
                                     command, options = commands[-1]
                                     self.assertEqual(command[0], want['interpreter'])

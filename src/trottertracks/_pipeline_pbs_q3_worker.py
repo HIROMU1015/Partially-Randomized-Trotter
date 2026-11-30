@@ -615,11 +615,12 @@ class Worker:
         saved = read(profile_path)
         resource_path = attempt/'OWNED_RESOURCES.json'
         previous = read(resource_path) if resource_path.is_file() else {}
-        job = dict(state='TRANSFERRED', terminal_success=Resources.successful_terminal_sample(attempt), resource_class=Resources.measured_resource_class(
+        q3_peak = Resources.terminal_q3_peak(attempt, assignment, saved)
+        job = dict(state='TRANSFERRED', terminal_success=Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak), resource_class=Resources.measured_resource_class(
             assignment['request'], assignment.get('q3_evaluator'), saved, preparation_detail=True,
             workload=assignment.get('preparation_workload')),
             dp_workers=Resources.runtime_cpu_footprint(saved, request=assignment['request']),
-            peak_rss_bytes=previous.get('peak_rss_bytes', 0), observed_cpu_cores=previous.get('observed_cpu_cores', 0))
+            peak_rss_bytes=max(previous.get('peak_rss_bytes', 0), q3_peak), observed_cpu_cores=previous.get('observed_cpu_cores', 0))
         self.terminal_resources[attempt] = job
         observation = Resources.owned_preparation_observation(attempt, assignment, saved, job['peak_rss_bytes'])
         if observation is not None and observation.get('completed') is True:
@@ -676,8 +677,8 @@ class Worker:
             path = attempt / 'OWNED_RESOURCES.json'
             previous = read(path) if path.exists() else {}
             peak = max(previous.get('peak_rss_bytes', 0), sample['rss_bytes'])
-            if state in ('COMPLETED_PENDING_TRANSFER','TRANSFERRED'):
-                peak=max(peak,Resources.terminal_q3_peak(attempt,assignment,saved))
+            q3_peak = Resources.terminal_q3_peak(attempt, assignment, saved) if state == 'COMPLETED_PENDING_TRANSFER' else 0
+            peak = max(peak, q3_peak)
             observed = stamp()
             cpu_observation=Resources.owned_cpu_observation(sample,previous,observed,window_seconds=5.)
             resource = 'EXITED' if state == 'UNKNOWN' and persisted['detail'].get('resource_released') is True else resource_state(attempt, state)
@@ -690,7 +691,7 @@ class Worker:
                        rss_high_water_sum_bytes=max(previous.get('rss_high_water_sum_bytes',0),sample.get('rss_high_water_sum_bytes',0)),
                        **cpu_observation)
             if resource in ('COMPLETED_PENDING_TRANSFER','TRANSFERRED'):
-                job['terminal_success']=Resources.successful_terminal_sample(attempt)
+                job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak)
             if (state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN') and resource!='EXITED'
                     and (self.profile.get('slot_policy') or {}).get('mode')=='auto'
                     and Resources.owned_sample_changed(previous,job)):

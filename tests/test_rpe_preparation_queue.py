@@ -21,6 +21,41 @@ class PreparationQueue(Base.ControllerFailures):
     def submit(self, executor, stage, name, **kwargs):
         return executor.submit_preparation(self.request(stage,name),approved=True,budget=kwargs.pop('budget',8),**kwargs)
 
+    def test_hchain_preparation_readiness_reserves_as_one_commit(self):
+        from unittest.mock import patch
+        from trottertracks.rpe_preparation_queue import normalize_preparation_request
+        from trottertracks.rpe_q3_coordinator import digest
+        ex = self.executor()
+        host='server1'
+        ex.hosts[host]={'poll_started':1}
+        reports={}
+        ids=[]
+        for n in range(6):
+            req=self.request('compile',str(n))
+            req['preparation']['provider']='HCHAIN_SCOPED'
+            req=normalize_preparation_request(req,source_manifest=ex.source_manifest)
+            job=req['request_id'];ids.append(job)
+            decision=dict(request_sha256=digest(req),eligible_host_ids=[],host_fingerprints={},execution_profiles={},reasons=[])
+            record=dict(request=req,budget=3,approved=n!=1,contract={'fixed':True},decision=decision,reports={},failures={})
+            ex.preparation_pending[job]=record
+            reports[job]=(record,({'fixture':n},{'profile':n},'fingerprint-'+str(n)),None)
+        ex.prior_pbs_failed_job_ids={ids[2]:dict(job_id=ids[2],attempt_id='old',request_sha256=digest(reports[ids[2]][0]['request']))}
+        with patch.object(ex,'_preparation_probe_targets',return_value=[host]), \
+             patch.object(ex.store,'reserve_many',wraps=ex.store.reserve_many) as batch:
+            ex._refresh_pending_preparation(host,reports,poll_started=1)
+            self.assertEqual(batch.call_count,1)
+            self.assertEqual(len(batch.call_args.args[0]),5)
+        self.assertEqual(ex.store.preparation_reservations(),{'compile':3})
+        self.assertEqual({r['job_id'] for r in ex.store.rows()}, {ids[0],ids[3],ids[4]})
+        self.assertEqual(ex.preparation_holds[ids[1]]['reason'],'PREPARATION_STAGE_NOT_APPROVED')
+        self.assertEqual(ex.preparation_holds[ids[2]]['reason'],'PRIOR_PBS_PREPARATION_FAILED_NO_AUTOMATIC_RETRY')
+        self.assertEqual(ex.preparation_holds[ids[5]]['reason'],'PREPARATION_STAGE_BUDGET_EXHAUSTED')
+        self.assertTrue(all(ex.store.row(j)['state']=='QUEUED' for j in (ids[0],ids[3],ids[4])))
+        self.assertEqual(ex.state.metrics['preparation_submitted'],3)
+        self.assertEqual(ex.state.metrics['preparation_reservation_batch_items'],5)
+        self.assertEqual(ex.state.metrics['preparation_reservation_batch_commits'],1)
+        self.assertEqual(len(ex.state.tasks),3)
+
     def test_prior_ended_pbs_failed_preparation_is_not_dispatched(self):
         from trottertracks.rpe_preparation_queue import normalize_preparation_request
         from trottertracks.rpe_q3_coordinator import digest
