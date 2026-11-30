@@ -1161,4 +1161,4 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 - 既に確保した旧keeperを維持する場合は短時間のPBS制御ジョブから同じ `attach_managed` を呼ぶ。割当対象は既存の予約または照合済みのRUN handoffであり、新しい探索用予約は取得しない。制御ジョブ自身のscheduler受付は必要である。ログインノード上のPythonは使わない。
 - `--stop` は元のsession tokenにSTOPを配送し、`--status` は固定receiptだけを必要時に読む。計算ノード上のSESSION_ENDは実行終了であり、科学成果の中央回収・所有解除は別に確認する。常設中央保守からこのRUNへ接続しない。
 
-この実装は人工試験で既存keeperのSESSION登録、同一要求の再利用、固定PLANの検証、STOPと短時間のファイル操作を検証する。PBSでの実機接続・制御ジョブ受付・科学計算・差分結果回収の新経路は未検収である。既存の停止中の予約・RUNを自動的に変更しない。
+この実装は人工試験で既存keeperのSESSION登録、同一要求の再利用、固定PLANの検証、STOPと短時間のファイル操作を検証する。2026-11-30 16:24 JSTの実機人工検収（実装 `96fec33db1`）では、制御ジョブ269028がCPUcluster032上で既存予約268543へsessionを登録し、CPUcluster019上の人工workerがファイルSTOPを受領して正常終了した。明示的なStatusとSCPによる5種類のreceiptの回収にも合格した。人工sessionの所有を解消し、元の物理予約を未割当に戻した。4件の物理予約を保持し、ログインノード上のPython実行と科学計算はいずれも0件。RomuTailの確認記録は `.rpe-central/deployment/pbs-node-only-20261130/live-compatibility-test-268543/RESULT.json`。新版keeperの直接inbox、本番科学計算、差分科学結果回収は未検収であり、既存の停止中の予約・RUNを自動的に変更しない。
