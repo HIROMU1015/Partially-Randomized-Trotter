@@ -174,14 +174,30 @@ def resolve(config, request):
             raise RequestError('release_manifest','component versions belong to another release')
         distributed=spec.get('executor',{}).get('distributed')
         if distributed is not None:
-            distributed.update(required_release=reference,release_manifest=config['release_manifest'])
+            # A controller-only update can keep an independently fixed,
+            # already deployed worker fleet. Validate both component bindings;
+            # never silently relabel an old worker as the new controller.
+            worker_manifest = config.get('worker_release_manifest')
+            if worker_manifest:
+                expected = config.get('fixed_settings', {}).get(worker_manifest)
+                if (scope.get('optimization_rule') != 'ADAPTIVE_BOUNDARIES_V1'
+                        or not scope.get('execution_hosts')
+                        or set(scope['execution_hosts']) - {'local', 'local0-wsl'}
+                        or distributed.get('pbs')
+                        or not expected or hashlib.sha256(Path(worker_manifest).read_bytes()).hexdigest() != expected
+                        or distributed.get('release_manifest') != worker_manifest
+                        or distributed.get('required_release') != manifest_reference(load(worker_manifest))):
+                    raise RequestError('worker_release_manifest', 'fixed worker fleet binding differs')
+            else:
+                distributed.update(required_release=reference,release_manifest=config['release_manifest'])
             layouts=config.get('host_layouts',{})
-            if layouts.get('local'):distributed['local_deployment_layout']=layouts['local']
-            for worker in distributed.get('relay',{}).get('workers',[]):
-                if worker.get('enabled',True)and layouts.get(worker['host_id']):
-                    layout=load(layouts[worker['host_id']])
-                    worker['deployment']=dict(entry=str(Path(layout['component_roots']['optimizer'])/'scripts/manage_rpe_release_deployment.py'),
-                        manifest=layout['manifest_path'],layout=layout['layout_path'])
+            if not worker_manifest:
+                if layouts.get('local'):distributed['local_deployment_layout']=layouts['local']
+                for worker in distributed.get('relay',{}).get('workers',[]):
+                    if worker.get('enabled',True)and layouts.get(worker['host_id']):
+                        layout=load(layouts[worker['host_id']])
+                        worker['deployment']=dict(entry=str(Path(layout['component_roots']['optimizer'])/'scripts/manage_rpe_release_deployment.py'),
+                            manifest=layout['manifest_path'],layout=layout['layout_path'])
     if config.get('plan_template'):spec.pop('plan_output',None)
     methods = scope.get('methods', spec['methods'])
     if not isinstance(methods, list) or not methods or any(m not in METHODS for m in methods):

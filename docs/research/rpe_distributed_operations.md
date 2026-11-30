@@ -1122,6 +1122,8 @@ U22の共通版統合では、native workerのみとrelay併用の照合を同�
 - ショット倍率は初期k=-12〜16、倍率2^(k/4)。下端が合格かつ最良なら、重複整数配分を飛ばして下へ拡張する。初回の不合格・改善不能・全軸1で終了。全点不合格の場合は同一方式・比較時刻・価格規則の合格済み暫定値を下回る次の配分だけ上へ拡張し、初回合格で終了する。価格不明・MSE未確定は完了扱いしない。
 - H4の資源調整済みPF compile adapterについては、実行側の既存メモリ見積もりと一致する条件でホスト配置を判定する。別のadapterや分子へこの見積もりを無条件に適用しない。
 
+非PBSのH4専用PLANでは、中央制御だけを更新し、配置済みworkerの構成を維持できる。その場合は中央の新release manifestとは別に、既存の固定worker manifestを `worker_release_manifest` として指定し、ROUND内のrelease参照と一致させる。workerを新しいSOURCEとして扱わず、通常の配置・所有照合を維持する。
+
 ### 保存済みH-chain探索結果のHTML表示
 
 `scripts/build_rpe_hchain_search_map.py` は H-chain の保存済み探索範囲と構成別結果を、単独で開けるHTMLにまとめる。元runの `APPLIED_SCOPE.json` と `PROBLEM.json` に対応する `ROUND_RESULT.json` を指定する。PBS分割探索では統合済みの `ROUND_RESULT.json` を使う。
