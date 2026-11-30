@@ -770,3 +770,14 @@ def test_multi_node_leaf_reuse_requires_quiescent_siblings_and_package_owner(tmp
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         with pytest.raises(BlockingIOError):ended_pbs_preparation_part(reference)
     assert ended_pbs_preparation_part(reference)==path
+
+
+@pytest.mark.parametrize("option", ["--apply", "--apply-assignment"])
+def test_file_assignment_cli_accepts_gateway_apply_alias(monkeypatch, tmp_path, option):
+    """The prepared attachment command accepts either fixed compute entry."""
+    import sys
+    applied = []
+    monkeypatch.setattr(assignment, "apply_command", applied.append)
+    monkeypatch.setattr(sys, "argv", ["rpe_pbs_file_assignment.py", option, str(tmp_path)])
+    assignment.main()
+    assert applied == [tmp_path]
