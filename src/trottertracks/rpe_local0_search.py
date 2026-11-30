@@ -209,8 +209,10 @@ def resolve(config, request):
             raise RequestError('scope.adaptive_shots','conflicting scaled-shot policy')
         shot_policy['adaptive_bounds'] = scope['adaptive_shots']
     if scope.get('adaptive_price_calibration') is True:
-        raise RequestError('scope.adaptive_price_calibration',
-            'The selected historical schedule provider cannot rebuild same-step off-schedule price probes; use a fixed-provider H-chain profile')
+        if 'PR_DF' not in methods or not config.get('code_source'):
+            raise RequestError('scope.adaptive_price_calibration','Historical H4 adaptive calibration requires its fixed PR-DF provider release')
+        completion=spec.setdefault('candidate_completion',{})
+        completion.update(adaptive_price_calibration=True,df_price_source=config['code_source'])
     if 'adaptive_price_validation' in scope:
         spec.setdefault('price_validation', {})['bounded_q_validation'] = scope['adaptive_price_validation']
     spec['methods'] = methods
@@ -253,6 +255,8 @@ def resolve(config, request):
     for flag in ('adaptive_kappa','adaptive_shots','adaptive_price_calibration','adaptive_price_validation'):
         if flag in scope:
             canonical[flag] = scope[flag]
+    if scope.get('adaptive_price_calibration') is True:
+        canonical['adaptive_price_methods']=['PR_DF']
     if 'pbs_reservations' in scope:
         from .rpe_pbs import select_named_pbs_reservations
         try:

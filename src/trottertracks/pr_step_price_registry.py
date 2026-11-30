@@ -152,7 +152,91 @@ class StepPriceRegistry:
             return self.ingest_pauli(package)
         if kind == 'PR_DF_STEP_MODEL':
             return self.ingest_df(package)
+        if kind == 'PR_DF_ADAPTIVE_STEP_MODEL':
+            return self.ingest_adaptive_df(package)
         raise ValueError('KNOWN_STEP_EVIDENCE_KIND_REQUIRED')
+
+    def ingest_adaptive_df(self,package):
+        """Admit off-schedule probes without relabeling them as RPE rounds."""
+        from . import rpe_h4_price_probe as probe
+        from . import pf_pr_rpe_pipeline as candidates
+        cfg=self.configuration(package);s=cfg['spec'];imp=package['implementation']
+        require(not s['split'].get('tail_dictionary') and s['formula']=='2nd' and s['finite_K']==2,
+                'DF_S2_K2_PRICE_CONTRACT_REQUIRED')
+        plan=self.read(package['probe_plan_source']);template=plan['template_request'];pc=template['physical_context']
+        covered=plan['covered_rounds'];domain=self._domain(cfg,covered,imp)
+        require(plan['configuration_id']==cfg['id'] and self.resolve(plan['configuration'])==cfg and
+                frac(plan['actual_step'])==frac(domain['actual_step']),'ADAPTIVE_PROBE_SOURCE_CONFIGURATION_DIFFERS')
+        original=cfg['rounds'][template['m']]
+        require(template['configuration_id']==cfg['id'] and pc['physical_candidate']==original['physical_candidate']
+                and same(pc['structure'],original['structure']) and same(pc['law'],original['law_binding'])
+                and same(pc['binding'],s['binding']) and same(pc['split'],s['split'])
+                and same(pc['price_profile'],dict(s['profile'],lowering_id=imp['lowering_id']))
+                and pc['implementation'].get('adapter')=='PR_CANDIDATE_PRICE_CONTEXT_V1'
+                and imp.get('scalar')=='HAMILTONIAN_CONSTANT_PLUS_SAVED_sR_ONCE_AT_TOTAL_T'
+                and imp.get('fragment_order')=='SAVED_SNAPSHOT_ORDER_ONE_BODY_SEPARATE_HEAD'
+                and imp.get('sampler')=='ORIGINAL_NORMAL_PCG64_NUMPY_CHOICE','ADAPTIVE_PROBE_TEMPLATE_CONTEXT_DIFFERS')
+        anchors,holdouts=probe.coordinates(template)
+        anchors=[list(x)for x in anchors];holdouts=[list(x)for x in holdouts]
+        require(anchors==plan['anchors'] and holdouts==plan['holdouts'],'ADAPTIVE_PROBE_DESIGN_DIFFERS')
+        times=list(probe.piece_times(pc['physical_candidate'],pc['structure']['signed_weights']))
+        require(all(list(probe.piece_times(cfg['rounds'][m]['physical_candidate'],cfg['rounds'][m]['structure']['signed_weights']))==times for m in covered),
+                'ADAPTIVE_PROBE_COMPILED_PIECE_TIMES_DIFFER')
+        domain['compiled_piece_times_hex']=times
+        observations=package['observations'];points=[v['point']for v in observations]
+        require(len(points)>len(anchors) and points==anchors+holdouts[:len(points)-len(anchors)],'ADAPTIVE_PROBE_ORDER_DIFFERS')
+        validator=df_validator(self.root)
+        source_reader=(lambda c,p:self.reader.blob(c,p))if hasattr(self.reader,'blob')else lambda c,p:subprocess.check_output(['git','show',c+':'+p],cwd=self.root)
+        seed_owners={};known=[];history=[];models=None;prices=None
+        for index,observation in enumerate(observations):
+            point=observation['point'];role='CALIBRATION' if index<len(anchors) else 'HOLDOUT'
+            inputs=self.read(observation['inputs_source']);mean=self.read(observation['means_source']);[cell]=inputs['cells']
+            require(inputs['same_step_probe_plan']==plan and inputs['probe_point']==point and observation['role']==cell['role']==role
+                    and mean['point']==point and mean['rows']==observation['rows'],'ADAPTIVE_PROBE_RECEIPT_SCOPE_DIFFERS')
+            actual=cell['request'];context=actual['physical_context'];candidate=context['physical_candidate']
+            expected=probe.bind_probe(template,*point,candidate_api=candidates)
+            if actual.get('price_probe'):
+                require(actual==expected,'ADAPTIVE_SYNTHETIC_PROBE_REQUEST_DIFFERS')
+            else:
+                row=cfg['rounds'][actual['m']]
+                require(actual['m'] in covered and candidate==row['physical_candidate']==expected['physical_context']['physical_candidate']
+                        and same(context['structure'],row['structure']) and same(context['law'],row['law_binding'])
+                        and all(same(context[k],pc[k])for k in ('binding','split','price_profile','input_source','execution_source','implementation','expected_scalar')),
+                        'ADAPTIVE_REAL_PROBE_REQUEST_DIFFERS')
+            require({r['axis']for r in mean['rows']}==set(AXES) and len(mean['rows'])==2,'ADAPTIVE_PROBE_AXES_INCOMPLETE')
+            for row in mean['rows']:
+                checked=[validator(cell,p['index'],row['axis'],p,reader=self.reader.read,source_reader=source_reader)for p in row['paths']]
+                require(row['physical_id']==candidate['id'] and (row['q'],row['R'])==tuple(point)
+                        and sorted(p['index']for p in row['paths'])==cell['indices']
+                        and len(checked)==row['n_paths']==(4 if role=='CALIBRATION' else 2)
+                        and frac(row['mean_C'])==sum(frac(p['C'])for p in checked)/len(checked),'ADAPTIVE_PROBE_MEAN_DIFFERS')
+                for path in checked:
+                    for seed in path['seeds']:
+                        owner=candidate['id'],path['index']
+                        require(seed_owners.setdefault(seed,owner)==owner,'ADAPTIVE_PROBE_SEED_OVERLAP')
+            if role=='HOLDOUT':
+                models=probe.fit_models(plan,known);frozen=self.read(observation['model_source']);prices=self.read(observation['price_source'])
+                require(frozen['status']=='FROZEN_2_AXIS_MODELS' and frozen['holdout_not_opened'] is True
+                        and frozen['models']==models,'ADAPTIVE_FROZEN_MODEL_DIFFERS')
+                comparison=probe.compare(models,observation);history.append(comparison)
+                require(comparison['within']==(index==len(observations)-1),'ADAPTIVE_PROBE_STOP_RULE_DIFFERS')
+                if comparison['within']:break
+            known.append(observation)
+        check=self.read(package['holdout_source'])
+        require(history and check==dict(history=history,final=history[-1]) and history[-1]['within'] is True
+                and package['model_source']==observations[-1]['model_source']
+                and package['price_source']==observations[-1]['price_source'],'ADAPTIVE_INDEPENDENT_VALIDATION_DIFFERS')
+        require({(r['m'],r['axis'])for r in prices['rows']}=={(m,a)for m in covered for a in AXES},'ADAPTIVE_PRICE_AXIS_COVERAGE_DIFFERS')
+        for r in prices['rows']:
+            target=cfg['rounds'][r['m']]
+            require(r['configuration_id']==cfg['id'] and r['physical_id']==target['physical_candidate']['id']
+                    and frac(r['C_ref'])==probe.predict(models,target['q_PF'],target['R_outer'],r['axis'])>0,'ADAPTIVE_PRICE_PREDICTION_DIFFERS')
+        q=[o['point'][0]for o in known];R=[o['point'][1]for o in known]
+        return self._save(dict(domain=domain,mode='FULL_AFFINE_QR',model={'models':models},
+            wrapper_times=[cfg['rounds'][m]['T']for m in covered],calibration_domain=dict(q=[min(q),max(q)],R=[min(R),max(R)]),
+            calibration_R=sorted(set(R)),provenance={k:deepcopy(package[k])for k in ('inputs_source','model_source','price_source','holdout_source')},
+            direct_prices=[],request_id=digest(dict(family=domain['family'],step=domain['actual_step'],probes=points)),
+            qualification='COMMON_ADAPTIVE_INDEPENDENT_VALIDATED_FINITE_COHORT_NOT_EXPECTATION'))
 
     def ingest_pauli(self, package):
         cfg = self.configuration(package); spec = cfg['spec']; prefix = spec['L_D']
@@ -502,6 +586,10 @@ class StepPriceRegistry:
                 and same(e['domain']['piece_pattern'],p['piece_pattern'])
                 and same(e['domain']['event_recipe'],p['event_recipe'])
                 and (self.exploratory or e.get('qualification') != 'EXPLORATORY_CALIBRATION_ONLY')]
+            if any('compiled_piece_times_hex' in e['domain'] for e in matching):
+                from .rpe_h4_price_probe import piece_times
+                times=list(piece_times(round_row['physical_candidate'],round_row['structure']['signed_weights']))
+                matching=[e for e in matching if e['domain'].get('compiled_piece_times_hex',times)==times]
             source_bound = [e for e in matching if any(same(t, p['T']) for t in e['wrapper_times'])]
             estimate_terminal = (self.exploratory and family['method'] == 'PR_DF'
                                  and not source_bound)

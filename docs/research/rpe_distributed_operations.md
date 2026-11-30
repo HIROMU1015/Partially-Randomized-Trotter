@@ -599,7 +599,9 @@ Q3のMSE上界が閾値以下の配分を合格とし、以下の条件でショ
 - 固定providerで適応κを実行する新規計画は、`seed_scope` が作る幅とκ=1,2,4の完全なfamilyを持つ。実行許可済みの通常固定provider全体startup照合時に `--export-adaptive-plan` を選び、元のPLANを変更せず同じ物理mapperの厳密なλを含む `ADAPTIVE_PLAN.json` を作る。通常Startでその固定PLANと対応する更新済みadapterを選ぶ。`scope.adaptive_kappa: true` は同じstepの共通価格較正も選択する。`scope.adaptive_kappa_planning: true` の単独指定は提案の記録だけに留める。
 - 追加κは同じ分割・公式・要求幅・Kの所有区分で、固定mapperが元のseedを再現できる場合だけ生成する。`ADAPTIVE_CASES.json` は通常Resumeで再利用する候補状態であり、実際の仕事の所有は既存queueが管理する。保存済み物理scheduleと信号を使い、追加信号のbatchを決定的に再現する。同じ物理scheduleは別の論理κとして記録してQ3を重複させない。旧RUNの未確定κが同じfamilyにある場合、seed IDが異なっても適応範囲の重複を認識する。旧固定価格screenは新規候補へ拡大しない。追加候補・alias・frontierは独立PBSの結果集約でも保持する。
 - 新しい準備adapterには既存の `scripts/run_rpe_hchain_preparation.py` に加え `src/trottertracks/rpe_hchain_mapper.py` と `src/trottertracks/rpe_hchain_adaptive_price.py` の対応する固定SHAを含める。通常Startと準備workerの照合は一致した実装だけを受理する。固定科学providerのPython importは置き換えない。
-- 歴史的H4価格providerでは `scope.adaptive_price_validation: true` で共通のq上限と小さい独立検証点の優先を既存の一代表点検証に適用できる。従来の固定モデルや厳密性は変えない。任意の同実刻みの合成較正点を扱う機能はまだ歴史的providerにないため、完全な段階的再較正を選択するには、実H4の固定科学providerを共通入口へ接続する必要がある。H4専用の新しい中央制御やworkerを開発する必要はない。
+- 歴史的H4のPR-DFでも `scope.adaptive_price_calibration: true` を選択できる。実RPEラウンドの物理回路を元に、固定providerの同じ分子・分割・公式・有限K・loweringで、較正専用のq/Rを指定する。実候補のm、κ、信号、Q3入力は変更しない。既存のDF_CALIBRATION、DF_HOLDOUTの準備queueと有限経路workerを利用する。PR-DFの既存価格モデルの適用範囲（S2、K=2）を拡張しない。
+- H4の歴史的providerでは実装のbinary64 `T*w/q` が完全に一致する較正点だけを使用する。予定qを厳密に実現できない場合は、q≤32の中で近い実現可能なqを選ぶ。独立検証は従来の4較正経路・2独立検証経路を各点で維持し、共通の精度基準で判定する。失敗点を較正に追加して次の点に進み、最後まで合格できなければ価格未確定とする。物理回路の一致が確認された保存価格は再利用する。
+- 歴史的H4のFull PF/B0IおよびPR-Pauliには、今回のPR-DF較正専用回路adapterを適用しない。従来の一代表点検証では `scope.adaptive_price_validation: true` で共通のq上限と小さい独立検証点の優先を選択できる。従来の固定価格モデルや厳密性は変更しない。
 - これらの選択は次回の探索用であり、既存の固定RUNや予約を変更せず、実科学計算を開始するものではない。人工入力テストと実科学計算による有効性の確認を区別する。
 
 ### 概算順位のための不足価格と待機の扱い

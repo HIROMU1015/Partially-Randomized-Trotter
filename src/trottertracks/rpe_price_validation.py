@@ -89,6 +89,10 @@ def describe_steps(registry,configuration,quote):
     result=[]
     for e in registry.state['entries']:
         if e['mode']=='DIRECT_FINITE_COHORT':continue
+        if e.get('qualification')=='COMMON_ADAPTIVE_INDEPENDENT_VALIDATED_FINITE_COHORT_NOT_EXPECTATION':
+            # The adaptive campaign already retains its independent probe.
+            # Do not schedule the optional historical one-representative test.
+            continue
         used={(r['m'],r['axis']):r['unit_price_RZ'] for r in quote['rows']
               if r.get('registered_rule')=='ACTUAL_STEP:'+e['id'] and r.get('classification')=='MODEL_REFERENCE'}
         if not used:continue

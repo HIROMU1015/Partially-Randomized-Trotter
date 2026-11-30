@@ -2292,6 +2292,22 @@ class DistributedPreparationBridge:
             # the sparse attempt checkout, even for audit-only commands.
             original_documents.extend(_DF_SPLIT_PRICE_IMPORTS)
             original_documents.extend(_DF_PRICE_BACKEND)
+            if stage in ('DF_CALIBRATION','DF_HOLDOUT') and '--input' in command:
+                request_file=Path(command[command.index('--input')+1]).resolve()
+                frozen=read(request_file)
+                if 'same_step_probe_plan' in frozen:
+                    # An independent probe is a new immutable leaf. Its
+                    # source and frozen model may postdate the shared bundle.
+                    input_commit=command[command.index('--inputs-commit')+1]
+                    files=[(input_commit,request_file)]
+                    if stage=='DF_HOLDOUT':
+                        model_commit=command[command.index('--model-commit')+1]
+                        files.extend((model_commit,request_file.parent/name) for name in ('FROZEN_MODELS.json','AXIS_PRICES.json'))
+                    for commit,path in files:
+                        locator=dict(commit=commit,path=path.relative_to(root).as_posix())
+                        raw=subprocess.check_output(['git','show',commit+':'+locator['path']],cwd=root)
+                        if raw!=path.read_bytes():raise ValueError('Fixed H4 price probe input differs from its publication')
+                        original_documents.append(locator)
         if pf_terminal_signal:
             original_documents.extend(_PF_SIGNAL_KERNEL_INPUTS)
             frozen = read(Path(command[command.index('--request')+1]))

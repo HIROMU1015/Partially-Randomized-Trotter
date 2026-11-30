@@ -477,6 +477,86 @@ def prepare(config_source,output,source,cohort,price_quote=None,tail_descriptor=
         model_qualification='FINITE_COHORT_EXPLORATORY_REFERENCE_NOT_EXPECTATION'))
 
 
+def probe_api():
+    # Reuse the transport's metadata helper without shadowing the pinned
+    # historical scientific package selected by runtime().
+    import importlib,types
+    package='_rpe_shared_price_probe'
+    if package not in sys.modules:
+        module=types.ModuleType(package);module.__path__=[str(ROOT/'src/trottertracks')];sys.modules[package]=module
+    return importlib.import_module(package+'.rpe_h4_price_probe')
+
+
+def plan_probes(configuration, source, covered, tail_descriptor=None):
+    """Passive, exact same-step design using the already admitted H4 request."""
+    fixed(source);cfg=read(configuration)
+    if not covered or any(type(m) is not int or m not in range(len(cfg['rounds'])) for m in covered):
+        raise ValueError('Actual price-group rounds required')
+    if len({dec(cfg['rounds'][m]['actual_delta_pf']) for m in covered})!=1:
+        raise ValueError('Probe design must cover one exact actual step')
+    R=runtime();resolved=scalar_metadata(cfg,tail_descriptor);tail=resolved['tail_source']
+    m=min(covered,key=lambda i:(cfg['rounds'][i]['q_PF'],i));row=cfg['rounds'][m]
+    template=R.D.from_b(cfg,m,row['physical_candidate'],
+        input_source=dict(configuration=configuration,tail=tail,scalar=dict(hamiltonian_constant=SCALAR_CONSTANT,tail=tail)),
+        execution_source=dict(commit=source,path=CALLER),expected_scalar=resolved['scalar'])
+    api=probe_api();anchors,holdouts=api.coordinates(template)
+    return dict(schema='H4_ADAPTIVE_SAME_STEP_PRICE_PLAN_V1',source=source,configuration=configuration,
+        configuration_id=cfg['id'],covered_rounds=sorted(covered),tail_descriptor=tail_descriptor,
+        actual_step=cfg['rounds'][m]['actual_delta_pf'],template_request=template,scalar=resolved['record'],
+        anchors=[list(p) for p in anchors],holdouts=[list(p) for p in holdouts])
+
+
+def prepare_probe(plan, point, output, cohort, *, parallel_axes=False, price_quote=None):
+    """Prepare one immutable independent calibration/holdout leaf.
+
+    The existing acquire/means stages own the sampler, wrapper and raw-path
+    receipt checks. Synthetic m=0 is a private file index, not an RPE round.
+    """
+    source=plan['source'];fixed(source)
+    if plan_probes(plan['configuration'],source,plan['covered_rounds'],plan['tail_descriptor'])!=plan:
+        raise ValueError('Saved same-step probe plan differs from its original provider')
+    if point in plan['anchors']:role='CALIBRATION';n=4
+    elif point in plan['holdouts']:role='HOLDOUT';n=2
+    else:raise ValueError('Probe is outside the common selected design')
+    R=runtime();request=probe_api().bind_probe(plan['template_request'],*point,candidate_api=R.D.p)
+    c=request['physical_context']['physical_candidate'];name=cohort+'_'+role
+    cfg=read(plan['configuration'])
+    actual=next((cfg['rounds'][m] for m in plan['covered_rounds']
+                 if cfg['rounds'][m]['physical_candidate']==c),None)
+    if actual is not None:
+        # If the probe is already an actual physical RPE round, retain its
+        # original request identity and ordinary exact receipt reuse path.
+        context=plan['template_request']['physical_context']
+        request=R.D.from_b(cfg,actual['m'],c,input_source=context['input_source'],
+            execution_source=context['execution_source'],expected_scalar=context['expected_scalar'])
+    seed=R.P.trial_seed_function(ROOT)
+    seeds=[[seed(c,name,i,j,k) for j in range(c['q'])
+            for k in range(len(request['physical_context']['structure']['signed_weights']))] for i in range(n)]
+    if len({v for ss in seeds for v in ss})!=sum(map(len,seeds)):raise ValueError('Probe seed collision')
+    cell=dict(m=request['m'],role=role,request=request,cohort=name,indices=list(range(n)),seeds=seeds,
+              axis_evidence={str(i):{a:dict(status='MISSING') for a in ('X','Y')} for i in range(n)})
+    reuse=[];adoption=[]
+    if actual is not None and price_quote is not None:
+        if price_quote.get('configuration_id')!=cfg['id']:raise ValueError('Foreign probe price quote')
+        adoption=adopt_saved_calibration_cohorts([cell],price_quote)
+        reuse=resolve_reuse([cell],price_quote)
+    old=read(BASE_INPUTS);folder=ROOT/output;folder.mkdir(parents=True,exist_ok=True)
+    value=dict(schema='PR_DF_CANDIDATE_PRICE_INPUTS_V1',source=source,configuration=plan['configuration'],
+        configuration_id=plan['configuration_id'],output_directory=rel(folder),covered_rounds=plan['covered_rounds'],
+        cells=[cell],model_design=dict(mode='SAME_STEP_PRICE_PROBE_ONLY'),runtime=old['runtime'],
+        saved_input_files=old['saved_input_files'],local_support=old['local_support'],reused_worker=REUSED,
+        adapter_source=ADAPTER_SOURCE,scalar=plan['scalar'],tail_descriptor=plan['tail_descriptor'],
+        same_step_probe_plan=plan,probe_point=point,parallel_axes=parallel_axes,
+        cohort_adoption=adoption,price_reuse=reuse,
+        max_new_paths=sum(any(v['status']=='MISSING' for v in row.values()) for row in cell['axis_evidence'].values()),
+        max_wrapper_compiles=sum(v['status']=='MISSING' for row in cell['axis_evidence'].values() for v in row.values()),
+        full_wrapper_statevector_validation=False,
+        numerical_action_gate='NOT_RUN_AS_IN_ORIGINAL_P2_FRESH',
+        model_qualification='FINITE_COHORT_EXPLORATORY_REFERENCE_NOT_EXPECTATION')
+    write(folder/'INPUTS.json',value)
+    return value
+
+
 def load_inputs(path,commit,source):
     fixed(source);path=Path(path).resolve();raw=blob(commit,rel(path))
     if raw!=path.read_bytes():raise ValueError('Input bytes differ from fixed input commit')
@@ -761,20 +841,34 @@ def compare(inputs,raw_commit,model_commit,source):
 
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('mode',choices=('prepare','acquire','freeze','compare-holdout'));ap.add_argument('--source',required=True)
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('mode',choices=('prepare','acquire','freeze','compare-holdout','plan-probes','prepare-probe','probe-means'));ap.add_argument('--source',required=True)
     ap.add_argument('--tail-descriptor',type=Path);ap.add_argument('--price-quote',type=Path);ap.add_argument('--configuration');ap.add_argument('--selector',default='[]');ap.add_argument('--output');ap.add_argument('--cohort');ap.add_argument('--input',type=Path);ap.add_argument('--inputs-commit');ap.add_argument('--stage',choices=('calibration','holdout'));ap.add_argument('--raw-commit');ap.add_argument('--model-commit');ap.add_argument('--covered-rounds',type=json.loads);ap.add_argument('--parallel-axes',action='store_true')
     ap.add_argument('--saved-axis-quotes',type=Path)
+    ap.add_argument('--probe-plan',type=Path);ap.add_argument('--probe-point',type=json.loads)
     ap.add_argument('--openblas-coretype', choices=('NEHALEM','HASWELL'))
     a=ap.parse_args()
     if a.openblas_coretype:
         if 'numpy' in sys.modules:
             raise ValueError('Fixed OpenBLAS core must be selected before loading NumPy')
         os.environ['OPENBLAS_CORETYPE']=a.openblas_coretype
-    if a.mode=='prepare':
+    if a.mode=='plan-probes':
+        commit,path=a.configuration.split(':',1)
+        write(ROOT/a.output,plan_probes(dict(commit=commit,path=path,selector=json.loads(a.selector)),a.source,
+            a.covered_rounds,None if a.tail_descriptor is None else json.loads(a.tail_descriptor.read_text())))
+    elif a.mode=='prepare-probe':
+        plan=json.loads(a.probe_plan.read_text())
+        if plan['source']!=a.source:raise ValueError('Probe plan SOURCE differs')
+        prepare_probe(plan,a.probe_point,a.output,a.cohort,parallel_axes=a.parallel_axes,
+                      price_quote=None if a.price_quote is None else json.loads(a.price_quote.read_text()))
+    elif a.mode=='prepare':
         commit,path=a.configuration.split(':',1);prepare(dict(commit=commit,path=path,selector=json.loads(a.selector)),a.output,a.source,a.cohort,None if a.price_quote is None else json.loads(a.price_quote.read_text()),None if a.tail_descriptor is None else json.loads(a.tail_descriptor.read_text()),a.covered_rounds, parallel_axes=a.parallel_axes,saved_axis_quotes=None if a.saved_axis_quotes is None else json.loads(a.saved_axis_quotes.read_text()))
     else:
         inputs=load_inputs(a.input,a.inputs_commit,a.source)
         if a.mode=='acquire':return 0 if acquire(inputs,a.inputs_commit,a.stage,a.source,a.model_commit)else 2
+        if a.mode=='probe-means':
+            if 'same_step_probe_plan' not in inputs:raise ValueError('Same-step probe input required')
+            write(ROOT/a.output,dict(point=inputs['probe_point'],rows=means(inputs,a.raw_commit,a.stage)))
+            return 0
         if a.mode=='freeze':freeze(inputs,a.raw_commit,a.source)
         else:compare(inputs,a.raw_commit,a.model_commit,a.source)
     return 0
