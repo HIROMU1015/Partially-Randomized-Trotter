@@ -1504,7 +1504,7 @@ class WidthDriver:
             family=W.width_family_key(p['method'],p['L_D'],p['formula'],p['delta_pf'],p.get('finite_K')or 2)
             if self.state['families'].get(family,{}).get('status')!='READY_METADATA':continue
             k=KS._frac((p['kappa'].get('value')if isinstance(p['kappa'],dict)and'value'in p['kappa']else p['kappa']))
-            if not W.kappa_allowed(self.wide_for(p['method']), k):
+            if not W.kappa_seed_allowed(self.wide_for(p['method']), k):
                 continue
             same=next((v for v in self.state['points']if v['family']==family and Fraction(v['kappa'])==k),None)
             if same is None:
@@ -1530,7 +1530,7 @@ class WidthDriver:
             method, spec = rec['method'], cfg['spec']
             kappa = KS._frac(spec['kappa']['value'])
             family = W.width_family_key(method, spec['L_D'], spec['formula'], spec['delta_pf'], spec['finite_K'])
-            if not W.kappa_allowed(self.wide_for(method), kappa) or self.state['families'].get(family, {}).get('status') != 'READY_METADATA':
+            if not W.kappa_seed_allowed(self.wide_for(method), kappa) or self.state['families'].get(family, {}).get('status') != 'READY_METADATA':
                 continue
             point = dict(family=family, method=method, L_D=spec['L_D'], kappa=str(kappa),
                          status='REGISTERED', configuration_id=cfg['id'],
@@ -1662,6 +1662,8 @@ class WidthDriver:
             best=min(costs)if costs else None
             status=('FEASIBLE'if best is not None else 'NO_FEASIBLE_FOUND'if p['status']=='EVALUATED'
                     else 'UNAVAILABLE'if p['status']in('HELD','PRUNED')else'PENDING')
+            if self.wide_for(p.get('method', self.state['families'].get(p['family'], {}).get('method'))).get('adaptive_absolute_kappa') is True:
+                status = p.get('adaptive_grid_status', 'UNAVAILABLE' if status == 'UNAVAILABLE' else 'PENDING')
             points.append(dict(family=p['family'],kappa=Fraction(p['kappa']),status=status,
                 best=best,min_lower_over_tau=p.get('min_lower_over_tau')))
         # The existing rule chooses schedules within each method. An incumbent
@@ -2345,6 +2347,12 @@ class WidthDriver:
         problem=deepcopy(self.problem)
         for method,widths in self.widths.items():
             problem['methods'][method]['requested_delta_pf_values']=[O.enc(KS._frac(w['raw'])) for w in widths]
+            if self.wide_for(method).get('adaptive_absolute_kappa') is True:
+                selected = {}
+                for p in self.state['points']:
+                    if p['method'] == method:
+                        selected.setdefault(p['family'], []).append(p['kappa'])
+                problem['methods'][method]['adaptive_kappa_selected'] = selected
         search=dict(problem['search'],**self.spec.get('search_overrides',{}))
         if search.get('exploratory_cost') is True:
             problem['search']=dict(problem['search'],exploratory_cost=True,rule=search['rule'])
@@ -3182,6 +3190,17 @@ class WidthDriver:
                     best_N_Y=None if best is None else O.split(best['vector'])[1],
                     best_MSE_upper=None if best is None else best.get('MSE_upper'),
                     promising=b.get('promising'))
+                if self.wide_for(p['method']).get('adaptive_absolute_kappa') is True:
+                    boundary = b.get('adaptive_boundary_status')
+                    waiting = boundary in ('BOUNDARY_PRICE_PENDING', 'BOUNDARY_INCUMBENT_PENDING')
+                    if best is not None and not b.get('promising') and not waiting:
+                        p['adaptive_grid_status'] = 'FEASIBLE'
+                    else:
+                        rows = [r for r in b.get('allocations', ()) if r['smallest_grid_k'] is not None]
+                        complete = rows and all(r['status'] == O.FAIL or
+                            (r['status'] == 'COST_PRUNED' and r.get('reason') == 'ADAPTIVE_UPPER_INCUMBENT_COST_LIMIT')
+                            for r in rows) and not waiting
+                        p['adaptive_grid_status'] = 'NO_FEASIBLE_FOUND' if complete else 'PENDING'
 
     def loop(self):
         previous=self.state.get('stop',{}).get('reason')

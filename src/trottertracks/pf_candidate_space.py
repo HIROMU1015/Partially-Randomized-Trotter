@@ -57,7 +57,7 @@ def _prefix(method, p, rank=10):
     return 'FULL_PF' if p == rank else 'TRUNCATED_PF'
 
 
-def configure(root, method, p, formula, delta_over_h, *, base_spec=None):
+def configure(root, method, p, formula, delta_over_h, *, base_spec=None, requested_step_cap=None):
     """Return C's canonical configuration; B0I p=rank aliases Full PF exactly.
 
     p=0 is one-body-only; p below rank retains fragments 0..p-1.
@@ -73,8 +73,10 @@ def configure(root, method, p, formula, delta_over_h, *, base_spec=None):
     if width <= 0:
         raise ValueError('PF width must be positive')
     api = C.published_api(str(root))
-    spec = api.D.full_pf_spec(base, formula=formula,
-                             delta_pf=encoded(width * exact(base['h'])), M=base['M'], rank=rank)
+    requested = width * exact(base['h'])
+    if requested_step_cap is not None:
+        requested = min(requested, exact(requested_step_cap))
+    spec = api.D.full_pf_spec(base, formula=formula, delta_pf=encoded(requested), M=base['M'], rank=rank)
     if mode == 'TRUNCATED_PF':
         spec['L_D'] = p
         spec['split'].update(L_D=p, deterministic_scope='TRUNCATED_H', original_PF_method='B0I')
@@ -138,7 +140,7 @@ def priority_evidence(root, p, formula, configuration):
     return evidence
 
 
-def candidates(root, formulas=None, widths=None, p_values=None, *, base_spec=None):
+def candidates(root, formulas=None, widths=None, p_values=None, *, base_spec=None, requested_step_cap=None):
     """Declare metadata candidates, not a request to evaluate their Cartesian grid.
 
     Defaults represent all p0..9 plus the p10 Full-PF alias, using the original
@@ -168,7 +170,7 @@ def candidates(root, formulas=None, widths=None, p_values=None, *, base_spec=Non
                 if width in seen:
                     continue
                 seen.add(width)
-                cfg = configure(root, method, p, formula, width, base_spec=locator)
+                cfg = configure(root, method, p, formula, width, base_spec=locator, requested_step_cap=requested_step_cap)
                 out.append(dict(method=method, p=p, formula=formula, delta_over_h=encoded(width),
                     configuration=deepcopy(cfg), configuration_id=cfg['id'],
                     configuration_source=dict(base=deepcopy(locator),

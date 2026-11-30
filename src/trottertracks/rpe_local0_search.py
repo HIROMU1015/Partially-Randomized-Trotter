@@ -147,7 +147,8 @@ def resolve(config, request):
     keys(request, {'scope', 'instruction', 'action', 'release', 'run_id'}, 'request')
     scope = deepcopy(request.get('scope') or {})
     keys(scope, {'system', 'methods', 'per_method', 'shots', 'stop', 'preparation_budgets', 'scaled_shots',
-                 'pbs_walltime_overrides', 'execution_hosts', 'exploration_order', 'pbs_reservations'}, 'scope')
+                 'pbs_walltime_overrides', 'execution_hosts', 'exploration_order', 'pbs_reservations',
+                 'optimization_rule'}, 'scope')
     problem = load(config['problem']); spec = load(config['round'])
     if config.get('release_worker_policy'):
         from .rpe_release_registry import common_worker_policy
@@ -372,6 +373,42 @@ def resolve(config, request):
             observed['kappa'] = (dict(mode=mode, values=discrete) if discrete is not None else
                                  dict(mode=mode, min=str(a), max=str(b)))
         canonical['per_method'][method] = observed
+    if 'optimization_rule' in scope:
+        if (scope['optimization_rule'] != 'ADAPTIVE_BOUNDARIES_V1'
+                or problem.get('problem', {}).get('system') != 'H4' or config.get('entry') != 'schedule'
+                or config.get('absolute_kappa_schedule') is not True
+                or set(methods) - {'FULL_PF', 'TRUNCATED_PF', 'PR_DF'}):
+            raise RequestError('scope.optimization_rule', 'Adaptive boundaries require the fixed H4 schedule entry')
+        required_widths = [str(n) for n in range(1, 21)]
+        if any(canonical['per_method'].get(m, {}).get('delta_over_h_values') != required_widths for m in methods):
+            raise RequestError('scope.optimization_rule', 'Specify the integer width ratios 1 through 20 for every method')
+        for method in methods:
+            if problem['methods'][method]['family'] == 'PF':
+                spec['method_overrides'][method]['requested_step_cap'] = '2'
+            else:
+                widths = spec['search_overrides']['requested_widths'][method]
+                for i, raw in enumerate(widths):
+                    value = min(Fraction(raw['numerator'], raw['denominator']), 2)
+                    widths[i] = dict(numerator=value.numerator, denominator=value.denominator)
+        if 'PR_DF' in methods:
+            pr = canonical['per_method']['PR_DF']
+            if 'kappa' in pr:
+                raise RequestError('PR_DF.kappa', 'Adaptive boundaries choose kappa from 1, 2 and 4')
+            wide = spec.setdefault('search_overrides', {}).setdefault('schedule_wide_by_method', {})
+            policy = dict(wide.get('PR_DF', spec['search_overrides'].get('schedule_wide', {})))
+            for field in ('kappa_values', 'kappa_bounds'):
+                policy.pop(field, None)
+            wide['PR_DF'] = dict(policy, adaptive_absolute_kappa=True)
+            override = spec['method_overrides']['PR_DF']
+            for field in ('absolute_kappa_values', 'absolute_kappa_bounds'):
+                override.pop(field, None)
+                problem['methods']['PR_DF'].pop(field, None)
+        requested_shots = deepcopy(scope.get('scaled_shots', {}))
+        if requested_shots.get('grid', dict(min_k=-12, max_k=16, divisor=4)) != dict(min_k=-12, max_k=16, divisor=4):
+            raise RequestError('scope.scaled_shots', 'Adaptive boundaries start with the grid -12 through 16 at divisor 4')
+        requested_shots['adaptive_boundaries'] = True
+        scope['scaled_shots'] = requested_shots
+        canonical['optimization_rule'] = scope['optimization_rule']
     if 'exploration_order' in scope:
         if scope['exploration_order'] != 'coarse_then_intermediate' or config.get('entry') != 'schedule':
             raise RequestError('scope.exploration_order', 'use coarse_then_intermediate with the schedule entry')

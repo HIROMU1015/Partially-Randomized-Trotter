@@ -1113,6 +1113,15 @@ U22の共通版統合では、native workerのみとrelay併用の照合を同�
 - U14。workerが実行とローカル回収を完了して `COMPLETED_PENDING_TRANSFER` を報告した行は、通常の新規計算枠の上限計算から除く。元attemptの所有、結果回収、ストレージ予約、および明示したホスト受付上限・固定全体上限は維持する。
 - U23（相互所有照合）。既存H-chainの通常Resumeは固定roundの過去run一覧にない同一evaluation identityの後続runも確認する。方式が重なり、終了記録が未確定の後続runは通常の§10.5保留理由に含める。run identity・固定予算・保存roundは変更しない。
 
+### H4の選択式探索規則（ADAPTIVE_BOUNDARIES_V1）
+
+新規H4 PLANで `scope.optimization_rule="ADAPTIVE_BOUNDARIES_V1"` を明示する場合のみ適用する。既存RUNのResumeは固定の探索規則に従う。方式、分割位置、積公式、MSE閾値、総RZの算定条件、hの固定数値表現、比較時刻を引き継ぐ。
+
+- Full PF・B0I・PR-DFの要求幅比は1〜20。要求幅は厳密値2以下とし、固定hのbinary64表現で20hが2を僅かに超える場合だけ上端を2に丸めず, 厳密に2へ制限する。分割数と実刻みは既存のceil mapperを使う。
+- PR-DFは同一分割・公式・要求幅ごとに絶対κ=1、2、4から始める。各κの合格配分の最小費用を比較し、上端が最良なら上端を2倍、内側なら隣接区間を0.1刻みまで絞る。下限は1とし、未選択κの計算結果は選択されたときだけ再利用する。未解決・未選択の範囲を区別する。
+- ショット倍率は初期k=-12〜16、倍率2^(k/4)。下端が合格かつ最良なら、重複整数配分を飛ばして下へ拡張する。初回の不合格・改善不能・全軸1で終了。全点不合格の場合は同一方式・比較時刻・価格規則の合格済み暫定値を下回る次の配分だけ上へ拡張し、初回合格で終了する。価格不明・MSE未確定は完了扱いしない。
+- H4の資源調整済みPF compile adapterについては、実行側の既存メモリ見積もりと一致する条件でホスト配置を判定する。別のadapterや分子へこの見積もりを無条件に適用しない。
+
 ### 保存済みH-chain探索結果のHTML表示
 
 `scripts/build_rpe_hchain_search_map.py` は H-chain の保存済み探索範囲と構成別結果を、単独で開けるHTMLにまとめる。元runの `APPLIED_SCOPE.json` と `PROBLEM.json` に対応する `ROUND_RESULT.json` を指定する。PBS分割探索では統合済みの `ROUND_RESULT.json` を使う。

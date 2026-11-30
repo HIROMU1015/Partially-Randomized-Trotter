@@ -2776,11 +2776,18 @@ class DistributedExecutor(ConcurrentExecutor):
         return self._fits_host_preparation_forecast(host, row, live=True)
 
     def _fits_host_preparation_forecast(self, host, row, *, live=False):
+        from .rpe_q3_resources import fixed_pf_compile_memory_floor
         report = self.hosts.get(host, {}).get('resource_report') or {}
         forecast = self._preparation_forecast(host, row)
+        floor = fixed_pf_compile_memory_floor(row['request'])
+        if floor is not None:
+            forecast = dict(forecast or {}, memory_bytes=max(floor, (forecast or {}).get('memory_bytes', 0)))
         if not forecast:return True
         resources = report.get('resources') or {}
         pool = (report.get('pbs') or {}).get('resource_pool') or {}
+        if floor is not None and live and not pool and not any(type(resources.get(key)) is int
+                for key in ('remaining_group_memory_bytes', 'machine_mem_available_bytes')):
+            return False
         memory = pool.get('memory_bytes', resources.get('allowed_memory_bytes'))
         if type(memory) is int and forecast.get('memory_bytes', 0) > memory:
             return False

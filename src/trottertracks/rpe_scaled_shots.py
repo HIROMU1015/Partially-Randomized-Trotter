@@ -15,8 +15,10 @@ DEFAULT = dict(M=[11, 12, 13], grid=dict(min_k=-12, max_k=16, divisor=4), compar
 
 def settings(value=None):
     supplied = {} if value is None else value
-    if not isinstance(supplied, dict) or set(supplied) - set(DEFAULT):
-        raise ValueError('Expected M, grid and/or compare_paper')
+    if not isinstance(supplied, dict) or set(supplied) - (set(DEFAULT) | {'adaptive_boundaries'}):
+        raise ValueError('Expected M, grid, compare_paper and/or adaptive_boundaries')
+    if type(supplied.get('adaptive_boundaries', False)) is not bool:
+        raise ValueError('adaptive_boundaries must be a boolean')
     result = dict(DEFAULT, **supplied)
     horizon, grid = result['M'], result['grid']
     if (not isinstance(horizon, list) or not horizon
@@ -28,7 +30,10 @@ def settings(value=None):
         raise ValueError('grid requires integer min_k <= max_k and positive divisor')
     if type(result['compare_paper']) is not bool:
         raise ValueError('compare_paper must be a boolean')
-    return dict(M=sorted(set(horizon)), grid=dict(grid), compare_paper=result['compare_paper'])
+    normalized = dict(M=sorted(set(horizon)), grid=dict(grid), compare_paper=result['compare_paper'])
+    if supplied.get('adaptive_boundaries'):
+        normalized['adaptive_boundaries'] = True
+    return normalized
 
 
 def base_shots(M):
@@ -193,6 +198,28 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     native_parents = set()
     series_dirty = True
 
+    adaptive = policy.get('adaptive_boundaries') is True
+
+    def add_allocation(group, vector, aliases):
+        c = group['candidate']
+        cid, M = c['configuration_id'], c['M']
+        grid = [a['k'] for a in aliases if a['kind'] == 'GRID']
+        nx, ny = O.split(vector)
+        prices = group['prices']
+        row = dict(configuration_id=cid, candidate=c['name'], method=name, M=M, vector=vector, N_X=nx, N_Y=ny,
+                   origin=dict(kind=RULE, M=M, aliases=aliases), aliases=aliases, smallest_grid_k=min(grid) if grid else None,
+                   cost=O.cost(vector, prices) if prices is not None else None,
+                   status='PENDING' if group['ready'] else 'INPUT_WAITING')
+        saved = known.get((cid, vector))
+        if saved is not None and (prices is not None or exploratory):
+            absorb(c, row, saved)
+        elif (cid, vector) in held_keys:
+            row.update(status='TECHNICAL_HOLD', reason='INHERITED_Q3_HOLD')
+        group['rows'].append(row)
+        if group['ready'] and (cid, vector) not in held_keys:
+            registered[cid, vector] = (c, row)
+        return row
+
     def register(c):
         nonlocal series_dirty
         series_dirty = True
@@ -229,22 +256,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         except (DecimalException, OverflowError, ValueError) as error:
             group['paper_comparison_pending'] = type(error).__name__
             menu = allocation_menu(M, policy)
+        group.update(prices=prices if known_prices else None, ready=ready)
         for vector, aliases in menu.items():
-            grid = [a['k'] for a in aliases if a['kind'] == 'GRID']
-            nx, ny = O.split(vector)
-            row = dict(configuration_id=cid, candidate=c['name'], method=name, M=M, vector=vector, N_X=nx, N_Y=ny,
-                       origin=dict(kind=RULE, M=M, aliases=aliases),
-                       aliases=aliases, smallest_grid_k=min(grid) if grid else None,
-                       cost=O.cost(vector, prices) if known_prices else None,
-                       status='PENDING' if ready else 'INPUT_WAITING')
-            saved = known.get((cid, vector))
-            if saved is not None and (known_prices or exploratory):
-                absorb(c, row, saved)
-            elif (cid, vector) in held_keys:
-                row.update(status='TECHNICAL_HOLD', reason='INHERITED_Q3_HOLD')
-            group['rows'].append(row)
-            if ready and (cid, vector) not in held_keys:
-                registered[cid, vector] = (c, row)
+            add_allocation(group, vector, aliases)
 
     def best_for(group, grid):
         return min((row for row in group['rows'] if row['status'] == O.PASS and row['cost'] is not None and
@@ -258,6 +272,83 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 row['cost'] is None, row['cost'] if row['cost'] is not None else sum(row['vector']),
                 row['M'], row['configuration_id'])
 
+    boundary_incumbents = {}
+
+    def price_comparison_key(group):
+        candidate = group['candidate']
+        return candidate['M'], (candidate.get('price_quote') or {}).get('policy')
+
+    def refresh_boundary_incumbents():
+        updated = {}
+        for group in groups.values():
+            best = best_for(group, True)
+            if best is None:
+                continue
+            key = price_comparison_key(group)
+            updated[key] = min(best['cost'], updated.get(key, best['cost']))
+        if updated != boundary_incumbents:
+            for group in groups.values():
+                key = price_comparison_key(group)
+                if updated.get(key) != boundary_incumbents.get(key):
+                    group.pop('pending_cache', None)
+            boundary_incumbents.clear()
+            boundary_incumbents.update(updated)
+
+    def extend_boundary(group):
+        """Add at most one unknown vector after resolving the current boundary."""
+        c = group['candidate']
+        grid = sorted((r for r in group['rows'] if r['smallest_grid_k'] is not None),
+                      key=lambda r: r['smallest_grid_k'])
+        if not grid or not group['ready']:
+            return []
+        group.pop('boundary_status', None)
+        first, last = grid[0], grid[-1]
+        passed = [row for row in grid if row['status'] == O.PASS]
+        direction = group.get('boundary_direction')
+        if passed and passed[0] is first and direction != 1:
+            boundary, direction = first, -1
+        elif not passed and all(row['status'] == O.FAIL for row in grid) and direction != -1:
+            boundary, direction = last, 1
+        else:
+            return []
+        if group['prices'] is None:
+            group['boundary_status'] = 'BOUNDARY_PRICE_PENDING'
+            return []
+        if direction == -1 and min(boundary['vector']) == max(boundary['vector']) == 1:
+            group['boundary_status'] = 'ALL_AXES_ONE_SHOT'
+            return []
+        # An upper step compares only to a feasible, priced allocation of
+        # this method at the same horizon and under the same price policy.
+        incumbent = boundary_incumbents.get(price_comparison_key(group))
+        if direction == 1 and incumbent is None:
+            group['boundary_status'] = 'BOUNDARY_INCUMBENT_PENDING'
+            return []
+        if direction == -1 and incumbent is not None and sum(group['prices']) >= incumbent:
+            group['boundary_status'] = 'LOWER_COST_FLOOR'
+            return []
+        bases = base_shots(c['M'])
+        divisor = policy['grid']['divisor']
+        vectors = {r['vector'] for r in grid}
+        k = boundary['smallest_grid_k'] + direction
+        while True:
+            counts = [dyadic_count(b, k, divisor) for b in bases]
+            vector = tuple(n for n in counts for _ in O.AXES)
+            if vector not in vectors:
+                break
+            k += direction
+        cost = O.cost(vector, group['prices'])
+        if direction == 1 and cost >= incumbent or direction == -1 and cost >= boundary['cost']:
+            group['boundary_status'] = 'BOUNDARY_COST_LIMIT'
+            return []
+        group['boundary_direction'] = direction
+        alias = dict(kind='GRID', k=k, divisor=divisor, value=f'2^({Fraction(k, divisor)})')
+        existing = next((r for r in group['rows'] if r['vector'] == vector), None)
+        if existing is not None:
+            existing['aliases'].append(alias)
+            existing['smallest_grid_k'] = k
+            return [existing]
+        return [add_allocation(group, vector, [alias])]
+
     def pending_allocations(group, limit=1):
         best = best_for(group, True)
         feasible_k = min((r['smallest_grid_k'] for r in group['rows']
@@ -270,6 +361,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             k = row['smallest_grid_k']
             if k is None:
                 reference.append(row)
+            elif (adaptive and k > policy['grid']['max_k'] and row['cost'] is not None
+                  and (incumbent := boundary_incumbents.get(price_comparison_key(group))) is not None
+                  and row['cost'] >= incumbent):
+                row.update(status='COST_PRUNED', reason='ADAPTIVE_UPPER_INCUMBENT_COST_LIMIT')
             elif exploratory and feasible_k is not None and k > feasible_k:
                 # A higher common multiplier cannot lower any integer shot count.
                 row.update(status='COST_PRUNED', reason='OWN_GRID_PASS_DOMINATES_INTEGER_COUNTS')
@@ -302,6 +397,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                         priorities[id(r)] = 1
             order = lambda r: (*allocation_order(r), r['smallest_grid_k'])
             return [min(grid, key=order)] if limit == 1 else sorted(grid, key=order)[:limit]
+        if adaptive:
+            while extensions := extend_boundary(group):
+                # A previous invocation may already own the exact vector.
+                if extensions[0]['status'] == 'PENDING':
+                    return extensions
         return [min(reference, key=lambda r: (*allocation_order(r), r['vector']))] if reference else []
 
     def record(c, row, answer, *, selected):
@@ -353,6 +453,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if series_dirty:
             # A pending dispatch does not change any series. Recompute a group's
             # head only after its own evidence changes or it is registered anew.
+            if adaptive:
+                refresh_boundary_incumbents()
             series = []
             for group in groups.values():
                 if 'pending_cache' not in group:
@@ -457,6 +559,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             break
 
     def summarize():
+        if adaptive:
+            refresh_boundary_incumbents()
         rows = []
         winners = []
         unresolved_rows = False
@@ -493,6 +597,13 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     verdict = 'PROVISIONAL_GRID_MINIMUM' if not blockers else 'PROVISIONAL_EVALUATED_MINIMUM'
                 elif feasible is not None:
                     verdict = 'MSE_PASS_COST_UNAVAILABLE'
+            boundary_status = group.get('boundary_status')
+            if boundary_status in ('BOUNDARY_PRICE_PENDING', 'BOUNDARY_INCUMBENT_PENDING'):
+                unresolved_rows = True
+                if best is None:
+                    verdict = 'NO_CONFIRMED_GRID_POINT'
+                else:
+                    verdict = 'PROVISIONAL_EVALUATED_MINIMUM' if exploratory else 'EVALUATED_MINIMUM'
             if c.get('unsupported_horizon'):
                 verdict = 'OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN'
             key = dict(c.get('key', {}), M=c['M'])
@@ -515,6 +626,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if exploratory:
                 row.update(mse_feasible=feasible, cost_status='PROVISIONAL' if c.get('prices') else 'UNAVAILABLE',
                            price_source=c.get('price_source'))
+            if adaptive:
+                row['adaptive_boundary_status'] = boundary_status
             if 'horizon_preparation' in c:
                 row['horizon_preparation'] = c['horizon_preparation']
             rows.append(row)
@@ -542,7 +655,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if best is None:
                 return 'NO_CONFIRMED_GRID_POINT'
             limit = best['cost']
-            can_improve = any(r['smallest_grid_k'] is not None and
+            can_improve = any(g.get('adaptive_boundary_status') in ('BOUNDARY_PRICE_PENDING', 'BOUNDARY_INCUMBENT_PENDING')
+                              for g in groups) or any(r['smallest_grid_k'] is not None and
                               (r['status'] in unresolved or exploratory and r['status'] == O.PASS and r['cost'] is None)
                               and (r['cost'] is None or r['cost'] < limit)
                               for g in groups for r in g['allocations'])

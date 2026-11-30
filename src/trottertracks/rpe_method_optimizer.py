@@ -1586,6 +1586,7 @@ def jsonable(value):
 def scope_absolute_kappa(context, problem):
     """Apply the same exact PR design domain to every candidate source."""
     if not any(v.get('absolute_kappa_bounds') is not None or v.get('absolute_kappa_values') is not None
+               or 'adaptive_kappa_selected' in v
                for v in problem['methods'].values()):
         return context
     from .rpe_kappa_schedule import _frac
@@ -1595,7 +1596,8 @@ def scope_absolute_kappa(context, problem):
         setting = problem['methods'][candidate['method']]
         bounds = setting.get('absolute_kappa_bounds')
         grid = setting.get('absolute_kappa_values')
-        if bounds is None and grid is None:
+        selected = setting.get('adaptive_kappa_selected')
+        if bounds is None and grid is None and selected is None:
             kept.append(candidate)
             continue
         meta = saved.get(candidate.get('configuration_id'), {})
@@ -1636,6 +1638,15 @@ def scope_absolute_kappa(context, problem):
         kappa = _frac(value)
         inside_bounds = bounds is None or _frac(bounds[0]) <= kappa <= _frac(bounds[1])
         inside_grid = grid is None or kappa in {_frac(v) for v in grid}
+        if selected is not None:
+            from .rpe_schedule_search import width_family_key
+            finite_K = generated.get('finite_K', meta.get('finite_K')) or 2
+            family = None if ld is None or formula is None or width is None else width_family_key(
+                candidate['method'], ld, formula, width, finite_K)
+            if kappa not in {_frac(v) for v in selected.get(family, ())}:
+                excluded.append(dict(configuration_id=candidate['configuration_id'], kappa=str(kappa),
+                                     reason='ADAPTIVE_KAPPA_NOT_SELECTED'))
+                continue
         if inside_bounds and inside_grid:
             candidate['kappa_value'] = str(kappa)
             kept.append(candidate)
