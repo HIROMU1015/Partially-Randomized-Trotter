@@ -119,6 +119,15 @@ def describe_candidate(root, candidate, reader):
         if axis_name not in ('X', 'Y'):
             raise ValueError('PF_MODEL_AXIS_MISSING')
         raw_model = reader.read(ref)
+        group_id=(row.get('price_evidence') or {}).get('group_id')
+        if group_id is not None and 'groups' in raw_model:
+            matches=[g for g in raw_model['groups'] if g['group']['group_id']==group_id]
+            if (len(matches)!=1 or not matches[0].get('models') or
+                    not matches[0].get('history') or not matches[0]['history'][-1]['within']):
+                raise ValueError('PF_ADAPTIVE_INDEPENDENT_VALIDATION_MISSING')
+            # The adaptive model already used its own independent probe.
+            # It is not an unvalidated historical model needing another job.
+            continue
         axis_model = _axis_model(raw_model, axis_name)
         domain = axis_model.get('domain') or {}
         if domain.get('axis', axis_name) != axis_name or domain.get('route', candidate['method']) != candidate['method']:

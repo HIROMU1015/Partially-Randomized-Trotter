@@ -169,6 +169,40 @@ def use_exploratory_plan(*, recover_partial=False):
     evidence.make_plan = plan
 
 
+def fixed_metadata_write(path,value):
+    if path.exists():
+        if load(path)!=value:raise ValueError('Fixed PF probe metadata changed on resume: '+str(path))
+    else:write(path,value)
+
+
+def publish_fixed_metadata(path,message):
+    publish([path],message)
+    relative=str(path.relative_to(ROOT))
+    # A harmless metadata replay should keep the original file publication,
+    # regardless of intervening signal or audit commits in this workspace.
+    commit=subprocess.check_output(['git','log','-1','--format=%H','--',relative],cwd=ROOT,text=True).strip()
+    if subprocess.check_output(['git','show',commit+':'+relative],cwd=ROOT)!=path.read_bytes():
+        raise ValueError('Fixed PF metadata publication differs: '+relative)
+    return commit
+
+
+def adaptive_pf_api():
+    # Preserve the fixed provider's scientific package and import only the
+    # common controller metadata implementation from the transport source.
+    import importlib, types
+    name='_rpe_pf_adaptive_transport'
+    if name not in sys.modules:
+        package=types.ModuleType(name)
+        package.__path__=[str(Path(__file__).resolve().parents[1]/'src/trottertracks')]
+        sys.modules[name]=package
+    return importlib.import_module(name+'.rpe_h4_pf_price_probe')
+
+
+def use_adaptive_pf_plan():
+    from trottertracks import pf_evidence_preparation as E
+    E.make_plan=lambda root,cfg,source,**unused:adaptive_pf_api().base_plan(root,cfg,source,E)
+
+
 def load_provider(root):
     root=Path(root).resolve()
     sys.path[:0]=[str(root/'scripts'),str(root/'src')]
@@ -324,6 +358,36 @@ print(json.dumps({'id':b['id'],'total_configuration':{'id':b['total_configuratio
 def run(provider,request):
     value=request['value'];out=ROOT/request['relative_output'];phase=request['phase']
     source=request['source']
+    if phase=='probe-plan':
+        from trottertracks import pf_evidence_preparation as E, baseline_signal_pipeline as C
+        plan=adaptive_pf_api().build_probe(ROOT,value,request['group'],request['q'],source,evidence=E,baseline=C,
+            selected_axes=getattr(provider,'SELECTED_AXIS_COMPILE',False))
+        out.mkdir(parents=True,exist_ok=True)
+        fixed_metadata_write(out/'CONFIGURATION.json',plan['configuration']);fixed_metadata_write(out/'PLAN.json',plan)
+        return plan
+    if phase=='probe-freeze':
+        # Freeze the fit before the independent compiler is queued.
+        api=adaptive_pf_api();group=request['group'];observations=request['observations']
+        models=api.fit(value,group,observations)
+        path=out/('FROZEN_Q%d.json'%request['q']);fixed_metadata_write(path,dict(group=group,observations=observations,models=models,holdout_q=request['q']))
+        commit=publish_fixed_metadata(path,'Freeze same-step PF model before independent compile')
+        return dict(models=models,source=dict(commit=commit,path=str(path.relative_to(ROOT))))
+    if phase=='probe-table':
+        api=adaptive_pf_api();results=request['results'];model_path=out/'ADAPTIVE_MODELS.json'
+        from trottertracks import pf_evidence_preparation as E
+        for item in results:
+            api.verify_result(value,item)
+            known=item['observations'][:len(item['group']['anchors'])]
+            for row,obs in zip(item['history'],item['observations'][len(known):],strict=True):
+                expected=dict(group=item['group'],observations=known,models=api.fit(value,item['group'],known),holdout_q=obs['q'])
+                if E.read(ROOT,row['model_source'])!=expected:raise ValueError('PF fixed pre-holdout model differs')
+                known.append(obs)
+        fixed_metadata_write(model_path,dict(configuration_id=value['configuration']['id'],groups=results,qualified_for_candidate=False,long_q_error_bound=None))
+        model_commit=publish_fixed_metadata(model_path,'Preserve common PF validated same-step model history')
+        table=api.table(value,results,dict(commit=model_commit,path=str(model_path.relative_to(ROOT))))
+        path=out/'ADAPTIVE_AXIS_PRICES.json';fixed_metadata_write(path,table)
+        commit=publish_fixed_metadata(path,'Publish common PF conditional prices for original RPE configuration')
+        return dict(status='PRICES_READY' if table['coverage']=='COMPLETE' else 'PARTIAL_PRICES',prices=dict(commit=commit,path=str(path.relative_to(ROOT))))
     if phase=='preflight':
         provider.source_gate()
         bind_preflight_snapshot()
@@ -421,7 +485,9 @@ def main():
         p.error('--input and --output are required')
     request=load(a.input)
     if a.plan_signal_index is not None:
-        if request.get('exploratory_cost') is True:
+        if request.get('adaptive_price_calibration') is True:
+            use_adaptive_pf_plan()
+        elif request.get('exploratory_cost') is True:
             use_exploratory_plan(recover_partial=request.get('partial_price_recovery') is True)
         if a.saved_price_index is not None:
             saved_price_helpers()['use_saved_prices'](a.saved_price_index)
@@ -429,6 +495,8 @@ def main():
         sys.argv=[str(a.provider_root/'scripts/prepare_pf_candidate.py'),'--request',str(a.input),
                   '--output',str(a.output),'--mode','plan']
         return provider.main()
+    if a.saved_price_index is not None:
+        saved_price_helpers()['use_saved_prices'](a.saved_price_index)
     result=run(provider,request);write(a.output,result)
     return 0
 

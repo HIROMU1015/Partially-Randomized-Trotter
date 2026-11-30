@@ -209,10 +209,16 @@ def resolve(config, request):
             raise RequestError('scope.adaptive_shots','conflicting scaled-shot policy')
         shot_policy['adaptive_bounds'] = scope['adaptive_shots']
     if scope.get('adaptive_price_calibration') is True:
-        if 'PR_DF' not in methods or not config.get('code_source'):
-            raise RequestError('scope.adaptive_price_calibration','Historical H4 adaptive calibration requires its fixed PR-DF provider release')
-        completion=spec.setdefault('candidate_completion',{})
-        completion.update(adaptive_price_calibration=True,df_price_source=config['code_source'])
+        if not config.get('code_source'):
+            raise RequestError('scope.adaptive_price_calibration','Historical H4 adaptive calibration requires a fixed provider release')
+        if 'PR_DF' in methods:
+            completion=spec.setdefault('candidate_completion',{})
+            completion.update(adaptive_price_calibration=True,df_price_source=config['code_source'])
+        if 'PR_PAULI' in methods:
+            spec.setdefault('candidate_completion',{}).update(adaptive_pauli_price_calibration=True,
+                pauli_adaptive_provider_source=config['code_source'],pauli_price_wrapper_source=config['code_source'])
+        if any(m in methods for m in ('FULL_PF','TRUNCATED_PF')):
+            spec.setdefault('pf_completion',{})['adaptive_price_calibration']=True
     if 'adaptive_price_validation' in scope:
         spec.setdefault('price_validation', {})['bounded_q_validation'] = scope['adaptive_price_validation']
     spec['methods'] = methods
@@ -256,7 +262,7 @@ def resolve(config, request):
         if flag in scope:
             canonical[flag] = scope[flag]
     if scope.get('adaptive_price_calibration') is True:
-        canonical['adaptive_price_methods']=['PR_DF']
+        canonical['adaptive_price_methods']=[m for m in methods if m in ('FULL_PF','TRUNCATED_PF','PR_DF','PR_PAULI')]
     if 'pbs_reservations' in scope:
         from .rpe_pbs import select_named_pbs_reservations
         try:

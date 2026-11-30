@@ -601,7 +601,9 @@ Q3のMSE上界が閾値以下の配分を合格とし、以下の条件でショ
 - 新しい準備adapterには既存の `scripts/run_rpe_hchain_preparation.py` に加え `src/trottertracks/rpe_hchain_mapper.py` と `src/trottertracks/rpe_hchain_adaptive_price.py` の対応する固定SHAを含める。通常Startと準備workerの照合は一致した実装だけを受理する。固定科学providerのPython importは置き換えない。
 - 歴史的H4のPR-DFでも `scope.adaptive_price_calibration: true` を選択できる。実RPEラウンドの物理回路を元に、固定providerの同じ分子・分割・公式・有限K・loweringで、較正専用のq/Rを指定する。実候補のm、κ、信号、Q3入力は変更しない。既存のDF_CALIBRATION、DF_HOLDOUTの準備queueと有限経路workerを利用する。PR-DFの既存価格モデルの適用範囲（S2、K=2）を拡張しない。
 - H4の歴史的providerでは実装のbinary64 `T*w/q` が完全に一致する較正点だけを使用する。予定qを厳密に実現できない場合は、q≤32の中で近い実現可能なqを選ぶ。独立検証は従来の4較正経路・2独立検証経路を各点で維持し、共通の精度基準で判定する。失敗点を較正に追加して次の点に進み、最後まで合格できなければ価格未確定とする。物理回路の一致が確認された保存価格は再利用する。
-- 歴史的H4のFull PF/B0IおよびPR-Pauliには、今回のPR-DF較正専用回路adapterを適用しない。従来の一代表点検証では `scope.adaptive_price_validation: true` で共通のq上限と小さい独立検証点の優先を選択できる。従来の固定価格モデルや厳密性は変更しない。
+- 歴史的H4のFull PF・B0Iも `scope.adaptive_price_calibration: true` を使用する。固定B/C mapperで実際のprefix・公式・分子・compilerと同じ物理回路を較正専用M=0のメタデータとして作る。実探索のm、M、信号、Q3入力には使用しない。既存PF_COMPILE／PF_AUDIT、独立検証のPF_HOLDOUT_COMPILE／PF_HOLDOUT_AUDITとC実装guardをそのまま使用する。実刻みごとのq=1,2（完全なbinary64一致が可能な点）から始め、共通の独立検証列と5%基準を使用する。単独の物理回路は直接価格のみでよい。未確定の元所有を解決せず別の較正を重ねない。既存の軸別compiler対応・保存価格の照合条件も維持する。探索のM=12からM=13への既存の許可済み拡張では、同実刻み・同実装の独立検証済み親モデルがある場合だけ条件付き価格を引き継ぐ。
+- PR-Pauliは固定S2/K=2・既存のPauli辞書・compiler・監査の適用条件内で、同じ選択を使用する。P1–P6境界分解監査に必要な最初と後続のPFブロックを保つためq≥2、各較正点は従来の独立2経路×X/Yを維持する。$T=q\delta$ が厳密なbinary64で表現できるq≤32を選び、例えば実刻み0.1で (q,R)=(2,1),(4,1),(2,2) の3点から開始し、(8,2)で最初の独立検証を行う。各点の原監査を通過したfull-wrapper有限経路平均から共通のq/qRモデルを作る。監査失敗、既存所有未確定、または上限まで独立検証に合格しない場合は価格未確定とする。旧固定Pauli viewは変更せず、新規RUNの所有workspaceを選択された共通固定sourceから作り、既存PAULI_COMPILE／PAULI_AUDITの分散経路へ渡す。
+- 旧科学providerの `scope.adaptive_price_validation: true` のみを選択した場合は従来の一代表点検証を維持する。独立検証済みの新しい共通モデルに、同じ任意検証を重複投入しない。いずれも既存のモデル適用範囲と数値精度を広げず、外挿の厳密な誤差保証は主張しない。
 - これらの選択は次回の探索用であり、既存の固定RUNや予約を変更せず、実科学計算を開始するものではない。人工入力テストと実科学計算による有効性の確認を区別する。
 
 ### 概算順位のための不足価格と待機の扱い

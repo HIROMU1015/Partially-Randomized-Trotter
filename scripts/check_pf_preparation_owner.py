@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 import sys
 from run_pf_preparation_stage import (PRICE_PLAN_HOLDS, bind_preflight_snapshot, cache_mean_pool,
-                                      saved_price_helpers, use_exploratory_plan)
+                                      saved_price_helpers, use_exploratory_plan, use_adaptive_pf_plan)
 
 
 def reusable_entry(root, entry, *, exploratory, selected_axes):
@@ -44,7 +44,9 @@ def inspect(root,request,observations,signal_index=None,saved_price_index=None):
     source=provider.source_gate();rows=[]
     bind_preflight_snapshot()
     exploratory = request.get('exploratory_cost') is True
-    if exploratory:
+    if request.get('adaptive_price_calibration') is True:
+        use_adaptive_pf_plan()
+    elif exploratory:
         use_exploratory_plan(recover_partial=request.get('partial_price_recovery') is True)
     scoped_recovery = exploratory and saved_price_index is not None
     evidence_root = Path(json.loads(Path(saved_price_index).read_bytes())['root']) if scoped_recovery else root

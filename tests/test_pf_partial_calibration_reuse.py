@@ -75,7 +75,7 @@ if __name__=='__main__':unittest.main()
 def test_publish_pf_locators_without_unrelated_history(tmp_path):
     import json
     import subprocess
-    from trottertracks.pf_distributed_preparation import publish_pf_locators
+    from trottertracks.pf_distributed_preparation import place_saved_price_inputs, publish_pf_locators
 
     source, destination = tmp_path/'source', tmp_path/'destination'
     for root in (source, destination):
@@ -92,9 +92,26 @@ def test_publish_pf_locators_without_unrelated_history(tmp_path):
     (source/'index.json').write_text(json.dumps({'signal':{'commit':first,'path':'signal.json'}}))
     git('add','index.json');git('commit','-qm','publish index')
     last=git('rev-parse','HEAD')
+
+    # A recovered price can refer to the original compile plan through its
+    # producer SOURCE. Admission and publication need that same Git object.
+    (source/'plan.json').write_text('{"fixed_plan": true}')
+    git('add','plan.json');git('commit','-qm','original compile plan')
+    plan = git('rev-parse','HEAD')
+    (source/'recovery').mkdir()
+    (source/'recovery/PRICES.json').write_text(json.dumps([
+        {'source':{'input_plan':{'commit':plan,'path':'plan.json'}}}]))
+    (source/'recovery/GUARD_CHECK.json').write_text('{"guard":{"checked":[]}}')
+    git('add','recovery');git('commit','-qm','guarded recovered price')
+    guarded = git('rev-parse','HEAD')
+
     (source/'.git/objects'/missing[:2]/missing[2:]).unlink()
     publish_pf_locators(source,destination,{'commit':last,'path':'index.json'})
     for ref,path in [(first,'signal.json'),(last,'index.json')]:
         before=git('show',ref+':'+path)
         after=subprocess.check_output(['git','show',ref+':'+path],cwd=destination,text=True).strip()
         assert before==after
+    place_saved_price_inputs(source, destination, [{'price_evidence':{
+        'source':{'commit':guarded,'path':'recovery/PRICES.json','selector':[0]},
+        'admission':{'commit':guarded,'path':'recovery/GUARD_CHECK.json'}}}])
+    assert subprocess.check_output(['git','show',plan+':plan.json'],cwd=destination) == b'{"fixed_plan": true}'

@@ -354,6 +354,9 @@ def pauli_price_guard_inputs(request):
             'scripts/pauli_ld2_step_audit.py', 'scripts/pauli_ld3_cal_audit.py'),
     }
     paths = [dict(commit=commit, path=path) for commit, names in groups.items() for path in names]
+    if request.get('adaptive_probe') is not None:
+        paths.extend(dict(commit=request['adaptive_provider_source'],path=name) for name in (
+            'src/trottertracks/pauli_calibration_request.py','scripts/prepare_pauli_calibration.py'))
     commit = request.get('execution_source') if request.get('scoped_registration') else next(reversed(groups))
     if commit:
         paths.append(dict(commit=commit, path='scripts/pauli_split_cal_audit_request.py'))

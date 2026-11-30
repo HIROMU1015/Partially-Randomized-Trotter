@@ -111,9 +111,16 @@ def _run_one(request,*,execute=False,push=True,phase='all',publish_binding=False
                     new_paths=0,new_compiles=0,reused_complete_quote=True)
     py=request.get('interpreter','/home/AbeHiromu/projects/Evaluation-of-gate-numbers-for-ground-state-energy-calculations-using-higher-order-product-formulae/venv/bin/python')
     with OPS.owned_checkout_lock(workspace):
+        probe=request.get('adaptive_probe')
+        adaptive_source=request.get('adaptive_provider_source')
+        if probe is not None and (not request.get('scoped_registration') or not adaptive_source):
+            raise ValueError('ADAPTIVE_PAULI_PROBE_REQUIRES_FIXED_PROVIDER')
         for source,files in ((A_SOURCE,A_FILES),(AUDIT_SOURCE,SCOPED_AUDIT_FILES if request.get('scoped_registration')else AUDIT_FILES)):
             for name in files:
-                if(workspace/name).read_bytes()!=subprocess.check_output(['git','show',source+':'+name],cwd=workspace):
+                if probe is not None and name in ('src/trottertracks/pauli_calibration_request.py','scripts/prepare_pauli_calibration.py'):
+                    source_for_file=adaptive_source
+                else:source_for_file=source
+                if(workspace/name).read_bytes()!=subprocess.check_output(['git','show',source_for_file+':'+name],cwd=workspace):
                     raise ValueError('FIXED_CALIBRATION_OR_AUDIT_SOURCE_DIFFERS:'+name)
         if request.get('scoped_registration'):
             adapter_source=request.get('execution_source')
@@ -139,6 +146,8 @@ def _run_one(request,*,execute=False,push=True,phase='all',publish_binding=False
         if phase=='compile'and state.get('status')=='COMPILE_READY_FOR_AUDIT':
             return dict(state,resumed=True,new_compiles_this_invocation=0,new_paths_this_invocation=0)
         prepare=[py,'-B','scripts/prepare_pauli_calibration.py','--preparation',str(pf),'--price-result',str(qf),'--output',str(calfile)]
+        if probe is not None:
+            prepare+=['--probe-point',json.dumps(probe),'--probe-covered-rounds',json.dumps(request['probe_covered_rounds'])]
         if not calfile.exists():
             if command(workspace,prepare,out/'PREPARE.log')!=0:return dict(result,status='HELD_CALIBRATION_PREPARATION_FAILED')
         cal=OPS.read(calfile);groups=cal.get('calibration_requests',[])
@@ -178,7 +187,9 @@ from pathlib import Path
 root=Path(sys.argv[1]);sys.path[:0]=[str(root/'src'),str(root/'scripts')]
 from trottertracks import pauli_calibration_request as P
 cfg=json.loads(Path(sys.argv[2]).read_text());group=json.loads(Path(sys.argv[3]).read_text());ops=json.loads(Path(sys.argv[4]).read_text())
-spec,item,old=P.build_spec(root,cfg,json.loads(sys.argv[5]),execution=ops,covered_rounds=group['covered_rounds'])
+point=group['driver_request']['driver_spec'].get('adaptive_probe')
+opts={'probe_point':point} if point is not None else {}
+spec,item,old=P.build_spec(root,cfg,json.loads(sys.argv[5]),execution=ops,covered_rounds=group['covered_rounds'],**opts)
 if old is not None:raise ValueError('SAVED_CALIBRATION_MUST_NOT_BE_REACQUIRED')
 Path(sys.argv[6]).write_text(json.dumps(dict(schema='A_PAULI_SPLIT_CAL_REQUEST_V1',driver_spec=spec),indent=2)+'\\n')
 '''
@@ -296,7 +307,7 @@ def run(request,*,execute=False,push=True,phase='all',publish_binding=False):
     """
     if publish_binding and (not execute or push or phase != 'compile'):
         raise ValueError('Isolated Pauli publication only supports distributed compile bindings')
-    if not request.get('scoped_registration')or request.get('group_request_id'):
+    if request.get('adaptive_probe') is not None or not request.get('scoped_registration')or request.get('group_request_id'):
         return (_run_one(request,execute=execute,push=push)if phase=='all'
                 else _run_one(request,execute=execute,push=push,phase=phase,publish_binding=publish_binding))
     plan=_run_one(request,execute=False,push=False)

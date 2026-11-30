@@ -30,6 +30,7 @@ class FixtureReader:
     def commit(self,value):return value
     def document(self,commit,path):return deepcopy(self.index)
     def read(self,source):
+        if source.get('path')=='INDEX.json':return deepcopy(self.index)
         if self.registry is None:raise ValueError('Only fixture index is available')
         return deepcopy(self.registry)
 
@@ -61,6 +62,7 @@ def make_inputs(directory,scheduler):
     route=dict(kind='artificial',interpreter=sys.executable,configuration_ids='*',view_commit=None,
                artificial=dict(weights=[1]*13,scale='1/10000',tau='1/100'))
     problem=dict(schema='ARTIFICIAL_PF_AUTO_ENTRY_PROBLEM',artificial_only=True,methods=methods,
+        problem=dict(hamiltonian_data=dict(expected=dict(fragment_count=10))),
         accuracy=dict(epsilon_E_decimal='.1',scope='ARTIFICIAL_ONLY'),target=dict(energy_ha=0),rpe=dict(M=12),
         evidence=dict(pf_candidate_index=dict(commit='ARTIFICIAL',path='INDEX.json')),
         generator=dict(commit='e094b2d60c5c4468711dea244fa2f91fb587ac12',path='scripts/run_pauli_ld2_reallocation_q3_fixed.py',function='generate'),

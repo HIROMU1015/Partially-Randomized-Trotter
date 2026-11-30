@@ -152,9 +152,43 @@ class StepPriceRegistry:
             return self.ingest_pauli(package)
         if kind == 'PR_DF_STEP_MODEL':
             return self.ingest_df(package)
+        if kind == 'PR_PAULI_ADAPTIVE_STEP_MODEL':
+            return self.ingest_adaptive_pauli(package)
         if kind == 'PR_DF_ADAPTIVE_STEP_MODEL':
             return self.ingest_adaptive_df(package)
         raise ValueError('KNOWN_STEP_EVIDENCE_KIND_REQUIRED')
+
+    def ingest_adaptive_pauli(self,package):
+        from . import rpe_h4_pauli_price_probe as probe
+        cfg=self.configuration(package);imp=package['implementation'];group=package['group'];covered=group['covered_rounds']
+        domain=self._domain(cfg,covered,imp);step=frac(domain['actual_step'])
+        anchors,holdouts=probe.coordinates(step)
+        require(group['anchors']==anchors and group['holdouts']==holdouts and frac(group['actual_step'])==step,'PAULI_ADAPTIVE_DESIGN_DIFFERS')
+        observations=package['observations'];points=[o['point']for o in observations]
+        require(len(points)>len(anchors) and points==anchors+holdouts[:len(points)-len(anchors)],'PAULI_ADAPTIVE_ORDER_DIFFERS')
+        known=[];seeds=set();history=[];models=None
+        for index,obs in enumerate(observations):
+            original=obs['package'];require(original['implementation']==imp and self.configuration(original)==cfg,'PAULI_ADAPTIVE_SOURCE_DIFFERS')
+            require(original['preparation_group']['driver_request']['driver_spec'].get('adaptive_probe')==obs['point'],'PAULI_ADAPTIVE_PROBE_MARKER_DIFFERS')
+            child=StepPriceRegistry(self.reader,self.registry,root=self.root)
+            child.ingest_pauli(original)
+            require(child.state['entries'][0]['domain']==domain,'PAULI_ADAPTIVE_PHYSICAL_GROUP_DIFFERS')
+            require(probe.observe(obs['point'],original,self.read)==obs,'PAULI_ADAPTIVE_RECEIPT_DIFFERS')
+            current=[seed for ss in obs['seeds']for seed in ss]
+            require(len(current)==len(set(current)) and not set(current)&seeds,'PAULI_ADAPTIVE_COHORT_OVERLAP');seeds.update(current)
+            if index>=len(anchors):
+                models=probe.fit(cfg,group,known,imp);row=package['history'][len(history)];frozen=self.read(row['model_source'])
+                require(frozen==dict(group=group,observations=known,models=models,holdout=obs['point']),'PAULI_ADAPTIVE_FROZEN_MODEL_DIFFERS')
+                comparison=probe.compare(models,obs);history.append(dict(comparison,model_source=row['model_source']))
+                require(comparison['within']==(index==len(observations)-1),'PAULI_ADAPTIVE_STOP_RULE_DIFFERS')
+                if comparison['within']:break
+            known.append(obs)
+        require(history==package['history'] and history[-1]['within'] and history[-1]['model_source']==package['model_source'],'PAULI_ADAPTIVE_VALIDATION_DIFFERS')
+        qs=[o['point'][0]for o in known];rs=[o['point'][1]for o in known]
+        return self._save(dict(domain=domain,mode='FULL_AFFINE_QR',model={'models':models},wrapper_times=[cfg['rounds'][m]['T']for m in covered],
+            calibration_domain=dict(q=[min(qs),max(qs)],R=[min(rs),max(rs)]),calibration_R=sorted(set(rs)),
+            provenance=dict(model_source=package['model_source'],observations=[o['package']['price_source']for o in observations]),direct_prices=[],
+            request_id=group['group_id'],qualification='COMMON_ADAPTIVE_INDEPENDENT_VALIDATED_FINITE_COHORT_NOT_EXPECTATION'))
 
     def ingest_adaptive_df(self,package):
         """Admit off-schedule probes without relabeling them as RPE rounds."""

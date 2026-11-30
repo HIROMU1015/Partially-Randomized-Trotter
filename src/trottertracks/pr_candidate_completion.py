@@ -2245,6 +2245,108 @@ class Completion:
         scientific = lambda item: {k: v for k, v in item.items() if k not in metadata}
         return frozen if scientific(frozen) == scientific(prepared) else prepared
 
+    def prior_pauli_price_owner(self,config,group,point,own):
+        """The old Q8 campaign may own the same physical point under another ID."""
+        if point[0]!=8:return None
+        step=dec(group['actual_step']);family=('binding','split','formula','profile','law','finite_K')
+        for root in (self.directory,*self.df_price_owner_roots()):
+            for path in (root/'candidates').glob('*/PAULI_PRICE_REQUEST.json'):
+                if path.parent==own or not any((path.parent/(stage+suffix)).exists() for stage in ('PAULI_COMPILE','PAULI_PRICES') for suffix in ('.DISTRIBUTED.json','.STARTED.json','.RETURN.json')):
+                    continue
+                old=read(path).get('configuration') or {};spec=old.get('spec',{})
+                if not all(spec.get(k)==config['spec'].get(k) for k in family):continue
+                rounds=[r for r in old.get('rounds',()) if dec(r['actual_delta_pf'])==step]
+                if rounds and max(r['R_outer'] for r in rounds)==point[1]:return path
+        return None
+
+    def adaptive_pauli_prices(self,config,cref,prepared,d,registry,quote):
+        """Each point uses the unchanged Pauli path acquisition and P1–P6 audit."""
+        from . import rpe_h4_pauli_price_probe as adaptive
+        source=self.settings['pauli_adaptive_provider_source']
+        runtime=getattr(self,'stage_executor',None)
+        if runtime is None or not all(runtime.handles(stage) for stage in ('PAULI_COMPILE','PAULI_AUDIT')):
+            raise PreparationWait('NO_DISTRIBUTED_PAULI_ADAPTIVE_PROVIDER')
+        # Keep the old signal/price view untouched. New adaptive requests use
+        # a run-owned sparse producer at the selected common source.
+        workspace=self.directory/'pauli-adaptive-provider'
+        marker=self.directory/'PAULI_ADAPTIVE_PROVIDER.json'
+        with self.shared_preparation_lock(dict(stage='PAULI_ADAPTIVE_PROVIDER',source=source)):
+            if not marker.exists():
+                from .pf_distributed_preparation import create_provider_workspace
+                create_provider_workspace(ROOT,workspace,source)
+                put(marker,dict(source=source,workspace=str(workspace)))
+            elif read(marker)!=dict(source=source,workspace=str(workspace)):
+                raise Held('PAULI_ADAPTIVE_PROVIDER_CHANGED_ON_RESUME')
+        for name in ('src/trottertracks/pauli_calibration_request.py','scripts/prepare_pauli_calibration.py'):
+            try:matched=(workspace/name).read_bytes()==subprocess.check_output(['git','show',source+':'+name],cwd=ROOT)
+            except (OSError,subprocess.CalledProcessError):matched=False
+            if not matched:raise Held('PAULI_ADAPTIVE_FIXED_PROVIDER_NOT_DEPLOYED:'+name)
+        try:groups=adaptive.groups(config,quote)
+        except (ValueError,KeyError,TypeError) as error:raise Held('PAULI_ADAPTIVE_PRICE_DOMAIN:'+str(error)) from error
+        for group in groups:
+            gid=group['group_id'];campaign=d/'pauli_price_groups'/gid[:24];owner_rel=Path('pauli-price-owners')/(gid+'.json')
+            with self.shared_preparation_lock(dict(stage='PAULI_ADAPTIVE_PHYSICAL_GROUP',group_id=gid)):
+                owner_file=self.directory/owner_rel
+                candidates=[owner_file,*[root/owner_rel for root in self.df_price_owner_roots()]]
+                prior=next((p for p in candidates if p.is_file()),None)
+                if prior is not None:
+                    original=Path(read(prior)['directory']).resolve()
+                    if not original.is_relative_to(prior.parents[1].resolve()):raise Held('PAULI_ADAPTIVE_ORIGINAL_OWNER_PATH_DIFFERS')
+                    if (original/'PRICE_EVIDENCE.json').is_file():
+                        self.ingest_price_results([read(original/'PRICE_EVIDENCE.json')]);continue
+                    if original!=campaign.resolve():raise PreparationWait('PAULI_ADAPTIVE_ORIGINAL_OWNER:'+str(original))
+                else:put(owner_file,dict(directory=str(campaign.resolve()),group_id=gid))
+                campaign.mkdir(parents=True,exist_ok=True);observations=[];history=[];imp=None
+                for point in group['anchors']+group['holdouts']:
+                    q,rr=point;leaf=campaign/f'probe-q{q}-r{rr}';leaf.mkdir(parents=True,exist_ok=True)
+                    independent=point in group['holdouts'];frozen=None
+                    if independent:
+                        models=adaptive.fit(config,group,observations,imp)
+                        model_path=leaf/'FROZEN_MODEL.json';doc=dict(group=group,observations=observations,models=models,holdout=point)
+                        if model_path.exists() and read(model_path)!=doc:raise Held('PAULI_ADAPTIVE_FROZEN_MODEL_DIFFERS')
+                        put(model_path,doc);source_path=leaf/'FROZEN_MODEL_SOURCE.json'
+                        if source_path.exists():
+                            frozen=read(source_path)
+                            if value(frozen)!=doc:raise Held('PAULI_ADAPTIVE_FIXED_MODEL_SOURCE_DIFFERS')
+                        else:
+                            frozen=dict(commit=publish([model_path],'Freeze common Pauli price before independent probe'),path=rel(model_path));put(source_path,frozen)
+                    relative='docs/research/d2_automatic_price_20261116/'+config['id'][:20]+'/adaptive/'+gid[:20]+'/'+leaf.name
+                    inp=leaf/'PAULI_PRICE_REQUEST.json';out=leaf/'PAULI_PRICE_RESULT.json'
+                    if not inp.exists():
+                        old_owner=self.prior_pauli_price_owner(config,group,point,leaf)
+                        if old_owner is not None:raise PreparationWait('ORIGINAL_PAULI_PRICE_OWNER:'+str(old_owner))
+                        put(inp,dict(configuration_source=cref,configuration=config,prepared_item=prepared,price_quote=quote,
+                            registry_file=str(registry),workspace=str(workspace),directory=relative,
+                            private_root=str(ROOT.parent/'d2-auto-private'/config['id'][:20]/gid[:20]/leaf.name),
+                            d2_view=str(self.path('D2_VIEW')),interpreter=self.path('PRICE'),scoped_registration=True,
+                            execution_source=source,adaptive_probe=point,probe_covered_rounds=group['covered_rounds'],
+                            adaptive_provider_source=source,**({'frozen_adaptive_model':frozen} if frozen else {})))
+                    command=[self.path('PRICE'),'-B',str(ROOT/'scripts/run_pr_pauli_candidate_prices.py'),'--request',str(inp),'--output',str(out),'--execute']
+                    if getattr(self,'stage_executor',None)is not None:
+                        compiled=self.call(command+['--phase','compile','--no-push'],leaf,'PAULI_COMPILE',out,science=True)
+                        if compiled.get('status') not in ('COMPILE_READY_FOR_AUDIT','SCOPED_STEP_MODEL_READY'):
+                            raise Held('PAULI_ADAPTIVE_COMPILE:'+str(compiled.get('status')))
+                        result=self.call(command+['--phase','audit','--no-push'],leaf,'PAULI_AUDIT',out,science=True)
+                    else:result=self.call(command,leaf,'PAULI_PRICES',out,science=True)
+                    if result.get('status')!='SCOPED_STEP_MODEL_READY' or len(result.get('evidence_packages',[]))!=1:
+                        raise Held('PAULI_ADAPTIVE_AUDIT:'+str(result.get('status')))
+                    [package]=result['evidence_packages']
+                    # A temporary intake applies every original P1–P6 gate
+                    # without installing a separate competing legacy model.
+                    self._step_rules().ingest_pauli(package)
+                    if imp is not None and imp!=package['implementation']:raise Held('PAULI_ADAPTIVE_IMPLEMENTATION_DIFFERS')
+                    imp=package['implementation'];obs=adaptive.observe(point,package,value)
+                    if set(seed for o in observations for ss in o['seeds'] for seed in ss)&set(seed for ss in obs['seeds']for seed in ss):
+                        raise Held('PAULI_ADAPTIVE_COHORT_OVERLAP')
+                    observations.append(obs)
+                    if independent:
+                        comparison=adaptive.compare(models,obs);history.append(dict(comparison,model_source=frozen))
+                        if comparison['within']:
+                            evidence=dict(kind='PR_PAULI_ADAPTIVE_STEP_MODEL',configuration_source=cref,implementation=imp,
+                                group=group,observations=observations,history=history,model_source=frozen)
+                            self.ingest_price_results([evidence]);put(campaign/'PRICE_EVIDENCE.json',evidence);break
+                else:raise Held('PAULI_ADAPTIVE_PRICE_VALIDATION_LIMIT_REACHED')
+
     def _price(self,config,cref,prepared,r,d,initial_quote=None):
         registry=d/'PRICE_RULES.json'
         req=dict(configuration=cref,view=str(self.path('D2_VIEW')),registry_file=str(registry),policy='MODEL')
@@ -2273,7 +2375,9 @@ class Completion:
             put(d/'FINAL_QUOTE.json',quote)
             return quote
         if not quote['complete']:
-            if r['method']=='PR_PAULI':
+            if r['method']=='PR_PAULI' and self.settings.get('adaptive_pauli_price_calibration'):
+                self.adaptive_pauli_prices(config,cref,prepared,d,registry,quote)
+            elif r['method']=='PR_PAULI':
                 inp=d/'PAULI_PRICE_REQUEST.json';out=d/'PAULI_PRICE_RESULT.json'
                 workspace=Path(self.settings.get('pauli_workspace',self.path('A_WORKSPACE')))
                 relative='docs/research/d2_automatic_price_20261116/'+config['id'][:20]

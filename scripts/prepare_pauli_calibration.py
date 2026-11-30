@@ -32,6 +32,7 @@ def main(argv=None):
     p.add_argument('--price-result')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--configuration-id')
+    p.add_argument('--probe-point',type=json.loads);p.add_argument('--probe-covered-rounds',type=json.loads)
     p.add_argument('--inspect-saved-cell', action='store_true')
     p.add_argument('--execution', type=Path, help='Optional future output/cohort/branch JSON; no execution')
     args = p.parse_args(argv)
@@ -51,7 +52,7 @@ def main(argv=None):
             p.error('one matching prepared configuration required')
         prep = matches[0]
     if not args.batch:
-        result = C.prepare(ROOT, prep, quote, execution=execution, inspect_saved_cell=args.inspect_saved_cell)
+        result = C.prepare(ROOT, prep, quote, execution=execution, inspect_saved_cell=args.inspect_saved_cell,probe_point=args.probe_point,probe_covered=args.probe_covered_rounds)
         result['input_sources'] = dict(A_preparation=prep_ref, D2_applicability=quote_ref)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if result.get('driver_request') is not None:

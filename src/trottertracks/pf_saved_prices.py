@@ -23,7 +23,8 @@ def receipt_locators(waves, physical_ids=None, *, index=False):
     for candidate_root in chain.from_iterable(map(candidate_roots, waves)):
         provider = '*/pf_auto/pf_completion/provider_workspace/docs/research/distributed_selected_pf/*/'
         paths = chain(candidate_root.glob(provider+'*AUDIT.RESULT.json'),
-                      candidate_root.glob(provider+'recovered_prices/*/PF_AUDIT.RESULT.json'))
+                      candidate_root.glob(provider+'recovered_prices/*/PF_AUDIT.RESULT.json'),
+                      candidate_root.glob(provider+'price_probes/*/q*/*AUDIT.RESULT.json'))
         for path in sorted(paths):
             try:
                 audit = json.loads(path.read_bytes())

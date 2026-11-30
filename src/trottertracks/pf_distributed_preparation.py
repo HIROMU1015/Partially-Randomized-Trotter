@@ -97,7 +97,6 @@ def selected_workspace_request(request, workspace):
 def place_saved_price_inputs(root, workspace, prices):
     """Transfer selected guard receipts without traversing their Git history."""
     from .pr_candidate_completion import PreparationWait
-    from .rpe_live_q3_readiness import copy_git_locators
 
     refs = set()
     admissions = set()
@@ -117,8 +116,10 @@ def place_saved_price_inputs(root, workspace, prices):
                 guard = guard[index]
             refs.update((item['evidence']['commit'], item['evidence']['path'])
                         for item in guard.get('guard', guard)['checked'])
-        copy_git_locators(root, workspace, refs)
-    except subprocess.CalledProcessError as error:
+        # The raw price and proof can reference the original compile plan.
+        # Bring that exact plan into the workspace before publishing results.
+        publish_pf_locators(root, workspace, [dict(commit=commit, path=path) for commit, path in refs])
+    except (PreparationWait, subprocess.CalledProcessError) as error:
         raise PreparationWait('PF_SAVED_PRICE_GIT_INPUT_HOLD: '+str(error)) from error
 
 
@@ -452,6 +453,50 @@ def saved_for_configuration(settings, field, configuration_id):
     return values.get(configuration_id, settings.get(field))
 
 
+def adaptive_price_owner(waves, own, physical_id):
+    """Read only selected PF plans that already own a scientific compile."""
+    from .pf_saved_prices import candidate_roots
+    for wave in waves:
+        for base in candidate_roots(wave):
+            pattern='*/pf_auto/pf_completion/provider_workspace/docs/research/distributed_selected_pf/*/'
+            for plan in (*base.glob(pattern+'PLAN.json'), *base.glob(pattern+'price_probes/*/q*/PLAN.json')):
+                leaf=plan.parent
+                if leaf==own or not any((leaf/(stage+suffix)).exists() for stage in ('PF_COMPILE','PF_HOLDOUT_COMPILE') for suffix in ('.DISTRIBUTED.json','.STARTED.json','.RETURN.json')):
+                    continue
+                body=read(plan);targets={r['m'] for r in body['new_compile_cells']}
+                if any(req['m'] in targets and req['physical_candidate']['id']==physical_id for req in body['prepared']['pending']['requests']):
+                    return leaf
+    return None
+
+
+def run_adaptive_prices(value, folder, *, probe, freeze, finish):
+    """Common bounded point order; immutable refit before the next holdout."""
+    from . import rpe_h4_pf_price_probe as api
+    from .pr_candidate_completion import Held
+    results=[]
+    for group in value['adaptive_groups']:
+        if group['mode']=='UNAVAILABLE':continue
+        observations=[probe(group,q,'calibration') for q in group['anchors']]
+        history=[];models=None
+        if group['mode']=='DIRECT':
+            results.append(dict(group=group,observations=observations,history=history,models=None));continue
+        for q in group['holdouts']:
+            frozen=freeze(group,observations,q)
+            if frozen['models']!=api.fit(value,group,observations):raise Held('PF_ADAPTIVE_FROZEN_MODEL_MISMATCH')
+            independent=probe(group,q,'holdout');check=api.compare(frozen['models'],independent)
+            history.append(dict(check,model_source=frozen['source']))
+            observations.append(independent)
+            if check['within']:
+                models=frozen['models'];break
+        if models is not None:
+            results.append(dict(group=group,observations=observations,history=history,models=models))
+        else:
+            # Direct receipts remain reusable even after the last bounded
+            # independent check fails; never quote the unvalidated model.
+            results.append(dict(group=group,observations=observations,history=history,models=None))
+    return finish(results)
+
+
 def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_registry=None):
     """Original finite PF contract; no independent candidate/shot selection."""
     from .pr_candidate_completion import PreparationWait
@@ -472,6 +517,11 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
     exploratory = settings.get('exploratory_cost') is True
     if exploratory and inherited_registry is None:
         request = dict(request, exploratory_cost=True)
+    if settings.get('adaptive_price_calibration') and inherited_registry is None and not owner_input.exists():
+        if not exploratory or request.get('selected_axis_compile') or request.get('partial_price_recovery'):
+            request = dict(request, adaptive_price_calibration=True)
+    elif owner_input.exists() and read(owner_input).get('adaptive_price_calibration'):
+        request = dict(request, adaptive_price_calibration=True)
     saved_signals = {}
     from .pf_saved_prices import prior_waves
     earlier_waves = prior_waves(wave_root.parent, spec)
@@ -598,17 +648,21 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
             place_saved_price_inputs(root, workspace, value['direct_prices'])
         if (folder/'STOP.json').exists():raise ValueError('Preserve consumed PF STOP; no automatic retry')
         source=dict(commit=fixed['source'],caller='scripts/prepare_pf_candidate.py')
-        def local(phase,**fields):
-            phase_in=folder/(phase+'.METADATA_INPUT.json');phase_out=folder/(phase+'.METADATA_RESULT.json')
-            put(phase_in,dict(value=value,relative_output=str(folder.relative_to(workspace)),
-                phase=phase,source=source,**fields))
+        def local(phase,*,stage_folder=folder,stage_value=None,metadata_options=(),**fields):
+            stage_folder.mkdir(parents=True,exist_ok=True)
+            phase_in=stage_folder/(phase+'.METADATA_INPUT.json');phase_out=stage_folder/(phase+'.METADATA_RESULT.json')
+            payload=dict(value=value if stage_value is None else stage_value,relative_output=str(stage_folder.relative_to(workspace)),
+                phase=phase,source=source,**fields)
+            if ('adaptive_groups' in value or stage_value is not None) and phase_in.exists() and read(phase_in)!=payload:
+                raise ValueError('PF metadata request changed on resume:'+phase)
+            put(phase_in,payload)
             if not phase_out.exists():
                 # Fresh interpreter: the D provider's package must not mix
                 # with the controller's already imported trottertracks.
                 command = [spec['pf_completion'].get('interpreter',sys.executable),'-B',
                     str(metadata_root/'scripts/run_pf_preparation_stage.py'),'--provider-root',str(workspace),
-                    '--input',str(phase_in),'--output',str(phase_out)]
-                if phase == 'preflight':
+                    '--input',str(phase_in),'--output',str(phase_out),*metadata_options]
+                if phase == 'preflight' or phase.startswith('probe-'):
                     run_preflight(command,cwd=workspace,env=metadata_env)
                 else:
                     subprocess.run(command,cwd=workspace,check=True,env=metadata_env)
@@ -621,10 +675,12 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
             return dict(value=value, relative_output=str(folder.relative_to(workspace)),
                         phase=phase, source=source, **fields)
 
-        def call(phase, tag, *, stage_folder=folder, **fields):
+        def call(phase, tag, *, stage_folder=folder, stage_value=None, stage_source=None, **fields):
             stage_in=stage_folder/(tag+'.INPUT.json');stage_out=stage_folder/(tag+'.RESULT.json')
             stage_input = stage_input_for(phase, **fields)
             stage_input['relative_output'] = stage_folder.relative_to(workspace).as_posix()
+            if stage_value is not None:stage_input['value']=stage_value
+            if stage_source is not None:stage_input['source']=stage_source
             if inherited_registry is not None and stage_in.exists():
                 if read(stage_in) != stage_input:
                     raise Held('INHERITED_PF_STAGE_INPUTS_CHANGED:'+tag)
@@ -649,6 +705,58 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
         def compile_stage(tag, cohort, cells):
             return call('compile', tag, **compile_inputs(cohort, cells))
 
+        def adaptive_prices():
+            import fcntl
+            from .pr_candidate_completion import PreparationWait, Held
+            from .pf_saved_prices import price_indexes
+            waves=[wave_root,*earlier_waves]
+            def probe(group,q,role):
+                leaf=folder/'price_probes'/group['group_id'][:24]/('q%d'%q)
+                # The per-family lock is held during plan/owner check and
+                # enqueue. If a nonblocking call yields, its original queue
+                # marker protects the leaf on the next pass.
+                locks=wave_root/'cache'/'adaptive-pf-price-locks';locks.mkdir(parents=True,exist_ok=True)
+                with (locks/(group['group_id']+'.lock')).open('a') as lock:
+                    fcntl.flock(lock,fcntl.LOCK_EX)
+                    leaf.mkdir(parents=True,exist_ok=True);index=leaf/'PRICE_INDEX.json'
+                    if not index.exists():
+                        from .rpe_h4_price_probe import same_step_time
+                        from .pf_pr_rpe_pipeline import candidate_id
+                        parent=value['prepared']['pending']['requests'][group['template']]['physical_candidate']
+                        weights=value['configuration']['rounds'][group['template']]['structure']['signed_weights']
+                        time=same_step_time(parent,q,weights)
+                        physical=candidate_id(dict(parent,T=time,q=q,delta=time/q))
+                        owner=adaptive_price_owner(waves,leaf,physical)
+                        if owner is not None and not any((owner/(tag+'.RESULT.json')).exists() for tag in ('PF_AUDIT','PF_HOLDOUT_AUDIT')):
+                            raise PreparationWait('ORIGINAL_PF_PHYSICAL_PRICE_OWNER:'+str(owner))
+                        put(index,dict(root=str(root),locators=price_indexes(waves,settings)))
+                    plan=local('probe-plan',stage_folder=leaf,group=group,q=q,metadata_options=['--saved-price-index',str(index)])
+                    [req]=plan['prepared']['pending']['requests'];physical=req['physical_candidate']['id']
+                    rows=deepcopy(plan['direct_prices']);cells=plan['new_compile_cells']
+                    if rows:place_saved_price_inputs(root,workspace,rows)
+                    if cells:
+                        tag='PF_COMPILE' if role=='calibration' else 'PF_HOLDOUT_COMPILE'
+                        audit='PF_AUDIT' if role=='calibration' else 'PF_HOLDOUT_AUDIT'
+                        if not any((leaf/(tag+suffix)).exists() for suffix in ('.DISTRIBUTED.json','.STARTED.json','.RETURN.json')):
+                            owner=adaptive_price_owner(waves,leaf,physical)
+                            if owner is not None:raise PreparationWait('ORIGINAL_PF_PHYSICAL_PRICE_OWNER:'+str(owner))
+                        fixed_probe=local('preflight',stage_folder=leaf,stage_value=plan)['source']
+                        fields=dict(cohort=role,rounds=[0])
+                        if plan.get('selected_axis_compile'):fields['axes_by_round']={'0':cells[0]['axes']}
+                        compiled=call('compile',tag,stage_folder=leaf,stage_value=plan,stage_source=fixed_probe,**fields)
+                        track_collected_prices(workspace,compiled)
+                        rows+=call('audit',audit,stage_folder=leaf,stage_value=plan,stage_source=fixed_probe,compiled=compiled)['prices']
+                        publish_pf_locators(workspace,root,rows)
+                    if len(rows)!=2 or {r['axis'] for r in rows}!={'X','Y'} or any(r['physical_id']!=physical for r in rows):
+                        raise Held('PF_ADAPTIVE_DIRECT_AXIS_PRICE_INCOMPLETE')
+                    return dict(q=q,prices=rows,physical_id=physical)
+            def freeze(group,observations,q):
+                leaf=folder/'price_probes'/group['group_id'][:24]/('q%d'%q)
+                return local('probe-freeze',stage_folder=leaf,group=group,observations=observations,q=q)
+            def finish(results):
+                return local('probe-table',results=results)['prices']
+            return run_adaptive_prices(value,folder,probe=probe,freeze=freeze,finish=finish)
+
         def exploratory_prices(values):
             covered = {(r['m'], r['axis']) for r in values}
             need = {(m, a) for m in value['calibration_rounds'] for a in ('X', 'Y')}
@@ -661,6 +769,7 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
             return local('exploratory-prices', prices=values, model=frozen)['prices']
 
         def prices():
+            if 'adaptive_groups' in value:return adaptive_prices()
             values=deepcopy(value['direct_prices'])
             cells=[r for r in value['new_compile_cells']if r['role']!='HOLDOUT']
             calibration=[r['m'] for r in cells]
@@ -723,11 +832,13 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
             try:
                 return get_prices()
             except Held as error:
-                if not exploratory:
+                if not exploratory or 'adaptive_groups' in value:
                     raise
                 put(folder/'EXPLORATORY_PRICE_ISSUE.json', dict(stage='PF_CALIBRATION', reason=str(error)))
                 return exploratory_prices(deepcopy(value['direct_prices']))
 
+        if 'adaptive_groups' in value and (deferred or signal_holds or original_calibration or original_audits or owner_row.get('original_model_hold')):
+            raise PreparationWait('ORIGINAL_PF_ADAPTIVE_CAMPAIGN_RECONCILIATION_REQUIRED')
         if deferred or signal_holds:
             from .pf_saved_prices import independent_plan
             # Preserve calibration/holdout roles while admitting independently clear work.
@@ -829,6 +940,32 @@ def terminal_model_prices(parent, config, method, table, model, physical_id):
     from .pf_optimizer_connection import AXES
     from .price_model_validation import predict
     from .saved_rpe_cost_catalog import enc, frac
+
+    from .rpe_h4_pf_price_probe import SCOPE, fit, compare
+    from .rpe_h4_price_probe import piece_times
+    if table.get('scope')==SCOPE:
+        if (table.get('configuration_id')!=parent['id'] or model.get('configuration_id')!=parent['id']
+                or table.get('qualified_for_candidate') is not False or model.get('long_q_error_bound') is not None):
+            raise ValueError('Adaptive terminal PF model is not bound to the parent')
+        terminal=config['rounds'][-1];prior=parent['rounds'][-1];q=terminal['q_PF'];width=frac(terminal['actual_delta_pf'])
+        times=list(piece_times(dict(T=float(frac(terminal['T'])),q=q),terminal['structure']['signed_weights']))
+        matches=[result for result in model['groups'] if result.get('models') and
+                 frac(result['group']['actual_step'])==width and result['group']['piece_times_hex']==times and
+                 prior['m'] in result['group']['rounds']]
+        if len(matches)!=1 or terminal['structure']!=prior['structure'] or q<=prior['q_PF']:
+            raise ValueError('No admitted adaptive PF model for the terminal round')
+        [result]=matches;observations=result['observations'];fitted=fit(dict(configuration=parent),result['group'],observations[:-1])
+        check=compare(fitted,observations[-1]);record=dict(result['history'][-1]);record.pop('model_source')
+        if fitted!=result['models'] or check!=record or not check['within']:
+            raise ValueError('Adaptive PF independent validation evidence differs')
+        prices=[]
+        for a in AXES:
+            estimate=predict(fitted[a],dict(one=1,q=q))
+            if estimate<=0:raise ValueError('Adaptive terminal PF price is nonpositive')
+            prices.append(dict(m=terminal['m'],axis=a,physical_id=physical_id,unit_price_RZ=enc(estimate),
+                kind='CONDITIONAL_AFFINE_PRICE_REFERENCE',price_evidence=dict(source=table['model'],group_id=result['group']['group_id'],axis=a),
+                gate='MODEL_REFERENCE_LONG_Q_UNCERTAINTY_UNKNOWN',q=q,T=terminal['T'],actual_delta_pf=terminal['actual_delta_pf'],model_error_bound_RZ=None))
+        return prices
 
     scope = 'CONDITIONAL_COMPARISON_MODEL_WITH_EXPLICIT_LONG_Q_UNKNOWN'
     kind = 'CONDITIONAL_AFFINE_PRICE_REFERENCE'
