@@ -26,6 +26,41 @@ from trottertracks import rpe_pbs as P
 from trottertracks import rpe_preparation_worker as Preparation
 from trottertracks.rpe_preparation_artifacts import ArtifactCache
 
+
+def test_standalone_file_assignment_handoff_can_change_search_scope(tmp_path):
+    parent, run = tmp_path/'old', tmp_path/'new'
+    pbs = parent/'distributed/pbs'
+    pbs.mkdir(parents=True); run.mkdir()
+    settings = dict(remote_root='/rpe/runs', ssh_alias='test', workers=[dict(host_id='pbs-1')],
+                    managed_run_handoff=dict(parent_run_id='old', sessions={'pbs-1':'session'},
+                                             allow_search_scope_change=True))
+    namespace = Path(P.namespaced_remote_root(settings, parent)).name
+    def save(path, value): path.write_text(json.dumps(value))
+    old = dict(problem={'system':'H8'}, rpe={'M':12}, target={'energy_ha':-1}, accuracy={'epsilon':'0.001'},
+               methods={'PR_DF':{'formula':'2nd','width_over_h':[1,2], 'kappas':[1,2,4,8]}})
+    new = deepcopy(old); new['methods']['PR_DF'].update(width_over_h=[1,2,3],kappas=[1,2,4])
+    save(parent/'PROBLEM.json',old);save(run/'PROBLEM.json',new)
+    end = dict(reason='WORKER_EXIT', returncode=0)
+    save(parent/'LAUNCH.json',dict(invocation_id='i',mode='PBS_FILE_ASSIGNMENT',token='session'))
+    save(parent/'EXIT.json',dict(invocation_id='i',session_end=end,pbs_job='13.prism'))
+    save(parent/'STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP'))
+    save(pbs/'SETTINGS.json',dict(remote_root='/rpe/runs/'+namespace,ssh_alias='test'))
+    save(pbs/'STATE.json',dict(allocations={'session':dict(spec=dict(profile=dict(host_id='pbs-1',pbs={'independent_root':'/rpe/part'})))},requests={}))
+    save(parent/'PBS_PARTITION_PLAN.json',dict(packages=[dict(id='package')]))
+    recovery = dict(status='PASS',session='session',namespace=namespace,package='package',session_end=end,
+        session_start=dict(job_id='13.prism'),pilot=dict(managed_host='pbs-1',token='physical'),
+        unresolved=[],counts={'PR_DF':{'ACCEPTED':3,'QUEUED':5}})
+    save(parent/'PBS_FILE_ASSIGNMENT_RECOVERY.json',recovery)
+    assert P.managed_run_handoff(run,settings,[parent]) == {'pbs-1':dict(namespace=namespace,session='session',pilot_token='physical',job_id='13.prism')}
+    with unittest.TestCase().assertRaisesRegex(ValueError,'same fixed physical problem'):
+        bad=deepcopy(settings);bad['managed_run_handoff'].pop('allow_search_scope_change');P.managed_run_handoff(run,bad,[parent])
+    with unittest.TestCase().assertRaisesRegex(ValueError,'same fixed physical problem'):
+        changed=deepcopy(new);changed['rpe']['M']=13;save(run/'PROBLEM.json',changed);P.managed_run_handoff(run,settings,[parent])
+    save(run/'PROBLEM.json',new)
+    recovery['counts']['PR_DF']['RUNNING']=1;save(parent/'PBS_FILE_ASSIGNMENT_RECOVERY.json',recovery)
+    with unittest.TestCase().assertRaisesRegex(ValueError,'settled final package inventory'):
+        P.managed_run_handoff(run,settings,[parent])
+
 spec = importlib.util.spec_from_file_location('pbs_gateway_test', ROOT/'scripts/rpe_pbs_gateway.py')
 G = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(G)

@@ -1036,8 +1036,17 @@ def managed_run_handoff(run, settings, prior_runs):
     if (not launch.get('invocation_id') or launch['invocation_id'] != ended.get('invocation_id')
             or read(parent/'STOP_REQUESTED.json').get('reason') != 'USER_REQUESTED_STOP'):
         raise ValueError('PBS handoff requires the previous RUN to finish its normal Stop')
-    if read(parent/'PROBLEM.json') != read(run/'PROBLEM.json'):
-        raise ValueError('PBS handoff requires the same fixed problem')
+    old_problem, new_problem = read(parent/'PROBLEM.json'), read(run/'PROBLEM.json')
+    if old_problem != new_problem:
+        # An explicitly requested new search scope may retain the physical
+        # reservation. The Hamiltonian, target, RPE horizon, accuracy and
+        # underlying method definitions must still agree.
+        def physical(problem):
+            return dict(fixed={k: problem[k] for k in ('problem','rpe','target','accuracy')},
+                        methods={m: {k:v for k,v in rule.items() if k not in ('width_over_h','kappas')}
+                                 for m,rule in problem['methods'].items()})
+        if handoff.get('allow_search_scope_change') is not True or physical(old_problem) != physical(new_problem):
+            raise ValueError('PBS handoff requires the same fixed physical problem')
     pbs = parent/'distributed/pbs'
     previous = read(pbs/'SETTINGS.json')
     old_root = Path(previous['remote_root'])
@@ -1046,15 +1055,44 @@ def managed_run_handoff(run, settings, prior_runs):
         raise ValueError('PBS handoff requires the same gateway host and reservation namespace')
     allocations = read_pbs_state(pbs/'STATE.json')['allocations']
     queue_path = parent/'distributed/QUEUE.sqlite3'
-    with closing(sqlite3.connect(queue_path.as_uri()+'?mode=ro', uri=True)) as db:
-        incomplete = {host for (host,) in db.execute(
-            "SELECT DISTINCT host_id FROM jobs WHERE attempt_id IS NOT NULL "
-            "AND state NOT IN ('ACCEPTED', 'CANCELLED')")}
+    file_assignment = launch.get('mode') == 'PBS_FILE_ASSIGNMENT' and not queue_path.exists()
+    if file_assignment:
+        # The standalone compute-node package never creates a central queue.
+        # Its real terminal session and final package inventory are the owner
+        # evidence, not an invented empty central ledger.
+        recovery = read(parent/'PBS_FILE_ASSIGNMENT_RECOVERY.json')
+        package_plan = read(parent/'PBS_PARTITION_PLAN.json')
+        if (recovery.get('status') != 'PASS' or recovery.get('session') != launch.get('token')
+                or recovery.get('namespace') != old_root.name
+                or recovery.get('session_end') != ended.get('session_end')
+                or recovery['session_end'].get('reason') not in ('WORKER_EXIT','WORKER_ERROR')
+                or recovery['session_start'].get('job_id') != ended.get('pbs_job')
+                or recovery.get('unresolved') or not isinstance(recovery.get('counts'),dict)
+                or len(package_plan['packages']) != 1
+                or recovery.get('package') != package_plan['packages'][0]['id']
+                or any(counts.get(state,0) for counts in recovery['counts'].values()
+                       for state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER'))):
+            raise ValueError('PBS file-assignment predecessor has no settled final package inventory')
+        incomplete = set()
+    else:
+        with closing(sqlite3.connect(queue_path.as_uri()+'?mode=ro', uri=True)) as db:
+            incomplete = {host for (host,) in db.execute(
+                "SELECT DISTINCT host_id FROM jobs WHERE attempt_id IS NOT NULL "
+                "AND state NOT IN ('ACCEPTED', 'CANCELLED')")}
     result = {}
     for host, token in sessions.items():
         token = safe_id(token)
         record = allocations[token]
         profile = record['spec']['profile']
+        if file_assignment:
+            pilot = recovery['pilot']
+            if (token != recovery['session'] or profile['host_id'] != host
+                    or pilot.get('managed_host') != host or not pilot.get('token')
+                    or not (profile.get('pbs') or {}).get('independent_root')):
+                raise ValueError('PBS file-assignment terminal session differs: '+host)
+            result[host] = dict(namespace=old_root.name, session=token,
+                                pilot_token=pilot['token'], job_id=recovery['session_start']['job_id'])
+            continue
         observed = record.get('observed') or {}
         if (profile['host_id'] != host or host in incomplete or observed.get('host_id') != host
                 or observed.get('token') != token or not observed.get('job_id')
