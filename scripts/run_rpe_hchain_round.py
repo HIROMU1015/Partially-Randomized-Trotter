@@ -911,26 +911,33 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         priority_descriptors = preparation_priority_descriptors(graph, executor)
         ranks = preparation_priorities(graph, executor, plan, run, worker, screen,
             small_price_size=small_price_size, descriptors=priority_descriptors)
+        # The rank table is complete before graph registration begins. Large
+        # independent graphs must not keep already eligible leaves idle while
+        # the remaining leaves are registered on the shared filesystem.
+        registration_order = {
+            task['name']: ranks[job]
+            for task, (job, _, _) in zip(graph['tasks'], priority_descriptors)
+        }
+        install_preparation_priorities(executor, ranks)
         last_priority_refresh = time.monotonic()
         priority_dirty = False
         skip = None
         if screen is not None:
             def skip(request):
                 return pruned_price_batch(request, screen.state["skip_price_cells"])
-            mapping = executor.configure_preparation_graph(graph, skip=skip)
+            mapping = executor.configure_preparation_graph(graph, skip=skip, registration_order=registration_order)
             requests = {mapping[task["name"]]: task["request"] for task in graph["tasks"]}
             pending = {job for job, request in requests.items() if not skip(request)
                        or (executor.store.row(job) or {}).get("state") not in (None, "CANCELLED")}
             retire_pruned_batches(executor, pending, requests, screen.state["skip_price_cells"])
         else:
-            mapping = executor.configure_preparation_graph(graph)
+            mapping = executor.configure_preparation_graph(graph, registration_order=registration_order)
             pending = set(mapping.values())
             requests = {mapping[task["name"]]: task["request"] for task in graph["tasks"]}
         seen_audits = {(stage, cid, index) for _, stage, targets in priority_descriptors
                        for cid, index in targets}
         seen_adaptive_signals = set()
         dynamic_ranks = {}
-        install_preparation_priorities(executor, ranks)
         if adaptive is not None:
             submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,
                                     seen_adaptive_signals, pending, requests, dynamic_ranks=dynamic_ranks)

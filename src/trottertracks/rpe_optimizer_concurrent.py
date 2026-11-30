@@ -4162,7 +4162,7 @@ class DistributedExecutor(ConcurrentExecutor):
     def await_preparation(self, job_id, *, adopt=True):
         return self.preparation_result(job_id,wait=True,adopt=adopt)
 
-    def configure_preparation_graph(self, settings, *, skip=None):
+    def configure_preparation_graph(self, settings, *, skip=None, registration_order=None):
         """Submit an explicitly supplied graph; candidate selection stays outside."""
         from . import rpe_q3_coordinator as Q
         frozen = self.run_dir/'distributed'/'PREPARATION_GRAPH.json'
@@ -4172,6 +4172,8 @@ class DistributedExecutor(ConcurrentExecutor):
         if not frozen.exists():
             Q.atomic_json(frozen,pack_preparation_graph(settings) if self.distributed.get('compact_preparation_graph') is True else settings)
         jobs, pending = {}, list(settings.get('tasks', []))
+        if registration_order is not None:
+            pending.sort(key=lambda item: registration_order[item['name']])
         self.independent_hchain_preparations = set()
         while pending:
             ready = [item for item in pending if all(name in jobs for name in item.get('dependencies', []))]

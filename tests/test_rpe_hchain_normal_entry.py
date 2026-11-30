@@ -209,6 +209,8 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
 
     def register(graph,**kwargs):
         assert len(graph["tasks"]) == 2
+        assert len(executor.hchain_preparation_priority) == 2
+        assert set(kwargs['registration_order']) == {task['name'] for task in graph['tasks']}
         mapping = {}
         for task in graph["tasks"]:
             prep = task["request"]["preparation"]
