@@ -826,6 +826,55 @@ def test_summary_continuation_does_not_take_unsettled_independent_package(tmp_pa
     with pytest.raises(ValueError,match='unresolved attempts'):legacy.verify_summary_predecessors(options,plan['cases'])
 
 
+def test_terminal_pbs_hchain_reconciliation_without_relay_is_candidate_local(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore
+    from trottertracks.rpe_release_registry import fingerprint
+    from trottertracks.rpe_search_continuation import reconciled_prior_runs
+
+    _, options = fixed_scope(tmp_path)
+    options['case_ids'] = ['pbs-b']
+    parent = tmp_path/'search-ended'
+    launch = dict(pid=2147483647, invocation_id='actual-launch')
+    stop = dict(reason='USER_REQUESTED_STOP')
+    central.write(parent/'LAUNCH.json', launch)
+    central.write(parent/'NORMAL_DRIVER.json', launch)
+    central.write(parent/'STOP_REQUESTED.json', stop)
+    central.write(parent/'PBS_PARTITION_PLAN.json', dict(
+        packages=[dict(id='package', members=['block'])],
+        parts=[dict(id='block', method='FULL_PF', case_ids=['pbs-a', 'pbs-b'])]))
+    (parent/'FAST_DRIVER.lock').touch()
+    JobStore(parent/'distributed/QUEUE.sqlite3')
+    pbs = parent/'distributed/pbs'
+    central.write(pbs/'SETTINGS.json', {'remote_root': '/pbs/namespace'})
+    central.write(pbs/'STATE.json', {'allocations': {'session': dict(
+        observed=dict(job_id='123.prism'), spec=dict(profile=dict(pbs=dict(
+            independent_root='/pbs/namespace/independent-search'))))}})
+    unresolved = dict(job_id='old', method='FULL_PF', state='RUNNING', attempt_id='attempt',
+                      request_sha256='digest', configuration_id='pbs-a')
+    inventory = tmp_path/'inventory.json'
+    report = dict(scheduler={'123.prism': {'state': 'F'}}, parents={'search-ended': dict(
+        namespace='namespace', package='package', counts={'FULL_PF': {'RUNNING': 1, 'ACCEPTED': 1}},
+        unresolved=[unresolved])})
+    central.write(inventory, report)
+    evidence = dict(mode='HCHAIN_TERMINAL_PBS', parent_directory=str(parent),
+                    invocation_id=launch['invocation_id'], stop_sha256=fingerprint(stop),
+                    inventory=str(inventory), inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest())
+    spec = dict(hchain=options, executor=dict(prior_run_dirs=[str(parent)]),
+                max_new_q3_per_method={'FULL_PF': 'UNLIMITED'}, reconciled_prior_runs=[evidence])
+    assert reconciled_prior_runs(spec) == {parent: [unresolved]}
+    options['case_ids'].append('pbs-a')
+    with pytest.raises(ValueError, match='unsettled PBS trial'):
+        reconciled_prior_runs(spec)
+    options['case_ids'].remove('pbs-a')
+    report['scheduler']['123.prism']['state'] = 'R'
+    central.write(inventory, report)
+    with pytest.raises(ValueError, match='inventory changed'):
+        reconciled_prior_runs(spec)
+    evidence['inventory_sha256'] = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match='terminal evidence'):
+        reconciled_prior_runs(spec)
+
+
 def test_legacy_digest_remains_content_bound_on_file_change(tmp_path):
     import rpe_hchain_legacy as legacy
     path = tmp_path/'legacy.json'

@@ -2,6 +2,8 @@
 import hashlib
 import fcntl
 import json
+from collections import Counter
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 
@@ -14,6 +16,80 @@ def load(path):
     return json.loads(path.read_bytes())
 
 
+def terminal_hchain_pbs_parent(parent, spec, evidence, launch, driver, stop):
+    """Accept terminal PBS ownership evidence for an exact, disjoint H-chain scope."""
+    from .rpe_hchain_scope import fixed_plan
+
+    if (stop.get('reason') != 'USER_REQUESTED_STOP'
+            or not launch.get('invocation_id') or launch['invocation_id'] != evidence['invocation_id']
+            or driver.get('invocation_id') != launch['invocation_id']
+            or fingerprint(stop) != evidence['stop_sha256']):
+        raise ValueError('Stopped PBS predecessor invocation or STOP differs')
+    for owner in (launch, driver):
+        pid = owner['pid']
+        if type(pid) is not int or pid <= 0:
+            raise ValueError('PBS predecessor controller PID is unidentified')
+        try:
+            args = (Path('/proc')/str(pid)/'cmdline').read_bytes().split(b'\0')
+        except FileNotFoundError:
+            continue
+        if str(parent).encode() in args:
+            raise ValueError('PBS predecessor still has a live controller')
+    with (parent/'FAST_DRIVER.lock').open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        queue = parent/'distributed/QUEUE.sqlite3'
+        with closing(sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True)) as db:
+            if db.execute("SELECT 1 FROM jobs WHERE state NOT IN ('ACCEPTED','CANCELLED') LIMIT 1").fetchone():
+                raise ValueError('PBS predecessor still has unsettled central work')
+
+    raw = Path(evidence['inventory']).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != evidence['inventory_sha256']:
+        raise ValueError('Terminal PBS inventory changed')
+    snapshot = json.loads(raw)
+    fixed = snapshot['parents'][parent.name]
+    settings = load(parent/'distributed/pbs/SETTINGS.json')
+    allocations = load(parent/'distributed/pbs/STATE.json')['allocations']
+    partition = load(parent/'PBS_PARTITION_PLAN.json')
+    packages = {p['id']: set(p['members']) for p in partition['packages']}
+    if (set(packages) != {fixed['package']} or not allocations
+            or Path(settings['remote_root']).name != fixed['namespace']):
+        raise ValueError('Terminal PBS inventory differs from the predecessor namespace or partition')
+    for allocation in allocations.values():
+        observed = allocation.get('observed') or {}
+        job = observed.get('job_id')
+        profile = allocation['spec']['profile']
+        if (snapshot['scheduler'].get(job, {}).get('state') != 'F'
+                or profile.get('pbs', {}).get('independent_root') != settings['remote_root']+'/independent-search'):
+            raise ValueError('PBS predecessor allocation lacks paired terminal evidence')
+
+    methods = {cid: part['method'] for part in partition['parts']
+               if part['id'] in packages[fixed['package']] for cid in part['case_ids']}
+    unresolved_states = {'ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER'}
+    allowed = unresolved_states | {'ACCEPTED','QUEUED','CANCELLED'}
+    counts = fixed['counts']
+    if any(state not in allowed or type(n) is not int or n < 0
+           for states in counts.values() for state,n in states.items()):
+        raise ValueError('Terminal PBS inventory contains an unsupported queue state')
+    reported = Counter({(method, state): n for method, states in counts.items()
+                        for state, n in states.items() if state in unresolved_states and n})
+    unresolved = fixed['unresolved']
+    if (len({row['job_id'] for row in unresolved}) != len(unresolved)
+            or Counter((row['method'], row['state']) for row in unresolved) != reported
+            or any(methods.get(row['configuration_id']) != row['method'] or not row['attempt_id']
+                   or not row['request_sha256'] for row in unresolved)):
+        raise ValueError('Terminal PBS inventory does not identify every unsettled trial')
+
+    hchain = spec['hchain']
+    _, current = fixed_plan(hchain)
+    selected = set(hchain.get('case_ids', (row['id'] for row in current['cases'])))
+    excluded = {row['configuration_id'] for row in unresolved}
+    if selected & excluded:
+        raise ValueError('Successor includes a candidate with an unsettled PBS trial')
+    if excluded and any(cap != 'UNLIMITED' for cap in spec['max_new_q3_per_method'].values()):
+        raise ValueError('Excluded PBS trials require whole-scope finite-budget reconciliation')
+    return unresolved
+
+
 def reconciled_prior_runs(spec):
     """Recognize ended owners without synthesizing an EXIT or changing attempts."""
     priors = {Path(path).resolve() for path in spec['executor'].get('prior_run_dirs', [])}
@@ -24,8 +100,11 @@ def reconciled_prior_runs(spec):
             raise ValueError('Reconciled parent must stay in the duplicate audit')
         launch = load(parent/'LAUNCH.json')
         driver = load(parent/'NORMAL_DRIVER.json')
-        relay = load(parent/'distributed/relay/STATUS.json')
         stop = load(parent/'STOP_REQUESTED.json')
+        if evidence.get('mode') == 'HCHAIN_TERMINAL_PBS':
+            verified[parent] = terminal_hchain_pbs_parent(parent, spec, evidence, launch, driver, stop)
+            continue
+        relay = load(parent/'distributed/relay/STATUS.json')
         if evidence.get('mode') == 'STOP_DRAIN_PREPARATION':
             # The parent has fenced all new dispatch. Existing preparation
             # may drain on its original host while the successor continues.
