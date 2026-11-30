@@ -167,6 +167,13 @@ def test_normal_start_resume_pin_the_same_two_worker_round(tmp_path, monkeypatch
 
 @pytest.mark.parametrize('screened',[False,True])
 def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path, monkeypatch,screened):
+    import rpe_hchain_preparation_reuse as reuse
+    predecessor = {'session_directory':'/prior/allocations/token','pbs_job':'12.pbs','package':'part'}
+    monkeypatch.setenv('RPE_HCHAIN_RESOURCE_ALLOCATION','/next/allocations/token')
+    discover = Mock(return_value=[predecessor])
+    seed = Mock(return_value=0)
+    monkeypatch.setattr(reuse,'keeper_resource_predecessors',discover)
+    monkeypatch.setattr(reuse,'seed_prior_worker_resources',seed)
     plan, options = fixed_scope(tmp_path)
     if screened:options['screened_ready_streaming']=True
     run = tmp_path / "run"
@@ -260,6 +267,9 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
 
     monkeypatch.setattr(hchain, "publish_preparation", receive)
     hchain.run_round(ROOT, run, problem, spec, [], make_executor=lambda *args: (executor, optimize))
+    discover.assert_called_once_with({'pbs':{'allocation_dir':'/next/allocations/token'}})
+    assert seed.call_args.args[1]['pbs_preparation_predecessors'] == [predecessor]
+    assert 'pbs_preparation_predecessors' not in spec['hchain']
     assert calls == ([(HOSTS[0],)] if screened else [(HOSTS[0],), HOSTS])
     if screened:assert len(screen_updates)>=2
     assert set(central.load(run/"ROUND_RESULT.json")["ready"]) == set(HOSTS)
@@ -685,6 +695,114 @@ def test_terminal_pbs_preparation_reuse_requires_actual_session_end(tmp_path):
         ended_pbs_preparation_part(ref)
     central.write(session/'SESSION_END.json', {'reason':'WORKER_ERROR','returncode':1})
     assert ended_pbs_preparation_part(ref) == root/'independent-search/parts/part'
+
+
+def test_successor_seeds_only_compatible_terminal_slot_measurements(tmp_path):
+    from copy import deepcopy
+    from rpe_hchain_preparation_reuse import seed_prior_worker_resources
+    from trottertracks.rpe_q3_timing import stamp
+    from trottertracks.rpe_q3_worker import read
+    prior = tmp_path/'old'; run = tmp_path/'new'
+    old_work = prior/'worker'; new_work = run/'worker'
+    old_work.mkdir(parents=True); new_work.mkdir(parents=True)
+    commit = 'a'*40
+    signal, compile = (f'preparation:{stage}:HCHAIN_SCOPED:{commit}:1::' for stage in ('signal','compile'))
+    q3 = 'q3:count_dp:FULL_PF:fixed::7:26:4'
+    settings = dict(plan={'sha256':'fixed'}, provider_source={'commit':commit}, assets={'fixed':'asset'},
+                    openblas_coretype='HASWELL', spectral_signals=True)
+    profile = dict(host_id='local', work_dir=str(old_work), slot_policy={'separate_task_resources':True},
+                   interpreter='/fixed/python', root='/fixed/provider', dp_workers=7,
+                   preparation_profiles=[dict(stage=stage,source_commit=commit,provider='HCHAIN_SCOPED',
+                     profile=dict(host_id='local', task_cpu_count=1, interpreter='/fixed/python',
+                       preparation_adapter_root='/old/transport', preparation_adapter_manifest={'commit':'old','files':{'adapter':'sha'}}))
+                       for stage in ('signal','compile')])
+    current = deepcopy(profile); current['work_dir'] = str(new_work)
+    for rule in current['preparation_profiles']:
+        rule['profile']['preparation_adapter_root'] = '/new/transport'
+        rule['profile']['preparation_adapter_manifest']['commit'] = 'new'
+    # A genuine change to the compile runtime prevents reuse of that stage.
+    current['preparation_profiles'][1]['profile']['task_cpu_count'] = 2
+    old_state = dict(task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY', decision_clock=stamp(),
+                     target_slots=48, isolated_resource_class=compile, rate_anchor={'old':True},
+                     task_resource_peaks={signal:{'peak_rss_bytes':100,'dp_workers':1,'observed_cpu_cores':1.005},
+                       compile:{'peak_rss_bytes':200,'dp_workers':1}, q3:{'peak_rss_bytes':300,'dp_workers':8}})
+    central.write(prior/'ROUND.json', {'hchain':settings,'executor':{'distributed':{'local_worker':profile}}})
+    central.write(old_work/'SLOT_STATE.json', old_state)
+    central.write(prior/'LAUNCH.json', {'invocation_id':'ended'})
+    args = (run, settings, {'local_worker':current}, [prior])
+    assert seed_prior_worker_resources(*args) == 0  # not yet ended
+    central.write(prior/'EXIT.json', {'invocation_id':'ended'})
+    assert seed_prior_worker_resources(*args) == 2
+    seeded = read(new_work/'SLOT_STATE.json')
+    assert set(seeded['task_resource_peaks']) == {signal,q3}
+    assert seeded['task_resource_peaks'][signal]['observed_cpu_cores'] == 1.005
+    assert not {'target_slots','rate_anchor','isolated_resource_class'} & seeded.keys()
+    assert read(old_work/'SLOT_STATE.json') == old_state
+    assert seed_prior_worker_resources(*args) == 0
+    # A larger current sample is never reduced by the historical sample.
+    seeded['task_resource_peaks'][signal]['peak_rss_bytes'] = 500
+    central.write(new_work/'SLOT_STATE.json', seeded)
+    assert seed_prior_worker_resources(*args) == 0
+    assert read(new_work/'SLOT_STATE.json')['task_resource_peaks'][signal]['peak_rss_bytes'] == 500
+    assert seed_prior_worker_resources(run,dict(settings,plan={'sha256':'different'}),{'local_worker':current},[prior]) == 0
+    # A different node or nonterminal/legacy resource scope is not a local
+    # measured peak. Existing same-run state is never replaced.
+    (new_work/'SLOT_STATE.json').unlink()
+    central.write(old_work/'SLOT_STATE.json', dict(old_state,decision_clock={'clock_id':'other:boot'}))
+    assert seed_prior_worker_resources(*args) == 0
+    central.write(old_work/'SLOT_STATE.json', dict(old_state,task_resource_peak_scope='RUNNING_OR_UNKNOWN'))
+    assert seed_prior_worker_resources(*args) == 0
+    central.write(old_work/'SLOT_STATE.json', old_state)
+    (run/'distributed').mkdir(); (run/'distributed/QUEUE.sqlite3').touch()
+    assert seed_prior_worker_resources(*args) == 0
+
+
+def test_resource_seed_reads_ended_independent_pbs_package(tmp_path):
+    from rpe_hchain_preparation_reuse import seed_prior_worker_resources
+    from trottertracks.rpe_q3_timing import stamp
+    from trottertracks.rpe_q3_worker import read
+    root = tmp_path/'namespace'; session=root/'allocations'/'token'
+    prior=root/'independent-search/parts/part'; run=tmp_path/'successor'
+    (prior/'worker').mkdir(parents=True); session.mkdir(parents=True)
+    plan=root/'PLAN.json'; central.write(plan, {'packages':[{'id':'part'}]})
+    central.write(session/'SPEC.json', {'token':'token','profile':{'pbs':{'independent_root':str(root/'independent-search'),
+        'offline_plan':{'path':str(plan),'sha256':hashlib.sha256(plan.read_bytes()).hexdigest()}}}})
+    central.write(session/'SESSION_START.json', {'job_id':'12.pbs'})
+    commit='a'*40; kind=f'preparation:signal:HCHAIN_SCOPED:{commit}:1::'
+    profile=dict(host_id='local',work_dir=str(prior/'worker'),slot_policy={'separate_task_resources':True},
+                 preparation_profiles=[dict(stage='signal',source_commit=commit,provider='HCHAIN_SCOPED',profile={'task_cpu_count':1})])
+    settings=dict(plan={'sha256':'fixed'},provider_source={'commit':commit},openblas_coretype='HASWELL',
+                  pbs_preparation_predecessors=[{'session_directory':str(session),'pbs_job':'12.pbs','package':'part'}])
+    central.write(prior/'ROUND.json', {'hchain':settings,'executor':{'distributed':{'local_worker':profile}}})
+    central.write(prior/'worker/SLOT_STATE.json', {'task_resource_peak_scope':'SUCCESSFUL_TERMINAL_ONLY',
+        'decision_clock':stamp(),'task_resource_peaks':{kind:{'peak_rss_bytes':123,'dp_workers':1}}})
+    current=dict(profile,work_dir=str(run/'worker'))
+    assert seed_prior_worker_resources(run,settings,{'local_worker':current}) == 0
+    central.write(session/'SESSION_END.json', {'reason':'WORKER_EXIT','returncode':0})
+    assert seed_prior_worker_resources(run,settings,{'local_worker':current}) == 1
+    assert read(run/'worker/SLOT_STATE.json')['task_resource_peaks'][kind]['peak_rss_bytes'] == 123
+
+
+def test_keeper_automatically_finds_earlier_ended_independent_sessions(tmp_path):
+    from rpe_hchain_preparation_reuse import keeper_resource_predecessors
+    from rpe_pbs_pilot import session_pool
+    root=tmp_path/'new'; current=root/'allocations'/'current'; current.mkdir(parents=True)
+    binding=dict(token='pilot',managed_host='pbs0',managed_origin='reserved-nodes',managed_origin_host='slot')
+    central.write(current/'PILOT.json',binding)
+    central.write(current/'SESSION_START.json',{'job_id':'12.pbs','epoch':10})
+    generation=session_pool(root,binding)/'allocations'/'pilot'
+    (generation/'sessions').mkdir(parents=True)
+    for name, job, end in (('old','12.pbs',5),('wrong-job','13.pbs',5),('active','12.pbs',None),('later','12.pbs',20)):
+        old=tmp_path/name/'allocations'/name; old.mkdir(parents=True)
+        plan=old.parents[1]/'PLAN.json'; central.write(plan,{'packages':[{'id':'part'}]})
+        central.write(old/'SPEC.json',{'profile':{'pbs':{'offline_plan':{'path':str(plan),'sha256':hashlib.sha256(plan.read_bytes()).hexdigest()}}}})
+        central.write(old/'SESSION_START.json',{'job_id':job,'epoch':1})
+        if end is not None:
+            central.write(old/'SESSION_END.json',{'reason':'WORKER_EXIT','returncode':0,'epoch':end})
+        central.write(generation/'sessions'/f'{name}.json',{'directory':str(old)})
+    central.write(generation/'sessions/current.json',{'directory':str(current)})
+    assert keeper_resource_predecessors({'pbs':{'allocation_dir':str(current)}})==[
+        {'session_directory':str(tmp_path/'old/allocations/old'),'pbs_job':'12.pbs','package':'part'}]
 
 
 def test_molecule_profile_separation_preserves_shared_physical_storage_limit():

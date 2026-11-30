@@ -3,6 +3,7 @@ import base64
 from collections import Counter
 from contextlib import closing
 import hashlib
+import math
 import os
 import json
 from pathlib import Path
@@ -100,6 +101,159 @@ def ended_pbs_preparation_part(reference):
     if part not in {p['id'] for p in packages} or Path(part).name != part:
         raise ValueError('PBS preparation predecessor package differs')
     return root/'parts'/part
+
+
+def keeper_resource_predecessors(profile):
+    """Find earlier ended sessions of the same live physical reservation.
+
+    The existing keeper's session locators supply the references, so ordinary
+    RUN switches need no extra operator configuration or PBS status queries.
+    """
+    try:
+        from rpe_pbs_pilot import session_pool, sessions, safe_id
+        allocation = Path(profile['pbs']['allocation_dir']).resolve()
+        binding, started = (_read(allocation/name) for name in ('PILOT.json', 'SESSION_START.json'))
+        generation = session_pool(allocation.parents[1], binding)/'allocations'/safe_id(binding['token'])
+        earlier = list(sessions(generation))
+    except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return []
+    references = []
+    for session in earlier:
+        try:
+            session = session.resolve()
+            if session == allocation or session.parents[1] == allocation.parents[1]:
+                continue
+            start, end, spec = (_read(session/name) for name in ('SESSION_START.json', 'SESSION_END.json', 'SPEC.json'))
+            if (start['job_id'] != started['job_id'] or end['epoch'] > started['epoch']
+                    or end['reason'] not in ('WORKER_EXIT','WORKER_ERROR')):
+                continue
+            fixed = spec['profile']['pbs']['offline_plan']
+            raw = Path(fixed['path']).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != fixed['sha256']:
+                continue
+            references.extend(dict(session_directory=str(session), pbs_job=start['job_id'], package=p['id'])
+                              for p in json.loads(raw)['packages'])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+            continue
+    return references
+
+
+def _resource_runtime(profile):
+    """Compare the actual runtime, not the worker's spool or transport location."""
+    from trottertracks.rpe_preparation_worker import preparation_profile_core
+    core = preparation_profile_core(profile)
+    for key in ('host_id', 'storage_limit', 'prefix_cache_directory', 'host_prefix_cache_directories',
+                'parallel_hchain_readiness', 'persist_resource_offer'):
+        core.pop(key, None)
+    for manifest, root in (('preparation_adapter_manifest', 'preparation_adapter_root'),
+                           ('adapter_manifest', 'adapter_root')):
+        if isinstance(core.get(manifest), dict) and core[manifest].get('files'):
+            # A release that changes only controller/transport code can use
+            # the same operational sample. Actual adapter bytes must match.
+            core[manifest] = core[manifest]['files']
+            core.pop(root, None)
+    return core
+
+
+def _compatible_resource_classes(previous, current, peaks, provider_commit):
+    def stages(profile):
+        return {(r['stage'], r.get('source_commit')): _resource_runtime(r['profile'])
+                for r in profile.get('preparation_profiles', ()) if r.get('provider') == 'HCHAIN_SCOPED'}
+
+    old_stages, new_stages = stages(previous), stages(current)
+    q3_same = (_resource_runtime(previous) == _resource_runtime(current)
+               and previous.get('route_profiles') == current.get('route_profiles'))
+    result = {}
+    for kind, sample in peaks.items():
+        fields = kind.split(':')
+        if len(fields) >= 7 and fields[0] == 'preparation' and fields[2] == 'HCHAIN_SCOPED':
+            stage = (fields[1], fields[3])
+            if (fields[3] != provider_commit or stage not in new_stages
+                    or old_stages.get(stage) != new_stages[stage]):
+                continue
+        elif not (kind.startswith('q3:') and q3_same):
+            continue
+        if not isinstance(sample, dict):
+            continue
+        memory, cpus, observed = (sample.get('peak_rss_bytes'), sample.get('dp_workers'),
+                                  sample.get('observed_cpu_cores', 0))
+        if (type(memory) is int and memory > 0 and type(cpus) is int and cpus > 0
+                and type(observed) in (int, float) and math.isfinite(observed) and observed >= 0):
+            result[kind] = dict(peak_rss_bytes=memory, dp_workers=cpus, observed_cpu_cores=observed)
+    return result
+
+
+def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=()):
+    """Reuse successful terminal resource peaks from ended runs on this node.
+
+    No scientific result, cost, owner, capacity decision or throughput state
+    is transferred. A changed fixed plan/runtime or a different physical host
+    starts with the ordinary measurement policy instead.
+    """
+    from trottertracks.rpe_q3_timing import stamp
+    from trottertracks.rpe_q3_worker import atomic
+    run = Path(run).resolve()
+    profile = distributed.get('local_worker') or {}
+    if not (profile.get('slot_policy') or {}).get('separate_task_resources') or not profile.get('work_dir'):
+        return 0
+    work = Path(profile['work_dir']).resolve()
+    if not work.is_relative_to(run):
+        return 0  # do not seed a shared/live worker directory
+    predecessors = [Path(p).resolve() for p in prior_run_dirs if _positive_end(Path(p))]
+    for reference in settings.get('pbs_preparation_predecessors', ()):
+        try:
+            predecessors.append(ended_pbs_preparation_part(reference))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    host = stamp()['clock_id'].split(':', 1)[0]
+    path = work/'SLOT_STATE.json'
+    try:
+        current = _read(path) if path.is_file() else {}
+    except (OSError, ValueError):
+        return 0  # existing state handling remains the worker's responsibility
+    if not isinstance(current, dict) or (run/'distributed/QUEUE.sqlite3').is_file():
+        return 0  # same-run Resume retains its own worker state
+    merged = dict(current.get('task_resource_peaks') or {}) if (
+        current.get('task_resource_peak_scope') == 'SUCCESSFUL_TERMINAL_ONLY' or not current.get('schema')) else {}
+    inherited = set()
+    for prior in dict.fromkeys(predecessors):
+        if prior == run:
+            continue
+        try:
+            spec = _read(prior/'ROUND.json')
+            old = spec['hchain']
+            if (old['plan']['sha256'] != settings['plan']['sha256'] or
+                    any(old.get(k) != settings.get(k) for k in ('provider_source', 'assets', 'openblas_coretype',
+                        'spectral_signals', 'adaptive_kappa_planning', 'adaptive_price_calibration'))):
+                continue
+            previous = spec['executor']['distributed']['local_worker']
+            old_work = Path(previous['work_dir']).resolve()
+            if not old_work.is_relative_to(prior) or old_work == work:
+                continue
+            state = _read(old_work/'SLOT_STATE.json')
+            if (state.get('task_resource_peak_scope') != 'SUCCESSFUL_TERMINAL_ONLY' or
+                    state.get('decision_clock', {}).get('clock_id', '').split(':', 1)[0] != host):
+                continue
+            samples = _compatible_resource_classes(previous, profile, state.get('task_resource_peaks', {}),
+                                                    settings['provider_source']['commit'])
+            for kind, sample in samples.items():
+                existing = dict(merged.get(kind, {}))
+                for metric, value in sample.items():
+                    existing[metric] = max(existing.get(metric, 0), value)
+                if existing != merged.get(kind):
+                    merged[kind] = existing
+                    inherited.add(kind)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue  # missing optional telemetry is never a start fence
+    if inherited:
+        try:
+            work.mkdir(parents=True, exist_ok=True)
+            atomic(path, dict(current, task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',
+                              task_resource_peaks=merged,
+                              inherited_resource_classes=sorted(set(current.get('inherited_resource_classes', ())) | inherited)))
+        except OSError:
+            return 0
+    return len(inherited)
 
 
 def reuse_prior_leaves(executor,plan,settings,budgets,run):

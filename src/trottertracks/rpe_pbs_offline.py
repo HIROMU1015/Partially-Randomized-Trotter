@@ -842,6 +842,9 @@ class OfflineSearch:
             self.profile['slots'] = maximum
             self.profile['slot_policy'].update(mode='auto', initial_slots=initial, max_slots=maximum,
                 separate_task_resources=True, pack_measured_task_classes=True)
+            if plan['round'].get('hchain'):
+                self.profile['slot_policy'].update(mixed_cold_preparation_trials=True,
+                    preparation_trial_memory_bytes=plan['settings'].get('memory_bytes_per_task') or 0)
         self.directory = Path(directory)/'offline-search'
         if self.independent:
             durable = Path(profile['pbs']['independent_root']).resolve()
@@ -1330,6 +1333,10 @@ class OfflineSearch:
                 # Preserve block portability: physical host identity is
                 # attempt-local runtime metadata, never a ROUND field.
                 environment['RPE_Q3_MEASUREMENT_HOST_ID'] = self.profile['host_id']
+            if self.independent and spec.get('hchain') and self.profile['pbs'].get('allocation_dir'):
+                # The child imports the fixed checkout's scripts, unlike the
+                # portable worker launcher. Keep this locator runtime-only.
+                environment['RPE_HCHAIN_RESOURCE_ALLOCATION'] = self.profile['pbs']['allocation_dir']
             self.process = self.popen(command, stdin=subprocess.DEVNULL,
                                       stdout=log, stderr=subprocess.STDOUT, env=environment, **kwargs)
         self.part = path

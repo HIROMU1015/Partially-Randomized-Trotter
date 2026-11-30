@@ -515,6 +515,91 @@ def test_policy_packs_24_small_jobs_into_96_cpus_with_old_larger_worker_sample()
     assert offer['stage']=='MEASURED_TASK_HEADROOM'
 
 
+def test_fractional_cpu_load_is_summed_not_rounded_per_preparation():
+    kind = 'preparation:signal:HCHAIN_SCOPED:fixed:1::'
+    p = profile(separate_task_resources=True, pack_measured_task_classes=True, max_slots=96)
+    state = dict(task_resource_peaks={kind:dict(peak_rss_bytes=1024**3, dp_workers=1,
+                                              observed_cpu_cores=1.005)})
+    f = feedback(1, 10, ready_task_classes=[kind], ready_task_class_order=[kind]*100,
+                 mixed_task_class_quotas=True)
+    _, offer = R.decide_slots(p, state, resources(cpu=96, memory=350*1024**3, free=350*1024**3), [], f)
+    assert offer['slots'] == 95
+    assert offer['admitted_task_class_slots'] == {kind:95}
+    assert 95 * 1.005 <= 96 < 96 * 1.005
+    # An explicit, genuinely multi-core footprint is still charged in full.
+    state['task_resource_peaks'][kind]['dp_workers'] = 2
+    _, offer = R.decide_slots(p, state, resources(cpu=96, memory=350*1024**3, free=350*1024**3), [], f)
+    assert offer['slots'] == 48
+
+
+def test_hchain_cold_stage_trial_packs_once_and_does_not_become_a_measured_peak():
+    signal = 'preparation:signal:HCHAIN_SCOPED:fixed:1::'
+    compile = 'preparation:compile:HCHAIN_SCOPED:fixed:1::'
+    audit = 'preparation:audit:HCHAIN_SCOPED:fixed:1::'
+    p = profile(separate_task_resources=True, pack_measured_task_classes=True,
+                mixed_cold_preparation_trials=True, preparation_trial_memory_bytes=2_000_000)
+    state = dict(task_resource_peaks={signal:dict(peak_rss_bytes=1_000_000, dp_workers=1)})
+    jobs = [dict(state='RUNNING',resource_class=signal,current_rss_bytes=1_000_000,dp_workers=1)]*3
+    demand = feedback(1, 10, ready_task_class_order=[compile]*10+[signal]*10,
+                      mixed_task_class_quotas=True)
+    state, offer = R.decide_slots(p, state, resources(cpu=8, memory=24_000_000, free=21_000_000), jobs, demand, now=1)
+    assert offer['admitted_task_class_slots'] == {compile:1, signal:4}
+    assert offer['cold_preparation_trial_classes'] == [compile]
+    assert compile not in state['task_resource_peaks']
+    # The running provisional measurement retains its reservation even if
+    # another cold class becomes first in the queue; neither is measured yet.
+    jobs.append(dict(state='RUNNING', resource_class=compile, current_rss_bytes=2_000_000,
+                     peak_rss_bytes=2_000_000, dp_workers=1))
+    demand['ready_task_class_order'] = [audit]*10+[compile]*10+[signal]*10
+    state, offer = R.decide_slots(p, state, resources(cpu=8, memory=24_000_000, free=19_000_000), jobs, demand, now=80)
+    assert offer['admitted_task_class_slots'] == {signal:4}
+    assert not set((compile,audit)) & state['task_resource_peaks'].keys()
+    assert 'isolated_resource_class' not in offer
+    jobs[-1].update(state='TRANSFERRED',terminal_success=True,peak_rss_bytes=2_000_000)
+    state, offer = R.decide_slots(p, state, resources(cpu=8, memory=24_000_000, free=21_000_000), jobs, demand, now=81)
+    assert state['task_resource_peaks'][compile]['peak_rss_bytes'] == 2_000_000
+    assert offer['admitted_task_class_slots'][audit] == 1
+
+
+def test_cold_preparation_trial_waits_for_one_memory_reservation_not_whole_node():
+    signal = 'preparation:signal:HCHAIN_SCOPED:fixed:1::'
+    compile = 'preparation:compile:HCHAIN_SCOPED:fixed:1::'
+    p = profile(separate_task_resources=True, pack_measured_task_classes=True,
+                mixed_cold_preparation_trials=True, preparation_trial_memory_bytes=4_000_000)
+    state = dict(task_resource_peaks={signal:dict(peak_rss_bytes=1_000_000,dp_workers=1)})
+    jobs = [dict(state='RUNNING',resource_class=signal,current_rss_bytes=1_000_000,dp_workers=1)]*6
+    demand = feedback(1,10,ready_task_class_order=[compile]+[signal]*10,mixed_task_class_quotas=True)
+    state, offer = R.decide_slots(p,state,resources(cpu=8,memory=12_000_000,free=6_000_000),jobs,demand,now=1)
+    assert offer['slots'] == 0 and offer['capacity'] == 6
+    # Only two of six tasks must end to make the 6 MB trial reservation fit.
+    state, offer = R.decide_slots(p,state,resources(cpu=8,memory=12_000_000,free=8_000_000),jobs[:4],demand,now=2)
+    assert offer['admitted_task_class_slots'] == {compile:1}
+    assert offer['capacity'] == 5
+    # Unrelated provider/runtime samples are not an estimate for a new class.
+    state, offer = R.decide_slots(p,{},resources(cpu=8),[],demand,now=1)
+    assert offer['isolated_resource_class'] == compile and offer['slots'] == 1
+
+
+def test_unsuccessful_provisional_stage_trial_falls_back_to_isolated_measurement():
+    signal='preparation:signal:HCHAIN_SCOPED:fixed:1::'
+    compile='preparation:compile:HCHAIN_SCOPED:fixed:1::'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,
+              mixed_cold_preparation_trials=True,preparation_trial_memory_bytes=2_000_000)
+    state=dict(task_resource_peaks={signal:dict(peak_rss_bytes=1_000_000,dp_workers=1)})
+    demand=feedback(1,10,ready_task_class_order=[compile]*4+[signal]*4,mixed_task_class_quotas=True)
+    trial=dict(state='RUNNING',resource_class=compile,dp_workers=1,peak_rss_bytes=2_000_000)
+    state,offer=R.decide_slots(p,state,resources(),[trial],demand,now=1)
+    assert state['cold_preparation_trial_active']==compile
+    assert 'isolated_resource_class' not in offer
+    state,offer=R.decide_slots(p,state,resources(),[],demand,now=2)
+    assert offer['isolated_resource_class']==compile and offer['slots']==1
+    assert compile not in state['task_resource_peaks']
+    trial.update(state='TRANSFERRED',terminal_success=True)
+    state,offer=R.decide_slots(p,state,resources(),[trial],demand,now=3)
+    assert state['cold_preparation_trial_fallback']==[]
+    assert state['task_resource_peaks'][compile]['peak_rss_bytes']==2_000_000
+
+
 def test_forecast_index_matches_scan_and_does_not_share_mutable_results():
     from unittest.mock import patch
     target = dict(family='PF_STEP_COUNT_V1', shape=['H4','FULL'], provider='PF_COMPILE',

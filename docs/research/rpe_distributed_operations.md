@@ -1167,6 +1167,8 @@ U22の共通版統合では、native workerのみとrelay併用の照合を同�
 証拠：[固定入力の照合](../../artifacts/rpe_h6_haswell_startup_u01_20261129/PREFLIGHT.json)、[全prefixの観測と比較](../../artifacts/rpe_h6_haswell_startup_u01_20261129/RESULT.json)、[startup log](../../artifacts/rpe_h6_haswell_startup_u01_20261129/STARTUP.log)。今回の1回の数値startup許可は消費済み。
 
 - U14。workerが実行とローカル回収を完了して `COMPLETED_PENDING_TRANSFER` を報告した行は、通常の新規計算枠の上限計算から除く。元attemptの所有、結果回収、ストレージ予約、および明示したホスト受付上限・固定全体上限は維持する。
+- PBS独立H-chainの並列度改善。CPU実測の小数を各taskごとに整数へ切り上げず、実際の宣言CPU数を下限として合計する。例として1.005 CPUの準備が96 CPU上で動くとき、CPU会計上の上限は従来48件から95件となる（メモリ・実際のready件数・他の占有資源が別途制限する）。新しい準備stageは、同一provider・CPU数の完了済み実測と既存のallocationのtaskメモリ見積りを下限に、1件だけ暫定予約して既測定stageと併走できる。実機の空きRAMと既存の1.5倍余裕を適用し、実測がない全く新しいproviderは従来どおり隔離する。暫定値を完了実測として保存しない。優先された新stageの予約が収まるまで必要な分だけ既存計算の完了を待ち、node全体のdrainを要求しない。暫定試行が成功実測を残さず終了した場合、次の適格な試行は既存の隔離測定へ戻す（科学的な再試行の許可や投入を追加するものではない）。
+- RUN切替時の資源実測引継ぎ。同じPBS keeperの過去の終了済みsessionを計算ノード内で自動検出するほか、明示したpredecessor（PBS独立session/packageまたは通常の終了済みrun）も参照する。同一物理host・固定PLAN・科学provider・実行profileに一致する成功終端のCPU/RSSクラス値のみを新runのnative workerに最大値で取り込む。準備adapterの内容が同じでtransportの配置・commitだけが変わる場合も対象。元の占有、slot数、試行中の測定、rateや科学結果・予算・STOPは移さない。同じrunのResumeは元のstateを維持し、異なるhostまたは実行条件にはそのまま適用しない。固定ROUNDへの変更や追加のPBS照会は行わない。
 - U23（相互所有照合）。既存H-chainの通常Resumeは固定roundの過去run一覧にない同一evaluation identityの後続runも確認する。方式が重なり、終了記録が未確定の後続runは通常の§10.5保留理由に含める。run identity・固定予算・保存roundは変更しない。
 
 ### 保存済みH-chain探索結果のHTML表示

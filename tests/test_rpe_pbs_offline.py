@@ -199,6 +199,10 @@ def test_independent_preparation_export_and_exact_reuse(tmp_path, hchain, invali
     atomic(allocation/'PROFILE.json',profile)
     search=OfflineSearch(plan,profile,allocation,{'cpu_count':8,'maximum_slots':8,'memory_bytes':12*rpe_pbs.GIB},
                          popen=lambda *a,**k:SimpleNamespace(poll=lambda:None))
+    policy=search.profile['slot_policy']
+    assert policy.get('mixed_cold_preparation_trials',False) is hchain
+    if hchain:
+        assert policy['preparation_trial_memory_bytes']==plan['settings']['memory_bytes_per_task']
     block=pbs_parts(plan)[0]
     part=durable/'parts'/block['id'];part.mkdir(parents=True)
     request=normalize_preparation_request(dict(route={'kind':'preparation'},
@@ -925,6 +929,29 @@ def test_independent_input_wait_is_not_relaunched_on_timer_alone(tmp_path, monke
     other.recheck_at = 0
     assert other.advance(disconnected=False, runnable=True, batch=8)
     assert len(launches) == 2
+
+
+def test_independent_hchain_resource_locator_is_runtime_only(tmp_path, monkeypatch):
+    from trottertracks import rpe_pbs_offline as offline
+    path=tmp_path/'part';path.mkdir()
+    allocation=str(tmp_path/'allocation')
+    spec={'hchain':{'plan':'fixed'},'executor':{'distributed':{}}}
+    monkeypatch.setattr(offline,'part_documents',lambda *args: ({},spec))
+    search=object.__new__(OfflineSearch)
+    search.independent=True;search.plan={'round':{'hchain':{'plan':'fixed'}}}
+    search.profile={'host_id':'pbs0','pbs':{'allocation_dir':allocation}}
+    search.claim=None;search.environment={}
+    search._entry=lambda:ROOT/'scripts/run_rpe_method_optimizer.py'
+    search._recover_fixed_input_failure=lambda *_:None
+    search._controller_command=lambda entry:[str(entry)]
+    captured=[]
+    def fake_launch(command, **kwargs):
+        captured.append(kwargs['env'])
+        return SimpleNamespace(poll=lambda:None)
+    search.popen=fake_launch
+    assert search._start_part(path,{'id':'part'},1)
+    assert captured[0]['RPE_HCHAIN_RESOURCE_ALLOCATION']==allocation
+    assert read(path/'ROUND.json')==spec
 
 
 def test_preparation_budget_weighting_preserves_total_and_zero_leaf_blocks():

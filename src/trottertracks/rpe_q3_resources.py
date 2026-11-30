@@ -832,11 +832,15 @@ def cross_release_trial_reservations(measured, waiting):
     return result
 
 
-def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False, single_trials=()):
+def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False, single_trials=(), reserve_trial_headroom=()):
     """Pack measured demand in priority order, charging each class separately."""
     def footprint(kind):
         sample = peaks[kind]
-        cpu_need = max(sample.get('declared_cpu',0), min(cpu, math.ceil(max(1, sample.get('dp_workers', 0), sample.get('observed_cpu_cores', 0)))))
+        # CPU time / wall time is a fractional load, not a thread count.
+        # Rounding each 1.005-core job to two cores wastes almost half of a
+        # node. Sum the actual estimate while keeping the configured CPU
+        # footprint as its lower bound.
+        cpu_need = max(sample.get('declared_cpu',0), min(cpu, max(1, sample.get('dp_workers', 0), sample.get('observed_cpu_cores', 0))))
         return cpu_need, math.ceil(sample['peak_rss_bytes'] * 1.5)
 
     free_cpu, free_memory = cpu, memory
@@ -870,6 +874,11 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
             fits=min(fits, 0 if any(job.get('resource_class')==kind for job in occupied) else 1)
         if explicit is not None:
             fits = min(fits, explicit-len(occupied)-total)
+        if (fits <= 0 and kind in reserve_trial_headroom and kind == waiting[0]
+                and not any(job.get('resource_class') == kind for job in occupied)):
+            # Do not refill the last free resources indefinitely ahead of the
+            # next cold trial. Wait only until that one reservation fits.
+            break
         if fits > 0:
             quotas[kind] = fits
             total += fits
@@ -878,6 +887,42 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
             free_cpu -= fits*cpu_need
             free_memory -= fits*rss
     return total, list(quotas), len(occupied)+total, len(occupied)+total, quotas
+
+
+def _cold_hchain_preparation_trial(measured, known, waiting, occupied, resources, minimum_memory):
+    """Reserve one provisional preparation trial alongside measured work.
+
+    Use the existing allocation's per-task memory estimate and the largest
+    successful sample of this provider/CPU footprint. This is an operational
+    estimate, not a measured peak for the new stage. If there is no comparable
+    provider sample, retain the ordinary isolated first measurement.
+    """
+    def key(kind):
+        items = kind.split(':') if isinstance(kind, str) else []
+        if (len(items) >= 7 and items[0] == 'preparation' and
+                items[2] == 'HCHAIN_SCOPED' and items[4].isdigit() and int(items[4]) > 0):
+            return items[3], int(items[4])
+        return None
+
+    cold = [k for k in occupied if k and not known.get(k, {}).get('peak_rss_bytes')]
+    if len(cold) > 1 or (cold and key(cold[0]) is None):
+        return {}
+    # Keep the same provisional reservation until its running trial ends;
+    # otherwise a change of queue order could abandon its memory accounting.
+    candidate = cold[0] if cold else next((k for k in waiting if key(k) is not None
+                   and not known.get(k, {}).get('peak_rss_bytes')), None)
+    if candidate is None:
+        return {}
+    compatible = key(candidate)
+    samples = [s for k, s in measured.items() if key(k) == compatible and s.get('peak_rss_bytes', 0) > 0]
+    if not samples:
+        return {}
+    peak = max(minimum_memory or 0, *(s['peak_rss_bytes'] for s in samples))
+    memory = resources.get('allowed_memory_bytes')
+    cpu = resources.get('allowed_cpu_count')
+    if not memory or not cpu or math.ceil(peak * 1.5) > memory or compatible[1] > cpu:
+        return {}
+    return {candidate: dict(peak_rss_bytes=peak, dp_workers=compatible[1], declared_cpu=compatible[1])}
 
 
 def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None):
@@ -904,6 +949,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
     declared_classes = set()
     inferred_classes = set()
     cross_release_trials = set()
+    preparation_trials = set()
     pack_classes = policy.get('pack_measured_task_classes') is True
     if policy.get('separate_task_resources'):
         if state.get('schema')=='RPE_Q3_SLOT_STATE_V1' and state.get('task_resource_peak_scope')!='SUCCESSFUL_TERMINAL_ONLY':
@@ -967,6 +1013,27 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             if cpus>sample.get('dp_workers',0):declared_classes.add(kind)
             sample['declared_cpu']=cpus
             sample['dp_workers']=max(cpus,sample.get('dp_workers',0))
+        if pack_classes and policy.get('mixed_cold_preparation_trials') is True:
+            # The existing per-task estimate provides the floor, even when
+            # a preceding signal/compile stage had a smaller observed RSS.
+            fallback = {kind for kind in state.get('cold_preparation_trial_fallback', ())
+                        if not measured_peaks.get(kind, {}).get('peak_rss_bytes')}
+            previous_cold = state.pop('cold_preparation_trial_active', None)
+            if (previous_cold and previous_cold not in occupied_classes
+                    and not measured_peaks.get(previous_cold, {}).get('peak_rss_bytes')):
+                # An actual trial ended without a successful resource sample.
+                # The next eligible attempt measures alone instead of repeating
+                # the same speculative co-run. No scientific retry is created.
+                fallback.add(previous_cold)
+            state['cold_preparation_trial_fallback'] = sorted(fallback)
+            provisional = _cold_hchain_preparation_trial(measured_peaks, peaks,
+                [kind for kind in feedback.get('ready_task_class_order', ()) if kind not in fallback], occupied_classes,
+                resources, policy.get('preparation_trial_memory_bytes', 0))
+            provisional = {kind: sample for kind, sample in provisional.items() if kind not in fallback}
+            peaks.update(provisional)
+            preparation_trials.update(provisional)
+            if active_trial := preparation_trials & occupied_classes:
+                state['cold_preparation_trial_active'] = next(iter(active_trial))
         # Running observations increase an established/provisional
         # reservation, but cannot by themselves establish a measured class.
         for kind, sample in running_lower.items():
@@ -994,7 +1061,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 isolated = previous_trial
             elif cold_running:
                 isolated = min(cold_running)
-            elif cold_head and (not pack_classes or not occupied or drain_due):
+            elif cold_head and not (preparation_trials & occupied_classes) and (not pack_classes or not occupied or drain_due):
                 # Give the highest-priority cold request a turn after current
                 # work drains. Do not use a measured offer to start it.
                 isolated = waiting[0]
@@ -1090,7 +1157,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             and resources.get('allocation_bounds_complete') is not False and not unmeasured_class):
         mixed = feedback.get('mixed_task_class_quotas') is True
         slots, offered_classes, cpu_limit, memory_limit, quotas = _measured_class_slots(
-            waiting, offered_classes, peaks, jobs, resources, cpu, memory, explicit, mixed=mixed, single_trials=cross_release_trials)
+            waiting, offered_classes, peaks, jobs, resources, cpu, memory, explicit, mixed=mixed,
+            single_trials=cross_release_trials | preparation_trials, reserve_trial_headroom=preparation_trials)
         if mixed:
             class_quotas = quotas
         target = occupied + slots
@@ -1108,8 +1176,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 state['isolated_resource_class'] = isolated
                 stage = 'ISOLATED_RESOURCE_CLASS_TRIAL'
                 reasons = ['No measured class fits; sample one unmeasured class on the idle host']
-    if (declared_classes or inferred_classes) and stage=='MEASURED_TASK_HEADROOM':stage='DECLARED_OR_MEASURED_TASK_HEADROOM'
-    reported_peak = max((v.get('peak_rss_bytes',0) for v in measured_peaks.values()),default=0) if (declared_classes or inferred_classes) else peak
+    if (declared_classes or inferred_classes or preparation_trials) and stage=='MEASURED_TASK_HEADROOM':stage='DECLARED_OR_MEASURED_TASK_HEADROOM'
+    reported_peak = max((v.get('peak_rss_bytes',0) for v in measured_peaks.values()),default=0) if (declared_classes or inferred_classes or preparation_trials) else peak
     state.update(schema='RPE_Q3_SLOT_STATE_V1', target_slots=target, peak_job_rss_bytes=reported_peak, peak_job_cpu_cores=observed_cpu,
                  stage=stage, feedback=feedback, decision_clock=stamp(), monotonic=now)
     report=dict(schema=SCHEMA, mode='AUTO', capacity=target, slots=max(0,target-occupied),
@@ -1128,6 +1196,9 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
     if cross_release_trials:
         report['cross_release_trial_classes']=sorted(cross_release_trials)
         report['memory_estimate_scope']='PROVISIONAL_SAME_WORKLOAD_SHAPE_CROSS_SOURCE_SINGLE_TRIAL_WITH_HEADROOM'
+    if preparation_trials:
+        report['cold_preparation_trial_classes']=sorted(preparation_trials)
+        report['memory_estimate_scope']='PROVISIONAL_HCHAIN_PREPARATION_SINGLE_TRIAL_WITH_HEADROOM'
     if offered_classes is not None:
         report['admitted_task_classes'] = offered_classes
     if class_quotas is not None:

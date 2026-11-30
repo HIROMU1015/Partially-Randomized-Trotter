@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -846,6 +847,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         spec = dict(spec, executor=dict(spec["executor"], distributed=distributed))
     screen = price_screen(provider, seed_plan if adaptive is not None else plan, run, settings, full_plan=full_plan)
     excluded = screen.update() if screen is not None else set()
+    from rpe_hchain_preparation_reuse import keeper_resource_predecessors, seed_prior_worker_resources
+    resource_settings = settings
+    if (allocation := os.environ.get('RPE_HCHAIN_RESOURCE_ALLOCATION')) and not (run/'distributed/QUEUE.sqlite3').is_file():
+        predecessors = keeper_resource_predecessors({'pbs':{'allocation_dir':allocation}})
+        if predecessors:
+            resource_settings = dict(settings, pbs_preparation_predecessors=[
+                *settings.get('pbs_preparation_predecessors', ()), *predecessors])
+    seed_prior_worker_resources(run, resource_settings, distributed,
+                                [(Path(root) / p).resolve() for p in spec['executor'].get('prior_run_dirs', ())])
     if legacy is not None:
         legacy_io.seed_local_worker(legacy, distributed)
     # Runtime-only start fence: the durable graph and scientific scope never change.
