@@ -1016,8 +1016,8 @@ def select_named_pbs_reservations(distributed, slots, execution_hosts=None):
     return hosts
 
 
-def file_assignment_fleet_recovery(launch, ended, recovery, plan, allocations, namespace):
-    """A multi-node predecessor is settled only when every session/package is accounted for."""
+def settled_file_assignment_inventory(launch, recovery, plan, allocations, namespace):
+    """Validate the collected terminal inventory without claiming raw result adoption."""
     tokens = launch['sessions']
     expected_packages = {unit['id'] for unit in plan['packages']}
     rows = recovery.get('sessions', {})
@@ -1026,10 +1026,7 @@ def file_assignment_fleet_recovery(launch, ended, recovery, plan, allocations, n
     if (recovery.get('status') != 'PASS' or recovery.get('namespace') != namespace
             or recovery.get('plan_sha256') != plan_sha or len(tokens) < 2
             or set(tokens) != set(rows) or set(allocations) != set(tokens.values())
-            or set(packages) != expected_packages or not expected_packages
-            or ended.get('session_ends') != {host: r['session_end'] for host,r in rows.items()}
-            or ended.get('allocation_ends', {}) != {host:r['allocation_end'] for host,r in rows.items() if 'allocation_end' in r}
-            or ended.get('pbs_jobs') != {host: (r['session_start'] or {}).get('job_id') for host,r in rows.items()}):
+            or set(packages) != expected_packages or not expected_packages):
         raise ValueError('PBS file-assignment predecessor has no settled final fleet inventory')
     for host, token in tokens.items():
         row = rows[host]
@@ -1063,6 +1060,16 @@ def file_assignment_fleet_recovery(launch, ended, recovery, plan, allocations, n
                 or any(state not in ('ACCEPTED','CANCELLED','QUEUED') or type(n) is not int or n < 0
                        for counts in row['counts'].values() for state,n in counts.items())):
             raise ValueError('PBS file-assignment predecessor has no settled final package inventory')
+    return rows
+
+
+def file_assignment_fleet_recovery(launch, ended, recovery, plan, allocations, namespace):
+    """Keep the ordinary handoff's independent local EXIT reconciliation."""
+    rows = settled_file_assignment_inventory(launch, recovery, plan, allocations, namespace)
+    if (ended.get('session_ends') != {host: r['session_end'] for host,r in rows.items()}
+            or ended.get('allocation_ends', {}) != {host:r['allocation_end'] for host,r in rows.items() if 'allocation_end' in r}
+            or ended.get('pbs_jobs') != {host: (r['session_start'] or {}).get('job_id') for host,r in rows.items()}):
+        raise ValueError('PBS file-assignment predecessor has no settled final fleet inventory')
     return rows
 
 

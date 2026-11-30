@@ -213,6 +213,32 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(RequestError, 'rpe_method_optimizer'):
             schedule_driver(self.config, run, selection)
 
+    def test_selected_schedule_checks_archive_modules_without_changing_old_contract(self):
+        from hashlib import sha256
+        from trottertracks.rpe_local0_search import schedule_driver, SCHEDULE_PREPARATION_MODULES
+        run = self.home/'run'
+        write(run/'APPLIED_SCOPE.json', dict(run_id=run.name, entry='schedule'))
+        operations = self.home/'operations'
+        driver = operations/'scripts/run_rpe_schedule_search.py'
+        driver.parent.mkdir(parents=True)
+        driver.write_text('# Artificial deployment\n')
+        modules = operations/'src/trottertracks'
+        modules.mkdir(parents=True)
+        names = (*SCHEDULE_PREPARATION_MODULES,'rpe_preparation_retention','pf_distributed_preparation')
+        hashes = {}
+        for name in names:
+            path = modules/(name+'.py')
+            path.write_text('# Artificial '+name+'\n')
+            hashes[name]=sha256(path.read_bytes()).hexdigest()
+        selection = dict(run_id=run.name,base_source=self.config['code_source'],root=str(operations),
+                         driver_sha256=sha256(driver.read_bytes()).hexdigest(),preparation_sha256=hashes)
+        self.assertEqual(schedule_driver(self.config,run,selection),driver)
+        self.assertEqual(schedule_driver(self.config,run,dict(selection,preparation_sha256={
+            name:hashes[name] for name in SCHEDULE_PREPARATION_MODULES})),driver)
+        (modules/'rpe_preparation_retention.py').write_text('# Changed\n')
+        with self.assertRaisesRegex(RequestError,'rpe_preparation_retention'):
+            schedule_driver(self.config,run,selection)
+
     def test_selected_resume_accepts_pinned_old_and_new_local_transport(self):
         from unittest.mock import patch
         from hashlib import sha256

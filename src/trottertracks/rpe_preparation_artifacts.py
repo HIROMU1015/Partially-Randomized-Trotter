@@ -61,6 +61,7 @@ def copy_file(source, target):
 
 class ArtifactCache:
     def __init__(self, root, *, prior_roots=()):
+        prior_roots = tuple(prior_roots)
         self.root = Path(root).resolve()
         self.prior_roots = tuple(dict.fromkeys(Path(path).resolve() for path in prior_roots
                                                if Path(path).resolve() != self.root))
@@ -70,6 +71,13 @@ class ArtifactCache:
         self._inventory_lock = threading.Lock()
         self._inventory = {}
         self._archive_directories = None
+        # Cold storage may replace distributed/artifacts with a symlink.
+        # Preserve the original RUN-relative path for reclamation receipts,
+        # while ordinary CAS access continues to use the physical location.
+        logical = (Path(root), *(Path(path) for path in prior_roots))
+        self._archive_roots = tuple(dict.fromkeys(
+            candidate for path in logical for candidate in
+            (Path(os.path.abspath(path)), path.parent.resolve()/path.name, path.resolve())))
 
     @staticmethod
     def _identity(path):
@@ -87,7 +95,7 @@ class ArtifactCache:
         # workers; those workers have no central archive catalog.
         if __name__.endswith('._pipeline_preparation_artifacts'):
             return None
-        roots = (self.root, *self.prior_roots)
+        roots = self._archive_roots
         if not any(root.name == 'artifacts' and root.parent.name == 'distributed' for root in roots):
             return None
         from .rpe_preparation_retention import archive_directories, archived_bundle
