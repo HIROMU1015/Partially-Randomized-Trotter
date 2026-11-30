@@ -278,7 +278,7 @@ class ContinuationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'hold changed'):
             verify_prior_q3_holds(self.root,self.successor,problem,spec)
 
-    def test_prior_hold_keeps_the_exact_shots_out_of_dispatch_and_adoption(self):
+    def test_prior_hold_returns_exact_failed_shots_to_dispatch(self):
         problem, context, _ = fixture(['TRUNCATED_PF'], 1)
         problem.update(problem={'system': 'ARTIFICIAL'}, rpe={}, target={})
         candidate, = context['candidates']
@@ -314,8 +314,9 @@ class ContinuationTests(unittest.TestCase):
                               prior_q3_holds=holds.values(), standby=standby, prefetch_state=lambda: {'capacity': 2})
         self.assertEqual(report['new_calls'], 1)
         self.assertEqual(backend.answer.call_args.args[0]['vector'], (1,)*26)
-        self.assertTrue(all(p['vector'] == (1,)*26 for args, _ in standby.call_args_list
-                            for p in [args[0], *args[1]]))
+        self.assertTrue(holds[str(job)]['technical_recovery'])
+        offered={p['vector'] for args,_ in standby.call_args_list for p in [args[0],*args[1]]}
+        self.assertIn(tuple(n for pair in zip(request['N_X'],request['N_Y']) for n in pair),offered)
         self.assertEqual(report['prior_q3_holds'][0]['job_id'], job_id)
         fixed['attempt_id'] = 'different'
         with self.assertRaisesRegex(ValueError, 'no longer matches'):

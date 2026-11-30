@@ -84,6 +84,22 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(ex.rpc('/v1/complete',payload),dict(ok=True,duplicate=False))
         self.assertEqual(ex.for_method('PR_PAULI').answer(self.proposal('recoverable'))['status'],O.PASS)
 
+    def test_unknown_without_exit_proof_can_requeue_when_all_slots_are_occupied(self):
+        ex=self.executor(capacity=1)
+        task=self.enqueue(ex,'uncertain-exit')
+        original,=self.poll(ex,1)['assignments']
+        ex.rpc('/v1/state',dict(host_id='server1',job_id=original['job_id'],attempt_id=original['attempt_id'],
+            state='UNKNOWN',detail=dict(automatic_retry=False,reason='LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT')))
+        with ex.store._connection(write=True) as db:
+            db.execute('UPDATE jobs SET updated_epoch=? WHERE job_id=?',(time.time()-100,original['job_id']))
+        ex.state.technical_q3_scan_after=0
+        self.assertFalse(self.poll(ex,0)['assignments'])
+        self.assertEqual(ex.store.row(task.job.name)['state'],'QUEUED')
+        retry,=self.poll(ex,1)['assignments']
+        self.assertEqual(retry['job_id'],original['job_id'])
+        self.assertNotEqual(retry['attempt_id'],original['attempt_id'])
+        self.assertEqual(ex.rpc('/v1/complete',self.completion(retry)),dict(ok=True,duplicate=False))
+
     def test_actual_user_stop_still_cancels_unclaimed_job(self):
         executor=self.executor()
         queued=self.enqueue(executor,'queued-before-stop')

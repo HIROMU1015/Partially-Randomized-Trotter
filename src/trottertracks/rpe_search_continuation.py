@@ -444,12 +444,12 @@ def _legacy_failed_return(parent, job, fixed, problem):
             or job_id not in check.get('checked_job_ids', [])
             or check.get('job_process_ids', {}).get(job_id) != dict(pid=launch['pid'], parent_pid=starting['parent_pid'])):
         raise ValueError('Legacy Q3 source host still owns an attempt or check differs: ' + job_id)
-    from .rpe_q3_recovery import potential_scientific_evidence, interrupted_signal
+    from .rpe_q3_recovery import retry_blocked_by_saved_evidence, interrupted_signal
     signal=receipt.get('signal') or (-receipt['returncode'] if receipt['returncode']<0 else None)
     reason=interrupted_signal(dict(returncode=None,signal=signal))
-    recovery=dict(technical_recovery=True,legacy_terminal=True) if reason and not potential_scientific_evidence(job) else {}
+    recovery=dict(technical_recovery=True,legacy_terminal=True) if not retry_blocked_by_saved_evidence((job,),historical=True) else {}
     return dict(fixed, parent_directory=str(parent), configuration_id=request['configuration_id'],
-                N_X=request['N_X'], N_Y=request['N_Y'], reason=reason if recovery else 'LEGACY_FAILED_RETURN_NO_RETRY',**recovery)
+                N_X=request['N_X'], N_Y=request['N_Y'], reason=reason or 'LEGACY_FAILED_RETURN_NO_RETRY',**recovery)
 
 
 def verify_prior_q3_holds(root, run, problem, spec):
@@ -497,8 +497,8 @@ def verify_prior_q3_holds(root, run, problem, spec):
                     continue
                 if str(directory).encode() in command:
                     raise ValueError('Prior local Q3 still has a live owner: '+job_id)
-            from .rpe_q3_recovery import potential_scientific_evidence
-            recoverable=not potential_scientific_evidence(job)
+            from .rpe_q3_recovery import retry_blocked_by_saved_evidence
+            recoverable=not retry_blocked_by_saved_evidence((job,),historical=True)
             holds[str(job)] = dict(fixed, parent_directory=str(parent),
                                   configuration_id=request['configuration_id'], N_X=request['N_X'],
                                   N_Y=request['N_Y'], reason='INTERRUPTED_RESULT_PERSISTENCE_NO_RETRY',
@@ -552,10 +552,10 @@ def verify_prior_q3_holds(root, run, problem, spec):
                     or (job/'PROCESS_RETURN.json').exists()
                     or _has_local_owner(launch.get('pid'), parent)):
                 raise ValueError('Prior Q3 replay requires a stopped, interrupted attempt: '+job_id)
-        from .rpe_q3_recovery import proven_technical_exit, terminal_unknown
-        recoverable = (terminal and terminal_unknown(job, job_id) is not None or
-                       not terminal and proven_technical_exit(dict(job_id=job_id, method=method,
-                           host_id=row[2], attempt_id=row[3], request_sha256=row[4], state=row[0], detail=detail)))
+        from .rpe_q3_recovery import retry_proof
+        recoverable = not fixed.get('replay_exact') and retry_proof(dict(job_id=job_id,method=method,
+            host_id=row[2],attempt_id=row[3],request_sha256=row[4],state=row[0],detail=detail,
+            completion_sha256=row[9]),job,historical=True) is not None
         holds[str(job)] = dict(fixed, parent_directory=str(parent), method=method,
                                configuration_id=request['configuration_id'], N_X=request['N_X'], N_Y=request['N_Y'],
                                reason=reason, **({'technical_recovery':True} if recoverable else {}))

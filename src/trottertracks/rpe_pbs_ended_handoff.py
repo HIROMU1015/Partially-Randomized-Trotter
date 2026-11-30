@@ -143,8 +143,11 @@ def verify_unknown_q3(history, fixed, problem):
             or (job/'OUTCOME.json').exists() or read(job/'REQUEST.json') != request
             or read(original/'REQUEST.json') != request or read(job/'LAUNCH.json') != launch):
         raise ValueError('Unresolved PBS Q3 evidence differs')
+    from .rpe_q3_recovery import retry_blocked_by_saved_evidence
+    recoverable=not retry_blocked_by_saved_evidence((job,original,path),historical=True)
     return dict(fixed, parent_directory=str(history.resolve()), configuration_id=request['configuration_id'],
-                N_X=request['N_X'], N_Y=request['N_Y'], reason='ENDED_PBS_ATTEMPT_UNKNOWN_NO_RETRY')
+                N_X=request['N_X'], N_Y=request['N_Y'], reason='ENDED_PBS_ATTEMPT_UNKNOWN_NO_RETRY',
+                **({'technical_recovery':True,'legacy_terminal':True} if recoverable else {}))
 
 
 def failed_preparations(history, problem):

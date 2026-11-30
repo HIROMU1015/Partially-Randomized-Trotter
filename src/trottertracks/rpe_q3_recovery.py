@@ -146,7 +146,7 @@ def worker_exit(directory, assignment, *, ended, pbs_proof=None):
 
 def retry_reason(reason):
     return isinstance(reason,str) and (reason in ('TECHNICAL_MEMORY_ERROR', 'PBS_PHYSICAL_ALLOCATION_ENDED',
-                                 'PBS_KEEPER_SESSION_ENDED', 'WORKER_SESSION_ENDED_WITHOUT_RECEIPT')
+                                 'PBS_KEEPER_SESSION_ENDED', 'WORKER_SESSION_ENDED_WITHOUT_RECEIPT', 'Q3_FAILED_OR_UNCONFIRMED')
                 or re.fullmatch(r'(?:TECHNICAL_ERRNO_(5|11|12|28|32|103|104|110|111|122)|WORKER_ABNORMAL_SIGNAL_(2|9|15))', reason) is not None)
 
 
@@ -161,53 +161,82 @@ def proven_technical_exit(row):
                 and retry_reason(reason))
 
 
-def retry_proof(row, directory):
-    """One eligibility decision for dispatch, selector waiting and handoff.
+# Explicit scientific exclusions still stop a retry. Unknown/uncategorized
+# failures are not a scientific verdict (user policy 2026-12-01).
+SCIENCE_STOPS = ('COUNT_ONLY_SCOPE_EXCEEDED', 'OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN',
+                 'SCIENTIFIC_STOP', 'ARTIFICIAL_GATE_FAILURE', 'ACCEPTED_SUMMARY_INPUTS_UNAVAILABLE')
 
-    A transferred UNKNOWN may have identical copies in the publication,
-    transfer or an interrupted attempt archive. Never choose one copy over a
-    conflicting scientific or incomplete result. Split but consistent copies
-    after an interrupted archive are enough to finish that same archive.
+
+def retryable_reason(reason, *, historical=False):
+    text=str(reason or '')
+    if any(code in text for code in SCIENCE_STOPS):
+        return False
+    if not historical and any(code in text for code in ('OPERATOR_PBS_ATTEMPT_STOP','USER_REQUESTED_STOP','STOP_REQUESTED')):
+        return False
+    return True
+
+
+def retry_blocked_by_saved_evidence(paths, *, historical=False):
+    """Keep actual numerical verdicts and explicit STOPs, not partial output.
+
+    An unreadable or incomplete result alone is no longer a permanent hold.
+    The old attempt's files are retained and ordinary collection is preferred.
+    """
+    import os
+    for directory in map(Path, paths):
+        for root, dirs, files in os.walk(directory):
+            dirs[:]=[d for d in dirs if d not in ('_dry_check','attempt-history')]
+            if any(name=='STOP' or name.endswith('STOP.json') for name in files):
+                return True
+            if not historical and any(name in ('PBS_ATTEMPT_STOP_REQUEST.json','PBS_ATTEMPT_INTERRUPTED.json') for name in files):
+                return True
+            for name in ('OUTCOME.json','COLLECTED_OUTCOME.json'):
+                if name not in files:continue
+                outcome=read(Path(root)/name)
+                if outcome and (outcome.get('status') in (
+                        'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD','INCONCLUSIVE')
+                        or not retryable_reason(outcome.get('reason'),historical=historical)):
+                    return True
+    return False
+
+
+def retry_proof(row, directory, *, historical=False):
+    """Allow a failed/UNKNOWN allocation to retry without a known exit cause.
+
+    A positive exit receipt is still useful for accounting; absence of one is
+    recorded as unknown, not invented as a proven exit. Keep every old attempt.
     """
     if (not row or row.get('state') not in ('UNKNOWN','ACCEPTED') or not row.get('attempt_id')
             or not row.get('host_id') or row['method'].startswith('PREPARATION:')
             or (row.get('detail') or {}).get('prior_partition_reuse')):
         return None
-    if row['state']=='ACCEPTED':
-        if row['detail'].get('outcome_status')!='UNKNOWN' or not row.get('completion_sha256'):
-            return None
-    elif not proven_technical_exit(row):
+    detail=row['detail']
+    if row['state']=='ACCEPTED' and (detail.get('outcome_status')!='UNKNOWN' or not row.get('completion_sha256')):
+        return None
+    if not retryable_reason(detail.get('reason'),historical=historical):
+        return None
+    if not historical and any((detail.get(key) or {}).get('operator_stop') is True
+                              for key in ('technical_q3_exit','pbs_attempt_exit')):
         return None
     directory=Path(directory)
     archive=directory/'attempt-history'/row['attempt_id']
     transfer=directory.parents[2]/'distributed'/'transfers'/row['job_id']/row['attempt_id']
     copies=(directory,transfer,archive)
-    if any(potential_scientific_evidence(path) for path in copies):
+    if retry_blocked_by_saved_evidence(copies,historical=historical):
         return None
-    if row['state']=='UNKNOWN':
-        if any((path/name).exists() for path in copies for name in ('OUTCOME.json','PROCESS_RETURN.json')):
-            return None
+    if proven_technical_exit(row):
         return row['detail']['technical_q3_exit']
-    values=[]
-    for name in ('OUTCOME.json','PROCESS_RETURN.json'):
-        available=[read(path/name) for path in copies if (path/name).exists()]
-        if not available or not isinstance(available[0],dict) or any(value!=available[0] for value in available):
-            return None
-        values.append(available[0])
-    reasons={reason for path in copies if (reason:=terminal_log_reason(path/'WORKER_EXECUTE.log'))}
-    if len(reasons)>1:
-        return None
-    reason=_terminal_unknown_reason(*values,row['job_id'],next(iter(reasons),None))
-    if not reason:
-        return None
-    return dict({key:row[key] for key in IDENTITY},reason=reason,session_ended=True,
+    reason=next((reason for path in copies if (reason:=terminal_unknown(path,row['job_id']))),None)
+    # The original recorded state and any incomplete results stay intact. A
+    # started or ambiguous attempt remains charged. Do not invent end evidence.
+    return dict({key:row[key] for key in IDENTITY},reason=reason or 'Q3_FAILED_OR_UNCONFIRMED',
+                session_ended=True if row['state']=='ACCEPTED' else None,
                 operator_stop=False,scientific_execution_started=True)
 
 
 def legacy_retryable(hold):
-    # Only called on a verified, reconciled legacy handoff (never raw user text).
-    reason=hold.get('reason')
-    return reason in LEGACY_REASONS or retry_reason(reason) or technical_exception_reason(reason) is not None
+    # Called only after the ordinary prior-scope/request/parent checks.
+    return not hold.get('replay_exact') and retryable_reason(hold.get('reason'),historical=True)
 
 
 def prior_terminal_failure(job):
@@ -223,7 +252,7 @@ def prior_terminal_failure(job):
         if not launch or not end or not launch.get('invocation_id') or launch['invocation_id'] != end.get('invocation_id'):
             return None
         owner, request = read(job/'LAUNCH.json'), read(job/'REQUEST.json')
-        if not owner or not request or potential_scientific_evidence(job):
+        if not owner or not request:
             return None
         with closing(sqlite3.connect((parent/'distributed/QUEUE.sqlite3').resolve().as_uri()+'?mode=ro', uri=True)) as db:
             db.row_factory = sqlite3.Row
@@ -236,7 +265,7 @@ def prior_terminal_failure(job):
                 (job.parent.name, owner.get('host_id'), owner.get('attempt_id'), digest(request))
                 or (request.get('method'), request.get('request_id')) != (row['method'],job.name)):
             return None
-        proof=retry_proof(row,job)
+        proof=retry_proof(row,job,historical=True)
         reason=proof['reason'] if proof else None
         if reason:
             return dict(method=row['method'], job_id=job.name, parent_directory=str(parent),
@@ -259,10 +288,7 @@ def released_prior_owner(executor, job, proposal):
         if (old.resolve() != job.resolve() or hold['configuration_id'] != proposal['configuration_id']
                 or O.interleave(hold['N_X'],hold['N_Y']) != tuple(proposal['vector'])):
             continue
-        outcome=job/'OUTCOME.json'
-        empty_old_write=(hold.get('legacy_terminal') and hold.get('kind')=='LOCAL_INTERRUPTED_WRITE'
-                         and outcome.is_file() and outcome.stat().st_size==0)
-        if potential_scientific_evidence(job) or (outcome.exists() and not empty_old_write and not terminal_unknown(job, job.name)):
+        if retry_blocked_by_saved_evidence((job,),historical=True):
             return False
         request = read(job/'REQUEST.json')
         if not request or request.get('configuration_id') != proposal['configuration_id'] or O.interleave(request['N_X'],request['N_Y']) != tuple(proposal['vector']):
@@ -287,7 +313,7 @@ def discover_prior_holds(parents, problem):
         try:
             with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
                 rows = db.execute("""SELECT method,job_id FROM jobs WHERE method NOT LIKE 'PREPARATION:%'
-                    AND (state='UNKNOWN' AND json_type(detail,'$.technical_q3_exit')='object'
+                    AND (state='UNKNOWN'
                       OR state='ACCEPTED' AND json_extract(detail,'$.outcome_status')='UNKNOWN')""").fetchall()
         except sqlite3.Error:
             continue
@@ -323,7 +349,7 @@ def coverage_holds(directory, db):
     """Compact existing terminal Q3 ownership for a finished independent block."""
     from .rpe_q3_store import digest
     rows = db.execute("""SELECT job_id,method,state,host_id,attempt_id,request_sha256,detail,completion_sha256,request
-        FROM jobs WHERE method NOT LIKE 'PREPARATION:%' AND (state='UNKNOWN' AND json_type(detail,'$.technical_q3_exit')='object'
+        FROM jobs WHERE method NOT LIKE 'PREPARATION:%' AND (state='UNKNOWN'
              OR state='ACCEPTED' AND json_extract(detail,'$.outcome_status')='UNKNOWN')""")
     for raw in rows:
         row = dict(zip(('job_id','method','state','host_id','attempt_id','request_sha256','detail','completion_sha256','request'),raw))
@@ -331,7 +357,7 @@ def coverage_holds(directory, db):
         job = directory/'jobs'/row['method']/row['job_id']
         if digest(request) != row['request_sha256']:
             continue
-        proof=retry_proof(row,job)
+        proof=retry_proof(row,job,historical=True)
         reason=proof['reason'] if proof else None
         if reason:
             charges = db.execute("SELECT COALESCE(sum(json_extract(detail,'$.charged')),0) FROM events WHERE job_id=? AND event='Q3_TECHNICAL_REQUEUED'",(row['job_id'],)).fetchone()[0]

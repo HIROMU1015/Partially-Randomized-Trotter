@@ -435,7 +435,7 @@ class JobStore:
             return [self._decoded(row) for row in db.execute(f"""
                 SELECT * FROM {self._read_jobs} WHERE method NOT LIKE 'PREPARATION:%'
                 AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1
-                AND (state='UNKNOWN' AND json_type(detail,'$.technical_q3_exit')='object'
+                AND (state='UNKNOWN'
                      OR state='ACCEPTED' AND json_extract(detail,'$.outcome_status')='UNKNOWN')
                 ORDER BY updated_epoch,job_id
             """)]
@@ -453,7 +453,6 @@ class JobStore:
             if proof is None:
                 return False
             archive = directory/'attempt-history'/attempt_id
-            row['detail'] = dict(row['detail'], technical_q3_exit=proof)
             # Previous launched/ambiguous science conservatively remains
             # charged. A positively proved pre-science attempt is free.
             charge = int(proof.get('scientific_execution_started') is not False)
@@ -470,7 +469,7 @@ class JobStore:
             previous_attempt = {k:row[k] for k in ('host_id','attempt_id','request_sha256','assigned_epoch',
                 'started_epoch','completed_epoch','adopted_epoch','completion_sha256','state','detail')}
             self._event(db, job_id, 'Q3_TECHNICAL_REQUEUED', dict(original=previous_attempt,
-                        reason=proof['reason'], charged=charge, retry_number=previous[0]+1))
+                        reason=proof['reason'], retry=proof, charged=charge, retry_number=previous[0]+1))
             db.execute("""UPDATE jobs SET state='QUEUED',host_id=NULL,attempt_id=NULL,assigned_epoch=NULL,
                        started_epoch=NULL,completed_epoch=NULL,adopted_epoch=NULL,completion_sha256=NULL,
                        updated_epoch=?,detail=? WHERE job_id=?""",

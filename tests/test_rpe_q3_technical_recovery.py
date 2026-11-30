@@ -54,7 +54,10 @@ def test_unknown_ownership_and_budget_and_backoff(tmp_path):
     bad=dict(proof(row),attempt_id='different')
     store.update('host','job',row['attempt_id'],'UNKNOWN',dict(automatic_retry=False,resource_released=True,technical_q3_exit=bad))
     age(store)
-    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    from trottertracks.rpe_q3_recovery import retry_proof
+    # Mismatched exit evidence is not trusted, but UNKNOWN is now retryable.
+    decision=retry_proof(store.row('job'),directory)
+    assert decision['reason']=='Q3_FAILED_OR_UNCONFIRMED' and decision['session_ended'] is None
     store.update('host','job',row['attempt_id'],'UNKNOWN',dict(automatic_retry=False,resource_released=True,technical_q3_exit=proof(row)))
     assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)  # cooldown
     age(store)
@@ -146,7 +149,8 @@ def test_independent_child_recovers_old_pbs_session_without_transport_profile(tm
     assert worker_exit(directory,row,ended=True,pbs_proof=ended)['reason']=='PBS_PHYSICAL_ALLOCATION_ENDED'
 
 
-def test_verified_legacy_holds_recover_exact_off_grid_vector(tmp_path):
+@pytest.mark.parametrize("adaptive",[False,True])
+def test_verified_legacy_holds_recover_exact_off_grid_vector(tmp_path,adaptive):
     import rpe_hchain_legacy as legacy
     hold=dict(configuration_id='c',method='PR_PAULI',job_id='old',parent_directory='/old',
               N_X=[5],N_Y=[7],reason='PBS_WALLTIME_TERMINATION_WITHOUT_Q3_OUTCOME')
@@ -169,7 +173,7 @@ def test_verified_legacy_holds_recover_exact_off_grid_vector(tmp_path):
         def answer(self,row):
             calls.append(tuple(row['vector']))
             return dict(status=O.PASS,MSE_lower=0,MSE_upper=0,calls=1,source='ARTIFICIAL')
-    policy=dict(M=[0],grid=dict(min_k=-2,max_k=-1,divisor=2),compare_paper=False)
+    policy=dict(M=[0],grid=dict(min_k=-2,max_k=-1,divisor=2),compare_paper=False,adaptive_boundaries=adaptive)
     result=S.run('PR_PAULI',[candidate],{},Backend(),dict(scaled_shots=policy),Fraction(S.EPSILON)**2,None,held=verified['holds'])
     assert (5,7) in calls and (4,4) not in calls
     assert any(r['N_X']==[5] and r['N_Y']==[7] and r['status']==O.PASS for r in result['by_configuration'][0]['allocations'])
@@ -267,7 +271,7 @@ def test_later_pbs_end_does_not_reclassify_nonzero_scientific_exit(tmp_path):
     assert worker_exit(directory,row,ended=True,pbs_proof=pbs)['reason']=='PBS_PHYSICAL_ALLOCATION_ENDED'
 
 
-def test_partial_transfer_is_neither_redispatched_nor_waited_on(tmp_path):
+def test_partial_transfer_is_retained_when_unresolved_q3_is_retried(tmp_path):
     from types import SimpleNamespace
     from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
     from trottertracks.rpe_q3_recovery import coverage_holds
@@ -276,11 +280,11 @@ def test_partial_transfer_is_neither_redispatched_nor_waited_on(tmp_path):
     transfer=tmp_path/'distributed/transfers/job'/row['attempt_id']
     write(transfer/'HCHAIN_RESULT.json',dict(artificial=True))
     age(store)
-    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
     ex=SimpleNamespace(state=SimpleNamespace(budgets={'FULL_PF':3}),store=store,run_dir=tmp_path)
-    assert not DistributedExecutor._technical_q3_waiting(ex,store.row('job'),directory)
+    assert DistributedExecutor._technical_q3_waiting(ex,store.row('job'),directory)
     with store._connection() as db:
-        assert not list(coverage_holds(tmp_path,db))
+        assert list(coverage_holds(tmp_path,db))
+    assert store.requeue_technical_q3('job',row['attempt_id'],3,directory)
     assert (transfer/'HCHAIN_RESULT.json').is_file()
 
 
@@ -329,3 +333,43 @@ def test_previous_independent_block_prelaunch_failure_does_not_charge_new_run(tm
         dict(holds=[],spent={}),dict(cid=dict(method='FULL_PF',M=0)))
     assert len(result['holds'])==1 and result['holds'][0]['technical_recovery']
     assert result['spent'].get('FULL_PF',0)==0
+
+
+def test_unknown_without_exit_receipt_retries_and_does_not_claim_proven_exit(tmp_path):
+    store,row,directory=assignment(tmp_path)
+    detail=dict(automatic_retry=False,reason='LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT')
+    store.update('host','job',row['attempt_id'],'UNKNOWN',detail)
+    age(store)
+    assert store.technical_q3_candidates()
+    assert store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    event=next(e for e in store.events() if e['event']=='Q3_TECHNICAL_REQUEUED')
+    assert event['detail']['retry']['session_ended'] is None
+    assert event['detail']['original']['detail']==detail
+    new,=store.claim('host',1)
+    assert new['attempt_id']!=row['attempt_id']
+    assert store.counts('FULL_PF')==2
+
+
+def test_q3_capacity_no_longer_counts_unknown_without_observed_live_process(tmp_path,monkeypatch):
+    from trottertracks import rpe_q3_worker as W
+    _,row,directory=assignment(tmp_path)
+    assert W.resource_state(directory,'UNKNOWN')=='UNKNOWN'
+    assert W.q3_resource_state(directory,'UNKNOWN',row)=='EXITED'
+    write(directory/'WORKER_LAUNCH.json',dict(pid=123))
+    monkeypatch.setattr(W,'process_alive',lambda pid,path:pid==123)
+    assert W.q3_resource_state(directory,'UNKNOWN',row)=='UNKNOWN'
+    assert W.q3_resource_state(directory,'RUNNING',row)=='RUNNING'
+
+
+def test_explicit_stop_and_usable_result_still_prevent_retry(tmp_path):
+    store,row,directory=assignment(tmp_path)
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(automatic_retry=False,reason='OPERATOR_PBS_ATTEMPT_STOP'))
+    age(store)
+    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(automatic_retry=False,reason='unclassified'))
+    age(store)
+    (directory/'STOP.json').touch()
+    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    (directory/'STOP.json').unlink()
+    write(directory/'OUTCOME.json',dict(request_id='job',status=O.PASS))
+    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)

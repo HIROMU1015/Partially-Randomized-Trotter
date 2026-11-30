@@ -185,6 +185,25 @@ def resource_state(attempt, state):
     return 'EXITED' if supervisor_session_ended(attempt) else state
 
 
+def q3_resource_state(attempt, state, assignment):
+    """Capacity observation, not proof of scientific attempt termination.
+
+    An UNKNOWN Q3 without observed live processes need not occupy a slot
+    forever. Existing process accounting and preparation rules remain intact.
+    """
+    resource=resource_state(attempt,state)
+    if resource!='UNKNOWN' or Preparation.is_preparation(assignment):
+        return resource
+    for name in ('SUPERVISOR_STARTED.json','SUPERVISOR_LAUNCH.json','WORKER_LAUNCH.json'):
+        marker=attempt/name
+        if marker.is_file() and process_alive(read(marker).get('pid'),attempt):
+            return resource
+    owner=PBSAttempt.read(attempt/PBSAttempt.OWNER)
+    if owner and PBSAttempt.detached_child_remains(owner):
+        return resource
+    return 'EXITED'
+
+
 def event(profile, name, **detail):
     value = dict(stamp(), event=name, host_id=profile['host_id'], **detail)
     path = Path(profile['work_dir']) / 'WORKER_EVENTS.jsonl'
@@ -849,8 +868,8 @@ class Worker:
                 if state == 'TRANSFERRED':
                     self._remember_terminal(path, self.records[path])
                     continue
-                if state == 'UNKNOWN' and saved.get('detail', {}).get('resource_released') is True:
-                    state = 'EXITED'
+                if state == 'UNKNOWN':
+                    state = 'EXITED' if saved.get('detail', {}).get('resource_released') is True else q3_resource_state(path,state,self.records[path])
                 jobs.append(dict(state=state))
             _, report = Resources.decide_slots(self.profile, {}, {}, jobs)
             self.slots = report['capacity']
@@ -881,7 +900,7 @@ class Worker:
             peak = max(peak, q3_peak)
             observed = stamp()
             cpu_observation=Resources.owned_cpu_observation(sample,previous,observed,window_seconds=5.)
-            resource = 'EXITED' if state == 'UNKNOWN' and persisted['detail'].get('resource_released') is True else resource_state(attempt, state)
+            resource = 'EXITED' if state == 'UNKNOWN' and persisted['detail'].get('resource_released') is True else q3_resource_state(attempt,state,assignment)
             kind = Resources.measured_resource_class(assignment['request'], assignment.get('q3_evaluator'), saved, preparation_detail=True,
                                                      workload=assignment.get('preparation_workload'))
             # Previously assigned attempts may predate evaluator metadata. Their
@@ -1424,7 +1443,9 @@ class Worker:
                 continue
             state = read(attempt/'WORKER_STATE.json')
             if (state['state'] not in ('TRANSFERRED', 'UNKNOWN')
-                    or PBSAttempt.unreleased_unknown(attempt, state)):
+                    or (state['state']=='UNKNOWN' and
+                        q3_resource_state(attempt,'UNKNOWN',self.records[attempt])!='EXITED'
+                        and PBSAttempt.unreleased_unknown(attempt,state))):
                 return True
         return False
 

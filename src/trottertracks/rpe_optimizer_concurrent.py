@@ -3835,7 +3835,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 self.state.cv.notify_all()
 
     def _recover_technical_q3(self):
-        """Return positively ended Q3 allocations to the normal dispatch queue."""
+        """Return failed Q3 allocations to the normal dispatch queue."""
         s = self.state
         if not s.approved or self._user_stop_requested() or s.closed or s.failure:
             return
@@ -3854,10 +3854,6 @@ class DistributedExecutor(ConcurrentExecutor):
                     task = s.tasks.get(job)
                     if task is not None and (task.status == 'RUNNING' or not task.event.is_set()):
                         continue
-                    transfer = self.run_dir/'distributed'/'transfers'/job_id/attempt
-                    if row['state'] == 'UNKNOWN' and ((transfer/'OUTCOME.json').exists() or
-                            (transfer/'PROCESS_RETURN.json').exists()):
-                        continue  # late result must go through validation first
                     if not self.store.requeue_technical_q3(job_id, attempt, s.budgets.get(method), job):
                         continue
                     s.tasks.pop(job, None)
@@ -5136,7 +5132,10 @@ class DistributedExecutor(ConcurrentExecutor):
                 capacity_feedback=getattr(s, 'queue_feedback', {}).get(host))
         # Recover provably unstarted requests before taking the queue snapshot,
         # so a fresh compatible offer can immediately claim the recovered job.
-        if may_probe and new_slots:
+        if may_probe:
+            # UNKNOWN ownership can itself account for every slot. Requeue
+            # failures even with zero slots; the ordinary next offer still
+            # governs actual launch capacity.
             # Throttle recovery scans across hosts, not scientific dispatch.
             with s.cv:
                 scan = time.monotonic() >= getattr(s, 'technical_q3_scan_after', 0)
@@ -5144,7 +5143,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     s.technical_q3_scan_after = time.monotonic()+5
             if scan:
                 self._recover_technical_q3()
-            pending_challenges.extend(self._prelaunch_recovery_challenges(host, new_slots, fingerprints))
+            if new_slots:
+                pending_challenges.extend(self._prelaunch_recovery_challenges(host, new_slots, fingerprints))
         mark("prelaunch_recovery")
         queue = rows = None
         if may_probe and (new_slots or buffer_slots):
