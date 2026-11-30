@@ -295,9 +295,16 @@ def publish_result_file(source, target):
 
 def partition_round(round_spec, problem=None, *, independent=False):
     if independent and round_spec.get('hchain'):
-        from run_rpe_hchain_round import selected_plan
+        from .rpe_hchain_scope import fixed_plan
 
-        _, cases = selected_plan(round_spec['hchain'], problem, round_spec['methods'])
+        _, plan = fixed_plan(round_spec['hchain'])
+        cases = [case for case in plan['cases'] if case['method'] in round_spec['methods']]
+        if 'case_ids' in round_spec['hchain']:
+            ids = round_spec['hchain']['case_ids']
+            wanted = set(ids)
+            cases = [case for case in cases if case['id'] in wanted]
+            if len(wanted) != len(ids) or wanted != {case['id'] for case in cases}:
+                raise ValueError('H-chain partition differs from the fixed candidate scope')
         groups = {}
         for case in cases:
             width = case['width_over_h']

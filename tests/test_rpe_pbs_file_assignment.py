@@ -99,6 +99,19 @@ def test_rejects_central_package_or_changed_plan(tmp_path):
         assignment.validate(root, spec, plan)
 
 
+def test_explicit_hchain_candidate_subset_is_not_expanded(monkeypatch):
+    from trottertracks import rpe_hchain_scope, rpe_pbs_offline
+    physical = {'cases':[{'id':'allowed','method':'FULL_PF','width_over_h':1},
+                         {'id':'excluded','method':'FULL_PF','width_over_h':2}]}
+    monkeypatch.setattr(rpe_hchain_scope, 'fixed_plan', lambda _: (b'', physical))
+    spec = dict(methods=['FULL_PF'], hchain=dict(case_ids=['allowed']))
+    result = rpe_pbs_offline.partition_round(spec, independent=True)
+    assert [p['case_ids'] for p in result] == [['allowed']]
+    spec['hchain']['case_ids'] = ['unknown']
+    with pytest.raises(ValueError, match='fixed candidate scope'):
+        rpe_pbs_offline.partition_round(spec, independent=True)
+
+
 def test_apply_refuses_login_node(tmp_path, monkeypatch):
     monkeypatch.delenv('PBS_JOBID', raising=False)
     monkeypatch.delenv('PBS_NODEFILE', raising=False)
