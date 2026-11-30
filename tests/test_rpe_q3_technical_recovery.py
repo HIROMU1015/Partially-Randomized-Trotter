@@ -373,3 +373,38 @@ def test_explicit_stop_and_usable_result_still_prevent_retry(tmp_path):
     (directory/'STOP.json').unlink()
     write(directory/'OUTCOME.json',dict(request_id='job',status=O.PASS))
     assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+
+
+def test_new_explicit_stop_overrides_previous_exit_and_survives_stale_poll(tmp_path):
+    store,row,directory=assignment(tmp_path)
+    previous=dict(automatic_retry=False,resource_released=True,technical_q3_exit=proof(row))
+    store.update('host','job',row['attempt_id'],'UNKNOWN',previous)
+    stop=dict(reason='OPERATOR_PBS_ATTEMPT_STOP',automatic_retry=False,resource_released=True,
+              pbs_attempt_exit=dict(proof(row),operator_stop=True))
+    store.update('host','job',row['attempt_id'],'UNKNOWN',stop)
+    assert store.row('job')['detail']['pbs_attempt_exit']['operator_stop'] is True
+    store.update('host','job',row['attempt_id'],'UNKNOWN',previous)
+    assert store.row('job')['detail']['reason']=='OPERATOR_PBS_ATTEMPT_STOP'
+    age(store)
+    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+
+
+def test_large_exact_mse_verdict_is_not_retried(tmp_path):
+    store,row,directory=assignment(tmp_path)
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(reason='unclassified'))
+    (directory/'OUTCOME.json').write_text('{"request_id":"job","status":"'+O.PASS+'","MSE_upper":{"numerator":'+('9'*5000)+',"denominator":1}}')
+    age(store)
+    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+
+
+def test_observed_live_q3_still_occupies_slot_despite_stale_release_flag(tmp_path,monkeypatch):
+    from trottertracks import rpe_q3_worker as W
+    _,row,directory=assignment(tmp_path)
+    write(directory/'PBS_ATTEMPT_OWNER.json',dict(token='token',attempt_id=row['attempt_id']))
+    write(directory/'WORKER_STATE.json',dict(state='UNKNOWN',detail=dict(resource_released=True)))
+    write(directory/'WORKER_LAUNCH.json',dict(pid=123))
+    monkeypatch.setattr(W,'process_alive',lambda pid,path:pid==123)
+    assert W.resource_state(directory,'UNKNOWN')=='EXITED'
+    assert W.q3_resource_state(directory,'UNKNOWN',row)=='UNKNOWN'
+    from types import SimpleNamespace
+    assert W.Worker.pending(SimpleNamespace(records={directory:row},_terminal_resources={}))

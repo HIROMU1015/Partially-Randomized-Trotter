@@ -176,6 +176,13 @@ def retryable_reason(reason, *, historical=False):
     return True
 
 
+def retry_blocked_by_detail(detail, *, historical=False):
+    detail=detail or {}
+    return (not retryable_reason(detail.get('reason'),historical=historical)
+            or (not historical and any((detail.get(key) or {}).get('operator_stop') is True
+                for key in ('technical_q3_exit','pbs_attempt_exit'))))
+
+
 def retry_blocked_by_saved_evidence(paths, *, historical=False):
     """Keep actual numerical verdicts and explicit STOPs, not partial output.
 
@@ -192,8 +199,14 @@ def retry_blocked_by_saved_evidence(paths, *, historical=False):
                 return True
             for name in ('OUTCOME.json','COLLECTED_OUTCOME.json'):
                 if name not in files:continue
-                outcome=read(Path(root)/name)
-                if outcome and (outcome.get('status') in (
+                # Exact MSE numerators/denominators can exceed Python's
+                # decimal-digit conversion limit. Only read verdict metadata
+                # here; never convert or re-evaluate scientific numbers.
+                try:
+                    outcome=json.loads((Path(root)/name).read_bytes(),parse_int=str)
+                except (OSError,ValueError):
+                    outcome=None
+                if isinstance(outcome,dict) and (outcome.get('status') in (
                         'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD','INCONCLUSIVE')
                         or not retryable_reason(outcome.get('reason'),historical=historical)):
                     return True
@@ -213,10 +226,7 @@ def retry_proof(row, directory, *, historical=False):
     detail=row['detail']
     if row['state']=='ACCEPTED' and (detail.get('outcome_status')!='UNKNOWN' or not row.get('completion_sha256')):
         return None
-    if not retryable_reason(detail.get('reason'),historical=historical):
-        return None
-    if not historical and any((detail.get(key) or {}).get('operator_stop') is True
-                              for key in ('technical_q3_exit','pbs_attempt_exit')):
+    if retry_blocked_by_detail(detail,historical=historical):
         return None
     directory=Path(directory)
     archive=directory/'attempt-history'/row['attempt_id']

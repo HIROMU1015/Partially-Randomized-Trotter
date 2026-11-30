@@ -98,6 +98,9 @@ class ControllerFailures(unittest.TestCase):
         retry,=self.poll(ex,1)['assignments']
         self.assertEqual(retry['job_id'],original['job_id'])
         self.assertNotEqual(retry['attempt_id'],original['attempt_id'])
+        with self.assertRaisesRegex(ValueError,'Different execution host/attempt'):
+            ex.rpc('/v1/complete',self.completion(original))
+        self.assertEqual(ex.store.row(task.job.name)['attempt_id'],retry['attempt_id'])
         self.assertEqual(ex.rpc('/v1/complete',self.completion(retry)),dict(ok=True,duplicate=False))
 
     def test_actual_user_stop_still_cancels_unclaimed_job(self):

@@ -805,10 +805,18 @@ class JobStore:
             started = now
         previous = json.loads(old['detail'])
         if state == old['state'] == 'UNKNOWN':
-            for field in ('prelaunch_rejection', 'pbs_admission_exit', 'pbs_attempt_exit', 'technical_q3_exit'):
-                if previous.get(field) and not (detail or {}).get(field):
-                    detail = previous  # an older poll cannot discard a verified exit
-                    break
+            # A later explicit STOP must not be lost just because an older
+            # report included a technical exit proof. Conversely an ordinary
+            # stale UNKNOWN report must not clear a current STOP.
+            from .rpe_q3_recovery import retry_blocked_by_detail
+            q3=not old['method'].startswith('PREPARATION:')
+            if q3 and retry_blocked_by_detail(previous):
+                detail=previous
+            elif not (q3 and retry_blocked_by_detail(detail)):
+                for field in ('prelaunch_rejection', 'pbs_admission_exit', 'pbs_attempt_exit', 'technical_q3_exit'):
+                    if previous.get(field) and not (detail or {}).get(field):
+                        detail = previous  # an older poll cannot discard a verified exit
+                        break
         # Preserve the exact operational envelope while replay is still
         # possible. A worker's status detail is not a new assignment.
         detail = dict(detail or {})

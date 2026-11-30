@@ -191,16 +191,15 @@ def q3_resource_state(attempt, state, assignment):
     An UNKNOWN Q3 without observed live processes need not occupy a slot
     forever. Existing process accounting and preparation rules remain intact.
     """
-    resource=resource_state(attempt,state)
-    if resource!='UNKNOWN' or Preparation.is_preparation(assignment):
-        return resource
+    if state!='UNKNOWN' or Preparation.is_preparation(assignment):
+        return resource_state(attempt,state)
     for name in ('SUPERVISOR_STARTED.json','SUPERVISOR_LAUNCH.json','WORKER_LAUNCH.json'):
         marker=attempt/name
         if marker.is_file() and process_alive(read(marker).get('pid'),attempt):
-            return resource
+            return 'UNKNOWN'
     owner=PBSAttempt.read(attempt/PBSAttempt.OWNER)
     if owner and PBSAttempt.detached_child_remains(owner):
-        return resource
+        return 'UNKNOWN'
     return 'EXITED'
 
 
@@ -869,7 +868,8 @@ class Worker:
                     self._remember_terminal(path, self.records[path])
                     continue
                 if state == 'UNKNOWN':
-                    state = 'EXITED' if saved.get('detail', {}).get('resource_released') is True else q3_resource_state(path,state,self.records[path])
+                    state = ('EXITED' if saved.get('detail', {}).get('resource_released') is True
+                             and Preparation.is_preparation(self.records[path]) else q3_resource_state(path,state,self.records[path]))
                 jobs.append(dict(state=state))
             _, report = Resources.decide_slots(self.profile, {}, {}, jobs)
             self.slots = report['capacity']
@@ -900,7 +900,8 @@ class Worker:
             peak = max(peak, q3_peak)
             observed = stamp()
             cpu_observation=Resources.owned_cpu_observation(sample,previous,observed,window_seconds=5.)
-            resource = 'EXITED' if state == 'UNKNOWN' and persisted['detail'].get('resource_released') is True else q3_resource_state(attempt,state,assignment)
+            resource = ('EXITED' if state == 'UNKNOWN' and persisted['detail'].get('resource_released') is True
+                        and Preparation.is_preparation(assignment) else q3_resource_state(attempt,state,assignment))
             kind = Resources.measured_resource_class(assignment['request'], assignment.get('q3_evaluator'), saved, preparation_detail=True,
                                                      workload=assignment.get('preparation_workload'))
             # Previously assigned attempts may predate evaluator metadata. Their
@@ -1442,11 +1443,14 @@ class Worker:
             if attempt in self._terminal_resources:
                 continue
             state = read(attempt/'WORKER_STATE.json')
-            if (state['state'] not in ('TRANSFERRED', 'UNKNOWN')
-                    or (state['state']=='UNKNOWN' and
-                        q3_resource_state(attempt,'UNKNOWN',self.records[attempt])!='EXITED'
-                        and PBSAttempt.unreleased_unknown(attempt,state))):
+            if state['state'] not in ('TRANSFERRED','UNKNOWN'):
                 return True
+            if state['state']=='UNKNOWN':
+                assignment=self.records[attempt]
+                if Preparation.is_preparation(assignment):
+                    if PBSAttempt.unreleased_unknown(attempt,state):return True
+                elif q3_resource_state(attempt,'UNKNOWN',assignment)!='EXITED':
+                    return True
         return False
 
     def _open_native_lanes(self):
