@@ -442,38 +442,18 @@ class JobStore:
 
     def requeue_technical_q3(self, job_id, attempt_id, budget, directory):
         """Same logical allocation, fresh attempt; never erase spent calls or evidence."""
-        from .rpe_q3_recovery import proven_technical_exit, terminal_unknown, potential_scientific_evidence
-        from .rpe_q3_recovery import IDENTITY, archive_attempt, read
+        from .rpe_q3_recovery import retry_proof, archive_attempt
 
         directory = Path(directory)
         with self._connection(write=True) as db:
             row = self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone())
-            if not row or row['attempt_id'] != attempt_id or row['state'] not in ('UNKNOWN','ACCEPTED'):
+            if not row or row['attempt_id'] != attempt_id:
                 return False
-            if row['method'].startswith('PREPARATION:') or potential_scientific_evidence(directory):
+            proof = retry_proof(row, directory)
+            if proof is None:
                 return False
-            detail = row['detail']
             archive = directory/'attempt-history'/attempt_id
-            stage = directory.parents[2]/'distributed'/'transfers'/job_id/attempt_id
-            if potential_scientific_evidence(stage):
-                return False
-            if row['state'] == 'ACCEPTED':
-                # Accepted UNKNOWN is eligible only with the original typed
-                # terminal exception, never solely because it was UNKNOWN.
-                for saved in (directory,stage):
-                    if (saved/'OUTCOME.json').exists() and (read(saved/'OUTCOME.json') or {}).get('status') != 'UNKNOWN':
-                        return False  # never archive a usable or unvalidated late outcome
-                reason = terminal_unknown(directory, job_id) or terminal_unknown(archive, job_id) or terminal_unknown(stage, job_id)
-                if not reason or not row['completion_sha256'] or detail.get('outcome_status') != 'UNKNOWN':
-                    return False
-                detail = dict(detail, technical_q3_exit=dict({k: row[k] for k in IDENTITY}, reason=reason,
-                    session_ended=True, operator_stop=False, scientific_execution_started=True))
-                row['detail'] = detail
-            elif any((saved/name).exists() for saved in (directory,stage) for name in ('OUTCOME.json','PROCESS_RETURN.json')):
-                return False  # transfer/reconciliation has priority
-            if not proven_technical_exit(row):
-                return False
-            proof = detail['technical_q3_exit']
+            row['detail'] = dict(row['detail'], technical_q3_exit=proof)
             # Previous launched/ambiguous science conservatively remains
             # charged. A positively proved pre-science attempt is free.
             charge = int(proof.get('scientific_execution_started') is not False)

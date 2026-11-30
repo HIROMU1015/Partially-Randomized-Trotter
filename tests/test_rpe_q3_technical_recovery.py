@@ -159,6 +159,9 @@ def test_verified_legacy_holds_recover_exact_off_grid_vector(tmp_path):
     _,verified=legacy.checked(fixed,plan,verify_files=True)
     assert verified['holds'][0]['technical_recovery'] is True and 'technical_recovery' not in verified['holds'][1]
     assert verified['spent']=={'PR_PAULI':2}
+    from trottertracks.rpe_q3_recovery import legacy_retryable
+    assert legacy_retryable({'reason':'TECHNICAL_MEMORY_ERROR'})
+    assert not legacy_retryable({'reason':'SCIENTIFIC_STOP'})
     candidate=dict(configuration_id='c',name='c',method='PR_PAULI',key={},M=0,kappa_value='4',
                    ready=True,needs=[],labels=[],prices=[1,1])
     calls=[]
@@ -249,3 +252,80 @@ def test_gateway_terminal_harvest_supplies_exact_q3_end_proof(tmp_path):
     (attempt/'HCHAIN_RESULT.json.gz').touch()
     failure,=gateway.harvest(allocation,owners=[{k:row[k] for k in ('job_id','attempt_id')}])['incomplete']
     assert 'technical_q3_exit' not in failure['state']['detail']
+
+
+def test_later_pbs_end_does_not_reclassify_nonzero_scientific_exit(tmp_path):
+    _,row,directory=assignment(tmp_path)
+    pbs=dict(proof(row),scheduler_allocation_end={'job_state':'F'})
+    write(directory/'PROCESS_RETURN.json',dict(returncode=2,signal=None,automatic_retry=False))
+    (directory/'WORKER_EXECUTE.log').write_text('ValueError: scientific scope rejected\n')
+    assert worker_exit(directory,row,ended=True,pbs_proof=pbs) is None
+    (directory/'WORKER_EXECUTE.log').write_text('OSError: [Errno 28] No space left on device\n')
+    assert worker_exit(directory,row,ended=True,pbs_proof=pbs)['reason']=='TECHNICAL_ERRNO_28'
+    write(directory/'PROCESS_RETURN.json',dict(returncode=None,signal=15,automatic_retry=False))
+    (directory/'WORKER_EXECUTE.log').unlink()
+    assert worker_exit(directory,row,ended=True,pbs_proof=pbs)['reason']=='PBS_PHYSICAL_ALLOCATION_ENDED'
+
+
+def test_partial_transfer_is_neither_redispatched_nor_waited_on(tmp_path):
+    from types import SimpleNamespace
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    from trottertracks.rpe_q3_recovery import coverage_holds
+    store,row,directory=assignment(tmp_path)
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(resource_released=True,technical_q3_exit=proof(row)))
+    transfer=tmp_path/'distributed/transfers/job'/row['attempt_id']
+    write(transfer/'HCHAIN_RESULT.json',dict(artificial=True))
+    age(store)
+    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    ex=SimpleNamespace(state=SimpleNamespace(budgets={'FULL_PF':3}),store=store,run_dir=tmp_path)
+    assert not DistributedExecutor._technical_q3_waiting(ex,store.row('job'),directory)
+    with store._connection() as db:
+        assert not list(coverage_holds(tmp_path,db))
+    assert (transfer/'HCHAIN_RESULT.json').is_file()
+
+
+def test_accepted_conflicting_copies_hold_and_split_archive_recovers(tmp_path):
+    from types import SimpleNamespace
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    store,row,directory=assignment(tmp_path)
+    outcome=dict(request_id='job',status='UNKNOWN',reason='MemoryError: synthetic')
+    receipt=dict(returncode=1,signal=None,automatic_retry=False)
+    write(directory/'OUTCOME.json',outcome)
+    write(directory/'PROCESS_RETURN.json',receipt)
+    store.complete_hashed('host','job',row['attempt_id'],row['request_sha256'],'1'*64,outcome_status='UNKNOWN')
+    age(store)
+    ex=SimpleNamespace(state=SimpleNamespace(budgets={'FULL_PF':3}),store=store,run_dir=tmp_path)
+    transfer=tmp_path/'distributed/transfers/job'/row['attempt_id']
+    write(transfer/'OUTCOME.json',dict(outcome,reason='COUNT_ONLY_SCOPE_EXCEEDED'))
+    write(transfer/'PROCESS_RETURN.json',receipt)
+    assert not DistributedExecutor._technical_q3_waiting(ex,store.row('job'),directory)
+    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    assert (directory/'OUTCOME.json').is_file() and (transfer/'OUTCOME.json').is_file()
+    # Simulate a stopped archive after the old outcome was moved, but not its
+    # process receipt. With consistent saved copies, resume that same archive.
+    write(transfer/'OUTCOME.json',outcome)
+    archive=directory/'attempt-history'/row['attempt_id'];archive.mkdir(parents=True)
+    (directory/'OUTCOME.json').rename(archive/'OUTCOME.json')
+    assert DistributedExecutor._technical_q3_waiting(ex,store.row('job'),directory)
+    assert store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    assert (archive/'OUTCOME.json').is_file() and (archive/'PROCESS_RETURN.json').is_file()
+
+
+def test_previous_independent_block_prelaunch_failure_does_not_charge_new_run(tmp_path):
+    import rpe_hchain_legacy as legacy
+    from trottertracks.rpe_q3_recovery import coverage_holds
+    store,row,directory=assignment(tmp_path,started=False)
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(resource_released=True,
+                 technical_q3_exit=proof(row,started=False)))
+    with store._connection() as db:
+        holds=list(coverage_holds(tmp_path,db))
+    assert holds[0]['technical_attempt_charge']==0
+    coverage=dict(counts={'FULL_PF':{'UNKNOWN':1}},technical_q3_holds=holds,
+                  termination={'reason':'Q3_BUDGET_EXHAUSTED'})
+    parent=tmp_path/'parent';write(parent/'PBS_PARTITION_STATUS.json',dict(
+        parts=[dict(id='part',case_ids=['cid'])],packages=[dict(id='pkg',members=['part'])],
+        coverage={'pkg':coverage}))
+    result=legacy.recovered_summary_holds(dict(legacy=dict(predecessor_run_dirs=[str(parent)])),
+        dict(holds=[],spent={}),dict(cid=dict(method='FULL_PF',M=0)))
+    assert len(result['holds'])==1 and result['holds'][0]['technical_recovery']
+    assert result['spent'].get('FULL_PF',0)==0

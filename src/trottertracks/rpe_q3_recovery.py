@@ -24,7 +24,8 @@ def technical_exception_reason(summary, *, preparation=False):
 
 def read(path):
     try:
-        return json.loads(Path(path).read_bytes())
+        value=json.loads(Path(path).read_bytes())
+        return value if isinstance(value,dict) else None
     except (OSError, ValueError):
         return None
 
@@ -44,13 +45,19 @@ def potential_scientific_evidence(directory):
     """Never discard a result or STOP awaiting collection/validation."""
     import os
     directory = Path(directory)
-    for _, dirs, files in os.walk(directory):
+    errors = []
+    def walk_error(error):
+        # A missing directory has no saved evidence. An unreadable directory
+        # cannot establish the absence of a result or scientific STOP.
+        if not isinstance(error, FileNotFoundError) or Path(error.filename or directory) != directory:
+            errors.append(error)
+    for _, dirs, files in os.walk(directory, onerror=walk_error):
         dirs[:] = [d for d in dirs if d not in ('_dry_check', 'attempt-history')]
         if any(name == 'STOP' or name.endswith('STOP.json') or name in (
                 'RESULT.json', 'ARTIFICIAL_RESULT.json', 'HCHAIN_RESULT.json', 'HCHAIN_RESULT.json.gz',
                 'COLLECTED_OUTCOME.json', 'PBS_ATTEMPT_STOP_REQUEST.json', 'PBS_ATTEMPT_INTERRUPTED.json') for name in files):
             return True
-    return False
+    return bool(errors)
 
 
 def interrupted_signal(receipt):
@@ -61,22 +68,26 @@ def interrupted_signal(receipt):
     return None
 
 
-def terminal_unknown(directory, job_id):
-    """An already transferred typed operational failure, not a numerical answer."""
-    directory = Path(directory)
-    outcome = read(directory/'OUTCOME.json')
-    receipt = read(directory/'PROCESS_RETURN.json')
+def _terminal_unknown_reason(outcome, receipt, job_id, log_reason=None):
     if (not isinstance(outcome, dict) or not isinstance(receipt, dict)
             or outcome.get('request_id') != job_id or outcome.get('status') != 'UNKNOWN'
             or outcome.get('MSE_lower') is not None or outcome.get('MSE_upper') is not None
             or receipt.get('automatic_retry') is not False
-            or not (type(receipt.get('returncode')) is int or type(receipt.get('signal')) is int)
-            or potential_scientific_evidence(directory)):
+            or not (type(receipt.get('returncode')) is int or type(receipt.get('signal')) is int)):
         return None
     reason = technical_exception_reason(outcome.get('reason'))
     if reason is None and outcome.get('reason') == 'NO_WORKER_ARTIFACT_TO_COLLECT':
-        reason = terminal_log_reason(directory/'WORKER_EXECUTE.log') or interrupted_signal(receipt)
+        reason = log_reason or interrupted_signal(receipt)
     return reason
+
+
+def terminal_unknown(directory, job_id):
+    """An already transferred typed operational failure, not a numerical answer."""
+    directory = Path(directory)
+    if potential_scientific_evidence(directory):
+        return None
+    return _terminal_unknown_reason(read(directory/'OUTCOME.json'), read(directory/'PROCESS_RETURN.json'),
+                                    job_id, terminal_log_reason(directory/'WORKER_EXECUTE.log'))
 
 
 def worker_exit(directory, assignment, *, ended, pbs_proof=None):
@@ -113,7 +124,11 @@ def worker_exit(directory, assignment, *, ended, pbs_proof=None):
         if receipt.get('returncode') == 0 and receipt.get('signal') is None:
             return None
         reason = terminal_log_reason(directory/'WORKER_EXECUTE.log')
-    if reason is None and pbs_proof and all(pbs_proof.get(k) == assignment.get(k) for k in IDENTITY):
+    # The reservation can end long after a completed nonzero adapter return.
+    # That later scheduler event does not classify the earlier failure as a
+    # technical interruption. Use it only for missing or interrupted returns.
+    if (reason is None and pbs_proof and (interrupted_signal(receipt) or
+            (receipt is None and not (directory/'PROCESS_RETURN.json').exists()))):
         if pbs_proof.get('scheduler_allocation_end'):
             reason = 'PBS_PHYSICAL_ALLOCATION_ENDED'
         elif pbs_proof.get('keeper_session_end'):
@@ -146,9 +161,53 @@ def proven_technical_exit(row):
                 and retry_reason(reason))
 
 
+def retry_proof(row, directory):
+    """One eligibility decision for dispatch, selector waiting and handoff.
+
+    A transferred UNKNOWN may have identical copies in the publication,
+    transfer or an interrupted attempt archive. Never choose one copy over a
+    conflicting scientific or incomplete result. Split but consistent copies
+    after an interrupted archive are enough to finish that same archive.
+    """
+    if (not row or row.get('state') not in ('UNKNOWN','ACCEPTED') or not row.get('attempt_id')
+            or not row.get('host_id') or row['method'].startswith('PREPARATION:')
+            or (row.get('detail') or {}).get('prior_partition_reuse')):
+        return None
+    if row['state']=='ACCEPTED':
+        if row['detail'].get('outcome_status')!='UNKNOWN' or not row.get('completion_sha256'):
+            return None
+    elif not proven_technical_exit(row):
+        return None
+    directory=Path(directory)
+    archive=directory/'attempt-history'/row['attempt_id']
+    transfer=directory.parents[2]/'distributed'/'transfers'/row['job_id']/row['attempt_id']
+    copies=(directory,transfer,archive)
+    if any(potential_scientific_evidence(path) for path in copies):
+        return None
+    if row['state']=='UNKNOWN':
+        if any((path/name).exists() for path in copies for name in ('OUTCOME.json','PROCESS_RETURN.json')):
+            return None
+        return row['detail']['technical_q3_exit']
+    values=[]
+    for name in ('OUTCOME.json','PROCESS_RETURN.json'):
+        available=[read(path/name) for path in copies if (path/name).exists()]
+        if not available or not isinstance(available[0],dict) or any(value!=available[0] for value in available):
+            return None
+        values.append(available[0])
+    reasons={reason for path in copies if (reason:=terminal_log_reason(path/'WORKER_EXECUTE.log'))}
+    if len(reasons)>1:
+        return None
+    reason=_terminal_unknown_reason(*values,row['job_id'],next(iter(reasons),None))
+    if not reason:
+        return None
+    return dict({key:row[key] for key in IDENTITY},reason=reason,session_ended=True,
+                operator_stop=False,scientific_execution_started=True)
+
+
 def legacy_retryable(hold):
     # Only called on a verified, reconciled legacy handoff (never raw user text).
-    return hold.get('reason') in LEGACY_REASONS or technical_exception_reason(hold.get('reason')) is not None
+    reason=hold.get('reason')
+    return reason in LEGACY_REASONS or retry_reason(reason) or technical_exception_reason(reason) is not None
 
 
 def prior_terminal_failure(job):
@@ -177,15 +236,8 @@ def prior_terminal_failure(job):
                 (job.parent.name, owner.get('host_id'), owner.get('attempt_id'), digest(request))
                 or (request.get('method'), request.get('request_id')) != (row['method'],job.name)):
             return None
-        if row['state'] == 'ACCEPTED' and row['completion_sha256']:
-            reason = terminal_unknown(job, job.name)
-        elif row['state'] == 'UNKNOWN' and not (job/'OUTCOME.json').exists() and not (job/'PROCESS_RETURN.json').exists() and proven_technical_exit(row):
-            stage=parent/'distributed'/'transfers'/job.name/row['attempt_id']
-            if potential_scientific_evidence(stage) or any((stage/name).exists() for name in ('OUTCOME.json','PROCESS_RETURN.json')):
-                return None
-            reason = row['detail']['technical_q3_exit']['reason']
-        else:
-            reason = None
+        proof=retry_proof(row,job)
+        reason=proof['reason'] if proof else None
         if reason:
             return dict(method=row['method'], job_id=job.name, parent_directory=str(parent),
                         configuration_id=request['configuration_id'], N_X=request['N_X'], N_Y=request['N_Y'],
@@ -277,22 +329,16 @@ def coverage_holds(directory, db):
         row = dict(zip(('job_id','method','state','host_id','attempt_id','request_sha256','detail','completion_sha256','request'),raw))
         row['detail'], request = json.loads(row['detail']), json.loads(row['request'])
         job = directory/'jobs'/row['method']/row['job_id']
-        if digest(request) != row['request_sha256'] or potential_scientific_evidence(job):
+        if digest(request) != row['request_sha256']:
             continue
-        if row['state']=='ACCEPTED' and row['completion_sha256']:
-            reason = terminal_unknown(job,row['job_id'])
-        elif proven_technical_exit(row) and not any((job/name).exists() for name in ('OUTCOME.json','PROCESS_RETURN.json')):
-            transfer=directory/'distributed'/'transfers'/row['job_id']/row['attempt_id']
-            if any((transfer/name).exists() for name in ('OUTCOME.json','PROCESS_RETURN.json')):
-                continue
-            reason = row['detail']['technical_q3_exit']['reason']
-        else:
-            continue
+        proof=retry_proof(row,job)
+        reason=proof['reason'] if proof else None
         if reason:
             charges = db.execute("SELECT COALESCE(sum(json_extract(detail,'$.charged')),0) FROM events WHERE job_id=? AND event='Q3_TECHNICAL_REQUEUED'",(row['job_id'],)).fetchone()[0]
             yield dict({k:row[k] for k in ('job_id','method','state','attempt_id','request_sha256')},
                 configuration_id=request['configuration_id'], N_X=request['N_X'], N_Y=request['N_Y'],
-                reason=reason, technical_retry_charges=charges)
+                reason=reason, technical_retry_charges=charges,
+                technical_attempt_charge=int(proof.get('scientific_execution_started') is not False))
 
 
 def unsettled_coverage(coverage):

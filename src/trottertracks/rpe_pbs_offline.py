@@ -541,7 +541,7 @@ def prepare_plan(run, settings, *, round_spec=None):
                 history=preflight_context(problem,round_spec,run=run)['legacy']
             by_id=Counter()
             for row in (*history['records'],*history['holds']):
-                by_id[row['configuration_id']]+=1+row.get('technical_retry_charges',0)
+                by_id[row['configuration_id']]+=row.get('technical_attempt_charge',1)+row.get('technical_retry_charges',0)
             charges = {p['id']:sum(by_id[cid] for cid in p['case_ids']) for p in parts}
         remaining = {method: cap if cap == 'UNLIMITED' else max(
             0, cap-sum(charges.get(p['id'],0) for p in grouped[method]))

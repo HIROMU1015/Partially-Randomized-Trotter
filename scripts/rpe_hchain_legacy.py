@@ -334,11 +334,13 @@ def recovered_summary_holds(settings, history, rows):
                 if len(vector)!=2*(rows[cid]['M']+1) or any(type(n) is not int or n<1 for n in vector):
                     raise ValueError('Historical technical Q3 allocation differs from fixed scope')
                 charges=row.get('technical_retry_charges',0)
-                if type(charges) is not int or charges<0:raise ValueError('Invalid historical retry charge')
+                attempt_charge=row.get('technical_attempt_charge',1)
+                if (type(charges) is not int or charges<0 or type(attempt_charge) is not int
+                        or attempt_charge not in (0,1)):raise ValueError('Invalid historical retry charge')
                 directory=str(parent/'distributed/pbs/offline-history/jobs'/method/row['job_id'])
                 key=(directory,method,row['job_id'])
                 if key in seen:continue
-                seen.add(key);spent[method]+=1+charges
+                seen.add(key);spent[method]+=attempt_charge+charges
                 holds.append(dict(row,parent_directory=directory,technical_recovery=True,legacy_terminal=True))
     return dict(history,holds=holds,spent=dict(spent))
 

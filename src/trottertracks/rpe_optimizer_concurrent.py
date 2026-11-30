@@ -5823,21 +5823,11 @@ class DistributedExecutor(ConcurrentExecutor):
         return result if result is not None else dict(status='TECHNICAL_HOLD', reason='Q3_NOT_AVAILABLE', calls=0)
 
     def _technical_q3_waiting(self, row, job):
-        from .rpe_q3_recovery import proven_technical_exit, terminal_unknown, potential_scientific_evidence
-        if row['state'] not in ('UNKNOWN','ACCEPTED') or not row['attempt_id']:
+        from .rpe_q3_recovery import retry_proof
+        proof = retry_proof(row, job)
+        if proof is None:
             return False
-        if row['state'] == 'UNKNOWN':
-            transfer = self.run_dir/'distributed'/'transfers'/row['job_id']/row['attempt_id']
-            if (not proven_technical_exit(row) or potential_scientific_evidence(job)
-                    or any((directory/name).exists() for directory in (job,transfer)
-                           for name in ('OUTCOME.json','PROCESS_RETURN.json'))):
-                return False
-            charge = int(row['detail']['technical_q3_exit'].get('scientific_execution_started') is not False)
-        else:
-            if (row['detail'].get('outcome_status') != 'UNKNOWN' or not row['completion_sha256']
-                    or not terminal_unknown(job,row['job_id'])):
-                return False
-            charge = 1
+        charge = int(proof.get('scientific_execution_started') is not False)
         budget = self.state.budgets.get(row['method'])
         return type(budget) is not int or self.store.counts(row['method']) + charge <= budget
 
