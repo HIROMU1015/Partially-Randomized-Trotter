@@ -80,15 +80,28 @@ def _accepted_rows(db, *, terminal_pbs=False):
         return  # optional reuse cannot prevent a normal fresh graph
 
 
+def _terminal_multi_pbs_session(session, spec):
+    """The existing keeper receipt or positive, identity-bound PBS exit."""
+    end_path = session/'SESSION_END.json'
+    if end_path.is_file():
+        end = _read(end_path); reason = end['reason']
+        if reason=='DETACHED_BEFORE_START':
+            return not (session/'SESSION_START.json').exists()
+        return (reason in ('WORKER_EXIT','WORKER_ERROR') and (session/'SESSION_START.json').is_file()
+                and type(end.get('returncode')) is int and (reason=='WORKER_EXIT') == (end['returncode']==0))
+    proof, binding, start = (_read(session/name) for name in ('ALLOCATION_END.json','PILOT.json','SESSION_START.json'))
+    physical = binding['token']
+    return (binding.get('managed_host')==spec['profile']['host_id'] and proof.get('token')==session.name
+            and proof.get('physical_token')==physical and proof.get('job_id')==start.get('job_id')
+            and proof.get('job_state') in ('F','X') and proof.get('job_name')=='RPE'+physical[:12])
+
+
 def ended_pbs_preparation_part(reference):
     """Resolve the actual ended standalone session and its fixed package."""
     session = Path(reference['session_directory']).resolve()
     spec = _read(session/'SPEC.json')
     start = _read(session/'SESSION_START.json')
-    end = _read(session/'SESSION_END.json')
-    if (spec['token'] != session.name or start['job_id'] != reference['pbs_job']
-            or end['reason'] not in ('WORKER_EXIT','WORKER_ERROR')
-            or type(end.get('returncode')) is not int):
+    if spec['token'] != session.name or start['job_id'] != reference['pbs_job']:
         raise ValueError('PBS preparation predecessor session is unresolved')
     pbs = spec['profile']['pbs']
     root = Path(pbs['independent_root']).resolve()
@@ -96,11 +109,49 @@ def ended_pbs_preparation_part(reference):
     raw = Path(fixed['path']).read_bytes()
     if hashlib.sha256(raw).hexdigest() != fixed['sha256'] or root.parent != session.parent.parent:
         raise ValueError('PBS preparation predecessor PLAN differs')
-    packages = json.loads(raw)['packages']
+    plan = json.loads(raw)
+    multi = plan.get('settings', {}).get('file_assignment_shared_stop') is True
+    if multi:
+        if not _terminal_multi_pbs_session(session,spec):
+            raise ValueError('PBS preparation predecessor session is unresolved')
+    else:
+        end = _read(session/'SESSION_END.json')
+        if end['reason'] not in ('WORKER_EXIT','WORKER_ERROR') or type(end.get('returncode')) is not int:
+            raise ValueError('PBS preparation predecessor session is unresolved')
+    packages = plan['packages']
     part = reference['package']
     if part not in {p['id'] for p in packages} or Path(part).name != part:
         raise ValueError('PBS preparation predecessor package differs')
-    return root/'parts'/part
+    path = root/'parts'/part
+    if multi:
+        # One ended session no longer proves the shared package repository
+        # is quiescent: another selected node may still own/reopen a package.
+        # The same RUN's shared STOP prevents any undispatched session from
+        # entering; otherwise require every intended host to be terminal.
+        import fcntl
+        requested = {w['host_id'] for w in plan['round']['executor']['distributed']['pbs']['workers']}
+        seen = set()
+        for sibling in session.parent.iterdir():
+            if not (sibling/'SPEC.json').is_file():
+                if (sibling/'SESSION_START.json').exists():
+                    raise ValueError('PBS multi-node predecessor has an unidentified started session')
+                continue
+            sibling_spec = _read(sibling/'SPEC.json')
+            host = sibling_spec['profile']['host_id']
+            if (host not in requested or host in seen or sibling_spec['token'] != sibling.name
+                    or sibling_spec['profile']['pbs']['offline_plan'] != fixed):
+                raise ValueError('PBS multi-node predecessor session differs from its fixed scope')
+            if not _terminal_multi_pbs_session(sibling,sibling_spec):
+                raise ValueError('PBS multi-node predecessor has an unsettled sibling session')
+            seen.add(host)
+        stop = root/'STOP_REQUESTED.json'
+        if seen != requested and (not stop.is_file() or _read(stop).get('reason') != 'USER_REQUESTED_STOP'):
+            raise ValueError('PBS multi-node predecessor may still accept unregistered workers')
+        owner = path/'OWNER.lock'
+        if owner.is_file():
+            with owner.open('rb') as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    return path
 
 
 def keeper_resource_predecessors(profile):

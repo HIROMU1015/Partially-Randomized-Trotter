@@ -417,7 +417,7 @@ worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resu
 - 複数ノードの直接inboxは `--remote-packet HOST=/absolute/assignments` をhostごとに指定する。
   共通upload先への `--legacy-submit` も利用できる。集約packetを指定した `--publish`・`--status`・`--stop` は全sessionを対象とする。
 - 全sessionの終了後、割当済み計算ノード上で `--ended-inventory REMOTE_PLAN --session HOST=TOKEN ... --output INVENTORY` を実行し、RomuTailに明示的に転送したinventoryを用いて `--collect-reports PACKET --inventory-file INVENTORY` で保存済み集計を統合できる。
-  raw結果の検証・採用は別に行う。集計のみでは終了・回収済みのRUN記録を作らない。
+  未確定試行やexport遅れがあっても保存済み集計は `REPORTS_PARTIAL` で回収できる。raw結果の検証・採用は別に行う。集計のみでは終了・回収済みのRUN記録を作らない。
   終了receiptだけで科学結果の回収・所有解除を完了扱いにしない。
 
 通常のログインgateway・定期回収はこの方式に使用しない。旧keeperとの互換制御ジョブの

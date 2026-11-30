@@ -1241,3 +1241,13 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 - 新規multi-node RUNでは対応するgatewayとworkerの固定新版を配置する。既存の稼働版への反映と新規科学計算は別途であり、この実装だけで実行を開始しない。常設のRomuTail制御、PBSログインノード上のPython、定期ポーリングは不要。
 
 2026-11-30 22:18 JST、実装 `9d5ea66afb` のPBS実機人工検収を完了した。既存の未割当予約269108（CPUcluster019）・269109（CPUcluster020）に、同じ人工RUNの異なる2packageを接続。両sessionの同時開始、共通STOP・各sessionのdrain、終了コード0、全package inventoryと保存済み集計のSCP回収・統合を確認した。最初の検収スクリプトはノード時計間の約19分の差を無視した時刻比較で失敗したため、元試行を再実行せず、共通観測の開始・未終了receiptと各ノード内の終了receiptにより制御ジョブ269135で照合を完了した。人工検収用の所有のみ解除し、4件の物理予約を保持した。科学計算、本番RUN再開、ログインノード上のPython稼働は0件。本番の計算・raw科学成果の回収検収は未実施。確認記録は `.rpe-central/deployment/pbs-node-only-20261130/live-multinode-artificial-9d5ea66afb/RESULT.json`（初回失敗・照合・人工集計の原記録を保持）にある。
+
+#### 複数ノードの再点検（2026-11-30）
+
+- packageを取得し得る全hostが必要な工程に適格であることを確認する。互換な別物理ノードへpackageを移す際は、そのallocationの実CPU・RAMに基づくslot設定のみを更新し、固定入力・科学条件・候補・予算・旧ROUNDを保持する。
+- STOPとkeeperのclaimが競合しても、`DETACHED_BEFORE_START` はkeeperの所有lock外から発行しない。未配送・未登録tokenは、共有STOPと個別STOPの両方があり、予約の結合・開始記録がないことを通常の所有lock下で確認した場合だけ調停する。物理予約の異常終了・walltime終了でsession終端票が欠ける場合は、同一PBS job・pilotの肯定的なF/X記録を既存 `ALLOCATION_END.json` へ保存し、これを終端inventoryに対応付ける。履歴が見つからないことだけで終了としない。終了済み物理予約へのhandoffは行わない。
+- 旧共有RUNから準備成果や資源測定を参照する前に、他のsessionがまだpackageを変更できないこととpackageの所有lockを確認する。単一ノードの旧固定経路は維持する。
+- 終了後に未確定試行や最終exportの遅れがあっても、既に保存されたcompact reportは明示回収できる。該当packageを `REPORTS_PARTIAL` として表示し、全体を完了扱いせず、最終所有inventoryは確定しない。後に照合が完了すれば同じ表示用集計を更新できる。raw成果の採用・科学予算・未確定試行の扱いは従来の検証済み経路のまま。
+- multi-nodeの既存full `RESULTS.json` とdelta exportの双方で未回収の原receiptを `export_pending` に反映する。終了確認・表示用集計の回収だけではraw科学成果の採用を意味しない。特に適応κの追加caseはseed固定IDとは異なるため、旧中央raw importerのseed ID照合をそのまま追加caseへの採用に転用できない。worker内の保存済み原本・適応checkpointを保全し、Q3成果のある後継RUNでは関連結果の正確な引継ぎを別途確認する。
+
+再点検の人工回帰10ファイルは358件、7サブテスト合格。ローカルに固定computation checkoutがない1件は既存skip。gatewayとworkerのパッケージ生成を確認した。今回の修正についてはPBSへ再接続・配備せず、実科学計算を開始していない。

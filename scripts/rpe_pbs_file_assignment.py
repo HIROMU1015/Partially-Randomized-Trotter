@@ -133,6 +133,16 @@ def validate_fleet(plan, sessions):
         for name, eligible in (distributed.get(key) or {}).items():
             if not set(sessions) <= set(eligible):
                 raise ValueError('Multi-node package pool requires compatible preparation placement: '+name)
+    capabilities = distributed.get('host_stage_capabilities') or {}
+    required = {stage for stage, cap in distributed.get('preparation', {}).get('budgets', {}).items() if cap}
+    if any(plan['round']['max_new_q3_per_method'].values()):
+        required.add('q3')
+    # A declared stage limitation must not send a whole independent package
+    # to a node that cannot finish it. Unrestricted profiles retain the
+    # existing ordinary readiness checks.
+    for host in sessions:
+        if host in capabilities and not required <= set(capabilities[host]):
+            raise ValueError('Multi-node package pool has an ineligible stage on host '+host)
     # One molecule's storage limit remains shared, not one quota per node.
     policies = [s['profile'].get('storage_limit') for s in sessions.values()]
     quotas = {(p['limit_bytes'], tuple(sorted(set(p['roots'])))) for p in policies if p}
@@ -179,6 +189,12 @@ def apply(directory, *, generation=None):
             token = transfer['pilot_token']
         if generation != (pool/'allocations'/pilot.safe_id(token)).resolve():
             raise ValueError('Assignment targets a different physical reservation')
+    if plan['settings'].get('file_assignment_shared_stop') and (root/'independent-search'/'STOP_REQUESTED.json').exists():
+        # Do not publish DETACHED_BEFORE_START outside the keeper's pool
+        # lock: its claim may be recording SESSION_START concurrently.
+        # The ordinary attach/claim path owns the terminal receipt.
+        control = root/'allocations'/spec['token']/'CONTROL.json'
+        pilot.atomic(control, dict(pilot.read(control, {}), stop=True, release_when_idle=True))
     launcher = packet.get('launcher')
     if launcher is not None:
         if launcher['path'] != spec['python'] or hashlib.sha256(Path(launcher['path']).read_bytes()).hexdigest() != launcher['sha256']:
@@ -201,8 +217,6 @@ def apply(directory, *, generation=None):
                            stdout=subprocess.DEVNULL)
     reference = spec['profile']['pbs']['offline_plan']
     exact_file(reference['path'], encode(plan))
-    if plan['settings'].get('file_assignment_shared_stop') and (root/'independent-search'/'STOP_REQUESTED.json').exists():
-        pilot.stop_session(root/'allocations'/spec['token'])
     result = pilot.attach_managed(root, spec)
     print(json.dumps(result), flush=True)
     exact_file(directory/'APPLIED.json', encode({'token': spec['token'], 'pilot': result.get('pilot'),
@@ -511,17 +525,30 @@ def status(output):
         return status_one(output, delivery, spec, root)
     _, multi, packets = selected_packets(output)
     if multi:
-        report = fleet_operation(packets, status_one, 'STATUS_READ', 'STATUS_INCOMPLETE')
-        report['all_sessions_ended'] = all(row.get('SESSION_END.json') is not None for row in report['sessions'].values())
+        report = fleet_operation(packets, lambda *args:status_one(*args,include_allocation_end=True),
+                                 'STATUS_READ', 'STATUS_INCOMPLETE')
+        def ended(host,row):
+            if row.get('SESSION_END.json') is not None:
+                return True
+            proof = row.get('ALLOCATION_END.json') or {}
+            start = row.get('SESSION_START.json') or {}
+            applied = row.get('APPLIED.json') or {}
+            physical = applied.get('pilot')
+            return bool(physical and proof.get('token')==delivery['sessions'][host]
+                        and proof.get('physical_token')==physical and proof.get('job_id')==start.get('job_id')
+                        and proof.get('job_state') in ('F','X') and proof.get('job_name')=='RPE'+physical[:12])
+        report['all_sessions_ended'] = all(ended(host,row) for host,row in report['sessions'].items())
         return report
     _, path, delivery, spec, root = packets[0]
     return status_one(path, delivery, spec, root)
 
 
-def status_one(output, delivery, spec, root):
+def status_one(output, delivery, spec, root, *, include_allocation_end=False):
     session = root/'allocations'/spec['token']
     paths = [Path(delivery['destination'])/name for name in ('APPLIED.json', 'HOLD.json')]
     paths += [session/name for name in ('SESSION_START.json', 'SESSION_END.json')]
+    if include_allocation_end:
+        paths.append(session/'ALLOCATION_END.json')
     command = 'for file in '+' '.join(shlex.quote(str(p)) for p in paths)+('; do '
                 'printf "\\n%s\\n" "${file##*/}"; '
                 'if test -f "$file"; then cat "$file"; else printf "null"; fi; done; printf "\\n"')
@@ -544,19 +571,62 @@ def ended_inventory(plan_path, sessions):
     import fcntl
     import sqlite3
     from contextlib import closing
+    import rpe_pbs_pilot as pilot
 
     plan_path = Path(plan_path).resolve()
     plan = read(plan_path)
     sha = hashlib.sha256(encode(plan)).hexdigest()
     root = plan_path.parent.parent
-    if plan_path != root/'offline-plans'/(sha+'.json') or set(sessions) != set(plan_hosts(plan)):
+    if (plan_path != root/'offline-plans'/(sha+'.json') or set(sessions) != set(plan_hosts(plan))
+            or len(set(sessions.values())) != len(sessions)):
         raise ValueError('Final inventory must identify the fixed PLAN and every selected host')
     records, specs = {}, {}
     for host, token in sessions.items():
         if not re.fullmatch(r'[0-9a-f]{32}', token):
             raise ValueError('Invalid session token')
         directory = root/'allocations'/token
-        end = read(directory/'SESSION_END.json')
+        # A partial publication may never reach a keeper. After the shared
+        # STOP AND the exact per-session STOP exist, reconcile a provably
+        # unregistered token under the same local pool lock as attachment.
+        # No PBS reservation is altered; a late attachment sees the fence.
+        if (not (directory/'SESSION_END.json').exists()
+                and plan['settings'].get('file_assignment_shared_stop') is True
+                and (root/'independent-search'/'STOP_REQUESTED.json').is_file()):
+            with pilot.managed_pool_locks(pilot.managed_pool(root,host)):
+                control = pilot.read(directory/'CONTROL.json', {})
+                if (control.get('stop') is True
+                        and not any((directory/name).exists() for name in
+                                    ('SPEC.json','PILOT.json','SESSION_START.json','SESSION_END.json'))
+                        and not (pilot.managed_pool(root,host)/'ORIGIN.json').exists()):
+                    pilot.stop_session(directory)
+        end_path = directory/'SESSION_END.json'
+        end = read(end_path) if end_path.is_file() else None
+        if end is None and plan['settings'].get('file_assignment_shared_stop') is True and all(
+                (directory/name).is_file() for name in ('SPEC.json','PILOT.json','SESSION_START.json')):
+            # A walltime/physical-node exit can kill the keeper before it
+            # writes SESSION_END. Use the existing positive scheduler-end
+            # receipt, never presume termination merely from missing files.
+            spec = specs[host] = read(directory/'SPEC.json')
+            validate(root,spec,plan)
+            start, binding = (read(directory/name) for name in ('SESSION_START.json','PILOT.json'))
+            if spec['token'] != token or spec['profile']['host_id'] != host or binding.get('managed_host') != host:
+                raise ValueError('Final inventory session identity differs')
+            physical = binding['token']
+            proof_path = directory/'ALLOCATION_END.json'
+            proof = read(proof_path) if proof_path.is_file() else None
+            if proof is None:
+                observed = pilot.physical(pilot.session_pool(root,binding),physical,force=True)
+                if observed.get('job_id') == start.get('job_id'):
+                    proof = pilot.gateway.record_scheduler_end(directory,observed['job_id'],
+                        observed.get('scheduler') or {},physical_token=physical)
+            if (proof and proof.get('token')==token and proof.get('physical_token')==physical
+                    and proof.get('job_id')==start.get('job_id') and proof.get('job_state') in ('F','X')
+                    and proof.get('job_name')=='RPE'+physical[:12]):
+                records[host]=dict(session=token,session_start=start,session_end=None,pilot=binding,
+                                   allocation_end=proof)
+                continue
+        if end is None:
+            raise FileNotFoundError(end_path)
         if end.get('reason') == 'DETACHED_BEFORE_START':
             # A positively acknowledged STOP before attachment is not a
             # scientific attempt. It has no physical session to hand off.
@@ -575,11 +645,13 @@ def ended_inventory(plan_path, sessions):
         validate(root, spec, plan)
         if spec['token'] != token or spec['profile']['host_id'] != host:
             raise ValueError('Final inventory session identity differs')
-        start, pilot = (read(directory/name) for name in ('SESSION_START.json','PILOT.json'))
+        start, binding = (read(directory/name) for name in ('SESSION_START.json','PILOT.json'))
         if (end.get('reason') not in ('WORKER_EXIT', 'WORKER_ERROR') or not start.get('job_id')
-                or pilot.get('managed_host') != host or not pilot.get('token')):
+                or type(end.get('returncode')) is not int
+                or (end['reason']=='WORKER_EXIT') != (end['returncode']==0)
+                or binding.get('managed_host') != host or not binding.get('token')):
             raise ValueError('Session does not have paired worker termination evidence: '+host)
-        records[host] = dict(session=token, session_start=start, session_end=end, pilot=pilot)
+        records[host] = dict(session=token, session_start=start, session_end=end, pilot=binding)
     if len(sessions) > 1 and set(specs) == set(sessions):
         validate_fleet(plan, specs)
     pilots = [r['pilot']['token'] for r in records.values() if r['pilot'] is not None]
@@ -595,7 +667,12 @@ def ended_inventory(plan_path, sessions):
             raise ValueError('Invalid package identity')
         part = root/'independent-search'/'parts'/package
         record = dict(counts={}, unresolved=[], coverage=coverage.get(package, {}))
-        if part.is_dir():
+        if part.is_dir() and not any(part.iterdir()):
+            # A process can create the package directory just before it
+            # acquires OWNER.lock. After every session has ended, an empty
+            # directory contains no scientific attempt or checkpoint.
+            record['unstarted'] = True
+        elif part.is_dir():
             with (part/'OWNER.lock').open('rb') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 queue = part/'distributed'/'QUEUE.sqlite3'
@@ -636,7 +713,7 @@ def collect_reports(output, inventory_file):
     tokens = {host: spec['token'] for host, _, _, spec, _ in packets}
     observed = inventory.get('sessions', {})
     packages = inventory.get('packages', {})
-    if (inventory.get('status') != 'PASS' or inventory.get('namespace') != root.name
+    if (inventory.get('status') not in ('PASS','HOLD') or inventory.get('namespace') != root.name
             or inventory.get('plan_sha256') != hashlib.sha256(encode(plan)).hexdigest()
             or tokens != {host: row['session'] for host,row in observed.items()}
             or set(packages) != {p['id'] for p in plan['packages']}):
@@ -644,15 +721,25 @@ def collect_reports(output, inventory_file):
     # The existing result reader preserves arbitrary-size exact Q3 integers.
     sys.path.insert(0, str(ROOT/'src'))
     from trottertracks.rpe_pbs_offline import publish_partition_view
+    from trottertracks.rpe_q3_worker import atomic
+    import fcntl
     coverage = {}
+    pending = []
     history = run/'distributed'/'pbs'/'offline-history'
     with tempfile.TemporaryDirectory(prefix='rpe-final-reports-') as temporary:
         staging = Path(temporary)
         for package, row in packages.items():
             saved = row['coverage']
-            if saved.get('counts', {}) != row['counts']:
-                raise ValueError('Final coverage does not yet match the queue inventory: '+package)
             coverage[package] = dict(saved, counts=row['counts'])
+            if (saved.get('counts', {}) != row['counts'] or row.get('unresolved')
+                    or saved.get('export_pending')):
+                # Summaries that have actually been saved are still useful
+                # during a candidate-local hold. Never call their coverage
+                # terminal or install a final ownership recovery receipt.
+                pending.append(package)
+                observed = coverage[package]
+                observed['observed_termination'] = observed.pop('termination',None)
+                observed['import_pending'] = 'FINAL_QUEUE_OR_EXPORT_UNSETTLED'
             reports = saved.get('reports', {})
             if not set(reports) <= {'ROUND_RESULT.json','SCOPE_MAP.json'}:
                 raise ValueError('Unexpected package report name')
@@ -665,13 +752,34 @@ def collect_reports(output, inventory_file):
                 if target.stat().st_size != size:
                     raise ValueError('Saved package report size differs: '+package+'/'+name)
                 read(target)
-        for file in staging.glob('*/*.json'):
-            exact_file(history/'reports'/file.parent.name/file.name, file.read_bytes())
-    exact_file(history/'coverage'/'file-assignment-final.json', encode(dict(parts=coverage)))
-    exact_file(run/'PBS_FILE_ASSIGNMENT_RECOVERY.json', encode(inventory))
-    publish_partition_view(run)
+        final = inventory['status']=='PASS' and not pending
+        recovery = run/'PBS_FILE_ASSIGNMENT_RECOVERY.json'
+        with (run/'ROUND_REPORT.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if recovery.is_file() and (not final or read(recovery)!=inventory):
+                raise ValueError('An existing final ownership inventory differs; preserve its original evidence')
+            for file in staging.glob('*/*.json'):
+                target = history/'reports'/file.parent.name/file.name
+                target.parent.mkdir(parents=True,exist_ok=True)
+                # This is a derived compact report, not an original Q3 or
+                # preparation receipt. A later settled snapshot may replace
+                # the earlier partial view; the PBS originals remain intact.
+                with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as stream:
+                    update = Path(stream.name)
+                    stream.write(file.read_bytes())
+                try:
+                    update.replace(target)
+                finally:
+                    update.unlink(missing_ok=True)
+            coverage_file = history/'coverage'/'file-assignment-final.json'
+            coverage_file.parent.mkdir(parents=True,exist_ok=True)
+            atomic(coverage_file, dict(parts=coverage))
+            if final:
+                exact_file(recovery,encode(inventory))
+            publish_partition_view(run,locked=True)
     # No fabricated EXIT, harvested flag, or raw result adoption.
-    return dict(status='REPORTS_COLLECTED', ownership=inventory['status'], packages=len(packages))
+    return dict(status='REPORTS_COLLECTED' if final else 'REPORTS_PARTIAL',
+                ownership=inventory['status'], packages=len(packages), pending_packages=pending)
 
 
 def main():

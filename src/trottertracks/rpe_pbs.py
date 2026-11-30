@@ -1028,6 +1028,7 @@ def file_assignment_fleet_recovery(launch, ended, recovery, plan, allocations, n
             or set(tokens) != set(rows) or set(allocations) != set(tokens.values())
             or set(packages) != expected_packages or not expected_packages
             or ended.get('session_ends') != {host: r['session_end'] for host,r in rows.items()}
+            or ended.get('allocation_ends', {}) != {host:r['allocation_end'] for host,r in rows.items() if 'allocation_end' in r}
             or ended.get('pbs_jobs') != {host: (r['session_start'] or {}).get('job_id') for host,r in rows.items()}):
         raise ValueError('PBS file-assignment predecessor has no settled final fleet inventory')
     for host, token in tokens.items():
@@ -1038,7 +1039,18 @@ def file_assignment_fleet_recovery(launch, ended, recovery, plan, allocations, n
                     or row['pilot'] is not None or row['session_end'].get('reason') != 'DETACHED_BEFORE_START'):
                 raise ValueError('PBS file-assignment detached session differs: '+host)
             continue
+        if 'allocation_end' in row:
+            proof = row['allocation_end']; pilot_token = row['pilot'].get('token')
+            if (row['session'] != token or row['session_end'] is not None or profile['host_id'] != host
+                    or row['pilot'].get('managed_host') != host or not pilot_token
+                    or proof.get('token') != token or proof.get('physical_token') != pilot_token
+                    or proof.get('job_id') != row['session_start'].get('job_id')
+                    or proof.get('job_state') not in ('F','X') or proof.get('job_name') != 'RPE'+pilot_token[:12]):
+                raise ValueError('PBS file-assignment physical exit evidence differs: '+host)
+            continue
         if (row['session'] != token or row['session_end'].get('reason') not in ('WORKER_EXIT','WORKER_ERROR')
+                or type(row['session_end'].get('returncode')) is not int
+                or (row['session_end']['reason']=='WORKER_EXIT') != (row['session_end']['returncode']==0)
                 or not row['session_start'].get('job_id') or row['pilot'].get('managed_host') != host
                 or not row['pilot'].get('token') or profile['host_id'] != host
                 or not (profile.get('pbs') or {}).get('independent_root')):
@@ -1132,6 +1144,8 @@ def managed_run_handoff(run, settings, prior_runs):
             selected = fleet_recovery[host] if fleet_recovery is not None else recovery
             if selected.get('detached_before_start') is True:
                 raise ValueError('PBS session detached before startup; no started reservation to hand off: '+host)
+            if selected.get('allocation_end'):
+                raise ValueError('PBS physical reservation has ended; select a new named reservation: '+host)
             pilot = selected['pilot']
             if (token != selected['session'] or profile['host_id'] != host
                     or pilot.get('managed_host') != host or not pilot.get('token')

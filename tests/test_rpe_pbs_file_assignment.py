@@ -286,7 +286,7 @@ def put(path, value):
     path.write_bytes(assignment.encode(value))
 
 
-def prepared(tmp_path, monkeypatch, hosts=HOSTS, width_count=4, *, shared_quota=True):
+def prepared(tmp_path, monkeypatch, hosts=HOSTS, width_count=4, *, shared_quota=True, stage_capabilities=None):
     run, output, remote = tmp_path/'run', tmp_path/'packet', tmp_path/'remote'
     problem = dict(problem={'system':'H8'})
     settings = dict(mode='independent', code_root=str(ROOT), interpreter=sys.executable,
@@ -304,6 +304,8 @@ def prepared(tmp_path, monkeypatch, hosts=HOSTS, width_count=4, *, shared_quota=
         split_exchange=True, compute_storage_sampling=True, bounded_results=True, selective_harvest=True),
         pbs_gateway_completion_workers=1, preparation_provider_hosts={'HCHAIN_SCOPED':list(hosts)},
         preparation={'budgets':{'signal':'UNLIMITED','compile':0,'audit':0}})
+    if stage_capabilities is not None:
+        distributed['host_stage_capabilities'] = stage_capabilities
     spec = dict(science_approved=True, methods=['PR_DF'], round_id='fixed',
         max_new_q3_per_method={'PR_DF':11}, hchain={'pbs_offline_search':settings},
         executor={'distributed':distributed})
@@ -368,7 +370,8 @@ def test_single_packet_unchanged_and_undersized_or_different_quota_rejected(tmp_
     assert len(assignment.read(run/'PBS_PARTITION_PLAN.json')['packages']) == 1
     assert not assignment.selected_packets(output)[1]
     for name, options, text in [('small', {'width_count':1}, 'fewer independent packages'),
-                                ('quota', {'shared_quota':False}, 'same molecule storage quota')]:
+                                ('quota', {'shared_quota':False}, 'same molecule storage quota'),
+                                ('stage', {'stage_capabilities':{HOSTS[0]:['signal','q3'],HOSTS[1]:['q3']}}, 'ineligible stage')]:
         run, output, parents = prepared(tmp_path/name, monkeypatch, **options)
         with pytest.raises(ValueError, match=text):
             assignment.prepare(run,output,[f'{h}={p}' for h,p in parents.items()],'/fixed/gateway.pyz','artificial')
@@ -431,11 +434,30 @@ def test_two_existing_keepers_attach_and_report_distinct_sessions(tmp_path, monk
     first_token=result['sessions'][HOSTS[0]]
     def receipts(args,**kwargs):
         ended='{"returncode":0}' if first_token in args[-1] else 'null'
-        return '\nAPPLIED.json\n{}\nHOLD.json\nnull\nSESSION_START.json\n{}\nSESSION_END.json\n'+ended+'\n'
+        return '\nAPPLIED.json\n{}\nHOLD.json\nnull\nSESSION_START.json\n{}\nSESSION_END.json\n'+ended+'\nALLOCATION_END.json\nnull\n'
     monkeypatch.setattr(subprocess,'check_output',receipts)
     status=assignment.status(output)
     assert status['status']=='STATUS_READ' and not status['all_sessions_ended']
     assert status['sessions'][HOSTS[0]]['SESSION_END.json']=={'returncode':0}
+
+
+def test_late_packet_only_writes_stop_fence_before_locked_keeper_attachment(tmp_path,monkeypatch):
+    _,output,_=prepare(tmp_path,monkeypatch)
+    _,_,packets=assignment.selected_packets(output)
+    _,packet,_,spec,root=packets[0]
+    put(root/'independent-search'/'STOP_REQUESTED.json',{'reason':'USER_REQUESTED_STOP'})
+    monkeypatch.setattr(assignment,'on_compute_node',lambda:None)
+    monkeypatch.setattr(subprocess,'check_output',lambda *args,**kwargs:'a'*40)
+    session=root/'allocations'/spec['token']
+    def attach(root_arg,selected):
+        assert assignment.read(session/'CONTROL.json')['stop'] is True
+        assert not (session/'SESSION_END.json').exists()
+        # The actual keeper has the ownership lock at this point.
+        pilot.stop_session(session)
+        return {'stopped_before_registration':True}
+    monkeypatch.setattr(pilot,'attach_managed',attach)
+    assert assignment.apply(packet)['stopped_before_registration'] is True
+    assert assignment.read(session/'SESSION_END.json')['reason']=='DETACHED_BEFORE_START'
 
 
 def test_two_workers_claim_disjoint_packages_and_shared_stop_fences_new_work(tmp_path, monkeypatch):
@@ -469,6 +491,38 @@ def test_two_workers_claim_disjoint_packages_and_shared_stop_fences_new_work(tmp
     assert len(launched)==2
 
 
+def test_package_can_move_to_compatible_node_with_different_actual_capacity(tmp_path, monkeypatch):
+    run, output, result = prepare(tmp_path, monkeypatch)
+    plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _, _, packets=assignment.selected_packets(output)
+    class Child:
+        returncode=None
+        def poll(self): return self.returncode
+    searches=[]
+    for n,(host, _, _, spec, root) in zip((2,4),packets):
+        directory=root/'allocations'/spec['token'];directory.mkdir(parents=True)
+        worker=OfflineSearch(plan,spec['profile'],directory,
+            {'cpu_count':n,'maximum_slots':n,'memory_bytes':n*2*1024**3},popen=lambda *a,**k:Child())
+        worker.validated_entry=ROOT/'scripts/run_rpe_method_optimizer.py'
+        searches.append(worker)
+        assert worker.advance(disconnected=False,runnable=True,batch=n)
+    first,second=searches
+    original=first.part
+    before=assignment.read(original/'ROUND.json')
+    assert before['executor']['max_concurrent_jobs']==2
+    assert first.advance(disconnected=False,runnable=True,batch=2,stop=True)
+    first.process.returncode=0
+    assert not first.advance(disconnected=False,runnable=True,batch=2,stop=True)
+    put(second.part/'SEARCH_TERMINATION.json',{'reason':'HCHAIN_SCOPE_COMPLETE'})
+    second.process.returncode=0
+    assert second.advance(disconnected=False,runnable=True,batch=4)
+    assert second.part==original
+    current=assignment.read(original/'ROUND.json')
+    assert current['executor']['max_concurrent_jobs']==4
+    assert current['hchain']==before['hchain'] and current['max_new_q3_per_method']==before['max_new_q3_per_method']
+    assert (original/'technical-stop-history').is_dir()
+
+
 def test_end_inventory_handoff_needs_all_sessions_and_packages(tmp_path, monkeypatch):
     run, output, result = prepare(tmp_path, monkeypatch)
     plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
@@ -484,6 +538,7 @@ def test_end_inventory_handoff_needs_all_sessions_and_packages(tmp_path, monkeyp
         if i==0: put(directory/'SESSION_END.json',{'reason':'WORKER_EXIT','returncode':0})
     path=Path(packets[0][3]['profile']['pbs']['offline_plan']['path'])
     put(path,plan)
+    monkeypatch.setattr(pilot,'physical',lambda *args,**kwargs:dict(job_id='1.prism',status='R',scheduler={'job_state':'R'}))
     with pytest.raises(FileNotFoundError):
         assignment.ended_inventory(path,result['sessions'])
     put(root/'allocations'/result['sessions'][HOSTS[1]]/'SESSION_END.json',{'reason':'WORKER_EXIT','returncode':0})
@@ -520,7 +575,7 @@ def test_end_inventory_handoff_needs_all_sessions_and_packages(tmp_path, monkeyp
         copyfile(args[-2].split(':',1)[1],args[-1])
     monkeypatch.setattr(subprocess,'run',scp)
     merged=[]
-    monkeypatch.setattr(rpe_pbs_offline,'publish_partition_view',lambda run:merged.append(run))
+    monkeypatch.setattr(rpe_pbs_offline,'publish_partition_view',lambda run,**kwargs:merged.append(run))
     assert assignment.collect_reports(output,saved)['status']=='REPORTS_COLLECTED'
     assert merged==[run]
     assert (run/'distributed/pbs/offline-history/reports'/part.name/'ROUND_RESULT.json').read_bytes()==(reports/'ROUND_RESULT.json').read_bytes()
@@ -589,3 +644,113 @@ def test_inventory_accepts_positive_detach_before_start_but_not_missing_receipt(
     (root/'allocations'/result['sessions'][HOSTS[0]]/'SESSION_END.json').unlink()
     with pytest.raises(FileNotFoundError):
         assignment.ended_inventory(path,result['sessions'])
+    # The other packet never reached a keeper; the ordinary STOP files are
+    # sufficient to reconcile the exact *unregistered* token under its lock.
+    put(root/'independent-search'/'STOP_REQUESTED.json',{'reason':'USER_REQUESTED_STOP'})
+    inventory=assignment.ended_inventory(path,result['sessions'])
+    assert inventory['status']=='PASS' and inventory['sessions'][HOSTS[0]]['detached_before_start']
+
+
+def test_expired_reservation_uses_scheduler_evidence_not_invented_session_end(tmp_path,monkeypatch):
+    from rpe_hchain_preparation_reuse import ended_pbs_preparation_part
+    run,output,result=prepare(tmp_path,monkeypatch)
+    _,_,packets=assignment.selected_packets(output);plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
+    monkeypatch.setattr(assignment,'on_compute_node',lambda:None)
+    for i,(host,_,_,spec,root) in enumerate(packets):
+        session=root/'allocations'/spec['token'];put(session/'SPEC.json',spec)
+        put(session/'PILOT.json',{'managed_host':host,'token':str(i)*32})
+        put(session/'SESSION_START.json',{'job_id':f'{i}.pbs'})
+        if i==0:put(session/'SESSION_END.json',{'reason':'WORKER_EXIT','returncode':0})
+    path=Path(packets[0][3]['profile']['pbs']['offline_plan']['path']);put(path,plan)
+    monkeypatch.setattr(pilot,'physical',lambda *args,**kwargs:dict(job_id='1.pbs',status='F',
+        scheduler={'job_state':'F','Job_Name':'RPE'+'1'*12}))
+    inventory=assignment.ended_inventory(path,result['sessions'])
+    assert inventory['status']=='PASS'
+    expired=inventory['sessions'][HOSTS[1]]
+    assert expired['session_end'] is None and expired['allocation_end']['job_state']=='F'
+    assert not (root/'allocations'/expired['session']/'SESSION_END.json').exists()
+    assert ended_pbs_preparation_part(dict(session_directory=str(root/'allocations'/expired['session']),
+        pbs_job='1.pbs',package=plan['packages'][0]['id'])).name==plan['packages'][0]['id']
+    ended=dict(session_ends={h:r['session_end'] for h,r in inventory['sessions'].items()},
+        pbs_jobs={h:r['session_start']['job_id'] for h,r in inventory['sessions'].items()},
+        allocation_ends={HOSTS[1]:expired['allocation_end']})
+    launch=assignment.read(run/'LAUNCH.json');allocations=read_pbs_state(run/'distributed/pbs/STATE.json')['allocations']
+    assert rpe_pbs.file_assignment_fleet_recovery(launch,ended,inventory,plan,allocations,root.name)==inventory['sessions']
+
+
+def test_partial_report_collection_preserves_other_packages_and_allows_later_final(tmp_path, monkeypatch):
+    run, output, result=prepare(tmp_path,monkeypatch)
+    plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _,_,packets=assignment.selected_packets(output)
+    root=packets[0][4]
+    from shutil import copyfile
+    from trottertracks import rpe_pbs_offline
+    packages={}
+    for i,unit in enumerate(plan['packages']):
+        part=unit['id']; report=root/'independent-search'/'reports'/part/'ROUND_RESULT.json'
+        put(report,{'fixture':'partial' if i==0 else 'settled'})
+        packages[part]=dict(counts={'PR_DF':{'UNKNOWN':1}} if i==0 else {},
+            unresolved=[{'job_id':'held'}] if i==0 else [],
+            coverage=dict(counts={},termination={'reason':'HCHAIN_SCOPE_COMPLETE'},
+                reports={'ROUND_RESULT.json':report.stat().st_size}))
+    inventory=dict(status='HOLD',namespace=root.name,plan_sha256=hashlib.sha256(assignment.encode(plan)).hexdigest(),
+        sessions={host:{'session':token} for host,token in result['sessions'].items()},packages=packages)
+    saved=tmp_path/'inventory.json';put(saved,inventory)
+    monkeypatch.setattr(subprocess,'run',lambda args,**kwargs:copyfile(args[-2].split(':',1)[1],args[-1]))
+    monkeypatch.setattr(rpe_pbs_offline,'publish_partition_view',lambda *args,**kwargs:None)
+    reply=assignment.collect_reports(output,saved)
+    assert reply['status']=='REPORTS_PARTIAL' and len(reply['pending_packages'])==1
+    coverage=assignment.read(run/'distributed/pbs/offline-history/coverage/file-assignment-final.json')['parts']
+    first=plan['packages'][0]['id'];second=plan['packages'][1]['id']
+    assert 'termination' not in coverage[first] and coverage[second]['termination']['reason']=='HCHAIN_SCOPE_COMPLETE'
+    assert not (run/'PBS_FILE_ASSIGNMENT_RECOVERY.json').exists()
+    inventory['status']='PASS';row=packages[first];row.update(counts={},unresolved=[])
+    report=root/'independent-search'/'reports'/first/'ROUND_RESULT.json';put(report,{'fixture':'new final'})
+    row['coverage']['reports']['ROUND_RESULT.json']=report.stat().st_size
+    put(saved,inventory)
+    assert assignment.collect_reports(output,saved)['status']=='REPORTS_COLLECTED'
+    assert assignment.read(run/'distributed/pbs/offline-history/reports'/first/'ROUND_RESULT.json')=={'fixture':'new final'}
+
+
+def test_multinode_legacy_export_never_marks_missing_receipt_complete(tmp_path):
+    search=object.__new__(OfflineSearch)
+    search.directory=tmp_path/'independent-search';search.directory.mkdir()
+    search.independent=True;search.revision=0;search.profile={}
+    search.plan={'settings':{'file_assignment_shared_stop':True},'round':{}}
+    part=search.directory/'parts'/'fixture';job=part/'jobs'/'PR_DF'/'job'
+    put(job/'REQUEST.json',{'request_id':'job','method':'PR_DF'})
+    put(job/'OUTCOME.json',{'status':'ARTIFICIAL'})
+    put(part/'SEARCH_TERMINATION.json',{'reason':'HCHAIN_SCOPE_COMPLETE'})
+    assert search.export(part)==0
+    search.record_coverage(part)
+    coverage=assignment.read(search.directory/'COVERAGE.json')['parts'][part.name]
+    assert coverage['termination'] is None and coverage['export_pending']==1
+    put(job/'PROCESS_RETURN.json',{'returncode':0,'signal':None})
+    assert search.export(part)==1
+    search.record_coverage(part)
+    coverage=assignment.read(search.directory/'COVERAGE.json')['parts'][part.name]
+    assert coverage['termination']['reason']=='HCHAIN_SCOPE_COMPLETE' and 'export_pending' not in coverage
+
+
+def test_multi_node_leaf_reuse_requires_quiescent_siblings_and_package_owner(tmp_path,monkeypatch):
+    import fcntl
+    from rpe_hchain_preparation_reuse import ended_pbs_preparation_part
+    run, output, result=prepare(tmp_path,monkeypatch)
+    plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _,_,packets=assignment.selected_packets(output)
+    root=packets[0][4];plan_path=Path(packets[0][3]['profile']['pbs']['offline_plan']['path'])
+    put(plan_path,plan)
+    for i,(host,_,_,spec,_) in enumerate(packets):
+        session=root/'allocations'/spec['token'];put(session/'SPEC.json',spec)
+        put(session/'SESSION_START.json',{'job_id':f'{i}.pbs'})
+        if i==0:put(session/'SESSION_END.json',{'reason':'WORKER_EXIT','returncode':0})
+    reference=dict(session_directory=str(root/'allocations'/result['sessions'][HOSTS[0]]),
+        pbs_job='0.pbs',package=plan['packages'][0]['id'])
+    with pytest.raises(FileNotFoundError):ended_pbs_preparation_part(reference)
+    put(root/'allocations'/result['sessions'][HOSTS[1]]/'SESSION_END.json',{'reason':'WORKER_EXIT','returncode':0})
+    path=root/'independent-search'/'parts'/reference['package'];path.mkdir(parents=True)
+    owner=path/'OWNER.lock';owner.touch()
+    with owner.open('rb') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):ended_pbs_preparation_part(reference)
+    assert ended_pbs_preparation_part(reference)==path

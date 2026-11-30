@@ -1304,6 +1304,22 @@ class OfflineSearch:
                                 old_profile['q3_cpu_policy'] = deepcopy(new_profile['q3_cpu_policy'])
                             else:
                                 old_profile.pop('q3_cpu_policy',None)
+                    if self.plan['settings'].get('file_assignment_shared_stop') is True:
+                        # A package may move between compatible reservations
+                        # with different *actual* CPU/RAM capacity. These
+                        # fields are calculated from the allocation, not the
+                        # fixed science or the package's evaluation budget.
+                        migrated['executor']['max_concurrent_jobs'] = data['executor']['max_concurrent_jobs']
+                        for old_profile,new_profile in ((settings['local_worker'],current['local_worker']),
+                                (settings['preparation_profiles']['local'],current['preparation_profiles']['local'])):
+                            old_profile['slots'] = new_profile['slots']
+                            old_profile['slot_policy'] = deepcopy(new_profile['slot_policy'])
+                            old_quota = old_profile.get('storage_limit') or {}
+                            new_quota = new_profile.get('storage_limit') or {}
+                            if (old_quota.get('limit_bytes') == new_quota.get('limit_bytes')
+                                    and 'roots' in old_quota and 'roots' in new_quota
+                                    and set(old_quota['roots']) == set(new_quota['roots'])):
+                                old_quota['roots'] = deepcopy(new_quota['roots'])
                     if spec.get('hchain') and (adapter := (self.profile.get('pbs', {}).get('offline_controller_overlay') or {}).get('q3_adapter')):
                         for old_profile,new_profile in ((settings['local_worker'],current['local_worker']),
                                 (settings['preparation_profiles']['local'],current['preparation_profiles']['local'])):
@@ -1512,7 +1528,10 @@ class OfflineSearch:
             self.revision += new
         if delta is None:
             self._export_manifest_cache = (signature(), records)
-        else:
+        if delta is not None or getattr(self,'plan',{}).get('settings',{}).get('file_assignment_shared_stop') is True:
+            # The new standalone multi-node entry may still use the legacy
+            # full RESULTS.json format. Its final inventory must not promote
+            # an incomplete export just because no delta cursor was selected.
             pending_parts = getattr(self, '_delta_export_pending', {})
             pending_parts[part.name] = incomplete
             self._delta_export_pending = pending_parts
