@@ -328,13 +328,73 @@ def share_stopped_provider_git_packs(state, run_id=None):
     return dict(shared_files=shared,reclaimed_bytes=reclaimed)
 
 
+def clean_provider_sources(workspace):
+    """Nominate only unchanged, ordinary files in the fixed SOURCE cones."""
+    from trottertracks.rpe_worker_storage import provider_source_blobs
+    marker=optional(workspace.parent/'PROVIDER_SOURCE.json');source=marker['source']
+    if not re.fullmatch('[0-9a-f]{40,64}',source):raise ValueError('Unfixed provider source')
+    if (workspace.parent/'RETAINED_PROVIDER_SOURCE.json').exists():return
+    base=provider_source_blobs(workspace,source);current=provider_source_blobs(workspace,'HEAD')
+    names=[];facts={}
+    for name,binding in base.items():
+        path=workspace/name
+        if (current.get(name)!=binding or '\n' in name or '\r' in name
+                or path.resolve()!=path or not path.is_file()):continue
+        mode=stat.S_IMODE(path.stat().st_mode)
+        if bool(mode&stat.S_IXUSR)!=(binding[1]==b'100755'):continue
+        names.append(name);facts[name]=(identity(path),mode)
+    if not names:return
+    hashes=subprocess.check_output(['git','hash-object','--no-filters','--stdin-paths'],cwd=workspace,
+        input=os.fsencode('\n'.join(names)+'\n'),stderr=subprocess.PIPE).splitlines()
+    if len(hashes)!=len(names):raise ValueError('Provider source hash count differs')
+    for name,oid in zip(names,hashes):
+        path=workspace/name;fact,mode=facts[name]
+        if oid==base[name][0] and identity(path)==fact and stat.S_IMODE(path.stat().st_mode)==mode:
+            yield path,fact,mode,(source,oid,mode&~0o222)
+
+
+def inventory_provider_sources(state,run_id):
+    """Measure potential sharing in an ended run without changing any path.
+
+    A live successor may still reference the old run. This is an estimate,
+    not permission or evidence that the normal sharing gate can be passed.
+    """
+    from trottertracks.rpe_saved_layout import provider_workspaces
+    row=optional(state/'RUNS.json').get(run_id)
+    if row is None:raise ValueError('Unknown registered run')
+    run=Path(row['run_directory']).resolve(strict=True)
+    launch,ended=optional(run/'LAUNCH.json'),optional(run/'EXIT.json')
+    if not launch.get('invocation_id') or launch['invocation_id']!=ended.get('invocation_id') or live_driver(run):
+        raise ValueError('Provider inventory requires an ended invocation')
+    result=dict(status='INVENTORY_ONLY',run_id=run_id,workspaces=0,eligible_files=0,
+                eligible_allocated_bytes=0,potential_shared_files=0,potential_reclaimed_bytes=0,skipped=[])
+    seen={}
+    for workspace in provider_workspaces(run):
+        result['workspaces']+=1
+        try:
+            for path,fact,mode,key in clean_provider_sources(workspace):
+                info=path.stat()
+                result['eligible_files']+=1
+                result['eligible_allocated_bytes']+=info.st_blocks*512
+                original,original_fact=seen.setdefault(key,(path,fact))
+                if original==path or original.samefile(path) or info.st_nlink!=1:continue
+                source_info=original.stat()
+                if identity(original)!=original_fact:continue
+                if stat.S_IMODE(source_info.st_mode)&0o222 and source_info.st_nlink!=1:continue
+                result['potential_shared_files']+=1
+                result['potential_reclaimed_bytes']+=info.st_blocks*512
+        except (OSError,KeyError,ValueError,subprocess.SubprocessError) as error:
+            result['skipped'].append(dict(workspace=str(workspace),reason=str(error)))
+    result['protected_by_lineage']=run in protected_run_directories(state)
+    return result
+
+
 def share_stopped_provider_sources(state,run_id):
     """Share clean, tracked SOURCE files across one settled run's workspaces.
 
     The provider paths stay in place, including under old fixed controllers.
     Do not share changed/untracked evidence or rewrite any Git object.
     """
-    from trottertracks.rpe_worker_storage import provider_source_blobs
     from trottertracks.rpe_saved_layout import provider_workspaces
     from recover_stopped_rpe_run import has_owned_attempts
     result=dict(shared_files=0,reclaimed_bytes=0,skipped=[])
@@ -347,28 +407,13 @@ def share_stopped_provider_sources(state,run_id):
         seen={}
         for workspace in provider_workspaces(run):
             try:
-                marker=optional(workspace.parent/'PROVIDER_SOURCE.json');source=marker['source']
-                if not re.fullmatch('[0-9a-f]{40,64}',source):raise ValueError('Unfixed provider source')
-                if (workspace.parent/'RETAINED_PROVIDER_SOURCE.json').exists():continue
-                base=provider_source_blobs(workspace,source);current=provider_source_blobs(workspace,'HEAD')
-                names=[];facts={}
-                for name,binding in base.items():
-                    path=workspace/name
-                    if (current.get(name)!=binding or '\n' in name or '\r' in name
-                            or path.resolve()!=path or not path.is_file()):continue
-                    mode=stat.S_IMODE(path.stat().st_mode)
-                    if bool(mode&stat.S_IXUSR)!=(binding[1]==b'100755'):continue
-                    names.append(name);facts[name]=(identity(path),mode)
-                if not names:continue
-                hashes=subprocess.check_output(['git','hash-object','--no-filters','--stdin-paths'],cwd=workspace,
-                    input=os.fsencode('\n'.join(names)+'\n'),stderr=subprocess.PIPE).splitlines()
-                if len(hashes)!=len(names):raise ValueError('Provider source hash count differs')
+                candidates=list(clean_provider_sources(workspace))
+                if not candidates:continue
                 with stopped_lock(state,run,launch,protect_references=True):
                     if has_owned_attempts(run):raise ValueError('Unsettled worker ownership prevents source sharing')
-                    for name,oid in zip(names,hashes):
-                        path=workspace/name;fact,mode=facts[name]
-                        if oid!=base[name][0] or identity(path)!=fact or stat.S_IMODE(path.stat().st_mode)!=mode:continue
-                        readonly=mode&~0o222;key=(source,oid,readonly)
+                    for path,fact,mode,key in candidates:
+                        if identity(path)!=fact or stat.S_IMODE(path.stat().st_mode)!=mode:continue
+                        readonly=mode&~0o222
                         original=seen.setdefault(key,(path,fact))[0]
                         original_fact=seen[key][1]
                         if original==path or original.samefile(path):continue
@@ -790,6 +835,7 @@ def main():
     parser.add_argument('--share-requests', action='store_true')
     parser.add_argument('--share-provider-packs', action='store_true')
     parser.add_argument('--share-provider-sources',action='store_true')
+    parser.add_argument('--inventory-provider-sources',action='store_true')
     parser.add_argument('--restore-saved-layout',action='store_true')
     parser.add_argument('--share-diagnostics',action='store_true',help='Share exact accepted diagnostic copies without changing paths')
     parser.add_argument('--restore-provider-sources',action='store_true')
@@ -817,6 +863,9 @@ def main():
     if args.share_provider_sources:
         if not args.run_id:parser.error('--share-provider-sources requires --run-id')
         print(share_stopped_provider_sources(state,args.run_id));return
+    if args.inventory_provider_sources:
+        if not args.run_id:parser.error('--inventory-provider-sources requires --run-id')
+        print(json.dumps(inventory_provider_sources(state,args.run_id),ensure_ascii=False));return
     if args.restore_provider_sources:
         if not args.run_id:parser.error('--restore-provider-sources requires --run-id')
         print(restore_stopped_provider_sources(state,args.run_id));return

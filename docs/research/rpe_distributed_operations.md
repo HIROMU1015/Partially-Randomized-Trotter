@@ -378,7 +378,17 @@ python3 scripts/restore_rpe_preparation_bundle.py --request "$request_file" --sh
 
 旧runの `base-*` と `inputs-*` の配送bundleは、元のREQUESTに対応するSHA-256を保持した圧縮済みGitオブジェクトの共用形式へ変換できる。継承runでは既存のreclaimed manifestを索引に使い、要求されたbundleだけを現runのCASに復元してSHA-256を照合する。元runのCASは展開し直さない。古いmanifestと旧来の明示復元入口も維持する。別ディスク上の通常CASは元バイト列を照合して現CASにコピーする。
 
+旧CAS全体をT7へ退避して `distributed/artifacts` がsymlinkになっている場合も、物理パスと元RUNの論理パスを区別する。通常のファイル読み取りは物理パスを、旧reclaimed receiptの照合は元RUNに属する論理パスを使う。これにより旧CASを全面的に展開し直さず、退避前に圧縮されたbundleも現RUNへ必要時復元できる。
+
 `compact_rpe_central_archives.py --allow-partial` は、通常の自動保守より対象を広げる明示的な旧データ移行用入口である。終了確認のあるrunの採用済みbundleから、未確定attempt・保存済みreadiness・他runの入力参照にあるhashを除外する。稼働中controllerがある場合は実行を保留し、個々の入力・採用結果の復元検証、容量削減の実測、所有と参照の再照合を通過したものだけを整理する。旧版固定のrunを直接再開するときは、旧版が読めない形式のbundleを新しい `restore_rpe_preparation_bundle.py --state-directory STATE_DIR --resume-run RUN_DIRECTORY` で先に復元する。現行の自動保守の全件終了条件は維持する。明示的な旧データ移行では大容量bundleの復元検証を150秒で打ち切らず、検証の完了を待つ。自動保守の制限は維持する。
+
+探索中には、`--allow-partial --stage-only NEW_ARCHIVE` で終了済みrunの候補だけから、別の保存先に圧縮アーカイブを作成し、復元・採用結果の照合を先行できる。元データや正式な回収記録は変更しない。追加batchでは既存の準備先を `--skip-staged ARCHIVE`（複数指定可）で除外する。全controllerの終了後は、`--allow-partial --staged-archive NEW_ARCHIVE` で同じ圧縮済みデータを再利用する。現在の候補集合との完全な照合と復元・採用結果の再確認は省略せず、変更された参照があれば原本を保持する。正式な整理による純削減量と、準備段階での見込削減量を区別する。正式アーカイブを検収するまでは準備コピーを保持し、その占有分も容量の実測に含める。
+
+多数の候補は `--allow-partial --stage-batches DIRECTORY --batch N --verify-workers W` で、既に作成したbatchを除外しながら逐次準備できる。検証は候補ごとの一時作業領域で独立して行い、既存探索・SSD空き容量・実メモリ・I/O負荷を考慮して並列度を設定する。候補不足・検証不合格時は原本を保持して停止する。探索中の旧provider領域は `rpe_romutail_retention.py --inventory-provider-sources --run-id RUN_ID` で、既存のSOURCE共有と同じ固定Git blob・実ファイル照合を読み取り専用で実施し、共有可能な容量を計測できる。実際の共有には従来の所有・参照・停止の照合が必要である。
+
+PBSの独立探索ではローカル `EXIT.json` を生成しない方式がある。明示的な旧データ整理時に限り、通常の `rpe_pbs_file_assignment.py --status PACKET` で取得した終了receiptを `--pbs-ended-status RUN_ID STATUS_JSON` として渡せる。対象の停止指示・割当token・keeperとジョブID・正常終了時刻を照合し、元RUNの終了ファイルや試行所有を書き換えない。`--allow-partial --compact-batches --batch N --verify-workers W` は同じ検証と所有照合を各batchで実施する。新規計算やPBSの予約変更は行わない。
+
+旧PF providerの固定SOURCEが元ROUNDの一覧にない場合には、保存済み `PROVIDER_SOURCE.json` が指定する元の固定viewを使う。REQUESTのcommit、固定viewのHEAD、宣言されたSOURCEファイルのSHA-256がすべて一致する場合に限り復元検証を続ける。明示的な一括整理では不合格のbundleを原本に残し、独立に復元合格したbundleだけをまとめて整理する。アーカイブの占有量を含め純削減が正でない場合は元コピーを保持する。
 
 
 ```bash

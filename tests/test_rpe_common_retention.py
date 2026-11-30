@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
+import pytest
 
 from trottertracks.rpe_q3_timing import compact_queue_reasons, read_lines
 from trottertracks.rpe_worker_storage import compact_provider_source, restore_provider_source
@@ -226,7 +227,7 @@ def test_storage_inventory_marks_release_and_alternate_and_never_authorizes_dele
 
 
 def test_stopped_provider_source_sharing_works_without_restore(tmp_path):
-    from rpe_romutail_retention import share_stopped_provider_sources
+    from rpe_romutail_retention import share_stopped_provider_sources,inventory_provider_sources
     state=tmp_path/'state';state.mkdir();run=stopped_run(state,'old')
     root=run/'pf_auto/candidates/one/pf_auto/pf_completion/provider_workspace';root.mkdir(parents=True)
     def git(*args):return subprocess.check_output(['git',*args],cwd=root,text=True,stderr=subprocess.PIPE).strip()
@@ -240,6 +241,16 @@ def test_stopped_provider_source_sharing_works_without_restore(tmp_path):
     subprocess.run(['git','clone','--shared',str(root),str(other)],check=True,capture_output=True)
     (other.parent/'PROVIDER_SOURCE.json').write_text(json.dumps({'source':source}))
     (other/'src/unique.py').write_text('untracked evidence')
+    current=stopped_run(state,'current')
+    (state/'CURRENT_TARGET.json').write_text(json.dumps({'run_id':'current'}))
+    (current/'RUN_LINEAGE.json').write_text(json.dumps({'parent_directory':str(run)}))
+    before=inventory_provider_sources(state,'old')
+    assert before['eligible_files']==2 and before['potential_shared_files']==1
+    assert before['potential_reclaimed_bytes']==src.stat().st_blocks*512
+    assert before['protected_by_lineage'] and not (other/'src/file.py').samefile(src)
+    assert src.stat().st_mode&0o222
+    assert share_stopped_provider_sources(state,'old')['shared_files']==0
+    (current/'RUN_LINEAGE.json').unlink()
     result=share_stopped_provider_sources(state,'old')
     assert result['shared_files']==1 and (other/'src/file.py').samefile(src)
     assert src.read_text()=='fixture' and (other/'src/unique.py').read_text()=='untracked evidence'
@@ -345,7 +356,8 @@ def test_queue_common_reason_rebase_preserves_exact_old_and_new_rows(tmp_path):
     assert [expand_queue_reasons(r,snapshots)['reasons'] for r in read_lines(log,expand_queue=False)]==expected
 
 
-def test_archived_predecessor_bundle_restores_on_demand(tmp_path):
+@pytest.mark.parametrize('cold_cache', [False, True])
+def test_archived_predecessor_bundle_restores_on_demand(tmp_path, cold_cache):
     import gzip
     from pytest import raises
     from trottertracks.rpe_preparation_retention import file_sha256
@@ -356,8 +368,14 @@ def test_archived_predecessor_bundle_restores_on_demand(tmp_path):
     for run in (predecessor, successor):
         run.mkdir(parents=True)
         (run/'CONTROLLER_CONFIG.json').write_text(json.dumps({'state_directory':str(state)}))
-    old = ArtifactCache(predecessor/'distributed/artifacts')
-    current = ArtifactCache(successor/'distributed/artifacts', prior_roots=[old.root])
+    original = predecessor/'distributed/artifacts'
+    if cold_cache:
+        cold = tmp_path/'coldstore/artifacts'
+        cold.mkdir(parents=True)
+        original.parent.mkdir()
+        original.symlink_to(cold, target_is_directory=True)
+    old = ArtifactCache(original)
+    current = ArtifactCache(successor/'distributed/artifacts', prior_roots=[original])
     raw = b'old exact preparation Git pack'
     sha = hashlib.sha256(raw).hexdigest()
     # The catalog can be published after the cache is constructed.
@@ -377,7 +395,7 @@ def test_archived_predecessor_bundle_restores_on_demand(tmp_path):
         dict(request=str(request),request_sha256=file_sha256(request),artifact_sha256=sha)]}))
     (archive.parent/'retained.reclaimed.json').write_text(json.dumps(dict(
         archive=str(archive),bundles={sha:dict(run_id=predecessor.name,
-            request=str(request),source_path=str(old.path(sha)))})))
+            request=str(request),source_path=str(original/sha[:2]/sha))})))
     assert current.available([sha])
     assert not current.path(sha).exists() and not old.path(sha).exists()
     assert current.get([sha]) == {sha:base64.b64encode(raw).decode()}
@@ -422,6 +440,18 @@ def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path):
         sha = cache.put_file(path)
         bundles.append(dict(ref=ref,sha256=sha))
     request = {'preparation':{'source':{'commit':tip},'input_hashes':[],'input_git_bundles':bundles}}
+    from compact_rpe_central_archives import bundle_validation_sources
+    workspace=run/'pf_auto/candidates/example/pf_auto/pf_completion/provider_workspace'
+    workspace.mkdir(parents=True)
+    (workspace.parent/'PROVIDER_SOURCE.json').write_text(json.dumps(dict(root=str(repo),source=tip)))
+    (run/'ROUND.json').write_text(json.dumps({'executor':{'distributed':{'preparation':{
+        'bundle_validation_sources':{}}}}}))
+    provider=dict(controller_root=str(workspace),source=dict(commit=tip,files={
+        'fixture.txt':hashlib.sha256((repo/'fixture.txt').read_bytes()).hexdigest()}))
+    assert bundle_validation_sources(run,provider)=={tip:str(repo)}
+    provider['source']['files']['fixture.txt']='0'*64
+    with raises(ValueError,match='SOURCE file differs'):
+        bundle_validation_sources(run,provider)
     request_path = run/'jobs/PREPARATION:signal/job/REQUEST.json'
     request_path.parent.mkdir(parents=True)
     request_path.write_text(json.dumps(request))
@@ -439,7 +469,7 @@ def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path):
     # Exercise the real archive writer, receipt publication, deletion and
     # successor restoration in isolation. Mock only the fixed scientific
     # acceptance subprocess; the fixture has no scientific inputs.
-    from compact_rpe_central_archives import compact
+    from compact_rpe_central_archives import compact,stage_batches
     from trottertracks.rpe_q3_store import JobStore
 
     request['route'] = {'kind':'preparation'}
@@ -472,10 +502,32 @@ def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path):
     def verify_fixture(command, *args, **kwargs):
         if '--verify' in command:
             assert kwargs['timeout'] is None
-            return SimpleNamespace(stdout=json.dumps({'input_check':'PASS','saved_result_replay':'PASS'}))
+            return SimpleNamespace(stdout=json.dumps({'bundle':command[command.index('--sha256')+1],
+                                                     'input_check':'PASS','saved_result_replay':'PASS'}))
         return original_run(command,*args,**kwargs)
     with patch('compact_rpe_central_archives.subprocess.run',side_effect=verify_fixture):
-        compacted = compact(state,2,allow_partial=True)
+        (current/'LAUNCH.json').write_text('{"mode":"PBS_FILE_ASSIGNMENT","invocation_id":"remote"}')
+        staged = tmp_path/'staging'/'verified-archive'
+        result = compact(state,2,allow_partial=True,stage_only=staged,verify_workers=2)
+        assert result['status']=='STAGED' and staged.is_dir()
+        assert result['potential_net_allocated_bytes']>0
+        assert all(cache.path(row['sha256']).exists() for row in bundles)
+        assert not (state.parent/'archives').exists()
+        assert compact(state,2,allow_partial=True,stage_only=tmp_path/'another',
+                       skip_staged=[staged])['status']=='NO_COMPACTION_BATCH'
+        assert stage_batches(state,tmp_path/'batch-dir',2,skip_staged=[staged],
+                             verify_workers=2)['status']=='NO_COMPACTION_BATCH'
+        assert compact(state,2,allow_partial=True,staged_archive=staged)['status']=='DEFERRED_ACTIVE_CONTROLLER'
+        (current/'EXIT.json').write_text('{"invocation_id":"remote","returncode":0}')
+        def verify_one_hold(command,*args,**kwargs):
+            if '--verify' in command and command[command.index('--sha256')+1]==bundles[0]['sha256']:
+                raise subprocess.CalledProcessError(1,command,stderr='fixture mismatch')
+            return verify_fixture(command,*args,**kwargs)
+        with patch('compact_rpe_central_archives.subprocess.run',side_effect=verify_one_hold):
+            held=compact(state,2,allow_partial=True,staged_archive=staged,continue_holds=True)
+        assert held['status']=='PRESERVED_BATCH_HOLDS' and all(cache.path(row['sha256']).exists() for row in bundles)
+        assert held['holds'][0]['reason']=='fixture mismatch'
+        compacted = compact(state,2,allow_partial=True,staged_archive=staged)
     assert compacted['status']=='ARCHIVED'
     assert compacted['net_allocated_bytes']>0
     assert all(not cache.path(row['sha256']).exists() for row in bundles)
@@ -567,5 +619,19 @@ def test_archive_compaction_defers_unended_independent_pbs(tmp_path):
     run.mkdir()
     (run/'LAUNCH.json').write_text('{"mode":"PBS_FILE_ASSIGNMENT","invocation_id":"remote"}')
     assert archive_writers_active([run])
+    packet=tmp_path/'packet';packet.mkdir()
+    (run/'LAUNCH.json').write_text(json.dumps(dict(mode='PBS_FILE_ASSIGNMENT',invocation_id='remote',
+                                                  token='token',packet=str(packet))))
+    (packet/'DELIVERY.json').write_text(json.dumps(dict(run=str(run),token='token')))
+    (packet/'ASSIGNMENT.json').write_text(json.dumps(dict(spec=dict(run_id=str(run),token='token',
+                                                                  managed_handoff=dict(pilot_token='pilot',job_id='job')))))
+    (run/'STOP_REQUESTED.json').write_text('{"requested_epoch":2}')
+    receipt={'APPLIED.json':dict(token='token',pilot='pilot',stopped_before_registration=False),
+             'HOLD.json':None,'SESSION_START.json':dict(job_id='job',epoch=1),
+             'SESSION_END.json':dict(reason='WORKER_EXIT',returncode=0,epoch=3)}
+    assert not archive_writers_active([run],{run.name:receipt})
+    assert not (run/'EXIT.json').exists()
+    receipt['APPLIED.json']['token']='different'
+    assert archive_writers_active([run],{run.name:receipt})
     (run/'EXIT.json').write_text('{"invocation_id":"remote","returncode":0}')
     assert not archive_writers_active([run])
