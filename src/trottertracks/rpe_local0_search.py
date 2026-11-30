@@ -1131,6 +1131,12 @@ class Gateway:
                     computation_source=self.config['computation_source'],release=self.config.get('release'),controller_source=self.config['code_source'],
                     runtime=self.runtime_status(run),progress=progress,
                     preflight=preflight)
+        if (run/'LAUNCH.json').exists():
+            launch=load(run/'LAUNCH.json')
+            if launch.get('mode') == 'PBS_FILE_ASSIGNMENT':
+                # This records ownership of a delivered-or-pending packet,
+                # not proof that the remote keeper started the worker.
+                result['started'] = None
         if 'continuation' in progress:
             result['continuation'] = progress.pop('continuation')
         return result
