@@ -650,6 +650,43 @@ def test_two_molecular_worker_locks_can_coexist_without_launching_science(tmp_pa
     finally:a.close()
 
 
+def test_independent_hchain_readiness_can_fill_startup_window():
+    from trottertracks.rpe_q3_worker import Worker
+    from concurrent.futures import Future
+    worker = object.__new__(Worker)
+    worker.profile = {'parallel_hchain_readiness': True, 'task_cpu_count': 8,
+                      'slot_policy': {'initial_slots': 12, 'resource_limits': {'cpu_count': 96}}}
+    worker.eligibility_challenges = [dict(job_id=str(i), request={'route':{'kind':'preparation'},
+        'preparation':{'provider':'HCHAIN_SCOPED','stage':'signal'}}) for i in range(16)]
+    worker._native_readiness = SimpleNamespace(submit=lambda *args: Future())
+    worker._native_probes, worker._native_proofs = {}, {}
+    worker._poll_readiness({'slots':1,'occupied':0}, True)
+    assert len(worker._native_probes) == 12
+    worker.profile['parallel_hchain_readiness'] = False
+    worker._native_probes.clear()
+    worker._poll_readiness({'slots':12,'occupied':0}, True)
+    assert len(worker._native_probes) == 1
+
+
+def test_terminal_pbs_preparation_reuse_requires_actual_session_end(tmp_path):
+    import hashlib
+    from rpe_hchain_preparation_reuse import ended_pbs_preparation_part
+    root = tmp_path/'run'
+    session = root/'allocations'/'token'
+    session.mkdir(parents=True)
+    plan = root/'PLAN.json'
+    central.write(plan, {'packages':[{'id':'part'}]})
+    spec = {'token':'token','profile':{'pbs':{'independent_root':str(root/'independent-search'),
+        'offline_plan':{'path':str(plan),'sha256':hashlib.sha256(plan.read_bytes()).hexdigest()}}}}
+    central.write(session/'SPEC.json', spec)
+    central.write(session/'SESSION_START.json', {'job_id':'12.pbs'})
+    ref = {'session_directory':str(session),'pbs_job':'12.pbs','package':'part'}
+    with pytest.raises(FileNotFoundError):
+        ended_pbs_preparation_part(ref)
+    central.write(session/'SESSION_END.json', {'reason':'WORKER_ERROR','returncode':1})
+    assert ended_pbs_preparation_part(ref) == root/'independent-search/parts/part'
+
+
 def test_molecule_profile_separation_preserves_shared_physical_storage_limit():
     from trottertracks.rpe_run_hosts import isolated_profile
     base={'work_dir':'/worker/spool','artifact_cache_directory':'/worker/artifacts',

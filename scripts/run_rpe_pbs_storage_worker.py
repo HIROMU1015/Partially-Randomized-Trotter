@@ -418,6 +418,7 @@ def main():
             while not stop_sampling.is_set():
                 marker = observer.in_progress
                 temp = marker.with_suffix('.tmp')
+                retry_measurement = False
                 try:
                     temp.write_text(json.dumps(dict(policy=observer.policy_fingerprint(policy),
                                                     started_epoch=time.time())))
@@ -433,7 +434,12 @@ def main():
                         record = json.loads(shared_sample.read_bytes())
                         if record['policy'] != observer.policy_fingerprint(policy) or record['report'] != result:
                             raise ValueError('Shared measurement unavailable')
-                        storage.atomic_json(sample, record)
+                        retry_measurement = result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE'
+                        # Preserve a still-valid positive receipt on a transient
+                        # read failure. Its original epoch and admission expiry
+                        # are unchanged; a real quota hold replaces it normally.
+                        if not (retry_measurement and observer.report(policy).get('accepting_new_jobs')):
+                            storage.atomic_json(sample, record)
                     except (OSError, ValueError, KeyError, TypeError):
                         storage.atomic_json(sample, dict(policy=observer.policy_fingerprint(policy),
                             sampled_epoch=time.time(), report=dict(limit_bytes=policy['limit_bytes'],
@@ -452,7 +458,7 @@ def main():
                         marker.unlink(missing_ok=True)
                     except OSError:
                         pass
-                stop_sampling.wait(storage.SAMPLE_SECONDS)
+                stop_sampling.wait(min(5, storage.SAMPLE_SECONDS) if retry_measurement else storage.SAMPLE_SECONDS)
 
         threads = [threading.Thread(target=maintain_storage, name='pbs-storage-maintenance', daemon=True),
                    threading.Thread(target=sample_storage, name='pbs-storage-sample', daemon=True)]

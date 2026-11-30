@@ -2,6 +2,7 @@
 import base64
 from collections import Counter
 from contextlib import closing
+import hashlib
 import os
 import json
 from pathlib import Path
@@ -65,15 +66,40 @@ def _completion(prior,row):
                  ('PROCESS_RETURN.json','OUTCOME.json','PREPARATION_RECEIPT.json'))
 
 
-def _accepted_rows(db):
+def _accepted_rows(db, *, terminal_pbs=False):
     try:
-        with closing(sqlite3.connect(db.as_uri()+'?mode=ro&immutable=1',uri=True)) as connection:
+        suffix = '?mode=ro' if terminal_pbs else '?mode=ro&immutable=1'
+        with closing(sqlite3.connect(db.as_uri()+suffix,uri=True)) as connection:
             connection.row_factory=sqlite3.Row
+            adopted = '' if terminal_pbs else ' AND adopted_epoch IS NOT NULL'
             yield from connection.execute("""SELECT job_id,attempt_id,host_id,request,contract,request_sha256,
-                completion_sha256,eligibility FROM jobs WHERE state='ACCEPTED' AND adopted_epoch IS NOT NULL
-                AND method LIKE 'PREPARATION:%' AND json_extract(request,'$.preparation.provider')='HCHAIN_SCOPED'""")
+                completion_sha256,eligibility FROM jobs WHERE state='ACCEPTED'""" + adopted +
+                " AND method LIKE 'PREPARATION:%' AND json_extract(request,'$.preparation.provider')='HCHAIN_SCOPED'")
     except (OSError,sqlite3.Error):
         return  # optional reuse cannot prevent a normal fresh graph
+
+
+def ended_pbs_preparation_part(reference):
+    """Resolve the actual ended standalone session and its fixed package."""
+    session = Path(reference['session_directory']).resolve()
+    spec = _read(session/'SPEC.json')
+    start = _read(session/'SESSION_START.json')
+    end = _read(session/'SESSION_END.json')
+    if (spec['token'] != session.name or start['job_id'] != reference['pbs_job']
+            or end['reason'] not in ('WORKER_EXIT','WORKER_ERROR')
+            or type(end.get('returncode')) is not int):
+        raise ValueError('PBS preparation predecessor session is unresolved')
+    pbs = spec['profile']['pbs']
+    root = Path(pbs['independent_root']).resolve()
+    fixed = pbs['offline_plan']
+    raw = Path(fixed['path']).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != fixed['sha256'] or root.parent != session.parent.parent:
+        raise ValueError('PBS preparation predecessor PLAN differs')
+    packages = json.loads(raw)['packages']
+    part = reference['package']
+    if part not in {p['id'] for p in packages} or Path(part).name != part:
+        raise ValueError('PBS preparation predecessor package differs')
+    return root/'parts'/part
 
 
 def reuse_prior_leaves(executor,plan,settings,budgets,run):
@@ -103,17 +129,21 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
     if not targets:
         return 0
     reused=0;rejected=Counter()
-    for prior in map(lambda p:Path(p).resolve(),executor.prior_run_dirs):
-        if prior==run or not _positive_end(prior):
+    predecessors = [(Path(p).resolve(),False) for p in executor.prior_run_dirs]
+    for reference in settings.get('pbs_preparation_predecessors', []):
+        try:predecessors.append((ended_pbs_preparation_part(reference),True))
+        except (OSError,ValueError,KeyError,TypeError):rejected['PBS_PREDECESSOR_NOT_ENDED']+=1
+    for prior, terminal_pbs in predecessors:
+        if prior==run or (not terminal_pbs and not _positive_end(prior)):
             rejected['PREDECESSOR_NOT_ENDED']+=1;continue
         db=prior/'distributed/QUEUE.sqlite3'; root=prior/'distributed/artifacts'
         if not db.is_file() or not root.is_dir():
             rejected['PREDECESSOR_QUEUE_OR_CAS_MISSING']+=1;continue
         wal=Path(str(db)+'-wal')
-        if wal.is_file() and wal.stat().st_size:
+        if not terminal_pbs and wal.is_file() and wal.stat().st_size:
             rejected['LIVE_WAL']+=1;continue  # immutable SQLite must not ignore committed WAL rows
         old=ArtifactCache(root)
-        for record in _accepted_rows(db):
+        for record in _accepted_rows(db, terminal_pbs=terminal_pbs):
             if getattr(executor,'_user_stop_requested',lambda:False)():
                 return reused
             try:

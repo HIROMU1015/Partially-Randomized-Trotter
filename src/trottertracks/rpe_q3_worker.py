@@ -1172,7 +1172,15 @@ class Worker:
             # One metadata check per free slot; keep a replacement check in
             # flight when all slots are occupied. Do not wait for a slow peer.
             limit = max(1, int(report.get('slots') or 0))
-            preparation_pending = any(Preparation.is_preparation(item) for item,_ in pending.values())
+            preparation_limit = 1
+            if self.profile.get('parallel_hchain_readiness') is True:
+                policy = self.profile.get('slot_policy') or {}
+                cpu = (policy.get('resource_limits') or {}).get('cpu_count', 1)
+                peak = report.get('peak_job_cpu_cores') or self.profile.get('task_cpu_count', 1)
+                spare = max(1, int(cpu - report.get('occupied', 0) * max(1, peak)))
+                preparation_limit = max(1, min(spare, policy.get('initial_slots', 1)))
+                limit = max(limit, preparation_limit)
+            preparation_pending = sum(Preparation.is_preparation(item) for item,_ in pending.values())
             for item in challenges:
                 job = item['job_id']
                 if len(pending) >= limit:
@@ -1180,10 +1188,10 @@ class Worker:
                 if job in cache or job in pending or job in result['readiness_errors']:
                     continue
                 preparation = Preparation.is_preparation(item)
-                if preparation and preparation_pending:
+                if preparation and preparation_pending >= preparation_limit:
                     continue
                 pending[job] = (item, self._native_readiness.submit(self._timed_readiness,item,report))
-                preparation_pending |= preparation
+                preparation_pending += int(preparation)
             return result
         return self._check_readiness_batch(challenges, report)
 

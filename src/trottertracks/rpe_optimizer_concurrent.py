@@ -3648,6 +3648,11 @@ class DistributedExecutor(ConcurrentExecutor):
         # Fill the current offer. Even a busy host can check the next request
         # in advance. Advance past failures and rotate through later requests.
         target = max(1, free_slots)
+        profile = self.distributed.get('local_worker') or {}
+        if host == 'local' and profile.get('parallel_hchain_readiness') is True:
+            # A first unmeasured scientific slot is not a limit on metadata
+            # lookahead. Use the allocation's existing startup slot policy.
+            target = max(target, min(self.capacity, (profile.get('slot_policy') or {}).get('initial_slots', 1)))
         challenges = []
         changed = set()
         for examined, (job_id, record) in enumerate(candidates[start:]+candidates[:start], 1):

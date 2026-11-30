@@ -687,7 +687,8 @@ def test_shared_local_git_inputs_omit_bundle_only_with_visible_locators(tmp_path
     assert bridge._bundle(root,source,inputs,provider='PF_AUDIT')==[]
     assert not bridge._shared_local_git_inputs(source,inputs,provider='PF_COMPILE')
 
-def test_coverage_read_contention_keeps_last_snapshot(tmp_path, monkeypatch):
+@pytest.mark.parametrize('error_message', ['database is locked', 'locking protocol'])
+def test_coverage_read_contention_keeps_last_snapshot(tmp_path, monkeypatch, error_message):
     import sqlite3
     from trottertracks.rpe_pbs_offline import OfflineSearch
     search=object.__new__(OfflineSearch);search.directory=tmp_path/'run'
@@ -697,7 +698,7 @@ def test_coverage_read_contention_keeps_last_snapshot(tmp_path, monkeypatch):
     snapshot={'changes':0,'parts':{}}
     atomic(search.directory/'COVERAGE.json',snapshot)
     def busy(*args,**kwargs):
-        raise sqlite3.OperationalError('database is locked')
+        raise sqlite3.OperationalError(error_message)
     monkeypatch.setattr(sqlite3,'connect',busy)
     search.record_coverage(part)
     assert read(search.directory/'COVERAGE.json')==snapshot

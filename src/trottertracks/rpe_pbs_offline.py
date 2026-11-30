@@ -285,7 +285,10 @@ def local_handoff_coverage(plan,directory,*,verified=None):
 def sqlite_busy(error):
     # The PBS shared filesystem can briefly reject even a read-only snapshot.
     # Only retry contention; leave corruption and real SQL errors visible.
-    return ('locked' in str(error).lower() or 'busy' in str(error).lower())
+    message = str(error).lower()
+    code = getattr(error, 'sqlite_errorcode', 0) or 0
+    return (code & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_PROTOCOL)
+            or 'locked' in message or 'busy' in message or message == 'locking protocol')
 
 
 def publish_result_file(source, target):
@@ -774,6 +777,8 @@ def part_documents(plan, part, profile, path):
         spec['hchain'].pop('pbs_offline_search', None)
         distributed.pop('auto_allocation', None)
         spec['hchain']['pbs_nodes'] = 0
+        if independent_plan(plan):
+            selected['parallel_hchain_readiness'] = True
         if selected.get('storage_limit'):
             # Host-specific sampler names cannot freeze a block to one node.
             # Keep the same quota roots and limit; only the cache path follows
@@ -1366,6 +1371,7 @@ class OfflineSearch:
         new = 0
         incomplete = 0
         input_cache = None
+        preparation_rows = None
         for outcome in (part/'jobs').glob('*/*/OUTCOME.json'):
             job = outcome.parent
             if job.parent.name.startswith('PREPARATION:'):
@@ -1395,15 +1401,17 @@ class OfflineSearch:
                 if not db.is_file():
                     incomplete += 1
                     continue
-                try:
-                    with closing(sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as connection:
-                        row = connection.execute('SELECT request_sha256,contract,attempt_id,completion_sha256,state '
-                            'FROM jobs WHERE job_id=?',(job.name,)).fetchone()
-                except sqlite3.OperationalError as error:
-                    if not sqlite_busy(error):
-                        raise
-                    incomplete += 1
-                    continue  # The next export will recover the intact receipt.
+                if preparation_rows is None:
+                    try:
+                        with closing(sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as connection:
+                            preparation_rows = {item[0]: item[1:] for item in connection.execute(
+                                'SELECT job_id,request_sha256,contract,attempt_id,completion_sha256,state '
+                                "FROM jobs WHERE method LIKE 'PREPARATION:%' AND state IN ('ACCEPTED','CANCELLED')")}
+                    except sqlite3.OperationalError as error:
+                        if not sqlite_busy(error):
+                            raise
+                        preparation_rows = {}  # Retry the intact receipts on the next export.
+                row = preparation_rows.get(job.name)
                 if row and row[4]=='CANCELLED':
                     continue  # positively terminal, never an exportable receipt
                 if not row or row[4] != 'ACCEPTED' or not row[2] or row[0] != digest(request):
@@ -1633,7 +1641,9 @@ def advance_independent(worker, control):
                 arguments['contact']={'observed_monotonic':getattr(search,'contact_observed_monotonic',None)} if token is not None else None
             else:arguments['contact']=control.get('contact')
         busy=search.advance(**arguments)
-    except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError, sqlite3.OperationalError) as error:
+        if isinstance(error, sqlite3.OperationalError) and not sqlite_busy(error):
+            raise
         from .rpe_q3_worker import event
         search.recheck_at = time.monotonic()+30
         event(worker.profile, 'PBS_INDEPENDENT_BLOCK_PENDING', reason=str(error))
