@@ -179,7 +179,8 @@ def test_status_reads_small_receipts_with_shell_only(tmp_path):
     assert result['HOLD.json'] is None and result['SESSION_END.json']['returncode'] == 0
 
 
-def test_local_preparation_preserves_normal_pbs_intent_without_connection(tmp_path):
+@pytest.mark.parametrize('molecular_storage', [False, True])
+def test_local_preparation_preserves_normal_pbs_intent_without_connection(tmp_path, molecular_storage):
     from types import SimpleNamespace
     from trottertracks.rpe_pbs import PbsManager
     root, _, _, _, original, plan, _ = fixture(tmp_path)
@@ -192,6 +193,10 @@ def test_local_preparation_preserves_normal_pbs_intent_without_connection(tmp_pa
                workers=[dict(host_id='pbs-0', profile=dict(host_id='pbs-0'))])
     distributed = dict(pbs_offline_plan=plan, pbs_dispatch_gateway=dict(path='/fixed/gateway.pyz', sha256='e'*64,
         bounded_results=True, selective_harvest=True, split_exchange=True), pbs_gateway_completion_workers=1)
+    molecular_roots = [str(tmp_path/'h8-runs'), str(tmp_path/'preparation-metadata-cache')]
+    if molecular_storage:
+        pbs['workers'][0]['profile']['storage_limit'] = dict(limit_bytes=50*2**30,
+            roots=molecular_roots, include_run_root=True, sample_path=str(tmp_path/'h8-runs'/'sample.json'))
     executor = SimpleNamespace(run_dir=run, distributed=distributed, prior_run_dirs=[])
     manager = PbsManager(executor, pbs)
     try:
@@ -199,6 +204,13 @@ def test_local_preparation_preserves_normal_pbs_intent_without_connection(tmp_pa
                 patch.object(manager, '_ensure_spec', side_effect=AssertionError('dispatch forbidden')):
             spec = manager._submit('pbs-0', manager.configured['pbs-0'], dict(independent_blocks=True), intent_only=True)
         assignment.validate(Path(manager.settings['remote_root']), spec, plan)
+        if molecular_storage:
+            actual = spec['profile']['storage_limit']
+            assert actual['roots'] == [*molecular_roots, manager.settings['remote_root']]
+            assert actual['limit_bytes'] == 50*2**30 and 'include_run_root' not in actual
+            assert spec['profile']['preparation_metadata_cache_directory'] == molecular_roots[1]
+            assert pbs['workers'][0]['profile']['storage_limit']['roots'] == molecular_roots
+            assert str(tmp_path) not in actual['roots']
         assert manager.state['allocations'][spec['token']]['status'] == 'INTENT'
         assert (manager.directory/'offline-plans'/(spec['profile']['pbs']['offline_plan']['sha256']+'.json')).is_file()
     finally:

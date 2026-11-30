@@ -959,6 +959,21 @@ def namespaced_remote_root(settings, run_dir):
     return root
 
 
+def include_run_storage_root(settings):
+    """Expand an opt-in storage policy after resolving its RUN namespace.
+
+    The configured roots can contain historical runs of the same molecule and
+    the caches it uses, without counting the entire shared PBS namespace.
+    """
+    for worker in settings['workers']:
+        policy = worker['profile'].get('storage_limit')
+        if not policy or not policy.pop('include_run_root', False):
+            continue
+        if not settings.get('namespace_by_run', True):
+            raise ValueError('RUN-scoped storage requires a distinct PBS namespace')
+        policy['roots'] = list(dict.fromkeys([*policy['roots'], settings['remote_root']]))
+
+
 def managed_reservation_slots(settings):
     slots = settings.get('managed_reservations')
     if slots is None:
@@ -1075,6 +1090,7 @@ class PbsManager:
         original = deepcopy(getattr(executor, 'distributed', {}).get('pbs_pinned_settings', settings))
         for configuration in (self.settings, original):
             configuration['remote_root'] = namespaced_remote_root(configuration, executor.run_dir)
+            include_run_storage_root(configuration)
         self.directory = executor.run_dir/'distributed'/'pbs'
         self.directory.mkdir(parents=True, exist_ok=True)
         self.lock = (self.directory/'MANAGER.lock').open('a')
