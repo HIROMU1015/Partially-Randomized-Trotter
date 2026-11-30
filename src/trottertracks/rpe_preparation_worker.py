@@ -642,6 +642,10 @@ def current_preparation_fingerprint(assignment, base_profile, *, check_workspace
     adapter = profile.get('preparation_adapter_manifest')
     if spec.get('artificial') is not True and not adapter:
         raise ValueError('Fixed preparation adapter manifest missing for this stage')
+    required_adapter = spec.get('required_adapter_files') or {}
+    if required_adapter and any((adapter or {}).get('files', {}).get(name) != sha
+                                for name, sha in required_adapter.items()):
+        raise ValueError('Selected preparation adapter does not provide the requested common capability')
     if adapter:
         adapter_root=Path(profile.get('preparation_adapter_root') or Path(__file__).resolve().parents[2]).resolve()
         if _head(adapter_root)!=adapter['commit']:raise ValueError('Preparation adapter SOURCE HEAD differs')

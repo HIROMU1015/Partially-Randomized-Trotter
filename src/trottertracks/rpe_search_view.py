@@ -133,6 +133,11 @@ def project_search_view(run, report, stat, document):
     metadata.update(fields(scope, {'h': 'h', 'M': 'M'}))
     metadata.update(fields(problem.get('accuracy') or {}, {'epsilon_E_decimal': 'エネルギー精度 (Ha)'}))
     metadata.update(fields(scope.get('scaled_shots') or {}, {'grid': 'ショット格子'}))
+    if 'adaptive_case_ids' in document:
+        metadata.update({'κ探索':'適応型（初期点1,2,4）', 'κ追加候補':len(document['adaptive_case_ids']),
+                         '同一回路の別κ':len(document.get('adaptive_kappa_aliases',{})),
+                         'κ探索未確定系列':sum(p['status'] in ('OPEN','WAITING_FOR_POINT')
+                                                for p in document.get('adaptive_kappa_frontier', []))})
     methods, details = [], []
     saved_methods = document.get('methods') or {}
     requested_methods = scope.get('methods') or {}

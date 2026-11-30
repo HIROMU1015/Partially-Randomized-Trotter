@@ -8,6 +8,20 @@ VALIDATION_Q = (4, 6, 9, 14, 21, 32)
 VALIDATION_TOLERANCE = Fraction(1, 20)
 
 
+def bounded_existing_holdouts(points, *, target=VALIDATION_Q[0]):
+    """Select the nearest *available* bounded independent physical q.
+
+    Historical providers can validate actual candidate rounds but cannot
+    synthesize off-schedule probes. They share the q ceiling and small-probe
+    target without claiming the newer provider's refitting capability.
+    """
+    eligible = [p for p in points if type(p.get('q')) is int and 0 < p['q'] <= VALIDATION_Q[-1]]
+    if not eligible:
+        return []
+    distance = min(abs(p['q']-target) for p in eligible)
+    return [p for p in eligible if abs(p['q']-target) == distance]
+
+
 def designs(cases, worker):
     """Build deterministic probes through the fixed provider's physical mapper."""
     mapper = import_module(worker.calibration_design.__module__)

@@ -1,0 +1,83 @@
+"""Pure fixed-provider case mapping; safe to load beside a pinned scientific provider."""
+from copy import deepcopy
+from fractions import Fraction
+from functools import lru_cache
+import hashlib
+from pathlib import Path
+
+
+@lru_cache(maxsize=8)
+def adapter_capability_files(root, *, mapper=False, price=False):
+    """The few new transport dependencies, for ordinary fixed adapter binding."""
+    names = ['scripts/run_rpe_hchain_preparation.py']
+    if mapper:names.append('src/trottertracks/rpe_hchain_mapper.py')
+    if price:names.append('src/trottertracks/rpe_hchain_adaptive_price.py')
+    return {name:hashlib.sha256((Path(root)/name).read_bytes()).hexdigest() for name in names}
+
+
+def _frac(value):
+    if isinstance(value, dict):
+        return Fraction(value['numerator'], value['denominator'])
+    return Fraction(value)
+
+
+def family_key(case):
+    return case['formula'], case['prefix'], _frac(case['width_over_h']), case.get('K')
+
+
+def physical_schedule(case):
+    return tuple(cell['id'] for cell in case['rounds'])
+
+
+def encode(value):
+    value = _frac(value)
+    return dict(numerator=value.numerator, denominator=value.denominator)
+
+
+def mapped_case(plan, seed, kappa, worker, lambdas):
+    """Extend only κ through the provider's original exact physical mapper."""
+    kappa = _frac(kappa)
+    if seed['method'] != 'PR_DF' or kappa <= 0 or (kappa * 10).denominator != 1:
+        raise ValueError('Adaptive κ must be a positive exact decimal tenth')
+    row = {k: deepcopy(v) for k, v in seed.items() if k not in ('rounds', 'id')}
+    row['kappa'] = encode(kappa)
+    row['rounds'] = list(worker.rounds(plan['scope'], row, _frac(lambdas[str(row['prefix'])])))
+    row['id'] = worker.digest({'binding': plan['binding'], 'case': row})
+    return row
+
+
+def mapper_from_startup(plan, state, worker):
+    """Export exact lambda values from an already identity-checked startup.
+
+    No independent numerical calculation is done by the adaptive selector.
+    """
+    prefixes = {c['prefix'] for c in plan['cases'] if c['method'] == 'PR_DF'}
+    mapping = {str(prefix): encode(state.lambdas[prefix]) for prefix in sorted(prefixes)}
+    verify_mapper(plan, worker, mapping)
+    return mapping
+
+
+def verify_mapper(plan, worker, mapping):
+    if not isinstance(mapping, dict):
+        raise ValueError('Adaptive H-chain scope requires fixed exact mapper metadata')
+    for case in plan['cases']:
+        if case['method'] != 'PR_DF':
+            continue
+        if mapped_case(plan, case, case['kappa'], worker, mapping) != case:
+            raise ValueError('Adaptive mapper does not reproduce the fixed seed case')
+
+
+def restore_worker_cases(packet, state, worker):
+    """Rederive every additional signal cell from the verified worker state."""
+    extra = packet.get('adaptive_cases', [])
+    if not extra:
+        return state.cases
+    original = {family_key(c): c for c in state.cases if c['method'] == 'PR_DF'}
+    lambdas = {str(p): encode(v) for p, v in state.lambdas.items()}
+    checked = []
+    for case in extra:
+        seed = original.get(family_key(case))
+        if seed is None or mapped_case(packet, seed, case['kappa'], worker, lambdas) != case:
+            raise ValueError('Adaptive case differs from the fixed provider family or mapper')
+        checked.append(case)
+    return [*state.cases, *checked]

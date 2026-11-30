@@ -593,10 +593,13 @@ Q3のMSE上界が閾値以下の配分を合格とし、以下の条件でショ
 
 #### 共通実装の選択と適用状況
 
-- H4の通常の物理schedule入口では `scope.widths_to_two` に幅の探索間隔（$h$ 単位、通常1）を指定し、`per_method.PR_DF.kappa.mode` を `adaptive_absolute` とすることで刻み幅・κの新しい選択を使用できる。旧固定範囲と混在させない。同一物理scheduleのκは評価結果を再利用する。
-- 共通scaled-shots optimizerは `adaptive_bounds: true` でショット端点拡張・打ち切りを選択する。固定PLAN型のH6/H8通常入口は `scope.adaptive_shots: true` を解釈し、初期グリッド・MSE閾値は保存設定を継承する。H4で必要な場合も `scope.scaled_shots` から同じ共通実装を選択できる。PBS独立探索時の暫定値は当該分割で確認した値に限定される。
-- H6/H8の固定PLAN型providerは `scope.adaptive_price_calibration: true` で同実刻みの小さい回路・段階的独立検証を選択する。次のauditは通常の準備queueを通し、workerは固定providerで対象を再導出する。独立検証の不合格点は次の較正に加え、q=32で未合格の場合は価格未確定とする。旧RUNや旧価格の適用範囲は自動変更しない。
-- 固定PLAN型の次回scope作成・κ選択は `rpe_hchain_adaptive_scope.seed_scope` と `kappa_frontier` を共用する。通常入口で `scope.widths_to_two` を指定した場合は対応した新しい固定PLANが必要であり、実刻みも照合する。`scope.adaptive_kappa_planning: true` では次のκを結果に出力する（PBS区分別）。現段階の固定PLAN外の候補は自動投入しない。固定providerによる動的scopeの物理候補生成、区分所有・再開の一貫した接続は別途必要である。H4の従来の価格providerの段階的較正への接続も未完了である。
+- 分子の指定と共通探索の選択を分離する。通常入口の `scope.system`、`scope.widths_to_two`（幅間隔の $h$ 倍率、通常1）、`scope.adaptive_kappa: true`、`scope.adaptive_shots: true` はH4の歴史的schedule入口と固定provider入口の両方で使える。H4の従来の `per_method.PR_DF.kappa.mode: adaptive_absolute`、`scaled_shots.adaptive_bounds` も互換性のため維持する。既存の明示的固定範囲と混在させない。
+- κの評価済み点の判定・上端拡張・十分の一刻みの選択は `rpe_schedule_search` の同じ関数、ショット数は共通scaled-shots optimizerを使用する。PBS独立探索時の暫定値は当該区分で確認した値に限定される。
+- 固定provider入口は分子名ではなく固定科学providerの機能に基づいて選択する。`scope.adaptive_price_calibration: true` で同実刻みの小さい回路・段階的独立検証を実行する。次のauditは通常の準備queueを通し、workerは固定providerで対象を再導出する。独立検証の不合格点は次の較正に加え、q=32で未合格の場合は価格未確定とする。旧RUNや旧価格の適用範囲は自動変更しない。
+- 固定providerで適応κを実行する新規計画は、`seed_scope` が作る幅とκ=1,2,4の完全なfamilyを持つ。実行許可済みの通常固定provider全体startup照合時に `--export-adaptive-plan` を選び、元のPLANを変更せず同じ物理mapperの厳密なλを含む `ADAPTIVE_PLAN.json` を作る。通常Startでその固定PLANと対応する更新済みadapterを選ぶ。`scope.adaptive_kappa: true` は同じstepの共通価格較正も選択する。`scope.adaptive_kappa_planning: true` の単独指定は提案の記録だけに留める。
+- 追加κは同じ分割・公式・要求幅・Kの所有区分で、固定mapperが元のseedを再現できる場合だけ生成する。`ADAPTIVE_CASES.json` は通常Resumeで再利用する候補状態であり、実際の仕事の所有は既存queueが管理する。保存済み物理scheduleと信号を使い、追加信号のbatchを決定的に再現する。同じ物理scheduleは別の論理κとして記録してQ3を重複させない。旧RUNの未確定κが同じfamilyにある場合、seed IDが異なっても適応範囲の重複を認識する。旧固定価格screenは新規候補へ拡大しない。追加候補・alias・frontierは独立PBSの結果集約でも保持する。
+- 新しい準備adapterには既存の `scripts/run_rpe_hchain_preparation.py` に加え `src/trottertracks/rpe_hchain_mapper.py` と `src/trottertracks/rpe_hchain_adaptive_price.py` の対応する固定SHAを含める。通常Startと準備workerの照合は一致した実装だけを受理する。固定科学providerのPython importは置き換えない。
+- 歴史的H4価格providerでは `scope.adaptive_price_validation: true` で共通のq上限と小さい独立検証点の優先を既存の一代表点検証に適用できる。従来の固定モデルや厳密性は変えない。任意の同実刻みの合成較正点を扱う機能はまだ歴史的providerにないため、完全な段階的再較正を選択するには、実H4の固定科学providerを共通入口へ接続する必要がある。H4専用の新しい中央制御やworkerを開発する必要はない。
 - これらの選択は次回の探索用であり、既存の固定RUNや予約を変更せず、実科学計算を開始するものではない。人工入力テストと実科学計算による有効性の確認を区別する。
 
 ### 概算順位のための不足価格と待機の扱い

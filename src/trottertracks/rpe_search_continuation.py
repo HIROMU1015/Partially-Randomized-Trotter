@@ -85,6 +85,15 @@ def terminal_hchain_pbs_parent(parent, spec, evidence, launch, driver, stop):
     excluded = {row['configuration_id'] for row in unresolved}
     if selected & excluded:
         raise ValueError('Successor includes a candidate with an unsettled PBS trial')
+    if excluded and hchain.get('adaptive_kappa') is True:
+        # The adaptive successor owns a whole family, not just its seed κ IDs.
+        # A prior unknown at κ=8 must not become a later automatic extension.
+        from .rpe_hchain_mapper import family_key
+        _, predecessor = fixed_plan(load(parent/'ROUND.json')['hchain'])
+        families = {family_key(c) for c in current['cases'] if c['id'] in selected and c['method']=='PR_DF'}
+        if any(c['id'] in excluded and c['method']=='PR_DF' and family_key(c) in families
+               for c in predecessor['cases']):
+            raise ValueError('Adaptive successor family contains an unsettled PBS trial')
     if excluded and any(cap != 'UNLIMITED' for cap in spec['max_new_q3_per_method'].values()):
         raise ValueError('Excluded PBS trials require whole-scope finite-budget reconciliation')
     return unresolved

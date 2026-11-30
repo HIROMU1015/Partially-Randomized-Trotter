@@ -123,13 +123,45 @@ def verify_startup_contract(settings,plan,distributed):
             {'hchain_assets':dict(path=assets['controller_path'],files=assets['files'])})
 
 
+def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods):
+    """New capabilities require a matching worker before ordinary Start."""
+    from .rpe_hchain_mapper import adapter_capability_files
+    root = Path(__file__).resolve().parents[2]
+    required = {}
+    if settings.get('adaptive_kappa') is True and 'PR_DF' in methods and budgets.get('signal'):
+        required['signal'] = adapter_capability_files(root, mapper=True)
+    if settings.get('adaptive_price_calibration') is True:
+        for stage in ('compile','audit'):
+            if budgets.get(stage):required[stage] = adapter_capability_files(root, price=True)
+    if not required:return
+    profiles = distributed.get('preparation_profiles') or {}
+    hosts = (distributed.get('preparation_provider_hosts') or {}).get('HCHAIN_SCOPED', profiles)
+    source = settings['provider_source']['commit']
+    for stage, files in required.items():
+        checked = []
+        for host in hosts:
+            base = profiles.get(host, {})
+            matches = [r['profile'] for r in base.get('preparation_profiles', [])
+                       if r.get('provider')=='HCHAIN_SCOPED' and r.get('stage')==stage
+                       and r.get('source_commit') in (None, source)]
+            if base.get('preparation_provider')=='HCHAIN_SCOPED' and base.get('preparation_stage')==stage:
+                matches.append(base)
+            for profile in matches:
+                manifest = (profile.get('preparation_adapter_manifest') or {}).get('files', {})
+                if any(manifest.get(name)!=sha for name,sha in files.items()):
+                    raise ValueError(f'{host}: fixed {stage} adapter lacks the selected common H-chain capability')
+                checked.append(host)
+        if not checked:
+            raise ValueError(f'No selected preparation profile for adaptive H-chain {stage}')
+
+
 def resolve(config, requested):
     from .rpe_local0_search import RequestError, keys, load
 
     keys(requested, {"scope", "instruction", "action", "release", "run_id"}, "request")
     scope = requested["scope"]
     keys(scope, {"system", "methods", "stop", "preparation_budgets", "execution_hosts", "pbs_reservations",
-                 "adaptive_shots", "adaptive_price_calibration", "adaptive_kappa_planning", "widths_to_two"}, "scope")
+                 "adaptive_shots", "adaptive_price_calibration", "adaptive_kappa_planning", "adaptive_kappa", "widths_to_two"}, "scope")
     try:
         settings = deepcopy(config["hchain"])
         if "adaptive_price_calibration" in scope:
@@ -140,6 +172,14 @@ def resolve(config, requested):
             if type(scope["adaptive_kappa_planning"]) is not bool:
                 raise ValueError("adaptive_kappa_planning must be a boolean")
             settings["adaptive_kappa_planning"] = scope["adaptive_kappa_planning"]
+        if "adaptive_kappa" in scope:
+            if type(scope['adaptive_kappa']) is not bool:
+                raise ValueError('adaptive_kappa must be a boolean')
+            settings['adaptive_kappa'] = scope['adaptive_kappa']
+        if settings.get('adaptive_kappa') is True:
+            if scope.get('adaptive_price_calibration') is False:
+                raise ValueError('Adaptive κ requires the common same-step price model for new schedules')
+            settings.update(adaptive_price_calibration=True, adaptive_kappa_planning=True)
         from .rpe_release_registry import common_worker_policy
         policy = common_worker_policy(config.get("release_worker_policy"))
         if settings.get("pbs_nodes", 0) > 0 and "pbs_offline_search" in policy:
@@ -154,6 +194,18 @@ def resolve(config, requested):
             raise ValueError("Choose methods and system in the fixed H-chain plan")
         if len(set(methods)) != len(methods) or any(m not in frozen["methods"] for m in methods):
             raise ValueError("Requested methods differ from the fixed H-chain plan")
+        if settings.get('adaptive_kappa') is True and 'PR_DF' in methods:
+            from .rpe_hchain_mapper import family_key, _frac
+            mapping = plan.get('adaptive_kappa_mapper')
+            families = {}
+            wanted = set(settings.get('case_ids', (c['id'] for c in plan['cases'])))
+            for case in plan['cases']:
+                if case['method'] == 'PR_DF' and case['id'] in wanted:
+                    if not isinstance(mapping, dict) or str(case['prefix']) not in mapping:
+                        raise ValueError('Adaptive PLAN must retain exact mapper values from fixed provider startup')
+                    families.setdefault(family_key(case), set()).add(_frac(case['kappa']))
+            if not families or any(values != {1, 2, 4} for values in families.values()):
+                raise ValueError('Adaptive κ requires a complete seed family (κ=1,2,4) in the selected fixed PLAN')
         if "widths_to_two" in scope:
             from .rpe_hchain_adaptive_scope import seed_scope
             from .rpe_kappa_schedule import _frac
@@ -241,6 +293,7 @@ def resolve(config, requested):
                 value != "UNLIMITED" and (type(value) is not int or value < 0)
                 for value in (*budgets.values(), *prep.values())):
             raise ValueError("Use nonnegative task budgets or UNLIMITED")
+        verify_adaptive_adapter_profiles(settings,distributed,prep,methods)
         max_steps = stop.get("max_steps_per_method", spec.get("max_steps_per_method", 100000))
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("A positive optimization step limit is required")
@@ -272,6 +325,10 @@ def resolve(config, requested):
             canonical["adaptive_price_calibration"] = scope["adaptive_price_calibration"]
         if "adaptive_kappa_planning" in scope:
             canonical["adaptive_kappa_planning"] = scope["adaptive_kappa_planning"]
+        if settings.get('adaptive_kappa') is True or 'adaptive_kappa' in scope:
+            canonical['adaptive_kappa'] = settings.get('adaptive_kappa') is True
+            if canonical['adaptive_kappa']:
+                canonical.update(adaptive_price_calibration=True, adaptive_kappa_planning=True)
         if "widths_to_two" in scope:
             canonical["widths_to_two"] = scope["widths_to_two"]
         if "pbs_reservations" in scope:

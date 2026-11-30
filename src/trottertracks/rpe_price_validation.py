@@ -261,10 +261,13 @@ class ModelStore:
             db.execute('UPDATE models SET record=? WHERE id=?',(json.dumps(record),mid));return record
 
 
-def representative(desc,vector):
+def representative(desc,vector,*,bounded_q=False):
     known={p.get('m')for p in desc.get('calibration_points',[])if p.get('m')is not None}
     cells={(p.get('q',p.get('point',{}).get('q')if p.get('point')else None),p.get('R',p.get('point',{}).get('R')if p.get('point')else None))for p in desc.get('calibration_points',[])}
     candidates=[p for p in desc['points']if p['m']not in known and (p['q'],p['R'])not in cells and all(p['predicted_RZ'].get(a)is not None for a in AXES)]
+    if bounded_q:
+        from .rpe_hchain_adaptive_price import bounded_existing_holdouts
+        candidates=bounded_existing_holdouts(candidates)
     if not candidates:return None
     # Quoted full-wrapper size is an existing compile-load proxy, not a
     # performance bound. Comparable loads = within twice the cheapest one.
@@ -275,6 +278,8 @@ def representative(desc,vector):
     selected['selection_reason']=dict(rule='NON_CALIBRATION_COMPARABLE_WRAPPER_LOAD_THEN_WEIGHTED_CONTRIBUTION',
         cheapest_load=enc(cheapest),maximum_comparable_load=enc(2*cheapest),allocation_vector=list(vector),
         selected_weighted_contribution=enc(contribution(selected)),compile_load_proxy='MAX_QUOTED_XY_RZ')
+    if bounded_q:
+        selected['selection_reason'].update(rule='BOUNDED_COMMON_Q_INDEPENDENT_VALIDATION',maximum_q=32,target_q=4)
     return selected
 
 
@@ -385,7 +390,7 @@ class Service:
                 continue
             if row['status']=='CALIBRATION_ONLY':
                 vector=c.get('validation_vector')or[n for cap in c.get('caps',[1]*13)for n in(cap,cap)]
-                chosen=representative(desc,vector)
+                chosen=representative(desc,vector,bounded_q=self.settings.get('bounded_q_validation') is True)
                 def freeze(r):
                     if r['status']!='CALIBRATION_ONLY':return
                     if chosen is None:r.update(status='INCOMPLETE',reason='NO_IDENTIFIABLE_NON_CALIBRATION_ROUND');return

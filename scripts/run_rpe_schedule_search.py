@@ -1663,8 +1663,8 @@ class WidthDriver:
             status=('FEASIBLE'if best is not None else 'NO_FEASIBLE_FOUND'if p['status']=='EVALUATED'
                     else 'UNAVAILABLE'if p['status']in('HELD','PRUNED')else'PENDING')
             if self.wide_for(p['method']).get('adaptive_kappa') is True:
-                if p.get('adaptive_shots_unresolved') or p.get('promising'):
-                    status='UNAVAILABLE' if p['status'] in ('HELD','PRUNED') else 'PENDING'
+                settled = p['status']=='EVALUATED' and not (p.get('adaptive_shots_unresolved') or p.get('promising'))
+                status = W.adaptive_point_status(best, settled, unavailable=p['status'] in ('HELD','PRUNED'))
             points.append(dict(family=p['family'],kappa=Fraction(p['kappa']),status=status,
                 best=best,min_lower_over_tau=p.get('min_lower_over_tau')))
         # The existing rule chooses schedules within each method. An incumbent

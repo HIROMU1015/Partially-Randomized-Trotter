@@ -178,6 +178,21 @@ def register_local_handoff_completion(plan,directory):
     if set(report.get('methods',{}))!=set(spec['methods']):raise ValueError('Local child report methods differ')
     if spec.get('hchain') and report.get('scope_owner')!=plan['hchain_preparation']['owner']:
         raise ValueError('Local child H-chain binding differs')
+    hchain_case_ids = None
+    if spec.get('hchain'):
+        hchain_case_ids = set(spec['hchain']['case_ids'])
+        if spec['hchain'].get('adaptive_kappa') is True:
+            from .rpe_hchain_scope import fixed_plan, provider_root
+            from .rpe_hchain_adaptive_scope import AdaptiveCases
+            from run_rpe_hchain_round import load_provider
+            _, fixed = fixed_plan(spec['hchain'])
+            _, mapper = load_provider(provider_root(spec['hchain']), fixed.get('provider_contract'))
+            seed = [c for c in fixed['cases'] if c['id'] in hchain_case_ids]
+            adaptive = AdaptiveCases(fixed, seed, mapper, child/'ADAPTIVE_CASES.json',
+                                     spec['hchain']['plan']['sha256'], preserve_seed=bool(spec['hchain'].get('legacy')))
+            if set(report.get('adaptive_case_ids', [])) != {c['id'] for wave in adaptive.waves for c in wave}:
+                raise ValueError('Local child adaptive case report differs from its fixed family state')
+            hchain_case_ids.update(c['id'] for c in adaptive.physical_cases)
     database=child/'distributed'/'QUEUE.sqlite3'
     if not database.is_file():raise ValueError('Local child has no durable queue')
     caps=dict(spec['max_new_q3_per_method'])
@@ -203,7 +218,7 @@ def register_local_handoff_completion(plan,directory):
                                   and returned.get('returncode') == 2)
             if returned.get('returncode') != 0 and not failed_preparation:
                 raise ValueError('Local child receipt identity differs')
-            if spec.get('hchain') and not method.startswith('PREPARATION:') and request.get('configuration_id') not in spec['hchain']['case_ids']:
+            if hchain_case_ids is not None and not method.startswith('PREPARATION:') and request.get('configuration_id') not in hchain_case_ids:
                 raise ValueError('Local child H-chain case outside transferred unit')
             # Use the normal controller's accepted transfer rather than a report
             # alone. Prior-partition imports require separate provenance review.
@@ -1816,6 +1831,15 @@ def merge_partition_reports(plan, central, remote, coverage, scope_map=None):
                 result[field] = [dict(row, partition_owner=owner)
                     for owner, report in [('central', central or {}), *remote.items()]
                     for row in report.get(field, [])]
+        if any('adaptive_case_ids' in report for report in reports):
+            result['adaptive_case_ids'] = sorted({cid for report in reports for cid in report.get('adaptive_case_ids', [])})
+            aliases = {}
+            for report in reports:
+                for cid, owner in report.get('adaptive_kappa_aliases', {}).items():
+                    if cid in aliases and aliases[cid] != owner:
+                        raise ValueError('Conflicting adaptive physical aliases in partition reports')
+                    aliases[cid] = owner
+            result['adaptive_kappa_aliases'] = aliases
     return result
 
 

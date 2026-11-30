@@ -3,12 +3,28 @@ import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
+from functools import lru_cache
 import multiprocessing as mp
 import json
 import hashlib
 import os
 from pathlib import Path
 import sys
+
+
+@lru_cache(maxsize=2)
+def transport_module(name):
+    """Load pure transport helpers without shadowing the scientific package.
+
+    A pinned provider can change its import path during startup. Do not
+    import its older trottertracks copy for new orchestration capabilities.
+    """
+    from importlib.util import spec_from_file_location, module_from_spec
+    path = Path(__file__).resolve().parents[1]/'src'/'trottertracks'/(name+'.py')
+    spec = spec_from_file_location('_rpe_transport_'+name, path)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def planned_inputs(plan, stage):
@@ -77,6 +93,11 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
                              "--provider", "@SOURCE@/"+(plan.get("provider_contract") or {}).get("provider_directory","scripts/h6_fixed_run"), "--assets", "@PATH:hchain_assets@",
                              "--plan", "@INPUTS@/PLAN.json", "--output", "@WORK@",
                              "--stage", stage, "--targets", json.dumps(targets, separators=(",", ":"))]))
+    mapper = stage == 'signal' and bool(plan.get('adaptive_cases'))
+    price = stage != 'signal' and plan.get('adaptive_price_calibration') is True
+    if mapper or price:
+        request['preparation']['required_adapter_files'] = transport_module('rpe_hchain_mapper').adapter_capability_files(
+            Path(__file__).resolve().parents[1], mapper=mapper, price=price)
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
     # H8 startup also compares a reconstructed numerical identity. Its
@@ -256,7 +277,7 @@ class StartupMismatch(ValueError):
         super().__init__('HCHAIN_STARTUP_MISMATCH: '+field)
 
 
-def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None, cpus=1, check_startup=False, check_full_startup=False):
+def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None, cpus=1, check_startup=False, check_full_startup=False, export_adaptive_plan=False):
     if check_full_startup and (stage is not None or targets is not None or not check_startup):
         raise ValueError('Full startup check is identity-only and has no individual targets')
     selected = [] if check_full_startup else list(leaves(plan, stage, targets))
@@ -321,14 +342,30 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             for cid,cell in expected_inputs.items():
                 mismatch(kind+':'+cid,cell,actual_inputs.get(cid))
             counts[kind]=len(expected_inputs)
+        exported = {}
+        if export_adaptive_plan:
+            mapping=transport_module('rpe_hchain_mapper').mapper_from_startup(plan, state, provider)
+            output.mkdir(parents=True, exist_ok=True)
+            path=output/'ADAPTIVE_PLAN.json'
+            value=dict(plan, adaptive_kappa_mapper=mapping)
+            if path.exists():
+                if json.loads(path.read_bytes()) != value:
+                    raise ValueError('Existing adaptive seed PLAN differs')
+            else:
+                provider.write(path,value)
+            exported = dict(adaptive_plan=dict(path=str(path),sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
         return dict(status='HCHAIN_STARTUP_IDENTITY_PASS',leaf_calls=0,numerical_startup=True,
                     full_plan=True,cases=len(expected_cases),designs=len(plan["designs"]),
                     restored_cases=len(state.cases),restored_designs=len(restored_plan["designs"]),
-                    schedules=counts)
+                    schedules=counts,**exported)
+    if stage == 'signal' and plan.get('adaptive_cases'):
+        try:
+            restored_plan['cases'] = transport_module('rpe_hchain_mapper').restore_worker_cases(plan,state,provider)
+        except (ValueError, KeyError, TypeError) as error:
+            raise StartupMismatch('adaptive_case', 'verified fixed family and mapper', str(error)) from error
     if stage != "signal":
         if plan.get('adaptive_price_calibration') is True:
-            from trottertracks.rpe_hchain_adaptive_price import allowed_designs
-            restored_plan["designs"] = allowed_designs(state.cases, provider)
+            restored_plan["designs"] = transport_module('rpe_hchain_adaptive_price').allowed_designs(state.cases, provider)
         else:
             restored_plan["designs"] = provider.calibration_design(state.cases, plan["scope"]).values()
     restored = planned_inputs(restored_plan, stage)
@@ -373,12 +410,16 @@ def main():
                         help="Run numerical provider startup and compare identity only; requires scientific execution permission")
     parser.add_argument("--check-full-startup",action="store_true",
                         help="One numerical startup, check every planned case/design and no leaves")
+    parser.add_argument('--export-adaptive-plan', action='store_true',
+                        help='Retain the exact mapper from the approved full startup; do not execute additional leaves')
     args = parser.parse_args()
     if args.check_full_startup:
         if not args.check_startup or args.stage is not None or args.targets is not None or args.spectral_signals:
             parser.error("Full startup requires --check-startup and no stage/targets/spectral signals")
     elif args.stage is None or args.targets is None:
         parser.error("--stage and --targets are required for a batch")
+    if args.export_adaptive_plan and not args.check_full_startup:
+        parser.error('--export-adaptive-plan requires --check-full-startup')
     sys.path.insert(0, str(args.provider))
     import importlib
     plan_bytes=args.plan.read_bytes()
@@ -393,7 +434,8 @@ def main():
         prepare_spectra = prepare_tail_spectra
     try:
         result = run(plan, args.stage, args.targets, args.assets, args.output, h6_scope_worker,
-            prepare_spectra=prepare_spectra, cpus=preparation_cpus(), check_startup=args.check_startup,check_full_startup=args.check_full_startup)
+            prepare_spectra=prepare_spectra, cpus=preparation_cpus(), check_startup=args.check_startup,check_full_startup=args.check_full_startup,
+            export_adaptive_plan=args.export_adaptive_plan)
     except StartupMismatch as error:
         # Numerical startup has already executed; never classify this as a
         # prelaunch rejection or authorize another scientific call.

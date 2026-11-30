@@ -94,7 +94,9 @@ class Entry(unittest.TestCase):
                     self.calls+=1;self.ids.add(request['request_id'])
                     if self.calls==1:raise RuntimeError('connection lost after persistent reserve')
                     return request['request_id']
-                def preparation_result(self,job,wait=False):return None
+                def preparation_result(self,job,wait=False,adopt=False):
+                    assert not adopt
+                    return None
             ex=Executor();ex.run_dir=directory;service=V.Service(ROOT,directory,spec,ex);service.observe([c])
             task=dict(method='PR_PAULI',route=dict(kind='preparation'),preparation=dict(stage='compile',provider='PRICE_MODEL_VALIDATION',
                 source=ex.source_manifest,command=['fixed.py'],inputs={},outputs=[],artificial=True))

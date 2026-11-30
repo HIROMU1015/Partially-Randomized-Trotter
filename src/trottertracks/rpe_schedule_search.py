@@ -146,6 +146,13 @@ def kappa_allowed(s, value):
             (bounds is None or bounds[0] <= value <= bounds[1]))
 
 
+def adaptive_point_status(best, settled, *, unavailable=False):
+    """Common eligibility of a κ point for the next frontier decision."""
+    if not settled:
+        return 'UNAVAILABLE' if unavailable else 'PENDING'
+    return 'FEASIBLE' if best is not None else 'NO_FEASIBLE_FOUND'
+
+
 def adaptive_kappa_points(points):
     """Endpoint expansion and local refinement on the exact 0.1 grid.
 

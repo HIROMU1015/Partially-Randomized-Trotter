@@ -122,12 +122,16 @@ def request_service(config, request):
     per_method = scope.get('per_method') or {}
     if not isinstance(per_method, dict):
         return config
-    methods = scope.get('methods', ['PR_PAULI'])
+    methods = scope.get('methods')
+    if methods is None:
+        methods = (load(config['round'])['methods'] if scope.get('adaptive_kappa') is True else ['PR_PAULI'])
     if not isinstance(methods, list):
         return config
     absolute = [m for m in methods if m in ('PR_PAULI', 'PR_DF')
                 and isinstance(per_method.get(m), dict) and isinstance(per_method[m].get('kappa'), dict)
                 and per_method[m]['kappa'].get('mode') in ('absolute', 'adaptive_absolute')]
+    if scope.get('adaptive_kappa') is True and 'PR_DF' in methods and 'PR_DF' not in absolute:
+        absolute.append('PR_DF')
     route = config.get('absolute_kappa_route')
     if route and absolute:
         if len(methods) > 1 and not config.get('combined_width_search'):
@@ -147,6 +151,7 @@ def resolve(config, request):
     keys(request, {'scope', 'instruction', 'action', 'release', 'run_id'}, 'request')
     scope = deepcopy(request.get('scope') or {})
     keys(scope, {'system', 'methods', 'per_method', 'shots', 'stop', 'preparation_budgets', 'scaled_shots', 'widths_to_two',
+                 'adaptive_kappa', 'adaptive_shots', 'adaptive_price_calibration', 'adaptive_price_validation',
                  'pbs_walltime_overrides', 'execution_hosts', 'exploration_order', 'pbs_reservations'}, 'scope')
     problem = load(config['problem']); spec = load(config['round'])
     if config.get('release_worker_policy'):
@@ -187,6 +192,27 @@ def resolve(config, request):
         raise RequestError('scope.methods', 'use known method IDs')
     methods = sorted(set(methods), key=METHODS.index)
     if any(m not in problem['methods'] for m in methods):raise RequestError('scope.methods','method is not enabled in the adopted problem')
+    for flag in ('adaptive_kappa','adaptive_shots','adaptive_price_calibration','adaptive_price_validation'):
+        if flag in scope and type(scope[flag]) is not bool:
+            raise RequestError('scope.'+flag, 'a boolean is required')
+    if scope.get('adaptive_kappa') is True and 'PR_DF' in methods:
+        selected = scope.setdefault('per_method', {}).setdefault('PR_DF', {})
+        if selected.get('kappa', {'mode':'adaptive_absolute'}) != {'mode':'adaptive_absolute'}:
+            raise RequestError('scope.adaptive_kappa','adaptive search cannot use a separate fixed κ grid')
+        selected['kappa'] = {'mode':'adaptive_absolute'}
+    if 'adaptive_shots' in scope and (scope['adaptive_shots'] or 'scaled_shots' in scope or config.get('scaled_shots_default') is True):
+        # Do not broaden the adopted RPE horizon simply by opting into
+        # endpoint search on an older, non-scaled release.
+        shot_policy = scope.setdefault('scaled_shots', {} if config.get('scaled_shots_default') is True
+                                       else {'M':[problem['rpe']['M']]})
+        if not isinstance(shot_policy, dict) or shot_policy.get('adaptive_bounds',scope['adaptive_shots']) != scope['adaptive_shots']:
+            raise RequestError('scope.adaptive_shots','conflicting scaled-shot policy')
+        shot_policy['adaptive_bounds'] = scope['adaptive_shots']
+    if scope.get('adaptive_price_calibration') is True:
+        raise RequestError('scope.adaptive_price_calibration',
+            'The selected historical schedule provider cannot rebuild same-step off-schedule price probes; use a fixed-provider H-chain profile')
+    if 'adaptive_price_validation' in scope:
+        spec.setdefault('price_validation', {})['bounded_q_validation'] = scope['adaptive_price_validation']
     spec['methods'] = methods
     if 'q3_budget_parents' in spec:
         spec['q3_budget_parents'] = [parent for parent in spec['q3_budget_parents']
@@ -224,6 +250,9 @@ def resolve(config, request):
     if 'max_new_q3_per_method' in spec:
         spec['max_new_q3_per_method'] = {m: spec['max_new_q3_per_method'].get(m, 0) for m in methods}
     canonical = dict(methods=methods, per_method={}, shots=scope.get('shots', 'auto'), stop=scope.get('stop', {}))
+    for flag in ('adaptive_kappa','adaptive_shots','adaptive_price_calibration','adaptive_price_validation'):
+        if flag in scope:
+            canonical[flag] = scope[flag]
     if 'pbs_reservations' in scope:
         from .rpe_pbs import select_named_pbs_reservations
         try:

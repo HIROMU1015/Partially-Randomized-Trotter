@@ -171,6 +171,9 @@ def batch_definition(executor, plan, batch, settings, budgets):
     packet = dict(metadata, cases=[], designs=[])
     if stage == "signal":
         packet["cases"] = [dict(rounds=list(cells.values()))]
+        if plan.get('adaptive_case_definitions'):
+            packet['adaptive_cases'] = [case for case in plan['adaptive_case_definitions']
+                                        if any(c['id'] in cells for c in case['rounds'])]
     elif stage == "compile":
         packet["designs"] = [dict(anchors=list(cells.values()), holdout=None)]
     else:
@@ -194,7 +197,7 @@ def task_graph(executor, plan, run, worker, settings, budgets):
     return dict(tasks=definitions)
 
 
-def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests):
+def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *, dynamic_ranks=None):
     """Submit only the next missing independent validation point of each model."""
     if not budgets.get('audit') or executor._user_stop_requested():
         return
@@ -211,6 +214,51 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
             seen.add(key)
             pending.add(job)
             requests[job] = request
+            if dynamic_ranks is not None:
+                dynamic_ranks[job] = dispatch_preparation_order('price',cell,(0,1))
+
+
+def adaptive_signal_batches(plan, adaptive, worker, size):
+    """Replay batches from candidate waves, independent of receipt arrival.
+
+    Seed/shared physical cells never acquire a second preparation owner.
+    Stable batch membership lets Resume submit the original exact request.
+    """
+    seen = {c['id'] for case in adaptive.seed for c in case['rounds']}
+    phase_weights, phase_limit = signal_batch_policy(plan, worker)
+    for wave in adaptive.waves:
+        candidates = [case for case in wave if case['id'] not in adaptive.aliases]
+        cells = {c['id']: c for case in candidates for c in case['rounds'] if c['id'] not in seen}
+        seen.update(cells)
+        batch, keys = [], 0
+        packet_plan = dict(plan, adaptive_case_definitions=candidates)
+        for cell in sorted(cells.values(), key=lambda c: (circuit_size(c), c['id'])):
+            weight = phase_weights[cell['formula']] if phase_limit is not None else 0
+            if batch and (len(batch) >= size or (phase_limit is not None and keys+weight > phase_limit)):
+                yield packet_plan, batch
+                batch, keys = [], 0
+            batch.append(('signal', cell, 0)); keys += weight
+        if batch:
+            yield packet_plan, batch
+
+
+def submit_adaptive_signals(executor, plan, adaptive, run, worker, settings, budgets, seen, pending, requests, *, dynamic_ranks=None):
+    if not budgets.get('signal') or executor._user_stop_requested():
+        return
+    for packet, batch in adaptive_signal_batches(plan, adaptive, worker, settings['batch_sizes'].get('signal', 1)):
+        identity = tuple(cell['id'] for _, cell, _ in batch)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if all((run/'signals'/f"{cid}.json").is_file() for cid in identity):
+            continue
+        task = batch_definition(executor, packet, batch, settings, budgets)
+        request = task['request']
+        job = executor.submit_preparation(request, budget=task['budget'], approved=True, contract=task['contract'])
+        pending.add(job)
+        requests[job] = request
+        if dynamic_ranks is not None:
+            dynamic_ranks[job] = min(dispatch_preparation_order('signal',cell,(0,1)) for _,cell,_ in batch)
 
 
 def approximate_price_priorities(plan, worker, screen):
@@ -717,18 +765,30 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             return
     provider, worker = load_provider(scope.provider_root(settings), *( [plan["provider_contract"]] if plan.get("provider_contract") else []))
     full_plan = plan
+    seed_cases = list(cases)
+    adaptive = None
+    if settings.get('adaptive_kappa') is True and 'PR_DF' in spec['methods']:
+        from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
+        adaptive = AdaptiveCases(full_plan, seed_cases, worker, run/'ADAPTIVE_CASES.json', settings['plan']['sha256'],
+                                 preserve_seed=bool(settings.get('legacy')))
+        cases = adaptive.physical_cases
+        rows = {case['id']: candidate(full_plan, case) for case in cases}
     if settings.get('adaptive_price_calibration') is True:
         from trottertracks.rpe_hchain_adaptive_price import designs
         plan = dict(plan, adaptive_price_calibration=True, designs=designs(plan['cases'], worker))
+    seed_plan = provider.select_cases(plan, [c for c in seed_cases if adaptive is None or c['id'] not in adaptive.aliases])
     plan = provider.select_cases(plan, cases)
+    if adaptive is not None and plan.get('exploration_priority'):
+        plan = dict(plan, exploration_priority=dict(plan['exploration_priority'], **{
+            c['id']: 1 for c in cases if c['id'] not in plan['exploration_priority']}))
     initial_price_plan = plan if settings.get('adaptive_price_calibration') is True else None
     routes = {method: [] for method in spec["methods"]}
     expected, results, withheld = {}, {}, {}
     selected = set(rows)
     inherited = {}
-    legacy_io.verify_summary_predecessors(settings, cases)
+    legacy_io.verify_summary_predecessors(settings, seed_cases)
     legacy = legacy_io.checked(settings, full_plan, verify_files=True,
-                               receipt_plan=plan if "case_ids" in settings else None,
+                               receipt_plan=seed_plan if "case_ids" in settings else None,
                                cache_path=run/"LEGACY_HASH_CACHE.json")
     if legacy is not None:
         if "case_ids" in settings:
@@ -737,7 +797,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             holds = [r for r in history["holds"] if r["configuration_id"] in selected]
             spent = dict(Counter(rows[r["configuration_id"]]["method"] for r in (*records, *holds)))
             legacy = directory, dict(history, records=records, holds=holds, spent=spent)
-        legacy_io.restore_receipts(run, legacy, plan=plan if "case_ids" in settings else None,
+        legacy_io.restore_receipts(run, legacy, plan=seed_plan if "case_ids" in settings else None,
                                    available_only=legacy_io.summary_continuation(settings))
         legacy_io.install(plan, legacy, rows, routes, expected)
         history = legacy[1]
@@ -784,7 +844,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 workers.append(dict(declaration, profile=profile))
             distributed["pbs"] = dict(pbs, workers=workers)
         spec = dict(spec, executor=dict(spec["executor"], distributed=distributed))
-    screen = price_screen(provider, plan, run, settings, full_plan=full_plan)
+    screen = price_screen(provider, seed_plan if adaptive is not None else plan, run, settings, full_plan=full_plan)
     excluded = screen.update() if screen is not None else set()
     if legacy is not None:
         legacy_io.seed_local_worker(legacy, distributed)
@@ -804,7 +864,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
               price_pruned=sorted(excluded))
         if settings.get('adaptive_kappa_planning') is True:
             from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
-            document['adaptive_kappa_frontier'] = kappa_frontier(cases, results)
+            document['adaptive_kappa_frontier'] = adaptive.frontier(results) if adaptive is not None else kappa_frontier(cases, results)
+        if adaptive is not None:
+            document['adaptive_case_ids'] = [c['id'] for wave in adaptive.waves for c in wave]
+            document['adaptive_kappa_aliases'] = dict(adaptive.aliases)
         if initial_price_plan is not None:
             designs = {d['anchors'][0]['id']: d for d in initial_price_plan['designs']}
             designs.update({d['anchors'][0]['id']: d for d in plan['designs']})
@@ -824,12 +887,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     try:
         budgets = distributed["preparation"]["budgets"]
         graph_path = run / "distributed" / "PREPARATION_GRAPH.json"
-        preparation_plan = plan
+        if adaptive is not None and adaptive.waves and not graph_path.is_file():
+            raise ValueError('Saved adaptive cases require the original preparation graph on Resume')
+        preparation_plan = seed_plan if adaptive is not None else plan
         if legacy_io.summary_continuation(settings) and not graph_path.exists():
             # Prepared candidate packets already carry their fixed prices and
             # signals. Only the leaf closure needed by remaining candidates is
             # demanded again; shared leaves for those candidates are retained.
-            preparation_plan = provider.select_cases(plan,[case for case in plan['cases']
+            preparation_plan = provider.select_cases(preparation_plan,[case for case in preparation_plan['cases']
                                                           if not rows[case['id']]['ready']])
         if not graph_path.exists() and settings.get("reuse_preparation_leaves") is True:
             from rpe_hchain_preparation_reuse import reuse_prior_leaves
@@ -863,7 +928,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             requests = {mapping[task["name"]]: task["request"] for task in graph["tasks"]}
         seen_audits = {(stage, cid, index) for _, stage, targets in priority_descriptors
                        for cid, index in targets}
+        seen_adaptive_signals = set()
+        dynamic_ranks = {}
         install_preparation_priorities(executor, ranks)
+        if adaptive is not None:
+            submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,
+                                    seen_adaptive_signals, pending, requests, dynamic_ranks=dynamic_ranks)
+            if dynamic_ranks:install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool:
             future = None
             live_source = None
@@ -896,16 +967,36 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     elif receipt["status"] != "PREPARATION_COMPLETE":
                         withheld[job] = receipt
                 if priority_dirty and time.monotonic() - last_priority_refresh >= 30:
-                    install_preparation_priorities(executor, preparation_priorities(graph, executor, initial_price_plan or plan, run, worker, screen,
-                        small_price_size=small_price_size, descriptors=priority_descriptors))
+                    ranks=preparation_priorities(graph, executor, initial_price_plan or plan, run, worker, screen,
+                        small_price_size=small_price_size, descriptors=priority_descriptors)
+                    install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
                     last_priority_refresh = time.monotonic()
                     priority_dirty = False
                 if future is not None and future.done():
                     observed = future.result()
                     results.update(observed)
-                    report()
                     if optimizer.shared_stop(observed):
+                        report()
                         break
+                    if (adaptive is not None and 'PR_DF' in observed
+                            and observed['PR_DF'].get('stop_reason') not in HCHAIN_LIMIT_STOPS
+                            and not executor._user_stop_requested()):
+                        added = adaptive.advance(results)
+                        if added:
+                            cases = adaptive.physical_cases
+                            for c in added:
+                                if c['id'] not in adaptive.aliases:
+                                    rows[c['id']] = candidate(full_plan, c)
+                            initial_price_plan = dict(initial_price_plan, cases=cases)
+                            if initial_price_plan.get('exploration_priority'):
+                                initial_price_plan = dict(initial_price_plan, exploration_priority=dict(
+                                    initial_price_plan['exploration_priority'], **{c['id']: 1 for c in added}))
+                            plan = initial_price_plan
+                            submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,
+                                                    seen_adaptive_signals, pending, requests, dynamic_ranks=dynamic_ranks)
+                            install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
+                            refresh = True
+                    report()
                     if live_source is not None:
                         if screen is not None:
                             refresh=True  # update screening only after the frozen wave ends
@@ -919,7 +1010,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     selected = provider.select_cases(initial_price_plan, [c for c in initial_price_plan['cases']
                                                      if c['id'] not in excluded and not rows[c['id']]['ready']])
                     plan = progress(provider, selected, run, cache=adaptive_price_cache)
-                    adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen_audits, pending, requests)
+                    prior_ranks = len(dynamic_ranks)
+                    adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen_audits, pending, requests,
+                                          dynamic_ranks=dynamic_ranks)
+                    if len(dynamic_ranks)!=prior_ranks:install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
                 if (future is not None and live_source is not None and refresh
                         and (not pending or time.monotonic()-last_ready_install>=1)):
                     last_ready_install=time.monotonic()
@@ -945,7 +1039,17 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if any(hold.get('replay_exact') is True for hold in getattr(executor,'prior_q3_holds',())):
                         executor.replay_prior_q3(wait=False)
                     if screen is not None:
-                        excluded = screen.update(results)
+                        # The archived approximation and pruning provider own
+                        # only the original fixed scope. Keep using verified
+                        # seed incumbents; do not extend its model domain to a
+                        # dynamically generated winner.
+                        screened_results = results
+                        if adaptive is not None:
+                            seed_ids = set(adaptive.seed_ids)
+                            screened_results = {method: value for method, value in results.items()
+                                if (best := value.get('scaled_shots', {}).get('all_M_best')) is None
+                                or best['configuration_id'] in seed_ids}
+                        excluded = screen.update(screened_results)
                         retire_pruned_batches(executor, pending, requests, screen.state["skip_price_cells"])
                         priority_dirty = True
                     refresh = False
@@ -1000,6 +1104,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             if result["stop_reason"] not in HCHAIN_LIMIT_STOPS | {"UNKNOWN_RESULT"} and any(
                     row["method"] == method and not row["ready"] and cid not in excluded for cid, row in rows.items()):
                 result.update(hchain_search_stop=result["stop_reason"], stop_reason="WAITING_FOR_INPUTS")
+        if adaptive is not None and 'PR_DF' in results:
+            result = results['PR_DF']
+            if (result.get('stop_reason') in scaled.GRID_COMPLETE_STOPS
+                    and any(f['status'] in ('OPEN', 'WAITING_FOR_POINT') for f in adaptive.frontier(results))):
+                result.update(hchain_search_stop=result['stop_reason'], stop_reason='WAITING_FOR_INPUTS')
         report(final=True)
         if partition is not None and not optimizer.shared_stop(results):
             complete = wait_partition(run, executor)

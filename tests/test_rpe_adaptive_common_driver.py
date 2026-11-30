@@ -1,0 +1,242 @@
+"""Artificial fixed-provider expansion through the actual normal controller."""
+from fractions import Fraction
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+from threading import Condition
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
+import run_rpe_hchain_round as driver
+import run_rpe_hchain_preparation as worker_entry
+from trottertracks import rpe_hchain_scope as scope
+from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
+from trottertracks.rpe_hchain_mapper import mapped_case, encode, _frac
+from trottertracks.rpe_local0_search import write, load
+from trottertracks.rpe_preparation_artifacts import ArtifactCache
+
+
+def fixture(system):
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:20]
+
+    def rounds(scope, case, lam):
+        for m in range(scope['M']+1):
+            r = math.ceil(_frac(case['kappa'])*lam*10)
+            cell = dict(system=system, method='PR', formula=case['formula'], prefix=case['prefix'],
+                        m=m, q=2**m, R_outer=r, T=float(Fraction(1,10)*2**m), delta=.1,
+                        actual_step=encode(Fraction(1,10)), K=case['K'])
+            yield dict(cell,id=digest(cell))
+
+    mapper = SimpleNamespace(rounds=rounds,digest=digest,
+                             h8_preparation_priority=lambda *_: lambda job:(0,1))
+    plan = dict(owner='fixture-owner', binding={'system':system,'rank':9}, target=-1., compiler='fixture',
+                scope=dict(system=system, M=0, h='0.1', price_paths=1,
+                           methods={'PR_DF':dict(kappas=['1','2','4'],width_over_h=[1],prefixes=[1],formulas=['2nd'])},
+                           scaled_shots={}), designs=[], adaptive_kappa_mapper={'1':encode(1)})
+    seed = dict(method='PR_DF',formula='2nd',prefix=1,width_over_h=encode(1),K=2)
+    plan['cases'] = [mapped_case(plan,seed,k,mapper,plan['adaptive_kappa_mapper']) for k in (1,2,4)]
+    mapper.startup = lambda *_: SimpleNamespace(cases=plan['cases'], binding=plan['binding'], target=plan['target'],
+        compiler=plan['compiler'], lambdas={1:1})
+    return plan, mapper
+
+
+@pytest.mark.parametrize('system', ['H4','H6','H8'])
+def test_ordinary_controller_advances_and_resumes_same_family(system,tmp_path,monkeypatch):
+    plan, mapper = fixture(system)
+    plan_path=tmp_path/'PLAN.json';write(plan_path,plan)
+    settings=dict(plan=dict(path=str(plan_path),sha256=hashlib.sha256(plan_path.read_bytes()).hexdigest()),
+                  adaptive_kappa=True, adaptive_kappa_planning=True, adaptive_price_calibration=True,
+                  provider_source=dict(commit='fixture',files={}), assets={'controller_path':'fixture'}, batch_sizes={'signal':2}, pbs_nodes=0)
+    spec=dict(hchain=settings,science_approved=True,methods=['PR_DF'],max_new_q3_per_method={'PR_DF':'UNLIMITED'},
+              executor=dict(distributed=dict(preparation=dict(budgets=dict(signal='UNLIMITED',compile=0,audit=0)))))
+    problem=dict(problem={'system':system,'binding':plan['binding']},target={'energy_ha':-1.},rpe={'M':0},
+                 accuracy={'epsilon_E_decimal':'0.00159360010199040'}, methods={'PR_DF':{'family':'PR'}})
+    run=tmp_path/'run';run.mkdir()
+    calls=[];queued={};dynamic=[]
+    cache=ArtifactCache(run/'cas')
+    executor=SimpleNamespace(_user_stop_requested=lambda:False,state=SimpleNamespace(cv=Condition(),failure=None),
+        artifact_cache=cache,source_manifest={'commit':'fixture','files':{}},store=SimpleNamespace(),finish=lambda:None)
+
+    def submit(request, **_):
+        job=mapper.digest(request);queued[job]=request
+        packet=load(cache.path(request['preparation']['inputs']['PLAN.json']))
+        if packet.get('adaptive_cases'):
+            assert request['original_contract']['fixed_plan_sha256']==settings['plan']['sha256']
+            targets=json.loads(request['preparation']['command'][-1])
+            assert worker_entry.run(packet,'signal',targets,None,None,mapper,check_startup=True)['leaf_calls']==0
+            dynamic.append(job)
+        return job
+
+    def register(graph,**_):
+        write(run/'distributed'/'PREPARATION_GRAPH.json',graph)
+        return {task['name']:submit(task['request']) for task in graph['tasks']}
+
+    def receive(ex,job,run):
+        for output in queued[job]['preparation']['outputs']:
+            write(run/output,{'artificial':True})
+        return {'status':'PREPARATION_COMPLETE'}
+
+    def optimize(root, problem, *, context, **_):
+        points=[]
+        for c in context['candidates']:
+            if not c['ready']:continue
+            k=_frac(c['kappa_value'])
+            points.append(dict(configuration_id=c['configuration_id'],best=dict(cost=1+abs(k-4)),
+                minimum_status='GRID_MINIMUM_CONFIRMED',unresolved_competitors=0))
+        calls.append([_frac(c['kappa_value']) for c in context['candidates'] if c['ready']])
+        return {'PR_DF':dict(stop_reason='SCALED_SHOT_GRID_COMPLETE',by_configuration=points)}
+
+    executor.submit_preparation=submit
+    executor.configure_preparation_graph=register
+    executor.ready_preparations=lambda jobs,**_:sorted(jobs)
+    provider=SimpleNamespace(select_cases=lambda p,cs:dict(p,cases=cs),price_models=lambda *a,**k:({},{}),
+        ready_batch=lambda p,run,methods,installed,**kw:dict(p,cases=[c for c in p['cases'] if c['id'] not in installed
+            and all((run/'signals'/f"{r['id']}.json").is_file() for r in c['rounds'])]))
+    monkeypatch.setattr(scope,'provider_root',lambda _:ROOT)
+    monkeypatch.setattr(driver,'load_provider',lambda *a:(provider,mapper))
+    monkeypatch.setattr(driver,'prepared_case',lambda p,run,plan,c,m,**kw:([{'unit_price_RZ':1}]*2,
+        {'signal_packet':c['id']},{'kind':'fixture'}))
+    monkeypatch.setattr(driver,'publish_preparation',receive)
+    monkeypatch.setattr(driver,'publish_search_view',lambda *_:None)
+    # Price model integration is covered independently; here isolate the real
+    # adaptive controller/queue and worker schedule identity behavior.
+    import trottertracks.rpe_hchain_adaptive_price as prices
+    monkeypatch.setattr(prices,'designs',lambda *_:[])
+    driver.run_round(ROOT,run,problem,spec,[],make_executor=lambda *a:(executor,optimize))
+    report=load(run/'ROUND_RESULT.json')
+    assert report['adaptive_kappa_frontier'][0]['status']=='REFINED_TO_TENTHS'
+    assert any(Fraction(8) in wave for wave in calls)
+    assert len(dynamic)==len(set(dynamic))>0
+    assert load(run/'SEARCH_TERMINATION.json')['reason']=='HCHAIN_SCOPE_COMPLETE'
+    ledger=load(run/'ADAPTIVE_CASES.json')
+    previous_jobs=list(dynamic)
+    driver.run_round(ROOT,run,problem,spec,[],make_executor=lambda *a:(executor,optimize))
+    assert load(run/'ADAPTIVE_CASES.json')==ledger
+    assert dynamic==previous_jobs
+    (run/'distributed'/'PREPARATION_GRAPH.json').unlink()
+    with pytest.raises(ValueError,match='original preparation graph'):
+        driver.run_round(ROOT,run,problem,spec,[],make_executor=lambda *a:(executor,optimize))
+
+
+def test_restore_worker_rejects_foreign_family_and_replays_exact_ids(tmp_path):
+    plan, mapper=fixture('H6')
+    cases=AdaptiveCases(plan,plan['cases'],mapper,tmp_path/'ADAPTIVE_CASES.json','fixed')
+    results={'PR_DF':{'by_configuration':[dict(configuration_id=c['id'],best=dict(cost=5-_frac(c['kappa'])),
+        minimum_status='GRID_MINIMUM_CONFIRMED',unresolved_competitors=0) for c in plan['cases']]}}
+    [added]=cases.advance(results)
+    assert _frac(added['kappa'])==8
+    packet=dict(plan,adaptive_cases=[added],cases=[dict(rounds=added['rounds'])])
+    targets=[[added['rounds'][0]['id'],0]]
+    assert worker_entry.run(packet,'signal',targets,None,None,mapper,check_startup=True)['leaf_calls']==0
+    packet['adaptive_cases']=[dict(added,prefix=99)]
+    with pytest.raises(worker_entry.StartupMismatch):worker_entry.run(packet,'signal',targets,None,None,mapper,check_startup=True)
+    restored=AdaptiveCases(plan,plan['cases'],mapper,tmp_path/'ADAPTIVE_CASES.json','fixed')
+    assert restored.physical_cases==cases.physical_cases
+
+
+def test_fixed_provider_aliases_do_not_reserve_new_signal_or_q3(tmp_path):
+    plan,mapper=fixture('H6')
+    plan['adaptive_kappa_mapper']={'1':encode(Fraction(1,100))}
+    plan['cases']=[mapped_case(plan,c,c['kappa'],mapper,plan['adaptive_kappa_mapper']) for c in plan['cases']]
+    adaptive=AdaptiveCases(plan,plan['cases'],mapper,tmp_path/'ADAPTIVE_CASES.json','fixed')
+    assert len(adaptive.physical_cases)==1
+    representative=adaptive.physical_cases[0]['id']
+    result={'PR_DF':{'by_configuration':[dict(configuration_id=representative,best={'cost':1},
+        minimum_status='GRID_MINIMUM_CONFIRMED',unresolved_competitors=0)]}}
+    added=adaptive.advance(result)
+    assert added and len(adaptive.physical_cases)==1
+    assert all(adaptive.aliases[c['id']]==representative for c in added)
+    assert list(driver.adaptive_signal_batches(plan,adaptive,mapper,2))==[]
+    assert adaptive.frontier(result)[0]['status']=='REFINED_TO_TENTHS'
+
+
+def test_mapper_export_and_normal_start_requires_matching_adapter(tmp_path):
+    from trottertracks.rpe_hchain_mapper import adapter_capability_files
+    from trottertracks.rpe_local0_search import RequestError
+    plan,mapper=fixture('H8')
+    plan.pop('adaptive_kappa_mapper')
+    mapper.calibration_design=lambda *_:{}
+    mapper.write=write
+    receipt=worker_entry.run(plan,None,None,None,tmp_path,mapper,check_startup=True,check_full_startup=True,
+                             export_adaptive_plan=True)
+    assert receipt['leaf_calls']==0 and receipt['full_plan']
+    path=tmp_path/'ADAPTIVE_PLAN.json'
+    assert load(path)['adaptive_kappa_mapper']=={'1':encode(1)}
+    settings=dict(plan=dict(path=str(path),sha256=hashlib.sha256(path.read_bytes()).hexdigest()),
+        provider_source={'commit':'fixture'},pbs_nodes=0,batch_sizes={'signal':1,'compile':1,'audit':1})
+    manifest={'files':dict(adapter_capability_files(ROOT,mapper=True,price=True))}
+    local={'host_id':'local','slots':1,'preparation_profiles':[
+        {'provider':'HCHAIN_SCOPED','stage':s,'source_commit':'fixture','profile':{'preparation_adapter_manifest':manifest}}
+        for s in ('signal','compile','audit')]}
+    round_path=tmp_path/'ROUND.json'
+    template=dict(methods=['PR_DF'],max_new_q3_per_method={'PR_DF':'UNLIMITED'},executor=dict(scheduler='concurrent',
+        distributed=dict(local_worker=local,preparation_profiles={'local':local},
+                         preparation=dict(budgets={s:'UNLIMITED' for s in ('signal','compile','audit')}))))
+    write(round_path,template)
+    request=dict(action='preview',scope=dict(system='H8',adaptive_kappa=True,adaptive_shots=True))
+    _,spec,canonical=scope.resolve(dict(hchain=settings,round=str(round_path)),request)
+    assert spec['hchain']['adaptive_price_calibration'] and canonical['adaptive_kappa']
+    manifest['files'].pop('src/trottertracks/rpe_hchain_mapper.py')
+    write(round_path,template)
+    with pytest.raises(RequestError,match='adapter lacks'):
+        scope.resolve(dict(hchain=settings,round=str(round_path)),request)
+
+
+def test_legacy_and_fixed_provider_use_same_request_flags_and_bounded_validation(tmp_path):
+    from trottertracks.rpe_local0_search import resolve, request_service
+    from trottertracks.rpe_price_validation import representative
+    p,r=tmp_path/'P.json',tmp_path/'R.json'
+    write(p,dict(problem=dict(system='H4',hamiltonian_data=dict(expected=dict(fragment_count=10))),rpe=dict(M=0),
+        accuracy={'epsilon_E_decimal':'0.00159360010199040'},
+        methods={'PR_DF':dict(family='PR',L_D_range=dict(min=1,max_offset_from_fragment_count=-1))},
+        search=dict(max_steps_per_method=10)))
+    write(r,dict(methods=['PR_DF'],max_new_q3_per_method={'PR_DF':0}))
+    config=dict(problem=str(p),round=str(r),entry='method',absolute_kappa_route=dict(entry='schedule'),
+                absolute_kappa_defaults=dict(h=encode(Fraction(1,10))))
+    req=dict(action='planonly',scope=dict(methods=['PR_DF'],adaptive_kappa=True,widths_to_two=1,adaptive_shots=True,
+        adaptive_price_validation=True,per_method={'PR_DF':{'L_D':{'min':4,'max':7}}}))
+    _,spec,canonical=resolve(request_service(config,req),req)
+    assert canonical['adaptive_kappa'] and spec['search_overrides']['schedule_wide_by_method']['PR_DF']['adaptive_kappa']
+    assert canonical['scaled_shots']['M']==[0] and canonical['scaled_shots']['adaptive_bounds']
+    assert spec['price_validation']['bounded_q_validation'] is True
+    points=[dict(m=m,q=q,R=1,predicted_RZ={'X':10,'Y':10}) for m,q in enumerate((2,4,64))]
+    desc=dict(points=points,calibration_points=[dict(m=0,q=2,R=1)])
+    assert representative(desc,[1,1,1,1,100,100],bounded_q=True)['q']==4
+    assert representative(desc,[1,1,1,1,100,100],bounded_q=False)['q']==64
+
+
+def test_unsettled_nonseed_kappa_is_not_disjoint_from_adaptive_successor(tmp_path):
+    from trottertracks.rpe_search_continuation import reconciled_prior_runs
+    from trottertracks.rpe_release_registry import fingerprint
+    from trottertracks.rpe_q3_store import JobStore
+    plan,mapper=fixture('H6')
+    unknown=mapped_case(plan,plan['cases'][0],8,mapper,plan['adaptive_kappa_mapper'])
+    prior=dict(plan,cases=[*plan['cases'],unknown])
+    def options(value,name):
+        path=tmp_path/name;write(path,value)
+        return dict(plan=dict(path=str(path),sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+    successor=options(plan,'SEED.json');successor['adaptive_kappa']=True
+    parent=tmp_path/'parent';launch=dict(pid=2147483647,invocation_id='fixture');stop=dict(reason='USER_REQUESTED_STOP')
+    write(parent/'LAUNCH.json',launch);write(parent/'NORMAL_DRIVER.json',launch);write(parent/'STOP_REQUESTED.json',stop)
+    write(parent/'ROUND.json',dict(hchain=options(prior,'PREVIOUS.json')))
+    write(parent/'PBS_PARTITION_PLAN.json',dict(packages=[dict(id='package',members=['block'])],
+        parts=[dict(id='block',method='PR_DF',case_ids=[c['id'] for c in prior['cases']])]))
+    (parent/'FAST_DRIVER.lock').touch();JobStore(parent/'distributed'/'QUEUE.sqlite3')
+    write(parent/'distributed/pbs/SETTINGS.json',{'remote_root':'/pbs/namespace'})
+    write(parent/'distributed/pbs/STATE.json',dict(allocations={'session':dict(observed={'job_id':'123.prism'},
+        spec={'profile':{'pbs':{'independent_root':'/pbs/namespace/independent-search'}}})}))
+    unresolved=dict(job_id='old',method='PR_DF',state='RUNNING',attempt_id='fixture',request_sha256='digest',configuration_id=unknown['id'])
+    inv=tmp_path/'inventory.json';write(inv,dict(scheduler={'123.prism':{'state':'F'}},parents={'parent':dict(
+        namespace='namespace',package='package',counts={'PR_DF':{'RUNNING':1}},unresolved=[unresolved])}))
+    evidence=dict(mode='HCHAIN_TERMINAL_PBS',parent_directory=str(parent),invocation_id='fixture',stop_sha256=fingerprint(stop),
+                  inventory=str(inv),inventory_sha256=hashlib.sha256(inv.read_bytes()).hexdigest())
+    spec=dict(hchain=successor,executor=dict(prior_run_dirs=[str(parent)]),
+              max_new_q3_per_method={'PR_DF':'UNLIMITED'},reconciled_prior_runs=[evidence])
+    with pytest.raises(ValueError, match='Adaptive successor family'):
+        reconciled_prior_runs(spec)
