@@ -234,3 +234,68 @@ def test_prior_route_inline_hash_cache_is_exact_and_bounded(tmp_path):
         with pytest.raises(ValueError,match='input hash differs'):
             ex.prior_route_fields(changed,'candidate')
     finally:cache.cache_clear()
+
+
+@pytest.mark.parametrize('cas',[False, True])
+def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas):
+    """No solver: preserve an exact old adaptive allocation after a repartition."""
+    import sqlite3
+    from trottertracks.rpe_q3_store import digest
+    from trottertracks.rpe_hchain_mapper import mapped_case
+    from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache, reference_hchain_q3
+    import rpe_hchain_pbs_history as history
+
+    mapper = SimpleNamespace(digest=digest,rounds=lambda scope,row,lam:
+                             [dict(id=digest([row['prefix'],row['kappa']]))])
+    plan=dict(binding=dict(system="H8",rank=28,hamiltonian="synthetic"),owner='fixture',target=-1.,
+              scope={},adaptive_kappa_mapper={'4':'1','5':'1'})
+    seeds=[mapped_case(plan,dict(method='PR_DF',formula='S2',prefix=p,width_over_h='1',K=1),
+                       k,mapper,plan['adaptive_kappa_mapper']) for p in (4,5) for k in (1,2,4)]
+    plan['cases']=seeds
+    settings=dict(plan=dict(sha256='fixed'),legacy={'fixture':True})
+    part=tmp_path/'part';part.mkdir()
+    old=AdaptiveCases(plan,seeds,mapper,part/'ADAPTIVE_CASES.json','fixed',preserve_seed=True)
+    dynamic=mapped_case(plan,seeds[0],'1.5',mapper,plan['adaptive_kappa_mapper'])
+    other=mapped_case(plan,seeds[3],'1.5',mapper,plan['adaptive_kappa_mapper'])
+    for case in (dynamic,other):old._add(case)
+    old.waves=[[dynamic,other]]
+    cid=dynamic['id']; route=prepared(tmp_path,cid)
+    request=dict(request_id='oldjob',method='PR_DF',configuration_id=cid,N_X=[1],N_Y=[1],cost=20,
+                 expected=dict(configuration_id=cid,M=0),route=route)
+    identity=hchain.request_inputs(request)[-1]
+    distributed=part/'distributed';distributed.mkdir()
+    if cas:request=reference_hchain_q3(request,ArtifactCache(distributed/'artifacts'))
+    folder=part/'jobs/PR_DF/oldjob';folder.mkdir(parents=True)
+    stage=distributed/'transfers/oldjob/attempt';stage.mkdir(parents=True)
+    write(folder/'REQUEST.json',request)
+    write(stage/'PROCESS_RETURN.json',dict(returncode=0,signal=None))
+    write(stage/'OUTCOME.json',dict(request_id='oldjob',route=route['kind'],status=optimizer.PASS,
+                                  MSE_lower=0,MSE_upper=0,identity=identity))
+    for name in ('PROCESS_RETURN.json','OUTCOME.json'):(folder/name).hardlink_to(stage/name)
+    with sqlite3.connect(distributed/'QUEUE.sqlite3') as db:
+        db.execute('CREATE TABLE jobs(method,job_id,state,request,request_sha256,attempt_id,completion_sha256,detail,host_id)')
+        db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)',('PR_DF','oldjob','ACCEPTED',json.dumps(request),
+                   digest(request),'attempt',digest({p.name:base64.b64encode(p.read_bytes()).decode() for p in stage.iterdir()}),'{}','pbs-old'))
+        db.execute('CREATE TABLE events(job_id,event,detail)')
+        db.execute('INSERT INTO events VALUES(?,?,?)',('oldjob','Q3_TECHNICAL_REQUEUED','{"charged":1}'))
+    sources=[({'q3_charges':{seeds[0]['id']:2}},part,seeds,old)]
+    target=tmp_path/'ADAPTIVE_CASES.json'
+    new,inherited=history.restore_adaptive(plan,seeds[:3],mapper,target,settings,sources)
+    assert inherited and new.waves==[[dynamic]] and other['id'] not in new.ids
+    new,inherited=history.restore_adaptive(plan,seeds[:3],mapper,target,settings,sources)
+    assert inherited and new.waves==[[dynamic]]
+    rows={cid:dict(method='PR_DF',M=0,ready=False)}
+    routes={'PR_DF':[]};expected={}
+    records,holds,spent=history.recover(plan,sources,rows,routes,expected,[])
+    assert len(records)==1 and not holds and spent=={'PR_DF':2}
+    assert records[0]['MSE_lower']==0 and rows[cid]['ready']
+    assert routes['PR_DF'][0]['configurations']==route['configurations']
+    assert history.recover(plan,sources,rows,routes,expected,records)[0]==[]
+    # The other family does not own this result or spend its budget.
+    assert history.recover(plan,sources,{}, {'PR_DF':[]},{},[])==([],[],{})
+    # Exact accepted receipt cannot be replaced by an incompatible verdict.
+    outcome=json.loads((stage/'OUTCOME.json').read_text());outcome['identity']['configuration_id']='different'
+    write(stage/'OUTCOME.json',outcome)
+    with pytest.raises(ValueError,match='accepted transfer digest differs'):
+        history.recover(plan,sources,rows,routes,expected,[])

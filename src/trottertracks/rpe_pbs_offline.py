@@ -543,6 +543,24 @@ def prepare_plan(run, settings, *, round_spec=None):
             for row in (*history['records'],*history['holds']):
                 by_id[row['configuration_id']]+=row.get('technical_attempt_charge',1)+row.get('technical_retry_charges',0)
             charges = {p['id']:sum(by_id[cid] for cid in p['case_ids']) for p in parts}
+        if hchain and round_spec['hchain'].get('pbs_q3_predecessors'):
+            # Finite budgets need the ended package's compact charge inventory
+            # before assigning disjoint block quotas. The child verifies it
+            # against its original durable queue and adaptive family mapping.
+            seen_refs = set()
+            by_id = Counter()
+            for ref in round_spec['hchain']['pbs_q3_predecessors']:
+                key = ref['session_directory'],ref['package']
+                if key in seen_refs: continue
+                seen_refs.add(key)
+                if 'q3_charges' not in ref and any(type(cap) is int for cap in budgets.values()):
+                    raise ValueError('Finite PBS continuation requires predecessor Q3 charge inventory')
+                for cid,n in ref.get('q3_charges',{}).items():
+                    if type(n) is not int or n < 0 or cid not in {cid for p in parts for cid in p['case_ids']}:
+                        raise ValueError('Previous PBS Q3 charge outside fixed scope')
+                    by_id[cid]+=n
+            for p in parts:
+                charges[p['id']] = charges.get(p['id'],0)+sum(by_id[cid] for cid in p['case_ids'])
         remaining = {method: cap if cap == 'UNLIMITED' else max(
             0, cap-sum(charges.get(p['id'],0) for p in grouped[method]))
                      for method, cap in budgets.items()}

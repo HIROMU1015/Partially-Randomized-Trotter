@@ -1,0 +1,246 @@
+"""Read exact Q3 history from positively ended PBS independent packages.
+
+Raw receipts and CAS bytes stay on PBS shared storage; no gateway or scientific
+evaluation is needed. A successor may repartition whole fixed seed families.
+"""
+import base64
+from collections import Counter
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+from rpe_hchain_preparation_reuse import ended_pbs_preparation_part
+from rpe_hchain_q3 import METHOD_LABELS, declared_provider_contract, request_inputs
+from trottertracks import rpe_method_optimizer as optimizer
+from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
+from trottertracks.rpe_hchain_mapper import family_key
+from trottertracks.rpe_local0_search import write
+from trottertracks.rpe_q3_store import digest
+
+
+def read(path):
+    return json.loads(Path(path).read_bytes())
+
+
+def predecessors(settings, plan, worker):
+    """Check ownership, science and the original whole-family checkpoint."""
+    seen = set()
+    for ref in settings.get('pbs_q3_predecessors', ()):
+        part = ended_pbs_preparation_part(ref)
+        if part in seen:
+            continue
+        seen.add(part)
+        # Empty/unstarted packages have no scientific state.
+        if not (part/'ROUND.json').is_file():
+            if (part/'distributed/QUEUE.sqlite3').exists() or (part/'ADAPTIVE_CASES.json').exists():
+                raise ValueError('Previous PBS package is missing its fixed ROUND')
+            continue
+        old = read(part/'ROUND.json')['hchain']
+        if (old['plan']['sha256'] != settings['plan']['sha256']
+                or any(old.get(k) != settings.get(k) for k in
+                       ('provider_source', 'adaptive_kappa', 'adaptive_shots',
+                        'adaptive_price_calibration', 'spectral_signals'))):
+            raise ValueError('Previous PBS Q3 package has different scientific conditions')
+        ids = set(old['case_ids'])
+        seeds = [c for c in plan['cases'] if c['id'] in ids]
+        if {c['id'] for c in seeds} != ids:
+            raise ValueError('Previous PBS Q3 package has different seed scope')
+        adaptive = None
+        if old.get('adaptive_kappa') and any(c['method']=='PR_DF' for c in seeds):
+            adaptive = AdaptiveCases(plan, seeds, worker, part/'ADAPTIVE_CASES.json',
+                                     settings['plan']['sha256'], preserve_seed=bool(old.get('legacy')))
+        elif (part/'ADAPTIVE_CASES.json').exists():
+            raise ValueError('Unexpected adaptive checkpoint in previous PBS package')
+        yield ref, part, seeds, adaptive
+
+
+def restore_adaptive(plan, seeds, worker, path, settings, sources):
+    """Repartition only entire families. Retain physical alias representatives."""
+    result = AdaptiveCases(plan, seeds, worker, path, settings['plan']['sha256'],
+                           preserve_seed=bool(settings.get('legacy')))
+    families = set(result.families)
+    changed = False
+    inherited_ids = set()
+    for _, _, _, old in sources:
+        if old is None:
+            continue
+        for wave in old.waves:
+            missing = []
+            for case in wave:
+                if family_key(case) not in families:
+                    continue
+                inherited_ids.add(case['id'])
+                if case['id'] in result.ids:
+                    existing = next(c for c in result.cases if c['id']==case['id'])
+                    if existing != case:
+                        raise ValueError('Conflicting adaptive predecessor case')
+                elif path.is_file():
+                    raise ValueError('Existing adaptive checkpoint omits inherited case')
+                else:
+                    result._add(case)
+                    missing.append(case)
+                if result.aliases.get(case['id']) != old.aliases.get(case['id']):
+                    raise ValueError('Adaptive predecessor physical alias changed')
+            if missing:
+                result.waves.append(missing)
+                changed = True
+    if changed:
+        write(path, dict(fixed_plan_sha256=result.fixed_sha, seed_ids=result.seed_ids, waves=result.waves), compact=True)
+    return result, all(c['id'] in inherited_ids for wave in result.waves for c in wave)
+
+
+def raw_history(part, seeds, adaptive):
+    """Read the authoritative queue and original published receipts, not exports."""
+    cases = adaptive.physical_cases if adaptive else seeds
+    by_id = {c['id']: c for c in cases}
+    seed_by_family = {}
+    for c in seeds:
+        seed_by_family.setdefault(family_key(c), c['id'])
+    queue = part/'distributed/QUEUE.sqlite3'
+    if not queue.is_file():
+        if (part/'jobs').exists():
+            raise ValueError('Previous PBS Q3 jobs have no queue')
+        return
+    with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        retry = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
+            retry = dict(db.execute("SELECT job_id,sum(json_extract(detail,'$.charged')) FROM events "
+                                    "WHERE event='Q3_TECHNICAL_REQUEUED' GROUP BY job_id"))
+        from trottertracks.rpe_q3_recovery import coverage_holds
+        holds = {r['job_id']: r for r in coverage_holds(part, db)} if db.execute(
+            "SELECT 1 FROM jobs WHERE method NOT LIKE 'PREPARATION:%' AND state IN ('UNKNOWN','ACCEPTED') LIMIT 1").fetchone() else {}
+        for method, jid, state, data, sha, attempt, completion in db.execute(
+                "SELECT method,job_id,state,request,request_sha256,attempt_id,completion_sha256 FROM jobs "
+                "WHERE method NOT LIKE 'PREPARATION:%'"):
+            charge = retry.get(jid, 0)
+            if state in ('QUEUED','CANCELLED') and not charge and not attempt:
+                continue
+            request = json.loads(data)
+            cid = request['configuration_id']
+            if (cid not in by_id or by_id[cid]['method'] != method or request['method'] != method
+                    or digest(request) != sha or request['request_id'] != jid or Path(jid).name != jid):
+                raise ValueError('Previous PBS Q3 request outside its exact package')
+            seed_id = cid if cid in {c['id'] for c in seeds} else seed_by_family[family_key(by_id[cid])]
+            folder = part/'jobs'/method/jid
+            if jid in holds:
+                h = holds[jid]
+                yield seed_id, request, None, dict(h, parent_directory=str(folder), technical_recovery=True,
+                    legacy_terminal=True), h['technical_attempt_charge']+h['technical_retry_charges']
+                continue
+            if state != 'ACCEPTED' or not attempt or not completion:
+                raise ValueError('Previous PBS Q3 still has unsettled or non-reusable evidence: '+jid)
+            if read(folder/'REQUEST.json') != request:
+                raise ValueError('Previous PBS Q3 published request differs')
+            stage = part/'distributed/transfers'/jid/attempt
+            for name in ('OUTCOME.json','PROCESS_RETURN.json'):
+                if not (stage/name).is_file() or not (folder/name).is_file() or not (stage/name).samefile(folder/name):
+                    raise ValueError('Previous PBS Q3 accepted transfer is missing: '+jid)
+            if stage.resolve() != stage:
+                raise ValueError('Previous PBS Q3 transfer path differs')
+            files = {p.name:base64.b64encode(p.read_bytes()).decode() for p in stage.iterdir()
+                     if p.is_file() and not p.is_symlink() and p.name!='REQUEST.json'}
+            if digest(files) != completion:
+                from trottertracks.rpe_saved_layout import DIAGNOSTICS
+                for name in DIAGNOSTICS-files.keys():
+                    p = folder/name
+                    if p.is_file() and not p.is_symlink():
+                        files[name] = base64.b64encode(p.read_bytes()).decode()
+                if digest(files) != completion:
+                    raise ValueError('Previous PBS Q3 accepted transfer digest differs')
+            process = read(folder/'PROCESS_RETURN.json')
+            outcome, _ = optimizer.job_outcome(folder)
+            if (process.get('returncode') != 0 or process.get('signal') is not None
+                    or outcome.get('request_id') != jid or outcome.get('status') not in
+                    (optimizer.PASS, optimizer.FAIL, 'INCONCLUSIVE') or outcome.get('MSE_lower') is None
+                    or outcome.get('MSE_upper') is None):
+                raise ValueError('Previous PBS Q3 has a non-reusable outcome: '+jid)
+            # CAS references are transport-only; install the exact original JSON.
+            route = dict(request['route'])
+            if route.get('input_storage') == 'HCHAIN_Q3_CAS_V1':
+                bundle = {}
+                for name, item in route['configurations'][cid].items():
+                    checksum = item['sha256']
+                    payload = (part/'distributed/artifacts'/checksum[:2]/checksum).read_bytes()
+                    if hashlib.sha256(payload).hexdigest() != checksum:
+                        raise ValueError('Previous PBS Q3 CAS input differs')
+                    bundle[name] = dict(sha256=checksum, json=payload.decode('utf-8'))
+                route.pop('input_storage')
+                route['configurations'] = {cid:bundle}
+            exact = dict(request, route=route)
+            if outcome.get('route') != route['kind'] or outcome.get('identity') != request_inputs(exact)[-1]:
+                raise ValueError('Previous PBS Q3 accepted identity differs')
+            record = dict(configuration_id=cid,N_X=request['N_X'],N_Y=request['N_Y'],
+                          status=outcome['status'],MSE_lower=outcome['MSE_lower'],MSE_upper=outcome['MSE_upper'],
+                          source='ACCEPTED_CENTRAL_SUMMARY',job=str(folder),technical_retry_charges=charge)
+            yield seed_id, exact, record, None, 1+charge
+
+
+def recover(plan, sources, rows, routes, expected, existing):
+    """Import exact accepted vectors and preserve previous charged attempts."""
+    installed = {cid: rule for rules in routes.values() for rule in rules for cid in rule['configuration_ids']}
+    def key(r): return r['configuration_id'], tuple(r['N_X']), tuple(r['N_Y'])
+    known = {key(r):r for r in existing}
+    records, holds, spent = [], [], Counter()
+    for ref, part, seeds, adaptive in sources:
+        charges = Counter()
+        for seed_id, request, record, hold, charge in raw_history(part,seeds,adaptive):
+            charges[seed_id] += charge
+            cid, method = request['configuration_id'], request['method']
+            if cid not in rows:
+                continue
+            spent[method] += charge
+            if hold is not None:
+                if key(hold) not in known:
+                    holds.append(hold)
+                continue
+            route = request['route']
+            if (route['binding'] != plan['binding'] or route['scope_owner'] != plan['owner']
+                    or route['target_energy'] != plan['target']
+                    or (plan.get('provider_contract') and route.get('provider_contract') !=
+                        declared_provider_contract(plan['binding'],plan['provider_contract']))):
+                raise ValueError('Previous PBS Q3 route differs from fixed scope')
+            bundle = route['configurations'][cid]
+            if cid in installed:
+                current = installed[cid]['configurations'][cid]
+                if {k:v['sha256'] for k,v in current.items()} != {k:v['sha256'] for k,v in bundle.items()}:
+                    raise ValueError('Previous PBS Q3 prepared inputs conflict')
+            else:
+                registry = json.loads(bundle['registered_prices']['json'])
+                axes = registry['methods'][METHOD_LABELS[method]]['axes']
+                chosen = dict(route, interpreter=sys.executable, configuration_ids=[cid], configurations={cid:bundle})
+                chosen.pop('view',None)
+                locator = record['job']+'/REQUEST.json#signal_packet'
+                rows[cid].update(ready=True,needs=[],prices=[optimizer.frac(a['unit_price_RZ']) for a in axes],
+                                 signal_source=locator,price_axes=axes,price_status='SOURCE_BOUND_HCHAIN_PRICES')
+                expected[cid] = dict(M=rows[cid]['M'],signal_source=locator)
+                routes[method].append(chosen);installed[cid]=chosen
+            ident = key(record)
+            if ident in known:
+                if any(optimizer.frac(known[ident][k]) != optimizer.frac(record[k]) for k in ('MSE_lower','MSE_upper')) or known[ident]['status'] != record['status']:
+                    raise ValueError('Conflicting accepted PBS Q3 result')
+            else:
+                records.append(record);known[ident]=record
+        if 'q3_charges' in ref and dict(charges) != ref['q3_charges']:
+            raise ValueError('Previous PBS Q3 inventory charges differ from the queue')
+    return records, [h for h in holds if key(h) not in known], dict(spent)
+
+
+def charge_inventory(part):
+    """Compact per-seed charges for planning a finite successor budget."""
+    from trottertracks.rpe_hchain_scope import fixed_plan, provider_root
+    from run_rpe_hchain_round import load_provider
+    settings = read(part/'ROUND.json')['hchain']
+    _, plan = fixed_plan(settings)
+    seeds = [c for c in plan['cases'] if c['id'] in set(settings['case_ids'])]
+    adaptive = None
+    if settings.get('adaptive_kappa') and any(c['method']=='PR_DF' for c in seeds):
+        _, worker = load_provider(provider_root(settings), plan.get('provider_contract'))
+        adaptive = AdaptiveCases(plan,seeds,worker,part/'ADAPTIVE_CASES.json',
+                                 settings['plan']['sha256'],preserve_seed=bool(settings.get('legacy')))
+    charges = Counter()
+    for cid, _, _, _, amount in raw_history(part,seeds,adaptive):
+        charges[cid] += amount
+    return dict(charges)

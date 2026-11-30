@@ -688,6 +688,17 @@ def ended_inventory(plan_path, sessions):
                                 "WHERE state IN ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER')"):
                             record['unresolved'].append(dict(job_id=jid, method=method, state=state,
                                 attempt_id=attempt, request_sha256=request_sha))
+                    if plan.get('round',{}).get('hchain') and not record['unresolved']:
+                        # Expose compact accounting, not a raw import or a
+                        # scientific recalculation. The child checks it again.
+                        sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
+                        from rpe_hchain_pbs_history import charge_inventory
+                        accepted_q3 = any(not method.startswith('PREPARATION:') and counts.get('ACCEPTED',0)
+                                          for method,counts in record['counts'].items())
+                        if accepted_q3 and (part/'ROUND.json').is_file():
+                            record['q3_charges'] = charge_inventory(part)
+                        elif not accepted_q3:
+                            record['q3_charges'] = {}
                 elif any((part/name).exists() for name in ('jobs','worker','PROGRESS.jsonl','ROUND_RESULT.json')):
                     raise ValueError('Package has execution evidence but no queue: '+package)
                 else:

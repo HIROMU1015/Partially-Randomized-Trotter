@@ -1251,3 +1251,8 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 - multi-nodeの既存full `RESULTS.json` とdelta exportの双方で未回収の原receiptを `export_pending` に反映する。終了確認・表示用集計の回収だけではraw科学成果の採用を意味しない。特に適応κの追加caseはseed固定IDとは異なるため、旧中央raw importerのseed ID照合をそのまま追加caseへの採用に転用できない。worker内の保存済み原本・適応checkpointを保全し、Q3成果のある後継RUNでは関連結果の正確な引継ぎを別途確認する。
 
 再点検の人工回帰10ファイルは358件、7サブテスト合格。ローカルに固定computation checkoutがない1件は既存skip。gatewayとworkerのパッケージ生成を確認した。今回の修正についてはPBSへ再接続・配備せず、実科学計算を開始していない。
+
+#### PBS後継RUNでの適応κ・Q3原本の引継ぎ
+
+- 全sessionの終了とpackageの最終台帳を照合した後、同じ固定科学PLANの旧packageを `hchain.pbs_q3_predecessors` に指定する（既存の準備結果参照と同じ `session_directory`、`pbs_job`、`package`）。過去の参照も引き継ぐ。有限Q3予算の場合は計算ノードで取得した `q3_charges`（seed ID別の確定・再試行消費）を付ける。新packageの予算はこれを含めて再配分する。
+- 後継packageは計算ノードで元の適応κ checkpointを固定mapperで照合し、担当する完全なfamilyだけを復元する。元の確定Q3要求・結果・終了receipt・受理済みtransfer・CAS入力を照合し、同一の準備packet・shot allocation・MSE判定を採用する。競合する結果や未確定所有を新規計算で上書きしない。原本は元packageの保存領域に保持し、ログインノード上の処理や常設回収を必要としない。

@@ -769,10 +769,19 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     full_plan = plan
     seed_cases = list(cases)
     adaptive = None
+    pbs_history = []
+    inherited_adaptive_only = False
+    if settings.get('pbs_q3_predecessors'):
+        import rpe_hchain_pbs_history as pbs_history_io
+        pbs_history = list(pbs_history_io.predecessors(settings, full_plan, worker))
     if settings.get('adaptive_kappa') is True and 'PR_DF' in spec['methods']:
         from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
-        adaptive = AdaptiveCases(full_plan, seed_cases, worker, run/'ADAPTIVE_CASES.json', settings['plan']['sha256'],
-                                 preserve_seed=bool(settings.get('legacy')))
+        if pbs_history:
+            adaptive, inherited_adaptive_only = pbs_history_io.restore_adaptive(
+                full_plan, seed_cases, worker, run/'ADAPTIVE_CASES.json', settings, pbs_history)
+        else:
+            adaptive = AdaptiveCases(full_plan, seed_cases, worker, run/'ADAPTIVE_CASES.json', settings['plan']['sha256'],
+                                     preserve_seed=bool(settings.get('legacy')))
         cases = adaptive.physical_cases
         rows = {case['id']: candidate(full_plan, case) for case in cases}
     if settings.get('adaptive_price_calibration') is True:
@@ -828,6 +837,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         else:
             extra = [*extra, *(record for record in history["records"] if record["configuration_id"] in selected)]
         spec = dict(spec, max_new_q3_per_method=legacy_io.remaining(spec["max_new_q3_per_method"], history))
+    pbs_holds = []
+    if pbs_history:
+        recovered, pbs_holds, charged = pbs_history_io.recover(
+            full_plan, pbs_history, rows, routes, expected, extra)
+        extra = [*extra, *recovered]
+        spec = dict(spec,max_new_q3_per_method=legacy_io.remaining(spec["max_new_q3_per_method"], {'spent':charged}))
+        inherited.update(pbs_q3_recovered=len(recovered),pbs_q3_held=len(pbs_holds),pbs_q3_spent=charged)
     distributed = spec["executor"]["distributed"]
     if partition is not None:
         distributed = dict(distributed, pbs_offline_plan=partition)
@@ -867,6 +883,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     executor, optimize = make_executor(root, run, routes, expected, problem, spec)
     if legacy is not None:
         executor.prior_q3_holds.extend(row for row in legacy[1]["holds"] if row["configuration_id"] in selected)
+    if pbs_holds:
+        executor.prior_q3_holds.extend(pbs_holds)
+    if inherited:
         write(run / "HCHAIN_INHERITED.json", inherited)
     sigint = signal.signal(signal.SIGINT, lambda *_: None) if (run / "CONTROLLER_CONFIG.json").exists() else None
     result_path = run / ("ROUND_RESULT_CENTRAL.json" if partition is not None else "ROUND_RESULT.json")
@@ -900,7 +919,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     try:
         budgets = distributed["preparation"]["budgets"]
         graph_path = run / "distributed" / "PREPARATION_GRAPH.json"
-        if adaptive is not None and adaptive.waves and not graph_path.is_file():
+        if adaptive is not None and adaptive.waves and not graph_path.is_file() and not inherited_adaptive_only:
             raise ValueError('Saved adaptive cases require the original preparation graph on Resume')
         preparation_plan = seed_plan if adaptive is not None else plan
         if legacy_io.summary_continuation(settings) and not graph_path.exists():
@@ -911,7 +930,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                                           if not rows[case['id']]['ready']])
         if not graph_path.exists() and settings.get("reuse_preparation_leaves") is True:
             from rpe_hchain_preparation_reuse import reuse_prior_leaves
-            reuse_prior_leaves(executor,preparation_plan,settings,budgets,run)
+            reuse_plan = (provider.select_cases(plan,[c for c in plan['cases'] if not rows[c['id']]['ready']])
+                          if pbs_history and adaptive is not None else preparation_plan)
+            reuse_prior_leaves(executor,reuse_plan,settings,budgets,run)
         from trottertracks.rpe_preparation_queue import load_preparation_graph
         graph = (load_preparation_graph(graph_path) if graph_path.exists()
                  else task_graph(executor, preparation_plan, run, worker, settings, budgets)
