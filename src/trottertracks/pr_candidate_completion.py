@@ -1213,7 +1213,7 @@ class Completion:
         if persist:self.save_record(record)
         return record
 
-    def refresh_exploratory_prices(self):
+    def refresh_exploratory_prices(self, *, selected_keys=None, configuration_ids=None):
         if not self.settings.get('exploratory_cost'):
             return
         self.ingest_price_results()
@@ -1221,6 +1221,10 @@ class Completion:
             keys = list(self.state['records'])
             for key_ in keys:
                 record = self.state['records'].get(key_)
+                if record and selected_keys is not None and configuration_ids is not None and (
+                        key_ not in selected_keys and not ({record.get('configuration_id'),
+                            record.get('installed_configuration_id')} & configuration_ids)):
+                    continue
                 if record and record['status'] == 'READY_FOR_SEARCH' and record.get('prices') is None:
                     self._refresh_held_candidate(record,error_field='exploratory_price_reason')
 

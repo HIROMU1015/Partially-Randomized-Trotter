@@ -2386,6 +2386,14 @@ class WidthDriver:
         Completion installs and price updates still have one owner in batch.
         """
         from concurrent.futures import ThreadPoolExecutor
+        if any(self.wide_for(method).get('adaptive_absolute_kappa') is True for method in self.widths):
+            # The plan changes the exact selected-family filter. Prepare once
+            # with that filter instead of reconstructing and discarding the
+            # pre-proposal catalog context on every decision wave.
+            proposals, report = self.plan()
+            problem = self.batch_problem()
+            self._prepared_base_context = (problem, self.context(problem))
+            return proposals, report
         problem=self.batch_problem()
         self._prepared_base_context=None
         # Warm the shared saved catalog on its existing owner before overlap.
@@ -2427,6 +2435,17 @@ class WidthDriver:
             accepted={p.get('completion',{}).get('key')for p in self.state['points']if p['status']in('REGISTERED','EVALUATED')}
             accepted.update(horizon_keys.copy())
             return accepted
+        def refresh_selected_prices():
+            if not exploratory or not hasattr(comp, 'refresh_exploratory_prices'):
+                return
+            if any(self.wide_for(method).get('adaptive_absolute_kappa') is True for method in self.widths):
+                ids = {cid for c in context['candidates'] if c['method'] in self.widths
+                       for cid in (c.get('configuration_id'), c.get('source_configuration_id')) if cid}
+                ids.update(cid for p in self.state['points'] for cid in
+                           (p.get('configuration_id'), p.get('evaluation_configuration_id')) if cid)
+                comp.refresh_exploratory_prices(selected_keys=accepted_keys() - {None}, configuration_ids=ids)
+            else:
+                comp.refresh_exploratory_prices()
         def install_ready(current_routes, snapshot=False):
             accepted=accepted_keys()
             if snapshot and hasattr(comp,'install_snapshot_delta'):
@@ -2449,8 +2468,7 @@ class WidthDriver:
                     p['evaluation_configuration_id']=canonical
                     self.checkpoint_point(p)
             return current_routes
-        if exploratory and hasattr(comp, 'refresh_exploratory_prices'):
-            comp.refresh_exploratory_prices()
+        refresh_selected_prices()
         base=None
         if (prepare_during and search.get('controller_parallel') is True
                 and hasattr(comp,'restore_cycle_installation')):
@@ -2941,8 +2959,7 @@ class WidthDriver:
                         producers=[f for f in (pending,pf_future,df_future,bootstrap) if f is not None and not f.done()]
                         wait(producers,timeout=1,return_when=FIRST_COMPLETED)
                 # No other thread now changes Completion or its registry.
-                if exploratory and hasattr(comp, 'refresh_exploratory_prices'):
-                    comp.refresh_exploratory_prices()
+                refresh_selected_prices()
                 routes=install_ready(routes);executor.routes=routes;executor.expected=context['expected']
                 if pf_future is not None:
                     install_pf()

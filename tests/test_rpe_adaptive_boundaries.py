@@ -145,3 +145,22 @@ def test_memory_waiting_adapter_is_routed_only_to_a_host_that_fits(monkeypatch):
     request['preparation']['inputs'].clear()
     assert resources.fixed_pf_compile_memory_floor(request) is None
     assert fit(executor, 'local0-wsl', dict(request=request), live=True)
+
+
+def test_price_refresh_only_requotes_selected_and_installed_candidates():
+    from trottertracks.pr_candidate_completion import Completion
+    from types import SimpleNamespace
+    from threading import RLock
+    records = {k: dict(key=k, status='READY_FOR_SEARCH', prices=None, configuration_id=k)
+               for k in ('selected-key', 'selected-id', 'alias', 'outside')}
+    records['alias']['installed_configuration_id'] = 'installed'
+    seen=[]
+    comp=SimpleNamespace(settings={'exploratory_cost':True},state={'records':records},
+                         ingest_price_results=lambda:None,lock=RLock(),
+                         _refresh_held_candidate=lambda r, **kw:seen.append(r['key']))
+    Completion.refresh_exploratory_prices(comp,selected_keys={'selected-key'},
+                                          configuration_ids={'selected-id','installed'})
+    assert seen==['selected-key','selected-id','alias']
+    seen.clear()
+    Completion.refresh_exploratory_prices(comp)
+    assert seen==list(records)
