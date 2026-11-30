@@ -406,7 +406,9 @@ def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path):
         return subprocess.check_output(['git','-C',str(repo),*args],stderr=subprocess.PIPE,text=True).strip()
     git('init','-q')
     (repo/'fixture.txt').write_text('artificial Git data\n')
-    git('add','fixture.txt')
+    import random
+    (repo/'fixture.bin').write_bytes(random.Random(0).randbytes(256*1024))
+    git('add','fixture.txt','fixture.bin')
     git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture')
     tip = git('rev-parse','HEAD')
     run = tmp_path/'run'
@@ -433,6 +435,56 @@ def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path):
     assert reconstructed.path(sha).read_bytes()==cache.path(sha).read_bytes()
     with raises(ValueError,match='archived base'):
         restore(request,sha,repository=repo)
+
+    # Exercise the real archive writer, receipt publication, deletion and
+    # successor restoration in isolation. Mock only the fixed scientific
+    # acceptance subprocess; the fixture has no scientific inputs.
+    from compact_rpe_central_archives import compact
+    from trottertracks.rpe_q3_store import JobStore
+
+    request['route'] = {'kind':'preparation'}
+    request['preparation']['stage'] = 'signal'
+    request['preparation']['artificial'] = True
+    request_path.write_text(json.dumps(request))
+    store = JobStore(run/'distributed/QUEUE.sqlite3')
+    assert store.reserve('PREPARATION:signal','job',request,2,True)
+    row, = store.claim('local',1)
+    store.complete('local','job',row['attempt_id'],row['request_sha256'],{})
+    store.adopt('job')
+    (request_path.parent/'OUTCOME.json').write_text(json.dumps(
+        dict(status='PREPARATION_COMPLETE',request_sha256=row['request_sha256'])))
+    (request_path.parent/'PREPARATION_RECEIPT.json').write_text('{"returncode":0,"signal":null}')
+    blocked = cache.put_file(repo/'fixture.txt')
+    pending = {'route':{'kind':'preparation'},'preparation':{'stage':'signal','artificial':True,
+        'input_git_bundles':[{'sha256':blocked,'ref':bundles[0]['ref']}]}}
+    assert store.reserve('PREPARATION:signal','pending',pending,2,True)
+    (run/'LAUNCH.json').write_text('{"invocation_id":"ended"}')
+    (run/'EXIT.json').write_text('{"invocation_id":"ended","returncode":0}')
+    current = tmp_path/'successor'
+    current.mkdir()
+    state = tmp_path/'state'
+    state.mkdir()
+    (state/'REGISTRY.lock').touch()
+    (state/'RUNS.json').write_text(json.dumps({run.name:{'run_directory':str(run)},
+        current.name:{'run_directory':str(current)}}))
+    (state/'CURRENT_TARGET.json').write_text(json.dumps({'run_id':current.name}))
+    original_run = subprocess.run
+    def verify_fixture(command, *args, **kwargs):
+        if '--verify' in command:
+            return SimpleNamespace(stdout=json.dumps({'input_check':'PASS','saved_result_replay':'PASS'}))
+        return original_run(command,*args,**kwargs)
+    with patch('compact_rpe_central_archives.subprocess.run',side_effect=verify_fixture):
+        compacted = compact(state,2,allow_partial=True)
+    assert compacted['status']=='ARCHIVED'
+    assert compacted['net_allocated_bytes']>0
+    assert all(not cache.path(row['sha256']).exists() for row in bundles)
+    assert cache.path(blocked).is_file() and store.row('pending')['state']=='QUEUED'
+    successor = ArtifactCache(current/'distributed/artifacts',prior_roots=[cache.root])
+    for bundle in bundles:
+        sha = bundle['sha256']
+        assert successor.missing([sha])==[]
+        assert hashlib.sha256(successor.path(sha).read_bytes()).hexdigest()==sha
+        assert not cache.path(sha).exists()
 
 
 def test_prior_cache_copies_verified_bytes_across_filesystems(tmp_path):
