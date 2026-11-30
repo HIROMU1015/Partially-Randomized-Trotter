@@ -219,10 +219,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         saved = known.get((cid, vector))
         if saved is not None and (known_prices or exploratory):
             absorb(c, row, saved)
-        elif (cid, vector) in held_keys:
+        elif (cid, vector) in held_keys and not held_keys[cid, vector].get('technical_recovery'):
             row.update(status='TECHNICAL_HOLD', reason='INHERITED_Q3_HOLD')
         group['rows'].append(row)
-        if ready and (cid, vector) not in held_keys:
+        if ready and ((cid, vector) not in held_keys or held_keys[cid, vector].get('technical_recovery')):
             registered[cid, vector] = (c, row)
         return row
 
@@ -264,6 +264,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             menu = allocation_menu(M, policy)
         for vector, aliases in menu.items():
             register_allocation(group, vector, aliases)
+        # A past interrupted allocation may predate the current k grid.
+        # Revisit its exact vector without changing the grid or MSE rule.
+        for (held_cid, vector), hold in held_keys.items():
+            if (held_cid == cid and hold.get('technical_recovery') and vector not in menu
+                    and len(vector) == 2*(M+1) and all(type(n) is int and n >= 1 for n in vector)):
+                register_allocation(group, vector, [dict(kind='TECHNICAL_RECOVERY', job_id=hold['job_id'])])
 
     def best_for(group, grid):
         return min((row for row in group['rows'] if row['status'] == O.PASS and row['cost'] is not None and

@@ -1026,8 +1026,8 @@ class Worker:
                                        automatic_retry=False, resource_released=True, pbs_attempt_exit=proof)
                 return state
         if state['state'] in ('STARTING', 'RUNNING') or (
-                state['state'] == 'UNKNOWN' and not (attempt / PBSAttempt.INTERRUPTED).is_file()
-                and (attempt / 'OUTCOME.json').is_file()
+                state['state'] == 'UNKNOWN' and not state['detail'].get('technical_q3_exit')
+                and not (attempt / PBSAttempt.INTERRUPTED).is_file()
                 and (attempt / 'PROCESS_RETURN.json').is_file()
                 and time.monotonic()>=getattr(self,'_unknown_recheck_after',{}).get(attempt,0)):
             for name in ('SUPERVISOR_STARTED.json', 'SUPERVISOR_LAUNCH.json'):
@@ -1038,6 +1038,11 @@ class Worker:
             # Without a live known supervisor or receipt there is no safe retry.
             if (attempt / 'PROCESS_RETURN.json').exists():
                 try:
+                    if state['state']=='UNKNOWN' and not Preparation.is_preparation(assignment):
+                        from .rpe_q3_recovery import prepare_collection_retry
+                        ended = bool(proof and proof.get('session_ended') is True and not proof.get('operator_stop')) or (
+                            not (attempt/PBSAttempt.OWNER).is_file() and supervisor_session_ended(attempt))
+                        prepare_collection_retry(attempt,ended=ended)
                     observed = validate_completed(read(attempt / 'WORKER_PROFILE.json'), assignment, attempt)
                     state = save_state(attempt, 'COMPLETED_PENDING_TRANSFER', outcome_status=observed['status'], recovered=True)
                     event(self.profile, 'RECOVER_COMPLETED', job_id=assignment['job_id'], attempt_id=assignment['attempt_id'])
@@ -1059,6 +1064,14 @@ class Worker:
                         detail, resource_released=True, automatic_retry=False, pbs_attempt_exit=proof))
                 elif not (attempt / PBSAttempt.OWNER).is_file() and resource_state(attempt, 'UNKNOWN') == 'EXITED':
                     state = save_state(attempt, 'UNKNOWN', **dict(detail, resource_released=True))
+        if state['state'] == 'UNKNOWN' and not state['detail'].get('technical_q3_exit'):
+            from .rpe_q3_recovery import worker_exit
+            ended = bool(proof and proof.get('session_ended') is True) or (
+                not (attempt / PBSAttempt.OWNER).is_file() and supervisor_session_ended(attempt))
+            recovery = worker_exit(attempt, assignment, ended=ended, pbs_proof=proof)
+            if recovery is not None:
+                state = save_state(attempt, 'UNKNOWN', **dict(state['detail'],
+                    technical_q3_exit=recovery, resource_released=True))
         return state
 
     def _prepare_challenge_artifacts(self, challenges):

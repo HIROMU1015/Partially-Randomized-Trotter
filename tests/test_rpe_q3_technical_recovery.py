@@ -1,0 +1,251 @@
+"""Synthetic terminal failure recovery. No scientific provider is executed."""
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+from fractions import Fraction
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
+from trottertracks import rpe_method_optimizer as O, rpe_scaled_shots as S
+from trottertracks.rpe_q3_store import JobStore
+from trottertracks.rpe_q3_recovery import worker_exit, proven_technical_exit, prior_terminal_failure
+from trottertracks.rpe_pbs_attempt_control import exit_evidence
+
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value))
+
+
+def assignment(tmp_path, *, started=True):
+    directory = tmp_path/'jobs'/'FULL_PF'/'job'
+    store = JobStore(tmp_path/'distributed/QUEUE.sqlite3')
+    request = dict(request_id='job', method='FULL_PF', configuration_id='cid', N_X=[5], N_Y=[7],
+                   route=dict(kind='artificial'))
+    assert store.reserve('FULL_PF','job',request,3,True)
+    row, = store.claim('host',1)
+    write(directory/'REQUEST.json',request)
+    write(directory/'LAUNCH.json', {k:row[k] for k in ('host_id','attempt_id')})
+    if started:
+        store.update('host','job',row['attempt_id'],'RUNNING')
+        write(directory/'SCIENTIFIC_STARTING.json',{})
+    return store, row, directory
+
+
+def proof(row, *, started=True, reason='TECHNICAL_MEMORY_ERROR'):
+    return dict({k:row[k] for k in ('job_id','attempt_id','request_sha256')}, reason=reason,
+                session_ended=True, operator_stop=False, scientific_execution_started=started)
+
+
+def age(store):
+    with store._connection(write=True) as db:
+        db.execute('UPDATE jobs SET updated_epoch=?',(time.time()-4000,))
+        db.execute("UPDATE events SET epoch=? WHERE event='Q3_TECHNICAL_REQUEUED'",(time.time()-4000,))
+
+
+def test_unknown_ownership_and_budget_and_backoff(tmp_path):
+    store,row,directory=assignment(tmp_path)
+    original=directory/'LAUNCH.json'
+    saved=original.read_bytes()
+    bad=dict(proof(row),attempt_id='different')
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(automatic_retry=False,resource_released=True,technical_q3_exit=bad))
+    age(store)
+    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(automatic_retry=False,resource_released=True,technical_q3_exit=proof(row)))
+    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)  # cooldown
+    age(store)
+    assert not store.requeue_technical_q3('job',row['attempt_id'],1,directory)  # old attempt already spent
+    assert store.requeue_technical_q3('job',row['attempt_id'],2,directory)
+    assert (directory/'attempt-history'/row['attempt_id']/'LAUNCH.json').read_bytes()==saved
+    assert (directory/'REQUEST.json').is_file() and not original.exists()
+    reopened=JobStore(store.path)
+    assert reopened.counts('FULL_PF')==2 and reopened.counts('FULL_PF',started_only=True)==1
+    assert not reopened.reserve('FULL_PF','other',dict(artificial=True),2,True)
+    new,=reopened.claim('other-host',1)
+    assert new['attempt_id'] != row['attempt_id'] and new['request_sha256']==row['request_sha256']
+    with pytest.raises(ValueError):
+        reopened.update('host','job',row['attempt_id'],'UNKNOWN')
+    reopened.complete_hashed('other-host','job',new['attempt_id'],new['request_sha256'],'0'*64,outcome_status=O.PASS)
+    assert not reopened.technical_q3_candidates()
+    assert reopened.counts('FULL_PF',started_only=True)==2
+
+
+def test_proven_pre_science_exit_preserves_reservation_and_new_attempt(tmp_path):
+    store,row,directory=assignment(tmp_path,started=False)
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(resource_released=True,technical_q3_exit=proof(row,started=False)))
+    age(store)
+    assert store.requeue_technical_q3('job',row['attempt_id'],1,directory)
+    assert store.counts('FULL_PF')==1 and store.technical_retry_charges('FULL_PF')==0
+
+
+def test_worker_recovery_reuses_ended_sessions_and_never_infers_oom(tmp_path):
+    _,row,directory=assignment(tmp_path)
+    receipt=directory/'PROCESS_RETURN.json'
+    write(receipt,dict(returncode=None,signal=9,automatic_retry=False))
+    assert worker_exit(directory,row,ended=True)['reason']=='WORKER_ABNORMAL_SIGNAL_9'  # not OOM proof
+    write(receipt,dict(returncode=1,signal=None,automatic_retry=False))
+    for diagnostic,reason in [('MemoryError: allocation failed','TECHNICAL_MEMORY_ERROR'),
+                              ('OSError: [Errno 28] No space left on device','TECHNICAL_ERRNO_28'),
+                              ('ConnectionResetError: [Errno 104] Connection reset','TECHNICAL_ERRNO_104')]:
+        (directory/'WORKER_EXECUTE.log').write_text(diagnostic+'\n')
+        assert worker_exit(directory,row,ended=False) is None
+        assert worker_exit(directory,row,ended=True)['reason']==reason
+    for name in ('STOP.json','HCHAIN_RESULT.json.gz','RESULT.json','COLLECTED_OUTCOME.json'):
+        marker=directory/name; marker.touch()
+        assert worker_exit(directory,row,ended=True) is None
+        marker.unlink()
+    receipt.unlink()
+    pbs=dict(proof(row),scheduler_allocation_end={'job_state':'F'})
+    assert worker_exit(directory,row,ended=True,pbs_proof=pbs)['reason']=='PBS_PHYSICAL_ALLOCATION_ENDED'
+    assert worker_exit(directory,row,ended=True,pbs_proof=dict(pbs,operator_stop=True)) is None
+    write(directory/'SUPERVISOR_PRELAUNCH_FAILURE.json',dict(reason='ValueError: Existing adapter dry-check failed'))
+    assert worker_exit(directory,row,ended=True,pbs_proof=pbs) is None
+
+
+def test_accepted_unknown_typed_only_and_archived(tmp_path):
+    store,row,directory=assignment(tmp_path)
+    write(directory/'PROCESS_RETURN.json',dict(returncode=2,signal=None,automatic_retry=False))
+    write(directory/'OUTCOME.json',dict(request_id='job',status='UNKNOWN',reason='COUNT_ONLY_SCOPE_EXCEEDED'))
+    store.complete_hashed('host','job',row['attempt_id'],row['request_sha256'],'1'*64,outcome_status='UNKNOWN')
+    age(store)
+    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    write(directory/'OUTCOME.json',dict(request_id='job',status='UNKNOWN',reason='MemoryError: synthetic'))
+    assert store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    assert store.technical_retry_charges('FULL_PF')==1
+    assert (directory/'attempt-history'/row['attempt_id']/'OUTCOME.json').is_file()
+
+
+def test_prior_run_termination_must_still_match(tmp_path):
+    store,row,directory=assignment(tmp_path)
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(resource_released=True,technical_q3_exit=proof(row)))
+    write(tmp_path/'LAUNCH.json',dict(invocation_id='first'))
+    assert prior_terminal_failure(directory) is None
+    write(tmp_path/'EXIT.json',dict(invocation_id='first'))
+    assert prior_terminal_failure(directory)['technical_recovery']
+    write(tmp_path/'LAUNCH.json',dict(invocation_id='resumed'))
+    assert prior_terminal_failure(directory) is None  # predecessor now owns its run again
+
+
+def test_independent_child_recovers_old_pbs_session_without_transport_profile(tmp_path,monkeypatch):
+    _,row,directory=assignment(tmp_path)
+    prior=tmp_path/'allocations'/'old'
+    current=tmp_path/'allocations'/'new'
+    write(prior/'ALLOCATION.json',dict(job_id='1.fixture'))
+    write(prior/'ALLOCATION_END.json',dict(token='old',job_id='1.fixture',job_state='F'))
+    write(directory/'SUPERVISOR_STARTED.json',dict(pid=42))
+    write(directory/'PBS_ATTEMPT_OWNER.json',dict({k:row[k] for k in ('job_id','attempt_id','request_sha256')},
+            supervisor_pid=42,allocation_dir=str(prior),token='old',pbs_job_id='1.fixture',clock_id='old'))
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR',str(current))
+    monkeypatch.setenv('PBS_JOBID','2.fixture')
+    ended=exit_evidence(directory,row,{},lambda _:False)
+    assert ended and ended['scheduler_allocation_end']['job_state']=='F'
+    assert worker_exit(directory,row,ended=True,pbs_proof=ended)['reason']=='PBS_PHYSICAL_ALLOCATION_ENDED'
+
+
+def test_verified_legacy_holds_recover_exact_off_grid_vector(tmp_path):
+    import rpe_hchain_legacy as legacy
+    hold=dict(configuration_id='c',method='PR_PAULI',job_id='old',parent_directory='/old',
+              N_X=[5],N_Y=[7],reason='PBS_WALLTIME_TERMINATION_WITHOUT_Q3_OUTCOME')
+    keep=dict(hold,job_id='other',N_X=[4],N_Y=[4],reason='SCIENTIFIC_STOP')
+    plan=dict(owner='fixture',cases=[dict(id='c')])
+    manifest=dict(schema='RPE_HCHAIN_LEGACY_V1',owner='fixture',plan_sha256='plan',
+                  files={},cases={},jobs=[],records=[],holds=[hold,keep],spent={'PR_PAULI':2})
+    write(tmp_path/'LEGACY.json',manifest)
+    fixed=dict(legacy=dict(directory=str(tmp_path),sha256=hashlib.sha256((tmp_path/'LEGACY.json').read_bytes()).hexdigest()),plan=dict(sha256='plan'))
+    _,verified=legacy.checked(fixed,plan,verify_files=True)
+    assert verified['holds'][0]['technical_recovery'] is True and 'technical_recovery' not in verified['holds'][1]
+    assert verified['spent']=={'PR_PAULI':2}
+    candidate=dict(configuration_id='c',name='c',method='PR_PAULI',key={},M=0,kappa_value='4',
+                   ready=True,needs=[],labels=[],prices=[1,1])
+    calls=[]
+    class Backend:
+        def answer(self,row):
+            calls.append(tuple(row['vector']))
+            return dict(status=O.PASS,MSE_lower=0,MSE_upper=0,calls=1,source='ARTIFICIAL')
+    policy=dict(M=[0],grid=dict(min_k=-2,max_k=-1,divisor=2),compare_paper=False)
+    result=S.run('PR_PAULI',[candidate],{},Backend(),dict(scaled_shots=policy),Fraction(S.EPSILON)**2,None,held=verified['holds'])
+    assert (5,7) in calls and (4,4) not in calls
+    assert any(r['N_X']==[5] and r['N_Y']==[7] and r['status']==O.PASS for r in result['by_configuration'][0]['allocations'])
+
+
+def test_terminal_independent_coverage_distinguishes_owned_from_ended(tmp_path):
+    from trottertracks.rpe_q3_recovery import coverage_holds, unsettled_coverage
+    store,row,directory=assignment(tmp_path)
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(resource_released=True,technical_q3_exit=proof(row)))
+    with store._connection() as db:
+        holds=list(coverage_holds(tmp_path,db))
+    assert len(holds)==1 and holds[0]['N_X']==[5] and holds[0]['N_Y']==[7]
+    coverage=dict(counts={'FULL_PF':{'UNKNOWN':1}},technical_q3_holds=holds,termination=None)
+    assert unsettled_coverage(coverage)
+    coverage['termination']={'reason':'Q3_BUDGET_EXHAUSTED'}
+    assert not unsettled_coverage(coverage)
+    coverage['counts']['FULL_PF']['RUNNING']=1
+    assert unsettled_coverage(coverage)
+    coverage['counts']['FULL_PF']['RUNNING']=0
+    holds[0]['reason']='SCIENTIFIC_STOP'
+    assert unsettled_coverage(coverage)
+
+
+def test_collect_only_retries_after_technical_failure(tmp_path):
+    import os
+    from trottertracks.rpe_q3_recovery import prepare_collection_retry
+    _,row,directory=assignment(tmp_path)
+    write(directory/'PROCESS_RETURN.json',dict(returncode=0,signal=None,automatic_retry=False))
+    write(directory/'WORKER_COLLECT_RETURN.json',dict(returncode=3,signal=None,automatic_retry=False))
+    write(directory/'HCHAIN_RESULT.json',dict(artificial=True))
+    log=directory/'WORKER_COLLECT.log';log.write_text('OSError: [Errno 28] No space left on device\n')
+    marker=directory/'WORKER_COLLECT_RETURN.json'
+    os.utime(marker,(time.time()-60,time.time()-60))
+    assert not prepare_collection_retry(directory,ended=False)
+    assert prepare_collection_retry(directory,ended=True)
+    assert not marker.exists() and (directory/'HCHAIN_RESULT.json').is_file() and (directory/'PROCESS_RETURN.json').is_file()
+    assert len(list((directory/'collection-history').glob('*/WORKER_COLLECT_RETURN.json')))==1
+    assert worker_exit(directory,row,ended=True) is None
+
+
+def test_priority_selector_continues_independent_point_during_recovery():
+    from trottertracks.rpe_priority_search import run_priority
+    candidates=[dict(method='PR_PAULI',family='PR',configuration_id=cid,name=cid,ready=True,
+                     key=dict(L_D=i+1,formula='S2',delta_over_h='1'),prices=[i+1]*26,caps=[4]*13)
+                for i,cid in enumerate(('retry','sibling'))]
+    asked=[]
+    class Backend:
+        def answer(self,row):
+            cid=row['configuration_id'];asked.append(cid)
+            if asked==['retry']:
+                return dict(status='DISPATCH_PENDING',reason='Q3_TECHNICAL_RECOVERY_PENDING',job_id='retry',calls=1)
+            return dict(status=O.PASS,MSE_upper=Fraction(1,2),source='ARTIFICIAL',calls=1)
+    report=run_priority('PR_PAULI',candidates,{},Backend(),
+        dict(seed_rules=[],decrement_steps=[1],large_step_headroom='1/2',max_steps_per_method=2,
+             explore_every=1,kappa_neighbourhood=True),Fraction(1),lambda *args:None,None,
+        recovery_pending=lambda _: 'sibling' not in asked,await_recovery=lambda _: True)
+    assert asked[:3]==['retry','sibling','retry']
+    assert report['new_calls']==3
+
+
+def test_gateway_terminal_harvest_supplies_exact_q3_end_proof(tmp_path):
+    import rpe_pbs_gateway as gateway
+    store,row,directory=assignment(tmp_path)
+    allocation=tmp_path/'allocations'/'token'
+    worker=tmp_path/'work'
+    attempt=worker/row['job_id']/row['attempt_id'];attempt.mkdir(parents=True)
+    write(allocation/'SPEC.json',dict(profile=dict(host_id='host')))
+    write(allocation/'PROFILE.json',dict(work_dir=str(worker)))
+    write(allocation/'ALLOCATION.json',dict(job_id='3.fixture'))
+    write(allocation/'ALLOCATION_END.json',dict(token='token',job_id='3.fixture',job_state='F'))
+    write(attempt/'ASSIGNMENT.json',row)
+    write(attempt/'WORKER_STATE.json',dict(state='RUNNING',detail={}))
+    write(attempt/'SUPERVISOR_STARTED.json',dict(pid=6))
+    write(attempt/'SCIENTIFIC_STARTING.json',{})
+    write(attempt/'PBS_ATTEMPT_OWNER.json',dict({k:row[k] for k in ('job_id','attempt_id','request_sha256')},
+          supervisor_pid=6,allocation_dir=str(allocation),token='token',pbs_job_id='3.fixture'))
+    data=gateway.harvest(allocation,owners=[{k:row[k] for k in ('job_id','attempt_id')}])
+    failure,=data['incomplete']
+    assert failure['state']['detail']['technical_q3_exit']['reason']=='PBS_PHYSICAL_ALLOCATION_ENDED'
+    (attempt/'HCHAIN_RESULT.json.gz').touch()
+    failure,=gateway.harvest(allocation,owners=[{k:row[k] for k in ('job_id','attempt_id')}])['incomplete']
+    assert 'technical_q3_exit' not in failure['state']['detail']

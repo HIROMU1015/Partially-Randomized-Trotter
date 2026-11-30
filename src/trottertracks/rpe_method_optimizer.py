@@ -838,6 +838,7 @@ class Executor:
             return False
 
     def prior_job(self, proposal, *, exclude=()):
+        from .rpe_q3_recovery import released_prior_owner
         name = self.job_dir(proposal).name
         # Prefer an exact saved outcome across all prior directories. Retain
         # unmatched and unfinished ownership when no reusable result exists.
@@ -846,6 +847,8 @@ class Executor:
             for base in self.prior_run_dirs:
                 job = base / 'jobs' / self.method / name
                 if not (job / marker).exists() or (exclude and job.resolve() in exclude):
+                    continue
+                if released_prior_owner(self, job, proposal):
                     continue
                 if marker == 'OUTCOME.json' and self.same_route(job, proposal['configuration_id']):
                     return job
@@ -949,7 +952,8 @@ class Executor:
         declared = {c['configuration_id'] for c in candidates if c.get('configuration_id')}
         known, refused = {}, []
         held_jobs = {(Path(item['parent_directory'])/'jobs'/item['method']/item['job_id']).resolve()
-                     for item in getattr(self,'prior_q3_holds', ())}
+                     for item in getattr(self,'prior_q3_holds', ()) if not item.get('technical_recovery') or
+                     item.get('kind')=='LOCAL_INTERRUPTED_WRITE' or not (Path(item['parent_directory'])/'jobs'/item['method']/item['job_id']/'OUTCOME.json').is_file()}
         for base in self.prior_run_dirs:
             directory=base/'jobs'/self.method
             for job in sorted({p.parent for marker in ('*/OUTCOME.json','*/LAUNCH.json') for p in directory.glob(marker)}):
@@ -1916,6 +1920,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         if not future.cancelled():
                             future.result()
             else:
+                if executor is not None and hasattr(ex,'q3_recovery_pending'):ex.defer_technical_q3=True
                 result = P.run_priority(name, cands, knowledge, answer, search, threshold, context['generate'], budget,
                                         baseline=(problem['methods'][name].get('generation') or {}).get('baseline'),
                                         routes=problem.get('q3_routes'), spent=spent, free=free, science_approved=science_approved,
@@ -1925,7 +1930,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         search_observations=ex.search_observations if standby is not None else None,
                                         search_profile=ex.search_profile_for_proposal if standby is not None else None,
                                         prior_q3_holds=prior_q3_holds,
-                                        retire_priced_out=getattr(ex,'retire_priced_out',None) if executor is not None else None)
+                                        retire_priced_out=getattr(ex,'retire_priced_out',None) if executor is not None else None,
+                                        recovery_pending=getattr(ex,'q3_recovery_pending',None) if executor is not None else None,
+                                        await_recovery=getattr(ex,'await_dispatch',None) if executor is not None else None)
                 prep = (problem['methods'][name].get('generation') or {}).get('preparation')
                 if prep and search.get('prepare_kappa_proposals'):
                     result['input_requests'] = prepare_kappa_requests(root, problem, context, name, prep, result['input_requests'])
@@ -1944,6 +1951,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 out[name][key] = result[key]
         out[name]['budget'] = dict(max_new_q3='UNLIMITED_WITHIN_RANGE' if budget is None else budget, science_approved=science_approved,
                                    spent_before=spent, new_calls=result['new_calls'])
+        if executor is not None and hasattr(getattr(ex,'store',None),'technical_retry_charges') and (retry_charges := ex.store.technical_retry_charges(name)):
+            out[name]['budget'].update(technical_retry_charges=retry_charges, total_charged=ex.store.counts(name,started_only=True))
         out[name]['generation'] = context.get('generation', {}).get(name)
         out[name]['parameter_assessment'] = parameter_assessment(name, cands, context.get('generation', {}).get(name), out[name])
     if executor is not None and close_executor:

@@ -182,7 +182,7 @@ class ConfigState:
 def run_priority(name, candidates, knowledge, backend, search, threshold, generate, max_new, *, baseline=None, routes=None,
                  spent=0, free=None, science_approved=True, prefetch=None, on_missing='STOP', facts=None, log=None,
                  prefetch_state=None, refresh_ready=None, standby=None, search_observations=None, search_profile=None,
-                 prior_q3_holds=(), retire_priced_out=None):
+                 prior_q3_holds=(), retire_priced_out=None, recovery_pending=None, await_recovery=None):
     if name not in ('PR_PAULI', 'PR_DF') and search.get('review_search_order') is True:
         search = dict(search, self_price_floor=False, review_search_order=False, allocation_exchange=None)
     s = settings(search);baseline = baseline or {}
@@ -194,7 +194,8 @@ def run_priority(name, candidates, knowledge, backend, search, threshold, genera
     large = Fraction(search['large_step_headroom']);margin = 1 + s['deferral_fail_margin']
     trace, held, unevaluated = [], [], []
     skipped = {(item['configuration_id'], O.interleave(item['N_X'], item['N_Y']))
-               for item in prior_q3_holds}
+               for item in prior_q3_holds if not item.get('technical_recovery')}
+    technical_pending = {}
     new_calls, pending, stop, since_explore, step = spent, None, None, 0, 0
     prefetch_metrics = dict(decisions=0, maximum_preview=0, chain_proposals=0, latest=None)
     selection_timing = dict(candidate_classification_seconds=0.0, candidate_classification_calls=0,
@@ -272,6 +273,11 @@ def run_priority(name, candidates, knowledge, backend, search, threshold, genera
                 raw.append((tuple(seed['vector']), dict(kind='SAVED_SAME_L_D_INCUMBENT_SEED', from_configuration=seed['configuration_id'],
                                                         from_label=seed.get('label'))))
             raw += transfers(st)
+        for hold in prior_q3_holds:
+            if hold.get('technical_recovery') and hold['configuration_id'] == st.cid:
+                vector = O.interleave(hold['N_X'], hold['N_Y'])
+                if len(vector) == len(caps) and all(type(n) is int and n >= 1 for n in vector):
+                    raw.append((vector, dict(kind='TECHNICAL_RECOVERY', job_id=hold['job_id'])))
         seen, out = set(), []
         for v, origin in raw:
             key = (st.cid, v)
@@ -532,6 +538,11 @@ def run_priority(name, candidates, knowledge, backend, search, threshold, genera
     step_limit=search['max_steps_per_method']
     work_slice=search.get('work_slice_steps')
     while step_limit is None or step<step_limit:
+        if recovery_pending is not None:
+            for key,(proposal,_) in list(technical_pending.items()):
+                if not recovery_pending(proposal):
+                    del technical_pending[key];skipped.discard(key)
+                    if key[0] in states:states[key[0]].dirty=True
         if work_slice is not None and step>=work_slice:
             stop='WORK_SLICE_YIELDED';break
         if refresh_ready is not None:
@@ -560,6 +571,8 @@ def run_priority(name, candidates, knowledge, backend, search, threshold, genera
         elif groups['FINE']:
             choice = groups['FINE'][0]
         elif (groups['SMALL'] or groups['DEFERRED']) and search.get('small_and_deferred') == 'STOP':
+            if technical_pending and await_recovery is not None and await_recovery(tuple(value[1] for value in technical_pending.values())):
+                continue
             if groups['_price_floor_deferred'] and standby is not None:
                 standby(None, [])
             elif groups['_price_floor_deferred'] and prefetch is not None:
@@ -570,7 +583,10 @@ def run_priority(name, candidates, knowledge, backend, search, threshold, genera
         elif groups['DEFERRED']:
             choice = groups['DEFERRED'][0]
         else:
+            if technical_pending and await_recovery is not None and await_recovery(tuple(value[1] for value in technical_pending.values())):
+                continue
             if groups['_price_floor_deferred']:
+
                 if standby is not None:
                     standby(None, [])
                 elif prefetch is not None:
@@ -610,6 +626,12 @@ def run_priority(name, candidates, knowledge, backend, search, threshold, genera
         answer = backend.answer(choice) if backend is not None and (is_free or allow) else None
         selection_timing['backend_answer_seconds'] += time.perf_counter() - answer_started
         selection_timing['backend_answer_calls'] += int(backend is not None and (is_free or allow))
+        if (answer is not None and answer['status']=='DISPATCH_PENDING'
+                and answer.get('reason')=='Q3_TECHNICAL_RECOVERY_PENDING' and recovery_pending is not None):
+            key=(choice['configuration_id'],choice['vector'])
+            technical_pending[key]=(choice,answer);skipped.add(key)
+            states[key[0]].dirty=True;new_calls+=answer.get('calls',0)
+            continue
         if answer is not None and answer['status'] == 'RESELECT_READY' and refresh_ready is not None:
             continue
         if answer is not None and answer['status'] == 'BUDGET_EXHAUSTED':
@@ -692,7 +714,8 @@ def run_priority(name, candidates, knowledge, backend, search, threshold, genera
     return dict(method=name, rule=RULE_V2, stop_reason=stop, trace=trace, held=held, new_calls=new_calls - spent, spent_before=spent,
                 pending_request=pending, incumbent=incumbent, not_ready_in_range=[c['name'] for c in candidates if not c['ready']],
                 by_configuration=by, incumbent_scope='METHOD_PRIORITY', unevaluated=unevaluated,
-                prior_q3_holds=list(prior_q3_holds),
+                prior_q3_holds=[h for h in prior_q3_holds if not h.get('technical_recovery') or
+                    (h['configuration_id'], O.interleave(h['N_X'],h['N_Y'])) not in knowledge],
                 **({'self_price_floor_deferred':groups['_price_floor_deferred']} if use_price_floor else {}),
                 prefetch_policy=prefetch_metrics,
                 selection_timing=selection_timing,

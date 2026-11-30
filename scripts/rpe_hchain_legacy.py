@@ -25,6 +25,7 @@ def verify_summary_predecessors(settings, cases):
     """
     if not summary_continuation(settings): return
     from trottertracks.rpe_pbs_state import read_pbs_state
+    from trottertracks.rpe_q3_recovery import unsettled_coverage
     selected = {case['id'] for case in cases}
     for location in settings['legacy'].get('predecessor_run_dirs', []):
         parent = Path(location).resolve()
@@ -47,8 +48,7 @@ def verify_summary_predecessors(settings, cases):
             # A final harvest may have stopped before scientific completion;
             # only unresolved attempts, rather than unevaluated rows, forbid
             # moving the scope to a new owner.
-            if any(counts.get(state, 0) for counts in coverage['counts'].values()
-                   for state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER')):
+            if unsettled_coverage(coverage):
                 raise ValueError('Previous independent package has unresolved attempts: '+package['id'])
 
 
@@ -180,6 +180,11 @@ def checked(settings, plan, *, verify_files=False, metadata_only=False, receipt_
         if (len(identities) != len(charges) or len(charges) != sum(history["spent"].values())
                 or any(row[0] not in candidate_ids for row in identities)):
             raise ValueError("Legacy H-chain Q3 charge inventory is inconsistent")
+        from trottertracks.rpe_q3_recovery import legacy_retryable
+        # These holds belong to the already reconciled, hash-pinned history
+        # and their previous charges are included above. Do not edit LEGACY.
+        history = dict(history, holds=[dict(row, technical_recovery=True, legacy_terminal=True)
+            if legacy_retryable(row) else row for row in history['holds']])
         if cache_path is not None and updated != cached:
             # One owning package/controller writes this disposable cache.
             # Failure to cache never invalidates otherwise verified evidence.
@@ -303,6 +308,41 @@ def install(plan, legacy, rows, routes, expected):
         routes[method].append(route)
 
 
+def recovered_summary_holds(settings, history, rows):
+    """Carry exact positively ended independent Q3 holds into the new RUN.
+
+    The caller has already verified terminal scheduler ownership and final
+    coverage. Retain the old charge; a new call consumes the new RUN budget.
+    """
+    from collections import Counter
+    holds=list(history['holds']); spent=Counter(history['spent'])
+    seen={(h['parent_directory'],h['method'],h['job_id']) for h in holds}
+    for location in settings['legacy'].get('predecessor_run_dirs', []):
+        parent=Path(location)
+        partition=json.loads((parent/'PBS_PARTITION_STATUS.json').read_bytes())
+        cases={p['id']:set(p['case_ids']) for p in partition['parts']}
+        for package in partition['packages']:
+            coverage=partition['coverage'].get(package['id'],{})
+            allowed=set().union(*(cases[part] for part in package['members']))
+            if not coverage.get('termination') or not allowed.intersection(rows):continue
+            for row in coverage.get('technical_q3_holds', []):
+                cid,method=row['configuration_id'],row['method']
+                if cid not in rows:continue
+                if cid not in allowed or method!=rows[cid]['method']:
+                    raise ValueError('Historical technical Q3 hold outside its package scope')
+                vector=optimizer.interleave(row['N_X'],row['N_Y'])
+                if len(vector)!=2*(rows[cid]['M']+1) or any(type(n) is not int or n<1 for n in vector):
+                    raise ValueError('Historical technical Q3 allocation differs from fixed scope')
+                charges=row.get('technical_retry_charges',0)
+                if type(charges) is not int or charges<0:raise ValueError('Invalid historical retry charge')
+                directory=str(parent/'distributed/pbs/offline-history/jobs'/method/row['job_id'])
+                key=(directory,method,row['job_id'])
+                if key in seen:continue
+                seen.add(key);spent[method]+=1+charges
+                holds.append(dict(row,parent_directory=directory,technical_recovery=True,legacy_terminal=True))
+    return dict(history,holds=holds,spent=dict(spent))
+
+
 def recovered_summary_records(settings, plan, history, rows, routes, expected):
     """Continue from additional results already imported by older packages.
 
@@ -314,7 +354,8 @@ def recovered_summary_records(settings, plan, history, rows, routes, expected):
     from rpe_hchain_q3 import declared_provider_contract
     from trottertracks.rpe_pbs_state import read_pbs_state
     def key(r):return r['configuration_id'],tuple(r['N_X']),tuple(r['N_Y'])
-    seen={key(r) for r in (*history['records'],*history['holds'])}
+    # A previously charged hold must not hide a later validated result.
+    seen={key(r) for r in history['records']}
     installed={cid:rule for method_rules in routes.values() for rule in method_rules
                for cid in rule.get('configuration_ids',[])}
     records=[];charges=Counter();rejected=0
@@ -345,7 +386,10 @@ def recovered_summary_records(settings, plan, history, rows, routes, expected):
                         or result.get('request_id')!=folder.name or result.get('route')!=route['kind']
                         or result['MSE_lower'] is None or result['MSE_upper'] is None
                         or result.get('identity')!=request_inputs(request)[-1]):raise ValueError('Imported result is not an accepted exact evaluation')
-                seen.add(ident);charges[method]+=1
+                retry_charges=receipt.get('technical_retry_charges',0)
+                if type(retry_charges) is not int or retry_charges<0:
+                    raise ValueError('Invalid historical Q3 retry charge')
+                seen.add(ident);charges[method]+=1+retry_charges
                 bundle=route['configurations'][cid]
                 if cid in installed:
                     current=installed[cid]['configurations'][cid]
@@ -365,7 +409,8 @@ def recovered_summary_records(settings, plan, history, rows, routes, expected):
                     routes[method].append(selected);installed[cid]=selected
                 records.append(dict(configuration_id=cid,N_X=request['N_X'],N_Y=request['N_Y'],status=result['status'],
                                     MSE_lower=result['MSE_lower'],MSE_upper=result['MSE_upper'],
-                                    source='ACCEPTED_CENTRAL_SUMMARY',job=str(folder)))
+                                    source='ACCEPTED_CENTRAL_SUMMARY',job=str(folder),
+                                    **({'technical_retry_charges':retry_charges} if retry_charges else {})))
             except (OSError,ValueError,KeyError,TypeError):rejected+=1
     return records,dict(charges),rejected
 

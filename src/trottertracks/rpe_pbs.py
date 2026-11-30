@@ -1103,10 +1103,10 @@ def managed_run_handoff(run, settings, prior_runs):
         if (profile.get('pbs') or {}).get('independent_root'):
             coverage = read(parent/'PBS_PARTITION_STATUS.json')
             packages = coverage['coverage']
+            from .rpe_q3_recovery import unsettled_coverage
             if (not record.get('harvested') or any(
                     unit['id'] not in packages or not isinstance(packages[unit['id']].get('counts'), dict)
-                    or any(counts.get(state, 0) for counts in packages[unit['id']]['counts'].values()
-                           for state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER'))
+                    or unsettled_coverage(packages[unit['id']])
                     for unit in coverage['packages'])):
                 raise ValueError('PBS independent package ownership is unresolved: '+host)
         result[host] = dict(namespace=old_root.name, session=token,
@@ -2156,7 +2156,12 @@ class PbsManager:
                     for name in ('REQUEST.json','PROCESS_RETURN.json','ORIGIN.json','OUTCOME.json','Q3_EXECUTION_RESOURCES.json'):
                         if (staging/name).is_file():
                             (staging/name).replace(target/name)
-                    atomic(target/'IMPORTED.json',dict(part=item['part'],token=token))
+                    retry_charges=item.get('technical_retry_charges',0)
+                    if type(retry_charges) is not int or retry_charges<0 or (preparation and retry_charges):
+                        raise ValueError('Invalid imported Q3 retry charge')
+                    imported=dict(part=item['part'],token=token)
+                    if retry_charges:imported['technical_retry_charges']=retry_charges
+                    atomic(target/'IMPORTED.json',imported)
                     learner=getattr(self.executor,'q3_memory_learner',None)
                     if learner is not None and not preparation:
                         from .rpe_q3_memory import imported_observation
@@ -2789,9 +2794,10 @@ class PbsManager:
         with self.executor.store._connection() as db:
             owned = [dict(row) for row in db.execute(
                 "SELECT job_id, host_id, attempt_id, method, assigned_epoch, state, "
-                "(state='UNKNOWN' AND completion_sha256 IS NULL AND started_epoch IS NULL "
-                "AND json_extract(detail,'$.reason')='ValueError: Existing adapter dry-check failed' "
-                "AND json_type(detail,'$.prelaunch_rejection') IS NULL) AS needs_prelaunch_proof "
+                "(state='UNKNOWN' AND completion_sha256 IS NULL "
+                "AND ((json_extract(detail,'$.reason')='ValueError: Existing adapter dry-check failed' "
+                "AND json_type(detail,'$.prelaunch_rejection') IS NULL) OR "
+                "(method NOT LIKE 'PREPARATION:%' AND json_type(detail,'$.technical_q3_exit') IS NULL))) AS needs_prelaunch_proof "
                 "FROM jobs WHERE host_id IS NOT NULL "
                 "AND attempt_id IS NOT NULL AND state NOT IN ('QUEUED','CANCELLED','ACCEPTED')")]
         revision = self.settings.get('gateway_sha256')

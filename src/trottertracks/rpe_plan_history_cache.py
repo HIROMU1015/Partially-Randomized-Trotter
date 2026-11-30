@@ -625,7 +625,8 @@ class HistoryCache:
         def unavailable_reason(cid):
             return 'CONFIGURATION_PREPARATION_PENDING' if cid in declared else 'CONFIGURATION_NOT_IN_THIS_ROUND'
         held = {(Path(row['parent_directory'])/'jobs'/row['method']/row['job_id']).resolve()
-                for row in getattr(executor, 'prior_q3_holds', ())}
+                for row in getattr(executor, 'prior_q3_holds', ()) if not row.get('technical_recovery') or
+                    row.get('kind')=='LOCAL_INTERRUPTED_WRITE' or not (Path(row['parent_directory'])/'jobs'/row['method']/row['job_id']/'OUTCOME.json').is_file()}
         record_reuse = None if details else getattr(executor, 'record_prior_result_reuse', None)
         stopped = None if details else getattr(executor, '_user_stop_requested', None)
         request_configurations = executor.prior_request_configurations

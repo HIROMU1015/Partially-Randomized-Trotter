@@ -2,8 +2,8 @@
 from copy import deepcopy
 import json
 from pathlib import Path
-import re
 from .rpe_q3_coordinator import digest
+from .rpe_q3_recovery import technical_exception_reason
 from .rpe_preparation_artifacts import input_manifest,artifact_path
 
 
@@ -88,12 +88,8 @@ def ended_technical_preparation(executor, job_id):
         # Use the terminal exception, never infer OOM from SIGKILL or a
         # nonzero exit code. Numerical/implementation gates keep their STOP.
         summary = outcome.get('failure_summary', '')
-        errno_match = re.match(r'^(?:OSError|BlockingIOError|TimeoutError): \[Errno (11|12|28|110|122)\]', summary)
-        if errno_match:
-            reason = 'TECHNICAL_ERRNO_'+errno_match[1]
-        elif re.fullmatch(r'(?:MemoryError|numpy(?:\.[\w]+)*\._ArrayMemoryError)(?::.*)?', summary):
-            reason = 'TECHNICAL_MEMORY_ERROR'
-        else:
+        reason = technical_exception_reason(summary, preparation=True)
+        if reason is None:
             return None
         return dict(row=row, reason=reason, artifacts=artifacts)
     except (OSError, KeyError, TypeError, ValueError, AttributeError):

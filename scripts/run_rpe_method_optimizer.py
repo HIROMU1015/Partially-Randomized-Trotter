@@ -222,7 +222,15 @@ def make_executor(root, run, routes, expected, problem, spec):
         def optimize(*args,**kwargs):return C.optimize(*args,close_executor=False,**kwargs)
     else:
         executor=O.Executor(root,run,routes,expected,problem,**common);optimize=O.optimize
-    executor.prior_q3_holds = prior_q3_holds
+    executor.prior_q3_holds = list(prior_q3_holds)
+    if scheduler == 'concurrent' and options.get('distributed') is not None:
+        from trottertracks.rpe_q3_recovery import discover_prior_holds
+        known = {(h['method'], h['configuration_id'], tuple(h['N_X']), tuple(h['N_Y'])) for h in executor.prior_q3_holds}
+        for hold in discover_prior_holds(common['prior_run_dirs'], problem):
+            key = (hold['method'], hold['configuration_id'], tuple(hold['N_X']), tuple(hold['N_Y']))
+            if key not in known and hold['method'] in spec['methods']:
+                executor.prior_q3_holds.append(hold)
+                known.add(key)
     if common['prior_run_dirs'] and options.get('prior_history_cache', True):
         from trottertracks.rpe_plan_history_cache import optimizer_history_directory
         executor.optimizer_history_directory = optimizer_history_directory(run,executor)

@@ -74,6 +74,7 @@ def preflight_context(problem, spec, *, run=None):
     if legacy is not None:
         legacy_io.install(plan, legacy, rows, routes, expected)
         if legacy_io.summary_continuation(spec['hchain']):
+            legacy=legacy[0],legacy_io.recovered_summary_holds(spec['hchain'],legacy[1],rows)
             records,charges,rejected=legacy_io.recovered_summary_records(spec['hchain'],plan,legacy[1],rows,routes,expected)
             history=legacy[1];spent=dict(Counter(history['spent'])+Counter(charges))
             legacy=legacy[0],dict(history,records=[*history['records'],*records],spent=spent,
@@ -801,6 +802,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         legacy_io.restore_receipts(run, legacy, plan=seed_plan if "case_ids" in settings else None,
                                    available_only=legacy_io.summary_continuation(settings))
         legacy_io.install(plan, legacy, rows, routes, expected)
+        if legacy_io.summary_continuation(settings):
+            legacy=legacy[0],legacy_io.recovered_summary_holds(settings,legacy[1],rows)
         history = legacy[1]
         inherited = dict(source_job=history["source_job"], spent=history["spent"],
                          recovered=len(history["records"]), held=len(history["holds"]))

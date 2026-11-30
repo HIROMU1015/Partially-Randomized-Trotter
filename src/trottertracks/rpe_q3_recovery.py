@@ -1,0 +1,346 @@
+"""Operational Q3 retry classification. No scientific STOP is a retry reason."""
+import json
+import re
+from pathlib import Path
+
+IDENTITY = ('job_id', 'attempt_id', 'request_sha256')
+LEGACY_REASONS = frozenset(('PBS_WALLTIME_TERMINATION_WITHOUT_Q3_OUTCOME',
+                            'USER_INTERRUPTED_AT_RUN_SWITCH'))
+
+
+def technical_exception_reason(summary, *, preparation=False):
+    """The same narrowly typed terminal exception policy as preparation."""
+    if not isinstance(summary, str):
+        return None
+    match = re.match(r'^(?:OSError|BlockingIOError|TimeoutError|ConnectionError|ConnectionResetError|ConnectionAbortedError|ConnectionRefusedError|BrokenPipeError): \[Errno (5|11|12|28|32|103|104|110|111|122)\]', summary)
+    if match and (not preparation or match[1] in ('11','12','28','110','122')):
+        return 'TECHNICAL_ERRNO_' + match[1]
+    if not preparation and summary == 'TimeoutError: timed out':
+        return 'TECHNICAL_ERRNO_110'
+    if re.fullmatch(r'(?:MemoryError|numpy(?:\.[\w]+)*\._ArrayMemoryError)(?::.*)?', summary):
+        return 'TECHNICAL_MEMORY_ERROR'
+    return None
+
+
+def read(path):
+    try:
+        return json.loads(Path(path).read_bytes())
+    except (OSError, ValueError):
+        return None
+
+
+def terminal_log_reason(path):
+    try:
+        with Path(path).open('rb') as stream:
+            stream.seek(0, 2)
+            stream.seek(max(0, stream.tell()-8192))
+            lines = stream.read().decode(errors='replace').splitlines()
+        return technical_exception_reason(next((line.strip() for line in reversed(lines) if line.strip()), ''))
+    except OSError:
+        return None
+
+
+def potential_scientific_evidence(directory):
+    """Never discard a result or STOP awaiting collection/validation."""
+    import os
+    directory = Path(directory)
+    for _, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d not in ('_dry_check', 'attempt-history')]
+        if any(name == 'STOP' or name.endswith('STOP.json') or name in (
+                'RESULT.json', 'ARTIFICIAL_RESULT.json', 'HCHAIN_RESULT.json', 'HCHAIN_RESULT.json.gz',
+                'COLLECTED_OUTCOME.json', 'PBS_ATTEMPT_STOP_REQUEST.json', 'PBS_ATTEMPT_INTERRUPTED.json') for name in files):
+            return True
+    return False
+
+
+def interrupted_signal(receipt):
+    # A drained process killed by a signal did not achieve a scientific
+    # verdict. Do not mislabel an abrupt SIGKILL as demonstrated OOM.
+    if receipt and receipt.get('returncode') is None and receipt.get('signal') in (2,9,15):
+        return 'WORKER_ABNORMAL_SIGNAL_'+str(receipt['signal'])
+    return None
+
+
+def terminal_unknown(directory, job_id):
+    """An already transferred typed operational failure, not a numerical answer."""
+    directory = Path(directory)
+    outcome = read(directory/'OUTCOME.json')
+    receipt = read(directory/'PROCESS_RETURN.json')
+    if (not isinstance(outcome, dict) or not isinstance(receipt, dict)
+            or outcome.get('request_id') != job_id or outcome.get('status') != 'UNKNOWN'
+            or outcome.get('MSE_lower') is not None or outcome.get('MSE_upper') is not None
+            or receipt.get('automatic_retry') is not False
+            or not (type(receipt.get('returncode')) is int or type(receipt.get('signal')) is int)
+            or potential_scientific_evidence(directory)):
+        return None
+    reason = technical_exception_reason(outcome.get('reason'))
+    if reason is None and outcome.get('reason') == 'NO_WORKER_ARTIFACT_TO_COLLECT':
+        reason = terminal_log_reason(directory/'WORKER_EXECUTE.log') or interrupted_signal(receipt)
+    return reason
+
+
+def worker_exit(directory, assignment, *, ended, pbs_proof=None):
+    """Only a drained exact session and no uncollected scientific result."""
+    directory = Path(directory)
+    if (not ended or assignment.get('request', {}).get('route', {}).get('kind') == 'preparation'
+            or potential_scientific_evidence(directory)
+            or (directory/'PBS_ATTEMPT_STOP_REQUEST.json').exists()
+            or (pbs_proof and (pbs_proof.get('operator_stop') is not False or pbs_proof.get('session_ended') is not True
+                or any(pbs_proof.get(k)!=assignment.get(k) for k in IDENTITY)))):
+        return None
+    # A failed scientific dry-check is not an abnormal worker disappearance.
+    prelaunch = read(directory/'SUPERVISOR_PRELAUNCH_FAILURE.json') or {}
+    dry = read(directory/'WORKER_DRY-CHECK_RETURN.json') or {}
+    state = read(directory/'WORKER_STATE.json') or {}
+    diagnostic = (state.get('detail') or {}).get('reason', '')
+    typed_diagnostic = technical_exception_reason(prelaunch.get('reason') or diagnostic)
+    if (prelaunch or (dry and (dry.get('returncode') != 0 or dry.get('signal') is not None))) and not typed_diagnostic:
+        return None
+    if isinstance(diagnostic,str) and re.match(r'^(?:ValueError|AssertionError|RuntimeError|TypeError|KeyError):', diagnostic):
+        # The missing validated output is expected after an actual adapter crash;
+        # its terminal exception (if any) is checked below instead.
+        if diagnostic not in ('ValueError: Collection did not finish with a validated outcome',
+                              'ValueError: No validated OUTCOME after collection'):
+            return None
+    outcome = read(directory/'OUTCOME.json')
+    receipt = read(directory/'PROCESS_RETURN.json')
+    reason = terminal_unknown(directory, assignment['job_id']) if outcome else None
+    if outcome and reason is None:
+        return None  # first collect or reconcile every other outcome
+    if not outcome and (directory/'OUTCOME.json').exists():
+        return None  # interrupted result write may still be recoverable
+    if not outcome and receipt:
+        if receipt.get('returncode') == 0 and receipt.get('signal') is None:
+            return None
+        reason = terminal_log_reason(directory/'WORKER_EXECUTE.log')
+    if reason is None and pbs_proof and all(pbs_proof.get(k) == assignment.get(k) for k in IDENTITY):
+        if pbs_proof.get('scheduler_allocation_end'):
+            reason = 'PBS_PHYSICAL_ALLOCATION_ENDED'
+        elif pbs_proof.get('keeper_session_end'):
+            reason = 'PBS_KEEPER_SESSION_ENDED'
+    if reason is None and not outcome:
+        reason = interrupted_signal(receipt)
+    if reason is None and not receipt and not (directory/'PROCESS_RETURN.json').exists():
+        reason = typed_diagnostic or 'WORKER_SESSION_ENDED_WITHOUT_RECEIPT'
+    if reason is None:
+        return None  # a generic nonzero exit is not evidence of a technical cause
+    return dict({k: assignment[k] for k in IDENTITY}, reason=reason, session_ended=True,
+                scientific_execution_started=(directory/'SCIENTIFIC_STARTING.json').exists(),
+                operator_stop=False)
+
+
+def retry_reason(reason):
+    return isinstance(reason,str) and (reason in ('TECHNICAL_MEMORY_ERROR', 'PBS_PHYSICAL_ALLOCATION_ENDED',
+                                 'PBS_KEEPER_SESSION_ENDED', 'WORKER_SESSION_ENDED_WITHOUT_RECEIPT')
+                or re.fullmatch(r'(?:TECHNICAL_ERRNO_(5|11|12|28|32|103|104|110|111|122)|WORKER_ABNORMAL_SIGNAL_(2|9|15))', reason) is not None)
+
+
+def proven_technical_exit(row):
+    proof = (row.get('detail') or {}).get('technical_q3_exit') or {}
+    reason = proof.get('reason', '')
+    return bool(row.get('state') in ('UNKNOWN', 'ACCEPTED') and row.get('attempt_id') and row.get('host_id')
+                and (row['state'] == 'ACCEPTED' or row['detail'].get('resource_released') is True)
+                and not row['method'].startswith('PREPARATION:')
+                and all(proof.get(k) == row.get(k) for k in IDENTITY)
+                and proof.get('session_ended') is True and proof.get('operator_stop') is False
+                and retry_reason(reason))
+
+
+def legacy_retryable(hold):
+    # Only called on a verified, reconciled legacy handoff (never raw user text).
+    return hold.get('reason') in LEGACY_REASONS or technical_exception_reason(hold.get('reason')) is not None
+
+
+def prior_terminal_failure(job):
+    """Validate an exact ended predecessor against its durable queue, read-only."""
+    import sqlite3
+    from contextlib import closing
+    from .rpe_q3_store import digest
+
+    job = Path(job)
+    parent = job.parents[2]
+    try:
+        launch, end = read(parent/'LAUNCH.json'), read(parent/'EXIT.json')
+        if not launch or not end or not launch.get('invocation_id') or launch['invocation_id'] != end.get('invocation_id'):
+            return None
+        owner, request = read(job/'LAUNCH.json'), read(job/'REQUEST.json')
+        if not owner or not request or potential_scientific_evidence(job):
+            return None
+        with closing(sqlite3.connect((parent/'distributed/QUEUE.sqlite3').resolve().as_uri()+'?mode=ro', uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            raw = db.execute('SELECT job_id,method,state,host_id,attempt_id,request_sha256,detail,completion_sha256 FROM jobs WHERE job_id=?', (job.name,)).fetchone()
+        if not raw:
+            return None
+        row = dict(raw)
+        row['detail'] = json.loads(row['detail'])
+        if ((row['method'], row['host_id'], row['attempt_id'], row['request_sha256']) !=
+                (job.parent.name, owner.get('host_id'), owner.get('attempt_id'), digest(request))
+                or (request.get('method'), request.get('request_id')) != (row['method'],job.name)):
+            return None
+        if row['state'] == 'ACCEPTED' and row['completion_sha256']:
+            reason = terminal_unknown(job, job.name)
+        elif row['state'] == 'UNKNOWN' and not (job/'OUTCOME.json').exists() and not (job/'PROCESS_RETURN.json').exists() and proven_technical_exit(row):
+            stage=parent/'distributed'/'transfers'/job.name/row['attempt_id']
+            if potential_scientific_evidence(stage) or any((stage/name).exists() for name in ('OUTCOME.json','PROCESS_RETURN.json')):
+                return None
+            reason = row['detail']['technical_q3_exit']['reason']
+        else:
+            reason = None
+        if reason:
+            return dict(method=row['method'], job_id=job.name, parent_directory=str(parent),
+                        configuration_id=request['configuration_id'], N_X=request['N_X'], N_Y=request['N_Y'],
+                        reason=reason, technical_recovery=True)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        return None
+    return None
+
+
+def released_prior_owner(executor, job, proposal):
+    """An explicit verified hold releases only its named predecessor."""
+    job = Path(job)
+    from . import rpe_method_optimizer as O
+    for hold in getattr(executor, 'prior_q3_holds', ()):
+        if not hold.get('technical_recovery') or hold['method'] != executor.method or hold['job_id'] != job.name:
+            continue
+        parent = Path(hold['parent_directory'])
+        old = parent if parent.name == job.name and parent.parent.name == executor.method else parent/'jobs'/executor.method/job.name
+        if (old.resolve() != job.resolve() or hold['configuration_id'] != proposal['configuration_id']
+                or O.interleave(hold['N_X'],hold['N_Y']) != tuple(proposal['vector'])):
+            continue
+        outcome=job/'OUTCOME.json'
+        empty_old_write=(hold.get('legacy_terminal') and hold.get('kind')=='LOCAL_INTERRUPTED_WRITE'
+                         and outcome.is_file() and outcome.stat().st_size==0)
+        if potential_scientific_evidence(job) or (outcome.exists() and not empty_old_write and not terminal_unknown(job, job.name)):
+            return False
+        request = read(job/'REQUEST.json')
+        if not request or request.get('configuration_id') != proposal['configuration_id'] or O.interleave(request['N_X'],request['N_Y']) != tuple(proposal['vector']):
+            return False
+        # The legacy manifest already proves its predecessor's termination.
+        # For live-ledger history recheck the exact old invocation at dispatch.
+        return bool(hold.get('legacy_terminal') or prior_terminal_failure(job))
+    return False
+
+
+def discover_prior_holds(parents, problem):
+    """Find positively terminated technical rows without scanning raw Q3 trees."""
+    import sqlite3
+    from contextlib import closing
+    for parent in map(Path, parents):
+        previous = read(parent/'PROBLEM.json')
+        if not previous or any(previous.get(key) != problem.get(key) for key in ('problem','rpe','target','accuracy')):
+            continue
+        queue = parent/'distributed/QUEUE.sqlite3'
+        if not queue.is_file():
+            continue
+        try:
+            with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+                rows = db.execute("""SELECT method,job_id FROM jobs WHERE method NOT LIKE 'PREPARATION:%'
+                    AND (state='UNKNOWN' AND json_type(detail,'$.technical_q3_exit')='object'
+                      OR state='ACCEPTED' AND json_extract(detail,'$.outcome_status')='UNKNOWN')""").fetchall()
+        except sqlite3.Error:
+            continue
+        for method, job_id in rows:
+            hold = prior_terminal_failure(parent/'jobs'/method/job_id)
+            if hold:
+                yield hold
+
+
+def archive_attempt(directory, archive):
+    import filecmp
+    import os
+    archive.mkdir(parents=True, exist_ok=True)
+    def move(source, target):
+        if source.is_symlink() or target.is_symlink():
+            raise ValueError('Unexpected symlink in attempt archive: '+str(source))
+        if not target.exists():
+            os.replace(source,target)
+        elif source.is_dir() and target.is_dir():
+            for child in source.iterdir():
+                move(child,target/child.name)
+            source.rmdir()
+        elif source.is_file() and target.is_file() and (source.samefile(target) or filecmp.cmp(source,target,shallow=False)):
+            source.unlink()  # same bytes already safely archived
+        else:
+            raise ValueError('Conflicting previous attempt archive: '+str(target))
+    for path in directory.iterdir():
+        if path.name not in ('REQUEST.json','attempt-history'):
+            move(path,archive/path.name)
+
+
+def coverage_holds(directory, db):
+    """Compact existing terminal Q3 ownership for a finished independent block."""
+    from .rpe_q3_store import digest
+    rows = db.execute("""SELECT job_id,method,state,host_id,attempt_id,request_sha256,detail,completion_sha256,request
+        FROM jobs WHERE method NOT LIKE 'PREPARATION:%' AND (state='UNKNOWN' AND json_type(detail,'$.technical_q3_exit')='object'
+             OR state='ACCEPTED' AND json_extract(detail,'$.outcome_status')='UNKNOWN')""")
+    for raw in rows:
+        row = dict(zip(('job_id','method','state','host_id','attempt_id','request_sha256','detail','completion_sha256','request'),raw))
+        row['detail'], request = json.loads(row['detail']), json.loads(row['request'])
+        job = directory/'jobs'/row['method']/row['job_id']
+        if digest(request) != row['request_sha256'] or potential_scientific_evidence(job):
+            continue
+        if row['state']=='ACCEPTED' and row['completion_sha256']:
+            reason = terminal_unknown(job,row['job_id'])
+        elif proven_technical_exit(row) and not any((job/name).exists() for name in ('OUTCOME.json','PROCESS_RETURN.json')):
+            transfer=directory/'distributed'/'transfers'/row['job_id']/row['attempt_id']
+            if any((transfer/name).exists() for name in ('OUTCOME.json','PROCESS_RETURN.json')):
+                continue
+            reason = row['detail']['technical_q3_exit']['reason']
+        else:
+            continue
+        if reason:
+            charges = db.execute("SELECT COALESCE(sum(json_extract(detail,'$.charged')),0) FROM events WHERE job_id=? AND event='Q3_TECHNICAL_REQUEUED'",(row['job_id'],)).fetchone()[0]
+            yield dict({k:row[k] for k in ('job_id','method','state','attempt_id','request_sha256')},
+                configuration_id=request['configuration_id'], N_X=request['N_X'], N_Y=request['N_Y'],
+                reason=reason, technical_retry_charges=charges)
+
+
+def unsettled_coverage(coverage):
+    """Only positive terminal inventory may subtract from UNKNOWN ownership."""
+    from collections import Counter
+    counts = coverage.get('counts')
+    if not isinstance(counts,dict):
+        return True
+    terminal = Counter()
+    seen = set()
+    if coverage.get('termination'):
+        for row in coverage.get('technical_q3_holds', []):
+            key=(row.get('method'),row.get('job_id'))
+            if (key in seen or not row.get('attempt_id') or not row.get('request_sha256')
+                    or row.get('state') not in ('UNKNOWN','ACCEPTED') or key[0] not in counts
+                    or key[0].startswith('PREPARATION:') or not retry_reason(row.get('reason'))
+                    or re.fullmatch(r'[0-9a-f]{64}',str(row.get('request_sha256'))) is None):
+                return True
+            seen.add(key)
+            terminal[key[0],row['state']]+=1
+        if any(value>counts[method].get(state,0) for (method,state),value in terminal.items()):
+            return True
+    return any(total.get(state,0)-terminal[method,state]>0 for method,total in counts.items()
+               for state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER'))
+
+
+def prepare_collection_retry(directory, *, ended):
+    """Release only a failed collect receipt; never relaunch the scientific body."""
+    import os
+    import time
+    directory=Path(directory)
+    receipt=read(directory/'PROCESS_RETURN.json')
+    collect=read(directory/'WORKER_COLLECT_RETURN.json')
+    if (not ended or not receipt or receipt.get('returncode')!=0 or receipt.get('signal') is not None
+            or not collect or (collect.get('returncode') in (0,2) and collect.get('signal') is None)
+            or (directory/'PBS_ATTEMPT_STOP_REQUEST.json').exists() or (directory/'PBS_ATTEMPT_INTERRUPTED.json').exists()
+            or not (terminal_log_reason(directory/'WORKER_COLLECT.log') or interrupted_signal(collect))):
+        return False
+    history=directory/'collection-history'
+    retries=list(history.iterdir()) if history.is_dir() else []
+    marker=directory/'WORKER_COLLECT_RETURN.json'
+    if time.time()-marker.stat().st_mtime < min(1800,30*2**min(len(retries),6)):
+        return False
+    previous=history/str(marker.stat().st_mtime_ns)
+    previous.mkdir(parents=True,exist_ok=True)
+    # Keep the old diagnostics. The ordinary collect path then recomputes
+    # only the validation/publication of existing scientific artifacts.
+    log=directory/'WORKER_COLLECT.log'
+    if log.exists():os.replace(log,previous/log.name)
+    os.replace(marker,previous/marker.name)
+    return True

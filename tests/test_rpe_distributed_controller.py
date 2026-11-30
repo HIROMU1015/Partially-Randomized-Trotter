@@ -56,6 +56,34 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(assignment['job_id'],job)
         self.assertEqual(resumed.store.counts('PR_PAULI'),1)
 
+    def test_technical_q3_recovery_dispatches_fresh_attempt_without_blocking_sibling(self):
+        ex=self.executor(capacity=2)
+        first=self.enqueue(ex,'recoverable')
+        sibling=self.enqueue(ex,'independent')
+        original,=self.poll(ex,1)['assignments']
+        self.assertEqual(original['job_id'],first.job.name)
+        proof=dict({k:original[k] for k in ('job_id','attempt_id','request_sha256')},
+                   reason='TECHNICAL_MEMORY_ERROR',session_ended=True,operator_stop=False,
+                   scientific_execution_started=True)
+        ex.rpc('/v1/state',dict(host_id='server1',job_id=original['job_id'],attempt_id=original['attempt_id'],
+            state='UNKNOWN',detail=dict(technical_q3_exit=proof,resource_released=True,automatic_retry=False)))
+        waiting=ex.for_method('PR_PAULI').answer_now(self.proposal('recoverable'))
+        self.assertEqual(waiting['reason'],'Q3_TECHNICAL_RECOVERY_PENDING')
+        other,=self.poll(ex,1)['assignments']
+        self.assertEqual(other['job_id'],sibling.job.name)
+        self.assertEqual(ex.rpc('/v1/complete',self.completion(other)),dict(ok=True,duplicate=False))
+        with ex.store._connection(write=True) as db:
+            db.execute('UPDATE jobs SET updated_epoch=? WHERE job_id=?',(time.time()-100,original['job_id']))
+        ex.state.technical_q3_scan_after=0
+        retry,=ex.rpc('/v1/poll',dict(host_id='other',slots=1,source_sha=self.source))['assignments']
+        self.assertEqual(retry['job_id'],original['job_id'])
+        self.assertNotEqual(retry['attempt_id'],original['attempt_id'])
+        self.assertEqual(ex.store.technical_retry_charges('PR_PAULI'),1)
+        self.assertEqual(ex.store.counts('PR_PAULI'),3)
+        payload=self.completion(retry);payload['host_id']='other'
+        self.assertEqual(ex.rpc('/v1/complete',payload),dict(ok=True,duplicate=False))
+        self.assertEqual(ex.for_method('PR_PAULI').answer(self.proposal('recoverable'))['status'],O.PASS)
+
     def test_actual_user_stop_still_cancels_unclaimed_job(self):
         executor=self.executor()
         queued=self.enqueue(executor,'queued-before-stop')
@@ -1055,7 +1083,7 @@ class ControllerFailures(unittest.TestCase):
         executor = self.executor(capacity=1, pbs_gateway_completion_workers=2,
             pbs_dispatch_gateway=dict(path='/fixed/gateway', sha256='fixed', split_exchange=True,
                 selective_harvest=True, bounded_results=True, defer_q3_evidence=True))
-        settings = dict(ssh_alias='artificial', remote_root='/private/test', workers=[dict(host_id='pbs-0')])
+        settings = dict(ssh_alias='artificial', remote_root='/private/test', workers=[dict(host_id='pbs-0', profile={})])
         self.enqueue(executor, 'archive')
         poll = dict(host_id='pbs-0', slots=1, source_sha=self.source)
         owner, = executor.rpc('/v1/poll', poll)['assignments']

@@ -407,6 +407,7 @@ class ConcurrentExecutor(O.Executor):
 
     def prior_job(self, proposal, *, exclude=()):
         """Find earlier owners through the same index as saved result selection."""
+        from .rpe_q3_recovery import released_prior_owner
         inventory = getattr(self, 'prior_history_inventory', None)
         if inventory is None:
             return super().prior_job(proposal, exclude=exclude)
@@ -419,6 +420,9 @@ class ConcurrentExecutor(O.Executor):
         for marker in ('OUTCOME.json', 'LAUNCH.json'):
             for job in paths:
                 if job in retired or not (job/marker).exists() or (exclude and job.resolve() in exclude):
+                    continue
+                if released_prior_owner(self, job, proposal):
+                    retired.add(job)
                     continue
                 if marker == 'OUTCOME.json':
                     if self.prior_same_route(job, cid):
@@ -3780,6 +3784,49 @@ class DistributedExecutor(ConcurrentExecutor):
                 self._save_preparation_pending(modified)
                 self.state.cv.notify_all()
 
+    def _recover_technical_q3(self):
+        """Return positively ended Q3 allocations to the normal dispatch queue."""
+        s = self.state
+        if not s.approved or self._user_stop_requested() or s.closed or s.failure:
+            return
+        for row in self.store.technical_q3_candidates():
+            job_id, method, attempt = row['job_id'], row['method'], row['attempt_id']
+            job = self.run_dir/'jobs'/method/job_id
+            # Completion staging and publication use this same attempt lock.
+            # Never recover an owner while a late result is being installed.
+            lock = self.transfer_locks[hash((job_id, attempt)) % len(self.transfer_locks)]
+            if not lock.acquire(blocking=False):
+                continue
+            try:
+                with s.cv:
+                    if self._user_stop_requested() or s.closed or s.failure:
+                        return
+                    task = s.tasks.get(job)
+                    if task is not None and (task.status == 'RUNNING' or not task.event.is_set()):
+                        continue
+                    transfer = self.run_dir/'distributed'/'transfers'/job_id/attempt
+                    if row['state'] == 'UNKNOWN' and ((transfer/'OUTCOME.json').exists() or
+                            (transfer/'PROCESS_RETURN.json').exists()):
+                        continue  # late result must go through validation first
+                    if not self.store.requeue_technical_q3(job_id, attempt, s.budgets.get(method), job):
+                        continue
+                    s.tasks.pop(job, None)
+                    self.uncounted.discard(job)
+                    s.adopted_jobs.discard(job)
+                    s.scaled_completions[method].pop(job, None)
+                    s.unmatched_scaled_completions[method].pop(job, None)
+                    cid = row['request']['configuration_id']
+                    held = self.execution_holds.get(method, {}).get(cid)
+                    if held and held.get('job') and Path(held['job']).name == job_id:
+                        self.execution_holds[method].pop(cid, None)
+                    self._restore_task(self.store.row(job_id), demand=True)
+                    self.log(event='Q3_TECHNICAL_REDISPATCH', job=job_id, original_attempt_id=attempt)
+                    s.cv.notify_all()
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self.log(event='Q3_TECHNICAL_RECOVERY_HELD', job=job_id, reason=str(error))
+            finally:
+                lock.release()
+
     def _prelaunch_recovery_challenges(self, host, slots, fingerprints):
         """Use normal host checks and keep an ended attempt's reservation."""
         from .rpe_q3_coordinator import atomic_json, digest
@@ -4964,6 +5011,13 @@ class DistributedExecutor(ConcurrentExecutor):
         # Recover provably unstarted requests before taking the queue snapshot,
         # so a fresh compatible offer can immediately claim the recovered job.
         if may_probe and new_slots:
+            # Throttle recovery scans across hosts, not scientific dispatch.
+            with s.cv:
+                scan = time.monotonic() >= getattr(s, 'technical_q3_scan_after', 0)
+                if scan:
+                    s.technical_q3_scan_after = time.monotonic()+5
+            if scan:
+                self._recover_technical_q3()
             pending_challenges.extend(self._prelaunch_recovery_challenges(host, new_slots, fingerprints))
         mark("prelaunch_recovery")
         queue = rows = None
@@ -5518,7 +5572,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 if rejection is not None:
                     self._hold_result_transfer(current, task, rejection)
                 accepted, duplicate = self.store.complete_hashed(
-                    host, job_id, attempt, row['request_sha256'], completion_sha)
+                    host, job_id, attempt, row['request_sha256'], completion_sha, outcome_status=outcome['status'])
                 lock_wait = time.monotonic()-verified
             # Staging is durable and the attempt lock still owns this publication.
             # An unrelated poll or completion need not wait for file copies.
@@ -5748,6 +5802,10 @@ class DistributedExecutor(ConcurrentExecutor):
         if self.route(proposal['configuration_id']) is None:
             return dict(status='NO_ROUTE', calls=0)
         job = self.job_dir(proposal)
+        row = self.store.row(job.name)
+        if row and self._technical_q3_waiting(row, job):
+            return dict(status='DISPATCH_PENDING', reason='Q3_TECHNICAL_RECOVERY_PENDING',
+                        job_id=job.name, calls=0)
         has_job = self.has_job(proposal)
         with self.state.cv:
             revision = getattr(self.state, 'probe_revision', 0)
@@ -5764,6 +5822,31 @@ class DistributedExecutor(ConcurrentExecutor):
         result = self.answer(proposal, allow_new=False)
         return result if result is not None else dict(status='TECHNICAL_HOLD', reason='Q3_NOT_AVAILABLE', calls=0)
 
+    def _technical_q3_waiting(self, row, job):
+        from .rpe_q3_recovery import proven_technical_exit, terminal_unknown, potential_scientific_evidence
+        if row['state'] not in ('UNKNOWN','ACCEPTED') or not row['attempt_id']:
+            return False
+        if row['state'] == 'UNKNOWN':
+            transfer = self.run_dir/'distributed'/'transfers'/row['job_id']/row['attempt_id']
+            if (not proven_technical_exit(row) or potential_scientific_evidence(job)
+                    or any((directory/name).exists() for directory in (job,transfer)
+                           for name in ('OUTCOME.json','PROCESS_RETURN.json'))):
+                return False
+            charge = int(row['detail']['technical_q3_exit'].get('scientific_execution_started') is not False)
+        else:
+            if (row['detail'].get('outcome_status') != 'UNKNOWN' or not row['completion_sha256']
+                    or not terminal_unknown(job,row['job_id'])):
+                return False
+            charge = 1
+        budget = self.state.budgets.get(row['method'])
+        return type(budget) is not int or self.store.counts(row['method']) + charge <= budget
+
+    def q3_recovery_pending(self, proposal):
+        job=self.job_dir(proposal)
+        row=self.store.row(job.name)
+        if not row:return False
+        return row['state'] in ('QUEUED','ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER') or self._technical_q3_waiting(row,job)
+
     def await_dispatch(self, pending):
         """Wait for a publication or a host proof after checking independent work."""
         with self.state.cv:
@@ -5777,6 +5860,10 @@ class DistributedExecutor(ConcurrentExecutor):
             revision = getattr(self.state, 'probe_revision', 0)
             if any(revision != row['probe_revision'] for row in q3):
                 return True
+            technical = {row['job_id'] for row in pending if row['reason'] == 'Q3_TECHNICAL_RECOVERY_PENDING'}
+            if technical:
+                self.state.cv.wait(.25)
+                return True  # recheck budget/STOP and the usual retry queue
             queue_wait = any(row['reason'] == 'Q3_QUEUE_WINDOW_FULL' for row in pending)
             if queue_wait or (q3 and self.live_readiness_inflight) or any(
                     task.job.name in jobs and task.status in ('QUEUED', 'RUNNING', 'DONE')
@@ -5799,6 +5886,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 if row and row['state'] not in ('ACCEPTED', 'CANCELLED'):
                     self._restore_task(row, proposal, demand=True)
         answer = super().answer(proposal, allow_new)
+        if answer and answer.get('status') == 'UNKNOWN' and getattr(self,'defer_technical_q3',False):
+            current=self.store.row(job.name)
+            if current and self._technical_q3_waiting(current,job):
+                return dict(status='DISPATCH_PENDING',reason='Q3_TECHNICAL_RECOVERY_PENDING',job_id=job.name,
+                            calls=answer.get('calls',0))
         if answer and answer.get('status') == 'RESELECT_READY':
             return answer  # a concurrent transfer is not adoption by this selector
         if answer and answer.get('status') == 'BUDGET_EXHAUSTED' and job.name in self.eligibility_holds:

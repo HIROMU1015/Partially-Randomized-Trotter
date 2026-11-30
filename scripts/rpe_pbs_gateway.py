@@ -648,6 +648,18 @@ def harvest(directory, wanted=None, owners=None, completed_only=False, manifest_
             from rpe_dry_check_recovery import dry_check_rejection as observe_rejection
         except ImportError:
             pass
+    # The packed gateway has the same read-only classification as the worker.
+    try:
+        from rpe_q3_recovery import worker_exit as recovery_exit
+    except ImportError:
+        helper = Path(__file__).resolve().parents[1]/'src/trottertracks/rpe_q3_recovery.py'
+        if helper.is_file():
+            module_spec = importlib.util.spec_from_file_location('_pbs_q3_recovery', str(helper))
+            recovery_module = importlib.util.module_from_spec(module_spec)
+            module_spec.loader.exec_module(recovery_module)
+            recovery_exit = recovery_module.worker_exit
+        else:
+            recovery_exit = None
     paths = work.glob('*/*/ASSIGNMENT.json') if owners is None else (
         work/safe_id(owner['job_id'])/safe_id(owner['attempt_id'])/'ASSIGNMENT.json'
         for owner in owners)
@@ -659,8 +671,13 @@ def harvest(directory, wanted=None, owners=None, completed_only=False, manifest_
         if completed_only and state.get('state') != 'COMPLETED_PENDING_TRANSFER':
             continue
         exit_proof = state.get('detail', {}).get('pbs_attempt_exit', {})
-        if state.get('state') == 'UNKNOWN' and exit_proof:
+        if state.get('state') == 'UNKNOWN' and exit_proof and (exit_proof.get('operator_stop') or
+                not ((path.parent/'PROCESS_RETURN.json').is_file() and (path.parent/'OUTCOME.json').is_file())):
             if exit_proof.get('allocation_dir') == str(directory.resolve()):
+                if recovery_exit is not None:
+                    recovery = recovery_exit(path.parent, assignment, ended=True, pbs_proof=exit_proof)
+                    if recovery is not None:
+                        state = dict(state, detail=dict(state['detail'], technical_q3_exit=recovery))
                 incomplete.append(dict(assignment=assignment, state=state))
             continue
         if not (path.parent/'PROCESS_RETURN.json').exists():
@@ -668,6 +685,10 @@ def harvest(directory, wanted=None, owners=None, completed_only=False, manifest_
             if terminal is not None and state.get('state') not in ('TRANSFERRED','COMPLETED_PENDING_TRANSFER'):
                 detail = dict(state.get('detail') or {},resource_released=True,automatic_retry=False,
                               pbs_attempt_exit=terminal,reason='PBS_PHYSICAL_ALLOCATION_ENDED')
+                if recovery_exit is not None:
+                    recovery = recovery_exit(path.parent, assignment, ended=True, pbs_proof=terminal)
+                    if recovery is not None:
+                        detail['technical_q3_exit'] = recovery
                 incomplete.append(dict(assignment=assignment,state=dict(state,state='UNKNOWN',detail=detail)))
                 continue
             # The same host directory can contain attempts from several
@@ -707,6 +728,14 @@ def harvest(directory, wanted=None, owners=None, completed_only=False, manifest_
                 outcome = json.loads(base64.b64decode(files['OUTCOME.json']))
                 hashes.update(outcome.get('artifacts', {}).values())
             attempts.append(dict(assignment=assignment, state=state, files=files))
+        elif not completed_only and recovery_exit is not None:
+            terminal = scheduler_attempt_exit(directory, path.parent, assignment)
+            if terminal is not None:
+                recovery = recovery_exit(path.parent, assignment, ended=True, pbs_proof=terminal)
+                if recovery is not None:
+                    detail = dict(state.get('detail') or {}, resource_released=True, automatic_retry=False,
+                                  pbs_attempt_exit=terminal, technical_q3_exit=recovery)
+                    incomplete.append(dict(assignment=assignment, state=dict(state, state='UNKNOWN', detail=detail)))
     cache = Path(profile.get('artifact_cache_directory') or Path(profile['work_dir'])/'artifacts')
     blobs = {}
     for sha in hashes.intersection(wanted or []):

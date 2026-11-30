@@ -231,6 +231,9 @@ def register_local_handoff_completion(plan,directory):
                 if not (stage/name).is_file() or not (stage/name).samefile(job_dir/name):
                     raise ValueError('Local child accepted transfer is not published')
             counts[method]+=1;accepted_ids.append(job)
+        from .rpe_q3_store import JobStore
+        for method in counts:
+            counts[method]+=JobStore._retry_charges(db,method)
         if any(cap not in (None,'UNLIMITED') and counts[method]>cap for method,cap in caps.items()):
             raise ValueError('Local child exceeds transferred budget')
     # A second locally executed owner is not a reusable partition import.
@@ -530,10 +533,15 @@ def prepare_plan(run, settings, *, round_spec=None):
         charges = {}
         if hchain and 'legacy' in round_spec['hchain']:
             from .rpe_hchain_scope import fixed_plan
-            from rpe_hchain_legacy import checked
+            from rpe_hchain_legacy import checked, summary_continuation
             _, physical = fixed_plan(round_spec['hchain'])
             _, history = checked(round_spec['hchain'], physical)
-            by_id = Counter(row['configuration_id'] for row in (*history['records'], *history['holds']))
+            if summary_continuation(round_spec['hchain']) and any(type(cap) is int for cap in budgets.values()):
+                from run_rpe_hchain_round import preflight_context
+                history=preflight_context(problem,round_spec,run=run)['legacy']
+            by_id=Counter()
+            for row in (*history['records'],*history['holds']):
+                by_id[row['configuration_id']]+=1+row.get('technical_retry_charges',0)
             charges = {p['id']:sum(by_id[cid] for cid in p['case_ids']) for p in parts}
         remaining = {method: cap if cap == 'UNLIMITED' else max(
             0, cap-sum(charges.get(p['id'],0) for p in grouped[method]))
@@ -1333,10 +1341,13 @@ class OfflineSearch:
                 # Preserve block portability: physical host identity is
                 # attempt-local runtime metadata, never a ROUND field.
                 environment['RPE_Q3_MEASUREMENT_HOST_ID'] = self.profile['host_id']
-            if self.independent and spec.get('hchain') and self.profile['pbs'].get('allocation_dir'):
-                # The child imports the fixed checkout's scripts, unlike the
-                # portable worker launcher. Keep this locator runtime-only.
-                environment['RPE_HCHAIN_RESOURCE_ALLOCATION'] = self.profile['pbs']['allocation_dir']
+            allocation = (self.profile.get('pbs') or {}).get('allocation_dir')
+            if allocation:
+                # Preserve the physical session for attempt recovery and the
+                # existing resource measurement inheritance, without ROUND edits.
+                environment['RPE_PBS_Q3_ALLOCATION_DIR'] = allocation
+                if self.independent and spec.get('hchain'):
+                    environment['RPE_HCHAIN_RESOURCE_ALLOCATION'] = allocation
             self.process = self.popen(command, stdin=subprocess.DEVNULL,
                                       stdout=log, stderr=subprocess.STDOUT, env=environment, **kwargs)
         self.part = path
@@ -1379,6 +1390,7 @@ class OfflineSearch:
         incomplete = 0
         input_cache = None
         preparation_rows = None
+        retry_charges_by_job = None
         for outcome in (part/'jobs').glob('*/*/OUTCOME.json'):
             job = outcome.parent
             if job.parent.name.startswith('PREPARATION:'):
@@ -1403,7 +1415,6 @@ class OfflineSearch:
                 continue
             origin = None
             if self.independent and method.startswith('PREPARATION-'):
-                from contextlib import closing
                 db = part/'distributed'/'QUEUE.sqlite3'
                 if not db.is_file():
                     incomplete += 1
@@ -1463,6 +1474,14 @@ class OfflineSearch:
                 continue
             getattr(self, 'export_pending', {}).pop(key, None)
             if self.independent and not method.startswith('PREPARATION-'):
+                if retry_charges_by_job is None:
+                    queue=part/'distributed/QUEUE.sqlite3'
+                    retry_charges_by_job={}
+                    if queue.is_file():
+                        with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro',uri=True)) as connection:
+                            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
+                                retry_charges_by_job=dict(connection.execute("SELECT job_id,sum(json_extract(detail,'$.charged')) FROM events WHERE event='Q3_TECHNICAL_REQUEUED' GROUP BY job_id"))
+                if retry_charges_by_job.get(job.name):records[key]['technical_retry_charges']=retry_charges_by_job[job.name]
                 measurement = self._q3_resource_receipt(part,job.name,request,receipt,read(outcome))
                 if measurement is not None:
                     records[key]['q3_execution_resources'] = measurement
@@ -1542,6 +1561,7 @@ class OfflineSearch:
         marker = part/'SEARCH_TERMINATION.json'
         db = part/'distributed'/'QUEUE.sqlite3'
         counts = {}
+        technical_holds = []
         if db.is_file():
             from contextlib import closing
 
@@ -1549,6 +1569,9 @@ class OfflineSearch:
                 with closing(sqlite3.connect(db.resolve().as_uri()+'?mode=ro', uri=True,timeout=1)) as connection:
                     for method, state, total in connection.execute("SELECT method,state,count(*) FROM jobs GROUP BY 1,2"):
                         counts.setdefault(method, {})[state] = total
+                    if marker.is_file() and self.independent:
+                        from .rpe_q3_recovery import coverage_holds
+                        technical_holds=list(coverage_holds(part,connection))
                     policy=self.profile.get('pbs',{}).get('successor_task_estimates')
                     if self.independent and policy is not None:
                         seconds=queued_independent_q3_seconds(connection,policy,self.profile['host_id'],part=part)
@@ -1558,6 +1581,7 @@ class OfflineSearch:
                     raise
                 return  # Keep the last valid coverage; do not end the worker.
         observed = dict(counts=counts, termination=read(marker) if marker.exists() else None)
+        if technical_holds:observed['technical_q3_holds']=technical_holds
         if (incomplete := getattr(self,'_delta_export_pending',{}).get(part.name)):
             observed['termination'] = None
             observed['export_pending'] = incomplete

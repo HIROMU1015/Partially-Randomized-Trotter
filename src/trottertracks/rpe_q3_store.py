@@ -111,6 +111,7 @@ class JobStore:
                     sha256 TEXT PRIMARY KEY,
                     compressed BLOB NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS q3_technical_redispatch ON events(job_id) WHERE event='Q3_TECHNICAL_REQUEUED';
                 CREATE INDEX IF NOT EXISTS prelaunch_redispatch
                     ON events(job_id) WHERE event='REDISPATCH_AFTER_DRY_CHECK';
                 CREATE TABLE IF NOT EXISTS preparation_readiness (
@@ -429,6 +430,73 @@ class JobStore:
             self._write_eligibility_ephemeral(db,job_id,transient)
             return True
 
+    def technical_q3_candidates(self):
+        with self._connection() as db:
+            return [self._decoded(row) for row in db.execute(f"""
+                SELECT * FROM {self._read_jobs} WHERE method NOT LIKE 'PREPARATION:%'
+                AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1
+                AND (state='UNKNOWN' AND json_type(detail,'$.technical_q3_exit')='object'
+                     OR state='ACCEPTED' AND json_extract(detail,'$.outcome_status')='UNKNOWN')
+                ORDER BY updated_epoch,job_id
+            """)]
+
+    def requeue_technical_q3(self, job_id, attempt_id, budget, directory):
+        """Same logical allocation, fresh attempt; never erase spent calls or evidence."""
+        from .rpe_q3_recovery import proven_technical_exit, terminal_unknown, potential_scientific_evidence
+        from .rpe_q3_recovery import IDENTITY, archive_attempt, read
+
+        directory = Path(directory)
+        with self._connection(write=True) as db:
+            row = self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone())
+            if not row or row['attempt_id'] != attempt_id or row['state'] not in ('UNKNOWN','ACCEPTED'):
+                return False
+            if row['method'].startswith('PREPARATION:') or potential_scientific_evidence(directory):
+                return False
+            detail = row['detail']
+            archive = directory/'attempt-history'/attempt_id
+            stage = directory.parents[2]/'distributed'/'transfers'/job_id/attempt_id
+            if potential_scientific_evidence(stage):
+                return False
+            if row['state'] == 'ACCEPTED':
+                # Accepted UNKNOWN is eligible only with the original typed
+                # terminal exception, never solely because it was UNKNOWN.
+                for saved in (directory,stage):
+                    if (saved/'OUTCOME.json').exists() and (read(saved/'OUTCOME.json') or {}).get('status') != 'UNKNOWN':
+                        return False  # never archive a usable or unvalidated late outcome
+                reason = terminal_unknown(directory, job_id) or terminal_unknown(archive, job_id) or terminal_unknown(stage, job_id)
+                if not reason or not row['completion_sha256'] or detail.get('outcome_status') != 'UNKNOWN':
+                    return False
+                detail = dict(detail, technical_q3_exit=dict({k: row[k] for k in IDENTITY}, reason=reason,
+                    session_ended=True, operator_stop=False, scientific_execution_started=True))
+                row['detail'] = detail
+            elif any((saved/name).exists() for saved in (directory,stage) for name in ('OUTCOME.json','PROCESS_RETURN.json')):
+                return False  # transfer/reconciliation has priority
+            if not proven_technical_exit(row):
+                return False
+            proof = detail['technical_q3_exit']
+            # Previous launched/ambiguous science conservatively remains
+            # charged. A positively proved pre-science attempt is free.
+            charge = int(proof.get('scientific_execution_started') is not False)
+            used = self._counts(db, row['method'])
+            if type(budget) is int and used + charge > budget:
+                return False
+            previous = db.execute("SELECT count(*),max(epoch) FROM events WHERE job_id=? AND event='Q3_TECHNICAL_REQUEUED'", (job_id,)).fetchone()
+            delay = min(1800, 30 * 2**min(previous[0], 6))
+            if time.time() < max(row['updated_epoch'], previous[1] or 0) + delay:
+                return False
+            # Archive locally, not on the old worker. A killed controller may
+            # leave a partial archive; retry the remaining moves on Resume.
+            archive_attempt(directory, archive)
+            previous_attempt = {k:row[k] for k in ('host_id','attempt_id','request_sha256','assigned_epoch',
+                'started_epoch','completed_epoch','adopted_epoch','completion_sha256','state','detail')}
+            self._event(db, job_id, 'Q3_TECHNICAL_REQUEUED', dict(original=previous_attempt,
+                        reason=proof['reason'], charged=charge, retry_number=previous[0]+1))
+            db.execute("""UPDATE jobs SET state='QUEUED',host_id=NULL,attempt_id=NULL,assigned_epoch=NULL,
+                       started_epoch=NULL,completed_epoch=NULL,adopted_epoch=NULL,completion_sha256=NULL,
+                       updated_epoch=?,detail=? WHERE job_id=?""",
+                       (time.time(),canonical(dict(technical_q3_recovery=True)),job_id))
+            return True
+
     def unadopted_results(self, method):
         with self._connection() as db:
             return [row['job_id'] for row in db.execute(
@@ -481,17 +549,30 @@ class JobStore:
                 result.append(dict(row, detail=detail))
             return result
 
-    def counts(self, method, started_only=False, *, observed_only=False):
-        """Reserved scientific jobs; assigned attempts count as started.
+    def technical_retry_charges(self, method):
+        with self._connection() as db:
+            return self._retry_charges(db, method)
 
-        An ASSIGNED job cannot be reassigned even if its start notification was
-        lost.  ``started_epoch`` records the stronger STARTING/RUNNING observation.
-        """
+    @staticmethod
+    def _retry_charges(db, method):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone() is None:
+            return 0  # legacy receipts without a retry event ledger
+        return db.execute("""SELECT COALESCE(sum(json_extract(events.detail,'$.charged')),0)
+            FROM events JOIN jobs USING(job_id) WHERE method=? AND event='Q3_TECHNICAL_REQUEUED'""", (method,)).fetchone()[0]
+
+    @staticmethod
+    def _counts(db, method, condition=" AND state!='CANCELLED'"):
+        current = db.execute("SELECT count(*) FROM jobs WHERE method=? AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1" + condition, (method,)).fetchone()[0]
+        spent = JobStore._retry_charges(db, method)
+        return current + spent
+
+    def counts(self, method, started_only=False, *, observed_only=False):
+        """Reservations plus earlier charged attempts of the same allocation."""
         condition = ' AND assigned_epoch IS NOT NULL' if started_only else " AND state!='CANCELLED'"
         if observed_only:
             condition = " AND (started_epoch IS NOT NULL OR completion_sha256 IS NOT NULL)"
         with self._connection() as db:
-            return db.execute("SELECT count(*) FROM jobs WHERE method=? AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1" + condition, (method,)).fetchone()[0]
+            return self._counts(db, method, condition)
 
     @staticmethod
     def artificial(request):
@@ -552,7 +633,7 @@ class JobStore:
             if not approved:
                 return False
             if budget not in (None, 'UNLIMITED'):
-                used = db.execute("SELECT count(*) FROM jobs WHERE method=? AND state!='CANCELLED' AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1", (method,)).fetchone()[0]
+                used = self._counts(db, method)
                 if used >= budget:
                     return False
             now = time.time()
@@ -683,7 +764,7 @@ class JobStore:
                 started = now
             if state == old['state'] == 'UNKNOWN':
                 previous = json.loads(old['detail'])
-                for field in ('prelaunch_rejection', 'pbs_admission_exit', 'pbs_attempt_exit'):
+                for field in ('prelaunch_rejection', 'pbs_admission_exit', 'pbs_attempt_exit', 'technical_q3_exit'):
                     if previous.get(field) and not (detail or {}).get(field):
                         detail = previous  # an older poll cannot discard a verified exit
                         break
@@ -714,7 +795,7 @@ class JobStore:
         """
         return self.complete_hashed(host_id, job_id, attempt_id, request_sha256, digest(files))
 
-    def complete_hashed(self, host_id, job_id, attempt_id, request_sha256, completion_sha):
+    def complete_hashed(self, host_id, job_id, attempt_id, request_sha256, completion_sha, *, outcome_status=None):
         """Commit a receipt whose bytes the controller already validated and hashed."""
         with self._connection(write=True) as db:
             old = self._owned(db, host_id, job_id, attempt_id)
@@ -727,8 +808,11 @@ class JobStore:
             if old['state'] not in _TRANSITIONS:
                 raise ValueError('Completion has no assigned attempt')
             now = time.time()
-            db.execute("UPDATE jobs SET state='ACCEPTED',completion_sha256=?,completed_epoch=?,updated_epoch=? WHERE job_id=?",
-                       (completion_sha, now, now, job_id))
+            detail = json.loads(old['detail'])
+            if outcome_status is not None:
+                detail['outcome_status'] = outcome_status
+            db.execute("UPDATE jobs SET state='ACCEPTED',completion_sha256=?,completed_epoch=?,updated_epoch=?,detail=? WHERE job_id=?",
+                       (completion_sha, now, now, canonical(detail), job_id))
             self._event(db, job_id, 'ACCEPT', dict(host_id=host_id, attempt_id=attempt_id))
             return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone()), False
 

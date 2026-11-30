@@ -35,10 +35,10 @@ def unreleased_unknown(attempt, state):
 
 def register(profile, attempt, assignment, write_once):
     """Called by the detached supervisor while it owns WORKER_PROCESS.lock."""
-    pbs = profile.get('pbs') or {}
-    if not pbs.get('allocation_dir') or not os.environ.get('PBS_JOBID'):
+    allocation_dir = (profile.get('pbs') or {}).get('allocation_dir') or os.environ.get('RPE_PBS_Q3_ALLOCATION_DIR')
+    if not allocation_dir or not os.environ.get('PBS_JOBID'):
         return
-    directory = Path(pbs['allocation_dir']).resolve()
+    directory = Path(allocation_dir).resolve()
     allocation = read(directory/'ALLOCATION.json') or {}
     pid = os.getpid()
     if os.getsid(0) != pid or allocation.get('job_id') != os.environ['PBS_JOBID']:
@@ -170,7 +170,7 @@ def exit_evidence(attempt, assignment, profile, session_ended):
     if not owner:
         return None
     started = read(attempt/'SUPERVISOR_STARTED.json') or {}
-    current = (profile.get('pbs') or {}).get('allocation_dir')
+    current = (profile.get('pbs') or {}).get('allocation_dir') or os.environ.get('RPE_PBS_Q3_ALLOCATION_DIR')
     if (not current or any(owner[key] != assignment.get(key) for key in IDENTITY)
             or owner['supervisor_pid'] != started.get('pid')):
         return None

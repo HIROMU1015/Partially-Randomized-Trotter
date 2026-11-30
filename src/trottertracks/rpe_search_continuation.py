@@ -444,8 +444,12 @@ def _legacy_failed_return(parent, job, fixed, problem):
             or job_id not in check.get('checked_job_ids', [])
             or check.get('job_process_ids', {}).get(job_id) != dict(pid=launch['pid'], parent_pid=starting['parent_pid'])):
         raise ValueError('Legacy Q3 source host still owns an attempt or check differs: ' + job_id)
+    from .rpe_q3_recovery import potential_scientific_evidence, interrupted_signal
+    signal=receipt.get('signal') or (-receipt['returncode'] if receipt['returncode']<0 else None)
+    reason=interrupted_signal(dict(returncode=None,signal=signal))
+    recovery=dict(technical_recovery=True,legacy_terminal=True) if reason and not potential_scientific_evidence(job) else {}
     return dict(fixed, parent_directory=str(parent), configuration_id=request['configuration_id'],
-                N_X=request['N_X'], N_Y=request['N_Y'], reason='LEGACY_FAILED_RETURN_NO_RETRY')
+                N_X=request['N_X'], N_Y=request['N_Y'], reason=reason if recovery else 'LEGACY_FAILED_RETURN_NO_RETRY',**recovery)
 
 
 def verify_prior_q3_holds(root, run, problem, spec):
@@ -488,9 +492,12 @@ def verify_prior_q3_holds(root, run, problem, spec):
                     continue
                 if str(directory).encode() in command:
                     raise ValueError('Prior local Q3 still has a live owner: '+job_id)
+            from .rpe_q3_recovery import potential_scientific_evidence
+            recoverable=not potential_scientific_evidence(job)
             holds[str(job)] = dict(fixed, parent_directory=str(parent),
                                   configuration_id=request['configuration_id'], N_X=request['N_X'],
-                                  N_Y=request['N_Y'], reason='INTERRUPTED_RESULT_PERSISTENCE_NO_RETRY')
+                                  N_Y=request['N_Y'], reason='INTERRUPTED_RESULT_PERSISTENCE_NO_RETRY',
+                                  **({'technical_recovery':True,'legacy_terminal':True} if recoverable else {}))
             continue
         old_problem = load(parent/'PROBLEM.json')
         launch, end = load(parent/'LAUNCH.json'), load(parent/'EXIT.json')
@@ -540,9 +547,13 @@ def verify_prior_q3_holds(root, run, problem, spec):
                     or (job/'PROCESS_RETURN.json').exists()
                     or _has_local_owner(launch.get('pid'), parent)):
                 raise ValueError('Prior Q3 replay requires a stopped, interrupted attempt: '+job_id)
+        from .rpe_q3_recovery import proven_technical_exit, terminal_unknown
+        recoverable = (terminal and terminal_unknown(job, job_id) is not None or
+                       not terminal and proven_technical_exit(dict(job_id=job_id, method=method,
+                           host_id=row[2], attempt_id=row[3], request_sha256=row[4], state=row[0], detail=detail)))
         holds[str(job)] = dict(fixed, parent_directory=str(parent), method=method,
                                configuration_id=request['configuration_id'], N_X=request['N_X'], N_Y=request['N_Y'],
-                               reason=reason)
+                               reason=reason, **({'technical_recovery':True} if recoverable else {}))
     return holds
 
 
@@ -593,14 +604,16 @@ def verify_budget_parents(run,problem,spec):
         queue=parent/'distributed/QUEUE.sqlite3'
         with sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True) as db:
             rows=db.execute('SELECT job_id,method,state,host_id,attempt_id,request_sha256 FROM jobs ORDER BY job_id').fetchall()
+            from .rpe_q3_store import JobStore
+            retry_charges=JobStore._retry_charges(db,method)
         if fingerprint(rows)!=fixed['queue_sha256'] or any(row[2] not in ('ACCEPTED','CANCELLED') for row in rows):
             raise ValueError('Unbounded continuation parent has changed or unresolved attempts')
         accepted=sum(row[1]==method and row[2]=='ACCEPTED' and bool(row[3] and row[4]) for row in rows)
         cap=old['max_new_q3_per_method'][method]
-        if type(cap) is not int or accepted!=cap:
+        if type(cap) is not int or accepted+retry_charges!=cap:
             raise ValueError('Parent adopted Q3 count does not match its original ceiling')
         report[method]=dict(parent=parent.name,old_q3_ceiling=cap,accepted=accepted,new_q3_ceiling='UNLIMITED',
-                           parent_queue_sha256=fixed['queue_sha256'])
+                           parent_queue_sha256=fixed['queue_sha256'], **({'technical_retry_charges':retry_charges} if retry_charges else {}))
     return report
 
 
