@@ -1223,10 +1223,19 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 ### ファイルによるRUN割当
 
 - `scripts/rpe_pbs_file_assignment.py` の準備処理はRomuTailの通常Startの固定scope・前RUN所有・予算のpreflightを再利用し、元のPBS managerが作るsession SPECと独立PLANをファイルに出力する。準備結果は `ASSIGNMENT_PREPARED` であり、計算開始ではない。既存の未確定所有を保全するため割当意図をRUNのLAUNCHに記録する。旧実行の終了を意味しない。
-- 新版keeperは計算ノード側からgenerationの `assignments/<session-token>` を読み、既存の `attach_managed` を使用する。SSH/SCPでファイルを送り、共有ファイル上でatomicに公開するだけで割当できる。明示候補IDのあるH-chainも元の範囲全体を1packageとし、除外済み候補を復活させない。
+- 新版keeperは計算ノード側からgenerationの `assignments/<session-token>` を読み、既存の `attach_managed` を使用する。SSH/SCPでファイルを送り、共有ファイル上でatomicに公開するだけで割当できる。単一ノードでは、明示候補IDのあるH-chainも元の範囲全体を1packageとし、除外済み候補を復活させない。
 - 既に確保した旧keeperを維持する場合は短時間のPBS制御ジョブから同じ `attach_managed` を呼ぶ。割当対象は既存の予約または照合済みのRUN handoffであり、新しい探索用予約は取得しない。制御ジョブ自身のscheduler受付は必要である。ログインノード上のPythonは使わない。
 - `--stop` は元のsession tokenにSTOPを配送し、`--status` は固定receiptだけを必要時に読む。計算ノード上のSESSION_ENDは実行終了であり、科学成果の中央回収・所有解除は別に確認する。常設中央保守からこのRUNへ接続しない。
 - 分子別の独立探索では `storage_limit.roots` にその分子の既存run領域と実際に使うキャッシュを指定し、`include_run_root: true` を選ぶと、PBS manager が確定した新RUNのnamespaceを計測対象へ加える。共有 `runs/` 全体を指定して他分子の保存結果によって受付を保留しない。50 GiBの分子別受付上限および実ファイルシステムの空き確認は維持する。明示 opt-in の新規runから適用し、既存固定runや他分子のデータを変更しない。
 - 旧PBS独立RUNの異常終了後は、元のSTOP、固定パッケージ、PBSの終了状態、計算ノードで読み取った旧キューを照合する。未確定試行の候補をすべて対象外とした後継RUNでは、`HCHAIN_TERMINAL_PBS` で元RUNを重複照合に残したまま進められる。採用済み評価は元リクエスト・結果・終了記録を照合して既存の継続用結果に統合する。候補除外で有限の評価予算が再配分される構成には適用しない。
 
 この実装は人工試験で既存keeperのSESSION登録、同一要求の再利用、固定PLANの検証、STOPと短時間のファイル操作を検証する。2026-11-30 16:24 JSTの実機人工検収（実装 `96fec33db1`）では、制御ジョブ269028がCPUcluster032上で既存予約268543へsessionを登録し、CPUcluster019上の人工workerがファイルSTOPを受領して正常終了した。明示的なStatusとSCPによる5種類のreceiptの回収にも合格した。人工sessionの所有を解消し、元の物理予約を未割当に戻した。4件の物理予約を保持し、ログインノード上のPython実行と科学計算はいずれも0件。RomuTailの確認記録は `.rpe-central/deployment/pbs-node-only-20261130/live-compatibility-test-268543/RESULT.json`。新版keeperの直接inbox、本番科学計算、差分科学結果回収は未検収であり、既存の停止中の予約・RUNを自動的に変更しない。
+
+### 同じ分子を複数PBSノードで独立探索する
+
+- 新規H-chain RUNの通常Prepareで、同一分子の互換なPBS worker profileを複数選び、それぞれに異なる物理予約を指定できる。固定済み旧RUNや探索途中のPLANは分割し直さない。終了・結果回収が照合できた旧予約と未割当の名前付き予約の組合せも、通常の明示されたhandoff条件で選択できる。
+- ファイル割当は、既存の互いに素な方式・幅のblockを `packages_per_node` に従ってpackageへ分割し、全PBS sessionに**同一の固定PLAN・共有RUN namespace**を渡す。予算はblock間で配分し、ノードごとに元の予算を複製しない。候補ID・packageの重複、選択ノード数より少ないpackage、不適格な工程配置を拒否する。適格なpackageは計算ノード内の既存 `OWNER.lock` で取得し、別ノードは同じpackageを同時に実行しない。先に担当packageが終了したノードは、まだ所有されていないpackageを通常の独立経路で取得できる。移管・再試行に必要な既存の固定入力・所有条件は維持する。
+- すべてのノードに同一分子の容量上限と対象rootsを設定する。上限をノード数だけ増やさず、既存の共有計測・整理と実ファイルシステムの空き確認を使う。異なる分子の容量は従来どおり分ける。科学入力、精度、MSE判定、価格較正、Q3予算、STOPは変更しない。
+- 複数ノード用の `--prepare` は、各論理hostのpacketとsession tokenを一つのローカルpacket directoryに固定する。新版keeperの直接inboxは各hostについて `--remote-packet HOST=/absolute/keeper/generation/assignments` を繰り返す。旧keeperの短時間制御ジョブを使う場合は全host共通のアップロード先を一度指定してよい。`--publish`、`--status`、`--stop` は各sessionの成否を返す。一部失敗時も他sessionへの配送を試み、成功済みの制御ジョブを再投入しない。通常Stopは共有RUNのSTOPを先に公開し、全sessionにdrainを配送する。共有STOPは新しいmulti-node PLAN・workerのみで有効であり、旧固定単独RUNの挙動は変わらない。
+- 全sessionの終了後、必要時に計算ノード上の短時間制御ジョブで `--ended-inventory REMOTE_PLAN --session HOST=TOKEN ... --output INVENTORY` を実行できる。すべてのpackageの実台帳・所有・終了receiptを照合し、未確定の試行があれば `HOLD` を返す。RomuTailへの明示的な `--collect-reports PACKET --inventory-file INVENTORY` は終端確認済みpackageの保存済み集計をSCPで取得し、既存の区分統合器で合成する。未完了packageを探索完了扱いしない。raw結果の保存・回収・採用は従来の明示的な検証済み履歴引継ぎ経路で行う。集計だけで `EXIT` や `harvested` を作らない。物理予約を後継RUNへ移す前には全sessionと全packageの最終照合、および元の結果回収が必要である。
+- 新規multi-node RUNでは対応するgatewayとworkerの固定新版を配置する。既存の稼働版への反映・PBS実機multi-node検収・新規科学計算は別途であり、この実装だけで実行を開始しない。常設のRomuTail制御、PBSログインノード上のPython、定期ポーリングは不要。

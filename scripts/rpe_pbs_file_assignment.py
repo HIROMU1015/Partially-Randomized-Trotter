@@ -46,6 +46,11 @@ def encode(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
 
 
+def plan_hosts(plan):
+    workers = plan['round'].get('executor', {}).get('distributed', {}).get('pbs', {}).get('workers', [])
+    return [worker['host_id'] for worker in workers]
+
+
 def validate(root, spec, plan):
     if not root.is_absolute() or not re.fullmatch(r'[0-9a-f]{20}', root.name):
         raise ValueError('Expected ordinary PBS RUN namespace')
@@ -56,21 +61,87 @@ def validate(root, spec, plan):
     settings = plan['settings']
     parts = plan['parts']
     packages = plan['packages']
+    hosts = plan_hosts(plan)
+    part_ids = [p['id'] for p in parts]
+    members = [member for package in packages for member in package['members']]
     if (plan.get('schema') != 'RPE_PBS_OFFLINE_PLAN_V2' or settings.get('mode') != 'independent'
             or plan.get('round', {}).get('science_approved') is not True
             or settings.get('partition_start_requires_contact') or settings.get('partition_handoff')
             or not parts or any(p.get('owner') != 'pbs' for p in parts)
-            or len(packages) != 1
-            or sorted(packages[0]['members']) != sorted(p['id'] for p in parts)
+            or len(set(part_ids)) != len(part_ids)
+            or len({p['id'] for p in packages}) != len(packages)
+            or any(not p['members'] for p in packages)
+            or sorted(members) != sorted(part_ids)
             or plan['run_id'] != Path(spec['run_id']).name
             or not spec.get('reason', {}).get('independent_blocks')):
-        raise ValueError('A single, fully PBS-owned independent package is required')
+        raise ValueError('Disjoint, fully PBS-owned independent packages are required')
+    # Old single-node packets retain their exact one-package contract. The
+    # multi-node entry uses one common PLAN, never a copy of the full budget
+    # for every host. A worker can claim any compatible package under OWNER.lock.
+    if len(hosts) <= 1:
+        if len(packages) != 1:
+            raise ValueError('A one-node assignment requires one independent package')
+    elif (len(set(hosts)) != len(hosts) or len(packages) < len(hosts)
+            or spec['profile']['host_id'] not in hosts
+            or not plan['round'].get('hchain') or settings.get('file_assignment_shared_stop') is not True):
+        raise ValueError('Multi-node assignment requires distinct H-chain hosts and enough independent packages')
+    if plan['round'].get('hchain'):
+        cases = [cid for part in parts for cid in part.get('case_ids', [])]
+        if len(cases) != len(set(cases)):
+            raise ValueError('Candidate IDs overlap between independent blocks')
     pbs = spec['profile']['pbs']
+    if len(hosts) > 1 and pbs.get('file_assignment_shared_stop') is not True:
+        raise ValueError('Multi-node worker profile must honor the shared RUN STOP')
     reference = pbs['offline_plan']
     if (reference['sha256'] != hashlib.sha256(encode(plan)).hexdigest()
             or Path(reference['path']) != root/'offline-plans'/(reference['sha256']+'.json')
             or Path(pbs['independent_root']) != root/'independent-search'):
         raise ValueError('Fixed plan bytes and worker namespace differ')
+
+
+def remote_parents(remote_packet, hosts):
+    """A common legacy upload directory or an inbox path for each host."""
+    if isinstance(remote_packet, str):
+        values = [remote_packet]
+    else:
+        values = list(remote_packet)
+    if len(values) == 1 and '=' not in values[0]:
+        parents = dict.fromkeys(hosts, values[0])
+    else:
+        parents = dict(value.split('=', 1) for value in values)
+        if len(parents) != len(values) or set(parents) != set(hosts):
+            raise ValueError('Provide one HOST=REMOTE_DIRECTORY for each selected PBS host')
+    if any(not Path(path).is_absolute() or not re.fullmatch(r'/[A-Za-z0-9_./-]+', path) for path in parents.values()):
+        raise ValueError('Use fixed absolute compute-site packet paths')
+    return parents
+
+
+def validate_fleet(plan, sessions):
+    """One shared scope, different physical reservations and session tokens."""
+    if set(sessions) != set(plan_hosts(plan)):
+        raise ValueError('Assignment hosts differ from the fixed PLAN')
+    if len({spec['token'] for spec in sessions.values()}) != len(sessions):
+        raise ValueError('Duplicate PBS session token')
+    named = [s['managed_reservation']['slot'] for s in sessions.values() if 'managed_reservation' in s]
+    retained = [s['managed_handoff']['pilot_token'] for s in sessions.values() if 'managed_handoff' in s]
+    if len(set(named)) != len(named) or len(set(retained)) != len(retained):
+        raise ValueError('Select a distinct physical PBS reservation for each host')
+    # Every host can claim every package; reject partial provider placement
+    # instead of repeatedly offering work to an ineligible node.
+    distributed = plan['round']['executor']['distributed']
+    for key in ('preparation_provider_hosts', 'preparation_request_hosts'):
+        for name, eligible in (distributed.get(key) or {}).items():
+            if not set(sessions) <= set(eligible):
+                raise ValueError('Multi-node package pool requires compatible preparation placement: '+name)
+    # One molecule's storage limit remains shared, not one quota per node.
+    policies = [s['profile'].get('storage_limit') for s in sessions.values()]
+    quotas = {(p['limit_bytes'], tuple(sorted(set(p['roots'])))) for p in policies if p}
+    if any(not p for p in policies) or len(quotas) != 1:
+        raise ValueError('Multi-node independent search requires the same molecule storage quota and roots')
+    for s in sessions.values():
+        policy = s['profile']['storage_limit']
+        if not any(Path(s['profile']['pbs']['independent_root']).is_relative_to(Path(root)) for root in policy['roots']):
+            raise ValueError('The shared molecule storage quota must include the new RUN')
 
 
 def on_compute_node():
@@ -130,6 +201,8 @@ def apply(directory, *, generation=None):
                            stdout=subprocess.DEVNULL)
     reference = spec['profile']['pbs']['offline_plan']
     exact_file(reference['path'], encode(plan))
+    if plan['settings'].get('file_assignment_shared_stop') and (root/'independent-search'/'STOP_REQUESTED.json').exists():
+        pilot.stop_session(root/'allocations'/spec['token'])
     result = pilot.attach_managed(root, spec)
     print(json.dumps(result), flush=True)
     exact_file(directory/'APPLIED.json', encode({'token': spec['token'], 'pilot': result.get('pilot'),
@@ -179,8 +252,17 @@ def prepare(run, output, remote_packet, remote_script, instruction):
     fixed_implementation(config)
     settings = spec['hchain']['pbs_offline_search']
     distributed = deepcopy(spec['executor']['distributed'])
-    if len(distributed['pbs']['workers']) != 1 or distributed.get('local_worker') or (distributed.get('relay') or {}).get('workers'):
-        raise ValueError('Select exactly one PBS worker in the ordinary Prepare scope')
+    hosts = [worker['host_id'] for worker in distributed['pbs']['workers']]
+    if (not hosts or len(hosts) != len(set(hosts))
+            or any(not re.fullmatch(r'[A-Za-z0-9_-]+', host) for host in hosts)
+            or distributed.get('local_worker') or (distributed.get('relay') or {}).get('workers')):
+        raise ValueError('Select distinct PBS-only workers in the ordinary Prepare scope')
+    parents = remote_parents(remote_packet, hosts)
+    if not Path(remote_script).is_absolute():
+        raise ValueError('Use a fixed absolute compute-site gateway path')
+    multi = len(hosts) > 1
+    if multi:
+        settings = dict(settings, file_assignment_shared_stop=True)
     if distributed.get('pbs_replacement') or settings.get('retained_pilot'):
         raise ValueError('Use a named reservation or the ordinary managed RUN handoff')
     result = {}
@@ -189,50 +271,67 @@ def prepare(run, output, remote_packet, remote_script, instruction):
         plan = prepare_plan(confirmed_run, settings, round_spec=confirmed_spec)
         if plan is None:
             raise ValueError('Independent plan unavailable for this scope')
+        if multi and len(plan['packages']) < len(hosts):
+            raise ValueError('The fixed scope has fewer independent packages than the selected PBS nodes')
         distributed['pbs_offline_plan'] = plan
         executor = SimpleNamespace(run_dir=confirmed_run, distributed=distributed,
                                    prior_run_dirs=confirmed_spec['executor'].get('prior_run_dirs', ()))
         manager = PbsManager(executor, distributed['pbs'])
         try:
-            host, worker = next(iter(manager.configured.items()))
-            existing = list(manager.state['allocations'].values())
-            if existing:
-                if len(existing) != 1 or existing[0]['status'] != 'INTENT':
+            existing = {}
+            for row in manager.state['allocations'].values():
+                host = row['spec']['profile']['host_id']
+                if host not in manager.configured or host in existing or row['status'] != 'INTENT':
                     raise ValueError('Existing allocation intent must be reconciled')
-                session = existing[0]['spec']
-            else:
-                session = manager._submit(host, worker, dict(independent_blocks=True, uncompleted_blocks=1), intent_only=True)
+                existing[host] = row['spec']
             root = Path(manager.settings['remote_root'])
-            validate(root, session, plan)
+            sessions = {}
+            for host, worker in manager.configured.items():
+                session = existing.get(host)
+                if session is None:
+                    session = manager._submit(host, worker, dict(independent_blocks=True,
+                        uncompleted_blocks=len(plan['packages'])), intent_only=True)
+                validate(root, session, plan)
+                sessions[host] = session
+            if multi:
+                validate_fleet(plan, sessions)
             launcher = manager.future_storage_launcher or manager.storage_launcher
-            packet = dict(root=str(root), spec=session)
-            if launcher and session['python'] == launcher['path']:
-                packet['launcher'] = launcher
-            exact_file(output/'ASSIGNMENT.json', encode(packet))
-            exact_file(output/'OFFLINE_PLAN.json', encode(plan))
             exact_file(confirmed_run/'PBS_PARTITION_PLAN.json', encode(plan))
             # Compatibility for a keeper already running the older pinned
-            # code: one short control job, no new optimization reservation.
+            # code: one short control job per attachment, no new optimization reservation.
             interpreter = manager.settings['gateway_python']
-            if not all(Path(p).is_absolute() for p in (remote_packet, remote_script, interpreter)):
+            if not Path(interpreter).is_absolute():
                 raise ValueError('Use fixed absolute compute-site paths')
-            destination = str(Path(remote_packet)/session['token'])
-            job = '\n'.join(['#!/bin/bash', '#PBS -N RPEa'+session['token'][:11],
-                            '#PBS -q '+session['resources']['queue'], '#PBS -l select=1:ncpus=1:mem=1gb',
-                            '#PBS -l walltime=00:05:00', '#PBS -r n', 'set -eu', 'umask 077',
-                            'exec '+shlex.join([interpreter, '-B', remote_script, '--apply-assignment', destination]), ''])
-            exact_file(output/'attach.pbs', job.encode())
-            exact_file(output/'DELIVERY.json', encode(dict(run=str(confirmed_run), token=session['token'],
-                destination=destination, gateway=remote_script, ssh_alias=manager.settings['ssh_alias'])))
+            tokens = {}
+            for host, session in sessions.items():
+                local = output / host if multi else output
+                token = tokens[host] = session['token']
+                packet = dict(root=str(root), spec=session)
+                if launcher and session['python'] == launcher['path']:
+                    packet['launcher'] = launcher
+                exact_file(local/'ASSIGNMENT.json', encode(packet))
+                exact_file(local/'OFFLINE_PLAN.json', encode(plan))
+                destination = str(Path(parents[host])/token)
+                job = '\n'.join(['#!/bin/bash', '#PBS -N RPEa'+token[:11],
+                                '#PBS -q '+session['resources']['queue'], '#PBS -l select=1:ncpus=1:mem=1gb',
+                                '#PBS -l walltime=00:05:00', '#PBS -r n', 'set -eu', 'umask 077',
+                                'exec '+shlex.join([interpreter, '-B', remote_script, '--apply-assignment', destination]), ''])
+                exact_file(local/'attach.pbs', job.encode())
+                exact_file(local/'DELIVERY.json', encode(dict(run=str(confirmed_run), token=token,
+                    destination=destination, gateway=remote_script, ssh_alias=manager.settings['ssh_alias'])))
+            if multi:
+                exact_file(output/'DELIVERY.json', encode(dict(run=str(confirmed_run), sessions=tokens)))
             # Treat a deliverable attachment intent as an unresolved owner
             # in older ordinary Start/Resume readers too. No local PID or
             # claim of actual worker execution is recorded.
             invocation = uuid.uuid4().hex
             marker = dict(invocation_id=invocation, pid=None, mode='PBS_FILE_ASSIGNMENT',
-                          phase='ASSIGNMENT_PREPARED', token=session['token'], packet=str(output))
+                          phase='ASSIGNMENT_PREPARED', packet=str(output))
+            ownership = {'sessions': tokens} if multi else {'token': next(iter(tokens.values()))}
+            marker.update(ownership)
             exact_file(confirmed_run/'invocations'/invocation/'LAUNCH.json', encode(marker))
             exact_file(confirmed_run/'LAUNCH.json', encode(marker))
-            result.update(status='ASSIGNMENT_PREPARED', token=session['token'], root=str(root), packet=str(output))
+            result.update(status='ASSIGNMENT_PREPARED', root=str(root), packet=str(output), **ownership)
         finally:
             manager.lock.close()
 
@@ -245,6 +344,62 @@ def prepare(run, output, remote_packet, remote_script, instruction):
     return result
 
 
+def selected_packets(output):
+    """Validate the entire local assignment before any network operation."""
+    output = Path(output).resolve()
+    delivery = read(output/'DELIVERY.json')
+    run = Path(delivery['run'])
+    marker = read(run/'LAUNCH.json')
+    if marker.get('mode') != 'PBS_FILE_ASSIGNMENT' or Path(marker['packet']) != output:
+        raise ValueError('Assignment is not the selected RUN intent')
+    multi = 'sessions' in delivery
+    if multi:
+        tokens = delivery['sessions']
+        if tokens != marker.get('sessions') or len(tokens) < 2 or any(
+                not re.fullmatch(r'[A-Za-z0-9_-]+', host) for host in tokens):
+            raise ValueError('Selected multi-node session identities differ')
+        paths = [(host, output/host, token) for host, token in tokens.items()]
+    else:
+        paths = [(None, output, delivery['token'])]
+        if marker.get('token') != delivery['token']:
+            raise ValueError('Selected session identity differs')
+    common = read(run/'PBS_PARTITION_PLAN.json') if multi else None
+    packets = []
+    roots = set()
+    for host, path, token in paths:
+        item, packet = read(path/'DELIVERY.json'), read(path/'ASSIGNMENT.json')
+        plan = read(path/'OFFLINE_PLAN.json')
+        root, spec = Path(packet['root']), packet['spec']
+        validate(root, spec, plan)
+        if (item['run'] != delivery['run'] or item['token'] != token or spec['token'] != token
+                or (multi and (Path(spec['run_id']) != run or spec['profile']['host_id'] != host or plan != common))):
+            raise ValueError('Packet does not match the selected RUN or common PLAN')
+        alias, destination = item['ssh_alias'], Path(item['destination'])
+        if (not re.fullmatch(r'[A-Za-z0-9_.-]+', alias) or not destination.is_absolute()
+                or not re.fullmatch(r'/[A-Za-z0-9_./-]+', str(destination)) or destination.name != token):
+            raise ValueError('Invalid fixed PBS delivery path')
+        roots.add((root, alias))
+        packets.append((host, path, item, spec, root))
+    if multi:
+        if len(roots) != 1:
+            raise ValueError('All PBS sessions must share the same RUN namespace and filesystem')
+        validate_fleet(common, {host: spec for host, _, _, spec, _ in packets})
+    return run, multi, packets
+
+
+def fleet_operation(packets, operation, status, failure_status):
+    """Explicit best-effort delivery to every selected session, never a poller."""
+    outcomes = {}
+    failed = False
+    for host, path, delivery, spec, root in packets:
+        try:
+            outcomes[host] = operation(path, delivery, spec, root)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            failed = True
+            outcomes[host] = dict(status='RECONCILIATION_REQUIRED', token=spec['token'], reason=str(error))
+    return dict(status=failure_status if failed else status, sessions=outcomes)
+
+
 def publish(output, *, legacy_submit=False):
     """Explicit delivery: scp, short shell directory operations, optional qsub.
 
@@ -252,24 +407,27 @@ def publish(output, *, legacy_submit=False):
     legacy keeper the same packet is applied by the short PBS control job.
     No background reconnect or remote Python is executed by this function.
     """
-    output = Path(output).resolve()
-    delivery = read(output/'DELIVERY.json')
-    packet = read(output/'ASSIGNMENT.json')
-    plan = read(output/'OFFLINE_PLAN.json')
-    validate(Path(packet['root']), packet['spec'], plan)
-    run = Path(delivery['run'])
-    marker = read(run/'LAUNCH.json')
+    run, multi, packets = selected_packets(output)
+    if (run/'STOP_REQUESTED.json').exists():
+        raise ValueError('This assignment is no longer the selected launch intent')
+    def operation(path, delivery, spec, root):
+        return publish_one(path, delivery, legacy_submit=legacy_submit, reuse_receipt=multi)
+    if multi:
+        return fleet_operation(packets, operation, 'CONTROL_JOBS_SUBMITTED' if legacy_submit else 'ASSIGNMENTS_PUBLISHED',
+                               'ASSIGNMENT_PUBLICATION_PENDING')
+    _, path, delivery, spec, root = packets[0]
+    return operation(path, delivery, spec, root)
+
+
+def publish_one(output, delivery, *, legacy_submit, reuse_receipt=False):
     token = delivery['token']
-    if (marker.get('mode') != 'PBS_FILE_ASSIGNMENT' or marker['token'] != token
-            or token != packet['spec']['token'] or Path(marker['packet']) != output
-            or (run/'STOP_REQUESTED.json').exists()):
+    if (Path(delivery['run'])/'STOP_REQUESTED.json').exists():
         raise ValueError('This assignment is no longer the selected launch intent')
     alias, destination = delivery['ssh_alias'], Path(delivery['destination'])
-    if (not re.fullmatch(r'[A-Za-z0-9_.-]+', alias) or not destination.is_absolute()
-            or not re.fullmatch(r'/[A-Za-z0-9_./-]+', str(destination)) or destination.name != token):
-        raise ValueError('Invalid fixed PBS delivery path')
     intent = output/'CONTROL_SUBMIT_STARTED.json'
     if legacy_submit and intent.exists():
+        if reuse_receipt and (output/'CONTROL_JOB.json').is_file():
+            return dict(status='CONTROL_JOB_SUBMITTED', job_id=read(output/'CONTROL_JOB.json')['job_id'], token=token)
         raise FileExistsError('Control qsub was already attempted; reconcile its job ID')
     # A partially copied directory is invisible to the keeper until rename.
     temporary = destination.with_name('.'+token+'.incoming-'+uuid.uuid4().hex)
@@ -302,38 +460,65 @@ def publish(output, *, legacy_submit=False):
 
 
 def request_stop(output):
-    output = Path(output).resolve()
-    delivery = read(output/'DELIVERY.json')
-    packet = read(output/'ASSIGNMENT.json')
-    root, spec = Path(packet['root']), packet['spec']
-    validate(root, spec, read(output/'OFFLINE_PLAN.json'))
-    run = Path(delivery['run'])
-    marker = read(run/'LAUNCH.json')
-    if (marker.get('mode') != 'PBS_FILE_ASSIGNMENT' or marker['token'] != spec['token']
-            or Path(marker['packet']) != output):
-        raise ValueError('Assignment is not the selected RUN intent')
+    run, multi, packets = selected_packets(output)
     from time import time
     from trottertracks.rpe_local0_search import write
-    write(run/'STOP_REQUESTED.json', dict(reason='USER_REQUESTED_STOP', requested_epoch=time()))
-    directory = root/'allocations'/spec['token']
-    target = directory/'CONTROL.json'
-    temporary = directory/('.CONTROL-'+uuid.uuid4().hex)
-    payload = '{"stop":true,"release_when_idle":true}'
+    if not (run/'STOP_REQUESTED.json').exists():
+        write(run/'STOP_REQUESTED.json', dict(reason='USER_REQUESTED_STOP', requested_epoch=time()))
+    if multi:
+        # Fence the common package pool before detaching individual workers.
+        # If this short write fails, still try every per-session STOP.
+        shared_error = None
+        try:
+            remote_control(packets[0][2]['ssh_alias'], packets[0][4]/'independent-search'/'STOP_REQUESTED.json',
+                           '{"reason":"USER_REQUESTED_STOP"}')
+        except (OSError, subprocess.SubprocessError) as error:
+            shared_error = str(error)
+        result = fleet_operation(packets, stop_one, 'STOP_REQUESTED_DRAINING', 'PBS_STOP_DELIVERY_PENDING')
+        if shared_error:
+            result.update(status='PBS_STOP_DELIVERY_PENDING', shared_stop_error=shared_error)
+        return result
+    _, path, delivery, spec, root = packets[0]
+    return stop_one(path, delivery, spec, root)
+
+
+def stop_one(output, delivery, spec, root):
+    remote_control(delivery['ssh_alias'], root/'allocations'/spec['token']/'CONTROL.json',
+                   '{"stop":true,"release_when_idle":true}')
+    return dict(status='STOP_REQUESTED_DRAINING', token=spec['token'])
+
+
+def remote_control(alias, target, payload):
+    directory = target.parent
+    temporary = directory/('.'+target.name+'-'+uuid.uuid4().hex)
     command = ('umask 077; '+shlex.join(['mkdir', '-p', str(directory)])+' && '
                +shlex.join(['printf', '%s\\n', payload])+' > '+shlex.quote(str(temporary))+' && '
                +shlex.join(['mv', '-T', str(temporary), str(target)]))
     subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-                    delivery['ssh_alias'], command], check=True, timeout=20)
-    return dict(status='STOP_REQUESTED_DRAINING', token=spec['token'])
+                    alias, command], check=True, timeout=20)
 
 
 def status(output):
     """One explicit read of small receipts; no Python on the login host."""
-    output = Path(output)
+    output = Path(output).resolve()
     delivery = read(output/'DELIVERY.json')
-    packet = read(output/'ASSIGNMENT.json')
-    root, spec = Path(packet['root']), packet['spec']
-    validate(root, spec, read(output/'OFFLINE_PLAN.json'))
+    if 'sessions' not in delivery:
+        # A legacy single packet's status can be read independently of the
+        # local launch marker, including after a successor is selected.
+        packet = read(output/'ASSIGNMENT.json')
+        root, spec = Path(packet['root']), packet['spec']
+        validate(root, spec, read(output/'OFFLINE_PLAN.json'))
+        return status_one(output, delivery, spec, root)
+    _, multi, packets = selected_packets(output)
+    if multi:
+        report = fleet_operation(packets, status_one, 'STATUS_READ', 'STATUS_INCOMPLETE')
+        report['all_sessions_ended'] = all(row.get('SESSION_END.json') is not None for row in report['sessions'].values())
+        return report
+    _, path, delivery, spec, root = packets[0]
+    return status_one(path, delivery, spec, root)
+
+
+def status_one(output, delivery, spec, root):
     session = root/'allocations'/spec['token']
     paths = [Path(delivery['destination'])/name for name in ('APPLIED.json', 'HOLD.json')]
     paths += [session/name for name in ('SESSION_START.json', 'SESSION_END.json')]
@@ -349,6 +534,146 @@ def status(output):
     return dict(zip(lines[::2], (json.loads(value) for value in lines[1::2])))
 
 
+def ended_inventory(plan_path, sessions):
+    """Explicit compute-node-only final inventory; never marks results imported.
+
+    The parent RUN has no central queue. Inspect every durable package after
+    *all* its session owners have ended, and retain unsettled attempts verbatim.
+    """
+    on_compute_node()
+    import fcntl
+    import sqlite3
+    from contextlib import closing
+
+    plan_path = Path(plan_path).resolve()
+    plan = read(plan_path)
+    sha = hashlib.sha256(encode(plan)).hexdigest()
+    root = plan_path.parent.parent
+    if plan_path != root/'offline-plans'/(sha+'.json') or set(sessions) != set(plan_hosts(plan)):
+        raise ValueError('Final inventory must identify the fixed PLAN and every selected host')
+    records, specs = {}, {}
+    for host, token in sessions.items():
+        if not re.fullmatch(r'[0-9a-f]{32}', token):
+            raise ValueError('Invalid session token')
+        directory = root/'allocations'/token
+        end = read(directory/'SESSION_END.json')
+        if end.get('reason') == 'DETACHED_BEFORE_START':
+            # A positively acknowledged STOP before attachment is not a
+            # scientific attempt. It has no physical session to hand off.
+            if ((directory/'SESSION_START.json').exists()
+                    or not read(directory/'CONTROL.json').get('stop')):
+                raise ValueError('Detached session has contradictory launch evidence: '+host)
+            if (directory/'SPEC.json').exists():
+                spec = specs[host] = read(directory/'SPEC.json')
+                validate(root, spec, plan)
+                if spec['token'] != token or spec['profile']['host_id'] != host:
+                    raise ValueError('Detached session identity differs: '+host)
+            records[host] = dict(session=token, session_start=None, session_end=end, pilot=None,
+                                 detached_before_start=True)
+            continue
+        spec = specs[host] = read(directory/'SPEC.json')
+        validate(root, spec, plan)
+        if spec['token'] != token or spec['profile']['host_id'] != host:
+            raise ValueError('Final inventory session identity differs')
+        start, pilot = (read(directory/name) for name in ('SESSION_START.json','PILOT.json'))
+        if (end.get('reason') not in ('WORKER_EXIT', 'WORKER_ERROR') or not start.get('job_id')
+                or pilot.get('managed_host') != host or not pilot.get('token')):
+            raise ValueError('Session does not have paired worker termination evidence: '+host)
+        records[host] = dict(session=token, session_start=start, session_end=end, pilot=pilot)
+    if len(sessions) > 1 and set(specs) == set(sessions):
+        validate_fleet(plan, specs)
+    pilots = [r['pilot']['token'] for r in records.values() if r['pilot'] is not None]
+    if len(set(pilots)) != len(pilots):
+        raise ValueError('Final inventory does not identify distinct reservations')
+    coverage_path = root/'independent-search'/'COVERAGE.json'
+    coverage = read(coverage_path).get('parts', {}) if coverage_path.is_file() else {}
+    packages = {}
+    unsettled = {'ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER'}
+    for unit in plan['packages']:
+        package = unit['id']
+        if not re.fullmatch(r'[0-9a-f]{20}', package):
+            raise ValueError('Invalid package identity')
+        part = root/'independent-search'/'parts'/package
+        record = dict(counts={}, unresolved=[], coverage=coverage.get(package, {}))
+        if part.is_dir():
+            with (part/'OWNER.lock').open('rb') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                queue = part/'distributed'/'QUEUE.sqlite3'
+                if queue.is_file():
+                    with closing(sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
+                        for method, state, count in db.execute('SELECT method,state,count(*) FROM jobs GROUP BY 1,2'):
+                            record['counts'].setdefault(method, {})[state] = count
+                        if any(state not in unsettled | {'QUEUED','ACCEPTED','CANCELLED'}
+                               for states in record['counts'].values() for state in states):
+                            raise ValueError('Unknown queue state in package '+package)
+                        for jid, method, state, attempt, request_sha in db.execute(
+                                "SELECT job_id,method,state,attempt_id,request_sha256 FROM jobs "
+                                "WHERE state IN ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER')"):
+                            record['unresolved'].append(dict(job_id=jid, method=method, state=state,
+                                attempt_id=attempt, request_sha256=request_sha))
+                elif any((part/name).exists() for name in ('jobs','worker','PROGRESS.jsonl','ROUND_RESULT.json')):
+                    raise ValueError('Package has execution evidence but no queue: '+package)
+                else:
+                    record['unstarted'] = True
+        else:
+            record['unstarted'] = True
+        packages[package] = record
+    # A final inventory is ownership evidence only. Preserve original results
+    # and use normal result adoption/collection independently before handoff.
+    return dict(status='HOLD' if any(r['unresolved'] for r in packages.values()) else 'PASS',
+                namespace=root.name, plan_sha256=sha, sessions=records, packages=packages)
+
+
+def collect_reports(output, inventory_file):
+    """Explicit transfer/merge of ended package summaries; raw receipt adoption is separate."""
+    run, multi, packets = selected_packets(output)
+    if not multi:
+        raise ValueError('Use the existing single-node recovery for legacy single-node packets')
+    plan = read(run/'PBS_PARTITION_PLAN.json')
+    inventory = read(inventory_file)
+    root = packets[0][4]
+    alias = packets[0][2]['ssh_alias']
+    tokens = {host: spec['token'] for host, _, _, spec, _ in packets}
+    observed = inventory.get('sessions', {})
+    packages = inventory.get('packages', {})
+    if (inventory.get('status') != 'PASS' or inventory.get('namespace') != root.name
+            or inventory.get('plan_sha256') != hashlib.sha256(encode(plan)).hexdigest()
+            or tokens != {host: row['session'] for host,row in observed.items()}
+            or set(packages) != {p['id'] for p in plan['packages']}):
+        raise ValueError('Final inventory does not match this RUN and its packages')
+    # The existing result reader preserves arbitrary-size exact Q3 integers.
+    sys.path.insert(0, str(ROOT/'src'))
+    from trottertracks.rpe_pbs_offline import publish_partition_view
+    coverage = {}
+    history = run/'distributed'/'pbs'/'offline-history'
+    with tempfile.TemporaryDirectory(prefix='rpe-final-reports-') as temporary:
+        staging = Path(temporary)
+        for package, row in packages.items():
+            saved = row['coverage']
+            if saved.get('counts', {}) != row['counts']:
+                raise ValueError('Final coverage does not yet match the queue inventory: '+package)
+            coverage[package] = dict(saved, counts=row['counts'])
+            reports = saved.get('reports', {})
+            if not set(reports) <= {'ROUND_RESULT.json','SCOPE_MAP.json'}:
+                raise ValueError('Unexpected package report name')
+            for name, size in reports.items():
+                target = staging/package/name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = root/'independent-search'/'reports'/package/name
+                subprocess.run(['scp','-q','-o','BatchMode=yes','-o','ConnectTimeout=10',
+                                alias+':'+str(source),str(target)],check=True)
+                if target.stat().st_size != size:
+                    raise ValueError('Saved package report size differs: '+package+'/'+name)
+                read(target)
+        for file in staging.glob('*/*.json'):
+            exact_file(history/'reports'/file.parent.name/file.name, file.read_bytes())
+    exact_file(history/'coverage'/'file-assignment-final.json', encode(dict(parts=coverage)))
+    exact_file(run/'PBS_FILE_ASSIGNMENT_RECOVERY.json', encode(inventory))
+    publish_partition_view(run)
+    # No fabricated EXIT, harvested flag, or raw result adoption.
+    return dict(status='REPORTS_COLLECTED', ownership=inventory['status'], packages=len(packages))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -357,10 +682,14 @@ def main():
     mode.add_argument('--publish', type=Path, metavar='LOCAL_PACKET')
     mode.add_argument('--stop', type=Path, metavar='LOCAL_PACKET')
     mode.add_argument('--status', type=Path, metavar='LOCAL_PACKET')
+    mode.add_argument('--ended-inventory', type=Path, metavar='REMOTE_PLAN')
+    mode.add_argument('--collect-reports', type=Path, metavar='LOCAL_PACKET')
     parser.add_argument('--output', type=Path)
-    parser.add_argument('--remote-packet')
+    parser.add_argument('--remote-packet', action='append', help='Common legacy directory or HOST=INBOX per node')
     parser.add_argument('--remote-script')
     parser.add_argument('--instruction')
+    parser.add_argument('--session', action='append', help='HOST=TOKEN for the explicit final inventory')
+    parser.add_argument('--inventory-file', type=Path)
     parser.add_argument('--legacy-submit', action='store_true')
     args = parser.parse_args()
     if args.apply:
@@ -372,6 +701,20 @@ def main():
         print(json.dumps(request_stop(args.stop)))
     elif args.status:
         print(json.dumps(status(args.status)))
+    elif args.ended_inventory:
+        if not args.session:
+            parser.error('Final inventory requires every --session HOST=TOKEN')
+        sessions = dict(value.split('=', 1) for value in args.session)
+        if len(sessions) != len(args.session):
+            parser.error('Repeated inventory host')
+        result = ended_inventory(args.ended_inventory, sessions)
+        if args.output:
+            exact_file(args.output, encode(result))
+        print(json.dumps(result))
+    elif args.collect_reports:
+        if not args.inventory_file:
+            parser.error('Report collection requires --inventory-file from the compute-node final inventory')
+        print(json.dumps(collect_reports(args.collect_reports, args.inventory_file)))
     else:
         if not all((args.output, args.remote_packet, args.remote_script, args.instruction)):
             parser.error('Prepare requires --output, --remote-packet, --remote-script and an explicit Start instruction')

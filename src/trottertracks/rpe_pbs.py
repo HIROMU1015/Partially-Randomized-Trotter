@@ -980,11 +980,12 @@ def managed_reservation_slots(settings):
         return {}
     workers = settings.get('workers', ())
     configured = {worker['host_id'] for worker in workers}
+    retained = (settings.get('managed_run_handoff') or {}).get('sessions', {})
     if (not settings.get('namespace_by_run', True) or not isinstance(slots, dict) or not slots
-            or len(configured) != len(workers) or set(slots) != configured or any(not isinstance(slot, str)
+            or len(configured) != len(workers) or set(slots) | set(retained) != configured or any(not isinstance(slot, str)
                 or not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', slot) for slot in slots.values())
             or len(set(slots.values())) != len(slots)
-            or slots.keys() & (settings.get('managed_run_handoff') or {}).get('sessions', {}).keys()):
+            or slots.keys() & retained.keys()):
         raise ValueError('Map each selected PBS logical host to a distinct named reservation')
     return slots
 
@@ -992,10 +993,11 @@ def managed_reservation_slots(settings):
 def select_named_pbs_reservations(distributed, slots, execution_hosts=None):
     """Freeze the explicit PBS placement without starting a reservation."""
     pbs = distributed.get('pbs') or {}
+    retained = (pbs.get('managed_run_handoff') or {}).get('sessions', {})
     workers = [worker for worker in pbs.get('workers', ())
-               if isinstance(slots, dict) and worker['host_id'] in slots]
+               if isinstance(slots, dict) and (worker['host_id'] in slots or worker['host_id'] in retained)]
     selection = dict(pbs, workers=workers, managed_reservations=slots)
-    hosts = list(managed_reservation_slots(selection))
+    hosts = list(managed_reservation_slots(selection)) + list(retained)
     if not hosts or (execution_hosts is not None
                      and (not isinstance(execution_hosts, list) or len(execution_hosts) != len(hosts)
                           or any(not isinstance(host, str) for host in execution_hosts)
@@ -1012,6 +1014,44 @@ def select_named_pbs_reservations(distributed, slots, execution_hosts=None):
     distributed['preparation_profiles'] = {
         host: profile for host, profile in (distributed.get('preparation_profiles') or {}).items() if host in hosts}
     return hosts
+
+
+def file_assignment_fleet_recovery(launch, ended, recovery, plan, allocations, namespace):
+    """A multi-node predecessor is settled only when every session/package is accounted for."""
+    tokens = launch['sessions']
+    expected_packages = {unit['id'] for unit in plan['packages']}
+    rows = recovery.get('sessions', {})
+    packages = recovery.get('packages', {})
+    plan_sha = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    if (recovery.get('status') != 'PASS' or recovery.get('namespace') != namespace
+            or recovery.get('plan_sha256') != plan_sha or len(tokens) < 2
+            or set(tokens) != set(rows) or set(allocations) != set(tokens.values())
+            or set(packages) != expected_packages or not expected_packages
+            or ended.get('session_ends') != {host: r['session_end'] for host,r in rows.items()}
+            or ended.get('pbs_jobs') != {host: (r['session_start'] or {}).get('job_id') for host,r in rows.items()}):
+        raise ValueError('PBS file-assignment predecessor has no settled final fleet inventory')
+    for host, token in tokens.items():
+        row = rows[host]
+        profile = allocations[token]['spec']['profile']
+        if row.get('detached_before_start') is True:
+            if (row['session'] != token or profile['host_id'] != host or row['session_start'] is not None
+                    or row['pilot'] is not None or row['session_end'].get('reason') != 'DETACHED_BEFORE_START'):
+                raise ValueError('PBS file-assignment detached session differs: '+host)
+            continue
+        if (row['session'] != token or row['session_end'].get('reason') not in ('WORKER_EXIT','WORKER_ERROR')
+                or not row['session_start'].get('job_id') or row['pilot'].get('managed_host') != host
+                or not row['pilot'].get('token') or profile['host_id'] != host
+                or not (profile.get('pbs') or {}).get('independent_root')):
+            raise ValueError('PBS file-assignment terminal session differs: '+host)
+    pilot_tokens = [row['pilot']['token'] for row in rows.values() if row['pilot'] is not None]
+    if len(set(pilot_tokens)) != len(pilot_tokens):
+        raise ValueError('PBS file-assignment physical session identities overlap')
+    for row in packages.values():
+        if (row.get('unresolved') or not isinstance(row.get('counts'), dict)
+                or any(state not in ('ACCEPTED','CANCELLED','QUEUED') or type(n) is not int or n < 0
+                       for counts in row['counts'].values() for state,n in counts.items())):
+            raise ValueError('PBS file-assignment predecessor has no settled final package inventory')
+    return rows
 
 
 def managed_run_handoff(run, settings, prior_runs):
@@ -1056,13 +1096,17 @@ def managed_run_handoff(run, settings, prior_runs):
     allocations = read_pbs_state(pbs/'STATE.json')['allocations']
     queue_path = parent/'distributed/QUEUE.sqlite3'
     file_assignment = launch.get('mode') == 'PBS_FILE_ASSIGNMENT' and not queue_path.exists()
+    fleet_recovery = None
     if file_assignment:
         # The standalone compute-node package never creates a central queue.
         # Its real terminal session and final package inventory are the owner
         # evidence, not an invented empty central ledger.
         recovery = read(parent/'PBS_FILE_ASSIGNMENT_RECOVERY.json')
         package_plan = read(parent/'PBS_PARTITION_PLAN.json')
-        if (recovery.get('status') != 'PASS' or recovery.get('session') != launch.get('token')
+        if 'sessions' in launch:
+            fleet_recovery = file_assignment_fleet_recovery(launch, ended, recovery, package_plan,
+                                                             allocations, old_root.name)
+        elif (recovery.get('status') != 'PASS' or recovery.get('session') != launch.get('token')
                 or recovery.get('namespace') != old_root.name
                 or recovery.get('session_end') != ended.get('session_end')
                 or recovery['session_end'].get('reason') not in ('WORKER_EXIT','WORKER_ERROR')
@@ -1085,13 +1129,16 @@ def managed_run_handoff(run, settings, prior_runs):
         record = allocations[token]
         profile = record['spec']['profile']
         if file_assignment:
-            pilot = recovery['pilot']
-            if (token != recovery['session'] or profile['host_id'] != host
+            selected = fleet_recovery[host] if fleet_recovery is not None else recovery
+            if selected.get('detached_before_start') is True:
+                raise ValueError('PBS session detached before startup; no started reservation to hand off: '+host)
+            pilot = selected['pilot']
+            if (token != selected['session'] or profile['host_id'] != host
                     or pilot.get('managed_host') != host or not pilot.get('token')
                     or not (profile.get('pbs') or {}).get('independent_root')):
                 raise ValueError('PBS file-assignment terminal session differs: '+host)
             result[host] = dict(namespace=old_root.name, session=token,
-                                pilot_token=pilot['token'], job_id=recovery['session_start']['job_id'])
+                                pilot_token=pilot['token'], job_id=selected['session_start']['job_id'])
             continue
         observed = record.get('observed') or {}
         if (profile['host_id'] != host or host in incomplete or observed.get('host_id') != host
@@ -3098,6 +3145,8 @@ class PbsManager:
             from .rpe_pbs_offline import independent_plan
             if independent_plan(self.offline_plan):
                 profile['pbs']['independent_root'] = str(Path(self.settings['remote_root'])/'independent-search')
+                if self.offline_plan['settings'].get('file_assignment_shared_stop') is True:
+                    profile['pbs']['file_assignment_shared_stop'] = True
         if (waves := getattr(self.executor, 'distributed', {}).get('pbs_standby_waves')) is not None:
             standby_capacity(dict(cpu_count=resources['ncpus'], memory_bytes=GIB), waves)
             profile['pbs']['standby_waves'] = waves

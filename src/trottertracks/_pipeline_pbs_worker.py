@@ -476,7 +476,12 @@ class AllocationWorker(Worker):
 
     def control(self):
         path = self.directory / 'CONTROL.json'
-        return read(path) if path.exists() else {}
+        value = read(path) if path.exists() else {}
+        pbs = getattr(self, 'profile', {}).get('pbs', {})
+        if (pbs.get('file_assignment_shared_stop') is True
+                and (Path(pbs['independent_root'])/'STOP_REQUESTED.json').exists()):
+            return dict(value, stop=True, release_when_idle=True)
+        return value
 
     def _validate_acquisition(self, assignment):
         settings = self.profile['pbs']

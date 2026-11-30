@@ -1035,6 +1035,8 @@ class OfflineSearch:
         self.input_holds[part.name] = revision
 
     def advance(self, *, disconnected, runnable, batch, stop=False, contact=None):
+        shared_stop = self.independent and self.plan['settings'].get('file_assignment_shared_stop') is True
+        stop = stop or (shared_stop and (self.directory/'STOP_REQUESTED.json').exists())
         if self.process is not None:
             if stop or (not self.independent and not disconnected):
                 self.request_stop()
@@ -1066,6 +1068,8 @@ class OfflineSearch:
         parts = self.parts
         first = self.cursor
         for offset in range(len(parts)):
+            if shared_stop and (self.directory/'STOP_REQUESTED.json').exists():
+                return False
             index = (first + offset) % len(parts)
             part = parts[index]
             if time.monotonic() < self.retry_after.get(part['id'],0):

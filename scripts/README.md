@@ -401,7 +401,8 @@ worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resu
 新規PBS単独探索では `rpe_pbs_file_assignment.py` をRomuTail上で使用する。
 通常Prepareで固定したRUNを対象に、明示的な開始指示のもと `--prepare RUN --output PACKET
 --remote-packet REPORT_DIRECTORY --remote-script GATEWAY.pyz --instruction ...` を実行する。
-通常Startのpreflightと所有確認を経て、PBS全候補を1つの独立packageにまとめる。
+通常Startのpreflightと所有確認を経て、単一ノードならPBS全候補を1つの独立packageにまとめる。
+複数ノードを明示した新規H-chain RUNでは、共通PLANの互いに素なpackageを各計算ノードが独立に取得する。
 `ASSIGNMENT_PREPARED` はローカルの割当準備完了であり、計算開始ではない。
 
 - 新しいkeeperは物理予約generationの `assignments/<session-token>` のファイルを処理する。
@@ -413,6 +414,10 @@ worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resu
   新規zipapp・必要runtime・入力は事前にファイル転送し、計算ノードで確認する。
 - `--status PACKET` は保存済みの割当・開始・終了receiptを一度だけ取得し、
   `--stop PACKET` はSTOPを共有ファイルに配送する。いずれもログインノードでPythonを実行しない。
+- 複数ノードの直接inboxは `--remote-packet HOST=/absolute/assignments` をhostごとに指定する。
+  共通upload先への `--legacy-submit` も利用できる。集約packetを指定した `--publish`・`--status`・`--stop` は全sessionを対象とする。
+- 全sessionの終了後、割当済み計算ノード上で `--ended-inventory REMOTE_PLAN --session HOST=TOKEN ... --output INVENTORY` を実行し、RomuTailに明示的に転送したinventoryを用いて `--collect-reports PACKET --inventory-file INVENTORY` で保存済み集計を統合できる。
+  raw結果の検証・採用は別に行う。集計のみでは終了・回収済みのRUN記録を作らない。
   終了receiptだけで科学結果の回収・所有解除を完了扱いにしない。
 
 通常のログインgateway・定期回収はこの方式に使用しない。旧keeperとの互換制御ジョブの
