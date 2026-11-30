@@ -811,6 +811,10 @@ def part_documents(plan, part, profile, path):
             # the durable block as it changes allocation owner.
             selected['storage_limit']['sample_path'] = str(path/'STORAGE_SAMPLE.json')
     if independent_plan(plan):
+        # The independent controller and native worker share this exact local
+        # spool. Use the existing hash-checked reference transport for Q3;
+        # preparation retains its normal CAS/receipt transport.
+        distributed.setdefault('local_result_manifest', True)
         # Central saved decisions are tied to different host identities.
         # Start with an empty local policy so the normal per-request live
         # dry-check obtains fresh proof instead of treating the policy as absent.
@@ -868,6 +872,10 @@ class OfflineSearch:
             self.profile['slots'] = maximum
             self.profile['slot_policy'].update(mode='auto', initial_slots=initial, max_slots=maximum,
                 separate_task_resources=True, pack_measured_task_classes=True)
+            sizing = (plan['round'].get('executor', {}).get('distributed', {}).get('pbs') or {}).get('allocation_sizing', {})
+            q3_memory = sizing.get('q3_startup_memory_bytes_per_task')
+            if type(q3_memory) is int and q3_memory > 0:
+                self.profile['slot_policy']['q3_trial_memory_bytes'] = q3_memory
             if plan['round'].get('hchain'):
                 self.profile['slot_policy'].update(mixed_cold_preparation_trials=True,
                     preparation_trial_memory_bytes=plan['settings'].get('memory_bytes_per_task') or 0)
@@ -1303,6 +1311,16 @@ class OfflineSearch:
                     if 'host_eligibility' not in settings:
                         settings['host_eligibility'] = {'schema':'RPE_Q3_HOST_ELIGIBILITY_V1','jobs':{}}
                     current = data['executor']['distributed']
+                    # These two fields select same-node transport and
+                    # resource admission, never a scientific request change.
+                    if current.get('local_result_manifest') is True and 'local_result_manifest' not in settings:
+                        settings['local_result_manifest'] = True
+                    for old_profile, new_profile in (
+                            (settings['local_worker'], current['local_worker']),
+                            (settings['preparation_profiles']['local'], current['preparation_profiles']['local'])):
+                        memory = (new_profile.get('slot_policy') or {}).get('q3_trial_memory_bytes')
+                        if type(memory) is int and memory>0:
+                            old_profile.setdefault('slot_policy', {})['q3_trial_memory_bytes'] = memory
                     if current.get('preparation', {}).get('local_shared_git_inputs') is True:
                         settings['preparation']['local_shared_git_inputs'] = True
                     # The new allocation owns a fresh sampler path and

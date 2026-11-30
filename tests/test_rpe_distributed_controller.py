@@ -1855,7 +1855,7 @@ def test_local_state_rpc_coalesces_concurrent_reports(tmp_path):
     from collections import Counter
     ex.state = SimpleNamespace(cv=threading.Condition(),metrics=Counter())
     ex.worker_contact_lock=threading.Lock();ex.worker_contact={}
-    ex.worker_state_batch_lock=threading.Lock();ex.worker_state_batch=None
+    ex.worker_state_batch_lock=threading.Lock();ex.worker_state_write_lock=threading.Lock();ex.worker_state_batch=None
     ex.log=lambda **_:None
     for i in range(8):
         assert ex.store.reserve('TEST',str(i),{'artificial':True},8,True)
@@ -1868,7 +1868,7 @@ def test_local_state_rpc_coalesces_concurrent_reports(tmp_path):
     ex.store.update('local',owners[2]['job_id'],owners[2]['attempt_id'],'COMPLETED_PENDING_TRANSFER')
     ex.store.complete('local',owners[3]['job_id'],owners[3]['attempt_id'],owners[3]['request_sha256'],{'a':'b'})
     with patch.object(ex.store,'report_worker_states',wraps=ex.store.report_worker_states) as write, ThreadPoolExecutor(8) as pool:
-        with ex.state.cv:
+        with ex.worker_state_write_lock:
             futures=[pool.submit(ex.rpc,'/v1/state',p) for p in packets]
             deadline=time.monotonic()+5
             while time.monotonic()<deadline:
@@ -1884,5 +1884,9 @@ def test_local_state_rpc_coalesces_concurrent_reports(tmp_path):
         assert write.call_count==1
     assert ex.state.metrics['worker_state_batch_items']==8
     assert ex.state.metrics['worker_state_batch_commits']==1
+    # A normal notification must commit and respond even while the optimizer
+    # holds its queue lock. The store still checks the exact owner.
+    with ThreadPoolExecutor(1) as pool, ex.state.cv:
+        assert pool.submit(ex.rpc,'/v1/state',packets[0]).result(3)=={'ok':True}
     assert [ex.store.row(o['job_id'])['state'] for o in owners]==[
         'RUNNING','ASSIGNED','COMPLETED_PENDING_TRANSFER','ACCEPTED']+['RUNNING']*4

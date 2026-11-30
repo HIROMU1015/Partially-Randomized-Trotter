@@ -793,3 +793,107 @@ def test_rebuilt_measured_class_releases_old_isolated_trial_with_ram_guard():
     _, limited = R.decide_slots(p,state,resources(cpu=48,memory=4_000_000_000,free=10_000_000),
                                 [running,measured],f,now=3)
     assert limited['slots']==0
+
+
+def test_configured_cold_q3_reservation_keeps_measured_preparations_running():
+    prep='preparation:compile:HCHAIN_SCOPED:fixed:1::'
+    q3='q3:count_dp:FULL_PF:view:adapter:7:26:9'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,
+              q3_trial_memory_bytes=60_000_000)
+    previous=dict(task_resource_peaks={prep:dict(peak_rss_bytes=1_000_000,dp_workers=1)})
+    f=feedback(0,1,ready_task_classes=[q3,prep],ready_task_class_order=[q3]*3+[prep]*80,
+               mixed_task_class_quotas=True,q3_trial_runtime_cpus={q3:8})
+    actual=resources(cpu=96,memory=150_000_000,free=150_000_000)
+    state,offer=R.decide_slots(p,previous,actual,[],f,now=1)
+    assert offer['cold_q3_trial_classes']==[q3]
+    assert offer['admitted_task_class_slots'][q3]==1
+    assert offer['admitted_task_class_slots'][prep]==40
+    assert q3 not in state['task_resource_peaks']
+    active=[dict(state='RUNNING',resource_class=q3,dp_workers=8,peak_rss_bytes=20_000_000,current_rss_bytes=20_000_000)]
+    f['ready_task_class_order']=[prep]*80+[q3]*2
+    state,offer=R.decide_slots(p,state,actual,active,f,now=2)
+    assert offer['admitted_task_class_slots']=={prep:40}
+    assert q3 not in state['task_resource_peaks']
+    # Even during the mixed trial, a drop of actual RAM admission stops
+    # additional preparation allocations rather than counting the trial twice.
+    state,limited=R.decide_slots(p,state,resources(cpu=96,memory=150_000_000,free=30_000_000),active,f,now=3)
+    assert limited['slots']==0
+    # A trial ending without a valid sample retains the original isolated
+    # path rather than repeatedly co-running an unmeasured class.
+    f['ready_task_class_order']=[q3]+[prep]*80
+    state,isolated=R.decide_slots(p,state,actual,[],f,now=4)
+    assert isolated['isolated_resource_class']==q3 and isolated['slots']==1
+
+
+def test_cold_q3_trial_requires_exact_cpu_declaration_and_combined_ram():
+    prep='preparation:compile:HCHAIN_SCOPED:fixed:1::'
+    q3='q3:count_dp:FULL_PF:view:adapter:7:26:9'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,q3_trial_memory_bytes=60_000_000)
+    prev=dict(task_resource_peaks={prep:dict(peak_rss_bytes=1_000_000,dp_workers=1)})
+    f=feedback(0,1,ready_task_class_order=[q3]+[prep]*10,mixed_task_class_quotas=True)
+    _,cold=R.decide_slots(p,prev,resources(cpu=96,memory=150_000_000,free=150_000_000),[],f,now=1)
+    assert cold['stage']=='ISOLATED_RESOURCE_CLASS_TRIAL'
+    f['q3_trial_runtime_cpus']={q3:8}
+    _,low=R.decide_slots(p,prev,resources(cpu=96,memory=150_000_000,free=40_000_000),[],f,now=2)
+    assert low['slots']==0
+
+
+def test_finite_support_serial_accounting_retains_science_and_memory():
+    # Exact immutable adapter/kernel, not an inference from shot size.
+    runtime={'dp_workers':2,'adapter_manifest':{'commit':'fixed','files':dict(R._FINITE_SUPPORT_SERIAL_FILES)}}
+    request={'method':'PR_DF','route':{'view_commit':'view'},'N_X':[8]*13,'N_Y':[8]*13}
+    evaluator='RPE_FINITE_SUPPORT_MSE_V1'
+    assert R.runtime_cpu_footprint(runtime,request=request,evaluator=evaluator)==1
+    assert R.runtime_cpu_footprint(runtime,request=request,evaluator=None)==2
+    assert R.runtime_cpu_footprint(dict(runtime,library_threads=2),request=request,evaluator=evaluator)==2
+    assert R.runtime_cpu_footprint(dict(runtime,task_cpu_count=2),request=request,evaluator=evaluator)==2
+    assert R.runtime_cpu_footprint(dict(runtime,adapter_manifest={'commit':'fixed','files':{}}),evaluator=evaluator)==2
+    kind=R.measured_resource_class(request,evaluator,runtime)
+    normal=R.measured_resource_class(request,None,runtime)
+    p=dict(profile(separate_task_resources=True,pack_measured_task_classes=True),route_profiles=[{'view_commit':'view','profile':runtime}])
+    old=dict(task_resource_peaks={
+        kind:dict(dp_workers=2,peak_rss_bytes=1_000_000,observed_cpu_cores=.95),
+        normal:dict(dp_workers=2,peak_rss_bytes=3_000_000)})
+    f=feedback(0,1,ready_task_class_order=[kind]*96,mixed_task_class_quotas=True)
+    state,offer=R.decide_slots(p,old,resources(cpu=96,memory=350_000_000,free=350_000_000),[],f,now=1)
+    assert offer['capacity']==96
+    assert state['task_resource_peaks'][kind]==dict(dp_workers=1,peak_rss_bytes=1_000_000,observed_cpu_cores=.95)
+    assert state['task_resource_peaks'][normal]['dp_workers']==2
+    assert old['task_resource_peaks'][kind]['dp_workers']==2
+
+
+def test_hchain_price_workload_classes_use_exact_cas_and_broad_peak_until_measured(tmp_path):
+    import hashlib
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+    cache=ArtifactCache(tmp_path/'cas')
+    def packet(q):
+        plan=dict(scope=dict(system='fixture',price_paths=3),binding={'rank':2},compiler={'fixed':True},
+                  designs=[dict(anchors=[dict(id='cell',q=q,prefix=2,R_outer=4,method='PR',formula='fixture')],holdout=None)])
+        raw=json.dumps(plan,sort_keys=True).encode();sha=hashlib.sha256(raw).hexdigest()
+        cache.put_file(_write_fixture(raw,sha),sha)
+        return {'preparation':{'provider':'HCHAIN_SCOPED','stage':'compile','source':{'commit':'fixed'},
+                   'inputs':{'PLAN.json':sha},'command':['--targets','[["cell",0]]']}}
+    def _write_fixture(raw,sha):
+        p=tmp_path/sha;p.write_bytes(raw);return p
+    small,large=packet(2),packet(128)
+    a=R.preparation_workload(small,artifact_cache=cache)
+    b=R.preparation_workload(large,artifact_cache=cache)
+    assert a['peak_units']==14 and b['peak_units']==896
+    broken=json.loads(json.dumps(small))
+    broken['preparation']['inputs']['PLAN.json']='0'*64
+    assert R.preparation_workload(broken,artifact_cache=cache) is None
+    runtime={'task_cpu_count':1}
+    broad=R.measured_resource_class(small,runtime=runtime,preparation_detail=True)
+    light=R.measured_resource_class(small,runtime=runtime,preparation_detail=True,workload=a)
+    heavy=R.measured_resource_class(large,runtime=runtime,preparation_detail=True,workload=b)
+    assert light!=heavy and light.startswith(broad+':HCHAIN_PRICE_LOAD_V1:')
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True)
+    state=dict(task_resource_peaks={broad:dict(peak_rss_bytes=4_000_000,dp_workers=1)})
+    f=feedback(0,1,ready_task_class_order=[light]*80,mixed_task_class_quotas=True)
+    facts=resources(cpu=32,memory=60_000_000,free=60_000_000)
+    state,offer=R.decide_slots(p,state,facts,[],f,now=1)
+    assert offer['capacity']==10 and light not in state['task_resource_peaks']
+    completed=dict(state='TRANSFERRED',terminal_success=True,resource_class=light,dp_workers=1,peak_rss_bytes=1_000_000)
+    state,offer=R.decide_slots(p,state,facts,[completed],f,now=2)
+    assert offer['capacity']==32 and state['task_resource_peaks'][light]['peak_rss_bytes']==1_000_000
+    assert state['task_resource_peaks'][broad]['peak_rss_bytes']==4_000_000

@@ -36,7 +36,7 @@ if hasattr(sys, 'set_int_max_str_digits'):
 
 
 STATES = {'ASSIGNED', 'STARTING', 'RUNNING', 'UNKNOWN', 'COMPLETED_PENDING_TRANSFER', 'TRANSFERRED'}
-TERMINAL_RESOURCE_VERSION = 2
+TERMINAL_RESOURCE_VERSION = 3
 
 
 def canonical(value):
@@ -815,7 +815,7 @@ class Worker:
             job.update(resource_class=Resources.measured_resource_class(assignment['request'],
                 assignment.get('q3_evaluator'), saved, preparation_detail=True,
                 workload=assignment.get('preparation_workload')),
-                dp_workers=Resources.runtime_cpu_footprint(saved, request=assignment['request']),
+                dp_workers=Resources.runtime_cpu_footprint(saved, request=assignment['request'], evaluator=assignment.get('q3_evaluator')),
                 peak_rss_bytes=max(previous.get('peak_rss_bytes',0), q3_peak),
                 observed_cpu_cores=previous.get('observed_cpu_cores',0))
             observation = Resources.owned_preparation_observation(attempt, assignment, saved, job['peak_rss_bytes'])
@@ -906,7 +906,7 @@ class Worker:
                                                      workload=assignment.get('preparation_workload'))
             # Previously assigned attempts may predate evaluator metadata. Their
             # samples stay in the conservative count-DP profile.
-            job = dict(state=resource, resource_class=kind, dp_workers=Resources.runtime_cpu_footprint(saved, request=assignment['request']),
+            job = dict(state=resource, resource_class=kind, dp_workers=Resources.runtime_cpu_footprint(saved, request=assignment['request'], evaluator=assignment.get('q3_evaluator')),
                        peak_rss_bytes=peak,current_rss_bytes=sample['rss_bytes'],
                        rss_high_water_sum_bytes=max(previous.get('rss_high_water_sum_bytes',0),sample.get('rss_high_water_sum_bytes',0)),
                        **cpu_observation)

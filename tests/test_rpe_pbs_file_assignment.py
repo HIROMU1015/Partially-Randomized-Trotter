@@ -159,7 +159,7 @@ def test_legacy_control_job_is_submitted_once_without_login_python(tmp_path):
     with patch.object(assignment.subprocess, 'run'), \
             patch.object(assignment.subprocess, 'check_output', return_value='456.prism\n') as submit:
         assert assignment.publish(packet, legacy_submit=True)['job_id'] == '456.prism'
-        assert '/opt/pbs/bin/qsub' in submit.call_args.args[0][-1]
+        assert '/opt/pbs/bin/qsub -f ' in submit.call_args.args[0][-1]
         with pytest.raises(FileExistsError):
             assignment.publish(packet, legacy_submit=True)
         submit.assert_called_once()

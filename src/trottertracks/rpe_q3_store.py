@@ -820,7 +820,9 @@ class JobStore:
         # Preserve the exact operational envelope while replay is still
         # possible. A worker's status detail is not a new assignment.
         detail = dict(detail or {})
-        if state == 'ASSIGNED' and 'preparation_workload' in previous:
+        if 'preparation_workload' in previous:
+            # The controller and worker must account for the same immutable
+            # workload class for the entire owned attempt, not only replay.
             detail['preparation_workload'] = previous['preparation_workload']
         for field in ('pbs_launch_resources', 'pbs_allocation_token', 'storage_reservation_bytes'):
             if field in previous:

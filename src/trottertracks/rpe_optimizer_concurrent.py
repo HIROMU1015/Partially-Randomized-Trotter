@@ -1389,6 +1389,7 @@ class DistributedExecutor(ConcurrentExecutor):
         self.transfer_locks = tuple(threading.Lock() for _ in range(32))
         self.launch_marker_lock = threading.Lock()
         self.worker_state_batch_lock = threading.Lock()
+        self.worker_state_write_lock = threading.Lock()
         self.worker_state_batch = None
         self.eligibility_policy_cache = {}
         self.live_readiness_inflight = {}
@@ -2227,6 +2228,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 runtime = ((row['eligibility'] or {}).get('execution_profiles') or {}).get(host)
                 if runtime is None:
                     return None
+                from .rpe_q3_resources import runtime_cpu_footprint as measured_cpu_footprint
+                evaluator=((row.get('eligibility') or {}).get('host_decisions') or {}).get(host, {}).get('evaluator')
+                from .rpe_q3_resources import finite_support_serial
+                if finite_support_serial(runtime, evaluator):
+                    return measured_cpu_footprint(runtime, request=row['request'], evaluator=evaluator), 0
                 return runtime_cpu_footprint(profile, runtime), 0
 
             try:
@@ -2778,8 +2784,14 @@ class DistributedExecutor(ConcurrentExecutor):
         runtime = eligibility.get('execution_profiles', {}).get(host)
         if runtime is not None:
             version = (self.hosts.get(host, {}).get('resource_report') or {}).get('preparation_class_version')
+            workload = None
+            if version == 3:
+                if row.get('attempt_id') and row.get('state') not in ('QUEUED','CANCELLED'):
+                    workload = (row.get('detail') or {}).get('preparation_workload')
+                else:
+                    workload = preparation_workload(row['request'], artifact_cache=getattr(self,'artifact_cache',None))
             return measured_resource_class(row['request'], decision.get('evaluator'), runtime,
-                preparation_detail=version in (2, 3), workload=preparation_workload(row['request']) if version == 3 else None)
+                preparation_detail=version in (2, 3), workload=workload)
         return resource_class(row['request'], decision.get('evaluator'))
 
     def _fits_host_task_class(self, host, row):
@@ -2850,7 +2862,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 row = rows.get(sample.get('job_id'))
                 if (not row or row['host_id'] != host or row['attempt_id'] != sample.get('attempt_id')
                         or row['request_sha256'] != sample.get('request_sha256')):continue
-                workload = preparation_workload(row['request'])
+                workload = preparation_workload(row['request'], artifact_cache=getattr(self,'artifact_cache',None))
                 if workload is None:continue
                 identity = row['attempt_id']
                 old = updated.get(identity, {})
@@ -2996,6 +3008,9 @@ class DistributedExecutor(ConcurrentExecutor):
         capacity_ready = 0
         ready_classes = set()
         declared_classes = {}
+        q3_trial_cpus = {}
+        q3_trial_memory = ((local.get('slot_policy') or {}).get('q3_trial_memory_bytes')
+                           if host == local.get('host_id') else None)
         class_order = []
         pending_class_order = []
         observed = self.hosts.get(host, {})
@@ -3010,9 +3025,14 @@ class DistributedExecutor(ConcurrentExecutor):
             runtime=(row.get('eligibility') or {}).get('execution_profiles', {}).get(host) or {}
             memory=runtime.get('task_memory_bytes') or 0
             cpus=runtime.get('task_cpu_count') or runtime.get('dp_workers')
-            if (row['request'].get('preparation') or {}).get('provider') == 'HCHAIN_SCOPED':
+            evaluator=((row.get('eligibility') or {}).get('host_decisions') or {}).get(host, {}).get('evaluator')
+            if ((row['request'].get('preparation') or {}).get('provider') == 'HCHAIN_SCOPED'
+                    or not row['request'].get('preparation') and runtime):
                 from .rpe_q3_resources import runtime_cpu_footprint
-                cpus = runtime_cpu_footprint(runtime, request=row['request'])
+                cpus = runtime_cpu_footprint(runtime, request=row['request'], evaluator=evaluator)
+            if (type(q3_trial_memory) is int and q3_trial_memory>0 and kind.startswith('q3:')
+                    and runtime and type(cpus) is int and cpus>0):
+                q3_trial_cpus[kind] = max(cpus, q3_trial_cpus.get(kind,0))
             if row['request'].get('preparation') and type(cpus) is int and cpus>0:
                 from .rpe_q3_resources import comparable_preparation_memory
                 from .rpe_preparation_worker import digest as profile_digest
@@ -3089,7 +3109,9 @@ class DistributedExecutor(ConcurrentExecutor):
             decision_wait_scope='SUM_SELECTED_JOB_DEPENDENCY_WAIT_SPANS_SAME_CONTROLLER_CLOCK',
             ready_jobs=ready, ready_jobs_now=ready_now, capacity_ready_jobs=capacity_ready,
             ready_task_classes=sorted(ready_classes), capacity=self.capacity,
-            **({'ready_task_class_order': class_order or pending_class_order, 'mixed_task_class_quotas': True, 'declared_task_class_resources': declared_classes} if class_admission else {}))
+            **({'ready_task_class_order': class_order or pending_class_order, 'mixed_task_class_quotas': True,
+                'declared_task_class_resources': declared_classes,
+                **({'q3_trial_runtime_cpus': q3_trial_cpus} if q3_trial_memory else {})} if class_admission else {}))
 
     def _restore_queued_eligibility(self,row,policy):
         """Reuse the fixed durable request's proof, not any stale worker offer."""
@@ -4909,21 +4931,33 @@ class DistributedExecutor(ConcurrentExecutor):
             batch.append((value, reply))
         if leader:
             # Allow concurrent native lanes a brief opportunity to gather.
-            # While the queue lock is busy, gathering continues up to 32.
-            time.sleep(0.005)
+            # While the direct ledger writer is busy, gathering continues up to 32.
             try:
-                with self._rpc_queue_lock('/v1/state', host):
+                time.sleep(0.005)
+                waiting = time.monotonic()
+                # These reports update only the attempt ledger. The store's
+                # ownership/transition checks and SQLite transaction serialize
+                # them with claims, completion and requeue. They must not
+                # hold the optimizer's queue lock during a slow disk commit.
+                # UNKNOWN keeps its original reconciliation path under cv.
+                with self.worker_state_write_lock:
+                    acquired = time.monotonic()
                     with self.worker_state_batch_lock:
                         if self.worker_state_batch is batch:
                             self.worker_state_batch = None
                     rows = self.store.report_worker_states((host, report) for report, _ in batch)
-                    self.state.metrics['worker_state_batch_items'] += len(rows)
-                    self.state.metrics['worker_state_batch_commits'] += 1
+                    written = time.monotonic()
+                    with self.worker_state_batch_lock:
+                        self.state.metrics['worker_state_batch_items'] += len(rows)
+                        self.state.metrics['worker_state_batch_commits'] += 1
                 for (report, result), row in zip(batch, rows):
                     if isinstance(row, Exception):
                         result.set_exception(row)
                     else:
                         result.set_result(self._worker_state_reply(row, report))
+                if written-waiting >= 1:
+                    self.log(event='WORKER_STATE_BATCH_WRITE_TIMING',host_id=host,items=len(rows),
+                             wait_seconds=acquired-waiting,write_seconds=written-acquired)
             except BaseException as error:
                 with self.worker_state_batch_lock:
                     if self.worker_state_batch is batch:
@@ -5524,7 +5558,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     detail['pbs_allocation_token'] = pbs_offer['allocation_token']
                 if report.get('preparation_class_version') == 3:
                     from .rpe_q3_resources import preparation_workload
-                    workload = preparation_workload(row['request'])
+                    workload = preparation_workload(row['request'], artifact_cache=getattr(self,'artifact_cache',None))
                     if workload:detail['preparation_workload'] = workload
                 planned[row['job_id']] = (task, standby)
                 if class_quotas is not None:
@@ -6092,7 +6126,8 @@ class DistributedExecutor(ConcurrentExecutor):
             snapshot.state = copy(self.state)
             snapshot.state.cv = threading.Condition()
             snapshot.state.tasks = {job: copy(task) for job, task in self.state.tasks.items()}
-            snapshot.state.metrics = self.state.metrics.copy()
+            with self.worker_state_batch_lock:
+                snapshot.state.metrics = self.state.metrics.copy()
             snapshot.state.queue_observer_profile=dict(getattr(self.state,'queue_observer_profile',{}))
             snapshot.state.by_method = {m: counts.copy() for m, counts in self.state.by_method.items()}
             snapshot.hosts = self.hosts.copy()

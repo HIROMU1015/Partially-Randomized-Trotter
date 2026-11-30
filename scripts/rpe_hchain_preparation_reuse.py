@@ -276,7 +276,7 @@ def _recover_inconclusive_resource_classes(prior, work, profile):
                     if type(observed) not in (int,float) or not math.isfinite(observed) or observed < 0:
                         observed = 0
                     for key, value in dict(peak_rss_bytes=max(peak, owned_peak),
-                            dp_workers=resources.runtime_cpu_footprint(runtime, request=request),
+                            dp_workers=resources.runtime_cpu_footprint(runtime, request=request, evaluator=assignment.get('q3_evaluator')),
                             observed_cpu_cores=observed).items():
                         sample[key] = max(sample.get(key, 0), value)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):

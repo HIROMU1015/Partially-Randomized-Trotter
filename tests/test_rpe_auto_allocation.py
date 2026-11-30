@@ -162,6 +162,20 @@ class AutoAllocationTests(unittest.TestCase):
             self.assertEqual(feedback['ready_jobs'],1)
             self.assertEqual(feedback['ready_task_class_order'],['small'])
 
+    def test_cold_q3_feedback_uses_selected_runtime_footprint(self):
+        ex=self.executor(); _,facts=self.jobs(ex,2,['local'])
+        ex.distributed['local_worker']=dict(host_id='local',slot_policy={
+            'separate_task_resources':True,'q3_trial_memory_bytes':123456})
+        self.poll(ex,'local',facts,slots=0,observe=True)
+        rows=ex.store.rows_for(facts)
+        for row in rows.values():
+            row['eligibility']['execution_profiles']={'local':{'dp_workers':7,'task_cpu_count':8}}
+        kind='q3:count_dp:METHOD:view:adapter:7:26:9'
+        with patch.object(ex,'_task_resource_class',return_value=kind):
+            feedback=ex._capacity_feedback('local',queue_rows=rows,ready_preparations={})
+        self.assertEqual(feedback['q3_trial_runtime_cpus'],{kind:8})
+        self.assertEqual(feedback['ready_task_class_order'],[kind,kind])
+
     def test_relay_class_feedback_does_not_require_readiness_worker_knob(self):
         ex=self.executor(); _,facts=self.jobs(ex,2,[WSL])
         ex.distributed.pop('live_readiness_max_workers',None)

@@ -1285,3 +1285,12 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 - 旧workerの終端メタデータindexは新しい実測判定で再構築する。同一物理ノード・固定plan・互換runtimeの終了済み先行RUNについて、旧slot cacheから漏れた受理済みINCONCLUSIVEの資源receiptも復元する。旧台帳・原本・slot状態は書き換えず、新しいRUNには比較可能な資源classの実測最大値だけを引き継ぐ。
 - ローカルnative workerから並行する通常状態通知を最大32件のSQLite transactionにまとめる。受付API・各attemptの所有、状態遷移、個別応答、原本受理を維持する。UNKNOWNの照合・復帰は従来経路のまま。H-chainの独立した準備完了登録は最大16件ずつ既存の要求・適格性・科学予算・既知の失敗／再利用確認を通して予約し、commit後に計算ノード内の実行キューへ反映する。
 - 実機への配備は固定releaseを用いる通常切替で行う。`ledger_batching` の件数/commit数で実際のまとめ具合も観測できる。比較指標は同じ工程の単位時間当たりの完了件数、CPU使用率、枠待ち・台帳待ち、RAM余裕。人工試験は予約・照合・状態再送の技術的検証であり、実機の改善率は切替後に測定する。
+
+### 独立探索のCPU割当・準備負荷・ノード内転送の改善（2026-12-01）
+
+- 既存のQ3資源class、完了実測の引継ぎ、空きRAM確認、1.5倍のRSS余裕を維持する。固定allocationに `q3_startup_memory_bytes_per_task` がある場合、未計測Q3を一件だけ、その設定値と確定runtimeのCPU予約を用いて既計測の独立作業と並行できる。合計枠と現在の空きRAMの両方を検査し、十分な余裕がない場合は従来の隔離計測を維持する。暫定予約を実測に記録せず、正常な終端計測を得られなかったclassの次回は単独計測とする。科学的な再試行はこの処理が開始しない。
+- 有限サポートQ3の既知の直列評価器については、固定adapterとkernelの一致および1ライブラリスレッドを条件に、未使用のDP pool分をCPU予約から除く。明示CPU設定、観測CPU使用量、実測メモリと科学DP数は維持する。未知のadapterや通常のcount DPは従来の予約に従う。
+- H-chainのcompile/auditでは既存CASの固定PLANと対象cellから、従来のprice優先度と同じ負荷指標を資源classにも用いる。方式、固定view・source、CPU数、負荷規模が異なるものを区別し、旧来の同じprovider・stage・source・CPU数の大分類の実測値を初期予約に利用する。細分類の実測成功後にその実測値を使う。大分類からの暫定値は新たな実測として保存しない。
+- 同一ノードの独立controller/workerでは、既存のhash照合付きローカルQ3結果manifest転送を既定で使用する（明示無効化設定は保持する）。原本・所有・終了照合、準備CASの検証は従来どおり。通常状態通知のまとめ書きはSQLite上の既存attempt・状態遷移照合を維持しながら、探索全体のキューlockから分離する。長い書込み待ちは `WORKER_STATE_BATCH_WRITE_TIMING` で観測する。UNKNOWN照合は従来のlockを使う。
+- compile/auditのX/Y軸並列は既存機能を利用し、必要な分子・工程だけに `pbs_preparation_resources` の2 CPU設定を選べる。1 CPUの計測値を2 CPUの実測と見なさず、選択したCPU数の新classで資源観測を行う。H8等の将来の新規RUNでは既存 `packages_per_node` でノード間の残作業の偏りを軽減できるが、固定済みのpackageや科学予算を稼働中に再分割しない。
+- 旧keeperへの短時間の制御ジョブは `qsub -f` を用い、ログインノードにqsubのバックグラウンド処理を残さない。これらの変更は通常の停止・照合・固定release切替で反映する。実機の速度・CPU改善率は配備後の実測が必要であり、人工回帰試験から推定しない。

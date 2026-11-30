@@ -185,6 +185,7 @@ def test_independent_preparation_export_and_exact_reuse(tmp_path, hchain, invali
     from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
     from trottertracks.rpe_pbs_offline import pbs_parts
     run=tmp_path/'central';plan=independent_fixture(run)
+    plan['round']['executor']['distributed']['pbs'] = {'allocation_sizing': {'q3_startup_memory_bytes_per_task': 3*rpe_pbs.GIB}}
     if delta:
         plan['round']['executor'].setdefault('distributed',{})['offline_export_delta']=True
         atomic(run/'PBS_PARTITION_PLAN.json',plan)
@@ -200,6 +201,7 @@ def test_independent_preparation_export_and_exact_reuse(tmp_path, hchain, invali
     search=OfflineSearch(plan,profile,allocation,{'cpu_count':8,'maximum_slots':8,'memory_bytes':12*rpe_pbs.GIB},
                          popen=lambda *a,**k:SimpleNamespace(poll=lambda:None))
     policy=search.profile['slot_policy']
+    assert policy['q3_trial_memory_bytes']==3*rpe_pbs.GIB
     assert policy.get('mixed_cold_preparation_trials',False) is hchain
     if hchain:
         assert policy['preparation_trial_memory_bytes']==plan['settings']['memory_bytes_per_task']
@@ -311,6 +313,7 @@ def test_packages_supply_multiple_widths_and_publish_global_minimum(tmp_path, mo
     profile={'host_id':'pbs0','slots':24,'dp_workers':4,'pbs':{'library_threads':1}}
     path=tmp_path/'independent'/'parts'/packages[0]['id'];path.mkdir(parents=True)
     _,child=part_documents(plan,packages[0],profile,path)
+    assert child['executor']['distributed']['local_result_manifest'] is True
     assert child['executor']['distributed']['host_eligibility'] == {'schema':'RPE_Q3_HOST_ELIGIBILITY_V1','jobs':{}}
     assert set(child['methods'])=={'PR_PAULI','FULL_PF'}
     def report(config,cost):
@@ -616,7 +619,9 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
     path = tmp_path/'part';path.mkdir()
     profile = dict(host_id='pbs0', slots=12, dp_workers=7, root='/fixed', pbs={})
     problem, old = offline.part_documents(plan, unit, profile, path)
+    old['executor']['distributed'].pop('local_result_manifest')  # pre-upgrade transport
     atomic(path/'PROBLEM.json', problem);atomic(path/'ROUND.json', old)
+    profile['slot_policy'] = {'q3_trial_memory_bytes': 3*rpe_pbs.GIB}
     adapter = dict(adapter_root='/updated-adapter',adapter_manifest=dict(commit='new',files={'scripts/run_rpe_optimizer_q3_job.py':'hash'}))
     profile['pbs']['offline_controller_overlay'] = dict(base_source=plan['settings']['source'], q3_adapter=adapter)
     _, new = offline.part_documents(plan, unit, profile, path)
@@ -625,6 +630,8 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
         if name == 'preparation_profiles': target = target['local']
         assert all(target[k]==v for k,v in adapter.items())
         assert target['root']=='/fixed'
+        assert target['slot_policy']['q3_trial_memory_bytes']==3*rpe_pbs.GIB
+    assert new['executor']['distributed']['local_result_manifest'] is True
     search=object.__new__(offline.OfflineSearch)
     search.plan=plan;search.profile=profile;search.independent=True;search.claim=None
     search._entry=lambda:tmp_path/'entry.py';search._recover_fixed_input_failure=lambda *_:None

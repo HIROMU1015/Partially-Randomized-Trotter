@@ -470,7 +470,7 @@ def publish_one(output, delivery, *, legacy_submit, reuse_receipt=False):
         # Mark before qsub so a lost reply cannot submit another control job.
         with intent.open('x') as stream:
             json.dump({'token': token}, stream)
-        accepted = subprocess.check_output([*ssh, shlex.join(['/opt/pbs/bin/qsub', str(destination/'attach.pbs')])],
+        accepted = subprocess.check_output([*ssh, shlex.join(['/opt/pbs/bin/qsub', '-f', str(destination/'attach.pbs')])],
                                            text=True, timeout=30).strip()
         exact_file(output/'CONTROL_JOB.json', encode({'job_id': accepted}))
         return dict(status='CONTROL_JOB_SUBMITTED', job_id=accepted, token=token)
