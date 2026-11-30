@@ -379,9 +379,11 @@ def resolve(config, request):
                 or config.get('absolute_kappa_schedule') is not True
                 or set(methods) - {'FULL_PF', 'TRUNCATED_PF', 'PR_DF'}):
             raise RequestError('scope.optimization_rule', 'Adaptive boundaries require the fixed H4 schedule entry')
-        required_widths = [str(n) for n in range(1, 21)]
-        if any(canonical['per_method'].get(m, {}).get('delta_over_h_values') != required_widths for m in methods):
-            raise RequestError('scope.optimization_rule', 'Specify the integer width ratios 1 through 20 for every method')
+        allowed_widths = {str(n) for n in range(1, 21)}
+        for method in methods:
+            widths = canonical['per_method'].get(method, {}).get('delta_over_h_values') or []
+            if not widths or set(widths) - allowed_widths:
+                raise RequestError('scope.optimization_rule', 'Select integer width ratios within 1 through 20 for every method')
         for method in methods:
             if problem['methods'][method]['family'] == 'PF':
                 spec['method_overrides'][method]['requested_step_cap'] = '2'
