@@ -18,8 +18,12 @@ def load_overlay():
     selection = json.loads((root/'NATIVE_WORKER_OVERLAY.json').read_bytes())
     base = Path(selection['base_root']).resolve()
     names = ('rpe_q3_timing', 'rpe_host_profiles', 'rpe_q3_resources', 'rpe_worker_storage', 'rpe_q3_worker')
-    if set(selection['modules']) != set(names):
-        raise ValueError('Incomplete native worker operational overlay')
+    modules = set(selection['modules'])
+    required = set(names)
+    if not required <= modules <= required | {'rpe_q3_recovery'}:
+        raise ValueError('Incomplete or unsupported native worker operational overlay')
+    if 'rpe_q3_recovery' in modules:
+        names = (*names[:-1], 'rpe_q3_recovery', names[-1])
     sys.path.insert(0, str(base/'src'))
     import trottertracks
     for name in names:
@@ -57,7 +61,8 @@ def main():
         print('NATIVE_WORKER_IMPORTS_PASS')
         print(json.dumps({name:getattr(sys.modules.get('trottertracks.'+name),'__file__',None)
                           for name in ('rpe_q3_timing','rpe_host_profiles','rpe_q3_resources',
-                                       'rpe_worker_storage','rpe_q3_worker')}))
+                                       'rpe_worker_storage','rpe_q3_worker','rpe_q3_recovery')
+                          if 'trottertracks.'+name in sys.modules}))
         return
     if '--mailbox' in sys.argv and sys.argv[sys.argv.index('--mailbox')+1:sys.argv.index('--mailbox')+2] == ['storage-sample']:
         # The selected operational worker can expose a newer mailbox action

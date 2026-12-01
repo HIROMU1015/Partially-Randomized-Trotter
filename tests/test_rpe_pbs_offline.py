@@ -517,7 +517,7 @@ def test_controller_overlay_preserves_fixed_entry_and_checks_identity(tmp_path):
     entry=tmp_path/'scripts'/'run_rpe_schedule_search.py'
     entry.parent.mkdir();entry.write_text('pass')
     modules={}
-    for name in ('rpe_host_profiles','rpe_q3_resources','rpe_q3_store','rpe_preparation_bridge',
+    for name in ('rpe_host_profiles','rpe_q3_resources','rpe_q3_recovery','rpe_q3_store','rpe_preparation_bridge',
                  'rpe_q3_memory','rpe_pbs','rpe_live_q3_readiness','rpe_optimizer_concurrent'):
         path=tmp_path/(name+'.py');path.write_text('pass')
         modules[name]={'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
@@ -527,6 +527,38 @@ def test_controller_overlay_preserves_fixed_entry_and_checks_identity(tmp_path):
     modules['rpe_q3_store']['sha256']='invalid'
     with pytest.raises(ValueError,match='overlay differs'):
         search._controller_command(entry)
+
+
+def test_native_worker_overlay_can_load_recovery_on_a_base_without_it(tmp_path):
+    import hashlib
+    import subprocess
+    from shutil import copyfile
+
+    base = tmp_path/'fixed'
+    fixed_package = base/'src/trottertracks'
+    fixed_package.mkdir(parents=True)
+    (fixed_package/'__init__.py').touch()
+    (base/'scripts').mkdir()
+    (base/'scripts/run_rpe_q3_worker.py').write_text(
+        'from trottertracks.rpe_q3_worker import marker\nassert marker == "recovery loaded"\n')
+    overlay = tmp_path/'overlay'
+    package = overlay/'src/trottertracks'
+    package.mkdir(parents=True)
+    script = overlay/'scripts/run_rpe_q3_worker.py'
+    script.parent.mkdir()
+    copyfile(ROOT/'scripts/run_rpe_native_worker_overlay.py', script)
+    sources = {
+        'rpe_q3_timing': '', 'rpe_host_profiles': '', 'rpe_q3_resources': '', 'rpe_worker_storage': '',
+        'rpe_q3_recovery': 'marker = "recovery loaded"\n',
+        'rpe_q3_worker': 'from .rpe_q3_recovery import marker\n',
+    }
+    hashes = {}
+    for name, code in sources.items():
+        path = package/(name+'.py')
+        path.write_text(code)
+        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    atomic(overlay/'NATIVE_WORKER_OVERLAY.json', dict(base_root=str(base), modules=hashes))
+    subprocess.run([sys.executable, '-IB', str(script)], check=True)
 
 
 @pytest.mark.parametrize("cas", [False, True])
