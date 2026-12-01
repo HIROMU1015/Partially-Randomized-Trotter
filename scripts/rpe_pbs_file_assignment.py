@@ -93,6 +93,16 @@ def validate(root, spec, plan):
     pbs = spec['profile']['pbs']
     if len(hosts) > 1 and pbs.get('file_assignment_shared_stop') is not True:
         raise ValueError('Multi-node worker profile must honor the shared RUN STOP')
+    if settings.get('common_controller') is True and pbs.get('offline_common_controller') is not True:
+        raise ValueError('Fixed plan requires the common PBS controller')
+    if pbs.get('offline_common_controller'):
+        # The gateway can also run from a zipapp without trottertracks.
+        overlay = pbs.get('offline_controller_overlay') or {}
+        if (not re.fullmatch(r'[0-9a-f]{40}', pbs.get('worker_source', ''))
+                or not Path(pbs.get('worker_root', '')).is_absolute()
+                or Path(pbs['worker_root']) != Path(spec['transport_root'])
+                or set(overlay) - {'base_source','q3_adapter'}):
+            raise ValueError('Invalid common controller release binding')
     reference = pbs['offline_plan']
     if (reference['sha256'] != hashlib.sha256(encode(plan)).hexdigest()
             or Path(reference['path']) != root/'offline-plans'/(reference['sha256']+'.json')
@@ -123,6 +133,11 @@ def validate_fleet(plan, sessions):
         raise ValueError('Assignment hosts differ from the fixed PLAN')
     if len({spec['token'] for spec in sessions.values()}) != len(sessions):
         raise ValueError('Duplicate PBS session token')
+    bindings = [spec['profile']['pbs'] for spec in sessions.values()]
+    if any(p.get('offline_common_controller') for p in bindings):
+        releases = {(p.get('worker_source'),p.get('worker_root')) for p in bindings}
+        if len(releases) != 1 or not all(p.get('offline_common_controller') is True for p in bindings):
+            raise ValueError('Independent fleet requires one common controller release')
     named = [s['managed_reservation']['slot'] for s in sessions.values() if 'managed_reservation' in s]
     retained = [s['managed_handoff']['pilot_token'] for s in sessions.values() if 'managed_handoff' in s]
     if len(set(named)) != len(named) or len(set(retained)) != len(retained):
@@ -209,6 +224,13 @@ def apply(directory, *, generation=None):
             or not (code/'scripts/run_rpe_method_optimizer.py').is_file()
             or subprocess.check_output(['git', '-C', str(code), 'rev-parse', 'HEAD'], text=True).strip() != settings['source']):
         raise ValueError('Fixed compute-node runtime is unavailable')
+    pbs = spec['profile']['pbs']
+    if pbs.get('offline_common_controller'):
+        common_root = Path(pbs['worker_root'])
+        entry = ('run_rpe_method_optimizer.py' if plan['round'].get('hchain') else 'run_rpe_schedule_search.py')
+        subprocess.run([settings['interpreter'], '-B', str(common_root/'scripts/run_rpe_pbs_controller.py'),
+                        str(code), spec['profile']['pbs']['worker_source'], entry, '--check-imports'],
+                       check=True, timeout=30, stdout=subprocess.DEVNULL)
     if launcher is not None:
         # The ordinary gateway's import probe now runs inside the allocation.
         with tempfile.TemporaryDirectory(prefix='rpe-node-launcher-') as temp:

@@ -346,6 +346,7 @@ def test_prepare_two_nodes_one_fixed_plan_and_budget(tmp_path, monkeypatch):
     assert len(set(result['sessions'].values())) == 2
     assert len(plan['packages']) == 2
     assert plan['settings']['file_assignment_shared_stop'] is True
+    assert plan['settings']['common_controller'] is True
     assert len({case for p in plan['parts'] for case in p['case_ids']}) == 4
     assert sum(p['q3_budget'] for p in plan['parts']) == 11
     assert plan['round']['max_new_q3_per_method'] == {'PR_DF':11}
@@ -360,6 +361,7 @@ def test_prepare_two_nodes_one_fixed_plan_and_budget(tmp_path, monkeypatch):
         assert delivery['destination'].endswith('/'+host+'/'+spec['token'])
         assert spec['managed_reservation']['slot'] == 'reservation-'+host
         assert spec['profile']['pbs']['independent_root'] == str(root/'independent-search')
+        assert spec['profile']['pbs']['offline_common_controller'] is True
         assert str(root) in spec['profile']['pbs']['offline_plan']['path']
 
 
@@ -414,6 +416,11 @@ def test_two_existing_keepers_attach_and_report_distinct_sessions(tmp_path, monk
     _, _, packets=assignment.selected_packets(output)
     monkeypatch.setattr(assignment,'on_compute_node',lambda:None)
     monkeypatch.setattr(subprocess,'check_output',lambda *a,**k:'a'*40)
+    def import_probe(command, **kwargs):
+        assert command[-2:]==['run_rpe_method_optimizer.py','--check-imports']
+        assert Path(command[2]).name=='run_rpe_pbs_controller.py'
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(subprocess,'run',import_probe)
     monkeypatch.setattr(pilot.gateway,'submit_async',lambda *a,**k:pytest.fail('new PBS reservation'))
     observed={}
     monkeypatch.setattr(pilot,'physical',lambda pool, token, **kwargs:observed[token])
@@ -448,6 +455,12 @@ def test_late_packet_only_writes_stop_fence_before_locked_keeper_attachment(tmp_
     put(root/'independent-search'/'STOP_REQUESTED.json',{'reason':'USER_REQUESTED_STOP'})
     monkeypatch.setattr(assignment,'on_compute_node',lambda:None)
     monkeypatch.setattr(subprocess,'check_output',lambda *args,**kwargs:'a'*40)
+    def import_probe(command, **kwargs):
+        assert command[-1]=='--check-imports'
+        assert command[-2]=='run_rpe_method_optimizer.py'
+        assert Path(command[2]).name=='run_rpe_pbs_controller.py'
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(subprocess,'run',import_probe)
     session=root/'allocations'/spec['token']
     def attach(root_arg,selected):
         assert assignment.read(session/'CONTROL.json')['stop'] is True

@@ -28,8 +28,14 @@ import subprocess
 import sys
 import time
 
-ROOT = Path(globals().get('FIXED_RUN_CODE_ROOT') or Path(__file__).resolve().parents[1])
-sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
+CODE_ROOT = Path(__file__).resolve().parents[1]
+controller_context = sys.modules.get('trottertracks.rpe_controller_context')
+COMMON_CONTROLLER_SOURCE = getattr(controller_context, 'release_source', None)
+ROOT = Path(getattr(controller_context, 'fixed_root', None) or globals().get('FIXED_RUN_CODE_ROOT') or CODE_ROOT).resolve()
+if COMMON_CONTROLLER_SOURCE is None:
+    sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
+else:
+    sys.path[:0] = [str(CODE_ROOT/'src'), str(CODE_ROOT/'scripts')]
 from trottertracks import rpe_method_optimizer as O  # noqa: E402
 
 
@@ -215,6 +221,8 @@ def make_executor(root, run, routes, expected, problem, spec):
                 raise ValueError('Selected PBS controller cannot preserve per-method holds')
             if spec.get('search_overrides', {}).get('controller_parallel') is True:
                 distributed = dict(distributed, controller_parallel=True)
+            if COMMON_CONTROLLER_SOURCE is not None:
+                distributed = dict(distributed, controller_source=COMMON_CONTROLLER_SOURCE)
             extra['distributed'] = distributed
         executor=executor_class(root,run,routes,expected,problem,**common,**extra,budgets=budgets,
             science_approved=approved,dp_workers=options.get('dp_workers'),prefix_cache_directory=cache,

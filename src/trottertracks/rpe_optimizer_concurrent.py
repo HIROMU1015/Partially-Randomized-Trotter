@@ -1576,7 +1576,7 @@ class DistributedExecutor(ConcurrentExecutor):
             self.state.allocation_wait_totals = {}
             self.state.allocation_discovery = {}
             if not settings_path.exists(): Q.atomic_json(settings_path, settings)
-            self.controller_source = self.optimizer_source
+            self.controller_source = distributed.get('controller_source', self.optimizer_source)
             self.computation_root = Path(distributed.get('computation_root', self.root)).resolve()
             self.computation_source = distributed.get('computation_source', self.optimizer_source)
             self.optimizer_source = self.computation_source

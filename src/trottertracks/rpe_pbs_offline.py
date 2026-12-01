@@ -552,6 +552,7 @@ def prepare_plan(run, settings, *, round_spec=None):
     if independent:
         hchain = bool(round_spec.get('hchain'))
         distributed = round_spec['executor'].get('distributed') or {}
+        setup.setdefault('common_controller', distributed.get('pbs_common_controller', True))
         pbs_only = (hchain or setup.get('file_assignment_pbs_only') is True) and not distributed.get('local_worker') and not (
             (distributed.get('relay') or {}).get('workers'))
         if pbs_only:
@@ -812,6 +813,30 @@ def input_environment(repositories):
     return environment
 
 
+def select_common_controller(profile):
+    """Select the whole transport release, retaining an explicitly pinned Q3 adapter."""
+    pbs = profile['pbs']
+    overlay = pbs.pop('offline_controller_overlay', None)
+    if overlay and overlay.get('q3_adapter'):
+        pbs['offline_controller_overlay'] = {key: deepcopy(overlay[key]) for key in ('base_source','q3_adapter')}
+    pbs['offline_common_controller'] = True
+
+
+def common_controller_root(plan, profile):
+    pbs = profile.get('pbs', {})
+    if not pbs.get('offline_common_controller'):
+        return None
+    if not independent_plan(plan) or not re_full_sha(pbs.get('worker_source')):
+        raise ValueError('Common controller requires an independent fixed transport release')
+    overlay = pbs.get('offline_controller_overlay') or {}
+    if set(overlay) - {'base_source','q3_adapter'}:
+        raise ValueError('Common controller cannot be combined with partial controller modules')
+    root = Path(pbs['worker_root'])
+    if not root.is_absolute():
+        raise ValueError('Common controller release requires an absolute worker root')
+    return root
+
+
 def part_documents(plan, part, profile, path):
     settings = plan['settings']
     substitutions = sorted(settings.get('path_map', {}).items(), key=lambda item: -len(item[0]))
@@ -868,6 +893,9 @@ def part_documents(plan, part, profile, path):
     if independent_plan(plan):
         nested = profile.get('pbs', {})
         overlay = nested.get('offline_controller_overlay') or {}
+        common_root = common_controller_root(plan, profile)
+        if common_root is not None:
+            worker_script = common_root/'scripts/run_rpe_q3_worker.py'
         if adapter := overlay.get('q3_adapter'):
             # A separately pinned historical adapter may only accept inline JSON.
             distributed.pop('hchain_cas_inputs', None)
@@ -1057,7 +1085,11 @@ class OfflineSearch:
             # run retains all block checkpoints and keeps evidence in quota.
             if self.independent and not self.directory.resolve().is_relative_to(root.resolve()):
                 entry = self._durable_entry(root, settings['source'])
-            self.environment = input_environment([root, entry.parents[1], *settings.get('input_repositories', ())])
+            repositories = [root, entry.parents[1], *settings.get('input_repositories', ())]
+            if common_root := common_controller_root(self.plan, self.profile):
+                if common_root not in repositories:
+                    repositories.append(common_root)
+            self.environment = input_environment(repositories)
             self.environment['RPE_PBS_FIXED_PATH_MAP'] = json.dumps(settings.get('path_map',{}))
             self.validated_entry = entry
         return self.validated_entry
@@ -1392,8 +1424,11 @@ class OfflineSearch:
                                                    archived=str(archive),original_stop=stop))
 
     def _controller_command(self, entry):
-        """Apply a selected operational overlay without changing the fixed plan."""
+        """Run the common release against the fixed data checkout, or honor a legacy overlay."""
         command = [self.plan['settings']['interpreter'], '-B']
+        if root := common_controller_root(self.plan, self.profile):
+            return command+[str(root/'scripts/run_rpe_pbs_controller.py'), str(entry.parents[1]),
+                            self.profile['pbs']['worker_source'], entry.name]
         overlay = self.profile.get('pbs', {}).get('offline_controller_overlay')
         if not overlay:
             return command+[str(entry)]
@@ -1449,7 +1484,9 @@ class OfflineSearch:
                     if r.get('stop_reason') in GRID_COMPLETE_STOPS | {'Q3_BUDGET_EXHAUSTED','STEP_LIMIT'}}
                 overlay = self.profile.get('pbs', {}).get('offline_controller_overlay') or {}
                 controller = overlay.get('modules', {}).get('rpe_optimizer_concurrent')
-                supports_holds = ('--pbs-held-method' in entry.read_text() and
+                common_root = common_controller_root(self.plan, self.profile)
+                controller_entry = common_root/'scripts'/entry.name if common_root else entry
+                supports_holds = ('--pbs-held-method' in controller_entry.read_text() and
                     (controller is None or 'supports_pbs_method_holds' in Path(controller['path']).read_text()))
                 if (runnable and set(outcomes) <= scoped and (handoff or 'USER_REQUESTED_STOP' not in reasons)
                         and supports_holds and held_methods_quiescent(path, held_methods)):
@@ -1489,6 +1526,8 @@ class OfflineSearch:
                         settings['preparation']['local_shared_git_inputs'] = True
                     # The new allocation owns a fresh sampler path and
                     # transport. Neither is part of the scientific contract.
+                    if common_controller_root(self.plan, self.profile):
+                        settings['worker_script'] = current['worker_script']
                     if current.get('local_worker', {}).get('storage_limit', {}).get('parent_compute_sample'):
                         settings['worker_script'] = current['worker_script']
                         for field in ('local_worker',):

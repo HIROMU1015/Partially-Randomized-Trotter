@@ -16,13 +16,15 @@ import re
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 
 from . import pr_candidate_selection as Selection
 from .pr_step_price_registry import PRICE_SOURCE_CONFLICT, PRICE_EXTRAPOLATION_HOLD, QUOTE_POLICY_REVISION
 
-ROOT=Path(globals().get('FIXED_RUN_CODE_ROOT', Path(__file__).resolve().parents[2]))
+controller_context = sys.modules.get('trottertracks.rpe_controller_context')
+ROOT=Path(getattr(controller_context, 'fixed_root', None) or globals().get('FIXED_RUN_CODE_ROOT', Path(__file__).resolve().parents[2]))
 NATIVE='/home/AbeHiromu/projects/h6-environments/20261012/native-dependency-v2/venv/bin/python'
 PRICE='/home/AbeHiromu/projects/Evaluation-of-gate-numbers-for-ground-state-energy-calculations-using-higher-order-product-formulae/venv/bin/python'
 D2_VIEW=ROOT.parent/'b2-route-view-d2-c1f95e080'

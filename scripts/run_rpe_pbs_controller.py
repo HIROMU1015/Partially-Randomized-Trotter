@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Run the complete common optimizer against an existing fixed PBS checkout."""
+import json
+import runpy
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    fixed, source, entry, *args = sys.argv[1:]
+    if entry not in ('run_rpe_schedule_search.py', 'run_rpe_method_optimizer.py'):
+        raise ValueError('Unknown PBS controller entry')
+    if subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip() != source:
+        raise ValueError('Common PBS controller deployment differs')
+    sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
+    from trottertracks import rpe_controller_context as context
+    context.bind(fixed, source)
+    path = ROOT/'scripts'/entry
+    sys.argv = [str(path), *args]
+    if args == ['--check-imports']:
+        # The ordinary entry imports the optimizer; the rest are loaded
+        # lazily during preparation, selection and dispatch.
+        import importlib
+        entry_module = runpy.run_path(str(path))
+        modules = [entry_module['O']]
+        for name in ('rpe_optimizer_concurrent', 'rpe_q3_worker', 'rpe_scaled_shots',
+                     'rpe_scaled_shots_h4', 'rpe_q3_recovery', 'pr_candidate_completion'):
+            modules.append(importlib.import_module('trottertracks.'+name))
+        if entry == 'run_rpe_schedule_search.py':
+            modules.extend((entry_module['K'], entry_module['K'].CLI))
+            if any(m.ROOT != context.fixed_root for m in modules[-2:]):
+                raise ValueError('Common PBS schedule helper evidence root differs')
+        else:
+            modules.append(importlib.import_module('run_rpe_hchain_round'))
+        if (entry_module['ROOT'] != context.fixed_root
+                or any(not Path(m.__file__).resolve().is_relative_to(ROOT) for m in modules)):
+            raise ValueError('Common PBS controller imports differ from selected release')
+        from trottertracks import pr_candidate_completion
+        if pr_candidate_completion.ROOT != context.fixed_root:
+            raise ValueError('Common PBS preparation evidence root differs')
+        print(json.dumps(dict(status='PASS', source=source, fixed_root=str(context.fixed_root),
+                              entry=entry, imports=[m.__name__ for m in modules])))
+        return
+    runpy.run_path(str(path), run_name='__main__')
+
+
+if __name__ == '__main__':
+    main()

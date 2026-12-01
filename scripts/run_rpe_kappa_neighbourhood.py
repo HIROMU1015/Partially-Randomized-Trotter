@@ -24,8 +24,14 @@ import subprocess
 import sys
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'scripts')]
+CODE_ROOT = Path(__file__).resolve().parents[1]
+controller_context = sys.modules.get('trottertracks.rpe_controller_context')
+COMMON_CONTROLLER_SOURCE = getattr(controller_context, 'release_source', None)
+ROOT = Path(getattr(controller_context, 'fixed_root', None) or globals().get('FIXED_RUN_CODE_ROOT') or CODE_ROOT).resolve()
+if COMMON_CONTROLLER_SOURCE is None:
+    sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
+else:
+    sys.path[:0] = [str(CODE_ROOT/'src'), str(CODE_ROOT/'scripts')]
 from trottertracks import rpe_method_optimizer as O  # noqa: E402
 from trottertracks import rpe_priority_search as P  # noqa: E402
 from trottertracks import rpe_split_stage as SPL  # noqa: E402

@@ -1383,3 +1383,11 @@ python3 -B scripts/rpe_pbs_file_assignment.py \
 照合済みの引継ぎ記録に `LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT` が残る候補は、旧試行の終了記録がなくても後継RUNの再試行対象に含める。計算ノードから旧ディレクトリが見えない場合も、固定した要求・回路構成・ショット配分を引き継ぐ。確認できた要求や所有の不一致、進行中の試行や回収、科学的STOPは引き続き保留する。旧試行の予算消費と原本を保存する。
 
 同じ入力の旧結果と再試行結果が参照可能になった時点で、scaled-shot探索は判定とMSEの上下限を照合する。一致した結果は1候補として扱う。不一致は `CONFLICTING_Q3_RESULTS` として両方の出所と値を報告し、解決までその配分を最適値の候補から外す。
+
+### PBS独立探索の共通controller実行版
+
+新規の独立PLANでは、通常のworker profileが選択した `worker_root`・`worker_source` から共通controllerを一式起動する。H4のschedule入口とH-chainのmethod入口は同じreleaseの最適化器、候補選択、準備制御、台帳、再試行、結果回収、workerを使用する。分子の条件と探索規則は固定PLAN・ROUNDから供給する。
+
+既存の固定PLANでは、科学providerとGit証拠用checkout（旧SOURCEのコード・保存成果・相対locatorを含む）を維持したまま、通常の停止・所有照合後に後継sessionのprofileで `select_common_controller` を選べる。この処理は旧module overlayの選択を外し、明示された固定Q3 adapterがあれば保持する。共通releaseの `run_rpe_pbs_controller.py` は旧checkoutをデータ参照先として扱い、controller自身と遅延読込の運用moduleを共通releaseから読み込む。固定入力・科学実行SOURCE・評価予算・保存結果を変更する必要はない。明示的な旧profileの再現や旧固定版を使用する継続経路も保持する。
+
+割当の適用時に計算ノード側で共通releaseと入口のimportを確認する。新しい複数ノード割当の全profileは同じ共通releaseを使用する。実際のcontroller SHAは `DISTRIBUTED_START` の `controller_source` で確認でき、科学要求の `optimizer_source` は従来の固定計算SOURCEに従う。

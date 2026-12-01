@@ -1,5 +1,8 @@
 """Technical checks for the in-allocation search and chunked result import."""
 import importlib.util
+from copy import deepcopy
+import json
+import subprocess
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -1535,3 +1538,75 @@ def test_partition_method_stop_is_order_independent_and_waits_for_missing_report
         assert result['stop_reason'] == 'Q3_BUDGET_EXHAUSTED'
         assert set(result['partition_stop_reasons']) == set(stops.values())
         assert merged({'a': reports['a']})['stop_reason'] == 'PBS_BLOCKS_PENDING'
+
+
+def test_common_controller_imports_whole_release_with_separate_fixed_root(tmp_path):
+    """Both normal optimizer entries import from one release and retain evidence root."""
+    from trottertracks import rpe_pbs_offline as offline
+    import pytest
+    fixed = tmp_path/'old-evidence'
+    (fixed/'scripts').mkdir(parents=True)
+    for name in ('run_rpe_schedule_search.py','run_rpe_method_optimizer.py','run_rpe_kappa_neighbourhood.py'):
+        (fixed/'scripts'/name).write_text('raise RuntimeError("OLD CONTROLLER IMPORTED")\n')
+    revision = subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+    plan = independent_fixture(tmp_path/'run')
+    plan['settings']['code_root'] = str(fixed)
+    profile = dict(host_id='pbs0',slots=4,dp_workers=2,root='/fixed-provider',slot_policy={},pbs={
+        'worker_root':str(ROOT), 'worker_source':revision,
+        'offline_controller_overlay':dict(base_source='old',modules={'old':{}},worker_script='/old/worker')})
+    original = deepcopy(profile)
+    offline.select_common_controller(profile)
+    assert not profile['pbs'].get('offline_controller_overlay')
+    search = object.__new__(offline.OfflineSearch)
+    search.plan,search.profile=plan,profile
+    for entry in sorted((fixed/'scripts').glob('run_rpe_*')):
+        if entry.name == 'run_rpe_kappa_neighbourhood.py':
+            continue
+        command = search._controller_command(entry)
+        assert command[2] == str(ROOT/'scripts/run_rpe_pbs_controller.py')
+        check = json.loads(subprocess.check_output(command+['--check-imports'],text=True))
+        assert check['status']=='PASS' and check['source']==revision and check['fixed_root']==str(fixed)
+        assert 'trottertracks.rpe_q3_recovery' in check['imports']
+    assert original['pbs']['offline_controller_overlay']['worker_script']=='/old/worker'
+    adapter = {'adapter_root':'/fixed-adapter','adapter_manifest':{'commit':'fixed'}}
+    profile['pbs']['offline_controller_overlay']=dict(base_source=plan['settings']['source'],
+        modules={'old':{}}, q3_adapter=adapter)
+    offline.select_common_controller(profile)
+    assert profile['pbs']['offline_controller_overlay']==dict(base_source=plan['settings']['source'],q3_adapter=adapter)
+    profile['pbs']['offline_controller_overlay']={'modules':{'old':{}}}
+    with pytest.raises(ValueError,match='partial controller'):
+        search._controller_command(fixed/'scripts/run_rpe_schedule_search.py')
+
+
+def test_common_controller_handoff_changes_only_operational_worker_script(tmp_path):
+    from trottertracks import rpe_pbs_offline as offline
+    plan=independent_fixture(tmp_path/'run')
+    unit=offline.pbs_units(plan)[0]
+    path=tmp_path/'part';path.mkdir()
+    profile = dict(host_id='pbs0',slots=4,dp_workers=2,root='/fixed-provider',slot_policy={},pbs={
+        'worker_root':str(ROOT), 'worker_source':'a'*40})
+    problem,before=offline.part_documents(plan,unit,profile,path)
+    atomic(path/'ROUND.json',before);atomic(path/'PROBLEM.json',problem)
+    preserved = {'notice':'existing checkpoint'}
+    atomic(path/'KAPPA_STATE.json',preserved)
+    atomic(path/'STOP_REQUESTED.json',{'reason':'PBS_BLOCK_HANDOFF'})
+    # Emulate a fixed plan whose provider and historical native worker are old.
+    old_worker='/old/scripts/run_rpe_q3_worker.py'
+    before['executor']['distributed']['worker_script']=old_worker
+    atomic(path/'ROUND.json',before)
+    offline.select_common_controller(profile)
+    after_problem,after=offline.part_documents(plan,unit,profile,path)
+    expected=deepcopy(before)
+    expected['executor']['distributed']['worker_script']=str(ROOT/'scripts/run_rpe_q3_worker.py')
+    assert expected==after and problem==after_problem
+    search=object.__new__(offline.OfflineSearch)
+    search.plan=plan;search.profile=profile;search.independent=True;search.claim=None;search.slots=4
+    search._entry=lambda:tmp_path/'old/scripts/run_rpe_schedule_search.py'
+    search._recover_fixed_input_failure=lambda *_:None
+    search.environment={};commands=[]
+    search.popen=lambda cmd,**kw:(commands.append(cmd) or SimpleNamespace())
+    assert search._start_part(path,unit,4)
+    assert read(path/'ROUND.json')==after and read(path/'PROBLEM.json')==problem
+    assert read(path/'KAPPA_STATE.json')==preserved
+    assert read(next((path/'technical-stop-history').glob('ROUND.before-transport-*.json')))==before
+    assert commands[0][2]==str(ROOT/'scripts/run_rpe_pbs_controller.py')

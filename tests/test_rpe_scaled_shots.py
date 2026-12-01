@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import pytest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +29,14 @@ TAU = F(S.EPSILON)**2
 METHODS = ['FULL_PF', 'TRUNCATED_PF', 'PR_PAULI', 'PR_DF']
 
 
-def test_width_report_child_resumes_without_waiting_for_report_generation(tmp_path):
+@pytest.mark.parametrize('common_controller',[False,True])
+def test_width_report_child_resumes_without_waiting_for_report_generation(tmp_path, monkeypatch, common_controller):
+    if common_controller:
+        old = tmp_path/'old-evidence'
+        (old/'scripts').mkdir(parents=True)
+        (old/'scripts/run_rpe_method_optimizer.py').write_text('raise RuntimeError("OLD REPORT ENTRY IMPORTED")\n')
+        monkeypatch.setattr(entry,'ROOT',old)
+        monkeypatch.setattr(entry,'COMMON_CONTROLLER_SOURCE','a'*40)
     driver = entry.WidthDriver.__new__(entry.WidthDriver)
     driver.run, driver.spec, driver.scaled_shots = tmp_path, {}, True
     write(tmp_path/'NORMAL_DRIVER.json', dict(pid=os.getpid()))

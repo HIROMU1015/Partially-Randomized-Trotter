@@ -3205,8 +3205,12 @@ class PbsManager:
                 temporary.replace(path)
             profile['pbs']['offline_plan'] = dict(sha256=sha,
                 path=str(Path(self.settings['remote_root'])/'offline-plans'/path.name))
-            from .rpe_pbs_offline import independent_plan
+            from .rpe_pbs_offline import independent_plan, select_common_controller
             if independent_plan(self.offline_plan):
+                common_requested = getattr(self.executor, 'distributed', {}).get('pbs_common_controller')
+                if common_requested is True or (common_requested is not False and
+                        self.offline_plan['settings'].get('common_controller') is True):
+                    select_common_controller(profile)
                 profile['pbs']['independent_root'] = str(Path(self.settings['remote_root'])/'independent-search')
                 if self.offline_plan['settings'].get('file_assignment_shared_stop') is True:
                     profile['pbs']['file_assignment_shared_stop'] = True

@@ -37,8 +37,14 @@ import time
 
 # The central resume launcher can explicitly keep the original run's source
 # checkout for imports, Git locators and providers when selecting a new planner.
-ROOT = Path(globals().get('FIXED_RUN_CODE_ROOT', Path(__file__).resolve().parents[1])).resolve()
-sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'scripts')]
+CODE_ROOT = Path(__file__).resolve().parents[1]
+controller_context = sys.modules.get('trottertracks.rpe_controller_context')
+COMMON_CONTROLLER_SOURCE = getattr(controller_context, 'release_source', None)
+ROOT = Path(getattr(controller_context, 'fixed_root', None) or globals().get('FIXED_RUN_CODE_ROOT') or CODE_ROOT).resolve()
+if COMMON_CONTROLLER_SOURCE is None:
+    sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
+else:
+    sys.path[:0] = [str(CODE_ROOT/'src'), str(CODE_ROOT/'scripts')]
 from trottertracks import rpe_method_optimizer as O  # noqa: E402
 from trottertracks import rpe_kappa_schedule as KS  # noqa: E402
 from trottertracks import rpe_schedule_search as W  # noqa: E402
@@ -3249,7 +3255,12 @@ class WidthDriver:
         script = (
             'import importlib.util,runpy,sys\n'
             'from pathlib import Path\n'
-            'root,driver,entry=sys.argv[1:]\n'
+            'root,driver,entry,controller_source=sys.argv[1:]\n'
+            'if controller_source:\n'
+            '    code=Path(driver).parents[1]\n'
+            '    sys.path[:0]=[str(code/"src"),str(code/"scripts")]\n'
+            '    from trottertracks import rpe_controller_context as context\n'
+            '    context.bind(root,controller_source)\n'
             'report=runpy.run_path(driver,init_globals={"FIXED_RUN_CODE_ROOT":root})\n'
             'from types import SimpleNamespace\n'
             'cli=SimpleNamespace(**runpy.run_path(entry))\n'
@@ -3278,7 +3289,7 @@ class WidthDriver:
                 self.finish_report(include_deferred=False)
                 process = subprocess.Popen(
                     [sys.executable, '-B', '-c', script, str(ROOT), str(Path(__file__).resolve()),
-                     self.report_cli().__file__],
+                     self.report_cli().__file__, COMMON_CONTROLLER_SOURCE or ""],
                     stdin=snapshot, cwd=ROOT)
             except OSError as error:
                 if snapshot is not None:
