@@ -13,13 +13,14 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
 from weakref import WeakValueDictionary
 import runpy
 
-from .rpe_preparation_artifacts import artifact_path, df_calibration_receipt
+from .rpe_preparation_artifacts import artifact_path, df_calibration_receipt, file_digest
 
 
 _DF_SIGNAL_BOOTSTRAP = """
@@ -153,6 +154,23 @@ def read(path):
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), default=str).encode()).hexdigest()
+
+
+def paired_df_event_outputs(preparation, artifacts):
+    """The split-axis producer exclusively creates one immutable event per path."""
+    if (preparation.get('provider'), preparation.get('stage')) != ('DF_CALIBRATION', 'compile'):
+        return set()
+    shared = set()
+    for name in artifacts:
+        if not name.endswith('/SHARED_EVENTS.json'):
+            continue
+        parent = artifact_path(name).parent
+        if not re.search(r'^workspace/(?:.+/)?df_prices/calibration/acquisition/m[0-9]+/p[0-9]+$', str(parent)):
+            continue
+        names = [(parent/axis/'events_PRIVATE.json').as_posix() for axis in ('', 'axes_X', 'axes_Y')]
+        if names[0] in artifacts and all(artifacts.get(n) == artifacts[names[0]] for n in names):
+            shared.update(names)
+    return shared
 
 
 def df_freeze_output_problem(request, result):
@@ -2598,6 +2616,8 @@ class DistributedPreparationBridge:
                         subprocess.run(['git','update-ref',result_ref,tip],cwd=repository,check=True)
         private = next((old for old,value in request['preparation'].get('path_bindings',{}).items()if value=='@WORK@/private'),None)
         if private:workspaces['private']=Path(private)
+        paired_events = (paired_df_event_outputs(request['preparation'], artifacts)
+                         if result.get('status') == 'PREPARATION_COMPLETE' else set())
         for name, sha in artifacts.items():
             if request['preparation'].get('inputs',{}).get(name)==sha:
                 continue  # Another independent branch may now have newer output.
@@ -2607,6 +2627,16 @@ class DistributedPreparationBridge:
             if owner is None or name.endswith('.bundle'):
                 continue
             destination = workspaces[owner] / artifact_path(name[len(owner) + 1:])
+            if name in paired_events:
+                source = directory / relative
+                cache = self.executor.artifact_cache
+                cached = cache.path(sha)
+                if not cached.exists():
+                    cache.put_file(source, sha)
+                elif not source.samefile(cached) and file_digest(source) != sha:
+                    raise ValueError('Returned preparation artifact hash differs')
+                cache.materialize({name[len(owner) + 1:]: sha}, workspaces[owner], immutable=True)
+                continue
             raw = (directory / relative).read_bytes()
             if hashlib.sha256(raw).hexdigest() != sha:
                 raise ValueError('Returned preparation artifact hash differs')
@@ -2614,7 +2644,21 @@ class DistributedPreparationBridge:
             # Only this run's declared provider output roots are copied back.
             # Prior immutable results remain protected by the provider's gates.
             if not destination.exists() or destination.read_bytes() != raw:
-                destination.write_bytes(raw)
+                if destination.name == 'events_PRIVATE.json' and destination.exists() and destination.stat().st_nlink > 1:
+                    # A legacy/single-axis return may update its private name.
+                    # Never truncate the other axes or previously accepted CAS object.
+                    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as out:
+                        temporary = Path(out.name)
+                        try:
+                            out.write(raw)
+                            os.fchmod(out.fileno(), stat.S_IMODE(destination.stat().st_mode))
+                            out.flush()
+                            os.fsync(out.fileno())
+                            temporary.replace(destination)
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                else:
+                    destination.write_bytes(raw)
 
     def call(self, completion, command, directory, stage, output=None, science=True, *, wait=True):
         from .pr_candidate_completion import Held, PreparationWait, put

@@ -30,6 +30,39 @@ from trottertracks import rpe_preparation_worker as W
 from trottertracks.rpe_q3_store import JobStore
 
 
+def test_import_paired_df_events_replays_one_immutable_artifact(tmp_path):
+    cache = ArtifactCache(tmp_path/'cache')
+    workspace = tmp_path/'controller'
+    directory = tmp_path/'received'
+    bridge = B.DistributedPreparationBridge(SimpleNamespace(artifact_cache=cache, run_dir=tmp_path), workspace)
+    request = dict(preparation=dict(stage='compile', provider='DF_CALIBRATION', controller_root=str(workspace)))
+    parent = Path('workspace/run/completion/candidates/c/df_prices/calibration/acquisition/m12/p0')
+    names = [(parent/axis/'events_PRIVATE.json').as_posix() for axis in ('', 'axes_X', 'axes_Y')]
+    marker = (parent/'SHARED_EVENTS.json').as_posix()
+    payload = b'{"events":["fixture"]}'
+    sha = hashlib.sha256(payload).hexdigest()
+    paths = [workspace/Path(name).relative_to('workspace') for name in names]
+    manifest = dict.fromkeys(names, sha)
+    for name, raw in [(name,payload) for name in names] + [(marker,b'{"digest":"fixture"}')]:
+        p = directory/name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(raw)
+        manifest[name] = hashlib.sha256(raw).hexdigest()
+    result = dict(status='PREPARATION_COMPLETE', artifact_directory=str(directory), artifacts=manifest)
+    bridge._import_result(result, request)
+    bridge._import_result(result, request)
+    assert all(p.samefile(cache.path(sha)) for p in paths)
+    (directory/names[1]).write_bytes(b'corrupt')
+    with pytest.raises(ValueError, match='hash differs'):
+        bridge._import_result(result, request)
+    # A different legacy return cannot truncate other names of a shared event.
+    changed = b'{"events":["other"]}'
+    (directory/names[1]).write_bytes(changed)
+    bridge._import_result(dict(result, artifacts={names[1]: hashlib.sha256(changed).hexdigest()}), request)
+    assert paths[1].read_bytes() == changed and not paths[1].samefile(cache.path(sha))
+    assert cache.path(sha).read_bytes() == paths[0].read_bytes() == paths[2].read_bytes() == payload
+
+
 class CompletionBridgeTests(unittest.TestCase):
     def test_fixed_legacy_stage_recovers_only_an_enabled_terminal_technical_failure(self):
         with tempfile.TemporaryDirectory() as temp:
