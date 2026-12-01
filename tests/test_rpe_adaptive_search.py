@@ -103,7 +103,13 @@ def test_common_width_grid_and_fixed_provider_seed_and_frontier():
         minimum_status='GRID_MINIMUM_CONFIRMED', unresolved_competitors=0) for k in (1, 2, 4)]))
     assert kappa_frontier(points, results)[0]['next'] == [dict(kappa='8', reason='ADAPTIVE_EXTEND_UP')]
     results['PR_DF']['by_configuration'][-1]['unresolved_competitors'] = 1
-    assert kappa_frontier(points, results)[0]['next'] == []
+    row = results['PR_DF']['by_configuration'][-1]
+    row['best']['smallest_grid_k'] = 3
+    row['allocations'] = [dict(status='INCONCLUSIVE',cost=1,smallest_grid_k=2)]
+    family = kappa_frontier(points, results)[0]
+    assert family['next'] == [] and family['status'] == 'WAITING_FOR_POINT'
+    assert family['unresolved_points'] == [dict(configuration_id='4',kappa='4',
+                                                reason='INCONCLUSIVE_COMPETITOR',count=1)]
 
 
 def test_normal_h4_entry_selects_adaptive_kappa_physical_schedule(tmp_path):

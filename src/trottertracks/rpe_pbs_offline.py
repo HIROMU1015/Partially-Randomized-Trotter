@@ -175,7 +175,7 @@ def register_local_handoff_completion(plan,directory):
     if read(child/'PROBLEM.json')!=problem or read(child/'ROUND.json')!=running_spec:
         raise ValueError('Local child has a different fixed scope')
     termination=read(child/'SEARCH_TERMINATION.json')
-    if termination.get('reason') not in ('REQUESTED_WIDTH_RULE_EXHAUSTED','Q3_BUDGET_EXHAUSTED','EXPLICIT_STEP_LIMIT','HCHAIN_SCOPE_COMPLETE','HCHAIN_INPUTS_EXHAUSTED'):
+    if termination.get('reason') not in ('REQUESTED_WIDTH_RULE_EXHAUSTED','Q3_BUDGET_EXHAUSTED','EXPLICIT_STEP_LIMIT','HCHAIN_SCOPE_COMPLETE','COMPLETE_WITHIN_SELECTED_CASES','HCHAIN_INPUTS_EXHAUSTED'):
         raise ValueError('Local child has no normal terminal scope')
     if (child/'STOP_REQUESTED.json').exists():raise ValueError('Local child has a STOP requiring review')
     report=read(child/'ROUND_RESULT.json')
@@ -316,6 +316,17 @@ def publish_result_file(source, target):
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def fixed_case_selection(plan, spec):
+    """Record the declared subset of the physical seed plan, before package splitting."""
+    settings = spec['hchain']
+    fixed = {case['id'] for case in plan['cases'] if case['method'] in spec['methods']}
+    selected = set(settings.get('case_ids', fixed))
+    exclusions = settings.get('case_exclusions', {})
+    return dict(fixed_count=len(fixed), selected_count=len(selected),
+                excluded={cid: exclusions.get(cid, {'reason': 'OUTSIDE_REQUESTED_CASE_IDS'})
+                          for cid in sorted(fixed - selected)})
 
 
 def partition_round(round_spec, problem=None, *, independent=False):
@@ -551,12 +562,16 @@ def prepare_plan(run, settings, *, round_spec=None):
             # Finite budgets need the ended package's compact charge inventory
             # before assigning disjoint block quotas. The child verifies it
             # against its original durable queue and adaptive family mapping.
-            seen_refs = set()
+            seen_refs = {}
             by_id = Counter()
             for ref in round_spec['hchain']['pbs_q3_predecessors']:
-                key = ref['session_directory'],ref['package']
-                if key in seen_refs: continue
-                seen_refs.add(key)
+                key = Path(ref['session_directory']).parent.parent, ref['package']
+                if key in seen_refs:
+                    if any(seen_refs[key].get(field) != ref.get(field) for field in
+                           ('q3_charges','repaired_validation_attempts')):
+                        raise ValueError('Conflicting predecessor inventories for one PBS package')
+                    continue
+                seen_refs[key] = ref
                 if 'q3_charges' not in ref and any(type(cap) is int for cap in budgets.values()):
                     raise ValueError('Finite PBS continuation requires predecessor Q3 charge inventory')
                 for cid,n in ref.get('q3_charges',{}).items():
@@ -598,6 +613,7 @@ def prepare_plan(run, settings, *, round_spec=None):
         _, physical = fixed_plan(round_spec['hchain'])
         if round_spec['hchain'].get('legacy') and round_spec['hchain'].get('adaptive_kappa'):
             plan['deduplicate_untried_legacy_seeds'] = True
+        plan['fixed_case_selection'] = fixed_case_selection(physical, round_spec)
         plan['hchain_preparation'] = dict(owner=physical['owner'], binding=physical['binding'],
             stages={stage: sorted(planned_inputs(physical, stage)) for stage in ('signal','compile','audit')})
     if independent:
@@ -634,6 +650,9 @@ def restrict_round(plan, parts, *, source=None):
     spec['methods'] = methods
     if spec.get('hchain'):
         spec['hchain']['case_ids'] = [cid for part in parts for cid in part['case_ids']]
+        if 'fixed_case_selection' in plan:
+            spec['hchain']['partition_case_selection'] = dict(plan['fixed_case_selection'],
+                assigned_count=len(spec['hchain']['case_ids']))
         if plan.get('deduplicate_untried_legacy_seeds') is True:
             spec['hchain']['deduplicate_untried_legacy_seeds'] = True
     overrides = spec.setdefault('method_overrides', {})
@@ -691,7 +710,7 @@ def unit_members(plan, unit):
 
 
 def all_parts_finished(plan, coverage):
-    terminal = {'REQUESTED_WIDTH_RULE_EXHAUSTED', 'Q3_BUDGET_EXHAUSTED', 'EXPLICIT_STEP_LIMIT', 'HCHAIN_SCOPE_COMPLETE','HCHAIN_INPUTS_EXHAUSTED'}
+    terminal = {'REQUESTED_WIDTH_RULE_EXHAUSTED', 'Q3_BUDGET_EXHAUSTED', 'EXPLICIT_STEP_LIMIT', 'HCHAIN_SCOPE_COMPLETE','COMPLETE_WITHIN_SELECTED_CASES','HCHAIN_INPUTS_EXHAUSTED'}
     return all((coverage.get(p['id'], {}).get('termination') or {}).get('reason') in terminal
                for p in pbs_units(plan))
 
@@ -1430,22 +1449,26 @@ class OfflineSearch:
                                 old_profile['q3_cpu_policy'] = deepcopy(new_profile['q3_cpu_policy'])
                             else:
                                 old_profile.pop('q3_cpu_policy',None)
-                    if self.plan['settings'].get('file_assignment_shared_stop') is True:
-                        # A package may move between compatible reservations
-                        # with different *actual* CPU/RAM capacity. These
-                        # fields are calculated from the allocation, not the
-                        # fixed science or the package's evaluation budget.
-                        migrated['executor']['max_concurrent_jobs'] = data['executor']['max_concurrent_jobs']
-                        for old_profile,new_profile in ((settings['local_worker'],current['local_worker']),
-                                (settings['preparation_profiles']['local'],current['preparation_profiles']['local'])):
-                            old_profile['slots'] = new_profile['slots']
+                    # A package may move between compatible reservations
+                    # with different *actual* CPU/RAM capacity. These
+                    # fields are calculated from the allocation, not the
+                    # fixed science or the package's evaluation budget.
+                    migrated['executor']['max_concurrent_jobs'] = data['executor']['max_concurrent_jobs']
+                    for old_profile,new_profile in ((settings['local_worker'],current['local_worker']),
+                            (settings['preparation_profiles']['local'],current['preparation_profiles']['local'])):
+                        old_profile['slots'] = new_profile['slots']
+                        if self.plan['settings'].get('file_assignment_shared_stop') is True:
                             old_profile['slot_policy'] = deepcopy(new_profile['slot_policy'])
-                            old_quota = old_profile.get('storage_limit') or {}
-                            new_quota = new_profile.get('storage_limit') or {}
-                            if (old_quota.get('limit_bytes') == new_quota.get('limit_bytes')
-                                    and 'roots' in old_quota and 'roots' in new_quota
-                                    and set(old_quota['roots']) == set(new_quota['roots'])):
-                                old_quota['roots'] = deepcopy(new_quota['roots'])
+                        else:
+                            for key in ('initial_slots','max_slots','resource_limits'):
+                                if key in new_profile['slot_policy']:
+                                    old_profile['slot_policy'][key] = new_profile['slot_policy'][key]
+                        old_quota = old_profile.get('storage_limit') or {}
+                        new_quota = new_profile.get('storage_limit') or {}
+                        if (old_quota.get('limit_bytes') == new_quota.get('limit_bytes')
+                                and 'roots' in old_quota and 'roots' in new_quota
+                                and set(old_quota['roots']) == set(new_quota['roots'])):
+                            old_quota['roots'] = deepcopy(new_quota['roots'])
                     if spec.get('hchain') and (adapter := (self.profile.get('pbs', {}).get('offline_controller_overlay') or {}).get('q3_adapter')):
                         for old_profile,new_profile in ((settings['local_worker'],current['local_worker']),
                                 (settings['preparation_profiles']['local'],current['preparation_profiles']['local'])):
@@ -2057,9 +2080,10 @@ def compact_block_report(report):
     row_fields=('configuration_id','source_configuration_id','method','configuration','M','best','comparison_best',
                 'mse_feasible','cost_status','minimum_status','price_status','needs','required_rounds',
                 'unresolved_competitors','allocations','configuration_source','signal_source','price_source',
-                'comparison_delta_RZ','paper_comparison_pending','promising')
-    method_fields=('method','best','stop_reason','new_calls','evaluated_count','budget','evaluation_summary')
-    result={key:report[key] for key in ('schema','optimizer_source','scope_owner','ready','price_pruned','inherited') if key in report}
+                'comparison_delta_RZ','paper_comparison_pending','promising','adaptive_shots')
+    method_fields=('method','best','stop_reason','new_calls','evaluated_count','budget','evaluation_summary','hchain_search_stop')
+    result={key:report[key] for key in ('schema','optimizer_source','scope_owner','ready','price_pruned','inherited','adaptive_kappa_frontier','adaptive_case_ids',
+        'adaptive_kappa_aliases','adaptive_price_calibration','held_tasks','fixed_case_selection') if key in report}
     result['resume_records_exported']=False
     if 'report_phase' in report:result['report_phase']=report['report_phase']
     if 'exact_result_source' in report:result['exact_result_source']=report['exact_result_source']
@@ -2166,6 +2190,8 @@ def merge_partition_reports(plan, central, remote, coverage, scope_map=None):
                     rows[key]=row
         combined['by_configuration']=list(rows.values())
         combined['new_calls']=sum(item.get('new_calls',0) for item in items)
+        if any('hchain_search_stop' in item for item in items):
+            combined['partition_hchain_search_stops'] = [item.get('hchain_search_stop') for item in items]
         combined['partition_stop_reasons']=[item.get('stop_reason') for item in items]
         if 'budget' in combined:
             combined['budget']=dict(combined['budget'],max_new_q3=plan['round']['max_new_q3_per_method'][method],
@@ -2213,6 +2239,19 @@ def merge_partition_reports(plan, central, remote, coverage, scope_map=None):
     result['methods']=methods
     if plan['round'].get('hchain'):
         reports = [central or {}, *remote.values()]
+        selection = plan.get('fixed_case_selection')
+        if selection is None and 'case_ids' in plan['round']['hchain'] and 'plan' in plan['round']['hchain']:
+            from .rpe_hchain_scope import fixed_plan
+            _, physical = fixed_plan(plan['round']['hchain'])
+            selection = fixed_case_selection(physical, plan['round'])
+        result.pop('fixed_case_selection', None)
+        if selection is not None:
+            result['fixed_case_selection'] = selection
+        if any('held_tasks' in report for report in reports):
+            result['held_tasks_by_partition'] = {owner: report['held_tasks']
+                for owner, report in [('central', central or {}), *remote.items()] if report.get('held_tasks')}
+            result['held_tasks'] = {job: record for report in reports
+                                    for job, record in report.get('held_tasks', {}).items()}
         if any(report.get('resume_records_exported') is False for report in reports):
             result['resume_records_exported']=False
         if any(report.get('report_phase')=='INTERMEDIATE' for report in reports):

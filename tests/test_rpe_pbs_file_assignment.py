@@ -1073,3 +1073,69 @@ def test_handoff_resumes_sibling_and_preserves_held_owner(tmp_path, monkeypatch)
     assert search._start_part(part,unit,4)
     assert calls[0][-2:] == ['--pbs-held-method','PR_DF']
     assert store.row('job')['state']=='UNKNOWN' and store.row('job')['attempt_id']==old['attempt_id']
+
+
+def test_single_allocation_resume_with_different_cpu_and_ram(tmp_path, monkeypatch):
+    run, output, _ = prepare(tmp_path, monkeypatch, hosts=('pbs-a',))
+    plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _, _, packets = assignment.selected_packets(output)
+    _, _, _, spec, root = packets[0]
+    class Child:
+        returncode = None
+        def poll(self):
+            return self.returncode
+    def start(token, cores):
+        directory = root/'allocations'/token
+        directory.mkdir(parents=True)
+        search = OfflineSearch(plan,spec['profile'],directory,dict(cpu_count=cores,maximum_slots=cores,
+            memory_bytes=cores*2*1024**3),popen=lambda *a,**k: Child())
+        search.validated_entry = ROOT/'scripts/run_rpe_method_optimizer.py'
+        assert search.advance(disconnected=False,runnable=True,batch=cores)
+        return search
+    first = start(spec['token'],4)
+    previous = assignment.read(first.part/'ROUND.json')
+    assert first.advance(disconnected=False,runnable=True,batch=4,stop=True)
+    first.process.returncode = 0
+    assert not first.advance(disconnected=False,runnable=True,batch=4,stop=True)
+    second = start('d'*32,2)
+    current = assignment.read(second.part/'ROUND.json')
+    assert current['executor']['max_concurrent_jobs'] == 2
+    assert current['hchain'] == previous['hchain']
+    assert current['max_new_q3_per_method'] == previous['max_new_q3_per_method']
+    assert (second.part/'technical-stop-history').is_dir()
+
+
+def test_successor_checks_started_siblings_and_ancestor_packages(tmp_path):
+    import sqlite3
+    from rpe_hchain_pbs_history import check_predecessor_coverage
+    settings = dict(plan={'sha256':'fixed'}, reuse_preparation_leaves=True)
+    def make_parent(name, ancestors):
+        root = tmp_path/name
+        session = root/'allocations/token'
+        ref = dict(session_directory=str(session),pbs_job='1.pbs',package='a')
+        plan = dict(round={'hchain':dict(settings,pbs_q3_predecessors=ancestors)},
+                    packages=[{'id':'a'},{'id':'b'},{'id':'never-started'}])
+        fixed = root/'PLAN.json'
+        put(fixed,plan)
+        put(session/'SPEC.json',dict(token='token',profile={'pbs':dict(independent_root=str(root/'independent'),
+            offline_plan=dict(path=str(fixed),sha256=hashlib.sha256(fixed.read_bytes()).hexdigest()))}))
+        put(session/'SESSION_START.json',{'job_id':'1.pbs'})
+        put(session/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0))
+        for package,method in [('a','FULL_PF'),('b','PREPARATION:compile')]:
+            dbfile = root/'independent/parts'/package/'distributed/QUEUE.sqlite3'
+            dbfile.parent.mkdir(parents=True)
+            with sqlite3.connect(dbfile) as db:
+                db.execute('CREATE TABLE jobs(method)')
+                db.execute('INSERT INTO jobs VALUES(?)',(method,))
+        return ref
+    older = make_parent('first',[])
+    previous = make_parent('second',[older])
+    successor = dict(settings,pbs_continuation_parent=previous,pbs_q3_predecessors=[previous],
+        pbs_preparation_predecessors=[dict(previous,package='b'),dict(older,package='b')])
+    with pytest.raises(ValueError,match='Missing ancestor'):
+        check_predecessor_coverage(successor)
+    successor['pbs_q3_predecessors'].append(older)
+    check_predecessor_coverage(successor)
+    successor['pbs_preparation_predecessors'].pop()
+    with pytest.raises(ValueError,match='Missing started package'):
+        check_predecessor_coverage(successor)

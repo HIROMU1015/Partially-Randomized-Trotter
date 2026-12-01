@@ -986,6 +986,7 @@ class Worker:
             if previous.get('target_slots') != report['capacity'] or previous.get('stage') != report['stage']:
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
                       reasons=report['reasons'], limits=report['limits'],
+                      occupied_cpu_cores=report.get('occupied_cpu_cores'),
                       dp_workers_per_q3=report['dp_workers_per_q3'], feedback=report['feedback'])
             comparable = lambda value: {key:item for key,item in value.items() if key not in ('decision_clock','monotonic')}
             if comparable(state)!=comparable(previous) and not diagnostic_atomic(state_path,state):

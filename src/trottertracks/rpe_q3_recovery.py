@@ -167,8 +167,20 @@ SCIENCE_STOPS = ('COUNT_ONLY_SCOPE_EXCEEDED', 'OUTSIDE_VALIDATED_R3_SCALAR_EQUIV
                  'SCIENTIFIC_STOP', 'ARTIFICIAL_GATE_FAILURE', 'ACCEPTED_SUMMARY_INPUTS_UNAVAILABLE')
 
 
-def retryable_reason(reason, *, historical=False):
+VALIDATION_HOLDS = frozenset(('OUTSIDE_DECLARED_TRANSITION_VERIFICATION_SCOPE',
+                              'GOOD_SET_NOT_CLOSED_UNDER_ORIGINAL_DECODER'))
+
+
+def validation_hold(reason):
+    text = str(reason or '').removeprefix('ValueError: Worker reported UNKNOWN: ')
+    return text if text in VALIDATION_HOLDS else None
+
+
+def retryable_reason(reason, *, historical=False, repaired_validation=None):
     text=str(reason or '')
+    code = validation_hold(reason)
+    if code and code != repaired_validation:
+        return False
     if any(code in text for code in SCIENCE_STOPS):
         return False
     if not historical and any(code in text for code in ('OPERATOR_PBS_ATTEMPT_STOP','USER_REQUESTED_STOP','STOP_REQUESTED')):
@@ -176,9 +188,9 @@ def retryable_reason(reason, *, historical=False):
     return True
 
 
-def retry_blocked_by_detail(detail, *, historical=False):
+def retry_blocked_by_detail(detail, *, historical=False, repaired_validation=None):
     detail=detail or {}
-    return (not retryable_reason(detail.get('reason'),historical=historical)
+    return (not retryable_reason(detail.get('reason'),historical=historical,repaired_validation=repaired_validation)
             or (not historical and any((detail.get(key) or {}).get('operator_stop') is True
                 for key in ('technical_q3_exit','pbs_attempt_exit'))))
 
@@ -191,7 +203,7 @@ def evidence_version(path):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
-def retry_blocked_by_saved_evidence(paths, *, historical=False, versions=None):
+def retry_blocked_by_saved_evidence(paths, *, historical=False, versions=None, repaired_validation=None):
     """Keep actual numerical verdicts and explicit STOPs, not partial output.
 
     An unreadable or incomplete result alone is no longer a permanent hold.
@@ -225,12 +237,12 @@ def retry_blocked_by_saved_evidence(paths, *, historical=False, versions=None):
                     outcome=None
                 if isinstance(outcome,dict) and (outcome.get('status') in (
                         'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD','INCONCLUSIVE')
-                        or not retryable_reason(outcome.get('reason'),historical=historical)):
+                        or not retryable_reason(outcome.get('reason'),historical=historical,repaired_validation=repaired_validation)):
                     return True
     return False
 
 
-def retry_proof(row, directory, *, historical=False, versions=None):
+def retry_proof(row, directory, *, historical=False, versions=None, repaired_validation=None):
     """Allow a failed/UNKNOWN allocation to retry without a known exit cause.
 
     A positive exit receipt is still useful for accounting; absence of one is
@@ -243,16 +255,18 @@ def retry_proof(row, directory, *, historical=False, versions=None):
     detail=row['detail']
     if row['state']=='ACCEPTED' and (detail.get('outcome_status')!='UNKNOWN' or not row.get('completion_sha256')):
         return None
+    if repaired_validation is not None:
+        historical = False  # An explicit repair never overrides a STOP or an unsettled owner.
     if not historical and row['state'] == 'UNKNOWN':
         if detail.get('resource_released') is not True or detail.get('collection_retry_pending'):
             return None  # Preserve a possibly live owner or an outstanding collect-only retry.
-    if retry_blocked_by_detail(detail,historical=historical):
+    if retry_blocked_by_detail(detail,historical=historical,repaired_validation=repaired_validation):
         return None
     directory=Path(directory)
     archive=directory/'attempt-history'/row['attempt_id']
     transfer=directory.parents[2]/'distributed'/'transfers'/row['job_id']/row['attempt_id']
     copies=(directory,transfer,archive)
-    if retry_blocked_by_saved_evidence(copies,historical=historical,versions=versions):
+    if retry_blocked_by_saved_evidence(copies,historical=historical,versions=versions,repaired_validation=repaired_validation):
         return None
     if proven_technical_exit(row):
         return row['detail']['technical_q3_exit']
@@ -269,7 +283,7 @@ def legacy_retryable(hold):
     return not hold.get('replay_exact') and retryable_reason(hold.get('reason'),historical=True)
 
 
-def prior_terminal_failure(job):
+def prior_terminal_failure(job, *, repaired_validation=None):
     """Validate an exact ended predecessor against its durable queue, read-only."""
     import sqlite3
     from contextlib import closing
@@ -295,7 +309,7 @@ def prior_terminal_failure(job):
                 (job.parent.name, owner.get('host_id'), owner.get('attempt_id'), digest(request))
                 or (request.get('method'), request.get('request_id')) != (row['method'],job.name)):
             return None
-        proof=retry_proof(row,job,historical=True)
+        proof=retry_proof(row,job,historical=True,repaired_validation=repaired_validation)
         reason=proof['reason'] if proof else None
         if reason:
             return dict(method=row['method'], job_id=job.name, parent_directory=str(parent),
@@ -318,14 +332,16 @@ def released_prior_owner(executor, job, proposal):
         if (old.resolve() != job.resolve() or hold['configuration_id'] != proposal['configuration_id']
                 or O.interleave(hold['N_X'],hold['N_Y']) != tuple(proposal['vector'])):
             continue
-        if retry_blocked_by_saved_evidence((job,),historical=True):
+        repaired = hold.get('repaired_validation')
+        if retry_blocked_by_saved_evidence((job,),historical=not repaired, repaired_validation=repaired):
             return False
         request = read(job/'REQUEST.json')
         if not request or request.get('configuration_id') != proposal['configuration_id'] or O.interleave(request['N_X'],request['N_Y']) != tuple(proposal['vector']):
             return False
         # The legacy manifest already proves its predecessor's termination.
         # For live-ledger history recheck the exact old invocation at dispatch.
-        return bool(hold.get('legacy_terminal') or prior_terminal_failure(job))
+        return bool(hold.get('legacy_terminal') or prior_terminal_failure(job,
+                    repaired_validation=hold.get('repaired_validation')))
     return False
 
 
@@ -388,8 +404,10 @@ def coverage_holds(directory, db):
         if digest(request) != row['request_sha256']:
             continue
         # A live block's termination marker does not prove that its worker exited.
-        proof=retry_proof(row,job)
-        reason=proof['reason'] if proof else None
+        code = validation_hold(row['detail'].get('reason')) or validation_hold(
+            (read(job/'OUTCOME.json') or {}).get('reason'))
+        proof = retry_proof(row,job,repaired_validation=code)
+        reason = (code or proof['reason']) if proof else None
         if reason:
             charges = db.execute("SELECT COALESCE(sum(json_extract(detail,'$.charged')),0) FROM events WHERE job_id=? AND event='Q3_TECHNICAL_REQUEUED'",(row['job_id'],)).fetchone()[0]
             yield dict({k:row[k] for k in ('job_id','method','state','attempt_id','request_sha256')},
@@ -411,7 +429,7 @@ def unsettled_coverage(coverage):
             key=(row.get('method'),row.get('job_id'))
             if (key in seen or not row.get('attempt_id') or not row.get('request_sha256')
                     or row.get('state') not in ('UNKNOWN','ACCEPTED') or key[0] not in counts
-                    or key[0].startswith('PREPARATION:') or not retry_reason(row.get('reason'))
+                    or key[0].startswith('PREPARATION:') or not (retry_reason(row.get('reason')) or validation_hold(row.get('reason')))
                     or re.fullmatch(r'[0-9a-f]{64}',str(row.get('request_sha256'))) is None):
                 return True
             seen.add(key)

@@ -18,6 +18,7 @@ import shutil
 import re
 from pathlib import Path
 import threading
+import tempfile
 import time
 from types import SimpleNamespace
 import subprocess
@@ -121,6 +122,78 @@ def reuse_history(path):
             offset += len(line)
         _REUSE_HISTORY[path] = (identity, offset, counts, jobs)
         return counts.copy(), jobs.copy()
+
+
+class ProgressMetrics:
+    """Fold complete progress events once per file and accounting interval."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.key = self.identity = None
+        self.offset = 0
+
+    def read(self, path, invocation, start, capacity, seed):
+        key = (invocation, start, seed and seed['monotonic'])
+        with self.lock, open_diagnostic(path) as stream:
+            try:
+                stat = os.fstat(stream.fileno())
+                identity, end = (stat.st_dev, stat.st_ino), stat.st_size
+            except OSError:
+                identity, end = None, 0
+            changed = self.identity is not None and (identity != self.identity or end < self.offset)
+            if self.key != key or changed:
+                self.key, self.identity = key, identity
+                self.offset = 0 if changed or start > end else start
+                self.active = set(seed['active']) if seed else set()
+                self.queued = set(seed['queued']) if seed else set()
+                self.waiting = Counter()
+                self.adopted = set()
+                self.first = self.last = seed['monotonic'] if seed else None
+                self.capacity = seed['capacity'] if seed else capacity
+                self.busy = self.available = self.ready = self.empty = self.dependency = 0.
+                self.errors = 0
+            self.identity = identity
+            stream.seek(self.offset)
+            while stream.tell() < end:
+                try:
+                    line = stream.readline()
+                except OSError:
+                    self.errors += 1
+                    break
+                if not line.endswith(b'\n'):
+                    break
+                self.offset = stream.tell()
+                try:
+                    event = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    self.errors += 1
+                    continue
+                if event.get('invocation') != invocation:
+                    continue
+                now, kind, job = event['monotonic'], event['event'], event.get('job')
+                if self.first is None:
+                    self.first = self.last = now
+                dt = max(0, now-self.last)
+                self.last = now
+                self.busy += len(self.active)*dt
+                self.available += self.capacity*dt
+                idle = max(0,self.capacity-len(self.active))*dt
+                if self.queued: self.ready += idle
+                elif sum(self.waiting.values()): self.dependency += idle
+                else: self.empty += idle
+                if kind in ('EXECUTOR_START','AUTO_CAPACITY'): self.capacity = event['capacity']
+                elif kind == 'DEPENDENCY_WAIT_START': self.waiting[job] += 1
+                elif kind == 'DEPENDENCY_WAIT_END': self.waiting[job] -= 1
+                elif kind == 'ENQUEUE': self.queued.add(job)
+                elif kind == 'LAUNCH':
+                    self.queued.discard(job)
+                    self.active.add(job)
+                elif kind == 'CANCEL_QUEUED': self.queued.discard(job)
+                elif kind in ('EXIT','RESUME_EXIT'): self.active.discard(job)
+                elif kind == 'RESUME_RUNNING': self.active.add(job)
+                elif kind == 'ADOPT': self.adopted.add(job)
+            elapsed = self.last-self.first if self.first is not None else 0.
+            return (self.adopted.copy(), self.busy, self.available, self.ready, self.empty,
+                    self.dependency, elapsed, self.errors)
 
 
 def diagnostic_size(path):
@@ -375,6 +448,7 @@ class ConcurrentExecutor(O.Executor):
         self.state.reused_jobs = set()
         self.invocation=str(os.getpid())+'-'+str(time.time_ns())
         progress = self.run_dir/'PROGRESS.jsonl'
+        self.progress_metrics = ProgressMetrics()
         self.progress_start = diagnostic_size(progress)
         self.log(event='EXECUTOR_START',capacity=self.capacity,dp_workers=dp_workers)
         for method in self.routes:
@@ -1230,52 +1304,14 @@ class ConcurrentExecutor(O.Executor):
         s=self.state
         with s.cv:
             launched={str(t.job)for t in s.tasks.values()if t.started}
-            adopted=set()
-            active=set();queued=set();waiting=Counter();busy=idle_ready=idle_empty=idle_dependency=available=0.
-            first=last=None
-            interval_capacity=self.capacity
             seed = getattr(s, 'cycle_measurement_seed', None)
+            if not hasattr(self, 'progress_metrics'):
+                self.progress_metrics = ProgressMetrics()
+            (adopted, busy, available, idle_ready, idle_empty, idle_dependency,
+             elapsed, unreadable_lines) = self.progress_metrics.read(
+                self.run_dir/'PROGRESS.jsonl', self.invocation, self.progress_start, self.capacity, seed)
             if seed is not None:
-                active, queued = set(seed['active']), set(seed['queued'])
-                first = last = seed['monotonic']
-                interval_capacity = seed['capacity']
                 adopted.update(job.name for job in s.adopted_jobs)
-            unreadable_lines = 0
-            with open_diagnostic(self.run_dir/'PROGRESS.jsonl') as progress:
-                with self.lock:
-                    try:end = os.fstat(progress.fileno()).st_size
-                    except OSError:end = 0
-                progress.seek(self.progress_start)
-                while progress.tell() < end:
-                    try:line = progress.readline()
-                    except OSError:
-                        unreadable_lines += 1
-                        break
-                    if not line.endswith(b'\n'): break
-                    try:
-                        e = json.loads(line)
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        unreadable_lines += 1
-                        continue  # Progress telemetry is separate from the durable queue.
-                    if e.get('invocation')!=self.invocation:continue
-                    if first is None:first=last=e['monotonic']
-                    if e['event']=='ADOPT':adopted.add(e['job'])
-                    dt=max(0,e['monotonic']-last);last=e['monotonic'];busy+=len(active)*dt
-                    available+=interval_capacity*dt
-                    idle=max(0,interval_capacity-len(active))*dt
-                    if queued:idle_ready+=idle
-                    elif sum(waiting.values()):idle_dependency+=idle
-                    else:idle_empty+=idle
-                    event=e['event'];job=e.get('job')
-                    if event in ('EXECUTOR_START','AUTO_CAPACITY'):interval_capacity=e['capacity']
-                    elif event=='DEPENDENCY_WAIT_START':waiting[job]+=1
-                    elif event=='DEPENDENCY_WAIT_END':waiting[job]-=1
-                    elif event=='ENQUEUE':queued.add(job)
-                    elif event=='LAUNCH':queued.discard(job);active.add(job)
-                    elif event=='CANCEL_QUEUED':queued.discard(job)
-                    elif event in('EXIT','RESUME_EXIT'):active.discard(job)
-                    elif event=='RESUME_RUNNING':active.add(job)
-            elapsed=last-first if first is not None else 0.
             real=s.metrics.get('archived_real_route_launches',0)+sum(
                 t.rule['kind'] not in ('artificial','preparation') and t.started for t in s.tasks.values())
             counts={k:s.metrics[k]for k in ('submitted','queued_cancelled','launched','finished','adopted','speculative_launched','speculative_adopted')}
@@ -4059,11 +4095,11 @@ class DistributedExecutor(ConcurrentExecutor):
             directory = base/'jobs'/method.replace(':','-')/job_id
             if not (directory/'ORIGIN.json').is_file():
                 continue
+            publishing = False
             try:
-                saved = json.loads((directory/'REQUEST.json').read_text())
-                origin = json.loads((directory/'ORIGIN.json').read_text())
-                outcome = json.loads((directory/'OUTCOME.json').read_text())
-                receipt = json.loads((directory/'PROCESS_RETURN.json').read_text())
+                documents = {name: (directory/name).read_bytes() for name in
+                             ('REQUEST.json','PROCESS_RETURN.json','ORIGIN.json','OUTCOME.json')}
+                saved, receipt, origin, outcome = map(json.loads, documents.values())
                 if saved != request or origin.get('contract') != contract:
                     continue
                 from .rpe_q3_store import digest as stored_digest
@@ -4082,19 +4118,32 @@ class DistributedExecutor(ConcurrentExecutor):
                 if self.artifact_cache.missing(outcome.get('artifacts',{}).values()):
                     continue
                 target = self.run_dir/'jobs'/method/job_id
-                target.mkdir(parents=True,exist_ok=True)
-                names = ('REQUEST.json','PROCESS_RETURN.json','ORIGIN.json','OUTCOME.json')
-                if any(target.glob('STOP*.json')) or any((target/name).exists() and
-                        (target/name).read_bytes() != (directory/name).read_bytes() for name in names):
-                    continue
-                for name in names:
-                    temporary = target/(name+'.partition-tmp')
-                    shutil.copyfile(directory/name,temporary)
-                    temporary.replace(target/name)
-                if self.store.import_partition_preparation(job_id,method,request,contract,origin):
-                    self.log(event='PREPARATION_PARTITION_REUSE',job=job_id,origin=origin)
-                    return True
+                # Keep staging outside the jobs/ tree read by history discovery.
+                # Publish the bytes used for validation with OUTCOME last.
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=self.run_dir, prefix='.partition-') as scratch:
+                    staged = Path(scratch)
+                    for name, raw in documents.items():
+                        (staged/name).write_bytes(raw)
+                    with self.state.cv:
+                        if self._user_stop_requested() or self.store.attempt_owner(job_id) is not None:
+                            return False
+                        target.mkdir(exist_ok=True)
+                        if any(target.glob('STOP*.json')) or any((target/name).exists() and
+                                (target/name).read_bytes() != documents[name] for name in documents):
+                            continue
+                        def publish():
+                            nonlocal publishing
+                            publishing = True
+                            for name in documents:
+                                (staged/name).replace(target/name)
+                        if self.store.import_partition_preparation(job_id,method,request,contract,origin,
+                                                                  publish=publish):
+                            self.log(event='PREPARATION_PARTITION_REUSE',job=job_id,origin=origin)
+                            return True
             except (KeyError,OSError,ValueError,TypeError):
+                if publishing:
+                    raise
                 continue
         return False
 
@@ -4119,6 +4168,12 @@ class DistributedExecutor(ConcurrentExecutor):
             raise Held('PREPARATION_REQUEST_MISMATCH:'+expected_job_id+':'+job_id)
         method = 'PREPARATION:'+preparation['stage']
         task_contract = dict(evaluation=deepcopy(contract),dependencies=preparation['dependencies'])
+        # The ordinary graph registration has no queue lock here. Filesystem
+        # lookup, artifact validation and staging do not block worker polls.
+        if (self.prior_run_dirs and not preparation.get('dry_check_only')
+                and not self._user_stop_requested() and self.store.attempt_owner(job_id) is None
+                and self._reuse_partition_preparation(request,method,task_contract)):
+            return job_id
         with self.state.cv:
             if self._user_stop_requested():
                 self.preparation_holds[job_id]=dict(status='PREPARATION_HOLD',reason='USER_REQUESTED_STOP')
@@ -4128,8 +4183,6 @@ class DistributedExecutor(ConcurrentExecutor):
                 self.log(event='PREPARATION_HOLD',job=job_id,stage=preparation['stage'],reason='INSPECTION_ONLY_REQUEST_NOT_EXECUTABLE')
                 return job_id
             row = self.store.row(job_id)
-            if row is None and self._reuse_partition_preparation(request,method,task_contract):
-                return job_id
             if row is None:
                 prior = getattr(self, 'prior_pbs_failed_job_ids', {}).get(job_id)
                 if prior is not None and Q.digest(request)!=prior['request_sha256']:
@@ -4931,6 +4984,24 @@ class DistributedExecutor(ConcurrentExecutor):
             task.job.name: self._task_ready(task, preparation_rows[task.job.name],verify=False)
             for task in queued_tasks if task.job.name in preparation_rows}
         owned=Counter(r['host_id'] for r in owned_attempts)
+        transfer = Counter(row['host_id'] for row in owned_attempts if row['state']=='COMPLETED_PENDING_TRANSFER')
+        capacity_wait = {}
+        for host, info in self.hosts.items():
+            report = info.get('resource_report') or {}
+            limits = report.get('limits') or {}
+            cpu, ram = limits.get('cpu_slots'), limits.get('memory_slots')
+            executing = owned[host]-transfer[host]
+            if transfer[host] and executing < (info.get('capacity') or 0):
+                reason = 'RESULT_TRANSFER_WAIT'
+            elif report.get('stage') in ('ISOLATED_RESOURCE_CLASS_TRIAL','COLD_START_UNMEASURED'):
+                reason = 'RESOURCE_TRIAL_WAIT'
+            elif ram is not None and cpu is not None and ram < cpu and executing >= ram:
+                reason = 'MEMORY_RESERVATION_WAIT'
+            elif (cpu is not None and executing >= cpu and cpu > 0):
+                reason = 'CPU_CAPACITY_WAIT'
+            else:
+                reason = 'EXECUTOR_SLOT_LIMIT'
+            capacity_wait[host] = reason
         for task in queued_tasks:
             if task.status!='QUEUED':continue
             row=snapshot.get(task.job.name)
@@ -4951,14 +5022,18 @@ class DistributedExecutor(ConcurrentExecutor):
             elif admission_error or(admission is not None and not allowed):reason='HOST_ADMISSION_HOLD'
             elif allowed and all(h in self.hosts and capacity(h) == 0 for h in allowed):
                 reason='ELIGIBLE_HOSTS_REPORT_ZERO_CAPACITY'
-            elif s.active>=self.capacity:reason='ALL_ELIGIBLE_SLOTS_BUSY'
             elif allowed and all(h in self.hosts and capacity(h) is not None and
-                    owned[h]>=capacity(h) for h in allowed):reason='ALL_ELIGIBLE_SLOTS_BUSY'
+                    owned[h]>=capacity(h) for h in allowed):
+                waits = {capacity_wait[h] for h in allowed}
+                reason = next(iter(waits)) if len(waits)==1 else 'MULTIPLE_HOST_CAPACITY_REASONS'
+            elif s.active>=self.capacity:reason='EXECUTOR_SLOT_LIMIT'
             elif not allowed or any(h not in self.hosts for h in allowed):reason='ELIGIBLE_HOST_AVAILABILITY_UNKNOWN'
             else:reason='DISPATCH_READINESS_OR_POLL_WAIT'
             reasons[task.job.name]=reason
         payload=dict(reasons=reasons,active=s.active,capacity=self.capacity,
-            hosts={h:dict(capacity=v.get('capacity'),slots=v['slots'])for h,v in self.hosts.items()})
+            hosts={h:dict(capacity=v.get('capacity'),slots=v['slots'], transfer_pending=transfer[h],
+                          capacity_wait=capacity_wait[h] if owned[h] >= (v.get('capacity') or 0) else None)
+                   for h,v in self.hosts.items()})
         if self.distributed.get('live_ready_refill'):
             ready = self._ready_queue()
             reserved = self.store.preparation_reservations()

@@ -552,10 +552,13 @@ def verify_prior_q3_holds(root, run, problem, spec):
                     or (job/'PROCESS_RETURN.json').exists()
                     or _has_local_owner(launch.get('pid'), parent)):
                 raise ValueError('Prior Q3 replay requires a stopped, interrupted attempt: '+job_id)
-        from .rpe_q3_recovery import retry_proof
+        from .rpe_q3_recovery import retry_proof, validation_hold
+        repaired = fixed.get('repaired_validation')
+        if repaired is not None and (repaired != validation_hold(reason) or fixed.get('replay_exact')):
+            raise ValueError('Repaired validation differs from the fixed prior hold: '+job_id)
         recoverable = not fixed.get('replay_exact') and retry_proof(dict(job_id=job_id,method=method,
             host_id=row[2],attempt_id=row[3],request_sha256=row[4],state=row[0],detail=detail,
-            completion_sha256=row[9]),job,historical=True) is not None
+            completion_sha256=row[9]),job,historical=True,repaired_validation=repaired) is not None
         holds[str(job)] = dict(fixed, parent_directory=str(parent), method=method,
                                configuration_id=request['configuration_id'], N_X=request['N_X'], N_Y=request['N_Y'],
                                reason=reason, **({'technical_recovery':True} if recoverable else {}))

@@ -315,6 +315,7 @@ def recovered_summary_holds(settings, history, rows):
     coverage. Retain the old charge; a new call consumes the new RUN budget.
     """
     from collections import Counter
+    from trottertracks.rpe_q3_recovery import validation_hold
     holds=list(history['holds']); spent=Counter(history['spent'])
     seen={(h['parent_directory'],h['method'],h['job_id']) for h in holds}
     for location in settings['legacy'].get('predecessor_run_dirs', []):
@@ -341,7 +342,8 @@ def recovered_summary_holds(settings, history, rows):
                 key=(directory,method,row['job_id'])
                 if key in seen:continue
                 seen.add(key);spent[method]+=attempt_charge+charges
-                holds.append(dict(row,parent_directory=directory,technical_recovery=True,legacy_terminal=True))
+                holds.append(dict(row,parent_directory=directory,
+                                  technical_recovery=not validation_hold(row['reason']),legacy_terminal=True))
     return dict(history,holds=holds,spent=dict(spent))
 
 

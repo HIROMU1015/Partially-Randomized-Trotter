@@ -661,9 +661,17 @@ class HistoryCache:
             timings['marker_seconds'] += time.monotonic() - began
             return signature
 
+        # Only share path resolution within the current batch. All marker and
+        # outcome identity checks still observe the filesystem independently.
+        resolved_paths = {}
+        def resolved_job(job):
+            if job not in resolved_paths:
+                resolved_paths[job] = job.resolve()
+            return resolved_paths[job]
+
         def read_headers(batch):
             began = time.monotonic()
-            keys = [str(job.resolve()) for job, _ in batch]
+            keys = [str(resolved_job(job)) for job, _ in batch]
             rows = self.db.execute(
                 'SELECT job, signature, context, rowid FROM evidence WHERE job IN (SELECT value FROM json_each(?))',
                 (json.dumps(keys),))
@@ -678,7 +686,7 @@ class HistoryCache:
             for job, _ in batch:
                 if stopped is not None and stopped():
                     break
-                if held and job.resolve() in held:
+                if held and resolved_job(job) in held:
                     continue
                 # The lookahead only needs to identify large cold outcomes.
                 # The canonical reader below always checks every marker.
@@ -691,7 +699,7 @@ class HistoryCache:
                         outcomes[name] = None
                 if not any(value and value[2] >= 100_000 for value in outcomes.values()):
                     continue
-                header = headers.get(str(job.resolve()))
+                header = headers.get(str(resolved_job(job)))
                 if header and header[1]:
                     try:
                         saved_markers = dict(json.loads(header[0]))
@@ -739,6 +747,7 @@ class HistoryCache:
                 if offset % 16 == 0:
                     for _, future in pending.values():
                         future.cancel()
+                    resolved_paths.clear()
                     batch = jobs[offset:offset+16]
                     headers = read_headers(batch) if inventory is not None else {}
                     pending = prefetch(batch, headers)
@@ -748,7 +757,7 @@ class HistoryCache:
                 request_path = job / 'REQUEST.json'
                 previous = request_configurations.get(request_path)
                 if (not details and inventory is None and previous is not None
-                        and previous[1] not in ready and (not held or job.resolve() not in held)):
+                        and previous[1] not in ready and (not held or resolved_job(job) not in held)):
                     try:
                         info = request_path.stat()
                     except FileNotFoundError:
@@ -770,7 +779,7 @@ class HistoryCache:
                     # Do not convert raw persistence absence into a new trial
                     # when an existing central adoption and summary match.
                     try:
-                        if job.resolve() not in held and hasattr(executor,'accepted_summary'):
+                        if resolved_job(job) not in held and hasattr(executor,'accepted_summary'):
                             q=O.load_json(request_path);cid=q['configuration_id'];candidate=ready.get(cid)
                             if candidate is not None:
                                 proposal=dict(configuration_id=cid,vector=O.interleave(q['N_X'],q['N_Y']))
@@ -783,11 +792,11 @@ class HistoryCache:
                     except (OSError,ValueError,KeyError,TypeError):pass
                     stats['current_unresolved'].append(_current_unresolved(job))
                     continue
-                if held and job.resolve() in held:
+                if held and resolved_job(job) in held:
                     refused.append(dict(job=str(job), reason='PRIOR_Q3_PERSISTENCE_HOLD'))
                     continue
                 request_signature = tuple(signature[0][1] or ())
-                key = str(job.resolve())
+                key = str(resolved_job(job))
                 saved = writes.get(key)
                 row_id = None
                 if saved is None and inventory is not None:

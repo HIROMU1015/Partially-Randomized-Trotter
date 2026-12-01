@@ -258,9 +258,19 @@ def test_independent_preparation_export_and_exact_reuse(tmp_path, hchain, invali
     history=manager.directory/'offline-history'
     destination=JobStore(run/'distributed'/'QUEUE.sqlite3')
     ex=SimpleNamespace(prior_run_dirs=[history],run_dir=run,store=destination,
-                       artifact_cache=manager.executor.artifact_cache,log=lambda **k:None)
+                       artifact_cache=manager.executor.artifact_cache,log=lambda **k:None,
+                       state=SimpleNamespace(cv=threading.Condition()),_user_stop_requested=lambda:False)
     assert not DistributedExecutor._reuse_partition_preparation(ex,request,method,{'wrong':True})
-    assert DistributedExecutor._reuse_partition_preparation(ex,request,method,origin['contract'])
+    observations = []
+    def observe_artifacts(refs):
+        observations.append(ex.state.cv._is_owned())
+        return []
+    with patch.object(ex.artifact_cache,'missing',side_effect=observe_artifacts):
+        with patch.object(ex,'_user_stop_requested',return_value=True):
+            assert not DistributedExecutor._reuse_partition_preparation(ex,request,method,origin['contract'])
+            assert destination.row(job) is None
+        assert DistributedExecutor._reuse_partition_preparation(ex,request,method,origin['contract'])
+    assert observations and not any(observations)
     assert destination.row(job)['state']=='ACCEPTED'
     assert destination.counts(method)==0
     assert destination.preparation_reservations().get('signal',0)==0
@@ -1457,3 +1467,40 @@ def test_child_horizon_and_repeated_crash_through_normal_launch(tmp_path, monkey
     atomic(part/'KAPPA_STATE.json',dict(revision='new artificial input'))
     now[0]+=35
     assert search.advance(**args)
+
+def test_partial_scope_and_compact_child_diagnostics_survive_parent_merge(tmp_path):
+    from run_rpe_hchain_round import finish_block, finish_parent_partition
+    from trottertracks.rpe_pbs_offline import compact_block_report, fixed_case_selection, merge_partition_reports
+    method = 'PR_DF'
+    physical = {'cases':[dict(id=i,method=method) for i in ('a','b','excluded')]}
+    spec = {'methods':[method],'hchain':{'case_ids':['a','b'],
+            'case_exclusions':{'excluded':{'reason':'PREDECESSOR_HOLD','owner_run':'old'}}}}
+    selection = fixed_case_selection(physical,spec)
+    plan = dict(round=spec,parts=[dict(id=i,method=method) for i in ('a','b')],fixed_case_selection=selection)
+    reports, coverage = {}, {}
+    for cid in ('a','b'):
+        method_result = dict(stop_reason='SCALED_SHOT_GRID_COMPLETE',hchain_search_stop='INPUT_WAIT',
+            by_configuration=[dict(configuration_id=cid,adaptive_shots={'wait':False})])
+        child = tmp_path/cid
+        child.mkdir()
+        finish_block(child,{method:method_result},[method],selection=dict(selection,assigned_count=1))
+        termination = read(child/'SEARCH_TERMINATION.json')
+        assert termination['reason']=='COMPLETE_WITHIN_SELECTED_CASES'
+        coverage[cid] = dict(termination=termination)
+        reports[cid] = compact_block_report(dict(methods={method:method_result},
+            adaptive_kappa_frontier=[{'case':cid}],adaptive_case_ids=[cid],
+            adaptive_kappa_aliases={cid+'-alias':cid},adaptive_price_calibration=[{'case':cid}],
+            held_tasks={cid:{'reason':'fixture'}}))
+    manager = SimpleNamespace(independent_coverage=lambda:coverage)
+    finish_parent_partition(tmp_path,manager,plan,selection=selection)
+    terminated = read(tmp_path/'SEARCH_TERMINATION.json')
+    assert not terminated['scientific_scope_complete']
+    assert terminated['fixed_case_selection']['excluded']['excluded']['owner_run']=='old'
+    merged = merge_partition_reports(plan,None,reports,coverage)
+    assert merged['adaptive_case_ids']==['a','b']
+    assert set(merged['held_tasks'])=={'a','b'}
+    assert merged['adaptive_kappa_aliases']=={'a-alias':'a','b-alias':'b'}
+    assert [r['partition_owner'] for r in merged['adaptive_kappa_frontier']]==['a','b']
+    assert len(merged['adaptive_price_calibration'])==2
+    assert all(r['adaptive_shots']=={'wait':False} for r in merged['methods'][method]['by_configuration'])
+    assert merged['methods'][method]['partition_hchain_search_stops']==['INPUT_WAIT','INPUT_WAIT']

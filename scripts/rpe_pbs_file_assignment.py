@@ -726,9 +726,9 @@ def ended_inventory(plan_path, sessions):
                         if (plan.get('round', {}).get('hchain') and (part/'ROUND.json').is_file()
                                 and any(r['state']=='UNKNOWN' and not r['method'].startswith('PREPARATION:')
                                         for r in record['unresolved'])):
-                            from trottertracks.rpe_q3_recovery import coverage_holds, retry_reason
+                            from trottertracks.rpe_q3_recovery import coverage_holds, retry_reason, validation_hold
                             holds = [r for r in coverage_holds(part, db)
-                                     if r['state']=='UNKNOWN' and retry_reason(r['reason'])]
+                                     if r['state']=='UNKNOWN' and (retry_reason(r['reason']) or validation_hold(r['reason']))]
                             keys = {(r['job_id'], r['attempt_id'], r['request_sha256']) for r in holds}
                             record['technical_q3_holds'] = holds
                             record['unresolved'] = [r for r in record['unresolved']

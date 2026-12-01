@@ -24,6 +24,59 @@ def read(path):
     return json.loads(Path(path).read_bytes())
 
 
+def check_predecessor_coverage(settings):
+    """Verify the declared ended ancestry and started siblings on the PBS filesystem."""
+    kinds = ('pbs_preparation_predecessors', 'pbs_q3_predecessors')
+    def key(ref):
+        return (Path(ref['session_directory']).resolve().parents[1], ref['package'])
+    references = {kind: {key(ref) for ref in settings.get(kind, ())} for kind in kinds}
+    verify_prep = bool(settings.get('reuse_preparation_leaves') or references[kinds[0]])
+    parent = settings.get('pbs_continuation_parent')
+    declared = [ref for kind in kinds for ref in settings.get(kind, ())]
+    visited = set()
+    for ref in ([parent] if parent else []) + declared:
+        namespace, _ = key(ref)
+        if namespace in visited:
+            continue
+        visited.add(namespace)
+        part = ended_pbs_preparation_part(ref)
+        profile = read(Path(ref['session_directory'])/'SPEC.json')['profile']['pbs']
+        source = profile['offline_plan']
+        raw = Path(source['path']).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != source['sha256']:
+            raise ValueError('Predecessor plan changed during coverage check')
+        plan = json.loads(raw)
+        old = plan.get('round', {}).get('hchain', {})
+        # Preparation-only reuse can legitimately point to another study.
+        if not old.get('plan') or old['plan'].get('sha256') != settings['plan']['sha256']:
+            if ref is parent:
+                raise ValueError('Continuation parent belongs to a different scientific plan')
+            continue
+        for category in kinds:
+            if category == kinds[0] and not verify_prep:
+                continue
+            missing = {key(r) for r in old.get(category, ())} - references[category]
+            if missing:
+                raise ValueError('Missing ancestor in '+category+': '+str(sorted(missing)))
+        for package in plan['packages']:
+            sibling = part.parent/package['id']
+            queue = sibling/'distributed/QUEUE.sqlite3'
+            required = set()
+            if queue.is_file():
+                with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+                    for (method,) in db.execute('SELECT DISTINCT method FROM jobs'):
+                        required.add(kinds[0] if method.startswith('PREPARATION:') else kinds[1])
+            elif any((sibling/name).exists() for name in ('jobs','worker','PROGRESS.jsonl','ROUND_RESULT.json')):
+                raise ValueError('Started predecessor package has no queue: '+str(sibling))
+            if (sibling/'ADAPTIVE_CASES.json').is_file():
+                required.add(kinds[1])
+            for category in required:
+                if category == kinds[0] and not verify_prep:
+                    continue
+                if (namespace, package['id']) not in references[category]:
+                    raise ValueError('Missing started package in '+category+': '+str(sibling))
+
+
 def predecessors(settings, plan, worker):
     """Check ownership, science and the original whole-family checkpoint."""
     seen = set()
@@ -136,7 +189,7 @@ def restore_adaptive(plan, seeds, worker, path, settings, sources, *, protected_
     return result, all(c['id'] in inherited_ids for wave in result.waves for c in wave)
 
 
-def raw_history(part, seeds, adaptive):
+def raw_history(part, seeds, adaptive, *, repaired_attempts=None):
     """Read the authoritative queue and original published receipts, not exports."""
     cases = adaptive.physical_cases if adaptive else seeds
     by_id = {c['id']: c for c in cases}
@@ -145,6 +198,8 @@ def raw_history(part, seeds, adaptive):
         seed_by_family.setdefault(family_key(c), c['id'])
     queue = part/'distributed/QUEUE.sqlite3'
     if not queue.is_file():
+        if repaired_attempts:
+            raise ValueError('Repaired validation has no predecessor queue')
         if (part/'jobs').exists():
             raise ValueError('Previous PBS Q3 jobs have no queue')
         return
@@ -153,9 +208,14 @@ def raw_history(part, seeds, adaptive):
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
             retry = dict(db.execute("SELECT job_id,sum(json_extract(detail,'$.charged')) FROM events "
                                     "WHERE event='Q3_TECHNICAL_REQUEUED' GROUP BY job_id"))
-        from trottertracks.rpe_q3_recovery import coverage_holds
+        from trottertracks.rpe_q3_recovery import coverage_holds, validation_hold
         holds = {r['job_id']: r for r in coverage_holds(part, db)} if db.execute(
             "SELECT 1 FROM jobs WHERE method NOT LIKE 'PREPARATION:%' AND state IN ('UNKNOWN','ACCEPTED') LIMIT 1").fetchone() else {}
+        for jid, requested in (repaired_attempts or {}).items():
+            held = holds.get(jid)
+            if (not held or not validation_hold(held['reason']) or
+                    requested != {k: held[k] for k in ('attempt_id','request_sha256','reason')}):
+                raise ValueError('Repaired validation does not match the held attempt: '+jid)
         for method, jid, state, data, sha, attempt, completion in db.execute(
                 "SELECT method,job_id,state,request,request_sha256,attempt_id,completion_sha256 FROM jobs "
                 "WHERE method NOT LIKE 'PREPARATION:%'"):
@@ -178,7 +238,19 @@ def raw_history(part, seeds, adaptive):
                 continue
             if jid in holds:
                 h = holds[jid]
-                yield seed_id, request, None, dict(h, parent_directory=str(folder), technical_recovery=True,
+                code = validation_hold(h['reason'])
+                repaired = code if jid in (repaired_attempts or {}) else None
+                if repaired:
+                    if read(folder/'REQUEST.json') != request:
+                        raise ValueError('Repaired validation request differs: '+jid)
+                    if state == 'ACCEPTED':
+                        stage = part/'distributed/transfers'/jid/attempt
+                        if (any(not (stage/name).is_file() or not _same_artifact(stage/name, folder/name)
+                                for name in ('PROCESS_RETURN.json','OUTCOME.json'))
+                                or not verified_staged_result(stage, folder, completion)):
+                            raise ValueError('Repaired validation lacks its accepted receipt: '+jid)
+                yield seed_id, request, None, dict(h, parent_directory=str(folder),
+                    technical_recovery=not code or repaired is not None, repaired_validation=repaired,
                     legacy_terminal=True), h['technical_attempt_charge']+h['technical_retry_charges']
                 continue
             if state != 'ACCEPTED' or not attempt or not completion:
@@ -227,7 +299,8 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=())
     records, holds, spent = [], [], Counter()
     for ref, part, seeds, adaptive in sources:
         charges = Counter()
-        for seed_id, request, record, hold, charge in raw_history(part,seeds,adaptive):
+        for seed_id, request, record, hold, charge in raw_history(
+                part,seeds,adaptive,repaired_attempts=ref.get('repaired_validation_attempts')):
             charges[seed_id] += charge
             cid, method = request['configuration_id'], request['method']
             if cid in seed_aliases:
@@ -277,7 +350,11 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=())
                 records.append(record);known[ident]=record
         if 'q3_charges' in ref and dict(charges) != ref['q3_charges']:
             raise ValueError('Previous PBS Q3 inventory charges differ from the queue')
-    return records, [h for h in holds if key(h) not in known], dict(spent)
+    # An older repaired attempt cannot release a later hold on the same
+    # vector, even when the supplied predecessor order is reversed.
+    held_vectors = {key(h) for h in holds if not h.get('technical_recovery')}
+    return records, [h for h in holds if key(h) not in known and
+                     (not h.get('technical_recovery') or key(h) not in held_vectors)], dict(spent)
 
 
 def charge_inventory(part):

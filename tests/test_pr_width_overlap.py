@@ -148,7 +148,7 @@ def test_width_plan_reconstructs_base_context_in_background_without_second_selec
     from types import SimpleNamespace
     from threading import Event
     started=Event();planned=Event()
-    fixture=SimpleNamespace(batch_problem=lambda:{'fixed':'problem'},saved_catalog=lambda p:None)
+    fixture=SimpleNamespace(widths={}, batch_problem=lambda:{'fixed':'problem'},saved_catalog=lambda p:None)
     def context(problem):
         started.set();assert planned.wait(2);return {'context':problem}
     def plan():

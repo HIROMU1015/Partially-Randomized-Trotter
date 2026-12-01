@@ -360,3 +360,24 @@ class AutoAllocationTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+
+def test_cached_progress_resumes_at_last_complete_event_and_handles_rotation(tmp_path):
+    from trottertracks.rpe_optimizer_concurrent import ProgressMetrics
+    path = tmp_path/'PROGRESS.jsonl'
+    cache = ProgressMetrics()
+    def event(t,kind):
+        return (json.dumps(dict(invocation='A',monotonic=t,event=kind,job='one'))+'\n').encode()
+    def read():
+        return cache.read(path,'A',0,2,None)
+    begin = event(1,'LAUNCH')
+    end = event(5,'EXIT')
+    path.write_bytes(begin+end[:8])
+    assert read()[1]==0 and cache.offset==len(begin)
+    with path.open('ab') as stream:
+        stream.write(end[8:])
+    assert read()[1:3]==(4,8) and read()[1:3]==(4,8)
+    new = tmp_path/'new'
+    new.write_bytes(event(3,'LAUNCH')+event(4,'EXIT'))
+    new.replace(path)
+    assert read()[1:3]==(1,2)

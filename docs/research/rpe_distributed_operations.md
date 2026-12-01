@@ -1337,3 +1337,26 @@ python3 -B scripts/rpe_pbs_file_assignment.py \
 - 容量計測の待ち時間は前回の実測秒数の2倍＋30秒を目安に、150〜600秒とする。子と親は同じ進行中マーカーを読み、対象・直前の実測時刻・容量の余裕・実ファイルシステムの空きを確認した間だけ前回の計測を使う。計測が止まった場合には受付を保留する。旧namespaceも計測対象に含める。
 - 未計測Q3を既測定の仕事と並行させる場合、設定した初回予約量と実測RSSの1.5倍のうち大きい方を確保する。通常のRSSの余裕、実空きRAM、初回Q3を一件に限る条件は維持する。
 - PBS独立controllerは使用中の台帳にSQLite接続を一つ待機させて再利用する。同時トランザクションには別の接続を使い、所有・予算の書込みは従来のFULL同期で確定する。受理済み結果の登録は試行単位のロックと所有を照合するトランザクションで行う。RPCは接続待ち行列を256とし、native workerの同時HTTP要求を全工程合計16件までとする。科学計算の並列枠は別に決まる。
+
+
+### PBSのQ3検証保留を修復後に再開する
+
+固定入力で `OUTSIDE_DECLARED_TRANSITION_VERIFICATION_SCOPE` または `GOOD_SET_NOT_CLOSED_UNDER_ORIGINAL_DECODER` が返った試行は、自動再試行の対象から外れる。終了したpackageのcoverageに候補、shot vector、理由、元の試行、消費済み予算が残る。監視プロセスや通信の一時障害は従来の復旧経路を使う。
+
+原因を修復した後、Codexは通常の後継RUNの `hchain.pbs_q3_predecessors` のうち該当するpackageの参照に、次の形式で対象を指定する。値は旧packageの `technical_q3_holds` から取得する。複数の保留があるときも、修復したものだけを指定する。
+
+```json
+{
+  "repaired_validation_attempts": {
+    "<job_id>": {
+      "attempt_id": "<旧試行ID>",
+      "request_sha256": "<固定リクエストのSHA-256>",
+      "reason": "GOOD_SET_NOT_CLOSED_UNDER_ORIGINAL_DECODER"
+    }
+  }
+}
+```
+
+後継RUNは元の所有者・要求・理由と終了証拠を照合する。受理済みなら転送済み原本も検証する。新たな評価は通常の予算とSTOPに従い、元の試行を課金履歴に残す。入力や科学条件の変更を伴う修正は別の科学スコープとして扱う。
+
+後継RUNの `hchain.pbs_continuation_parent` には直接の引継ぎ元を既存の参照形式（`session_directory`、`pbs_job`、`package`）で指定できる。これにより一覧から一件も指定されなかった場合も、親PLANに記録された祖先と、兄弟packageの実行記録を計算ノード上で照合できる。旧形式では明示済みの参照から同じ照合を行う。

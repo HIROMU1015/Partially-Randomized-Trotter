@@ -552,7 +552,16 @@ def termination_reason(methods, *, exhausted=False):
     return "HCHAIN_SCOPE_COMPLETE"
 
 
-def finish_block(run, results, methods, *, exhausted=None):
+def write_scope_termination(run, record, selection):
+    if selection is not None:
+        record['fixed_case_selection'] = selection
+        if (record['reason'] == 'HCHAIN_SCOPE_COMPLETE' and
+                (selection['excluded'] or selection.get('assigned_count',selection['selected_count']) < selection['fixed_count'])):
+            record.update(reason='COMPLETE_WITHIN_SELECTED_CASES', scientific_scope_complete=False)
+    write(run / "SEARCH_TERMINATION.json", record)
+
+
+def finish_block(run, results, methods, *, exhausted=None, selection=None):
     if set(results) != set(methods):
         return
     stops = {method: row.get("stop_reason") for method, row in results.items()}
@@ -562,7 +571,7 @@ def finish_block(run, results, methods, *, exhausted=None):
         record = dict(reason=reason, methods=stops, scientific_scope_complete=reason == "HCHAIN_SCOPE_COMPLETE")
         if withheld:
             record["withheld"] = withheld
-        write(run / "SEARCH_TERMINATION.json", record)
+        write_scope_termination(run, record, selection)
 
 
 REWATCHABLE_PREPARATION_STATES = {"QUEUED", "ASSIGNED", "STARTING", "RUNNING",
@@ -611,7 +620,7 @@ def exhausted_preparation_counts(store, withheld, rows, excluded, execution_host
     return {key:value for key,value in counts.items() if value}
 
 
-def finish_parent_partition(run, manager, partition, results=None, *, exhausted=None):
+def finish_parent_partition(run, manager, partition, results=None, *, exhausted=None, selection=None):
     """Publish parent completion only after classifying every child and local method."""
     from trottertracks.rpe_pbs_offline import all_parts_finished, pbs_units
     coverage = manager.independent_coverage()
@@ -623,7 +632,11 @@ def finish_parent_partition(run, manager, partition, results=None, *, exhausted=
         ident = unit["id"]
         record = coverage[ident]["termination"]
         reason = record["reason"]
-        if reason == "HCHAIN_SCOPE_COMPLETE":
+        if reason == "COMPLETE_WITHIN_SELECTED_CASES":
+            reason = termination_reason(record.get("methods", {}))
+            if reason is None:
+                return
+        elif reason == "HCHAIN_SCOPE_COMPLETE":
             # Legacy coverage may label budget/step cutoffs as completion.
             reason = termination_reason(record.get("methods", {}))
             if reason is None:
@@ -652,7 +665,7 @@ def finish_parent_partition(run, manager, partition, results=None, *, exhausted=
                   partitions=reasons, methods=methods)
     if local_withheld:
         record["withheld"] = local_withheld
-    write(run / "SEARCH_TERMINATION.json", record)
+    write_scope_termination(run, record, selection)
 
 
 def stream_ready_in_wave(screen, settings, spec, executor):
@@ -738,6 +751,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     settings = spec["hchain"]
     plan, cases = selected_plan(settings, problem, spec["methods"])
     rows = {case["id"]: candidate(plan, case) for case in cases}
+    from trottertracks.rpe_pbs_offline import fixed_case_selection
+    selection = settings.get('partition_case_selection')
+    if selection is None and 'case_ids' in settings:
+        selection = fixed_case_selection(plan, spec)
+    if partition is not None:
+        selection = fixed_case_selection(plan, partition['round'])
     if plan_only:
         run.mkdir(parents=True, exist_ok=True)
         write(run / "HCHAIN_PLAN.json", dict(owner=plan["owner"], scientific_calls=0,
@@ -764,7 +783,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 executor.finish()
             publish_partition_view(run)
             if complete and not (run / "STOP_REQUESTED.json").exists():
-                finish_parent_partition(run, executor.pbs_manager, partition)
+                finish_parent_partition(run, executor.pbs_manager, partition, selection=selection)
             return
     held_results = {}
     if pbs_held_methods:
@@ -783,8 +802,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     adaptive = None
     pbs_history = []
     inherited_adaptive_only = False
-    if settings.get('pbs_q3_predecessors'):
+    if any(settings.get(k) for k in ('pbs_continuation_parent','pbs_preparation_predecessors','pbs_q3_predecessors')):
         import rpe_hchain_pbs_history as pbs_history_io
+        pbs_history_io.check_predecessor_coverage(settings)
+    if settings.get('pbs_q3_predecessors'):
         pbs_history = list(pbs_history_io.predecessors(settings, full_plan, worker))
     if settings.get('adaptive_kappa') is True and 'PR_DF' in spec['methods']:
         from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
@@ -914,7 +935,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     result_path = run / ("ROUND_RESULT_CENTRAL.json" if partition is not None else "ROUND_RESULT.json")
     adaptive_price_cache = {}
     def report(*,final=False):
-        document=dict(methods=results, scope_owner=plan["owner"],
+        document=dict(methods=results, scope_owner=plan["owner"], fixed_case_selection=selection,
               ready=[cid for cid, row in rows.items() if row["ready"]], held_tasks=withheld, inherited=inherited,
               price_pruned=sorted(excluded))
         if settings.get('adaptive_kappa_planning') is True:
@@ -1197,6 +1218,6 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             exhausted = exhausted_preparation_counts(executor.store, withheld, rows, excluded,
                 distributed.get("execution_hosts"))
         if partition is None:
-            finish_block(run, {**results, **held_results}, spec["methods"], exhausted=exhausted)
+            finish_block(run, {**results, **held_results}, spec["methods"], exhausted=exhausted, selection=selection)
         elif set(results) == set(spec["methods"]):
-            finish_parent_partition(run, executor.pbs_manager, partition, results, exhausted=exhausted)
+            finish_parent_partition(run, executor.pbs_manager, partition, results, exhausted=exhausted, selection=selection)

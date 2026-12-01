@@ -474,3 +474,44 @@ def test_replaced_completed_attempt_drains_with_result_retained(tmp_path):
     assert read(attempt/'WORKER_STATE.json')['state'] == 'SUPERSEDED'
     assert read(attempt/'OUTCOME.json') == {'fixture':'retained'}
     assert store.row('job')['attempt_id'] == replacement['attempt_id']
+
+
+@pytest.mark.parametrize('code', ['OUTSIDE_DECLARED_TRANSITION_VERIFICATION_SCOPE',
+                                  'GOOD_SET_NOT_CLOSED_UNDER_ORIGINAL_DECODER'])
+def test_repaired_predecessor_releases_only_its_named_validation_hold(tmp_path, code):
+    from rpe_hchain_pbs_history import recover
+    from trottertracks.rpe_q3_coordinator import staged_result_digest
+    from trottertracks.rpe_q3_recovery import released_prior_owner
+    from types import SimpleNamespace
+
+    store, row, directory = assignment(tmp_path)
+    stage = tmp_path/'distributed/transfers/job'/row['attempt_id']
+    outcome = dict(request_id='job', status='UNKNOWN', reason='ValueError: Worker reported UNKNOWN: '+code)
+    for name, data in [('PROCESS_RETURN.json', dict(returncode=0, signal=None, automatic_retry=False)),
+                       ('OUTCOME.json', outcome)]:
+        write(stage/name, data)
+        write(directory/name, data)
+    completion = staged_result_digest({p.name:p for p in stage.iterdir()})
+    store.complete_hashed('host','job',row['attempt_id'],row['request_sha256'],completion,outcome_status='UNKNOWN')
+    age(store)
+    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    seed = dict(id='cid',method='FULL_PF',formula='fixture',prefix=1,width_over_h=1)
+    def successor(repairs):
+        ref = dict(q3_charges={'cid':1}, repaired_validation_attempts=repairs)
+        records, holds, spent = recover({},[(ref,tmp_path,[seed],None)],{'cid':{}},{},{},[])
+        assert not records and spent == {'FULL_PF':1} and len(holds) == 1
+        return holds[0]
+    assert not successor({})['technical_recovery']
+    repaired = dict(attempt_id=row['attempt_id'],request_sha256=row['request_sha256'],reason=code)
+    for field in repaired:
+        with pytest.raises(ValueError,match='does not match'):
+            successor({'job':dict(repaired, **{field:'different'})})
+    held = successor({'job':repaired})
+    executor = SimpleNamespace(method='FULL_PF', prior_q3_holds=[held])
+    proposal = dict(configuration_id='cid',vector=(5,7))
+    assert held['technical_recovery'] and released_prior_owner(executor,directory,proposal)
+    assert store.row('job')['state'] == 'ACCEPTED' and store.counts('FULL_PF') == 1
+    write(directory/'STOP.json',{})
+    assert not released_prior_owner(executor,directory,proposal)
+    with pytest.raises(ValueError,match='does not match'):
+        successor({'job':repaired})

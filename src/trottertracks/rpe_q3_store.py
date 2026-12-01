@@ -929,7 +929,7 @@ class JobStore:
             self._event(db, job_id, 'ACCEPT', dict(host_id=host_id, attempt_id=attempt_id))
             return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone()), False
 
-    def import_partition_preparation(self, job_id, method, request, contract, origin):
+    def import_partition_preparation(self, job_id, method, request, contract, origin, *, publish=None):
         """Register a previously accepted block result, without a new reservation."""
         if (not method.startswith('PREPARATION:') or request.get('request_id') != job_id
                 or origin.get('request_sha256') != digest(request) or origin.get('contract') != contract
@@ -938,6 +938,8 @@ class JobStore:
         with self._connection(write=True) as db:
             if db.execute('SELECT 1 FROM jobs WHERE job_id=?',(job_id,)).fetchone():
                 return False  # never replace an existing attempt or STOP
+            if publish is not None:
+                publish()
             now = time.time()
             db.execute("""INSERT INTO jobs(job_id,method,request,request_sha256,contract,state,host_id,
                 attempt_id,enqueued_epoch,completed_epoch,updated_epoch,detail,completion_sha256)

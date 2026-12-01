@@ -1016,6 +1016,11 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
         if resources.get(key) is not None:
             free_memory = min(free_memory, max(0, resources[key]-unmaterialized))
     counts = Counter(waiting)
+    # Independent upper bounds for the offered mix before packing. Each
+    # bound assumes all free resource goes to its least expensive class.
+    footprints = [footprint(kind) for kind in counts if kind in offered]
+    cpu_bound = len(occupied) + max((int(max(0,free_cpu)//need) for need,_ in footprints),default=0)
+    memory_bound = len(occupied) + max((int(max(0,free_memory)//rss) for _,rss in footprints),default=0)
     quotas = {}
     total = 0
     for kind in counts:
@@ -1041,7 +1046,7 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
                 return fits, [kind], len(occupied)+cpu_slots, len(occupied)+memory_slots, quotas
             free_cpu -= fits*cpu_need
             free_memory -= fits*rss
-    return total, list(quotas), len(occupied)+total, len(occupied)+total, quotas
+    return total, list(quotas), cpu_bound, memory_bound, quotas
 
 
 def _cold_hchain_preparation_trial(measured, known, waiting, occupied, resources, minimum_memory):

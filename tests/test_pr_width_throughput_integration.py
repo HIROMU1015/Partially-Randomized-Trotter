@@ -252,7 +252,7 @@ class WidthThroughput(unittest.TestCase):
             self.assertTrue(all(i['budget']=={m:2 for m in METHODS} and i['launched']=={m:2 for m in METHODS} for i in invocations))
             self.assertEqual({r['method']for r in enqueued},set(METHODS))
             self.assertTrue(all(result[m]['new_calls']<=2 for m in METHODS))
-            state=json.loads((first.run/'completion/STATE.json').read_text())
+            state=C.read_completion_state(first.run/'completion/STATE.json')
             ready=[r for r in state['records'].values()if r['status']=='READY_FOR_SEARCH']
             self.assertEqual(len(ready),4)
             late=[r for r in ready if r.get('previous_hold')]

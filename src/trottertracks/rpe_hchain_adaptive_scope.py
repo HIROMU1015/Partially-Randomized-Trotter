@@ -47,13 +47,21 @@ def kappa_frontier(cases, results, aliases=None):
         settled = complete and ((best is not None and verdict in ('GRID_MINIMUM_CONFIRMED', 'PROVISIONAL_GRID_MINIMUM'))
                                or (best is None and verdict == 'NO_GRID_POINT_MEETS_LIMIT'))
         status = adaptive_point_status(best, settled)
-        families[family].append(dict(kappa=_frac(case['kappa']), status=status,
+        blockers = [a for a in row.get('allocations', ()) if a.get('status') == 'INCONCLUSIVE'
+                    and a.get('smallest_grid_k') is not None and (not best or a.get('cost') is None or
+                    (_frac(a['cost']), _frac(a['smallest_grid_k'])) < (_frac(best['cost']), _frac(best['smallest_grid_k'])))]
+        pending = (dict(configuration_id=case['id'], kappa=str(_frac(case['kappa'])),
+                        reason='INCONCLUSIVE_COMPETITOR', count=len(blockers)) if blockers and not settled else None)
+        families[family].append(dict(blocker=pending, kappa=_frac(case['kappa']), status=status,
                                      best=_frac(best['cost']) if status == 'FEASIBLE' else None))
     frontier = []
     for (formula, prefix, width, order), points in sorted(families.items(), key=lambda item: str(item[0])):
         choices, status = adaptive_kappa_points(points)
         frontier.append(dict(formula=formula, prefix=prefix, width_over_h=str(width), K=order,
                              status=status, next=[dict(kappa=str(kappa), reason=reason) for kappa, reason in choices]))
+        blocked = [p['blocker'] for p in points if p['blocker']]
+        if blocked:
+            frontier[-1]['unresolved_points'] = blocked
     return frontier
 
 
