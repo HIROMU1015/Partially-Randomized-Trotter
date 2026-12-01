@@ -8,6 +8,7 @@ from copy import deepcopy
 from fractions import Fraction
 import json
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ PIECES={'2nd':1,'4th':3,'4th(m5_best)':11}
 PRICE_RECHECK_STATES = frozenset(('PRICE_EVIDENCE_REQUIRED', 'PRIOR_OWNER_HOLD',
                                 'PRICE_RECHECK_AVAILABLE', 'PRICE_ACTION_UNAVAILABLE',
                                 'PRICE_OWNER_WAITING', 'PRICE_NOT_EVALUATED'))
+PF_NATIVE_INPUT = 'references/h46_m5_tol_pilot_inputs_v1.json'
 
 
 def missing_price_actions(candidate, actions):
@@ -496,6 +498,25 @@ def restore_price_checks(waves, records):
             break
 
 
+def fixed_pf_input_digest(provider):
+    """Confirm the restored PF input equals the pinned producer's Git blob."""
+    root = Path(provider['root'])
+    path = root/PF_NATIVE_INPUT
+    try:
+        actual = path.read_bytes()
+        env = dict(os.environ, GIT_NO_LAZY_FETCH='1')
+        prefix = ['git', '-C', str(root)]
+        head = subprocess.check_output([*prefix, 'rev-parse', 'HEAD'], env=env, timeout=5,
+                                       stderr=subprocess.PIPE).decode().strip()
+        if head != provider['source']:
+            return None
+        expected = subprocess.check_output([*prefix, 'cat-file', 'blob', head+':'+PF_NATIVE_INPUT],
+                                           env=env, timeout=5, stderr=subprocess.PIPE)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return hashlib.sha256(expected).hexdigest() if actual == expected else None
+
+
 def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), partial_axes=None):
     from concurrent.futures import ThreadPoolExecutor
     from .pf_saved_prices import (catalog_receipt_locators, completed_partial, prior_waves, receipt_locators,
@@ -509,6 +530,16 @@ def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), parti
                    or str(row.get('reason') or '').startswith('PF_SAVED_SIGNAL_REUSE_HOLD:')))
                or (cid in shortlist and row['status'] in PRICE_RECHECK_STATES |
                    {'READY_RETURNED_TO_SAME_OPTIMIZER'})]
+    recheck_provider = spec.get('pf_price_recheck_provider')
+    restored_inputs = {}
+    if recheck_provider and recheck_provider.get('root'):
+        path = str(Path(recheck_provider['root'])/PF_NATIVE_INPUT)
+        missing_reason = f'FileNotFoundError: [Errno 2] No such file or directory: {path!r}'
+        missing = {cid for cid, row in pending
+                   if row['status'] == 'PRICE_ACTION_UNAVAILABLE' and row.get('reason') == missing_reason
+                   and row.get('price_recheck_provider_source', recheck_provider['source']) == recheck_provider['source']}
+        if missing and (digest := fixed_pf_input_digest(recheck_provider)):
+            restored_inputs = dict.fromkeys(missing, digest)
     if not pending:
         return
     # Trace finalized legacy duplicate findings without cloning a provider
@@ -538,18 +569,20 @@ def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), parti
         if scoped and (row.get('price_reconciliation', {}).get('original_signal_holds')
                        or str(row.get('reason') or '').startswith('PF_SAVED_SIGNAL_REUSE_HOLD:')):
             version = 'RECEIPT_RECOVERY_SIGNAL_V1'
-        if scoped and cid in shortlist and (spec.get('pf_price_recheck_provider')
-                                             or settings.get('selected_axis_compile')):
+        if scoped and cid in shortlist and (recheck_provider or settings.get('selected_axis_compile')):
             # The new planner can price a candidate even when the strict
             # calibration+holdout design was impossible.  Wake once for a
             # changed decision rule, not on every idle cycle.
             version += ':EXPLORATORY_DIRECT_V1'
             if cid in partial_axes:
                 version += ':PARTIAL_AXES_V2:' + json.dumps(partial_axes[cid], sort_keys=True)
+        # Keep the verified input revision after the reason changes so the
+        # repair opens only one additional generation.
+        if dependency := restored_inputs.get(cid, row.get('price_recheck_provider_input')):
+            version += ':FIXED_PF_INPUT:' + dependency
         fingerprint = version + ':' + reconciliation_snapshot(root, row, locators[cid], objects=objects, scoped=scoped)
-        provider = spec.get('pf_price_recheck_provider')
-        if provider:
-            fingerprint = provider['source'] + ':' + fingerprint
+        if recheck_provider:
+            fingerprint = recheck_provider['source'] + ':' + fingerprint
         elif settings.get('selected_axis_compile') is True:
             fingerprint = 'SELECTED_AXIS_V1:'+fingerprint
         return cid, row, fingerprint
@@ -559,19 +592,20 @@ def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), parti
     for cid, row, snapshot in decisions:
         if row.get('price_recheck_snapshot') == snapshot:
             continue
+        if cid in restored_inputs:
+            row['price_recheck_provider_input'] = restored_inputs[cid]
         previous = run/row.get('price_recheck_directory', (
             'pf_auto/price-recovery' if row.get('price_receipt_recheck') else 'pf_auto'))
         leaf = previous/'candidates'/cid/'pf_auto/pf_completion'
         prior_outputs = row.get('price_prior_owner_directories', [])
-        provider = spec.get('pf_price_recheck_provider')
-        if provider:
+        if recheck_provider:
             # The new provider's default owner paths differ from those of
             # the original D checkout. Retain both duplicate checks.
             original = (Path(root) / settings['entry']).resolve().parents[1]
             prior_outputs = sorted(set(prior_outputs) | {
                 str(original / '.pf_evidence_private' / cid),
                 str(original / 'docs/research/d_pf_on_demand_evidence_20261116/selected' / cid)})
-            row['price_recheck_provider_source'] = provider['source']
+            row['price_recheck_provider_source'] = recheck_provider['source']
         consumed = completed_partial(row, leaf, cid)
         if consumed is None and (leaf/'provider_workspace').exists():
             provider = leaf/'provider_workspace/docs/research/distributed_selected_pf'/cid

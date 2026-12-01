@@ -1326,6 +1326,7 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 - Q3を再試行待ちに戻してから次の割当前に停止した場合、後継RUNには台帳で確認した消費回数を引き継ぐ。受理済みのraw結果はサブディレクトリの相対パスも含めて完了時のdigestと照合する。
 - 実行が正常終了し、結果の回収だけが失敗した試行は、同じ試行の終了記録と停止状態を確認して回収を再試行する。固定科学版のH4に今回の運用モジュールを重ねる場合は、controller側で `rpe_q3_coordinator`、worker側で `rpe_q3_recovery` も選択する。
 - 差分の書き出しは台帳の新着イベントと書き出し待ちの候補をたどる。終了時に受理済み結果と保存先の索引を照合し、未反映件数を `export_pending` に記録する。照合が完了すると `export_reconciled` が立つ。
+- PF準備providerをsparse checkoutで配置する場合は、固定コミットの `references/h46_m5_tol_pilot_inputs_v1.json` も含める。このファイルの欠落で保留された準備は、入力が固定コミットと一致することを確認した次の準備周期で、一度だけ通常の価格再照合に戻す。過去の所有記録と通常の候補選択条件を引き継ぐ。
 
 ### PBS予約の異常終了後に同じ独立探索を再開する
 

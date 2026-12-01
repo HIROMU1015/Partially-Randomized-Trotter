@@ -820,6 +820,54 @@ class PFPriceReconciliationTests(unittest.TestCase):
             self.assertEqual(row['status'], 'PRICE_RECHECK_AVAILABLE')
             self.assertEqual(row['price_recheck_generation'], 2)
 
+    def test_reopens_only_the_exact_fixed_input_failure_after_restoration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            root = run/'producer'
+            path = root/selection.PF_NATIVE_INPUT
+            path.parent.mkdir(parents=True)
+            expected = b'{"fixture": true}\n'
+            path.write_bytes(expected)
+
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(root), *args], stderr=subprocess.PIPE)
+
+            git('init', '-q')
+            git('add', '--', selection.PF_NATIVE_INPUT)
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c',
+                'commit.gpgsign=false', 'commit', '-qm', 'Fixed input')
+            source = git('rev-parse', 'HEAD').decode().strip()
+            path.unlink()
+            spec = dict(pf_price_recheck_provider=dict(root=str(root), source=source))
+            settings = dict(entry=str(run/'original/scripts/prepare_pf_candidate.py'))
+            reason = f'FileNotFoundError: [Errno 2] No such file or directory: {str(path)!r}'
+            row = dict(status='PRICE_EVIDENCE_REQUIRED', price_recheck_provider_source=source,
+                       price_recheck_generation=1,
+                       price_prior_owner_directories=[str(run/'old-owner')])
+            other = dict(status='PRIOR_OWNER_HOLD', reason='OWNER_STILL_ACTIVE')
+            records = {'affected': row, 'other': other}
+            selection.reconsider_prices(ROOT, run, spec, settings, records)
+            self.assertEqual(row['price_recheck_generation'], 2)
+            row.update(status='PRICE_ACTION_UNAVAILABLE', reason=reason)
+            selection.reconsider_prices(ROOT, run, spec, settings, records)
+            self.assertEqual(row['status'], 'PRICE_ACTION_UNAVAILABLE')
+            other_snapshot = other['price_recheck_snapshot']
+            other['status'] = 'PRIOR_OWNER_HOLD'
+            path.write_bytes(b'wrong')
+            selection.reconsider_prices(ROOT, run, spec, settings, records)
+            self.assertEqual(row['price_recheck_generation'], 2)
+
+            path.write_bytes(expected)
+            selection.reconsider_prices(ROOT, run, spec, settings, records)
+            self.assertEqual(row['status'], 'PRICE_RECHECK_AVAILABLE')
+            self.assertEqual(row['price_recheck_directory'], 'pf_auto/price-recovery/recheck-3')
+            self.assertIn(str(run/'old-owner'), row['price_prior_owner_directories'])
+            self.assertEqual(other['status'], 'PRIOR_OWNER_HOLD')
+            self.assertEqual(other['price_recheck_snapshot'], other_snapshot)
+            row.update(status='PRICE_ACTION_UNAVAILABLE', reason='UNRELATED_FAILURE_AFTER_RECHECK')
+            selection.reconsider_prices(ROOT, run, spec, settings, records)
+            self.assertEqual(row['price_recheck_generation'], 3)
+
     def test_incompatible_receipt_does_not_hold_an_otherwise_clear_round(self):
         physical = {'id': 'physical'}
         profile = {'compiler': 'fixed'}
