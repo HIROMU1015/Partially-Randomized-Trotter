@@ -1,4 +1,5 @@
 """PF price decisions reopen for new evidence while preserving prior attempts."""
+import base64
 import json
 from pathlib import Path
 import gzip
@@ -12,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from trottertracks import pf_candidate_selection as selection
+from trottertracks import pf_provider_recovery as recovery
 from trottertracks import pf_saved_prices as prices
 
 
@@ -24,6 +26,117 @@ def write(path, value):
 
 
 class PFPriceReconciliationTests(unittest.TestCase):
+    def test_restore_fixed_pf_delivery_to_a_sparse_provider(self):
+        from rpe_pbs_file_assignment import write_delivery
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            provider = root/'provider'
+            provider.mkdir()
+            def git(*args):
+                return recovery.git(provider, *args)
+
+            native = provider/recovery.NATIVE_INPUT
+            native.parent.mkdir()
+            native.write_bytes(b'{"fixed": true}\n')
+            for name in recovery.PUBLICATION_INPUTS:
+                path = provider/name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name+'\n')
+            extra_name = 'evidence/another-publication-input.json'
+            extra = provider/extra_name
+            extra.parent.mkdir()
+            extra.write_bytes(b'{"extra": true}\n')
+            git('init', '-q')
+            git('add', '--force', '--', *recovery.INPUTS, extra_name)
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c',
+                'commit.gpgsign=false', 'commit', '-qm', 'Fixed PF inputs')
+            head = git('rev-parse', 'HEAD').decode().strip()
+            pin = dict(root=str(provider), source=head)
+            packet = dict(spec=dict(token='a'*32, resources={'queue':'fixture'}))
+            plan = dict(round=dict(pf_price_recheck_provider=pin))
+            write_delivery(root/'delivery', packet, plan, '/fixed-packets', '/python',
+                           '/apply.py', 'fixture', root)
+            payload = json.loads((root/'delivery/ASSIGNMENT.json').read_bytes())['pf_provider_inputs']
+            bindings = recovery.fixed_blobs(provider, head)
+            extra_oid, _ = recovery.fixed_blobs(provider, head, [extra_name])[extra_name]
+            reference = root/'reference'
+            subprocess.run(['git', 'clone', '--quiet', '--no-hardlinks', str(provider), str(reference)], check=True)
+            git('sparse-checkout', 'set', '--no-cone', '/scripts/')
+            for oid, _ in [*bindings.values(), (extra_oid, 0)]:
+                (provider/'.git/objects'/oid[:2]/oid[2:]).unlink()
+
+            self.assertEqual(recovery.restore_inputs(pin), {})
+            corrupt = dict(payload, blobs=dict(payload['blobs']))
+            corrupt['blobs'][recovery.PUBLICATION_INPUTS[0]] = base64.b64encode(b'wrong').decode()
+            with self.assertRaisesRegex(ValueError, 'Delivered PF Git object differs'):
+                recovery.restore_inputs(pin, corrupt)
+            self.assertEqual(recovery.restore_inputs(pin), {})
+
+            self.assertEqual(recovery.restore_inputs(pin, payload),
+                             {name: oid for name, (oid, _) in bindings.items()})
+            self.assertEqual(native.read_bytes(), b'{"fixed": true}\n')
+            self.assertFalse((provider/recovery.PUBLICATION_INPUTS[1]).exists())
+            wrong = recovery.restore_inputs(pin, evidence_repo=reference, reported={(extra_name, '0'*40)})
+            self.assertNotIn(extra_name, wrong)
+            verified = recovery.restore_inputs(pin, evidence_repo=reference, reported={(extra_name, extra_oid)})
+            self.assertEqual(verified[extra_name], extra_oid)
+            self.assertFalse(extra.exists())
+            self.assertEqual(git('rev-parse', 'HEAD').decode().strip(), head)
+            self.assertEqual(git('diff', '--cached', '--name-only'), b'')
+            native.write_bytes(b'local bytes to preserve')
+            with self.assertRaisesRegex(ValueError, 'Existing PF native input differs'):
+                recovery.restore_inputs(pin, payload)
+            self.assertEqual(native.read_bytes(), b'local bytes to preserve')
+
+    def test_reopens_publication_failure_once_with_its_original_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            provider = dict(root=str(run/'fixed-provider'), source='a'*40)
+            spec = dict(pf_price_recheck_provider=provider)
+            settings = dict(entry=str(run/'original/scripts/prepare_pf_candidate.py'))
+            bindings = {name: 'c'*40 for name in recovery.INPUTS}
+            reason = ("PF_METADATA_PREFLIGHT_HOLD:\n    publication=publish([out],"
+                      f"'{recovery.PREFLIGHT_PUBLICATION}')\nsubprocess.CalledProcessError: "
+                      f"Command '['git', '-c', 'x=y', 'commit', '-m', '{recovery.PREFLIGHT_PUBLICATION}']'"
+                      ' returned non-zero exit status 1.')
+            rows = {}
+            owners = {}
+            for cid in ('repairable', 'has-stop'):
+                directory = 'pf_auto/price-recovery/recheck-3'
+                leaf = run/directory/'candidates'/cid/'pf_auto/pf_completion'
+                output = leaf/'provider_workspace/docs/research/distributed_selected_pf'/cid
+                owners[cid] = output
+                write(leaf/'PROVIDER_SOURCE.json', provider)
+                write(leaf/'PLAN_RESPONSE.json', dict(items=[
+                    dict(status='PLAN_ONLY', configuration_id=cid, output=str(output))]))
+                write(output/'preflight.METADATA_INPUT.json', dict(phase='preflight', source=dict(commit=provider['source'])))
+                for name in ('CONFIGURATION.json', 'PLAN.json', 'PREFLIGHT.json'):
+                    write(output/name, {})
+                rows[cid] = dict(status='PREPARATION_INCOMPLETE', reason=reason,
+                                 price_recheck_directory=directory, price_recheck_generation=3,
+                                 price_recheck_provider_source=provider['source'])
+            write(owners['has-stop']/'STOP.json', {})
+            options = dict(verified_provider_inputs=bindings)
+            selection.reconsider_prices(ROOT, run, spec, settings, rows)
+            self.assertEqual(rows['repairable']['status'], 'PREPARATION_INCOMPLETE')
+
+            selection.reconsider_prices(ROOT, run, spec, settings, rows, **options)
+            row = rows['repairable']
+            self.assertEqual(row['status'], 'PRICE_RECHECK_AVAILABLE')
+            self.assertEqual(row['price_recheck_directory'], 'pf_auto/price-recovery/recheck-4')
+            self.assertIn(str(owners['repairable']), row['price_prior_owner_directories'])
+            self.assertEqual(row['previous_preparation_hold'], reason)
+            self.assertEqual(rows['has-stop']['status'], 'PREPARATION_INCOMPLETE')
+            reported = (f"PF_METADATA_PREFLIGHT_HOLD:error: invalid object 100644 {'c'*40} for "
+                        f"'{recovery.PUBLICATION_INPUTS[0]}'\n") + reason.split(':', 1)[1]
+            self.assertEqual(recovery.reported_missing_blobs(reported),
+                             {(recovery.PUBLICATION_INPUTS[0], 'c'*40)})
+            row.update(status='PREPARATION_INCOMPLETE', reason=reported)
+            selection.reconsider_prices(ROOT, run, spec, settings, rows, **options)
+            self.assertEqual(row['price_recheck_generation'], 4)
+            self.assertTrue((owners['repairable']/'PREFLIGHT.json').is_file())
+
     def test_exploratory_price_recovery_when_model_design_is_impossible(self):
         from run_pf_preparation_stage import exploratory_direct_cells
 

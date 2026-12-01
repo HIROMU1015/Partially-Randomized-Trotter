@@ -62,6 +62,34 @@ def test_existing_keeper_attachment_reuses_original_binding(tmp_path):
     assert assignment.read(packet/'APPLIED.json')['token'] == spec['token']
 
 
+def test_pf_fixed_inputs_are_restored_in_the_mapped_provider_before_attachment(tmp_path):
+    root, _, _, _, spec, plan, _ = fixture(tmp_path)
+    provider = dict(root='/source/provider', source='f'*40)
+    plan['round']['pf_price_recheck_provider'] = provider
+    remote = str(tmp_path/'fixed/provider')
+    plan['settings']['path_map'] = {'/source': '/general', '/source/provider': remote}
+    sha = hashlib.sha256(assignment.encode(plan)).hexdigest()
+    spec['profile']['pbs']['offline_plan'] = dict(sha256=sha,
+        path=str(root/'offline-plans'/(sha+'.json')))
+    packet = tmp_path/'fixed-pf'
+    payload = dict(source=provider['source'], blobs={})
+    assignment.exact_file(packet/'OFFLINE_PLAN.json', assignment.encode(plan))
+    assignment.exact_file(packet/'ASSIGNMENT.json', assignment.encode(
+        dict(root=str(root), spec=spec, pf_provider_inputs=payload)))
+
+    observed = []
+    def restore(fixed, delivery, *, evidence_repo):
+        observed.append((fixed, delivery, evidence_repo))
+    def attach(*args):
+        assert observed == [(dict(provider, root=remote), payload, Path(plan['settings']['code_root']))]
+        return dict(pilot='original')
+    with patch.object(assignment, 'on_compute_node'), \
+         patch.object(assignment.subprocess, 'check_output', return_value='e'*40), \
+         patch.object(assignment, 'pf_input_recovery', return_value={'restore_inputs': restore}), \
+         patch.object(pilot, 'attach_managed', side_effect=attach):
+        assert assignment.apply(packet)['pilot'] == 'original'
+
+
 def test_new_keeper_inbox_is_scoped_to_its_generation(tmp_path):
     root, pool, generation, packet, spec, plan, observed = fixture(tmp_path)
     inbox = generation/'assignments'/spec['token']

@@ -76,7 +76,11 @@ def run_preflight(command, **options):
             vanished = 'ProcessLookupError: [Errno 3]' in stderr and 'in active_price_jobs' in stderr
             if vanished and attempt == 0:
                 continue
-            detail = '\n'.join(stderr.splitlines()[-8:]) or str(error)
+            lines = stderr.splitlines()
+            # Retain exact missing-blob diagnostics ahead of the traceback.
+            # Older records kept only its final frames.
+            missing = [line for line in lines[:-8] if line.startswith('error: invalid object ')]
+            detail = '\n'.join([*missing, *lines[-8:]]) or str(error)
             failure = PreparationWait if vanished else Held
             raise failure('PF_METADATA_PREFLIGHT_HOLD:'+detail) from error
 

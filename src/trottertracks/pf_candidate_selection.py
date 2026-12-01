@@ -8,19 +8,21 @@ from copy import deepcopy
 from fractions import Fraction
 import json
 import hashlib
+import logging
 import os
 from pathlib import Path
 import shutil
 import subprocess
 
 from . import pf_optimizer_connection as PF
+from . import pf_provider_recovery as provider_recovery
 
 RULE='UNSEEN_PREFIX_SAVED_EVIDENCE_V1'
 PIECES={'2nd':1,'4th':3,'4th(m5_best)':11}
 PRICE_RECHECK_STATES = frozenset(('PRICE_EVIDENCE_REQUIRED', 'PRIOR_OWNER_HOLD',
                                 'PRICE_RECHECK_AVAILABLE', 'PRICE_ACTION_UNAVAILABLE',
                                 'PRICE_OWNER_WAITING', 'PRICE_NOT_EVALUATED'))
-PF_NATIVE_INPUT = 'references/h46_m5_tol_pilot_inputs_v1.json'
+PF_NATIVE_INPUT = provider_recovery.NATIVE_INPUT
 
 
 def missing_price_actions(candidate, actions):
@@ -416,6 +418,8 @@ def prepare_available(root, problem, context, spec, run, routes, stage_executor,
     """Run the next bounded wave as soon as its predecessor is saved."""
     recheck_waiting = True
     previous = None
+    provider = spec.get('pf_price_recheck_provider')
+    checked_blobs = set()
 
     def publish_ready(context, routes):
         nonlocal previous
@@ -444,7 +448,16 @@ def prepare_available(root, problem, context, spec, run, routes, stage_executor,
         publish_ready(context, routes)
         if stop_requested():
             return context, routes, status
+        if provider:
+            reported = provider_recovery.pending_blob_reports(status.get('records', {}), provider['source'])
+            if reported - checked_blobs:
+                # A failed publication can expose another exact fixed blob.
+                # Recheck the group once even if this was the last wave.
+                checked_blobs.update(reported)
+                recheck_waiting = True
         if status['status'] != 'PREPARATION_WAVE_PROCESSED':
+            if recheck_waiting:
+                continue
             # A new PF receipt can immediately enable its audit or registration
             # while the same executor and independent selectors remain alive.
             current,active=receipt_revision()
@@ -517,7 +530,8 @@ def fixed_pf_input_digest(provider):
     return hashlib.sha256(expected).hexdigest() if actual == expected else None
 
 
-def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), partial_axes=None):
+def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), partial_axes=None,
+                      verified_provider_inputs=None):
     from concurrent.futures import ThreadPoolExecutor
     from .pf_saved_prices import (catalog_receipt_locators, completed_partial, prior_waves, receipt_locators,
                                   receipt_objects, reconciliation_locators, reconciliation_snapshot)
@@ -532,6 +546,7 @@ def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), parti
                    {'READY_RETURNED_TO_SAME_OPTIMIZER'})]
     recheck_provider = spec.get('pf_price_recheck_provider')
     restored_inputs = {}
+    restored_publications = {}
     if recheck_provider and recheck_provider.get('root'):
         path = str(Path(recheck_provider['root'])/PF_NATIVE_INPUT)
         missing_reason = f'FileNotFoundError: [Errno 2] No such file or directory: {path!r}'
@@ -540,6 +555,33 @@ def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), parti
                    and row.get('price_recheck_provider_source', recheck_provider['source']) == recheck_provider['source']}
         if missing and (digest := fixed_pf_input_digest(recheck_provider)):
             restored_inputs = dict.fromkeys(missing, digest)
+        if verified_provider_inputs and provider_recovery.NATIVE_INPUT in verified_provider_inputs:
+            for cid, row in records.items():
+                if (row.get('status') != 'PREPARATION_INCOMPLETE' or row.get('configurations')
+                        or row.get('price_recheck_provider_source') != recheck_provider['source']
+                        or not row.get('price_recheck_directory')
+                        or not provider_recovery.failed_preflight_publication(row.get('reason'))):
+                    continue
+                missing = provider_recovery.reported_missing_blobs(row['reason'])
+                if missing:
+                    if not missing <= verified_provider_inputs.items():
+                        continue
+                else:
+                    # Old stderr dropped the path and object ID. Require the
+                    # recovered metadata inputs observed for this failure.
+                    if not set(provider_recovery.PUBLICATION_INPUTS) <= verified_provider_inputs.keys():
+                        continue
+                    missing = {(name, verified_provider_inputs[name]) for name in provider_recovery.PUBLICATION_INPUTS}
+                # The original failure may be reported with or without its
+                # Git diagnostic on the next pass. Treat a subset as the
+                # same repaired condition.
+                previous = {tuple(pair) for pair in row.get('price_publication_inputs', ())}
+                if missing <= previous:
+                    continue
+                leaf = run/row['price_recheck_directory']/'candidates'/cid/'pf_auto/pf_completion'
+                if provider_recovery.owns_unpublished_preflight(leaf, cid, recheck_provider):
+                    restored_publications[cid] = sorted(previous | missing)
+                    pending.append((cid, row))
     if not pending:
         return
     # Trace finalized legacy duplicate findings without cloning a provider
@@ -580,6 +622,9 @@ def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), parti
         # repair opens only one additional generation.
         if dependency := restored_inputs.get(cid, row.get('price_recheck_provider_input')):
             version += ':FIXED_PF_INPUT:' + dependency
+        if publication := restored_publications.get(cid, row.get('price_publication_inputs')):
+            revision = hashlib.sha256(json.dumps(publication).encode()).hexdigest()
+            version += ':FIXED_PF_PUBLICATION:' + revision
         fingerprint = version + ':' + reconciliation_snapshot(root, row, locators[cid], objects=objects, scoped=scoped)
         if recheck_provider:
             fingerprint = recheck_provider['source'] + ':' + fingerprint
@@ -594,6 +639,9 @@ def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), parti
             continue
         if cid in restored_inputs:
             row['price_recheck_provider_input'] = restored_inputs[cid]
+        if cid in restored_publications:
+            row['previous_preparation_hold'] = row['reason']
+            row['price_publication_inputs'] = restored_publications[cid]
         previous = run/row.get('price_recheck_directory', (
             'pf_auto/price-recovery' if row.get('price_receipt_recheck') else 'pf_auto'))
         leaf = previous/'candidates'/cid/'pf_auto/pf_completion'
@@ -795,6 +843,14 @@ def prepare_next(root,problem,context,spec,run,routes,stage_executor,*,stop_requ
                     and set(row.get('differing_fields', ())) <=
                     {'output_root', 'registry_file', 'recover_saved_price_rounds'}):
                 row['status'] = 'PREPARATION_WAITING'
+    verified_provider_inputs = None
+    if (distributed_completion and recheck_waiting and (provider := spec.get('pf_price_recheck_provider'))
+            and (stop_requested is None or not stop_requested())):
+        reported = provider_recovery.pending_blob_reports(records, provider['source'])
+        try:
+            verified_provider_inputs = provider_recovery.restore_inputs(provider, evidence_repo=root, reported=reported)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            logging.getLogger(__name__).warning('Fixed PF provider recovery held: %s', error)
     if distributed_completion and settings.get('recover_saved_price_rounds', True):
         for cid, row in records.items():
             if (row['status'] != 'PREPARATION_INCOMPLETE' or row.get('configurations')
@@ -814,7 +870,8 @@ def prepare_next(root,problem,context,spec,run,routes,stage_executor,*,stop_requ
         price_settings = dict(settings, exploratory_cost=problem.get('search', {}).get('exploratory_cost') is True)
         reconsider_prices(root, run, spec, price_settings, records, shortlist=shortlist - resumed_audits,
                           partial_axes={c['configuration_id']: c['price_needs'] for c in context['candidates']
-                                        if c.get('price_needs')})
+                                        if c.get('price_needs')},
+                          verified_provider_inputs=verified_provider_inputs)
         for row in records.values():
             if row['status'] in PRICE_RECHECK_STATES and 'price_reconciliation' in row:
                 row['price_axis_actions'] = price_axis_actions(row['price_reconciliation'])

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import socket
 import subprocess
@@ -180,6 +181,11 @@ def on_compute_node():
         raise RuntimeError('Assignment process must run on its allocated compute node')
 
 
+def pf_input_recovery(root):
+    path = Path(root)/'src/trottertracks/pf_provider_recovery.py'
+    return runpy.run_path(str(path)) if path.is_file() else None
+
+
 def apply(directory, *, generation=None):
     """No qsub or login-node Python; reuse normal keeper attachment and locks."""
     on_compute_node()
@@ -240,6 +246,22 @@ def apply(directory, *, generation=None):
                             str(Path(spec['transport_root'])/'scripts/run_rpe_pbs_worker.py'),
                             '--profile', str(profile)], check=True, timeout=12,
                            stdout=subprocess.DEVNULL)
+    provider = plan['round'].get('pf_price_recheck_provider')
+    if (provider and not (root/'independent-search/STOP_REQUESTED.json').exists()
+            and (pf_recovery := pf_input_recovery(spec['transport_root']))):
+        # The same longest-prefix rule as the child controller's path map.
+        provider_root = provider['root']
+        for before, after in sorted(settings.get('path_map', {}).items(), key=lambda pair: -len(pair[0])):
+            if provider_root == before or provider_root.startswith(before+'/'):
+                provider_root = after + provider_root[len(before):]
+                break
+        try:
+            pf_recovery['restore_inputs'](dict(provider, root=provider_root),
+                                          packet.get('pf_provider_inputs'), evidence_repo=code)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            # A PF dependency shortage is local to that preparation path.
+            # The child repeats the same check before reconsidering any hold.
+            print('Fixed PF provider recovery held: '+str(error), file=sys.stderr, flush=True)
     reference = spec['profile']['pbs']['offline_plan']
     exact_file(reference['path'], encode(plan))
     result = pilot.attach_managed(root, spec)
@@ -290,6 +312,11 @@ def apply_command(directory):
 def write_delivery(local, packet, plan, parent, interpreter, remote_script, alias, run):
     session = packet['spec']
     token = session['token']
+    if provider := plan['round'].get('pf_price_recheck_provider'):
+        if recovery := pf_input_recovery(ROOT):
+            inputs = recovery['delivery_inputs'](provider, ROOT)
+            if inputs['blobs']:
+                packet = dict(packet, pf_provider_inputs=inputs)
     exact_file(local/'ASSIGNMENT.json', encode(packet))
     exact_file(local/'OFFLINE_PLAN.json', encode(plan))
     destination = str(Path(parent)/token)
