@@ -748,6 +748,78 @@ def test_multinode_legacy_export_never_marks_missing_receipt_complete(tmp_path):
     assert coverage['termination']['reason']=='HCHAIN_SCOPE_COMPLETE' and 'export_pending' not in coverage
 
 
+@pytest.mark.parametrize('delta', [False, True])
+def test_final_export_waits_for_publication_of_accepted_outcome(tmp_path, delta, monkeypatch):
+    from test_rpe_q3_technical_recovery import assignment as make_attempt
+    search = object.__new__(OfflineSearch)
+    search.directory = tmp_path/'shared'
+    search.independent, search.revision, search.profile = True, 0, {}
+    search.plan = {'schema':'RPE_PBS_OFFLINE_PLAN_V2', 'settings':{'file_assignment_shared_stop':True},
+                   'round':{'hchain':{'fixture':True}, 'executor':{'distributed':{'offline_export_delta':delta}}}}
+    part = search.directory/'parts'/'block'
+    store, row, job = make_attempt(part)
+    monkeypatch.setattr(search, '_unexported_jobs', lambda *_: pytest.fail('rescanned H-chain job directories'))
+    assert search.export(part) == 0
+    store.complete_hashed('host','job',row['attempt_id'],row['request_sha256'],'1'*64,
+                          outcome_status='INCONCLUSIVE')
+    put(job/'PROCESS_RETURN.json', {'returncode':0,'signal':None})
+    put(part/'SEARCH_TERMINATION.json', {'reason':'HCHAIN_SCOPE_COMPLETE'})
+    assert search.export(part) == 0
+    search.record_coverage(part)
+    saved = assignment.read(search.directory/'COVERAGE.json')['parts']['block']
+    assert saved['termination'] is None and saved['export_pending'] == 1
+    put(job/'OUTCOME.json', {'request_id':'job','status':'INCONCLUSIVE'})
+    assert search.export(part) == 1
+    search.record_coverage(part)
+    saved = assignment.read(search.directory/'COVERAGE.json')['parts']['block']
+    assert saved['export_reconciled'] and saved['termination']['reason'] == 'HCHAIN_SCOPE_COMPLETE'
+
+
+def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path, monkeypatch):
+    from test_rpe_q3_technical_recovery import age, proof
+    from trottertracks.rpe_q3_store import JobStore
+    from trottertracks.rpe_pbs_offline import restrict_round
+    from rpe_hchain_pbs_history import recover
+
+    run, output, prepared_run = prepare(tmp_path, monkeypatch)
+    plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _, _, packets = assignment.selected_packets(output)
+    monkeypatch.setattr(assignment, 'on_compute_node', lambda: None)
+    for i, (host, _, _, spec, root) in enumerate(packets):
+        directory = root/'allocations'/spec['token']
+        put(directory/'SPEC.json', spec)
+        put(directory/'PILOT.json', {'managed_host':host,'token':str(i)*32})
+        put(directory/'SESSION_START.json', {'job_id':f'{i}.fixture'})
+        put(directory/'SESSION_END.json', {'reason':'WORKER_EXIT','returncode':0})
+    plan_path = Path(spec['profile']['pbs']['offline_plan']['path'])
+    put(plan_path, plan)
+    unit = plan['packages'][0]
+    part = root/'independent-search'/'parts'/unit['id']
+    members = [p for p in plan['parts'] if p['id'] in unit['members']]
+    block = restrict_round(plan, members)
+    put(part/'ROUND.json', block)
+    (part/'OWNER.lock').touch()
+    _, fixed = rpe_hchain_scope.fixed_plan(block['hchain'])
+    seeds = [dict(c, formula='S2', prefix=1) for c in fixed['cases'] if c['id'] in block['hchain']['case_ids']]
+    monkeypatch.setattr(rpe_hchain_scope, 'fixed_plan', lambda _: (None, dict(fixed, cases=seeds)))
+    cid = seeds[0]['id']
+    request = dict(request_id='job', method='PR_DF', configuration_id=cid, N_X=[1], N_Y=[1], route={'kind':'artificial'})
+    store = JobStore(part/'distributed/QUEUE.sqlite3')
+    cap = block['max_new_q3_per_method']['PR_DF']
+    assert store.reserve('PR_DF', 'job', request, cap, True)
+    row, = store.claim('local', 1)
+    job = part/'jobs/PR_DF/job'
+    put(job/'REQUEST.json', request)
+    store.update('local', 'job', row['attempt_id'], 'RUNNING')
+    store.update('local', 'job', row['attempt_id'], 'UNKNOWN', dict(resource_released=True, technical_q3_exit=proof(row)))
+    age(store)
+    assert store.requeue_technical_q3('job', row['attempt_id'], cap, job)
+    inventory = assignment.ended_inventory(plan_path, prepared_run['sessions'])
+    saved = inventory['packages'][part.name]
+    assert inventory['status'] == 'PASS' and saved['q3_charges'] == {cid:1}
+    assert recover(fixed, [(saved,part,seeds,None)], {cid:{}}, {}, {}, []) == ([],[],{'PR_DF':1})
+
+
 def test_multi_node_leaf_reuse_requires_quiescent_siblings_and_package_owner(tmp_path,monkeypatch):
     import fcntl
     from rpe_hchain_preparation_reuse import ended_pbs_preparation_part

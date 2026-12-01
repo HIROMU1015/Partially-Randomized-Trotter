@@ -241,23 +241,32 @@ def local_result_digest(files, manifest, *, identities=None):
     """
     if set(files) != set(manifest):
         raise ValueError('Local result manifest does not match completed files')
+    return staged_result_digest(files, manifest=manifest, identities=identities)
+
+
+def staged_result_digest(files, *, manifest=None, identities=None):
+    """Hash relative paths and bytes in the canonical transfer format, including nested files."""
     digest_state=hashlib.sha256();digest_state.update(b'{')
     for index,name in enumerate(sorted(files)):
-        path=Path(files[name]);expected=manifest[name]
+        path=Path(files[name])
         before=path.lstat()
-        if (not stat.S_ISREG(before.st_mode) or before.st_mode & 0o222
-                or type(expected.get('size')) is not int or expected['size']!=before.st_size):
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError('Expected an ordinary result file: '+name)
+        if manifest is not None and (before.st_mode & 0o222 or type(manifest[name].get('size')) is not int
+                                     or manifest[name]['size'] != before.st_size):
             raise ValueError('Local result is not finalized: '+name)
         if index:digest_state.update(b',')
         digest_state.update((json.dumps(name)+':"').encode())
-        checksum=hashlib.sha256()
+        checksum = hashlib.sha256() if manifest is not None else None
         with path.open('rb') as stream:
             for block in iter(lambda:stream.read(3*256*1024), b''):
-                checksum.update(block);digest_state.update(base64.b64encode(block))
+                if checksum is not None:
+                    checksum.update(block)
+                digest_state.update(base64.b64encode(block))
         digest_state.update(b'"')
         after=path.lstat()
         if (_local_result_identity(before)!=_local_result_identity(after) or before.st_ctime_ns!=after.st_ctime_ns
-                or checksum.hexdigest()!=expected.get('sha256')):
+                or (checksum is not None and checksum.hexdigest()!=manifest[name].get('sha256'))):
             raise ValueError('Local result content differs: '+name)
         if identities is not None:identities[name]=(*_local_result_identity(after),after.st_ctime_ns)
     digest_state.update(b'}')

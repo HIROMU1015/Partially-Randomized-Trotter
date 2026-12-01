@@ -517,7 +517,7 @@ def test_controller_overlay_preserves_fixed_entry_and_checks_identity(tmp_path):
     entry=tmp_path/'scripts'/'run_rpe_schedule_search.py'
     entry.parent.mkdir();entry.write_text('pass')
     modules={}
-    for name in ('rpe_host_profiles','rpe_q3_resources','rpe_q3_recovery','rpe_q3_store','rpe_preparation_bridge',
+    for name in ('rpe_host_profiles','rpe_q3_resources','rpe_q3_recovery','rpe_q3_store','rpe_q3_coordinator','rpe_preparation_bridge',
                  'rpe_q3_memory','rpe_pbs','rpe_live_q3_readiness','rpe_plan_history_cache','rpe_optimizer_concurrent'):
         path=tmp_path/(name+'.py');path.write_text('pass')
         modules[name]={'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
@@ -1280,7 +1280,7 @@ def test_exact_preparation_weights_count_phase_split(tmp_path):
     assert weights['signal']=={'part':2}
 
 
-def test_delta_export_only_new_rows_for_each_allocation_cursor(tmp_path):
+def test_delta_export_only_new_rows_for_each_allocation_cursor(tmp_path, monkeypatch):
     import importlib.util
     from trottertracks.rpe_pbs_offline import export_count
     spec=importlib.util.spec_from_file_location('delta_gateway', ROOT/'scripts/rpe_pbs_gateway.py')
@@ -1301,6 +1301,21 @@ def test_delta_export_only_new_rows_for_each_allocation_cursor(tmp_path):
     assert gateway.offline_index(search.directory,after=cursor)==({},cursor)
     add('second')
     assert search.export(part)==1 and search.export(part)==0
+    from contextlib import closing
+    from trottertracks.rpe_pbs_offline import open_delta_export
+    # A new job can become ready without its method directory changing.
+    late = part/'jobs/PR_DF/late'
+    late.mkdir()
+    assert search.export(part) == 0
+    original_iterdir = Path.iterdir
+    with closing(open_delta_export(search.directory)) as db:
+        queries = []
+        db.set_trace_callback(queries.append)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(Path, 'iterdir', lambda path: original_iterdir(path)
+                           if path != late.parent else pytest.fail('rescanned completed jobs'))
+            assert search._export_records(part, db) == 0
+        assert not any('WHERE key=' in query for query in queries)
     delta,high=gateway.offline_index(search.directory,after=cursor)
     assert set(delta)=={'PR_DF/second'} and high==2
     assert gateway.offline_index(search.directory,key='PR_DF/first')[0]==initial['PR_DF/first']
@@ -1309,6 +1324,11 @@ def test_delta_export_only_new_rows_for_each_allocation_cursor(tmp_path):
     assert set(gateway.offline_index(search.directory)[0])=={'PR_DF/first','PR_DF/second'}
     with pytest.raises(ValueError,match='cursor'):
         gateway.offline_index(search.directory,after=3)
+    atomic(late/'REQUEST.json', {'request_id':'late'})
+    atomic(late/'PROCESS_RETURN.json', {'returncode':0,'signal':None})
+    atomic(late/'OUTCOME.json', {'status':'ARTIFICIAL'})
+    assert search.export(part) == 1
+
 
 
 def test_delta_export_hchain_q3_includes_and_recovers_only_referenced_cas(tmp_path):

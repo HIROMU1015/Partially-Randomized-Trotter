@@ -1109,7 +1109,7 @@ class OfflineSearch:
                 if self.independent:
                     coverage = self.directory/'COVERAGE.json'
                     known = read(coverage).get('parts', {}) if coverage.is_file() else {}
-                    if not known.get(part['id'], {}).get('termination'):
+                    if not known.get(part['id'], {}).get('export_reconciled'):
                         self.export(path)
                         self.record_coverage(path)
                 continue
@@ -1253,6 +1253,7 @@ class OfflineSearch:
             raise ValueError('PBS controller overlay belongs to another fixed optimizer')
         files = overlay['modules']
         order = ('rpe_q3_timing', 'rpe_host_profiles', 'rpe_q3_resources', 'rpe_q3_recovery', 'rpe_q3_store',
+                 'rpe_q3_coordinator',
                  'rpe_preparation_artifacts', 'rpe_worker_storage', 'rpe_preparation_bridge',
                  'rpe_q3_memory', 'rpe_pbs', 'rpe_live_q3_readiness', 'rpe_plan_history_cache', 'rpe_optimizer_concurrent')
         if not {'rpe_q3_store','rpe_optimizer_concurrent'} <= set(files) <= set(order):
@@ -1431,6 +1432,80 @@ class OfflineSearch:
                 return self._export_records(part, db)
         return self._export_records(part)
 
+    def _delta_export_keys(self, db):
+        """Follow the append-only index, including commits from sibling allocations."""
+        index = self.directory/'RESULTS.sqlite3'
+        info = index.stat()
+        identity = (info.st_dev, info.st_ino)
+        high = db.execute('SELECT coalesce(max(seq),0) FROM results').fetchone()[0]
+        saved, cursor, keys = getattr(self, '_export_key_cache', (None, 0, set()))
+        if saved != identity or high < cursor:
+            cursor, keys = 0, set()
+            self._export_methods = {}
+            self._export_queues = {}
+        if high > cursor:
+            keys.update(row[0] for row in db.execute(
+                'SELECT key FROM results WHERE seq>? AND seq<=?', (cursor, high)))
+        self._export_key_cache = identity, high, keys
+        return keys
+
+    def _accepted_export_jobs(self, part, known):
+        """Follow committed acceptance events from the independent H-chain controller."""
+        queue = part/'distributed/QUEUE.sqlite3'
+        if not (independent_plan(self.plan) and self.plan['round'].get('hchain') and queue.is_file()):
+            return None
+        cache = getattr(self, '_export_queues', None)
+        if cache is None:
+            cache = self._export_queues = {}
+        info = queue.stat()
+        identity = info.st_dev, info.st_ino
+        saved, cursor, waiting = cache.get(part, (None, 0, set()))
+        with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+            db.execute('BEGIN')
+            if saved != identity and 'sequence' not in {row[1] for row in db.execute('PRAGMA table_info(events)')}:
+                return None  # Older layouts discover receipts from their job directories.
+            high = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
+            if saved != identity or high < cursor:
+                waiting = set()
+                rows = db.execute("SELECT method,job_id,state FROM jobs WHERE state='ACCEPTED'")
+            else:
+                rows = db.execute("""SELECT DISTINCT j.method,j.job_id,j.state FROM events e
+                    JOIN jobs j ON j.job_id=e.job_id WHERE e.sequence>? AND e.sequence<=?
+                    AND e.event IN ('ACCEPT','REUSE_PARTITION_PREPARATION','Q3_TECHNICAL_REQUEUED')""",
+                    (cursor, high))
+            for method, job, state in rows:
+                path = part/'jobs'/method/job
+                if state == 'ACCEPTED':
+                    waiting.add(path)
+                else:
+                    waiting.discard(path)
+        waiting = {p for p in waiting if p.parent.name.replace(':', '-')+'/'+p.name not in known}
+        cache[part] = identity, high, waiting
+        return waiting
+
+    def _unexported_jobs(self, part, known):
+        # Creating a job changes the method directory. Publishing a receipt in
+        # an existing job does not, so keep retrying its path until indexed.
+        methods = getattr(self, '_export_methods', None)
+        if methods is None:
+            methods = self._export_methods = {}
+        root = part/'jobs'
+        if not root.is_dir():
+            return
+        for method in root.iterdir():
+            if not method.is_dir() or (not self.independent and method.name.startswith('PREPARATION:')):
+                continue
+            info = method.stat()
+            version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+            previous, waiting = methods.get(method, (None, set()))
+            prefix = method.name.replace(':', '-') + '/'
+            if version != previous:
+                waiting = {path for path in method.iterdir() if prefix+path.name not in known and path.is_dir()}
+            else:
+                waiting = {path for path in waiting if prefix+path.name not in known}
+            methods[method] = version, waiting
+            yield from waiting
+
     def _export_records(self, part, delta=None):
         manifest = self.directory/'RESULTS.json'
         def signature():
@@ -1441,15 +1516,27 @@ class OfflineSearch:
                 return None
         revision = signature()
         cached = getattr(self, '_export_manifest_cache', None)
-        records = {} if delta is not None else (
-            cached[1].copy() if cached is not None and cached[0] == revision else (read(manifest) if revision else {}))
+        published = {} if delta is not None else (
+            cached[1] if cached is not None and cached[0] == revision else (read(manifest) if revision else {}))
+        records = {}
         new = 0
         incomplete = 0
         input_cache = None
         preparation_rows = None
         retry_charges_by_job = None
-        for outcome in (part/'jobs').glob('*/*/OUTCOME.json'):
-            job = outcome.parent
+        if delta is None and cached is not None and revision != cached[0]:
+            # A replaced legacy manifest can remove previously exported keys.
+            if not cached[1].keys() <= published.keys():
+                self._export_methods = {}
+                self._export_queues = {}
+        known = self._delta_export_keys(delta) if delta is not None else published
+        candidates = self._accepted_export_jobs(part, known) if getattr(self, 'plan', None) else None
+        if candidates is None:
+            candidates = self._unexported_jobs(part, known)
+        for job in candidates:
+            outcome = job/'OUTCOME.json'
+            if not outcome.is_file():
+                continue
             if job.parent.name.startswith('PREPARATION:'):
                 if not self.independent:
                     continue
@@ -1459,8 +1546,6 @@ class OfflineSearch:
             else:
                 method = job.parent.name
             key = f'{method}/{job.name}'
-            if key in records or (delta is not None and delta.execute('SELECT 1 FROM results WHERE key=?',(key,)).fetchone()):
-                continue
             names = ('REQUEST.json', 'OUTCOME.json', 'PROCESS_RETURN.json')
             if any(not (job/name).is_file() for name in names):
                 incomplete += 1
@@ -1561,11 +1646,12 @@ class OfflineSearch:
                     delta.executemany('INSERT INTO results(key,record) VALUES (?,?)',
                         [(key,json.dumps(item,sort_keys=True,separators=(',',':'))) for key,item in records.items()])
             else:
-                atomic(manifest, records)
+                published = {**published, **records}
+                atomic(manifest, published)
             self.revision += new
         if delta is None:
-            self._export_manifest_cache = (signature(), records)
-        if delta is not None or getattr(self,'plan',{}).get('settings',{}).get('file_assignment_shared_stop') is True:
+            self._export_manifest_cache = (signature(), published)
+        if delta is not None or self.independent:
             # The new standalone multi-node entry may still use the legacy
             # full RESULTS.json format. Its final inventory must not promote
             # an incomplete export just because no delta cursor was selected.
@@ -1608,6 +1694,35 @@ class OfflineSearch:
             pass
         return None
 
+    def _missing_accepted_exports(self, db, part):
+        """Reconcile accepted owners against the published index at termination."""
+        rows = db.execute("SELECT method,job_id,json_extract(detail,'$.outcome_status') "
+                          "FROM jobs WHERE state='ACCEPTED'")
+        manifest = self.directory/'RESULTS.json'
+        if manifest.is_file():
+            published = read(manifest)
+        elif (self.directory/'RESULTS.sqlite3').is_file():
+            index = (self.directory/'RESULTS.sqlite3').resolve().as_uri()+'?mode=ro'
+            with closing(sqlite3.connect(index, uri=True, timeout=1)) as connection:
+                published = self._delta_export_keys(connection)
+        else:
+            published = {}
+        missing = 0
+        for method, job, status in rows:
+            if method.replace(':', '-')+'/'+job in published:
+                continue
+            if status in (None, 'UNKNOWN', 'PREPARATION_FAILED'):
+                # A positively failed exit is intentionally excluded from export.
+                # UNKNOWN alone cannot identify the adapter's exit status.
+                path = part/'jobs'/method/job/'PROCESS_RETURN.json'
+                if path.is_file():
+                    receipt = read(path)
+                    if receipt.get('signal') is not None or (type(receipt.get('returncode')) is int
+                                                             and receipt['returncode'] != 0):
+                        continue
+            missing += 1
+        return missing
+
     def record_coverage(self, part):
         if self.independent:
             with (self.directory/'EXPORT.lock').open('a+b') as lock:
@@ -1622,14 +1737,18 @@ class OfflineSearch:
         db = part/'distributed'/'QUEUE.sqlite3'
         counts = {}
         technical_holds = []
+        termination = read(marker) if marker.is_file() else None
+        missing = 0
         if db.is_file():
             from contextlib import closing
 
             try:
                 with closing(sqlite3.connect(db.resolve().as_uri()+'?mode=ro', uri=True,timeout=1)) as connection:
+                    connection.execute('BEGIN')
                     for method, state, total in connection.execute("SELECT method,state,count(*) FROM jobs GROUP BY 1,2"):
                         counts.setdefault(method, {})[state] = total
-                    if marker.is_file() and self.independent:
+                    if termination and self.independent:
+                        missing = self._missing_accepted_exports(connection, part)
                         from .rpe_q3_recovery import coverage_holds
                         technical_holds=list(coverage_holds(part,connection))
                     policy=self.profile.get('pbs',{}).get('successor_task_estimates')
@@ -1640,9 +1759,12 @@ class OfflineSearch:
                 if not sqlite_busy(error):
                     raise
                 return  # Keep the last valid coverage; do not end the worker.
-        observed = dict(counts=counts, termination=read(marker) if marker.exists() else None)
+        observed = dict(counts=counts, termination=termination)
+        if termination and self.independent and not missing:
+            observed['export_reconciled'] = True
         if technical_holds:observed['technical_q3_holds']=technical_holds
-        if (incomplete := getattr(self,'_delta_export_pending',{}).get(part.name)):
+        if (incomplete := max(missing, getattr(self,'_delta_export_pending',{}).get(part.name, 0))):
+            observed.pop('export_reconciled', None)
             observed['termination'] = None
             observed['export_pending'] = incomplete
         if self.independent:
@@ -1690,11 +1812,13 @@ def advance_independent(worker, control):
     marker = worker.directory/'INDEPENDENT_ACTIVE'
     active = False
     coverage = search.directory/'COVERAGE.json'
-    if search.process is None and not search.pending() and coverage.is_file() and all_parts_finished(
-            search.plan, read(coverage).get('parts',{})):
-        worker.offline_active = False
-        marker.unlink(missing_ok=True)
-        return False
+    if search.process is None and not search.pending() and coverage.is_file():
+        saved = read(coverage).get('parts', {})
+        if (all_parts_finished(search.plan, saved)
+                and all(saved[p['id']].get('export_reconciled') for p in pbs_units(search.plan))):
+            worker.offline_active = False
+            marker.unlink(missing_ok=True)
+            return False
     if search.process is None:
         # No independent process overlaps previously assigned central work.
         for attempt, assignment in tuple(worker.records.items()):

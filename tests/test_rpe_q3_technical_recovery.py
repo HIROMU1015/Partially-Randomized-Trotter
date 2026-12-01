@@ -381,8 +381,10 @@ def test_new_explicit_stop_overrides_previous_exit_and_survives_stale_poll(tmp_p
     store.update('host','job',row['attempt_id'],'UNKNOWN',previous)
     stop=dict(reason='OPERATOR_PBS_ATTEMPT_STOP',automatic_retry=False,resource_released=True,
               pbs_attempt_exit=dict(proof(row),operator_stop=True))
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(reason='OPERATOR_PBS_ATTEMPT_STOP',automatic_retry=False))
     store.update('host','job',row['attempt_id'],'UNKNOWN',stop)
     assert store.row('job')['detail']['pbs_attempt_exit']['operator_stop'] is True
+    assert store.row('job')['detail']['resource_released'] is True
     store.update('host','job',row['attempt_id'],'UNKNOWN',previous)
     assert store.row('job')['detail']['reason']=='OPERATOR_PBS_ATTEMPT_STOP'
     age(store)
@@ -408,3 +410,24 @@ def test_observed_live_q3_still_occupies_slot_despite_stale_release_flag(tmp_pat
     assert W.q3_resource_state(directory,'UNKNOWN',row)=='UNKNOWN'
     from types import SimpleNamespace
     assert W.Worker.pending(SimpleNamespace(records={directory:row},_terminal_resources={}))
+
+
+def test_retry_plan_skips_cooldown_and_rechecks_owner_before_commit(tmp_path, monkeypatch):
+    from trottertracks import rpe_q3_recovery as recovery
+    store, row, job = assignment(tmp_path)
+    attempt = row['attempt_id']
+    store.update('host', 'job', attempt, 'UNKNOWN', {'reason':'unconfirmed'})
+    with monkeypatch.context() as scoped:
+        scoped.setattr(recovery, 'retry_proof', lambda *_: pytest.fail('scanned before cooldown expired'))
+        assert store.plan_technical_q3_retry('job', attempt, job) is None
+    age(store)
+    plan = store.plan_technical_q3_retry('job', attempt, job)
+    assert plan is not None
+    write(job/'STOP.json', {'reason':'SCIENTIFIC_STOP'})
+    assert not store.commit_technical_q3_retry(plan, 3, job)
+    (job/'STOP.json').unlink()
+    plan = store.plan_technical_q3_retry('job', attempt, job)
+    assert plan is not None
+    store.update('host', 'job', attempt, 'UNKNOWN', {'reason':'USER_REQUESTED_STOP'})
+    assert not store.commit_technical_q3_retry(plan, 3, job)
+    assert (job/'LAUNCH.json').is_file() and store.technical_retry_charges('FULL_PF') == 0

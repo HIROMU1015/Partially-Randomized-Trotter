@@ -692,6 +692,10 @@ def ended_inventory(plan_path, sessions):
                                 "WHERE state IN ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER')"):
                             record['unresolved'].append(dict(job_id=jid, method=method, state=state,
                                 attempt_id=attempt, request_sha256=request_sha))
+                        has_events = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
+                        charged_retries = has_events and db.execute(
+                            "SELECT 1 FROM events WHERE event='Q3_TECHNICAL_REQUEUED' "
+                            "AND json_extract(detail,'$.charged')>0 LIMIT 1").fetchone()
                     if plan.get('round',{}).get('hchain') and not record['unresolved']:
                         # Expose compact accounting, not a raw import or a
                         # scientific recalculation. The child checks it again.
@@ -699,7 +703,9 @@ def ended_inventory(plan_path, sessions):
                         from rpe_hchain_pbs_history import charge_inventory
                         accepted_q3 = any(not method.startswith('PREPARATION:') and counts.get('ACCEPTED',0)
                                           for method,counts in record['counts'].items())
-                        if accepted_q3 and (part/'ROUND.json').is_file():
+                        if charged_retries and not (part/'ROUND.json').is_file():
+                            raise ValueError('Charged Q3 retries are missing their fixed ROUND: '+package)
+                        if (accepted_q3 or charged_retries) and (part/'ROUND.json').is_file():
                             record['q3_charges'] = charge_inventory(part)
                         elif not accepted_q3:
                             record['q3_charges'] = {}

@@ -1306,3 +1306,9 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 - 混在負荷の準備確認では、workerの資源offerに含まれる実行中attemptごとのCPU予約・同じ資源classの実測から合算した `occupied_cpu_cores` を使う。旧offerでは従来の推定を使う。controllerの準備確認要求とworkerの確認枠は同じCPU・メモリ制限に従う。
 - 固定準備グラフ内の独立したH-chain compile/auditの初回確認待ちは最大16件ずつ保存し、commit済みのものをpollに公開する。後継controllerは同じグラフを再読込して未保存の項目を登録する。`prepare_readiness_challenges` は確認要求を用意する区間の時間。初回登録の書込みとロック取得待ちは既存の `ledger_batching` に累計秒数を出す。
 - 履歴キャッシュの索引照合では、最大16件のSQLiteヘッダーを一括取得する。2秒以上の索引付き履歴照合では `PRIOR_HISTORY_LOOKUP_TIMING` に索引・ヘッダー取得・原本マーカー照合・キャッシュ読出しの時間を記録する。固定科学版のH4でこの改善を使用するときは、後継版の `offline_controller_overlay.modules` に通常のSHA照合付きで `rpe_plan_history_cache` を含める。経過時間の比較には同じclock_idの単調時計を使う。
+
+### 独立探索の停止・回収・引継ぎ（2026-12-01）
+
+- Q3を再試行待ちに戻してから次の割当前に停止した場合、後継RUNには台帳で確認した消費回数を引き継ぐ。受理済みのraw結果はサブディレクトリの相対パスも含めて完了時のdigestと照合する。
+- 実行が正常終了し、結果の回収だけが失敗した試行は、同じ試行の終了記録と停止状態を確認して回収を再試行する。固定科学版のH4に今回の運用モジュールを重ねる場合は、controller側で `rpe_q3_coordinator`、worker側で `rpe_q3_recovery` も選択する。
+- 差分の書き出しは台帳の新着イベントと書き出し待ちの候補をたどる。終了時に受理済み結果と保存先の索引を照合し、未反映件数を `export_pending` に記録する。照合が完了すると `export_reconciled` が立つ。

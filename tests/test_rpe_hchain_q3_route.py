@@ -274,10 +274,16 @@ def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner)
     write(stage/'OUTCOME.json',dict(request_id='oldjob',route=route['kind'],status=optimizer.PASS,
                                   MSE_lower=0,MSE_upper=0,identity=identity))
     for name in ('PROCESS_RETURN.json','OUTCOME.json'):(folder/name).hardlink_to(stage/name)
+    if cas:
+        nested = Path('collection-history/123/WORKER_COLLECT_RETURN.json')
+        (stage/nested).parent.mkdir(parents=True)
+        write(stage/nested, dict(returncode=3, signal=None))
+        (folder/nested).parent.mkdir(parents=True)
+        (folder/nested).hardlink_to(stage/nested)
     with sqlite3.connect(distributed/'QUEUE.sqlite3') as db:
         db.execute('CREATE TABLE jobs(method,job_id,state,request,request_sha256,attempt_id,completion_sha256,detail,host_id)')
         db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)',('PR_DF','oldjob','ACCEPTED',json.dumps(request),
-                   digest(request),'attempt',digest({p.name:base64.b64encode(p.read_bytes()).decode() for p in stage.iterdir()}),'{}','pbs-old'))
+                   digest(request),'attempt',digest(worker.result_bundle(stage)),'{}','pbs-old'))
         db.execute('CREATE TABLE events(job_id,event,detail)')
         db.execute('INSERT INTO events VALUES(?,?,?)',('oldjob','Q3_TECHNICAL_REQUEUED','{"charged":1}'))
     sources=[({'q3_charges':{seeds[0]['id']:2}},part,seeds,old)]

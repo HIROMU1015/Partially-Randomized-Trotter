@@ -519,7 +519,12 @@ def supervise(attempt):
         return 2
     except Exception as error:
         reason = type(error).__name__ + ': ' + str(error)
-        save_state(attempt, 'UNKNOWN', reason=reason, automatic_retry=False)
+        detail = dict(reason=reason, automatic_retry=False)
+        if not Preparation.is_preparation(assignment):
+            from .rpe_q3_recovery import collection_retry_pending
+            if collection_retry_pending(attempt):
+                detail['collection_retry_pending'] = True
+        save_state(attempt, 'UNKNOWN', **detail)
         if not (attempt/'SCIENTIFIC_STARTING.json').exists():
             # This receipt is written by the one-shot supervisor itself, not
             # inferred later from a missing output or a lost connection.
@@ -1076,7 +1081,8 @@ class Worker:
                         from .rpe_q3_recovery import prepare_collection_retry
                         ended = bool(proof and proof.get('session_ended') is True and not proof.get('operator_stop')) or (
                             not (attempt/PBSAttempt.OWNER).is_file() and supervisor_session_ended(attempt))
-                        prepare_collection_retry(attempt,ended=ended)
+                        if ended and prepare_collection_retry(attempt, ended=True):
+                            state = save_state(attempt, 'UNKNOWN', **dict(state['detail'], collection_retry_pending=True))
                     observed = validate_completed(read(attempt / 'WORKER_PROFILE.json'), assignment, attempt)
                     state = save_state(attempt, 'COMPLETED_PENDING_TRANSFER', outcome_status=observed['status'], recovered=True)
                     event(self.profile, 'RECOVER_COMPLETED', job_id=assignment['job_id'], attempt_id=assignment['attempt_id'])
@@ -1084,7 +1090,11 @@ class Worker:
                     if not hasattr(self,'_unknown_recheck_after'):self._unknown_recheck_after={}
                     self._unknown_recheck_after[attempt]=time.monotonic()+5
                     detail=dict(reason=str(error),automatic_retry=False)
-                    if state['state']!='UNKNOWN' or any(state['detail'].get(k)!=v for k,v in detail.items()):
+                    from .rpe_q3_recovery import collection_retry_pending
+                    if not Preparation.is_preparation(assignment) and collection_retry_pending(attempt):
+                        detail['collection_retry_pending'] = True
+                    if (state['state']!='UNKNOWN' or any(state['detail'].get(k)!=v for k,v in detail.items())
+                            or bool(state['detail'].get('collection_retry_pending')) != bool(detail.get('collection_retry_pending'))):
                         state=save_state(attempt,'UNKNOWN',**detail)
             else:
                 state = save_state(attempt, 'UNKNOWN', reason='LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT', automatic_retry=False)
@@ -1453,7 +1463,16 @@ class Worker:
                     continue
                 if (state['state'] == 'UNKNOWN' and self.reported.get(attempt) == state
                         and not (attempt/'OUTCOME.json').exists()):
-                    continue
+                    # Old spools may predate collection_retry_pending. A saved
+                    # execute receipt can still turn into a verified completion.
+                    interrupted = (attempt/PBSAttempt.INTERRUPTED).is_file()
+                    if interrupted:
+                        if (state['detail'].get('pbs_attempt_exit') or {}).get('operator_stop'):
+                            continue
+                    elif (now < getattr(self, '_unknown_recheck_after', {}).get(attempt, 0)
+                          or state['detail'].get('technical_q3_exit')
+                          or not (attempt/'PROCESS_RETURN.json').is_file()):
+                        continue
                 if (state['state'] == 'RUNNING' and self.reported.get(attempt) == state
                         and not (attempt/'PROCESS_RETURN.json').exists()):
                     process = self.processes.get(attempt)
@@ -1478,7 +1497,7 @@ class Worker:
                 assignment=self.records[attempt]
                 if Preparation.is_preparation(assignment):
                     if PBSAttempt.unreleased_unknown(attempt,state):return True
-                elif q3_resource_state(attempt,'UNKNOWN',assignment)!='EXITED':
+                elif state['detail'].get('collection_retry_pending') or q3_resource_state(attempt,'UNKNOWN',assignment)!='EXITED':
                     return True
         return False
 

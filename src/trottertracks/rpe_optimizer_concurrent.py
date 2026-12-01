@@ -3878,7 +3878,21 @@ class DistributedExecutor(ConcurrentExecutor):
                     task = s.tasks.get(job)
                     if task is not None and (task.status == 'RUNNING' or not task.event.is_set()):
                         continue
-                    if not self.store.requeue_technical_q3(job_id, attempt, s.budgets.get(method), job):
+                # The attempt lock fences late publication. File reads can be
+                # slow on PBS storage; unrelated poll and receipt lanes stay open.
+                plan = self.store.plan_technical_q3_retry(job_id, attempt, job)
+                if plan is None:
+                    continue
+                from .rpe_q3_recovery import local_collection_pending
+                if local_collection_pending(self.run_dir, row):
+                    continue
+                with s.cv:
+                    if self._user_stop_requested() or s.closed or s.failure:
+                        return
+                    task = s.tasks.get(job)
+                    if task is not None and (task.status == 'RUNNING' or not task.event.is_set()):
+                        continue
+                    if not self.store.commit_technical_q3_retry(plan, s.budgets.get(method), job):
                         continue
                     s.tasks.pop(job, None)
                     self.uncounted.discard(job)
@@ -6058,7 +6072,9 @@ class DistributedExecutor(ConcurrentExecutor):
         return result if result is not None else dict(status='TECHNICAL_HOLD', reason='Q3_NOT_AVAILABLE', calls=0)
 
     def _technical_q3_waiting(self, row, job):
-        from .rpe_q3_recovery import retry_proof
+        from .rpe_q3_recovery import retry_blocked_by_detail, retry_proof
+        if row['state'] == 'UNKNOWN' and row['detail'].get('collection_retry_pending'):
+            return not retry_blocked_by_detail(row['detail'])
         proof = retry_proof(row, job)
         if proof is None:
             return False

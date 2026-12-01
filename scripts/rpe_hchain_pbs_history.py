@@ -3,7 +3,6 @@
 Raw receipts and CAS bytes stay on PBS shared storage; no gateway or scientific
 evaluation is needed. A successor may repartition whole fixed seed families.
 """
-import base64
 from collections import Counter
 from contextlib import closing
 import hashlib
@@ -18,6 +17,7 @@ from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
 from trottertracks.rpe_hchain_mapper import family_key
 from trottertracks.rpe_local0_search import write
+from trottertracks.rpe_q3_coordinator import staged_result_digest
 from trottertracks.rpe_q3_store import digest
 
 
@@ -125,6 +125,13 @@ def raw_history(part, seeds, adaptive):
                 raise ValueError('Previous PBS Q3 request outside its exact package')
             seed_id = cid if cid in {c['id'] for c in seeds} else seed_by_family[family_key(by_id[cid])]
             folder = part/'jobs'/method/jid
+            if state in ('QUEUED', 'CANCELLED') and attempt is None and completion is None:
+                if read(folder/'REQUEST.json') != request:
+                    raise ValueError('Previous PBS Q3 published request differs')
+                # The previous attempt is already archived and charged. There
+                # is no current owner or scientific verdict to adopt.
+                yield seed_id, request, None, None, charge
+                continue
             if jid in holds:
                 h = holds[jid]
                 yield seed_id, request, None, dict(h, parent_directory=str(folder), technical_recovery=True,
@@ -140,15 +147,19 @@ def raw_history(part, seeds, adaptive):
                     raise ValueError('Previous PBS Q3 accepted transfer is missing: '+jid)
             if stage.resolve() != stage:
                 raise ValueError('Previous PBS Q3 transfer path differs')
-            files = {p.name:base64.b64encode(p.read_bytes()).decode() for p in stage.iterdir()
-                     if p.is_file() and not p.is_symlink() and p.name!='REQUEST.json'}
-            if digest(files) != completion:
+            files = {}
+            for path in stage.rglob('*'):
+                if path.is_symlink():
+                    raise ValueError('Unexpected symlink in accepted Q3 transfer: '+str(path))
+                if path.is_file() and path != stage/'REQUEST.json':
+                    files[path.relative_to(stage).as_posix()] = path
+            if staged_result_digest(files) != completion:
                 from trottertracks.rpe_saved_layout import DIAGNOSTICS
                 for name in DIAGNOSTICS-files.keys():
-                    p = folder/name
-                    if p.is_file() and not p.is_symlink():
-                        files[name] = base64.b64encode(p.read_bytes()).decode()
-                if digest(files) != completion:
+                    path = folder/name
+                    if path.is_file() and not path.is_symlink():
+                        files[name] = path
+                if staged_result_digest(files) != completion:
                     raise ValueError('Previous PBS Q3 accepted transfer digest differs')
             process = read(folder/'PROCESS_RETURN.json')
             outcome, _ = optimizer.job_outcome(folder)
@@ -195,6 +206,8 @@ def recover(plan, sources, rows, routes, expected, existing):
             if hold is not None:
                 if key(hold) not in known:
                     holds.append(hold)
+                continue
+            if record is None:  # charges from a retired attempt with no active owner
                 continue
             route = request['route']
             # Legacy preparation installs a verified, case-specific route

@@ -443,15 +443,28 @@ class SchedulerTests(unittest.TestCase):
             cid=c['candidates'][0]['configuration_id']
             first=dict(configuration_id=cid,vector=tuple([2]*26),cost=Fraction(2),origin={})
             second=dict(configuration_id=cid,vector=tuple([1]*26),cost=Fraction(1),origin={})
-            oldjob=old.launch(first,r['PR_DF'][0])
+            processes = []
+            launch_old = old.run_adapter
+            def capture_old(*args):
+                child = launch_old(*args)
+                processes.append(child)
+                return child
+            with patch.object(old, 'run_adapter', side_effect=capture_old):
+                old.launch(first,r['PR_DF'][0])
             root=C.ConcurrentExecutor(ROOT,tmp,r,{},p,max_concurrent=1,budgets={'PR_DF':2},wait_for_running=True)
-            ex=root.for_method('PR_DF');ex.answer(second);root.finish();old.finish()
+            ex=root.for_method('PR_DF')
+            launch_new = C.ConcurrentExecutor.run_adapter
+            previous_return_codes = []
+            def capture_new(view, job, rule, mode):
+                if mode == 'execute':
+                    previous_return_codes.append(processes[0].poll())
+                return launch_new(view, job, rule, mode)
+            with patch.object(C.ConcurrentExecutor, 'run_adapter', capture_new):
+                ex.answer(second);root.finish();old.finish()
             self.assertEqual(root.metrics()['peak_active'],1)
             self.assertEqual(len(list(Path(tmp).glob('jobs/*/*/LAUNCH.json'))),2)
-            oldstart=json.loads((oldjob/'LAUNCH.json').read_text())['started']
-            oldwall=json.loads((oldjob/'PROCESS_RETURN.json').read_text())['wall_seconds']
-            newstart=json.loads((ex.job_dir(second)/'LAUNCH.json').read_text())['started']
-            self.assertGreaterEqual(newstart,oldstart+oldwall)
+            # The previous process may exit before its waiter timestamps the receipt.
+            self.assertEqual(previous_return_codes, [0])
 
     def test_actual_cli_round_path_with_artificial_context(self):
         spec=importlib.util.spec_from_file_location('_throughput_cli',ROOT/'scripts/run_rpe_method_optimizer.py')

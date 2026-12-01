@@ -183,7 +183,15 @@ def retry_blocked_by_detail(detail, *, historical=False):
                 for key in ('technical_q3_exit','pbs_attempt_exit'))))
 
 
-def retry_blocked_by_saved_evidence(paths, *, historical=False):
+def evidence_version(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+def retry_blocked_by_saved_evidence(paths, *, historical=False, versions=None):
     """Keep actual numerical verdicts and explicit STOPs, not partial output.
 
     An unreadable or incomplete result alone is no longer a permanent hold.
@@ -191,8 +199,17 @@ def retry_blocked_by_saved_evidence(paths, *, historical=False):
     """
     import os
     for directory in map(Path, paths):
+        if versions is not None:
+            versions[directory] = evidence_version(directory)
         for root, dirs, files in os.walk(directory):
             dirs[:]=[d for d in dirs if d not in ('_dry_check','attempt-history')]
+            if versions is not None:
+                # Capture before descending or reading. A late STOP, result, or
+                # in-place update invalidates the decision before retirement.
+                receipts = {'OUTCOME.json','COLLECTED_OUTCOME.json','PROCESS_RETURN.json'}
+                for name in dirs + [name for name in files if name in receipts]:
+                    path = Path(root)/name
+                    versions[path] = evidence_version(path)
             if any(name=='STOP' or name.endswith('STOP.json') for name in files):
                 return True
             if not historical and any(name in ('PBS_ATTEMPT_STOP_REQUEST.json','PBS_ATTEMPT_INTERRUPTED.json') for name in files):
@@ -213,7 +230,7 @@ def retry_blocked_by_saved_evidence(paths, *, historical=False):
     return False
 
 
-def retry_proof(row, directory, *, historical=False):
+def retry_proof(row, directory, *, historical=False, versions=None):
     """Allow a failed/UNKNOWN allocation to retry without a known exit cause.
 
     A positive exit receipt is still useful for accounting; absence of one is
@@ -226,13 +243,15 @@ def retry_proof(row, directory, *, historical=False):
     detail=row['detail']
     if row['state']=='ACCEPTED' and (detail.get('outcome_status')!='UNKNOWN' or not row.get('completion_sha256')):
         return None
+    if not historical and row['state'] == 'UNKNOWN' and detail.get('collection_retry_pending'):
+        return None  # The worker can still collect the successful original execution.
     if retry_blocked_by_detail(detail,historical=historical):
         return None
     directory=Path(directory)
     archive=directory/'attempt-history'/row['attempt_id']
     transfer=directory.parents[2]/'distributed'/'transfers'/row['job_id']/row['attempt_id']
     copies=(directory,transfer,archive)
-    if retry_blocked_by_saved_evidence(copies,historical=historical):
+    if retry_blocked_by_saved_evidence(copies,historical=historical,versions=versions):
         return None
     if proven_technical_exit(row):
         return row['detail']['technical_q3_exit']
@@ -401,17 +420,50 @@ def unsettled_coverage(coverage):
                for state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER'))
 
 
+def collection_retry_pending(directory):
+    """True only for a clean execute and a positively identified technical collect failure."""
+    directory = Path(directory)
+    receipt = read(directory/'PROCESS_RETURN.json')
+    collect = read(directory/'WORKER_COLLECT_RETURN.json')
+    if (not receipt or receipt.get('returncode') != 0 or receipt.get('signal') is not None or not collect
+            or (collect.get('returncode') in (0, 2) and collect.get('signal') is None)
+            or (directory/'PBS_ATTEMPT_STOP_REQUEST.json').exists() or (directory/'PBS_ATTEMPT_INTERRUPTED.json').exists()):
+        return False
+    log = directory/'WORKER_COLLECT.log'
+    if not log.exists():
+        # Resume even if the worker stopped after moving the log but before
+        # moving the matching failed receipt.
+        marker = directory/'WORKER_COLLECT_RETURN.json'
+        try:
+            log = directory/'collection-history'/str(marker.stat().st_mtime_ns)/log.name
+        except FileNotFoundError:
+            return False
+    return bool(terminal_log_reason(log) or interrupted_signal(collect))
+
+
+def local_collection_pending(run, row):
+    """Recover an existing same-node spool before an old UNKNOWN can be redispatched."""
+    if row['host_id'] != 'local' or row['state'] != 'UNKNOWN':
+        return False
+    profile = read(Path(run)/'distributed/LOCAL_WORKER.json') or {}
+    if profile.get('host_id') != 'local' or not profile.get('work_dir'):
+        return False
+    attempt = Path(profile['work_dir'])/row['job_id']/row['attempt_id']
+    state = read(attempt/'WORKER_STATE.json') or {}
+    if not (state.get('state') == 'COMPLETED_PENDING_TRANSFER'
+            or (state.get('state') == 'UNKNOWN' and ((state.get('detail') or {}).get('collection_retry_pending')
+                                                      or collection_retry_pending(attempt)))):
+        return False
+    assignment = read(attempt/'ASSIGNMENT.json') or {}
+    return all(assignment.get(key) == row[key] for key in IDENTITY)
+
+
 def prepare_collection_retry(directory, *, ended):
     """Release only a failed collect receipt; never relaunch the scientific body."""
     import os
     import time
-    directory=Path(directory)
-    receipt=read(directory/'PROCESS_RETURN.json')
-    collect=read(directory/'WORKER_COLLECT_RETURN.json')
-    if (not ended or not receipt or receipt.get('returncode')!=0 or receipt.get('signal') is not None
-            or not collect or (collect.get('returncode') in (0,2) and collect.get('signal') is None)
-            or (directory/'PBS_ATTEMPT_STOP_REQUEST.json').exists() or (directory/'PBS_ATTEMPT_INTERRUPTED.json').exists()
-            or not (terminal_log_reason(directory/'WORKER_COLLECT.log') or interrupted_signal(collect))):
+    directory = Path(directory)
+    if not ended or not collection_retry_pending(directory):
         return False
     history=directory/'collection-history'
     retries=list(history.iterdir()) if history.is_dir() else []

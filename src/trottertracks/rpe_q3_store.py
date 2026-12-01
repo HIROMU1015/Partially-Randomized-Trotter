@@ -440,28 +440,45 @@ class JobStore:
                 ORDER BY updated_epoch,job_id
             """)]
 
-    def requeue_technical_q3(self, job_id, attempt_id, budget, directory):
-        """Same logical allocation, fresh attempt; never erase spent calls or evidence."""
-        from .rpe_q3_recovery import retry_proof, archive_attempt
+    def plan_technical_q3_retry(self, job_id, attempt_id, directory):
+        """Check cooldown before inspecting files, without holding a writer transaction."""
+        from .rpe_q3_recovery import retry_proof
 
+        with self._connection() as db:
+            row = self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone())
+            if not row or row['attempt_id'] != attempt_id or row['state'] not in ('UNKNOWN', 'ACCEPTED'):
+                return None
+            count, last = db.execute("SELECT count(*),max(epoch) FROM events "
+                "WHERE job_id=? AND event='Q3_TECHNICAL_REQUEUED'", (job_id,)).fetchone()
+        delay = min(1800, 30 * 2**min(count, 6))
+        if time.time() < max(row['updated_epoch'], last or 0) + delay:
+            return None
+        versions = {}
+        proof = retry_proof(row, directory, versions=versions)
+        return (row, proof, count, versions) if proof is not None else None
+
+    def requeue_technical_q3(self, job_id, attempt_id, budget, directory):
+        plan = self.plan_technical_q3_retry(job_id, attempt_id, directory)
+        return bool(plan and self.commit_technical_q3_retry(plan, budget, directory))
+
+    def commit_technical_q3_retry(self, plan, budget, directory):
+        """Revalidate the exact observed owner and budget before retiring the attempt."""
+        from .rpe_q3_recovery import archive_attempt, evidence_version
+
+        observed, proof, previous_count, versions = plan
+        job_id, attempt_id = observed['job_id'], observed['attempt_id']
         directory = Path(directory)
+        if any(evidence_version(path) != version for path, version in versions.items()):
+            return False
         with self._connection(write=True) as db:
             row = self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone())
-            if not row or row['attempt_id'] != attempt_id:
-                return False
-            proof = retry_proof(row, directory)
-            if proof is None:
+            fields = ('state', 'host_id', 'attempt_id', 'request_sha256', 'updated_epoch',
+                      'adopted_epoch', 'completion_sha256', 'detail')
+            if not row or any(row[key] != observed[key] for key in fields):
                 return False
             archive = directory/'attempt-history'/attempt_id
-            # Previous launched/ambiguous science conservatively remains
-            # charged. A positively proved pre-science attempt is free.
             charge = int(proof.get('scientific_execution_started') is not False)
-            used = self._counts(db, row['method'])
-            if type(budget) is int and used + charge > budget:
-                return False
-            previous = db.execute("SELECT count(*),max(epoch) FROM events WHERE job_id=? AND event='Q3_TECHNICAL_REQUEUED'", (job_id,)).fetchone()
-            delay = min(1800, 30 * 2**min(previous[0], 6))
-            if time.time() < max(row['updated_epoch'], previous[1] or 0) + delay:
+            if type(budget) is int and self._counts(db, row['method']) + charge > budget:
                 return False
             # Archive locally, not on the old worker. A killed controller may
             # leave a partial archive; retry the remaining moves on Resume.
@@ -469,7 +486,7 @@ class JobStore:
             previous_attempt = {k:row[k] for k in ('host_id','attempt_id','request_sha256','assigned_epoch',
                 'started_epoch','completed_epoch','adopted_epoch','completion_sha256','state','detail')}
             self._event(db, job_id, 'Q3_TECHNICAL_REQUEUED', dict(original=previous_attempt,
-                        reason=proof['reason'], retry=proof, charged=charge, retry_number=previous[0]+1))
+                        reason=proof['reason'], retry=proof, charged=charge, retry_number=previous_count+1))
             db.execute("""UPDATE jobs SET state='QUEUED',host_id=NULL,attempt_id=NULL,assigned_epoch=NULL,
                        started_epoch=NULL,completed_epoch=NULL,adopted_epoch=NULL,completion_sha256=NULL,
                        updated_epoch=?,detail=? WHERE job_id=?""",
@@ -811,7 +828,13 @@ class JobStore:
             from .rpe_q3_recovery import retry_blocked_by_detail
             q3=not old['method'].startswith('PREPARATION:')
             if q3 and retry_blocked_by_detail(previous):
-                detail=previous
+                # A STOP can be reported before the supervisor has reaped its
+                # process. Preserve the STOP and accept its later exact exit.
+                exit_proof = (detail or {}).get('pbs_attempt_exit') or {}
+                released = ((detail or {}).get('resource_released') is True
+                            and exit_proof.get('operator_stop') is True and exit_proof.get('session_ended') is True
+                            and all(exit_proof.get(key) == old[key] for key in ('job_id','attempt_id','request_sha256')))
+                detail = dict(previous, resource_released=True, pbs_attempt_exit=exit_proof) if released else previous
             elif not (q3 and retry_blocked_by_detail(detail)):
                 for field in ('prelaunch_rejection', 'pbs_admission_exit', 'pbs_attempt_exit', 'technical_q3_exit'):
                     if previous.get(field) and not (detail or {}).get(field):

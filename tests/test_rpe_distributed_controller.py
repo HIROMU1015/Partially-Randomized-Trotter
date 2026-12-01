@@ -101,13 +101,14 @@ class ControllerFailures(unittest.TestCase):
         with ex.store._connection(write=True) as db:
             db.execute('UPDATE jobs SET updated_epoch=? WHERE job_id=?',(time.time()-100,original['job_id']))
         started,release=threading.Event(),threading.Event()
-        real=ex._recover_technical_q3
-        def recover():
+        from trottertracks import rpe_q3_recovery as recovery
+        real = recovery.retry_proof
+        def inspect_files(*args, **kwargs):
             started.set()
             if not release.wait(10):raise AssertionError('Synthetic scan not released')
-            real()
+            return real(*args, **kwargs)
         ex.state.technical_q3_scan_after=0
-        with patch.object(ex,'_recover_technical_q3',side_effect=recover) as scan, ThreadPoolExecutor(1) as pool:
+        with patch.object(recovery,'retry_proof',side_effect=inspect_files) as scan, ThreadPoolExecutor(1) as pool:
             try:
                 claim=pool.submit(poll,1)
                 self.assertTrue(started.wait(5))

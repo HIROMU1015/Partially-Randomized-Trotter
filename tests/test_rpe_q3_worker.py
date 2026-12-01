@@ -1274,3 +1274,51 @@ def test_same_node_assignment_poll_waits_for_durable_controller_reply():
         worker.profile['local_result_manifest'] = False
         worker._http('/v1/poll', {})
         assert call.call_args.kwargs['timeout'] == 10
+
+def test_native_collect_only_retry_reaches_transfer_without_reexecuting(tmp_path, monkeypatch):
+    import os
+    from trottertracks.rpe_q3_recovery import retry_proof, local_collection_pending
+    profile, assignment = fixture(str(tmp_path))
+    worker = W.Worker(profile, 'http://127.0.0.1:1')
+    try:
+        worker._open_native_lanes()
+        worker._acquire(assignment)
+        attempt = worker.work/assignment['job_id']/assignment['attempt_id']
+        worker.reported[attempt] = W.save_state(attempt, 'UNKNOWN', reason='collection failed')
+        W.atomic(attempt/'PROCESS_RETURN.json', {'returncode':0, 'signal':None})
+        result = {'request_id':assignment['job_id'],'route':'artificial','status':'INCONCLUSIVE'}
+        W.atomic(attempt/'ARTIFICIAL_RESULT.json', result)
+        marker = attempt/'WORKER_COLLECT_RETURN.json'
+        W.atomic(marker, {'returncode':3, 'signal':None})
+        (attempt/'WORKER_COLLECT.log').write_text('OSError: [Errno 28] No space left on device\n')
+        (tmp_path/'distributed').mkdir()
+        W.atomic(tmp_path/'distributed/LOCAL_WORKER.json', dict(profile, host_id='local'))
+        old_row = dict(assignment, host_id='local', state='UNKNOWN')
+        assert local_collection_pending(tmp_path, old_row)
+        assert not local_collection_pending(tmp_path, dict(old_row, request_sha256='another'))
+        controller = FakeController(assignment)
+        monkeypatch.setattr(worker, '_post', controller)
+        monkeypatch.setattr(W, 'supervisor_session_ended', lambda _: True)
+        monkeypatch.setattr(worker, '_poll_assignments', lambda _: 0)
+        modes = []
+        def collect(profile, directory, mode, output):
+            assert mode == 'collect' and not marker.exists()
+            modes.append(mode)
+            W.atomic(output/'OUTCOME.json', result)
+            W.atomic(marker, {'returncode':0, 'signal':None})
+            return 0
+        monkeypatch.setattr(W, '_run_adapter', collect)
+        worker.tick(acquire=False)
+        worker._native_receipts[attempt].result(timeout=5)
+        detail = W.read(attempt/'WORKER_STATE.json')['detail']
+        assert detail['collection_retry_pending'] and worker.pending()
+        assert retry_proof(dict(assignment, host_id='local', state='UNKNOWN', detail=detail), attempt) is None
+        os.utime(marker,(time.time()-90,)*2)
+        worker._unknown_recheck_after.clear()
+        worker.tick(acquire=False)
+        worker._native_receipts[attempt].result(timeout=5)
+        assert modes == ['collect'] and controller.complete_calls == 1
+        assert W.read(attempt/'WORKER_STATE.json')['state'] == 'TRANSFERRED'
+        assert len(list((attempt/'collection-history').glob('*/WORKER_COLLECT_RETURN.json'))) == 1
+    finally:
+        worker.close()
