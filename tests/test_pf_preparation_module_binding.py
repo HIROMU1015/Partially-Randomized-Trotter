@@ -7,6 +7,8 @@ import importlib.util
 import hashlib
 import json
 from pathlib import Path
+import runpy
+import subprocess
 from types import ModuleType, SimpleNamespace
 import sys
 import tempfile
@@ -80,6 +82,51 @@ def fake_modules():
 
 
 class PFPreparationModuleBinding(unittest.TestCase):
+    def test_metadata_plan_references_survive_replay_and_preserve_legacy_inputs(self):
+        from trottertracks.pf_distributed_preparation import fixed_plan, put, write_metadata_input
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fake_provider(root)
+            with (root/'scripts/prepare_pf_candidate.py').open('a') as stream:
+                stream.write('\ndef freeze(value, prices, out, source): return [value, prices, source]\n')
+            folder = root/'docs/research/distributed_selected_pf/candidate'
+            probe = folder/'price_probes/group/q2'
+            # Probe planning uses the parent plan. Its later preflight uses the probe plan.
+            for directory, n in ((folder, 1), (probe, 2)):
+                put(directory/'PLAN.json', {'order': [2, 1], 'μ': n, 'body': 'x'*8192})
+            plans = [fixed_plan(root, directory) for directory in (folder, probe)]
+            launcher = ROOT/'scripts/pf_metadata/run_pf_preparation_stage.py'
+            resolve = runpy.run_path(str(launcher))['resolve_metadata_input']
+            fields = dict(relative_output=str(probe.relative_to(root)), phase='freeze',
+                          source={'commit': 'fixture'}, prices={'X': 42})
+            for i, (plan, ref) in enumerate(plans):
+                path = probe/f'phase{i}.METADATA_INPUT.json'
+                result = probe/f'phase{i}.METADATA_RESULT.json'
+                write_metadata_input(path, plan, ref, fields, fixed=True)
+                packed = json.loads(path.read_bytes())
+                inline = dict(value=plan, **fields)
+                self.assertEqual(json.dumps(resolve(root, packed)), json.dumps(inline))
+                self.assertLess(path.stat().st_size, (probe/'PLAN.json').stat().st_size//4)
+                subprocess.run([sys.executable, '-B', str(launcher),
+                                '--provider-root', str(root), '--input', str(path), '--output', str(result)], check=True)
+                self.assertEqual(json.loads(result.read_bytes())['model'], [plan, fields['prices'], fields['source']])
+                before = path.stat()
+                write_metadata_input(path, plan, ref, fields, fixed=True)
+                self.assertEqual(before.st_ino, path.stat().st_ino)
+            with self.assertRaisesRegex(ValueError, 'changed on resume'):
+                write_metadata_input(path, *plans[0], fields, fixed=True)
+            (probe/'PLAN.json').write_bytes(b'{}')
+            with self.assertRaisesRegex(ValueError, 'hash differs'):
+                resolve(root, packed)
+            put(path, inline)
+            original = path.read_bytes()
+            self.assertFalse(write_metadata_input(path, plan, ref, fields, fixed=True))
+            self.assertEqual(path.read_bytes(), original)
+            subprocess.run([sys.executable, '-B', str(ROOT/'scripts/run_pf_preparation_stage.py'),
+                            '--provider-root', str(root), '--input', str(path), '--output', str(result)], check=True)
+            self.assertEqual(json.loads(result.read_bytes())['model'], [plan, fields['prices'], fields['source']])
+
     def test_full_and_truncated_compile_use_the_loaded_provider_native_entry(self):
         for prefix in (10, 7):
             with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as temporary:

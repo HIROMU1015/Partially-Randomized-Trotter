@@ -1105,6 +1105,7 @@ H4、H6、H8などの運用機能（中央制御・最適化器の実行管理�
 ### H-chain Q3入力と独立計算exportの重複防止（DM-36/39）
 
 - 新規H-chain通常入口の `hchain_cas_inputs` では、Q3のconfiguration、signal packet、registered pricesの正確なUTF-8原本を既存CASへ保存し、要求のrouteは `input_storage=HCHAIN_Q3_CAS_V1` と3つのSHA-256参照だけを持つ。要求SHA、所有、価格、候補、科学条件の検証は維持する。workerは不足分だけ既存artifact取得経路で受け、解決したローカルCASパスから各原本SHAを照合する。旧inline要求は従来どおり読み、既存要求を置き換えない。別途固定された旧adapterを使う独立計算子ではinlineを維持する。
+- H4のPF準備では、新規の `*.METADATA_INPUT.json` に候補または価格プローブの `PLAN.json` のworkspace相対パスとSHA-256を保存する。ローカル工程は実行時に原本を照合して読み込む。候補ディレクトリを移送するときは計画を含めて移す。旧形式の本文入り入力も読み込める。価格索引とSOURCE復元用一覧は候補別のパスを保ち、内容が一致するものを同一探索の `pf_auto/cache/pf-metadata` で共有する。
 - 独立計算のQ3結果がCAS参照の場合、exportに必要な原本SHAとサイズを明記し、中央は未保有の入力原本だけを検証付きで回収する。元の要求・結果・receiptを変更しない。
 - 新規通常入口の `offline_export_delta` はexport索引を `RESULTS.sqlite3` の追記専用row（連番、job key、既存manifest record）にする。SQLiteトランザクションで新規行だけを追加し、gatewayはallocationごとの前回回収cursorより後の行だけ返す。中央はreceipt・原本・報告の回収が成功してからcursorを保存し、失敗時は同じ差分を再取得する。既存 `RESULTS.json` は従来の全文方式で読める。固定runや旧索引の自動移行は行わない。
 - 本変更の実機反映は新規または適切に固定・照合された次のrunで行う。実PBSでの検収、新規科学評価、稼働runの切替は別範囲とする。

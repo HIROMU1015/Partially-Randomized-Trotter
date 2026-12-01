@@ -53,6 +53,49 @@ def test_provider_retains_unique_source_and_evidence(tmp_path):
     assert not (tmp_path/'RETAINED_PROVIDER_SOURCE.json').exists()
 
 
+def test_pf_indexes_and_restore_layouts_share_only_identical_bytes(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from trottertracks.rpe_worker_storage import write_shared_json
+
+    cache = ArtifactCache(tmp_path/'cache')
+    owners = [tmp_path/name for name in ('first', 'second')]
+    index = {'locators': ['価格']}
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda owner: write_shared_json(cache, owner/'SAVED_PRICE_INDEX.json', index), owners))
+    first, second = (owner/'SAVED_PRICE_INDEX.json' for owner in owners)
+    expected = (json.dumps(index, ensure_ascii=False, indent=2)+'\n').encode()
+    assert first.samefile(second) and first.read_bytes() == expected
+    assert not first.stat().st_mode & 0o222
+
+    a,b = (owner/'provider_workspace' for owner in owners)
+    a.mkdir()
+    def git(*args, cwd=a):
+        return subprocess.check_output(['git', *args], cwd=cwd, text=True, stderr=subprocess.PIPE).strip()
+    git('init')
+    (a/'src').mkdir()
+    tracked = a/'src/試験'
+    tracked.write_text('fixed source')
+    git('add','src')
+    git('-c','user.name=test','-c','user.email=test@example.invalid','commit','-m','artificial')
+    source = git('rev-parse','HEAD')
+    git('clone','--local',str(a),str(b))
+    for workspace in (a,b):
+        assert compact_provider_source(workspace, source, metadata_cache=cache) > 0
+    left, right = (owner/'RETAINED_PROVIDER_SOURCE.json' for owner in owners)
+    assert left.samefile(right)
+    original = right.read_bytes()
+    assert original == (json.dumps(json.loads(original), indent=2)+'\n').encode()
+    # Another compaction updates the mode of one owner only.
+    tracked.write_text('fixed source')
+    tracked.chmod(0o600)
+    assert compact_provider_source(a, source, metadata_cache=cache) > 0
+    assert not left.samefile(right) and right.read_bytes() == original
+    for workspace in (a,b):
+        restore_provider_source(workspace)
+        assert (workspace/'src/試験').read_text() == 'fixed source'
+    assert tracked.stat().st_mode & 0o777 == 0o600
+
+
 def test_prior_cache_shares_verified_content(tmp_path):
     old=ArtifactCache(tmp_path/'old'); raw=b'input data'; sha=hashlib.sha256(raw).hexdigest()
     old.put({sha:base64.b64encode(raw).decode()})

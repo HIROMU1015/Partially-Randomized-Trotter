@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from copy import deepcopy
+import hashlib
 import json
 import os
 import subprocess
@@ -20,6 +21,30 @@ def put(path,value):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     path.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n')
 def git(root,*args):return subprocess.check_output(['git',*args],cwd=root,text=True).strip()
+
+
+def fixed_plan(workspace, folder):
+    path = folder/'PLAN.json'
+    raw = path.read_bytes()
+    return json.loads(raw), dict(path=path.relative_to(workspace).as_posix(),
+                                 sha256=hashlib.sha256(raw).hexdigest())
+
+
+def write_metadata_input(path, value, reference, fields, *, fixed):
+    from .rpe_release_registry import write
+
+    payload = dict(plan_ref=reference, **fields)
+    if path.exists():
+        prior = read(path)
+        if 'value' in prior:
+            # Preserve the original inline representation of an existing phase.
+            payload = dict(value=value, **fields)
+        if prior == payload:
+            return 'plan_ref' in payload
+        if fixed or ('plan_ref' in prior and prior['plan_ref'] != reference):
+            raise ValueError('PF metadata request changed on resume:'+fields['phase'])
+    write(path, payload)
+    return 'plan_ref' in payload
 
 
 def create_provider_workspace(original, workspace, source):
@@ -514,6 +539,9 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
     outer=next((p for p in run.parents if p.name=='pf_auto'),run)
     wave_root = next((p for p in reversed(run.parents) if p.name == 'pf_auto'), outer)
     signal_index=wave_root/'cache'/'pf-saved-signal-index'
+    from .rpe_preparation_artifacts import ArtifactCache
+    from .rpe_worker_storage import write_shared_json
+    metadata_cache = ArtifactCache(wave_root/'cache'/'pf-metadata')
     metadata_root = Path(__file__).resolve().parents[2]
     metadata_env = os.environ.copy()
     snapshot = getattr(runtime, 'settings', {}).get('df_snapshot_directory')
@@ -539,7 +567,8 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
         from .pf_saved_prices import candidate_roots, completed_partial, price_indexes
         price_index = run/'SAVED_PRICE_INDEX.json'
         if not price_index.exists():
-            put(price_index, dict(root=str(root), locators=price_indexes([wave_root, *earlier_waves], settings)))
+            write_shared_json(metadata_cache, price_index,
+                              dict(root=str(root), locators=price_indexes([wave_root, *earlier_waves], settings)))
         price_args = ['--saved-price-index', str(price_index)]
         if not owner_input.exists():
             owners = set(request.get('prior_owner_directories', ()))
@@ -596,7 +625,7 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
         if not resolved_index.exists():
             index_data = read(price_index)
             index_data['locators'] = unique_locators([*index_data['locators'], *discovered])
-            put(resolved_index, index_data)
+            write_shared_json(metadata_cache, resolved_index, index_data)
         price_args = ['--saved-price-index', str(resolved_index)]
     held=[row for row in owner['rows']if row['status'] in ('PRIOR_OWNER_HOLD','PRICE_EVIDENCE_REQUIRED')]
     if held:
@@ -642,7 +671,7 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
         original_folder=Path(item['output'])
         folder=(workspace/'docs/research/distributed_selected_pf'/item['configuration_id']
                 if inherited_registry is not None else original_folder)
-        value=read(folder/'PLAN.json')
+        value, plan_ref = fixed_plan(workspace, folder)
         owner_row = owner_rows[item['configuration_id']]
         deferred = owner_row.get('deferred_price_rounds', {})
         original_calibration = owner_row.get('original_calibration')
@@ -658,16 +687,23 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
         def local(phase,*,stage_folder=folder,stage_value=None,metadata_options=(),**fields):
             stage_folder.mkdir(parents=True,exist_ok=True)
             phase_in=stage_folder/(phase+'.METADATA_INPUT.json');phase_out=stage_folder/(phase+'.METADATA_RESULT.json')
-            payload=dict(value=value if stage_value is None else stage_value,relative_output=str(stage_folder.relative_to(workspace)),
-                phase=phase,source=source,**fields)
-            if ('adaptive_groups' in value or stage_value is not None) and phase_in.exists() and read(phase_in)!=payload:
-                raise ValueError('PF metadata request changed on resume:'+phase)
-            put(phase_in,payload)
+            stage_plan, reference = value, plan_ref
+            if stage_value is not None:
+                stage_plan, reference = fixed_plan(workspace, stage_folder)
+                if json.dumps(stage_plan) != json.dumps(stage_value):
+                    raise ValueError('PF probe plan differs from the saved plan')
+            compact = write_metadata_input(phase_in, stage_plan, reference,
+                                           dict(relative_output=str(stage_folder.relative_to(workspace)),
+                                                phase=phase, source=source, **fields),
+                                           fixed='adaptive_groups' in value or stage_value is not None)
             if not phase_out.exists():
                 # Fresh interpreter: the D provider's package must not mix
                 # with the controller's already imported trottertracks.
+                local_scripts = metadata_root/'scripts'
+                if compact:
+                    local_scripts = local_scripts/'pf_metadata'
                 command = [spec['pf_completion'].get('interpreter',sys.executable),'-B',
-                    str(metadata_root/'scripts/run_pf_preparation_stage.py'),'--provider-root',str(workspace),
+                    str(local_scripts/'run_pf_preparation_stage.py'),'--provider-root',str(workspace),
                     '--input',str(phase_in),'--output',str(phase_out),*metadata_options]
                 if phase == 'preflight' or phase.startswith('probe-'):
                     run_preflight(command,cwd=workspace,env=metadata_env)
@@ -736,7 +772,7 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
                         owner=adaptive_price_owner(waves,leaf,physical)
                         if owner is not None and not any((owner/(tag+'.RESULT.json')).exists() for tag in ('PF_AUDIT','PF_HOLDOUT_AUDIT')):
                             raise PreparationWait('ORIGINAL_PF_PHYSICAL_PRICE_OWNER:'+str(owner))
-                        put(index,dict(root=str(root),locators=price_indexes(waves,settings)))
+                        write_shared_json(metadata_cache, index, dict(root=str(root),locators=price_indexes(waves,settings)))
                     plan=local('probe-plan',stage_folder=leaf,group=group,q=q,metadata_options=['--saved-price-index',str(index)])
                     [req]=plan['prepared']['pending']['requests'];physical=req['physical_candidate']['id']
                     rows=deepcopy(plan['direct_prices']);cells=plan['new_compile_cells']
@@ -937,7 +973,7 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
     put(output,dict(response,items=items,registry_file=registry_output))
     # Only completed provider work is compacted; all evidence stays in place.
     try:
-        compact_provider_source(workspace, fixed['source'])
+        compact_provider_source(workspace, fixed['source'], metadata_cache=metadata_cache)
     except (OSError, ValueError, subprocess.SubprocessError):
         pass  # optional disk maintenance must not invalidate the result
 

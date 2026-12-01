@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from .rpe_q3_coordinator import atomic_json
+from .rpe_q3_coordinator import atomic_json, _sync_directory
 from .rpe_preparation_artifacts import worker_cache
 from .rpe_dp_prefix_reuse import PrefixStore
 
@@ -551,7 +551,29 @@ def provider_source_blobs(workspace, revision):
             for header,name in [row.split(b'\t',1)] if header.split()[0] in (b'100644',b'100755')}
 
 
-def compact_provider_source(workspace, source):
+def write_shared_json(cache, path, value, *, replace=False, ensure_ascii=False):
+    """Keep the original JSON bytes and a private name for each candidate."""
+    raw = (json.dumps(value, indent=2, ensure_ascii=ensure_ascii) + '\n').encode('utf-8')
+    sha = hashlib.sha256(raw).hexdigest()
+    cache.put_stream(sha, lambda stream: stream.write(raw))
+    blob = cache.path(sha)
+    mode = stat.S_IMODE(blob.stat().st_mode)
+    if mode & 0o222:
+        blob.chmod(mode & ~0o222)
+    if not replace:
+        cache.materialize({path.name: sha}, path.parent, immutable=True)
+        return
+    # Layouts can grow before restore. Replace the name, never a shared inode.
+    temporary = path.with_name('.provider-layout-' + uuid.uuid4().hex)
+    try:
+        cache.materialize({temporary.name: sha}, path.parent, immutable=True)
+        os.replace(temporary, path)
+        _sync_directory(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def compact_provider_source(workspace, source, *, metadata_cache=None):
     """Retain candidate evidence and Git objects, not repeated clean source files.
 
     Call only after the owned provider has finished its current stage. Resume
@@ -590,7 +612,11 @@ def compact_provider_source(workspace, source):
         raise ValueError('Compacted provider source changed')
     modes=dict(previous.get('modes',{}))
     modes.update({name:stat.S_IMODE((workspace/name).stat().st_mode) for name in removable})
-    atomic_json(layout, dict(source=source, files=sorted(set(previous.get('files', ())) | set(removable)),modes=modes))
+    record = dict(source=source, files=sorted(set(previous.get('files', ())) | set(removable)), modes=modes)
+    if metadata_cache is None:
+        atomic_json(layout, record)
+    else:
+        write_shared_json(metadata_cache, layout, record, replace=True, ensure_ascii=True)
     reclaimed = 0
     for name in removable:
         path = workspace/name
