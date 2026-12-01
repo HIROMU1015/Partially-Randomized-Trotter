@@ -1226,3 +1226,64 @@ def test_new_plan_binds_known_parent_with_empty_predecessor_lists(tmp_path, monk
         spec['hchain']['plan'] = {'sha256':'different-science'}
         physical_handoff = prepare_plan(run,settings,round_spec=spec)
         assert 'pbs_continuation_parent' not in physical_handoff['round']['hchain']
+
+
+@pytest.mark.parametrize('fault', [None,'output','unreleased','owner','no_signal','stop'])
+def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_path,monkeypatch,fault):
+    from trottertracks.rpe_q3_store import JobStore
+    from trottertracks.rpe_pbs_offline import restrict_round
+    from trottertracks import rpe_pbs
+    run,output,prepared=prepare(tmp_path,monkeypatch)
+    plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _,_,packets=assignment.selected_packets(output)
+    monkeypatch.setattr(assignment,'on_compute_node',lambda:None)
+    for i,(host,_,_,spec,root) in enumerate(packets):
+        allocation=root/'allocations'/spec['token']
+        put(allocation/'SPEC.json',spec)
+        put(allocation/'PILOT.json',dict(managed_host=host,token=str(i)*32))
+        put(allocation/'SESSION_START.json',dict(job_id=f'{i}.fixture'))
+        put(allocation/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0))
+    plan_path=Path(spec['profile']['pbs']['offline_plan']['path'])
+    put(plan_path,plan)
+    unit=plan['packages'][0]
+    part=root/'independent-search'/'parts'/unit['id']
+    put(part/'ROUND.json',restrict_round(plan,[p for p in plan['parts'] if p['id'] in unit['members']]))
+    (part/'OWNER.lock').touch()
+    put(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF'))
+    jid='prep-fixture';method='PREPARATION:compile'
+    request=dict(request_id=jid,method='HCHAIN',route=dict(kind='artificial'),
+                 preparation=dict(provider='HCHAIN_SCOPED',stage='compile',outputs=['prices/output.json']))
+    store=JobStore(part/'distributed/QUEUE.sqlite3')
+    assert store.reserve(method,jid,request,2,True)
+    row,=store.claim('local',1)
+    attempt=row['attempt_id']
+    worker=part/'worker'/jid/attempt
+    job=part/'jobs'/method/jid
+    owner=dict(job_id=jid,attempt_id=attempt,request_sha256=row['request_sha256'],
+               allocation_dir=str(allocation),token=spec['token'],pbs_job_id=f'{i}.fixture',
+               clock_id='fixture:boot',supervisor_pid=1)
+    proof=dict(owner,session_ended=True,operator_stop=False)
+    detail=dict(resource_released=fault!='unreleased',automatic_retry=False,pbs_attempt_exit=proof)
+    store.update('local',jid,attempt,'RUNNING')
+    store.update('local',jid,attempt,'UNKNOWN',detail)
+    put(job/'REQUEST.json',request)
+    put(worker/'ASSIGNMENT.json',dict(job_id=jid,attempt_id=attempt,request_sha256=row['request_sha256'],request=request,method=method))
+    put(worker/'PBS_ATTEMPT_OWNER.json',dict(owner,supervisor_pid=2) if fault=='owner' else owner)
+    put(worker/'PROCESS_RETURN.json',dict(returncode=None,signal=None if fault=='no_signal' else 15,automatic_retry=False))
+    put(worker/'WORKER_STATE.json',dict(state='UNKNOWN',detail=detail))
+    (worker/'WORKER_PROCESS.lock').touch()
+    if fault=='output':put(worker/'prices/output.json',dict(result=1))
+    if fault=='stop':(worker/'STOP').touch()
+    result=assignment.ended_inventory(plan_path,prepared['sessions'])
+    saved=result['packages'][part.name]
+    assert store.row(jid)['state']=='UNKNOWN'  # original evidence preserved
+    if fault:
+        assert result['status']=='HOLD' and saved['unresolved']
+        assert not rpe_pbs.settled_package_inventory(saved,plan)
+    else:
+        hold,=saved['technical_preparation_holds']
+        assert hold['attempt_id']==attempt and hold['reason']=='WORKER_ABNORMAL_SIGNAL_15'
+        assert result['status']=='PASS' and not saved['unresolved']
+        assert rpe_pbs.settled_package_inventory(saved,plan)
+        assert not rpe_pbs.settled_package_inventory(dict(saved,technical_preparation_holds=[]),plan)
+        assert not rpe_pbs.settled_package_inventory(dict(saved,technical_preparation_holds=[hold,hold]),plan)

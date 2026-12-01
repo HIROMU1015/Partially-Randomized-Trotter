@@ -1033,7 +1033,12 @@ def settled_package_inventory(row, plan):
             r.get('state') != 'UNKNOWN' and not (r.get('state') == 'ACCEPTED' and validation_hold(r.get('reason')))
             for r in holds)):
         return False
-    return not unsettled_coverage(dict(counts=counts, technical_q3_holds=holds, termination=True))
+    preparation_holds = row.get('technical_preparation_holds', [])
+    if (not isinstance(preparation_holds,list) or any(not isinstance(r,dict) for r in preparation_holds)
+            or preparation_holds and not plan.get('round',{}).get('hchain')):
+        return False
+    return not unsettled_coverage(dict(counts=counts, technical_q3_holds=holds,
+                                      technical_preparation_holds=preparation_holds, termination=True))
 
 
 def settled_file_assignment_inventory(launch, recovery, plan, allocations, namespace):

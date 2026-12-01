@@ -588,6 +588,78 @@ def coverage_holds(directory, db):
                 technical_attempt_charge=int(proof.get('scientific_execution_started') is not False))
 
 
+def ended_preparation_holds(part, db, sessions):
+    """Classify strictly proved, uncollected H-chain prep interruptions.
+
+    The old record stays UNKNOWN and its evidence stays intact. Only a
+    different ended-run successor may regenerate the missing preparation leaf.
+    """
+    from .rpe_q3_store import digest
+    import fcntl
+    part = Path(part)
+    root = part.parents[2]
+    if (read(part/'STOP_REQUESTED.json') or {}).get('reason') != 'PBS_BLOCK_HANDOFF':
+        return
+    terminal = {r['session']:r for r in sessions.values()
+                if (r.get('session_end') or {}).get('reason') == 'WORKER_EXIT'
+                and r['session_end'].get('returncode') == 0}
+    for jid, method, attempt, sha, raw, detail_raw, completion in db.execute(
+            "SELECT job_id,method,attempt_id,request_sha256,request,detail,completion_sha256 "
+            "FROM jobs WHERE state='UNKNOWN' AND method LIKE 'PREPARATION:%'"):
+        try:
+            if not all(isinstance(x,str) and Path(x).name==x and x not in ('','.','..')
+                       for x in (jid,attempt,method)) or completion:
+                continue
+            request, detail = json.loads(raw), json.loads(detail_raw)
+            prep = request['preparation']
+            proof = detail.get('pbs_attempt_exit') or {}
+            session = terminal.get(proof.get('token'))
+            if (session is None or detail.get('resource_released') is not True
+                    or detail.get('automatic_retry') is not False or detail.get('collection_retry_pending')
+                    or proof.get('session_ended') is not True or proof.get('operator_stop') is not False
+                    or proof.get('job_id') != jid or proof.get('attempt_id') != attempt
+                    or proof.get('request_sha256') != sha or digest(request) != sha
+                    or request.get('request_id') != jid or request.get('method') != 'HCHAIN'
+                    or prep.get('provider') != 'HCHAIN_SCOPED' or method != 'PREPARATION:'+prep['stage']
+                    or proof.get('pbs_job_id') != session['session_start']['job_id']
+                    or Path(proof['allocation_dir']) != root/'allocations'/session['session']):
+                continue
+            worker = part/'worker'/jid/attempt
+            job = part/'jobs'/method/jid
+            transfer = part/'distributed/transfers'/jid/attempt
+            if worker.resolve()!=worker or job.resolve()!=job or transfer.resolve()!=transfer:
+                continue
+            owner, assignment, receipt, state = (read(worker/name) for name in (
+                'PBS_ATTEMPT_OWNER.json','ASSIGNMENT.json','PROCESS_RETURN.json','WORKER_STATE.json'))
+            if (not all((owner,assignment,receipt,state)) or read(job/'REQUEST.json') != request
+                    or any(owner.get(k)!=proof.get(k) for k in ('job_id','attempt_id','request_sha256',
+                        'allocation_dir','token','pbs_job_id','clock_id','supervisor_pid'))
+                    or any(assignment.get(k)!=proof.get(k) for k in ('job_id','attempt_id','request_sha256'))
+                    or assignment.get('request') != request or assignment.get('method') != method
+                    or state.get('state')!='UNKNOWN' or (state.get('detail') or {}).get('resource_released') is not True
+                    or (state.get('detail') or {}).get('pbs_attempt_exit') != proof
+                    or receipt.get('automatic_retry') is not False or not interrupted_signal(receipt)):
+                continue
+            # An existing output/receipt might still be collectable. Do not
+            # convert that situation to a new calculation or erase any files.
+            if any(potential_scientific_evidence(d) or any((d/name).exists() for name in
+                   ('OUTCOME.json','PREPARATION_RECEIPT.json','COLLECTED_OUTCOME.json'))
+                   for d in (worker,job,transfer)):
+                continue
+            outputs=prep['outputs']
+            if (not isinstance(outputs,list) or not outputs or any(not isinstance(n,str)
+                    or Path(n).is_absolute() or '..' in Path(n).parts or not n
+                    or (worker/n).exists() for n in outputs)):
+                continue
+            with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                yield dict(job_id=jid,method=method,state='UNKNOWN',attempt_id=attempt,
+                    request_sha256=sha,reason=interrupted_signal(receipt),session_ended=True,
+                    resource_released=True,session=session['session'],pbs_job=proof['pbs_job_id'])
+        except (OSError,ValueError,KeyError,TypeError,AttributeError):
+            continue
+
+
 def unsettled_coverage(coverage):
     """Only positive terminal inventory may subtract from UNKNOWN ownership."""
     from collections import Counter
@@ -606,6 +678,18 @@ def unsettled_coverage(coverage):
                 return True
             seen.add(key)
             terminal[key[0],row['state']]+=1
+        for row in coverage.get('technical_preparation_holds', []):
+            key=(row.get('method'),row.get('job_id'))
+            if (key in seen or not row.get('attempt_id') or not row.get('job_id')
+                    or row.get('state')!='UNKNOWN' or key[0] not in counts
+                    or not key[0].startswith('PREPARATION:')
+                    or row.get('session_ended') is not True or row.get('resource_released') is not True
+                    or not row.get('session') or not row.get('pbs_job')
+                    or row.get('reason') not in ('WORKER_ABNORMAL_SIGNAL_2','WORKER_ABNORMAL_SIGNAL_9','WORKER_ABNORMAL_SIGNAL_15')
+                    or re.fullmatch(r'[0-9a-f]{64}',str(row.get('request_sha256'))) is None):
+                return True
+            seen.add(key)
+            terminal[key[0],'UNKNOWN']+=1
         if any(value>counts[method].get(state,0) for (method,state),value in terminal.items()):
             return True
     return any(total.get(state,0)-terminal[method,state]>0 for method,total in counts.items()
