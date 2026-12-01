@@ -294,6 +294,8 @@ def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner)
     assert inherited and new.waves==[[dynamic]]
     rows={cid:dict(method='PR_DF',M=0,ready=False)}
     routes={'PR_DF':[]};expected={}
+    with pytest.raises(ValueError,match='evidence belongs to an aliased candidate'):
+        history.recover(plan,sources,rows,routes,expected,[],seed_aliases={cid:'wrong-owner'})
     if legacy_owner:
         # Only the already verified route for this very candidate may
         # authorize its historical owner. A different owner or input hash

@@ -63,7 +63,7 @@ class AdaptiveCases:
     This is candidate-generation state, not a separate execution/approval
     ledger. The normal preparation and Q3 stores own all actual attempts.
     """
-    def __init__(self, plan, seed, worker, path, fixed_sha, *, preserve_seed=False):
+    def __init__(self, plan, seed, worker, path, fixed_sha, *, preserve_seed=False, protected_seeds=None):
         self.plan, self.seed, self.worker = plan, list(seed), worker
         self.path, self.fixed_sha = Path(path), fixed_sha
         self.mapping = plan['adaptive_kappa_mapper']
@@ -77,12 +77,26 @@ class AdaptiveCases:
             raise ValueError('Each adaptive family must own all three κ seed points')
         self.waves = []
         self.cases, self.aliases, self.schedules, self.ids = [], {}, {}, set()
-        for case in self.seed:
-            self._add(case, preserve=preserve_seed)
-        if self.path.is_file():
-            record = json.loads(self.path.read_bytes())
-            if (record['fixed_plan_sha256'] != self.fixed_sha or record['seed_ids'] != self.seed_ids):
+        record = json.loads(self.path.read_bytes()) if self.path.is_file() else None
+        if record is not None:
+            if record['fixed_plan_sha256'] != self.fixed_sha or record['seed_ids'] != self.seed_ids:
                 raise ValueError('Adaptive case state belongs to another fixed partition')
+            protected_seeds = record.get('protected_seed_ids')
+        self.protected_seeds = None if protected_seeds is None else list(protected_seeds)
+        protected = set(self.protected_seeds or ())
+        by_id = {case['id']:case for case in self.seed}
+        if not protected <= by_id.keys() or len(protected) != len(self.protected_seeds or ()):
+            raise ValueError('Invalid protected seeds for fixed partition')
+        # An established wave owner takes priority, then a seed carrying
+        # evidence. Each protected seed retains its own exact packet and charges.
+        for cid in self.protected_seeds or ():
+            case = by_id[cid]
+            if case['method'] == 'PR_DF':
+                self.schedules.setdefault((family_key(case), physical_schedule(case)), cid)
+        for case in self.seed:
+            keep = preserve_seed if self.protected_seeds is None else case['id'] in protected
+            self._add(case, preserve=keep)
+        if record is not None:
             for wave in record['waves']:
                 for case in wave:
                     seed = self.families.get(family_key(case), [])
@@ -90,6 +104,13 @@ class AdaptiveCases:
                         raise ValueError('Saved adaptive case differs from its fixed family')
                     self._add(case)
                 self.waves.append(wave)
+
+    def save(self):
+        from .rpe_local0_search import write
+        state = dict(fixed_plan_sha256=self.fixed_sha, seed_ids=self.seed_ids, waves=self.waves)
+        if self.protected_seeds is not None:
+            state['protected_seed_ids'] = self.protected_seeds
+        write(self.path, state, compact=True)
 
     @property
     def seed_ids(self):
@@ -133,6 +154,5 @@ class AdaptiveCases:
             if any(c['id'] not in self.aliases for c in wave):
                 break
         if added:
-            from .rpe_local0_search import write
-            write(self.path, dict(fixed_plan_sha256=self.fixed_sha, seed_ids=self.seed_ids, waves=self.waves), compact=True)
+            self.save()
         return added

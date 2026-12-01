@@ -1016,6 +1016,24 @@ def select_named_pbs_reservations(distributed, slots, execution_hosts=None):
     return hosts
 
 
+def settled_package_inventory(row, plan):
+    from .rpe_q3_recovery import unsettled_coverage
+    counts = row.get('counts')
+    if row.get('unresolved') or not isinstance(counts,dict):
+        return False
+    if any(not isinstance(states,dict) for states in counts.values()):
+        return False
+    if any(state not in ('ACCEPTED','CANCELLED','QUEUED','UNKNOWN') or type(n) is not int or n < 0
+           for states in counts.values() for state,n in states.items()):
+        return False
+    holds = row.get('technical_q3_holds', [])
+    if not isinstance(holds,list) or any(not isinstance(r,dict) or not r.get('job_id') for r in holds):
+        return False
+    if holds and (not plan.get('round', {}).get('hchain') or any(r.get('state')!='UNKNOWN' for r in holds)):
+        return False
+    return not unsettled_coverage(dict(counts=counts, technical_q3_holds=holds, termination=True))
+
+
 def settled_file_assignment_inventory(launch, recovery, plan, allocations, namespace):
     """Validate the collected terminal inventory without claiming raw result adoption."""
     tokens = launch['sessions']
@@ -1056,9 +1074,7 @@ def settled_file_assignment_inventory(launch, recovery, plan, allocations, names
     if len(set(pilot_tokens)) != len(pilot_tokens):
         raise ValueError('PBS file-assignment physical session identities overlap')
     for row in packages.values():
-        if (row.get('unresolved') or not isinstance(row.get('counts'), dict)
-                or any(state not in ('ACCEPTED','CANCELLED','QUEUED') or type(n) is not int or n < 0
-                       for counts in row['counts'].values() for state,n in counts.items())):
+        if not settled_package_inventory(row, plan):
             raise ValueError('PBS file-assignment predecessor has no settled final package inventory')
     return rows
 
@@ -1133,8 +1149,7 @@ def managed_run_handoff(run, settings, prior_runs):
                 or recovery.get('unresolved') or not isinstance(recovery.get('counts'),dict)
                 or len(package_plan['packages']) != 1
                 or recovery.get('package') != package_plan['packages'][0]['id']
-                or any(counts.get(state,0) for counts in recovery['counts'].values()
-                       for state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER'))):
+                or not settled_package_inventory(recovery, package_plan)):
             raise ValueError('PBS file-assignment predecessor has no settled final package inventory')
         incomplete = set()
     else:

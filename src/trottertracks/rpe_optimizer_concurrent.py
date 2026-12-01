@@ -1364,6 +1364,9 @@ class DistributedExecutor(ConcurrentExecutor):
     Every host, including this controller's local slots, uses the same adapter
     worker. Assignment never expires merely because transport is unavailable.
     """
+    supports_pbs_method_holds = True
+    pbs_held_methods = frozenset()
+
     @property
     def capacity(self):
         # Method views copy __dict__, but share the controller state. Dynamic
@@ -1379,6 +1382,7 @@ class DistributedExecutor(ConcurrentExecutor):
         from .rpe_q3_store import JobStore
         from . import rpe_q3_coordinator as Q
         self.distributed = deepcopy(distributed)
+        self.pbs_held_methods = frozenset(distributed.get('pbs_held_methods', ()))
         self.local_pbs_horizon = json.loads(os.environ.get('RPE_PBS_LOCAL_HORIZON', 'null'))
         # H-chain Resume restores queue ownership before the runner has ranked its frozen graph.
         self.hchain_priority_pending = distributed.get('hchain_initialize_priority') is True
@@ -1572,6 +1576,12 @@ class DistributedExecutor(ConcurrentExecutor):
             active_rows,accepted_rows=self.store.resume_rows()
             with self.state.cv:
                 for row in active_rows:
+                    if row['method'] in self.pbs_held_methods:
+                        if (row['state'] != 'QUEUED' and not (row['state'] == 'UNKNOWN'
+                                and row['detail'].get('resource_released') is True
+                                and not row['detail'].get('collection_retry_pending'))):
+                            raise ValueError('PBS held method still has an outstanding owner: '+row['job_id'])
+                        continue
                     if row['state'] == 'UNKNOWN' and self._restore_pbs_unstarted(row):
                         row = self.store.row(row['job_id'])
                     existing = (max_width_signal_owner(self.store, row['request'])
@@ -3872,6 +3882,8 @@ class DistributedExecutor(ConcurrentExecutor):
             return
         for row in self.store.technical_q3_candidates():
             job_id, method, attempt = row['job_id'], row['method'], row['attempt_id']
+            if method in self.pbs_held_methods:
+                continue
             job = self.run_dir/'jobs'/method/job_id
             # Completion staging and publication use this same attempt lock.
             # Never recover an owner while a late result is being installed.
@@ -3953,6 +3965,8 @@ class DistributedExecutor(ConcurrentExecutor):
         if not self.state.approved:
             return challenges
         for row in self.store.prelaunch_rejections():
+            if row['method'] in self.pbs_held_methods:
+                continue
             if self._user_stop_requested() or self.state.failure or self.state.closed:
                 break
             job_id, request = row['job_id'], row['request']
@@ -4549,6 +4563,8 @@ class DistributedExecutor(ConcurrentExecutor):
             if hold.get('replay_exact') is not True:
                 continue
             method, job_id = hold['method'], hold['job_id']
+            if method in self.pbs_held_methods:
+                continue
             parent_job = Path(hold['parent_directory'])/'jobs'/method/job_id
             request = O.load_json(parent_job/'REQUEST.json')
             view = self.for_method(method)
@@ -5087,6 +5103,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 if not attempt or row is None or (host, attempt, item['request_sha256']) != (
                         row['host_id'], row['attempt_id'], row['request_sha256']):
                     reply = dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
+                    if (attempt and row and row['request_sha256'] == item['request_sha256']
+                            and row['attempt_id'] != attempt and hasattr(self.store, 'retired_attempt')):
+                        proof = self.store.retired_attempt(item['job_id'], host, attempt, item['request_sha256'])
+                        if proof:
+                            reply['retired_attempt'] = proof
                 elif row['state'] == 'ACCEPTED':
                     reply = dict(ok=True, disposition='STATE_ALREADY_ACCEPTED', completion_sha256=row['completion_sha256'])
                     if row.get('adopted_epoch') is not None:reply['publication_adopted']=True
@@ -5371,7 +5392,7 @@ class DistributedExecutor(ConcurrentExecutor):
         mark("load_queue")
         for task in queue:
             row = rows.get(task.job.name)
-            if row is None or row['state'] != 'QUEUED':
+            if row is None or row['state'] != 'QUEUED' or row['method'] in self.pbs_held_methods:
                 continue
             if not self._host_supports_stage(host, row['request']):
                 skipped = True
@@ -6393,7 +6414,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 return False
             work = Path(profile['work_dir'])
             return work.is_dir() and all(
-                json.loads(path.with_name('WORKER_STATE.json').read_text())['state'] == 'TRANSFERRED'
+                json.loads(path.with_name('WORKER_STATE.json').read_text())['state'] in ('TRANSFERRED','SUPERSEDED')
                 for path in work.glob('*/*/ASSIGNMENT.json'))
         except (OSError, ValueError, KeyError):
             return False

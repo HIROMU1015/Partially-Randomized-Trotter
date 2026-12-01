@@ -36,7 +36,7 @@ if hasattr(sys, 'set_int_max_str_digits'):
     sys.set_int_max_str_digits(0)
 
 
-STATES = {'ASSIGNED', 'STARTING', 'RUNNING', 'UNKNOWN', 'COMPLETED_PENDING_TRANSFER', 'TRANSFERRED'}
+STATES = {'ASSIGNED', 'STARTING', 'RUNNING', 'UNKNOWN', 'COMPLETED_PENDING_TRANSFER', 'TRANSFERRED', 'SUPERSEDED'}
 TERMINAL_RESOURCE_VERSION = 3
 
 
@@ -905,6 +905,8 @@ class Worker:
             if state == 'TRANSFERRED':
                 self._remember_terminal(attempt, assignment)
                 continue
+            if state == 'SUPERSEDED':
+                continue
             saved = read(attempt / 'WORKER_PROFILE.json')
             sample = dict(rss_bytes=0, cpu_seconds=0)
             for name in ('SUPERVISOR_STARTED.json', 'SUPERVISOR_LAUNCH.json'):
@@ -931,6 +933,20 @@ class Worker:
                        peak_rss_bytes=peak,current_rss_bytes=sample['rss_bytes'],
                        rss_high_water_sum_bytes=max(previous.get('rss_high_water_sum_bytes',0),sample.get('rss_high_water_sum_bytes',0)),
                        **cpu_observation)
+            job['attempt_id'] = assignment['attempt_id']
+            if resource == 'EXITED' and state == 'UNKNOWN' and not Preparation.is_preparation(assignment):
+                detail = persisted['detail']
+                technical = detail.get('technical_q3_exit') or {}
+                stopped = detail.get('pbs_attempt_exit') or {}
+                # Memory failures, SIGKILL and unexplained exits do not establish
+                # that the configured mixed-trial reservation remains suitable.
+                for proof in (technical, stopped):
+                    if (proof.get('session_ended') is True and detail.get('resource_released') is True
+                            and all(proof.get(k) == assignment[k] for k in PBSAttempt.IDENTITY)
+                            and (proof.get('operator_stop') is True or proof.get('reason') in (
+                                'PBS_PHYSICAL_ALLOCATION_ENDED','PBS_KEEPER_SESSION_ENDED',
+                                'TECHNICAL_ERRNO_5','TECHNICAL_ERRNO_28','TECHNICAL_ERRNO_122'))):
+                        job['external_trial_interruption'] = True
             if resource in ('COMPLETED_PENDING_TRANSFER','TRANSFERRED'):
                 job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak)
             if (state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN') and resource!='EXITED'
@@ -1274,6 +1290,23 @@ class Worker:
                 self.reported.pop(attempt,None)
         getattr(self, '_native_proofs', {}).pop(assignment['job_id'], None)
 
+    def _outside_attempt(self, attempt, assignment, state, response, *, owner_checked):
+        if (response or {}).get('disposition') != 'STATE_OUTSIDE_CURRENT_RUN':
+            return False
+        proof = response.get('retired_attempt') or {}
+        if (state == 'COMPLETED_PENDING_TRANSFER' and response.get('ok') is True
+                and proof.get('event') in ('Q3_TECHNICAL_REQUEUED','REDISPATCH_AFTER_DRY_CHECK','PBS_READY_BUFFER_REQUEUED')
+                and proof.get('host_id') == self.host_id
+                and all(proof.get(k) == assignment[k] for k in PBSAttempt.IDENTITY)):
+            previous = read(attempt/'WORKER_STATE.json')
+            if previous['state'] == 'COMPLETED_PENDING_TRANSFER':
+                save_state(attempt, 'SUPERSEDED', **dict(previous['detail'], retired_attempt=proof))
+            self.outside_current_run.pop(attempt, None)
+        else:
+            self.outside_current_run[attempt] = (0 if state == 'COMPLETED_PENDING_TRANSFER' and not owner_checked
+                                                 else time.monotonic()+30)
+        return True
+
     def _service_attempt(self, attempt, assignment, *, transfer=True):
         outside=getattr(self,'outside_current_run',None)
         if outside is None:
@@ -1289,12 +1322,18 @@ class Worker:
                 response=self._post('/v1/attempt',{key:assignment[key] for key in ('job_id','attempt_id','request_sha256')})
             except (KeyError,OSError,ValueError,urllib.error.URLError):return
             response=response or {}
+            if response.get('disposition') == 'STATE_OUTSIDE_CURRENT_RUN':
+                self._outside_attempt(attempt, assignment, self._reconcile(attempt, assignment)['state'],
+                                      response, owner_checked=True)
+                return
             if not (response.get('ok') is True and (response.get('state') in ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER') or
                     response.get('disposition')=='STATE_ALREADY_ACCEPTED')):return
             # An unlaunched assignment still requires an exact redispatch.
             if self._reconcile(attempt,assignment)['state']=='ASSIGNED':return
             outside.pop(attempt,None);self.reported.pop(attempt,None)
         state = self._reconcile(attempt, assignment)
+        if state['state'] == 'SUPERSEDED':
+            return
         if state['state'] == 'ASSIGNED':
             self._launch(attempt); state = read(attempt / 'WORKER_STATE.json')
         payload = dict(job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
@@ -1310,8 +1349,7 @@ class Worker:
                 response=self._post('/v1/state', payload)
                 self.reported[attempt] = state
                 already_accepted = (response or {}).get('disposition')=='STATE_ALREADY_ACCEPTED'
-                if (response or {}).get('disposition')=='STATE_OUTSIDE_CURRENT_RUN':
-                    outside[attempt]=time.monotonic()+30
+                if self._outside_attempt(attempt, assignment, state['state'], response, owner_checked=False):
                     return
             except (OSError, ValueError, urllib.error.URLError) as error:
                 state_report_failed = True
@@ -1323,8 +1361,7 @@ class Worker:
                         response=self._post('/v1/attempt',owner)
                     except (KeyError,OSError,ValueError,urllib.error.URLError):
                         response={}
-                    if (response or {}).get('disposition')=='STATE_OUTSIDE_CURRENT_RUN':
-                        outside[attempt]=time.monotonic()+30
+                    if self._outside_attempt(attempt, assignment, state['state'], response, owner_checked=True):
                         return
                 event(self.profile, 'STATE_OFFLINE', job_id=assignment['job_id'], reason=str(error))
         if transfer and state['state'] == 'COMPLETED_PENDING_TRANSFER':
@@ -1347,8 +1384,7 @@ class Worker:
                 if (deadline or already_accepted or local and state_report_failed) and not Preparation.is_preparation(assignment):
                     try:observed=self._post('/v1/attempt',owner) or {}
                     except (OSError,ValueError,urllib.error.URLError):observed={}
-                    if observed.get('disposition')=='STATE_OUTSIDE_CURRENT_RUN':
-                        outside[attempt]=time.monotonic()+30
+                    if self._outside_attempt(attempt, assignment, state['state'], observed, owner_checked=True):
                         return
                     if (observed.get('ok') is True and observed.get('publication_adopted') is True
                             and observed.get('disposition')=='STATE_ALREADY_ACCEPTED'):
@@ -1460,6 +1496,9 @@ class Worker:
                         or attempt in self._native_retired or attempt in self._terminal_resources):
                     continue
                 state = read(attempt/'WORKER_STATE.json')
+                if state['state'] == 'SUPERSEDED':
+                    self._native_retired.add(attempt)
+                    continue
                 if state['state'] == 'TRANSFERRED':
                     self._native_retired.add(attempt)
                     self._remember_terminal(attempt, assignment)
@@ -1511,7 +1550,7 @@ class Worker:
             if attempt in self._terminal_resources:
                 continue
             state = read(attempt/'WORKER_STATE.json')
-            if state['state'] not in ('TRANSFERRED','UNKNOWN'):
+            if state['state'] not in ('TRANSFERRED','SUPERSEDED','UNKNOWN'):
                 return True
             if state['state']=='UNKNOWN':
                 assignment=self.records[attempt]

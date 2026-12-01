@@ -227,6 +227,28 @@ class WorkerTests(unittest.TestCase):
                 assert worker._cached_prefixes()==['artificial-prefix']
                 assert not worker.pending()
 
+    def test_only_an_owned_released_external_exit_qualifies_for_a_new_mixed_trial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile, item = fixture(directory)
+            profile['slot_policy'] = dict(mode='auto', initial_slots=1)
+            worker = W.Worker(profile,'http://127.0.0.1:1')
+            self.addCleanup(worker.close)
+            worker.resource_snapshot = lambda:{}
+            attempt = worker.work/item['job_id']/item['attempt_id']
+            attempt.mkdir(parents=True)
+            worker.records[attempt] = item
+            W.atomic(attempt/'WORKER_PROFILE.json', profile)
+            proof = dict({k:item[k] for k in W.PBSAttempt.IDENTITY}, session_ended=True,
+                         operator_stop=False, reason='PBS_KEEPER_SESSION_ENDED')
+            for change, allowed in (({}, True), ({'reason':'TECHNICAL_MEMORY_ERROR'}, False),
+                                    ({'attempt_id':'earlier'}, False), ({'session_ended':False}, False)):
+                W.save_state(attempt,'UNKNOWN',resource_released=True,technical_q3_exit=dict(proof,**change))
+                with patch.object(W.Resources,'decide_slots', return_value=({},dict(capacity=1,mode='TEST'))) as decide:
+                    worker._resource_offer()
+                job, = decide.call_args.args[3]
+                self.assertEqual(job['state'],'EXITED')
+                self.assertEqual(job.get('external_trial_interruption',False),allowed)
+
     def test_missing_preparation_bundle_keeps_independent_q3_readiness(self):
         worker = object.__new__(W.Worker)
         failed = {'job_id': 'prep-missing'}

@@ -220,6 +220,8 @@ def make_executor(root, run, routes, expected, problem, spec):
         extra = {}
         if executor_class is C.DistributedExecutor:
             distributed = options['distributed']
+            if distributed.get('pbs_held_methods') and not getattr(executor_class, 'supports_pbs_method_holds', False):
+                raise ValueError('Selected PBS controller cannot preserve per-method holds')
             if spec.get('search_overrides', {}).get('controller_parallel') is True:
                 distributed = dict(distributed, controller_parallel=True)
             extra['distributed'] = distributed
@@ -355,7 +357,8 @@ def round_mode(a, problem, extra, *, prepared_context=None, executor_setup=None,
         else:
             from run_rpe_hchain_round import run_round
         return run_round(ROOT, run, problem, spec, extra, make_executor=make_executor,
-                         plan_only=getattr(a,'plan_only',False))
+                         plan_only=getattr(a,'plan_only',False),
+                         **({'pbs_held_methods': a.pbs_held_method} if getattr(a,'pbs_held_method',None) else {}))
     if getattr(a,'plan_only',False):
         spec=dict(spec,science_approved=False,max_new_q3_per_method={m:0 for m in spec['methods']})
         if spec.get('pf_completion'):spec['pf_completion']=dict(spec['pf_completion'],mode='plan')
@@ -807,6 +810,7 @@ def main():
     p.add_argument('--round', type=Path, help='approved search round JSON (methods, new-Q3 budget, optional routes override)')
     p.add_argument('--run-dir', type=Path, help='round directory (jobs, results); re-run the same command to resume')
     p.add_argument('--dry-check-routes', action='store_true')
+    p.add_argument('--pbs-held-method', action='append', help='Preserve this method and its Q3 owners on PBS block Resume')
     p.add_argument('--plan-only', action='store_true', help='Report the applied round without starting tasks')
     p.add_argument('--ingest', type=Path, help='JSON list of Q3 results {configuration_id,N_X,N_Y,status,MSE_lower,MSE_upper,source}')
     p.add_argument('--resume-from', type=Path, action='append', help='previous ROUND_RESULT.json/RESULT.json (resume_records) to reuse')

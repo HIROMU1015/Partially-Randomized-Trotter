@@ -690,6 +690,11 @@ def ended_inventory(plan_path, sessions):
     coverage_path = root/'independent-search'/'COVERAGE.json'
     coverage = read(coverage_path).get('parts', {}) if coverage_path.is_file() else {}
     packages = {}
+    # A zipapp has no sibling source tree. The package's fixed runtime on
+    # this compute node supplies the same history reader used by the child.
+    if plan.get('round', {}).get('hchain'):
+        code = ROOT if (ROOT/'scripts/rpe_hchain_pbs_history.py').is_file() else Path(plan['settings']['code_root'])
+        sys.path[:0] = [str(code/'src'), str(code/'scripts')]
     unsettled = {'ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER'}
     for unit in plan['packages']:
         package = unit['id']
@@ -718,6 +723,16 @@ def ended_inventory(plan_path, sessions):
                                 "WHERE state IN ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER')"):
                             record['unresolved'].append(dict(job_id=jid, method=method, state=state,
                                 attempt_id=attempt, request_sha256=request_sha))
+                        if (plan.get('round', {}).get('hchain') and (part/'ROUND.json').is_file()
+                                and any(r['state']=='UNKNOWN' and not r['method'].startswith('PREPARATION:')
+                                        for r in record['unresolved'])):
+                            from trottertracks.rpe_q3_recovery import coverage_holds, retry_reason
+                            holds = [r for r in coverage_holds(part, db)
+                                     if r['state']=='UNKNOWN' and retry_reason(r['reason'])]
+                            keys = {(r['job_id'], r['attempt_id'], r['request_sha256']) for r in holds}
+                            record['technical_q3_holds'] = holds
+                            record['unresolved'] = [r for r in record['unresolved']
+                                if (r['job_id'], r['attempt_id'], r['request_sha256']) not in keys]
                         has_events = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
                         charged_retries = has_events and db.execute(
                             "SELECT 1 FROM events WHERE event='Q3_TECHNICAL_REQUEUED' "
@@ -725,13 +740,12 @@ def ended_inventory(plan_path, sessions):
                     if plan.get('round',{}).get('hchain') and not record['unresolved']:
                         # Expose compact accounting, not a raw import or a
                         # scientific recalculation. The child checks it again.
-                        sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
                         from rpe_hchain_pbs_history import charge_inventory
                         accepted_q3 = any(not method.startswith('PREPARATION:') and counts.get('ACCEPTED',0)
                                           for method,counts in record['counts'].items())
                         if charged_retries and not (part/'ROUND.json').is_file():
                             raise ValueError('Charged Q3 retries are missing their fixed ROUND: '+package)
-                        if (accepted_q3 or charged_retries) and (part/'ROUND.json').is_file():
+                        if (accepted_q3 or charged_retries or record.get('technical_q3_holds')) and (part/'ROUND.json').is_file():
                             record['q3_charges'] = charge_inventory(part)
                         elif not accepted_q3:
                             record['q3_charges'] = {}

@@ -116,6 +116,7 @@ class JobStore:
                     compressed BLOB NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS q3_technical_redispatch ON events(job_id) WHERE event='Q3_TECHNICAL_REQUEUED';
+                CREATE INDEX IF NOT EXISTS pbs_buffer_redispatch ON events(job_id) WHERE event='PBS_READY_BUFFER_REQUEUED';
                 CREATE INDEX IF NOT EXISTS prelaunch_redispatch
                     ON events(job_id) WHERE event='REDISPATCH_AFTER_DRY_CHECK';
                 CREATE TABLE IF NOT EXISTS preparation_readiness (
@@ -214,6 +215,20 @@ class JobStore:
 
     def attempt_owner(self, job_id):
         return self.attempt_owners([job_id]).get(job_id)
+
+    def retired_attempt(self, job, host, attempt, request_sha):
+        """Only an explicit redispatch transaction retires an old owner."""
+        with self._connection() as db:
+            row = db.execute("""SELECT event FROM events WHERE job_id=?
+                AND (event='Q3_TECHNICAL_REQUEUED' OR event='REDISPATCH_AFTER_DRY_CHECK' OR event='PBS_READY_BUFFER_REQUEUED')
+                AND coalesce(json_extract(detail,'$.original.host_id'),json_extract(detail,'$.host_id'))=?
+                AND coalesce(json_extract(detail,'$.original.attempt_id'),json_extract(detail,'$.attempt_id'))=?
+                AND coalesce(json_extract(detail,'$.original.request_sha256'),json_extract(detail,'$.request_sha256'),
+                             json_extract(detail,'$.detail.pbs_admission_exit.request_sha256'))=? LIMIT 1""",
+                (job, host, attempt, request_sha)).fetchone()
+        if row:
+            return dict(job_id=job, host_id=host, attempt_id=attempt,
+                        request_sha256=request_sha, event=row[0])
 
     def capacity_history(self, host, epoch, totals):
         with self._connection() as database:

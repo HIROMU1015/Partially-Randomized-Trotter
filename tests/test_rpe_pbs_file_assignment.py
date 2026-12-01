@@ -817,6 +817,14 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
     put(job/'REQUEST.json', request)
     store.update('local', 'job', row['attempt_id'], 'RUNNING')
     store.update('local', 'job', row['attempt_id'], 'UNKNOWN', dict(resource_released=True, technical_q3_exit=proof(row)))
+    held_inventory = assignment.ended_inventory(plan_path, prepared_run['sessions'])
+    held = held_inventory['packages'][part.name]
+    assert held_inventory['status'] == 'PASS' and held['counts']['PR_DF']['UNKNOWN'] == 1
+    assert held['technical_q3_holds'][0]['attempt_id'] == row['attempt_id']
+    assert held['q3_charges'] == {cid:1} and not held['unresolved']
+    assert rpe_pbs.settled_package_inventory(held, plan)
+    assert not rpe_pbs.settled_package_inventory(dict(held, technical_q3_holds=[]), plan)
+    assert not rpe_pbs.settled_package_inventory(dict(held, technical_q3_holds=held['technical_q3_holds']*2), plan)
     age(store)
     assert store.requeue_technical_q3('job', row['attempt_id'], cap, job)
     inventory = assignment.ended_inventory(plan_path, prepared_run['sessions'])
@@ -1028,3 +1036,40 @@ def test_transient_inbox_failure_retries_but_invalid_packet_is_held(tmp_path,mon
     now[0] += 30
     assignment.process_inbox(generation,retries)
     assert packet not in retries and assignment.read(packet/'HOLD.json')['reason']=='invalid fixed source'
+
+
+def test_handoff_resumes_sibling_and_preserves_held_owner(tmp_path, monkeypatch):
+    from trottertracks.rpe_q3_store import JobStore
+    run, output, _ = prepare(tmp_path,monkeypatch)
+    plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _, _, packets = assignment.selected_packets(output)
+    _, _, _, spec, root = packets[0]
+    unit = plan['packages'][0]
+    sibling = next(p for p in plan['parts'] if p['id']==unit['members'][-1])
+    sibling['method'] = 'FULL_PF'
+    plan['round']['methods'].append('FULL_PF')
+    plan['round']['max_new_q3_per_method']['FULL_PF'] = 3
+    unit['methods'].append('FULL_PF')
+    directory = root/'allocations'/spec['token']
+    directory.mkdir(parents=True)
+    calls = []
+    search = OfflineSearch(plan,spec['profile'],directory,dict(cpu_count=4,maximum_slots=4,memory_bytes=8*1024**3),
+                           popen=lambda command,**kw:calls.append(command) or SimpleNamespace())
+    search.validated_entry = ROOT/'scripts/run_rpe_method_optimizer.py'
+    part = search.parts_dir/unit['id']
+    put(part/'ROUND_RESULT.json',dict(methods=dict(PR_DF=dict(stop_reason='UNKNOWN_RESULT'),
+                                                  FULL_PF=dict(stop_reason='USER_REQUESTED_STOP'))))
+    marker = part/'STOP_REQUESTED.json'
+    put(marker,dict(reason='PBS_BLOCK_HANDOFF'))
+    store = JobStore(part/'distributed/QUEUE.sqlite3')
+    assert store.reserve('PR_DF','job',dict(artificial=True),3,True)
+    old, = store.claim('local',1)
+    assert not search._start_part(part,unit,4)
+    assert not calls and marker.exists()
+    store.update('local','job',old['attempt_id'],'UNKNOWN',dict(resource_released=True, automatic_retry=False))
+    put(marker,dict(reason='USER_REQUESTED_STOP'))
+    assert not search._start_part(part,unit,4) and not calls
+    put(marker,dict(reason='PBS_BLOCK_HANDOFF'))
+    assert search._start_part(part,unit,4)
+    assert calls[0][-2:] == ['--pbs-held-method','PR_DF']
+    assert store.row('job')['state']=='UNKNOWN' and store.row('job')['attempt_id']==old['attempt_id']

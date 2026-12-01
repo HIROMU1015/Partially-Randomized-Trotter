@@ -1230,10 +1230,20 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
         if pack_classes and policy.get('q3_trial_memory_bytes'):
             fallback = {k for k in state.get('cold_q3_trial_fallback', ())
                         if not measured_peaks.get(k, {}).get('peak_rss_bytes')}
-            previous_cold = state.pop('cold_q3_trial_active', None)
+            previous_cold = state.get('cold_q3_trial_active')
+            previous_attempt = state.get('cold_q3_trial_attempt')
             if (previous_cold and previous_cold not in occupied_classes
                     and not measured_peaks.get(previous_cold, {}).get('peak_rss_bytes')):
-                fallback.add(previous_cold)
+                interrupted = previous_attempt and any(
+                    job.get('attempt_id') == previous_attempt and job.get('resource_class') == previous_cold
+                    and job['state'] == 'EXITED' and job.get('external_trial_interruption') is True
+                    and math.ceil(job.get('peak_rss_bytes', 0)*1.5) <= policy['q3_trial_memory_bytes']
+                    for job in jobs)
+                if not interrupted:
+                    fallback.add(previous_cold)
+            if previous_cold not in occupied_classes or measured_peaks.get(previous_cold, {}).get('peak_rss_bytes'):
+                state.pop('cold_q3_trial_active', None)
+                state.pop('cold_q3_trial_attempt', None)
             state['cold_q3_trial_fallback'] = sorted(fallback)
             provisional = _cold_q3_trial(measured_peaks, peaks,
                 feedback.get('ready_task_class_order', ()), jobs, resources,
@@ -1241,7 +1251,10 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             peaks.update(provisional)
             q3_trials.update(provisional)
             if active_trial := q3_trials & occupied_classes:
-                state['cold_q3_trial_active'] = next(iter(active_trial))
+                kind = next(iter(active_trial))
+                state['cold_q3_trial_active'] = kind
+                state['cold_q3_trial_attempt'] = next(job.get('attempt_id') for job in jobs
+                    if job['state'] in OCCUPIED and job.get('resource_class') == kind)
         if pack_classes and policy.get('mixed_cold_preparation_trials') is True and not q3_trials:
             # The existing per-task estimate provides the floor, even when
             # a preceding signal/compile stage had a smaller observed RSS.
@@ -1289,13 +1302,18 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             if type(drain_after) not in (int,float) or not math.isfinite(drain_after) or drain_after<0:
                 raise ValueError('Invalid cold class drain interval')
             drain_due=bool(cold_head and cold_wait and now-cold_wait['since']>=drain_after)
+            # A failed trial still measures alone. During its existing fairness
+            # interval use the idle node for known work, then drain for the Q3.
+            measured_first = (cold_head in state.get('cold_q3_trial_fallback', ())
+                              and feedback.get('mixed_task_class_quotas') is True
+                              and any(measured_peaks.get(k, {}).get('peak_rss_bytes') for k in set(waiting)))
             if (previous_trial is not None and previous_trial in occupied_classes
                     and not measured_peaks.get(previous_trial, {}).get('peak_rss_bytes')
                     and previous_trial not in q3_trials):
                 isolated = previous_trial
             elif cold_running:
                 isolated = min(cold_running)
-            elif cold_head and not ((preparation_trials | q3_trials) & occupied_classes) and (not pack_classes or not occupied or drain_due):
+            elif cold_head and not ((preparation_trials | q3_trials) & occupied_classes) and (not pack_classes or drain_due or (not occupied and not measured_first)):
                 # Give the highest-priority cold request a turn after current
                 # work drains. Do not use a measured offer to start it.
                 isolated = waiting[0]

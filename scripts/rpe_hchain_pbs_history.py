@@ -16,7 +16,6 @@ from rpe_hchain_q3 import METHOD_LABELS, declared_provider_contract, request_inp
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
 from trottertracks.rpe_hchain_mapper import family_key
-from trottertracks.rpe_local0_search import write
 from trottertracks.rpe_q3_coordinator import verified_staged_result, _same_artifact
 from trottertracks.rpe_q3_store import digest
 
@@ -57,10 +56,55 @@ def predecessors(settings, plan, worker):
         yield ref, part, seeds, adaptive
 
 
-def restore_adaptive(plan, seeds, worker, path, settings, sources):
+def protected_seed_ids(settings, plan, seeds, sources, extra, options):
+    """Keep all candidate-bound evidence and charges under their original IDs."""
+    import rpe_hchain_legacy as legacy
+    _, history = legacy.checked(settings, plan)
+    ids = {c['id'] for c in seeds}
+    protected = set(history['cases'])
+    protected.update(r['configuration_id'] for r in (*history['records'], *history['holds'], *extra))
+    for key in ('prior_q3_holds','partition_prior_q3_holds'):
+        protected.update(row['configuration_id'] for row in options.get(key, ()))
+    if options.get('prior_run_dirs'):
+        protected.update(ids)  # No ended-package candidate inventory for non-PBS sources.
+    summary_sources = settings['legacy'].get('predecessor_run_dirs', ()) if legacy.summary_continuation(settings) else ()
+    for location in summary_sources:
+        parent = Path(location)
+        for coverage in read(parent/'PBS_PARTITION_STATUS.json')['coverage'].values():
+            protected.update(r['configuration_id'] for r in coverage.get('technical_q3_holds', ()))
+        for marker in (parent/'distributed/pbs/offline-history/jobs').glob('*/*/IMPORTED.json'):
+            try:
+                protected.add(read(marker.with_name('REQUEST.json'))['configuration_id'])
+            except (OSError,ValueError,KeyError,TypeError):
+                # The summary importer handles incomplete imports separately.
+                # Without a candidate ID, retain every seed under its old owner.
+                protected.update(ids)
+                break
+    owners = []
+    for ref, part, _, old in sources:
+        if old is not None:
+            for wave in old.waves:
+                for case in wave:
+                    owner = old.aliases.get(case['id'])
+                    if owner in ids:
+                        owners.append(owner)
+        if 'q3_charges' in ref:
+            # Includes zero-charge technical holds. recover() rechecks the
+            # complete inventory against the ended queue before execution.
+            protected.update(ref['q3_charges'])
+            continue
+        queue = part/'distributed/QUEUE.sqlite3'
+        if queue.is_file():
+            with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+                protected.update(cid for cid, in db.execute(
+                    "SELECT DISTINCT json_extract(request,'$.configuration_id') FROM jobs WHERE method='PR_DF'"))
+    return list(dict.fromkeys([*owners, *(c['id'] for c in seeds if c['id'] in protected)]))
+
+
+def restore_adaptive(plan, seeds, worker, path, settings, sources, *, protected_seeds=None):
     """Repartition only entire families. Retain physical alias representatives."""
     result = AdaptiveCases(plan, seeds, worker, path, settings['plan']['sha256'],
-                           preserve_seed=bool(settings.get('legacy')))
+                           preserve_seed=bool(settings.get('legacy')), protected_seeds=protected_seeds)
     families = set(result.families)
     changed = False
     inherited_ids = set()
@@ -88,7 +132,7 @@ def restore_adaptive(plan, seeds, worker, path, settings, sources):
                 result.waves.append(missing)
                 changed = True
     if changed:
-        write(path, dict(fixed_plan_sha256=result.fixed_sha, seed_ids=result.seed_ids, waves=result.waves), compact=True)
+        result.save()
     return result, all(c['id'] in inherited_ids for wave in result.waves for c in wave)
 
 
@@ -175,7 +219,7 @@ def raw_history(part, seeds, adaptive):
             yield seed_id, exact, record, None, 1+charge
 
 
-def recover(plan, sources, rows, routes, expected, existing):
+def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=()):
     """Import exact accepted vectors and preserve previous charged attempts."""
     installed = {cid: rule for rules in routes.values() for rule in rules for cid in rule['configuration_ids']}
     def key(r): return r['configuration_id'], tuple(r['N_X']), tuple(r['N_Y'])
@@ -186,6 +230,8 @@ def recover(plan, sources, rows, routes, expected, existing):
         for seed_id, request, record, hold, charge in raw_history(part,seeds,adaptive):
             charges[seed_id] += charge
             cid, method = request['configuration_id'], request['method']
+            if cid in seed_aliases:
+                raise ValueError('Previous PBS Q3 evidence belongs to an aliased candidate: '+cid)
             if cid not in rows:
                 continue
             spent[method] += charge

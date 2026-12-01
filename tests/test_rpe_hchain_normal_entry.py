@@ -165,8 +165,8 @@ def test_normal_start_resume_pin_the_same_two_worker_round(tmp_path, monkeypatch
     assert len(list((run / "stop-history").glob("*.json"))) == 1
 
 
-@pytest.mark.parametrize('screened',[False,True])
-def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path, monkeypatch,screened):
+@pytest.mark.parametrize(('screened','held'),[(False,False),(True,False),(True,True)])
+def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path, monkeypatch,screened,held):
     import rpe_hchain_preparation_reuse as reuse
     predecessor = {'session_directory':'/prior/allocations/token','pbs_job':'12.pbs','package':'part'}
     monkeypatch.setenv('RPE_HCHAIN_RESOURCE_ALLOCATION','/next/allocations/token')
@@ -236,6 +236,8 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
         return {"status": "PREPARATION_COMPLETE"}
 
     def optimize(root, problem, *, context, **kwargs):
+        if held:
+            assert kwargs['methods'] == ['FULL_PF']
         ready = tuple(row["configuration_id"] for row in context["candidates"] if row["ready"])
         calls.append(ready)
         if screened:
@@ -266,7 +268,20 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
             evaluator.finish()
 
     monkeypatch.setattr(hchain, "publish_preparation", receive)
-    hchain.run_round(ROOT, run, problem, spec, [], make_executor=lambda *args: (executor, optimize))
+    saved = dict(stop_reason='UNKNOWN_RESULT', resume_records=[dict(configuration_id='held')])
+    if held:
+        spec['hchain'].update(case_ids=list(HOSTS),compact_intermediate_reports=True)
+        spec['methods'] = [*spec['methods'], 'PR_DF']
+        spec['max_new_q3_per_method']['PR_DF'] = 3
+        central.write(run/'ROUND_RESULT.json', dict(methods={'PR_DF':saved}))
+    def factory(*args):
+        if held:
+            assert args[-1]['executor']['distributed']['pbs_held_methods'] == ['PR_DF']
+        return executor,optimize
+    hchain.run_round(ROOT, run, problem, spec, [], make_executor=factory,pbs_held_methods=['PR_DF'] if held else [])
+    if held:
+        assert central.load(run/'ROUND_RESULT.json')['methods']['PR_DF'] == saved
+        assert not (run/'SEARCH_TERMINATION.json').exists()
     discover.assert_called_once_with({'pbs':{'allocation_dir':'/next/allocations/token'}})
     assert seed.call_args.args[1]['pbs_preparation_predecessors'] == [predecessor]
     assert 'pbs_preparation_predecessors' not in spec['hchain']

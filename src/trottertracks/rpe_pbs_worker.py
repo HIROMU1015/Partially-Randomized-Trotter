@@ -320,7 +320,7 @@ class AllocationWorker(Worker):
                 if attempt in self.collection_inflight:
                     continue
                 state = read(attempt/'WORKER_STATE.json')
-                if state['state'] == 'TRANSFERRED':
+                if state['state'] in ('TRANSFERRED','SUPERSEDED'):
                     continue
                 if (state['state'] == 'RUNNING' and self.reported.get(attempt) == state and
                         not (attempt/'PROCESS_RETURN.json').exists()):

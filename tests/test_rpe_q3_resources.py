@@ -829,6 +829,7 @@ def test_configured_cold_q3_reservation_keeps_measured_preparations_running():
     assert q3 not in state['task_resource_peaks']
     active=[dict(state='RUNNING',resource_class=q3,dp_workers=8,peak_rss_bytes=20_000_000,current_rss_bytes=20_000_000)]
     f['ready_task_class_order']=[prep]*80+[q3]*2
+    active[0]['attempt_id'] = 'original'
     state,offer=R.decide_slots(p,state,actual,active,f,now=2)
     assert offer['admitted_task_class_slots']=={prep:60}
     assert q3 not in state['task_resource_peaks']
@@ -842,7 +843,20 @@ def test_configured_cold_q3_reservation_keeps_measured_preparations_running():
     # A trial ending without a valid sample retains the original isolated
     # path rather than repeatedly co-running an unmeasured class.
     f['ready_task_class_order']=[q3]+[prep]*80
-    state,isolated=R.decide_slots(p,state,actual,[],f,now=4)
+    ended = dict(active[0], state='EXITED', external_trial_interruption=True)
+    for changes, mixed in (({}, True), ({'attempt_id':'older'}, False),
+                           ({'peak_rss_bytes':80_000_000}, False), ({'external_trial_interruption':False}, False)):
+        resumed,offer = R.decide_slots(p,state,actual,[dict(ended,**changes)],f,now=4)
+        assert (offer.get('cold_q3_trial_classes') == [q3]) == mixed
+        assert (q3 in resumed.get('cold_q3_trial_fallback', ())) != mixed
+        if mixed:
+            assert offer['admitted_task_class_slots'] == {q3:1, prep:60}
+            assert not resumed['task_resource_peaks'].get(q3, {}).get('peak_rss_bytes')
+    state,measured=R.decide_slots(p,state,actual,[],f,now=4)
+    assert measured['admitted_task_class_slots'] == {prep:80}
+    assert q3 in state['cold_q3_trial_fallback']
+    # The priority Q3 cannot starve behind a continuing stream of measured work.
+    state,isolated=R.decide_slots(p,state,actual,[],f,now=34)
     assert isolated['isolated_resource_class']==q3 and isolated['slots']==1
 
 

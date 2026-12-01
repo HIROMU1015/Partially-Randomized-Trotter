@@ -438,3 +438,39 @@ def test_retry_plan_skips_cooldown_and_rechecks_owner_before_commit(tmp_path, mo
     store.update('host', 'job', attempt, 'UNKNOWN', {'reason':'USER_REQUESTED_STOP'})
     assert not store.commit_technical_q3_retry(plan, 3, job)
     assert (job/'LAUNCH.json').is_file() and store.technical_retry_charges('FULL_PF') == 0
+
+
+def test_replaced_completed_attempt_drains_with_result_retained(tmp_path):
+    from types import SimpleNamespace
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    from trottertracks.rpe_q3_worker import Worker, read, save_state
+
+    store, row, directory = assignment(tmp_path)
+    controller = DistributedExecutor.__new__(DistributedExecutor)
+    controller.store, controller.state = store, SimpleNamespace()
+    store.update('host','job',row['attempt_id'],'UNKNOWN',
+                 dict(resource_released=True, technical_q3_exit=proof(row)))
+    age(store)
+    assert store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    replacement, = store.claim('other', 1)
+    old = {k:row[k] for k in ('job_id','attempt_id','request_sha256')}
+    for change in (dict(host_id='other'), dict(attempt_id='foreign'), dict(request_sha256='changed')):
+        response = controller.rpc('/v1/attempt', {**old, 'host_id':'host', **change})
+        assert response == dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
+    worker = Worker.__new__(Worker)
+    worker.work, worker.host_id = tmp_path/'worker', 'host'
+    worker.processes, worker.reported, worker._terminal_resources = {}, {}, {}
+    attempt = worker.work/'job'/row['attempt_id']
+    write(attempt/'ASSIGNMENT.json', old)
+    write(attempt/'OUTCOME.json', {'fixture':'retained'})
+    save_state(attempt, 'COMPLETED_PENDING_TRANSFER')
+    worker.records, worker.outside_current_run = {attempt:old}, {attempt:0}
+    worker.transport = controller.rpc
+    profile = tmp_path/'profile.json'
+    write(profile, dict(host_id='host',work_dir=str(worker.work)))
+    assert worker.pending() and not controller._local_attempts_settled(profile)
+    worker._service_attempt(attempt, old)
+    assert not worker.pending() and controller._local_attempts_settled(profile)
+    assert read(attempt/'WORKER_STATE.json')['state'] == 'SUPERSEDED'
+    assert read(attempt/'OUTCOME.json') == {'fixture':'retained'}
+    assert store.row('job')['attempt_id'] == replacement['attempt_id']

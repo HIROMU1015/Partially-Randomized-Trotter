@@ -733,7 +733,7 @@ class HChainReadySource:
         return pending, take
 
 
-def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None):
+def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None, pbs_held_methods=()):
     settings = spec["hchain"]
     plan, cases = selected_plan(settings, problem, spec["methods"])
     rows = {case["id"]: candidate(plan, case) for case in cases}
@@ -765,6 +765,17 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             if complete and not (run / "STOP_REQUESTED.json").exists():
                 finish_parent_partition(run, executor.pbs_manager, partition)
             return
+    held_results = {}
+    if pbs_held_methods:
+        if partition is not None or 'case_ids' not in settings:
+            raise ValueError('Method holds require an independent PBS package')
+        previous = json.loads((run/'ROUND_RESULT.json').read_bytes(), parse_int=optimizer._outcome_int)['methods']
+        for method in pbs_held_methods:
+            if (method not in spec['methods'] or previous[method]['stop_reason'] not in
+                    ('UNKNOWN_RESULT','STALE_JOB_NEEDS_REVIEW','NO_ROUTE_ADAPTER')):
+                raise ValueError('PBS method hold differs from saved result')
+            held_results[method] = previous[method]
+    search_methods = [method for method in spec['methods'] if method not in held_results]
     provider, worker = load_provider(scope.provider_root(settings), *( [plan["provider_contract"]] if plan.get("provider_contract") else []))
     full_plan = plan
     seed_cases = list(cases)
@@ -776,12 +787,20 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         pbs_history = list(pbs_history_io.predecessors(settings, full_plan, worker))
     if settings.get('adaptive_kappa') is True and 'PR_DF' in spec['methods']:
         from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
+        checkpoint = run/'ADAPTIVE_CASES.json'
+        protected = None
+        if (settings.get('deduplicate_untried_legacy_seeds') is True and not checkpoint.exists()
+                and not any((run/name).exists() for name in ('distributed/QUEUE.sqlite3','jobs','ROUND_RESULT.json'))):
+            from rpe_hchain_pbs_history import protected_seed_ids
+            protected = protected_seed_ids(settings, full_plan, seed_cases, pbs_history, extra, spec['executor'])
         if pbs_history:
             adaptive, inherited_adaptive_only = pbs_history_io.restore_adaptive(
-                full_plan, seed_cases, worker, run/'ADAPTIVE_CASES.json', settings, pbs_history)
+                full_plan, seed_cases, worker, checkpoint, settings, pbs_history, protected_seeds=protected)
         else:
             adaptive = AdaptiveCases(full_plan, seed_cases, worker, run/'ADAPTIVE_CASES.json', settings['plan']['sha256'],
-                                     preserve_seed=bool(settings.get('legacy')))
+                                     preserve_seed=bool(settings.get('legacy')), protected_seeds=protected)
+        if protected is not None and not checkpoint.exists():
+            adaptive.save()
         cases = adaptive.physical_cases
         rows = {case['id']: candidate(full_plan, case) for case in cases}
     if settings.get('adaptive_price_calibration') is True:
@@ -840,7 +859,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     pbs_holds = []
     if pbs_history:
         recovered, pbs_holds, charged = pbs_history_io.recover(
-            full_plan, pbs_history, rows, routes, expected, extra)
+            full_plan, pbs_history, rows, routes, expected, extra,
+            seed_aliases=adaptive.aliases if adaptive is not None else ())
         extra = [*extra, *recovered]
         spec = dict(spec,max_new_q3_per_method=legacy_io.remaining(spec["max_new_q3_per_method"], {'spent':charged}))
         inherited.update(pbs_q3_recovered=len(recovered),pbs_q3_held=len(pbs_holds),pbs_q3_spent=charged)
@@ -879,6 +899,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         legacy_io.seed_local_worker(legacy, distributed)
     # Runtime-only start fence: the durable graph and scientific scope never change.
     distributed = dict(distributed, hchain_initialize_priority=True)
+    if held_results:
+        distributed['pbs_held_methods'] = list(held_results)
     spec = dict(spec, executor=dict(spec["executor"], distributed=distributed))
     executor, optimize = make_executor(root, run, routes, expected, problem, spec)
     if legacy is not None:
@@ -896,7 +918,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
               price_pruned=sorted(excluded))
         if settings.get('adaptive_kappa_planning') is True:
             from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
-            document['adaptive_kappa_frontier'] = adaptive.frontier(results) if adaptive is not None else kappa_frontier(cases, results)
+            outcomes = {**results, **held_results}
+            document['adaptive_kappa_frontier'] = adaptive.frontier(outcomes) if adaptive is not None else kappa_frontier(cases, outcomes)
         if adaptive is not None:
             document['adaptive_case_ids'] = [c['id'] for wave in adaptive.waves for c in wave]
             document['adaptive_kappa_aliases'] = dict(adaptive.aliases)
@@ -912,6 +935,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         if not final and settings.get("compact_intermediate_reports") is True:
             from rpe_hchain_reporting import intermediate_report
             document=intermediate_report(document)
+        document['methods'] = {**document['methods'], **held_results}
         saved_document = optimizer.jsonable(document)
         write(result_path, saved_document, compact=True, only_changed=True)
         if partition is None:
@@ -1099,9 +1123,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                                             final=not pending, excluded=excluded)
                     initial_ready.clear()
                     if changed or not pending:
-                        streaming=stream_ready_in_wave(screen,settings,spec,executor)
-                        methods = list(spec['methods']) if streaming and changed else [
-                            method for method in spec['methods'] if method in changed or method not in results]
+                        streaming=stream_ready_in_wave(screen,settings,dict(spec, methods=search_methods),executor)
+                        methods = search_methods if streaming and changed else [
+                            method for method in search_methods if method in changed or method not in results]
                         if methods:
                             refresh = bool(pending)  # A coarse wave may have unsubmitted ready successors.
                             prices = {cid: row["prices"] for cid, row in rows.items() if row["ready"]}
@@ -1172,6 +1196,6 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             exhausted = exhausted_preparation_counts(executor.store, withheld, rows, excluded,
                 distributed.get("execution_hosts"))
         if partition is None:
-            finish_block(run, results, spec["methods"], exhausted=exhausted)
+            finish_block(run, {**results, **held_results}, spec["methods"], exhausted=exhausted)
         elif set(results) == set(spec["methods"]):
             finish_parent_partition(run, executor.pbs_manager, partition, results, exhausted=exhausted)

@@ -596,6 +596,8 @@ def prepare_plan(run, settings, *, round_spec=None):
         from .rpe_hchain_scope import fixed_plan
         from run_rpe_hchain_preparation import planned_inputs
         _, physical = fixed_plan(round_spec['hchain'])
+        if round_spec['hchain'].get('legacy') and round_spec['hchain'].get('adaptive_kappa'):
+            plan['deduplicate_untried_legacy_seeds'] = True
         plan['hchain_preparation'] = dict(owner=physical['owner'], binding=physical['binding'],
             stages={stage: sorted(planned_inputs(physical, stage)) for stage in ('signal','compile','audit')})
     if independent:
@@ -632,6 +634,8 @@ def restrict_round(plan, parts, *, source=None):
     spec['methods'] = methods
     if spec.get('hchain'):
         spec['hchain']['case_ids'] = [cid for part in parts for cid in part['case_ids']]
+        if plan.get('deduplicate_untried_legacy_seeds') is True:
+            spec['hchain']['deduplicate_untried_legacy_seeds'] = True
     overrides = spec.setdefault('method_overrides', {})
     for method in list(overrides):
         if method not in methods:
@@ -846,6 +850,32 @@ def part_documents(plan, part, profile, path):
     if not independent_plan(plan):
         spec['price_validation'] = dict(spec.get('price_validation') or {}, compile_approved=False)
     return problem, spec
+
+
+def held_methods_quiescent(path, methods):
+    queue = path/'distributed/QUEUE.sqlite3'
+    if not queue.is_file():
+        return not (path/'worker').exists() and not (path/'jobs').exists()
+    with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        row = db.execute("""SELECT 1 FROM jobs WHERE method IN (SELECT value FROM json_each(?))
+            AND (state IN ('ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER')
+                 OR state='UNKNOWN' AND (json_extract(detail,'$.resource_released') IS NOT 1
+                                       OR json_extract(detail,'$.collection_retry_pending') IS 1))
+            LIMIT 1""", (json.dumps(methods),)).fetchone()
+    if row is not None:
+        return False
+    # A local daemon also restores its own spool. A stale unlaunched
+    # assignment must never start merely because the queue has moved on.
+    for file in (path/'worker').glob('*/*/ASSIGNMENT.json'):
+        receipt = read(file.with_name('WORKER_STATE.json'))
+        if receipt['state'] in ('TRANSFERRED','SUPERSEDED'):
+            continue
+        if read(file)['request'].get('method') in methods:
+            detail = receipt.get('detail') or {}
+            if (receipt['state'] != 'UNKNOWN' or detail.get('resource_released') is not True
+                    or detail.get('collection_retry_pending')):
+                return False
+    return True
 
 
 class OfflineSearch:
@@ -1327,13 +1357,28 @@ class OfflineSearch:
 
     def _start_part(self, path, part, batch):
         entry = self._entry()
+        held_methods = []
         if self.plan['round'].get('hchain') and (path/'ROUND_RESULT.json').is_file():
-            reasons = {r.get('stop_reason') for r in read(path/'ROUND_RESULT.json').get('methods',{}).values()}
+            outcomes = read(path/'ROUND_RESULT.json').get('methods', {})
+            reasons = {r['stop_reason'] for r in outcomes.values() if r.get('stop_reason')}
             marker = path/'STOP_REQUESTED.json'
             handoff = marker.is_file() and read(marker).get('reason') == 'PBS_BLOCK_HANDOFF'
             blocked = {'UNKNOWN_RESULT','STALE_JOB_NEEDS_REVIEW','NO_ROUTE_ADAPTER'}
             if not handoff:
                 blocked.add('USER_REQUESTED_STOP')
+            if self.independent and reasons.intersection(blocked):
+                from .rpe_scaled_shots import GRID_COMPLETE_STOPS
+                scoped = {p['method'] for p in unit_members(self.plan, part)}
+                held_methods = sorted(m for m, r in outcomes.items() if r.get('stop_reason') in blocked)
+                runnable = scoped - set(held_methods) - {m for m,r in outcomes.items()
+                    if r.get('stop_reason') in GRID_COMPLETE_STOPS | {'Q3_BUDGET_EXHAUSTED','STEP_LIMIT'}}
+                overlay = self.profile.get('pbs', {}).get('offline_controller_overlay') or {}
+                controller = overlay.get('modules', {}).get('rpe_optimizer_concurrent')
+                supports_holds = ('--pbs-held-method' in entry.read_text() and
+                    (controller is None or 'supports_pbs_method_holds' in Path(controller['path']).read_text()))
+                if (runnable and set(outcomes) <= scoped and (handoff or 'USER_REQUESTED_STOP' not in reasons)
+                        and supports_holds and held_methods_quiescent(path, held_methods)):
+                    blocked.clear()
             if reasons.intersection(blocked):
                 atomic(path/'BLOCK_STATUS.json',dict(status='REQUIRES_RESUME_REVIEW', reasons=sorted(reasons)))
                 self.record_coverage(path)
@@ -1431,6 +1476,8 @@ class OfflineSearch:
         command = self._controller_command(entry)+[
                    '--problem', str(path/'PROBLEM.json'), '--round', str(path/'ROUND.json'),
                    '--run-dir', str(path)]
+        for method in held_methods:
+            command += ['--pbs-held-method', method]
         if not spec.get('hchain'):
             command += ['--batch', str(min(batch, self.slots))]
         if not self.independent:

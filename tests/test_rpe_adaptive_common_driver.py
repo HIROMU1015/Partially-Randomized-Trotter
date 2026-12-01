@@ -240,3 +240,29 @@ def test_unsettled_nonseed_kappa_is_not_disjoint_from_adaptive_successor(tmp_pat
               max_new_q3_per_method={'PR_DF':'UNLIMITED'},reconciled_prior_runs=[evidence])
     with pytest.raises(ValueError, match='Adaptive successor family'):
         reconciled_prior_runs(spec)
+
+
+def test_legacy_seed_deduplication_pins_evidence_and_replays_old_checkpoints(tmp_path):
+    from rpe_hchain_pbs_history import protected_seed_ids
+    plan,mapper = fixture('H6')
+    plan['adaptive_kappa_mapper'] = {'1':encode(Fraction(1,100))}
+    seeds = plan['cases'] = [mapped_case(plan,c,c['kappa'],mapper,plan['adaptive_kappa_mapper'])
+                             for c in plan['cases']]
+    first, duplicate, charged = [case['id'] for case in seeds]
+    write(tmp_path/'LEGACY.json', dict(schema='RPE_HCHAIN_LEGACY_V1',owner=plan['owner'],plan_sha256='fixed',
+                                       records=[],cases={},holds=[dict(configuration_id=charged)]))
+    settings = dict(legacy=dict(directory=str(tmp_path),
+                    sha256=hashlib.sha256((tmp_path/'LEGACY.json').read_bytes()).hexdigest()),plan={'sha256':'fixed'})
+    protected = protected_seed_ids(settings,plan,seeds,[],[],{})
+    assert protected == [charged]
+    checkpoint = tmp_path/'ADAPTIVE_CASES.json'
+    args = plan, seeds, mapper, checkpoint, 'fixed'
+    new = AdaptiveCases(*args,preserve_seed=True,protected_seeds=protected)
+    assert new.aliases == {duplicate:charged, first:charged}
+    assert [c['id'] for c in new.physical_cases] == [charged]
+    both = AdaptiveCases(*args,preserve_seed=True,protected_seeds=[first,charged])
+    assert both.aliases == {duplicate:first} and [c['id'] for c in both.physical_cases] == [first,charged]
+    new.save()
+    assert AdaptiveCases(*args,preserve_seed=True).aliases == new.aliases
+    write(checkpoint, dict(fixed_plan_sha256='fixed',seed_ids=new.seed_ids,waves=[]))
+    assert AdaptiveCases(*args,preserve_seed=True,protected_seeds=protected).aliases == {}

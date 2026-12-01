@@ -668,6 +668,8 @@ def harvest(directory, wanted=None, owners=None, completed_only=False, manifest_
             continue
         assignment = read(path)
         state = read(path.parent/'WORKER_STATE.json', {})
+        if state.get('state') == 'SUPERSEDED':
+            continue  # Retained on disk under its retired owner, never a new result import.
         if completed_only and state.get('state') != 'COMPLETED_PENDING_TRANSFER':
             continue
         exit_proof = state.get('detail', {}).get('pbs_attempt_exit', {})

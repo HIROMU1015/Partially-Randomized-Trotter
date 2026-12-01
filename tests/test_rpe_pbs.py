@@ -1485,6 +1485,10 @@ class GatewayTests(unittest.TestCase):
             received = base64.b64decode(data['attempts'][0]['files']['OUTCOME.json'])
             self.assertEqual(received, saved.read_bytes())
             self.assertEqual(json.loads(received)['numerator'], 10**7167)
+            G.atomic(saved.parent/'WORKER_STATE.json',dict(state='SUPERSEDED'))
+            retired = G.harvest(allocation, owners=[dict(job_id='needs-recovery',attempt_id='attempt')])
+            self.assertEqual((retired['attempts'],retired['incomplete']), ([],[]))
+            self.assertEqual(saved.read_bytes(),received)
 
             later = work/'new-session'/'attempt'
             G.atomic(later/'ASSIGNMENT.json', dict(job_id='new-session', attempt_id='attempt'))
