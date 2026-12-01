@@ -882,12 +882,14 @@ def test_sampler_parent_waits_for_detached_child_after_abrupt_worker_exit(tmp_pa
 
 
 def test_bundled_resource_receipt_export_uses_matching_validator(tmp_path, monkeypatch):
+    import os
     import sqlite3
     from trottertracks import rpe_host_profiles as profiles, rpe_q3_resources as resources
     from trottertracks.rpe_q3_worker import digest
     from types import ModuleType
     # Package aliases are resolved before the fixed transport's missing symbol.
     packed_profiles=ModuleType('trottertracks._pipeline_host_profiles')
+    packed_profiles.record_q3_cpu_samples=profiles.record_q3_cpu_samples
     packed_profiles.q3_cpu_measurement_key=profiles.q3_cpu_measurement_key
     packed_resources=ModuleType('trottertracks._pipeline_q3_resources')
     packed_resources.valid_q3_execution_receipt=resources.valid_q3_execution_receipt
@@ -896,6 +898,8 @@ def test_bundled_resource_receipt_export_uses_matching_validator(tmp_path, monke
     monkeypatch.delattr(resources,'valid_q3_execution_receipt')
     search=object.__new__(OfflineSearch);search.directory=tmp_path/'export';search.directory.mkdir()
     search.independent=True;search.revision=0;search.profile={'host_id':'pbs-test'}
+    search.cpu_history=tmp_path/'cpu.sqlite3'
+    profiles.initialize_q3_cpu_history(search.cpu_history)
     part=tmp_path/'part';job=part/'jobs'/'PR_DF'/'j';job.mkdir(parents=True)
     req=dict(method='PR_DF',request_id='j',route=dict(kind='hchain_scoped_q3',view_commit='b'*40),N_X=[4,8],N_Y=[5,8])
     runtime=dict(host_id='local',root='/fixed/runtime',interpreter='/fixed/python',dp_workers=2,task_cpu_count=2)
@@ -906,6 +910,7 @@ def test_bundled_resource_receipt_export_uses_matching_validator(tmp_path, monke
         memory_class_key=profiles.q3_cpu_measurement_key(req,measured,memory_class=True),job_id='j',attempt_id='a',
         host_id='local',policy_host_id='pbs-test',request_sha256=digest(req),method='PR_DF',route_kind='hchain_scoped_q3',
         dp_workers=2,task_cpu_count=2,samples=3,peak_rss_bytes=1024,wall_seconds=2.)
+    sample['cpu_measurement_node'] = os.uname().nodename
     for name,value in [('REQUEST.json',req),('PROCESS_RETURN.json',receipt),('OUTCOME.json',outcome)]:atomic(job/name,value)
     transfer=part/'distributed/transfers/j/a';transfer.mkdir(parents=True)
     atomic(transfer/'Q3_EXECUTION_RESOURCES.json',sample)
@@ -915,6 +920,8 @@ def test_bundled_resource_receipt_export_uses_matching_validator(tmp_path, monke
             __import__('json').dumps({'execution_profiles':{'local':runtime}})))
     assert search.export(part)==1
     assert read(search.directory/'RESULTS.json')['PR_DF/j']['q3_execution_resources']==sample
+    with sqlite3.connect(search.cpu_history) as db:
+        assert db.execute('SELECT job,cpu,seconds FROM widths').fetchall() == [('j',2,2.)]
 
 
 def test_interrupted_export_hardlink_does_not_block_other_results(tmp_path, monkeypatch):

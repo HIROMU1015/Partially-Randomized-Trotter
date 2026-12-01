@@ -116,6 +116,11 @@ with tempfile.TemporaryDirectory(prefix='rpe-q3-live-') as directory:
             print(json.dumps(dict(status='HOLD', reason='WORKER_DEPLOYMENT_HOLD: '+str(error))))
             raise SystemExit(0)
     effective = select_host_profile(configured, assignment)
+    if 'q3_initial_cpu_count' in effective:
+        # The fixed dry-check runner can predate the transport selector.
+        # Give it the same selected profile that the worker will own.
+        profile = base/'selected-profile.json'
+        profile.write_text(json.dumps(effective))
     route = assignment['request']['route']
     if route.get('input_storage') == 'HCHAIN_Q3_CAS_V1':
         from trottertracks.rpe_preparation_artifacts import hchain_q3_hashes, worker_cache
@@ -301,7 +306,7 @@ def controller_input_hashes(executor, request):
     target=executor.computation_root
     try:
         return Q.input_hashes(target,request,executor.input_hash_cache)
-    except subprocess.CalledProcessError:
+    except (subprocess.CalledProcessError, getattr(Q, 'FixedGitBlobMissing', subprocess.CalledProcessError)):
         if target==executor.root:
             raise
     expected=Q.input_hashes(executor.root,request)

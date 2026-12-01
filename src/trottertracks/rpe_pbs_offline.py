@@ -554,6 +554,8 @@ def prepare_plan(run, settings, *, round_spec=None):
         distributed = round_spec['executor'].get('distributed') or {}
         pbs_only = (hchain or setup.get('file_assignment_pbs_only') is True) and not distributed.get('local_worker') and not (
             (distributed.get('relay') or {}).get('workers'))
+        if pbs_only:
+            setup.setdefault('node_q3_cpu_learning', True)
         if not parts or len(parts) < 2 and not pbs_only:
             return None  # No disjoint split; use the ordinary shared queue.
         pbs = distributed.get('pbs') or {}
@@ -835,6 +837,8 @@ def part_documents(plan, part, profile, path):
             if isinstance(rule, dict) and isinstance(rule.get('profile'), dict):
                 rule['profile']['host_id'] = 'local'
         spec.pop('release_worker_policy', None)
+        if settings.get('node_q3_cpu_learning') is True and (profile.get('pbs') or {}).get('library_threads', 1) == 1:
+            selected.setdefault('q3_cpu_policy', {})['independent_auto'] = True
     selected.update(host_id='local', work_dir=str(path/'worker'),
                     prefix_cache_directory=str(path.parent/'dp-cache'),
                     artifact_cache_directory=str(path.parent/'artifacts'),
@@ -1564,6 +1568,16 @@ class OfflineSearch:
                 # Preserve block portability: physical host identity is
                 # attempt-local runtime metadata, never a ROUND field.
                 environment['RPE_Q3_MEASUREMENT_HOST_ID'] = self.profile['host_id']
+            if self.independent and self.plan.get('settings', {}).get('node_q3_cpu_learning') is True:
+                try:
+                    from ._pipeline_host_profiles import initialize_q3_cpu_history
+                except ImportError:
+                    from .rpe_host_profiles import initialize_q3_cpu_history
+                # Physical hosts can change between allocations. Compare only
+                # samples from the same machine and the same logical host.
+                self.cpu_history = self.directory/('Q3_CPU.' + os.uname().nodename + '.sqlite3')
+                initialize_q3_cpu_history(self.cpu_history)
+                environment['RPE_NODE_Q3_CPU_DB'] = str(self.cpu_history)
             if self.independent and getattr(self, 'allocation_deadline', None) is not None:
                 policy = self.plan['round']['executor']['distributed'].get('pbs') or {}
                 rules = {k: policy[k] for k in ('task_seconds', 'q3_task_seconds', 'preparation_task_seconds',
@@ -1869,6 +1883,25 @@ class OfflineSearch:
                 published = {**published, **records}
                 atomic(manifest, published)
             self.revision += new
+        if getattr(self, 'cpu_history', None):
+            try:
+                from ._pipeline_host_profiles import record_q3_cpu_samples
+            except ImportError:
+                from .rpe_host_profiles import record_q3_cpu_samples
+            pending = getattr(self, '_pending_cpu_samples', {})
+            for key, record in records.items():
+                sample = record.get('q3_execution_resources') or {}
+                if sample.get('cpu_measurement_node') == os.uname().nodename and not sample.get('serial_evaluator'):
+                    pending[key] = sample
+            if pending:
+                try:
+                    record_q3_cpu_samples(self.cpu_history, pending.values())
+                except sqlite3.OperationalError as error:
+                    if not sqlite_busy(error):
+                        raise
+                else:
+                    pending.clear()
+            self._pending_cpu_samples = pending
         if delta is None:
             self._export_manifest_cache = (signature(), published)
         if delta is not None or self.independent:
@@ -1905,7 +1938,7 @@ class OfflineSearch:
                     and sample.get('memory_class_key',q3_cpu_measurement_key(request,runtime,memory_class=True))
                         ==q3_cpu_measurement_key(request,runtime,memory_class=True)
                     and sample['dp_workers']==runtime['dp_workers']
-                    and sample['task_cpu_count']==(runtime.get('task_cpu_count') or runtime.get('dp_workers'))
+                    and (runtime.get('task_cpu_count') is None or sample['task_cpu_count']==runtime['task_cpu_count'])
                     and valid_q3_execution_receipt(sample,request,receipt,outcome,policy_host=host,attempt=row[0])):
                 return sample
         except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):

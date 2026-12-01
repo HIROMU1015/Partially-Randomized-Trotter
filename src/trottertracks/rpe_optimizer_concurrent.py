@@ -3084,7 +3084,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 from .rpe_q3_resources import runtime_cpu_footprint
                 cpus = runtime_cpu_footprint(runtime, request=row['request'], evaluator=evaluator)
             if (type(q3_trial_memory) is int and q3_trial_memory>0 and kind.startswith('q3:')
-                    and runtime and type(cpus) is int and cpus>0):
+                    and runtime and type(cpus) is int and 0 < cpus <= runtime.get('q3_initial_cpu_count', cpus)):
                 q3_trial_cpus[kind] = max(cpus, q3_trial_cpus.get(kind,0))
             if row['request'].get('preparation') and type(cpus) is int and cpus>0:
                 from .rpe_q3_resources import comparable_preparation_memory

@@ -102,6 +102,10 @@ def _immutable_git_blob_sha(root, object_id):
     return hashlib.sha256(blob).hexdigest()
 
 
+class FixedGitBlobMissing(ValueError):
+    """The local fixed checkout lacks a requested Git input."""
+
+
 def fixed_git_blob_sha(root, commit, path):
     root = str(Path(root).resolve())
     locator = commit+':'+path
@@ -111,7 +115,7 @@ def fixed_git_blob_sha(root, commit, path):
         result = subprocess.check_output(['git','--no-replace-objects','cat-file','--batch-check=%(objectname) %(objecttype)'],
                                          cwd=root,text=True,input=locator+'\n').strip().split()
         if len(result)!=2 or result[1]!='blob':
-            raise ValueError('Fixed Git input blob is missing: '+path)
+            raise FixedGitBlobMissing('Fixed Git input blob is missing: '+path)
         return _immutable_git_blob_sha(root,result[0])
     return hashlib.sha256(subprocess.check_output(['git','show',locator],cwd=root)).hexdigest()
 

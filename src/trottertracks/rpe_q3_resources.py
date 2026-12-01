@@ -392,7 +392,9 @@ def q3_execution_observation(assignment, profile, receipt, sample, cpu_before):
         job_id=assignment['job_id'], attempt_id=assignment['attempt_id'], request_sha256=assignment['request_sha256'],
         host_id=profile['host_id'], policy_host_id=q3_measurement_host(profile),
         method=request['method'], route_kind=request['route']['kind'],
-        task_cpu_count=cpus, dp_workers=dp, wall_seconds=receipt['wall_seconds'], cpu_seconds=cpu, **sample)
+        task_cpu_count=cpus, dp_workers=dp, wall_seconds=receipt['wall_seconds'], cpu_seconds=cpu,
+        **({'cpu_measurement_node': os.uname().nodename} if 'q3_initial_cpu_count' in profile else {}),
+        **({'serial_evaluator': True} if finite_support_serial(profile, assignment.get('q3_evaluator')) else {}), **sample)
 
 
 def valid_q3_execution_receipt(sample, request, receipt, outcome, *, policy_host, attempt=None):
@@ -1101,7 +1103,7 @@ def _coarse_hchain_reservations(measured, waiting):
     return result
 
 
-def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cpus, fallback):
+def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cpus, fallback, active_trial=None):
     """Reserve a single unknown Q3 beside already measured independent work.
 
     The explicitly configured startup estimate is a conservative reservation,
@@ -1116,6 +1118,8 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
         return {}
     if unknown:
         kind = unknown[0].get('resource_class')
+        if kind != active_trial and kind not in runtime_cpus:
+            return {}
         cpus = unknown[0].get('dp_workers')
     else:
         kind = next((k for k in waiting if k.startswith('q3:') and k not in fallback
@@ -1252,7 +1256,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             state['cold_q3_trial_fallback'] = sorted(fallback)
             provisional = _cold_q3_trial(measured_peaks, peaks,
                 feedback.get('ready_task_class_order', ()), jobs, resources,
-                policy['q3_trial_memory_bytes'], feedback.get('q3_trial_runtime_cpus') or {}, fallback)
+                policy['q3_trial_memory_bytes'], feedback.get('q3_trial_runtime_cpus') or {}, fallback, previous_cold)
             peaks.update(provisional)
             q3_trials.update(provisional)
             if active_trial := q3_trials & occupied_classes:

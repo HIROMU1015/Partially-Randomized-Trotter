@@ -3,7 +3,10 @@
 Operational slots/spool belong to the worker; scientific profile fields are
 bound to the controller's assignment and preserved for its whole attempt.
 """
+from collections import Counter, defaultdict
+from contextlib import closing
 from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -55,6 +58,8 @@ def profile_core(profile):
     keys = ('host_id', 'root', 'interpreter', 'route_views', 'dp_workers',
             'prefix_cache_directory', 'runtime', 'adapter_root', 'adapter_manifest')
     keys += ('runtime_checks', 'reviewed_pr_q3', 'selective_pr_q3', 'library_threads')
+    if 'q3_initial_cpu_count' in profile:
+        keys += ('q3_initial_cpu_count', 'task_cpu_count')
     return {key: deepcopy(profile[key]) for key in keys if key in profile}
 
 
@@ -197,6 +202,75 @@ def measured_q3_cpu_choice(request, profile, measurements):
     return min(scores, key=lambda cpus: scores[cpus])
 
 
+def initialize_q3_cpu_history(path):
+    import sqlite3
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS widths (
+            workload TEXT, overhead INTEGER, job TEXT, cpu INTEGER NOT NULL, seconds REAL,
+            PRIMARY KEY(workload, overhead, job)) WITHOUT ROWID""")
+
+
+def _next_q3_width(rows, start, overhead, capacity):
+    minimum = overhead + 1
+    start = min(capacity, max(minimum, start))
+    assigned = Counter()
+    times = defaultdict(list)
+    for cpu, seconds in rows:
+        if minimum <= cpu <= capacity:
+            assigned[cpu] += 1
+            if seconds is not None and seconds > 0 and math.isfinite(seconds):
+                times[cpu].append(seconds)
+    scores = {cpu: (cpu * median(values), median(values))
+              for cpu, values in times.items() if len(values) >= 2}
+    best = min(scores, key=scores.get) if scores else start
+    # Start with the smaller neighbouring reservation. Only expand upwards
+    # after measuring the current width, or when already at the legal minimum.
+    lower, upper = max(minimum, best // 2), min(capacity, best * 2)
+    candidates = [best, lower]
+    if lower == best or best in scores and lower in scores:
+        candidates.append(upper)
+    missing = [cpu for cpu in dict.fromkeys(candidates) if cpu not in scores]
+    if missing:
+        trial = min(missing, key=lambda cpu: assigned[cpu])
+        # Keep using the incumbent while two uncompleted comparisons are in
+        # flight. If those jobs never run, later ordinary requests still sample.
+        if assigned[trial] < 2 or assigned[trial] < assigned[best] or trial == best:
+            return trial
+    return best
+
+
+@lru_cache(maxsize=4096)
+def pinned_q3_width(path, key, job, start, overhead, capacity):
+    """All readers, including concurrent controller and worker probes, agree."""
+    import sqlite3
+    args = key, overhead, job
+    with closing(sqlite3.connect(path, timeout=5)) as db, db:
+        query = 'SELECT cpu FROM widths WHERE workload=? AND overhead=? AND job=?'
+        row = db.execute(query, args).fetchone()
+        if row is None:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(query, args).fetchone()
+            if row is None:
+                rows = db.execute('SELECT cpu,seconds FROM widths WHERE workload=? AND overhead=?', args[:2])
+                cpu = _next_q3_width(rows, start, overhead, capacity)
+                db.execute('INSERT INTO widths VALUES(?,?,?,?,NULL)', (*args, cpu))
+                return cpu
+        if not overhead < row[0] <= capacity:
+            raise ValueError('Reserved Q3 CPU width exceeds the current allocation')
+        return row[0]
+
+
+def record_q3_cpu_samples(path, samples):
+    """Only the exporter passes receipts from verified, accepted attempts."""
+    import sqlite3
+    with closing(sqlite3.connect(path, timeout=5)) as db, db:
+        db.executemany("""INSERT INTO widths VALUES(?,?,?,?,?)
+            ON CONFLICT(workload,overhead,job) DO UPDATE SET seconds=excluded.seconds
+            WHERE widths.cpu=excluded.cpu AND widths.seconds IS NULL""",
+            ((s['key'], s['task_cpu_count'] - s['dp_workers'], s['job_id'],
+              s['task_cpu_count'], s['wall_seconds']) for s in samples))
+
+
 def apply_pbs_q3_cpu_policies(distributed, policies):
     """Install the same fixed policy for central accounting and worker selection."""
     pbs = distributed['pbs']
@@ -245,6 +319,30 @@ def apply_q3_cpu_policy(selected, request, policy, *, allow_measurements=True):
     return selected
 
 
+def apply_independent_q3_width(base, source, selected, request):
+    path = os.environ.get('RPE_NODE_Q3_CPU_DB')
+    job = request.get('request_id')
+    capacity = ((base.get('slot_policy') or {}).get('resource_limits') or {}).get('cpu_count')
+    dp = source.get('dp_workers')
+    initial = source.get('task_cpu_count') or dp
+    threads = source.get('library_threads', base.get('library_threads', (base.get('pbs') or {}).get('library_threads', 1)))
+    if (not path or source.get('host_id') != 'local' or not job or type(capacity) is not int
+            or type(dp) is not int or dp < 1 or type(initial) is not int
+            or initial - dp not in (0, 1) or capacity <= initial - dp or threads != 1):
+        return
+    key = q3_cpu_measurement_key(request, source)
+    if not key:
+        return
+    start = selected.get('task_cpu_count') or selected['dp_workers']
+    cpu = pinned_q3_width(path, key, job, start, initial - dp, capacity)
+    selected.update(q3_initial_cpu_count=initial, dp_workers=cpu - (initial - dp))
+    if source.get('task_cpu_count') is not None:
+        selected['task_cpu_count'] = cpu
+    else:
+        # A verified serial evaluator ignores DP and retains its single CPU.
+        selected.pop('task_cpu_count', None)
+
+
 def select_host_profile(base, assignment):
     matches = [rule for rule in base.get('route_profiles', []) if route_matches(rule, assignment)]
     if len(matches) > 1:
@@ -270,6 +368,8 @@ def select_host_profile(base, assignment):
     # A saved WORKER_PROFILE already has its chosen resource footprint; the
     # policy is removed so replay of an owned assignment does not reselect it.
     apply_q3_cpu_policy(selected, request, policy, allow_measurements=selected.get('library_threads',(base.get('pbs') or {}).get('library_threads',1)) == 1)
+    if (base.get('q3_cpu_policy') or {}).get('independent_auto'):
+        apply_independent_q3_width(base, source, selected, request)
     execution = request.get('execution_profile') or {}
     route = request.get('method'), request['route']['kind']
     if route[1] != 'artificial':

@@ -243,6 +243,17 @@ def test_independent_export_only_accepts_bound_completed_resource_sample(tmp_pat
     receipt=dict(returncode=0,signal=None,wall_seconds=1.);outcome=dict(request_id='j',status='INCONCLUSIVE')
     owner=SimpleNamespace(profile={'host_id':'pbs-0'})
     assert OfflineSearch._q3_resource_receipt(owner,tmp_path,'j',req,receipt,outcome)==sample
+    # Older eligibility saved the DP count but omitted the coordinator CPU.
+    legacy = dict(profile)
+    legacy.pop('task_cpu_count')
+    with sqlite3.connect(d/'QUEUE.sqlite3') as db:
+        db.execute('update jobs set eligibility=?', (json.dumps({'execution_profiles': {'local': legacy}}),))
+    assert OfflineSearch._q3_resource_receipt(owner,tmp_path,'j',req,receipt,outcome)==sample
+    wrong = dict(sample,task_cpu_count=9)
+    (leaf/'Q3_EXECUTION_RESOURCES.json').write_text(json.dumps(wrong))
+    assert OfflineSearch._q3_resource_receipt(owner,tmp_path,'j',req,receipt,outcome) is None
+    (leaf/'Q3_EXECUTION_RESOURCES.json').write_text(json.dumps(sample))
+
     assert OfflineSearch._q3_resource_receipt(SimpleNamespace(profile={'host_id':'other'}),tmp_path,'j',req,receipt,outcome) is None
 
 
@@ -256,3 +267,46 @@ def test_native_library_threads_are_explicit_bound_and_keep_legacy_environment(m
     assert adapter_environment(None,profile)['OPENBLAS_NUM_THREADS']=='2'
     with pytest.raises(ValueError,match='CPU footprint'):
         adapter_environment(None,dict(profile,task_cpu_count=5))
+
+
+@pytest.mark.parametrize('system,route,initial,overhead', [
+    ('H4', 'pf_b_pf6', 2, 0), ('H6', 'hchain_scoped_q3', 8, 1), ('H8', 'hchain_scoped_q3', 8, 1)])
+def test_independent_q3_width_learns_from_ordinary_jobs(tmp_path, monkeypatch, system, route, initial, overhead):
+    from concurrent.futures import ThreadPoolExecutor
+    path = tmp_path/'cpu.sqlite3'
+    P.initialize_q3_cpu_history(path)
+    monkeypatch.setenv('RPE_NODE_Q3_CPU_DB', str(path))
+    monkeypatch.setenv('RPE_Q3_MEASUREMENT_HOST_ID', 'pbs-0')
+    source = _profile('local', initial)
+    source['dp_workers'] = initial - overhead
+    if not overhead:
+        del source['task_cpu_count']
+    profile = dict(source, q3_cpu_policy={'independent_auto': True},
+                   slot_policy={'resource_limits': {'cpu_count': 12}})
+    req = _request(route, system)
+    key = P.q3_cpu_measurement_key(req, source)
+    def choose(job):
+        return P.select_host_profile(profile, {'request': dict(req, request_id=job)})
+    with ThreadPoolExecutor(4) as pool:
+        same = list(pool.map(choose, ['first'] * 4))
+    assert all(p == same[0] for p in same)
+    # Four CPUs have the lowest reserved CPU-seconds on this synthetic curve,
+    # also when the old H4 profile originally requested just two.
+    def width(p):
+        return p.get('task_cpu_count') or p['dp_workers']
+    assert width(same[0]) == initial
+    for i in range(24):
+        job = f'job-{i}'
+        cpu = width(choose(job))
+        assert overhead < cpu <= 12
+        sample = dict(job_id=job, key=key, task_cpu_count=cpu, dp_workers=cpu-overhead,
+                      wall_seconds=(10 + abs(cpu-4))/cpu)
+        P.record_q3_cpu_samples(path, [sample, sample])
+    assert width(choose('next')) == 4
+    P.pinned_q3_width.cache_clear()
+    assert choose('first') == same[0]
+    bound = P.profile_core(same[0])
+    replay = dict(request=dict(req,request_id='first'), host_execution_profile=bound,
+                  host_execution_profile_sha256=P.digest(bound))
+    assert P.select_host_profile(same[0], replay) == same[0]
+    assert not profile.get('q3_initial_cpu_count')
