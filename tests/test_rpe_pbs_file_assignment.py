@@ -1009,3 +1009,22 @@ def test_resume_interrupted_reopens_same_packages_after_every_physical_exit(tmp_
     put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP'))
     with pytest.raises(ValueError,match='RUN STOP'):
         assignment.verify_interrupted_attachment(root,spec,plan,recovery)
+
+
+def test_transient_inbox_failure_retries_but_invalid_packet_is_held(tmp_path,monkeypatch):
+    generation = tmp_path/'keeper'
+    packet = generation/'assignments'/('a'*32)
+    packet.mkdir(parents=True)
+    errors = iter([RuntimeError('qstat failed: temporary'), ValueError('invalid fixed source')])
+    def apply(*args, **kwargs):
+        raise next(errors)
+    monkeypatch.setattr(assignment,'apply',apply)
+    now = [10.]
+    monkeypatch.setattr(assignment.time, 'monotonic', lambda:now[0])
+    retries = {}
+    assignment.process_inbox(generation,retries)
+    assignment.process_inbox(generation,retries)
+    assert not (packet/'HOLD.json').exists() and packet in retries
+    now[0] += 30
+    assignment.process_inbox(generation,retries)
+    assert packet not in retries and assignment.read(packet/'HOLD.json')['reason']=='invalid fixed source'

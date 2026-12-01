@@ -14,6 +14,7 @@ from . import rpe_preparation_worker as Preparation
 from .rpe_preparation_artifacts import worker_cache, input_manifest, hchain_q3_hashes, resolve_hchain_q3
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import fcntl
 import hashlib
 import json
@@ -626,6 +627,8 @@ class Worker:
         self.controller = controller.rstrip('/'); self.poll_seconds = poll_seconds
         if poll_seconds <= 0:
             raise ValueError('Positive poll interval required')
+        local_pbs = self.host_id == 'local' and os.environ.get('RPE_PBS_LOCAL_HORIZON')
+        self._http_slots = threading.BoundedSemaphore(16) if local_pbs else nullcontext()
         self.transport = transport or self._http
         self.source_sha = head(self.root)
         self.eligibility_challenges = []
@@ -978,8 +981,9 @@ class Worker:
             # RPC deadline to publish an assignment. Let the original reply
             # finish rather than repeatedly claiming and losing its receipt.
             timeout = 120
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.load(response)
+        with self._http_slots:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.load(response)
 
     def _post(self, endpoint, payload):
         return self.transport(endpoint, dict(host_id=self.host_id, **payload))

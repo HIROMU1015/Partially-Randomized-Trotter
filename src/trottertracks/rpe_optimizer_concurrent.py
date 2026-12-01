@@ -1455,7 +1455,8 @@ class DistributedExecutor(ConcurrentExecutor):
         self.allocation_settings_path = settings_path
         self.allocation_config = config
         kwargs['max_concurrent'] = 1 if requested_capacity == 'auto' else requested_capacity
-        self.store = JobStore(run/'distributed'/'QUEUE.sqlite3')
+        queue = run/'distributed'/'QUEUE.sqlite3'
+        self.store = JobStore(queue, reuse_connections=True) if self.local_pbs_horizon else JobStore(queue)
         self.q3_memory_learner = None
         if distributed.get('pbs') and self.distributed['pbs'].get('q3_memory_learning'):
             from .rpe_q3_memory import MemoryLearner
@@ -5819,16 +5820,18 @@ class DistributedExecutor(ConcurrentExecutor):
                         validation_key = owner._transfer_validation_key(proposal, row['request'])
             verified = time.monotonic()
             with self.state.cv:
-                current = self.store.row(job_id)
-                if (host, attempt, row['request_sha256']) != (
-                        current['host_id'], current['attempt_id'], current['request_sha256']):
-                    raise ValueError('Execution owner changed during result verification')
                 task = self.state.tasks.get(job)
                 if rejection is not None:
+                    current = self.store.row(job_id)
+                    if (host, attempt, row['request_sha256']) != (
+                            current['host_id'], current['attempt_id'], current['request_sha256']):
+                        raise ValueError('Execution owner changed during result verification')
                     self._hold_result_transfer(current, task, rejection)
-                accepted, duplicate = self.store.complete_hashed(
-                    host, job_id, attempt, row['request_sha256'], completion_sha, outcome_status=outcome['status'])
-                lock_wait = time.monotonic()-verified
+            # complete_hashed checks owner, request and duplicate digest in the
+            # write transaction. The per-attempt lock spans staging to publication.
+            accepted, duplicate = self.store.complete_hashed(
+                host, job_id, attempt, row['request_sha256'], completion_sha, outcome_status=outcome['status'])
+            lock_wait = time.monotonic()-verified
             # Staging is durable and the attempt lock still owns this publication.
             # An unrelated poll or completion need not wait for file copies.
             self._publish_transfer(accepted)
@@ -6333,6 +6336,8 @@ class DistributedExecutor(ConcurrentExecutor):
             self._finish_local_worker()
         finally:
             self._close_worker_rpc()
+            if self.local_pbs_horizon:
+                self.store.close_connections()
 
     def advance_cycle(self):
         """Keep live ownership; drop only terminal, durably adopted task objects.

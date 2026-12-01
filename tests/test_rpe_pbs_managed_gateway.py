@@ -453,7 +453,17 @@ def test_keeper_runs_two_artificial_workers_in_one_reservation(tmp_path,schedule
             ensure(next_root,b)
         else:raise AssertionError('Unexpected idle interval')
     monkeypatch.setattr(P.time,'sleep',idle)
+    original_end = P.end
+    attempts = []
+    def flaky_end(path, reason, **detail):
+        attempts.append(path.name)
+        if len(attempts) == 1:
+            raise OSError('temporary shared filesystem failure after worker exit')
+        original_end(path, reason, **detail)
+    monkeypatch.setattr(P, 'end', flaky_end)
+    monkeypatch.setattr(P.time,'sleep',lambda seconds: None if attempts == ['old'] else idle(seconds))
     P.serve(gen)
+    assert attempts == ['old','old','new']
     assert len(scheduler.submissions)==1 and not scheduler.deletions
     for namespace,sess,ver in [(root,'old','v1'),(next_root,'new','v2')]:
         d=namespace/'allocations'/sess

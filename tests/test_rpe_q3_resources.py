@@ -825,13 +825,16 @@ def test_configured_cold_q3_reservation_keeps_measured_preparations_running():
     state,offer=R.decide_slots(p,previous,actual,[],f,now=1)
     assert offer['cold_q3_trial_classes']==[q3]
     assert offer['admitted_task_class_slots'][q3]==1
-    assert offer['admitted_task_class_slots'][prep]==40
+    assert offer['admitted_task_class_slots'][prep]==60
     assert q3 not in state['task_resource_peaks']
     active=[dict(state='RUNNING',resource_class=q3,dp_workers=8,peak_rss_bytes=20_000_000,current_rss_bytes=20_000_000)]
     f['ready_task_class_order']=[prep]*80+[q3]*2
     state,offer=R.decide_slots(p,state,actual,active,f,now=2)
-    assert offer['admitted_task_class_slots']=={prep:40}
+    assert offer['admitted_task_class_slots']=={prep:60}
     assert q3 not in state['task_resource_peaks']
+    hot = [dict(active[0], peak_rss_bytes=80_000_000, current_rss_bytes=80_000_000)]
+    _,offer = R.decide_slots(p,state,actual,hot,f,now=2)
+    assert offer['admitted_task_class_slots']=={prep:20}  # observed 80M still reserves 120M
     # Even during the mixed trial, a drop of actual RAM admission stops
     # additional preparation allocations rather than counting the trial twice.
     state,limited=R.decide_slots(p,state,resources(cpu=96,memory=150_000_000,free=30_000_000),active,f,now=3)

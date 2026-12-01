@@ -8,6 +8,7 @@ This stores execution state, not evidence of user permission.
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -64,8 +65,11 @@ class JobStore:
     this queue: candidate priority belongs to the existing optimizer.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, *, reuse_connections=False):
         self.path = Path(path)
+        self._connection_pid = os.getpid() if reuse_connections else None
+        self._idle_db = None
+        self._idle_lock = threading.Lock()
         self.split_eligibility=False
         self._read_jobs='jobs'
         self._owned_lock=threading.Lock()
@@ -128,23 +132,43 @@ class JobStore:
                     FROM jobs LEFT JOIN eligibility_ephemeral USING(job_id)""")
                 self._read_jobs='jobs_with_eligibility AS jobs'
 
+    def close_connections(self):
+        with self._idle_lock:
+            self._connection_pid = None
+            db, self._idle_db = self._idle_db, None
+        if db is not None:
+            db.close()
+
     @contextmanager
     def _connection(self, *, write=False):
-        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        db.execute('PRAGMA synchronous=FULL')
+        # Keep one idle connection per active PBS controller. Concurrent and
+        # nested transactions always use separate handles and SQLite locking.
+        reuse = self._connection_pid == os.getpid()
+        db = None
+        if reuse:
+            with self._idle_lock:
+                db, self._idle_db = self._idle_db, None
+        if db is None:
+            db = sqlite3.connect(self.path, timeout=30, isolation_level=None, check_same_thread=not reuse)
+        clean = False
         try:
+            if db.row_factory is None:
+                db.row_factory = sqlite3.Row
+                db.execute('PRAGMA synchronous=FULL')
             if write:
                 db.execute('BEGIN IMMEDIATE')
             yield db
             if write:
                 db.commit()
-        except BaseException:
-            if write:
-                db.rollback()
-            raise
+            clean = not db.in_transaction
         finally:
-            db.close()
+            # Closing an unsuccessful handle rolls back its transaction.
+            if clean and reuse:
+                with self._idle_lock:
+                    if self._idle_db is None and self._connection_pid == os.getpid():
+                        self._idle_db, db = db, None
+            if db is not None:
+                db.close()
 
     @staticmethod
     def _decoded(row):

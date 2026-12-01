@@ -1261,6 +1261,7 @@ def test_same_node_assignment_poll_waits_for_durable_controller_reply():
     from unittest.mock import patch
 
     worker = object.__new__(W.Worker)
+    worker._http_slots = W.threading.BoundedSemaphore(16)
     worker.controller = 'http://127.0.0.1:8763'
     worker.host_id = 'local'
     worker.profile = {'local_result_manifest': True}
@@ -1322,3 +1323,41 @@ def test_native_collect_only_retry_reaches_transfer_without_reexecuting(tmp_path
         assert len(list((attempt/'collection-history').glob('*/WORKER_COLLECT_RETURN.json'))) == 1
     finally:
         worker.close()
+
+
+def test_native_rpc_burst_shares_connections_across_lanes(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from trottertracks.rpe_q3_coordinator import serve
+
+    lock = W.threading.Lock()
+    active = peak = 0
+    def reply(endpoint, request):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak,active)
+        try:
+            W.time.sleep(.01)
+            return dict(index=request['index'])
+        finally:
+            with lock:
+                active -= 1
+    server, thread = serve(SimpleNamespace(rpc=reply), '127.0.0.1', 0)
+    profile, _ = fixture(tmp_path)
+    profile['host_id'] = 'local'
+    monkeypatch.setenv('RPE_PBS_LOCAL_HORIZON','{}')
+    try:
+        worker = W.Worker(profile,'http://127.0.0.1:'+str(server.server_port))
+        try:
+            def send(index):
+                return worker._post(('/v1/state','/v1/poll','/v1/complete')[index%3],dict(index=index))
+            with ThreadPoolExecutor(48) as pool:
+                assert [msg['index'] for msg in pool.map(send,range(96))] == list(range(96))
+            assert server.request_queue_size >= 96 and 1 < peak <= 16
+        finally:
+            worker.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

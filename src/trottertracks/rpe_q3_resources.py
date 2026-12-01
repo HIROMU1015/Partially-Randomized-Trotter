@@ -996,7 +996,7 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
         # node. Sum the actual estimate while keeping the configured CPU
         # footprint as its lower bound.
         cpu_need = _class_cpu_charge(sample, cpu)
-        return cpu_need, math.ceil(sample['peak_rss_bytes'] * 1.5)
+        return cpu_need, sample.get('trial_reservation_bytes') or math.ceil(sample['peak_rss_bytes'] * 1.5)
 
     free_cpu, free_memory = cpu, memory
     unmaterialized = 0
@@ -1100,8 +1100,8 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
     """Reserve a single unknown Q3 beside already measured independent work.
 
     The explicitly configured startup estimate is a conservative reservation,
-    not a discovered peak. The existing 1.5 RSS margin and actual free RAM
-    checks apply to the sum of the Q3 trial and all other work.
+    not a discovered peak. Apply the RSS margin to observations and keep
+    the larger of the declared reservation and the observed requirement.
     """
     if type(memory) is not int or memory <= 0:
         return {}
@@ -1126,10 +1126,10 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
         return {}
     if (resources.get('allocation_bounds_complete') is False
             or not resources.get('allowed_memory_bytes') or not resources.get('allowed_cpu_count')
-            or math.ceil(memory*1.5) > resources['allowed_memory_bytes']
+            or memory > resources['allowed_memory_bytes']
             or cpus > resources['allowed_cpu_count']):
         return {}
-    return {kind:dict(peak_rss_bytes=memory,dp_workers=cpus,declared_cpu=cpus)}
+    return {kind:dict(peak_rss_bytes=memory, trial_reservation_bytes=memory, dp_workers=cpus, declared_cpu=cpus)}
 
 
 def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None):
@@ -1267,6 +1267,9 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
         # reservation, but cannot by themselves establish a measured class.
         for kind, sample in running_lower.items():
             if peaks.get(kind, {}).get('peak_rss_bytes'):
+                if 'trial_reservation_bytes' in peaks[kind]:
+                    peaks[kind]['trial_reservation_bytes'] = max(peaks[kind]['trial_reservation_bytes'],
+                        math.ceil(sample.get('peak_rss_bytes', 0)*1.5))
                 for metric, value in sample.items():
                     peaks[kind][metric] = max(peaks[kind].get(metric,0),value)
         active = sorted(active) or state.get('task_resource_classes', [])

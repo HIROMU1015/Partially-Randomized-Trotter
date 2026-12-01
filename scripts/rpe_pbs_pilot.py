@@ -1229,6 +1229,10 @@ def handle(root, value, finished, scheduler=None):
     return gateway.handle(root, value, finished, scheduler)
 
 
+class SessionNeedsReconciliation(ValueError):
+    pass
+
+
 def claim(pool, generation, job_id):
     with locked(pool):
         if (generation/'RELEASE.json').exists():
@@ -1237,7 +1241,7 @@ def claim(pool, generation, job_id):
             if (directory/'SESSION_END.json').exists():
                 continue
             if (directory/'SESSION_START.json').exists():
-                raise ValueError('Previously started worker must be reconciled before reuse')
+                raise SessionNeedsReconciliation('Previously started worker must be reconciled before reuse')
             if read(directory/'CONTROL.json', {}).get('stop'):
                 stop_session(directory)
                 continue
@@ -1252,9 +1256,21 @@ def claim(pool, generation, job_id):
     return None
 
 
+def retry_session_io(operation, *args, **kwargs):
+    # Retry only idempotent operations. Worker execution is outside this loop.
+    delay = 1
+    while True:
+        try:
+            return operation(*args, **kwargs)
+        except OSError as error:
+            print('PBS keeper session I/O temporarily unavailable: '+str(error), file=sys.stderr, flush=True)
+            time.sleep(delay)
+            delay = min(30, 2*delay)
+
+
 def serve(generation):
     pool = generation.parents[1]
-    generation_spec = read(generation/'SPEC.json')
+    generation_spec = retry_session_io(read, generation/'SPEC.json')
     predecessor = generation_spec.get('predecessor')
     after_exit = generation_spec.get('after_predecessor_exit') is True
     while True:
@@ -1267,8 +1283,9 @@ def serve(generation):
                         actual['walltime_seconds'] != gateway.seconds((generation_spec['resources'] if generation_spec.get('run_managed') else SUCCESSOR_RESOURCES)['walltime'])):
                     raise ValueError('Successor scheduler receipt differs')
             break
-        except (KeyError, OSError, RuntimeError, subprocess.SubprocessError):
-            if not predecessor:
+        except (KeyError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+            if not predecessor and not (isinstance(error, (OSError, subprocess.TimeoutExpired))
+                                        or str(error).startswith('qstat failed:')):
                 raise
             if (generation/'RELEASE.json').exists():
                 return
@@ -1282,7 +1299,7 @@ def serve(generation):
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise OSError(ctypes.get_errno(), 'Cannot track detached worker children')
     deadline = time.monotonic() + actual['remaining_seconds']
-    with (generation/'NODE.lock').open('a') as lock:
+    with retry_session_io((generation/'NODE.lock').open, 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if predecessor and generation_spec.get('retain_predecessor'):
             retire_predecessor(pool, generation, predecessor, job_id, retain=True)
@@ -1304,34 +1321,37 @@ def serve(generation):
                 time.sleep(5)
             if read(generation/'HANDOVER.json', {}).get('state') != 'ACTIVE':
                 return
-        while time.monotonic() < deadline and not (generation/'RELEASE.json').exists():
+        retries = {}
+        while time.monotonic() < deadline and not retry_session_io((generation/'RELEASE.json').exists):
             try:
                 # New keepers receive a file packet on shared storage.  All
                 # assignment validation and registration run here, on PBS.
                 from rpe_pbs_file_assignment import process_inbox
-                process_inbox(generation)
+                process_inbox(generation, retries)
                 directory = claim(pool, generation, job_id)
-            except OSError as error:
-                # A transient shared-filesystem error is not an ownership
-                # decision. Keep the reservation and retry its claim check.
+            except (OSError, SessionNeedsReconciliation) as error:
+                # A failed rename can leave an ambiguous start receipt. Keep
+                # this reservation without launching or claiming a second owner.
                 print('PBS keeper claim temporarily unavailable: '+str(error), file=sys.stderr, flush=True)
-                time.sleep(5)
+                time.sleep(30 if isinstance(error, SessionNeedsReconciliation) else 5)
                 continue
             if directory is None:
                 time.sleep(1)
                 continue
-            spec = read(directory/'SPEC.json')
-            allocation = dict(actual, remaining_seconds=max(0, int(deadline-time.monotonic())),
-                              recorded_epoch=time.time())
-            atomic(directory/'ALLOCATION.json', allocation)
+            spec = retry_session_io(read, directory/'SPEC.json')
             command = [spec['python'], '-B', str(Path(spec['transport_root'])/'scripts/run_rpe_pbs_worker.py'),
                        '--profile', str(directory/'PROFILE.json')]
-            with (directory/'PBS.stdout').open('ab') as out, (directory/'PBS.stderr').open('ab') as err:
-                try:
-                    returncode = subprocess.run(command, stdout=out, stderr=err).returncode
-                except OSError as error:
-                    err.write((str(error)+'\n').encode())
-                    returncode = 127
+            def record_session_allocation():
+                atomic(directory/'ALLOCATION.json', dict(actual,
+                       remaining_seconds=max(0, int(deadline-time.monotonic())), recorded_epoch=time.time()))
+            with retry_session_io((directory/'PBS.stdout').open,'ab') as out, retry_session_io((directory/'PBS.stderr').open,'ab') as err:
+                retry_session_io(record_session_allocation)
+                returncode = 127
+                if time.monotonic() < deadline:
+                    try:
+                        returncode = subprocess.run(command, stdout=out, stderr=err).returncode
+                    except OSError as error:
+                        print('PBS worker launch failed: '+str(error), file=sys.stderr, flush=True)
             # Whether or not the worker exited cleanly, reap every detached
             # child before offering this node to another session.
             while True:
@@ -1340,7 +1360,7 @@ def serve(generation):
                 except ChildProcessError:
                     break
             reason = 'WORKER_EXIT' if returncode == 0 else 'WORKER_ERROR'
-            end(directory, reason, returncode=returncode)
+            retry_session_io(end, directory, reason, returncode=returncode)
 
 
 def admin(pool, action, *, replace_job_id=None, alongside_search_job_id=None):

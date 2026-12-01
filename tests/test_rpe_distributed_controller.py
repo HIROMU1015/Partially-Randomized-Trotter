@@ -237,19 +237,26 @@ class ControllerFailures(unittest.TestCase):
         self.assertNotEqual(queue_wait_signature(payload), queue_wait_signature(changed))
 
     def test_delayed_result_file_write_does_not_block_independent_poll(self):
+        self.check_delayed_completion_blocks_only_its_attempt('install_files')
+
+    def test_slow_receipt_transaction_does_not_hold_queue_condition(self):
+        self.check_delayed_completion_blocks_only_its_attempt('complete_hashed')
+
+    def check_delayed_completion_blocks_only_its_attempt(self, phase):
         executor = self.executor()
         self.enqueue(executor, 'slow-transfer')
         first, = self.poll(executor, slots=1)['assignments']
         second = self.enqueue(executor, 'ready-on-other-host')
         entered, release = threading.Event(), threading.Event()
-        install = Q.install_files
+        owner = Q if phase == 'install_files' else executor.store
+        operation = getattr(owner, phase)
 
-        def slower_install(directory, files):
+        def slow_operation(*args, **kwargs):
             entered.set()
             self.assertTrue(release.wait(5))
-            install(directory, files)
+            return operation(*args, **kwargs)
 
-        with ThreadPoolExecutor(max_workers=2) as pool, patch.object(Q, 'install_files', side_effect=slower_install):
+        with ThreadPoolExecutor(max_workers=2) as pool, patch.object(owner, phase, side_effect=slow_operation):
             completion = pool.submit(executor.rpc, '/v1/complete', self.completion(first))
             try:
                 self.assertTrue(entered.wait(3))

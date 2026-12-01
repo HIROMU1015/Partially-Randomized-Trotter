@@ -112,6 +112,26 @@ class StorageSampleTests(unittest.TestCase):
                 P.atomic(sample, facts)
                 self.assertFalse(observer.report(policy)['accepting_new_jobs'])
 
+    def test_parent_and_child_use_bounded_timeout_from_long_scan(self):
+        from trottertracks import rpe_worker_storage as storage
+        with tempfile.TemporaryDirectory() as directory:
+            sample = Path(directory)/'sample.json'
+            policy = dict(limit_bytes=50*P.GIB, roots=[directory], sample_path=str(sample), parent_compute_sample=str(sample))
+            ident = storage.policy_identity(policy)
+            report = dict(used_bytes=P.GIB, accepting_new_jobs=True, measurement_seconds=124, filesystem_min_free_bytes=P.GIB)
+            P.atomic(sample, dict(sampled_epoch=100.,policy=ident,report=report))
+            observer = W.GatewayStorage(sample,max_age=30,local_clock=True,policy_fingerprint=storage.policy_identity)
+            readers = (observer.report,storage.parent_compute_storage_report)
+            timeout = W.scan_timeout(124)
+            P.atomic(observer.in_progress,dict(policy=ident,started_epoch=105.,timeout_seconds=timeout))
+            for reader in readers:
+                with patch.object(W.time,'time',return_value=270.), patch.object(W.shutil,'disk_usage',return_value=SimpleNamespace(free=4*P.GIB)):
+                    self.assertTrue(reader(policy)['measurement_in_progress'])
+                with patch.object(W.time,'time',return_value=270.), patch.object(W.shutil,'disk_usage',return_value=SimpleNamespace(free=0)):
+                    self.assertFalse(reader(policy)['accepting_new_jobs'])
+                with patch.object(W.time,'time',return_value=106.+timeout):
+                    self.assertFalse(reader(policy)['accepting_new_jobs'])
+
     def test_storage_exclusion_remains_explicit_in_integrated_sampler(self):
         from trottertracks import rpe_worker_storage as storage
         with tempfile.TemporaryDirectory() as directory:

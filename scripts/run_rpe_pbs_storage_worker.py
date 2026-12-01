@@ -14,6 +14,13 @@ import zipfile
 
 
 COMPUTE_DU_TIMEOUT = 150
+MAX_COMPUTE_DU_TIMEOUT = 600
+
+
+def scan_timeout(seconds):
+    if type(seconds) not in (int, float) or not 0 <= seconds < float('inf'):
+        return COMPUTE_DU_TIMEOUT
+    return max(COMPUTE_DU_TIMEOUT, int(min(MAX_COMPUTE_DU_TIMEOUT, 2*seconds+30)))
 
 
 class GatewayStorage:
@@ -52,13 +59,15 @@ class GatewayStorage:
                 # sampler, low disk space or a quota near its limit fails closed.
                 if (type(used) is int and 0 <= used <= policy['limit_bytes'] * 95 // 100
                         and report.get('accepting_new_jobs') is True
-                        and type(measured) in (int, float) and 0 <= measured <= COMPUTE_DU_TIMEOUT
-                        and 0 <= elapsed <= age + COMPUTE_DU_TIMEOUT):
+                        and type(measured) in (int, float) and 0 <= measured <= MAX_COMPUTE_DU_TIMEOUT
+                        and 0 <= elapsed <= age + MAX_COMPUTE_DU_TIMEOUT):
                     active = json.loads(self.in_progress.read_bytes())
                     started = active['started_epoch']
-                    if (active['policy'] == data['policy']
+                    timeout = active.get('timeout_seconds', COMPUTE_DU_TIMEOUT)
+                    if (type(timeout) is int and 0 < timeout <= MAX_COMPUTE_DU_TIMEOUT
+                            and active['policy'] == data['policy']
                             and generation <= started <= generation + age
-                            and 0 <= time.time()-started <= COMPUTE_DU_TIMEOUT):
+                            and 0 <= time.time()-started <= timeout):
                         minimum = report.get('filesystem_min_free_bytes', policy['limit_bytes']//10)
                         roots = policy['roots']
                         if isinstance(roots, dict):
@@ -415,18 +424,32 @@ def main():
                 os.nice(5)
             except OSError:
                 pass
+            timeout = COMPUTE_DU_TIMEOUT
+            try:
+                previous = json.loads(shared_sample.read_bytes())
+                if previous['policy'] == observer.policy_fingerprint(policy):
+                    timeout = scan_timeout(previous['report'].get('measurement_seconds'))
+            except (OSError, KeyError, ValueError, TypeError):
+                pass
             while not stop_sampling.is_set():
                 marker = observer.in_progress
                 temp = marker.with_suffix('.tmp')
                 retry_measurement = False
                 try:
+                    started = time.monotonic()
                     temp.write_text(json.dumps(dict(policy=observer.policy_fingerprint(policy),
-                                                    started_epoch=time.time())))
+                                                    started_epoch=time.time(), timeout_seconds=timeout)))
                     os.replace(temp, marker)
                     # No spool/caches on this measurement-only path.
                     # The same byte policy and exclusions still apply.
                     result = sample_report(shared_policy, refresh=False, proactive=True, measurement_only=True,
-                                           du_timeout=COMPUTE_DU_TIMEOUT)
+                                           du_timeout=timeout)
+                    if result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
+                        if time.monotonic()-started >= timeout:
+                            print('PBS storage measurement unavailable after %ds' % timeout, file=sys.stderr, flush=True)
+                            timeout = min(MAX_COMPUTE_DU_TIMEOUT, 2*timeout)
+                    else:
+                        timeout = scan_timeout(result.get('measurement_seconds'))
                     # Preserve the actual sample epoch, not the time a second
                     # allocation reads it. An unavailable scan never renews a
                     # previously positive measurement.
@@ -446,7 +469,11 @@ def main():
                             used_bytes=None, accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE')))
                     if result and result.get('reclaim_pending'):
                         maintenance_due.set()
-                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                    if isinstance(error, subprocess.TimeoutExpired):
+                        print('PBS storage scan timed out after %ds' % timeout, file=sys.stderr, flush=True)
+                        timeout = min(MAX_COMPUTE_DU_TIMEOUT, 2*timeout)
+                        retry_measurement = True
                     try:
                         storage.atomic_json(sample, dict(policy=observer.policy_fingerprint(policy),
                             sampled_epoch=time.time(), report=dict(limit_bytes=policy['limit_bytes'],

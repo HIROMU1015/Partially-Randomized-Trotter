@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -226,16 +227,31 @@ def apply(directory, *, generation=None):
     return result
 
 
-def process_inbox(generation):
+def temporary_assignment_error(error):
+    return (isinstance(error, (OSError, subprocess.TimeoutExpired)) and not isinstance(error, PermissionError)
+            or isinstance(error, RuntimeError) and str(error).startswith('qstat failed:'))
+
+
+def process_inbox(generation, retries=None):
     """A newer keeper can apply a small assignment packet directly when idle."""
     for directory in sorted((generation/'assignments').glob('*')):
         if (not directory.is_dir() or not re.fullmatch(r'[0-9a-f]{32}', directory.name)
                 or (directory/'APPLIED.json').exists() or (directory/'HOLD.json').exists()):
             continue
+        if retries and directory in retries and time.monotonic() < retries[directory][0]:
+            continue
         try:
             apply(directory, generation=generation)
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+            if temporary_assignment_error(error):
+                if retries is not None:
+                    delay = min(30, 2*retries.get(directory, (0, 1))[1])
+                    retries[directory] = (time.monotonic()+delay, delay)
+                print('PBS assignment will retry: '+str(error), file=sys.stderr, flush=True)
+                continue
             exact_file(directory/'HOLD.json', encode({'reason': str(error)}))
+        if retries is not None:
+            retries.pop(directory, None)
 
 
 def apply_command(directory):
@@ -244,7 +260,8 @@ def apply_command(directory):
     try:
         return apply(directory)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
-        exact_file(Path(directory)/'HOLD.json', encode({'reason': str(error)}))
+        if not temporary_assignment_error(error):
+            exact_file(Path(directory)/'HOLD.json', encode({'reason': str(error)}))
         raise
 
 

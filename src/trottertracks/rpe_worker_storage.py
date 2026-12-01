@@ -1228,14 +1228,17 @@ def parent_compute_storage_report(policy):
         if 0 <= age <= 30:
             return report
         used = report.get('used_bytes')
-        if (0 <= age <= 180 and type(used) is int and used <= policy['limit_bytes']*95//100
-                and report.get('accepting_new_jobs') and isinstance(report.get('measurement_seconds'), (int,float))):
+        measured = report.get('measurement_seconds')
+        if (0 <= age <= 630 and type(used) is int and 0 <= used <= policy['limit_bytes']*95//100
+                and report.get('accepting_new_jobs') is True and type(measured) in (int,float)
+                and 0 <= measured <= 600):
             active = json.loads(sample.with_name('STORAGE_SAMPLE_IN_PROGRESS.json').read_bytes())
             started = active['started_epoch']
-            if (active['policy'] == data['policy'] and epoch <= started <= epoch+30
-                    and 0 <= time.time()-started <= 150):
+            timeout = active.get('timeout_seconds', 150)
+            if (type(timeout) is int and 0 < timeout <= 600 and active['policy'] == data['policy']
+                    and epoch <= started <= epoch+30 and 0 <= time.time()-started <= timeout):
                 existing = [Path(root) for root in policy['roots'] if Path(root).exists()]
-                if existing and all(shutil.disk_usage(root).free >= report.get('filesystem_min_free_bytes',0)
+                if existing and all(shutil.disk_usage(root).free >= report.get('filesystem_min_free_bytes',policy['limit_bytes']//10)
                                     for root in existing):
                     return dict(report, measurement_in_progress=True, measurement_age_seconds=age)
     except (OSError, ValueError, KeyError, TypeError):

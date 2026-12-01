@@ -421,6 +421,7 @@ def publish_staged_files(stage, job, *, capture_signature=False):
 
 
 class Server(ThreadingHTTPServer):
+    request_queue_size = 256
     daemon_threads = True
     allow_reuse_address = True
 

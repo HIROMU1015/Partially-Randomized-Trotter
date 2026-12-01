@@ -456,3 +456,25 @@ def test_batched_worker_reports_rollback_whole_transaction_on_io_failure(tmp_pat
     assert all(row['state']=='RUNNING' for row in store.report_worker_states(packets))
     assert all(row['state']=='RUNNING' for row in store.report_worker_states(packets))
     assert sum(e['event']=='RUNNING' for e in store.events())==2
+
+
+def test_controller_reuses_idle_connection_without_sharing_transactions(tmp_path):
+    import sqlite3
+    import pytest
+    store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
+    with store._connection() as first:
+        with store._connection() as concurrent:
+            assert first is not concurrent
+    with store._connection(write=True) as reused:
+        assert reused is concurrent
+        assert reused.execute('PRAGMA synchronous').fetchone()[0] == 2
+    with pytest.raises(RuntimeError):
+        with store._connection(write=True) as broken:
+            broken.execute("INSERT INTO events(job_id,event,epoch,detail) VALUES ('job','test',0,'{}')")
+            raise RuntimeError('lost update')
+    assert store.events() == []
+    with store._connection() as last:
+        assert last is not broken
+    store.close_connections()
+    with pytest.raises(sqlite3.ProgrammingError):
+        last.execute('SELECT 1')
