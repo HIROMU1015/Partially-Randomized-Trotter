@@ -164,7 +164,7 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(ex.store.row(task.job.name)['attempt_id'],original['attempt_id'])
         self.assertEqual(ex.store.technical_retry_charges('PR_PAULI'),0)
 
-    def test_unknown_without_exit_proof_can_requeue_when_all_slots_are_occupied(self):
+    def test_unknown_only_requeues_after_release_when_all_slots_are_occupied(self):
         ex=self.executor(capacity=1)
         task=self.enqueue(ex,'uncertain-exit')
         original,=self.poll(ex,1)['assignments']
@@ -174,6 +174,14 @@ class ControllerFailures(unittest.TestCase):
             db.execute('UPDATE jobs SET updated_epoch=? WHERE job_id=?',(time.time()-100,original['job_id']))
         ex.state.technical_q3_scan_after=0
         self.assertFalse(self.poll(ex,0)['assignments'])
+        self.assertEqual(ex.store.row(task.job.name)['state'],'UNKNOWN')
+        self.assertFalse(self.poll(ex,1)['assignments'])
+        ex.rpc('/v1/state',dict(host_id='server1',job_id=original['job_id'],attempt_id=original['attempt_id'],
+            state='UNKNOWN',detail=dict(automatic_retry=False,resource_released=True)))
+        with ex.store._connection(write=True) as db:
+            db.execute('UPDATE jobs SET updated_epoch=? WHERE job_id=?',(time.time()-100,original['job_id']))
+        ex.state.technical_q3_scan_after=0
+        self.poll(ex,0)
         self.assertEqual(ex.store.row(task.job.name)['state'],'QUEUED')
         retry,=self.poll(ex,1)['assignments']
         self.assertEqual(retry['job_id'],original['job_id'])

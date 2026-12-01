@@ -446,7 +446,8 @@ class JobStore:
 
         with self._connection() as db:
             row = self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone())
-            if not row or row['attempt_id'] != attempt_id or row['state'] not in ('UNKNOWN', 'ACCEPTED'):
+            if (not row or row['attempt_id'] != attempt_id or row['state'] not in ('UNKNOWN', 'ACCEPTED')
+                    or row['state'] == 'UNKNOWN' and row['detail'].get('resource_released') is not True):
                 return None
             count, last = db.execute("SELECT count(*),max(epoch) FROM events "
                 "WHERE job_id=? AND event='Q3_TECHNICAL_REQUEUED'", (job_id,)).fetchone()

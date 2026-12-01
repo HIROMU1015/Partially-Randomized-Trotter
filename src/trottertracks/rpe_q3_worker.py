@@ -409,8 +409,11 @@ def _run_adapter(profile, attempt, mode, output):
             except Exception as error:
                 # A launched adapter still needs its exit receipt on marker/log failure.
                 launch_error = error
-        with Resources.sample_q3_execution(process.pid, measurement_assignment is not None) as sample:
-            code, stopped = PBSAttempt.wait_adapter(process, attempt, owner, exclusive)
+        try:
+            with Resources.sample_q3_execution(process.pid, measurement_assignment is not None) as sample:
+                code, stopped = PBSAttempt.wait_adapter(process, attempt, owner, exclusive)
+        finally:
+            process.wait()  # Retain ownership even if monitoring or marker publication fails.
     receipt = dict(returncode=code if code >= 0 else None, signal=-code if code < 0 else None,
                    wall_seconds=time.monotonic() - started, automatic_retry=False)
     destination = 'PROCESS_RETURN.json' if mode == 'execute' else 'WORKER_' + mode.upper() + '_RETURN.json'
@@ -506,6 +509,15 @@ def supervise(attempt):
         # Recheck the supplied fixed bytes immediately before the scientific launch.
         validate_assignment(profile, assignment, **({'runtime_cache':runtime_cache} if runtime_cache is not None else {}))
         PBSAttempt.before_launch(attempt, PBSAttempt.local_supervisor(attempt), exclusive)
+        if local_horizon := os.environ.get('RPE_PBS_LOCAL_HORIZON'):
+            # A queued assignment or a slow dry-check may have consumed the remaining margin.
+            from .rpe_pbs import fits_request
+            horizon = json.loads(local_horizon)
+            remaining = horizon['deadline'] - time.monotonic()
+            if not fits_request(assignment['request'], {'pbs': dict(accepting=remaining > 0,
+                    remaining_seconds=remaining, minimum_task_seconds=horizon['minimum_task_seconds'])},
+                    horizon['rules'], horizon['host']):
+                raise ValueError('PBS allocation has insufficient remaining time before execution')
         exclusive(attempt / 'SCIENTIFIC_STARTING.json', dict(epoch=time.time(), automatic_retry=False))
         _run_adapter(profile, attempt, 'execute', attempt)
         observed = validate_completed(profile, assignment, attempt)
@@ -1471,8 +1483,12 @@ class Worker:
                             continue
                     elif (now < getattr(self, '_unknown_recheck_after', {}).get(attempt, 0)
                           or state['detail'].get('technical_q3_exit')
-                          or not (attempt/'PROCESS_RETURN.json').is_file()):
+                          or (state['detail'].get('resource_released') and not (attempt/'PROCESS_RETURN.json').is_file())):
                         continue
+                    elif not (attempt/'PROCESS_RETURN.json').is_file():
+                        if not hasattr(self, '_unknown_recheck_after'):
+                            self._unknown_recheck_after = {}
+                        self._unknown_recheck_after[attempt] = now + 5
                 if (state['state'] == 'RUNNING' and self.reported.get(attempt) == state
                         and not (attempt/'PROCESS_RETURN.json').exists()):
                     process = self.processes.get(attempt)
@@ -1497,7 +1513,9 @@ class Worker:
                 assignment=self.records[attempt]
                 if Preparation.is_preparation(assignment):
                     if PBSAttempt.unreleased_unknown(attempt,state):return True
-                elif state['detail'].get('collection_retry_pending') or q3_resource_state(attempt,'UNKNOWN',assignment)!='EXITED':
+                elif (state['detail'].get('collection_retry_pending')
+                      or PBSAttempt.unreleased_unknown(attempt,state)
+                      or q3_resource_state(attempt,'UNKNOWN',assignment)!='EXITED'):
                     return True
         return False
 

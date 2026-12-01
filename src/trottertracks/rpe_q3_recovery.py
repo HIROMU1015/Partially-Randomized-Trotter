@@ -243,8 +243,9 @@ def retry_proof(row, directory, *, historical=False, versions=None):
     detail=row['detail']
     if row['state']=='ACCEPTED' and (detail.get('outcome_status')!='UNKNOWN' or not row.get('completion_sha256')):
         return None
-    if not historical and row['state'] == 'UNKNOWN' and detail.get('collection_retry_pending'):
-        return None  # The worker can still collect the successful original execution.
+    if not historical and row['state'] == 'UNKNOWN':
+        if detail.get('resource_released') is not True or detail.get('collection_retry_pending'):
+            return None  # Preserve a possibly live owner or an outstanding collect-only retry.
     if retry_blocked_by_detail(detail,historical=historical):
         return None
     directory=Path(directory)
@@ -386,7 +387,8 @@ def coverage_holds(directory, db):
         job = directory/'jobs'/row['method']/row['job_id']
         if digest(request) != row['request_sha256']:
             continue
-        proof=retry_proof(row,job,historical=True)
+        # A live block's termination marker does not prove that its worker exited.
+        proof=retry_proof(row,job)
         reason=proof['reason'] if proof else None
         if reason:
             charges = db.execute("SELECT COALESCE(sum(json_extract(detail,'$.charged')),0) FROM events WHERE job_id=? AND event='Q3_TECHNICAL_REQUEUED'",(row['job_id'],)).fetchone()[0]

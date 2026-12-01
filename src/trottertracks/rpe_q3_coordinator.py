@@ -273,6 +273,28 @@ def staged_result_digest(files, *, manifest=None, identities=None):
     return digest_state.hexdigest()
 
 
+def verified_staged_result(stage, job, completion):
+    """Verify the accepted transfer bytes, including legacy diagnostics moved to the job."""
+    if stage.resolve() != stage:
+        raise ValueError('Previous PBS Q3 transfer path differs')
+    files = {}
+    for path in stage.rglob('*'):
+        if path.is_symlink():
+            raise ValueError('Unexpected symlink in accepted Q3 transfer: '+str(path))
+        if path.is_file() and path != stage/'REQUEST.json':
+            files[path.relative_to(stage).as_posix()] = path
+    if staged_result_digest(files) != completion:
+        from .rpe_saved_layout import DIAGNOSTICS
+        previous_count = len(files)
+        for name in DIAGNOSTICS-files.keys():
+            path = job/name
+            if path.is_file() and not path.is_symlink():
+                files[name] = path
+        if len(files) == previous_count or staged_result_digest(files) != completion:
+            return False
+    return True
+
+
 def install_local_result(job, files, manifest, *, identities=None):
     """Install finalized files at trusted owned paths, retaining exact content."""
     job=Path(job);linked_identities={}

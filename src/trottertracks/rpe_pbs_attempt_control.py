@@ -107,7 +107,14 @@ def wait_adapter(process, attempt, owner, write_once):
     """Signal only the private group of this supervisor's unreaped child."""
     if not owner:
         return process.wait(), False
-    while not stop_requested(attempt, owner):
+    while True:
+        try:
+            if stop_requested(attempt, owner):
+                break
+        except OSError:
+            # An unreadable STOP is ambiguous. Remain the owner and reread it
+            # while waiting for this already launched process.
+            pass
         try:
             return process.wait(timeout=1), False
         except subprocess.TimeoutExpired:
@@ -179,7 +186,7 @@ def exit_evidence(attempt, assignment, profile, session_ended):
             and owner['clock_id'] == stamp()['clock_id']):
         if not session_ended(attempt) or detached_child_remains(owner):
             return None
-        return dict(owner, session_ended=True, operator_stop=(attempt/INTERRUPTED).is_file())
+        return dict(owner, session_ended=True, operator_stop=((attempt/INTERRUPTED).is_file() or stop_requested(attempt, owner)))
     # Managed keeper writes SESSION_END only after reaping its detached
     # descendants. Bind the receipt to the old allocation and job; neither a
     # missing receipt nor a different current job ID is sufficient evidence.
@@ -192,7 +199,7 @@ def exit_evidence(attempt, assignment, profile, session_ended):
             and terminal.get('token') == owner['token']
             and terminal.get('job_id') == owner['pbs_job_id']
             and terminal.get('job_state') in ('F','X')):
-        return dict(owner, session_ended=True, operator_stop=(attempt/INTERRUPTED).is_file(),
+        return dict(owner, session_ended=True, operator_stop=((attempt/INTERRUPTED).is_file() or stop_requested(attempt, owner)),
                     scheduler_allocation_end=terminal)
     session = read(prior/'SESSION_START.json') or {}
     ended = read(prior/'SESSION_END.json') or {}
@@ -204,5 +211,5 @@ def exit_evidence(attempt, assignment, profile, session_ended):
             or type(ended.get('epoch')) not in (int, float)
             or ended['epoch'] < session['epoch']):
         return None
-    return dict(owner, session_ended=True, operator_stop=(attempt/INTERRUPTED).is_file(),
+    return dict(owner, session_ended=True, operator_stop=((attempt/INTERRUPTED).is_file() or stop_requested(attempt, owner)),
                 keeper_session_end=ended)

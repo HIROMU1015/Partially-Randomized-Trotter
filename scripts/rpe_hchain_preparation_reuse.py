@@ -112,7 +112,7 @@ def ended_pbs_preparation_part(reference):
         raise ValueError('PBS preparation predecessor PLAN differs')
     plan = json.loads(raw)
     multi = plan.get('settings', {}).get('file_assignment_shared_stop') is True
-    if multi:
+    if multi or not (session/'SESSION_END.json').is_file():
         if not _terminal_multi_pbs_session(session,spec):
             raise ValueError('PBS preparation predecessor session is unresolved')
     else:
@@ -124,14 +124,23 @@ def ended_pbs_preparation_part(reference):
     if part not in {p['id'] for p in packages} or Path(part).name != part:
         raise ValueError('PBS preparation predecessor package differs')
     path = root/'parts'/part
-    if multi:
+    if multi or (root.parent/'recovery').is_dir():
         # One ended session no longer proves the shared package repository
         # is quiescent: another selected node may still own/reopen a package.
         # The same RUN's shared STOP prevents any undispatched session from
         # entering; otherwise require every intended host to be terminal.
         import fcntl
         requested = {w['host_id'] for w in plan['round']['executor']['distributed']['pbs']['workers']}
+        retired = set()
+        successors = set()
+        for marker in (root.parent/'recovery').glob('*/SESSIONS.json'):
+            recovery = _read(marker)
+            if set(recovery['previous']) != requested or set(recovery['selected']) != requested:
+                raise ValueError('Interrupted predecessor fleet differs')
+            retired.update(recovery['previous'].items())
+            successors.update(recovery['selected'].items())
         seen = set()
+        observed = set()
         for sibling in session.parent.iterdir():
             if not (sibling/'SPEC.json').is_file():
                 if (sibling/'SESSION_START.json').exists():
@@ -139,12 +148,18 @@ def ended_pbs_preparation_part(reference):
                 continue
             sibling_spec = _read(sibling/'SPEC.json')
             host = sibling_spec['profile']['host_id']
-            if (host not in requested or host in seen or sibling_spec['token'] != sibling.name
+            if (host not in requested or sibling_spec['token'] != sibling.name
                     or sibling_spec['profile']['pbs']['offline_plan'] != fixed):
                 raise ValueError('PBS multi-node predecessor session differs from its fixed scope')
             if not _terminal_multi_pbs_session(sibling,sibling_spec):
                 raise ValueError('PBS multi-node predecessor has an unsettled sibling session')
-            seen.add(host)
+            observed.add((host,sibling.name))
+            if (host,sibling.name) not in retired:
+                if host in seen:
+                    raise ValueError('Duplicate active predecessor host')
+                seen.add(host)
+        if not successors <= observed:
+            raise ValueError('Interrupted successor still awaiting attachment')
         stop = root/'STOP_REQUESTED.json'
         if seen != requested and (not stop.is_file() or _read(stop).get('reason') != 'USER_REQUESTED_STOP'):
             raise ValueError('PBS multi-node predecessor may still accept unregistered workers')

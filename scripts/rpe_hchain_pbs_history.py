@@ -17,7 +17,7 @@ from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
 from trottertracks.rpe_hchain_mapper import family_key
 from trottertracks.rpe_local0_search import write
-from trottertracks.rpe_q3_coordinator import staged_result_digest
+from trottertracks.rpe_q3_coordinator import verified_staged_result, _same_artifact
 from trottertracks.rpe_q3_store import digest
 
 
@@ -143,24 +143,10 @@ def raw_history(part, seeds, adaptive):
                 raise ValueError('Previous PBS Q3 published request differs')
             stage = part/'distributed/transfers'/jid/attempt
             for name in ('OUTCOME.json','PROCESS_RETURN.json'):
-                if not (stage/name).is_file() or not (folder/name).is_file() or not (stage/name).samefile(folder/name):
+                if not (stage/name).is_file() or not _same_artifact(stage/name, folder/name):
                     raise ValueError('Previous PBS Q3 accepted transfer is missing: '+jid)
-            if stage.resolve() != stage:
-                raise ValueError('Previous PBS Q3 transfer path differs')
-            files = {}
-            for path in stage.rglob('*'):
-                if path.is_symlink():
-                    raise ValueError('Unexpected symlink in accepted Q3 transfer: '+str(path))
-                if path.is_file() and path != stage/'REQUEST.json':
-                    files[path.relative_to(stage).as_posix()] = path
-            if staged_result_digest(files) != completion:
-                from trottertracks.rpe_saved_layout import DIAGNOSTICS
-                for name in DIAGNOSTICS-files.keys():
-                    path = folder/name
-                    if path.is_file() and not path.is_symlink():
-                        files[name] = path
-                if staged_result_digest(files) != completion:
-                    raise ValueError('Previous PBS Q3 accepted transfer digest differs')
+            if not verified_staged_result(stage, folder, completion):
+                raise ValueError('Previous PBS Q3 accepted transfer digest differs')
             process = read(folder/'PROCESS_RETURN.json')
             outcome, _ = optimizer.job_outcome(folder)
             if (process.get('returncode') != 0 or process.get('signal') is not None

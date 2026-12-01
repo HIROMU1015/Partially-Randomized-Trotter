@@ -142,3 +142,52 @@ def test_missing_receipt_releases_only_after_verified_session_exit(tmp_path, mon
     assert state['state'] == 'UNKNOWN' and state['detail']['resource_released'] is True
     assert state['detail']['pbs_attempt_exit']['operator_stop'] is False
     assert not (attempt/'PROCESS_RETURN.json').exists()
+
+
+def test_stop_read_error_keeps_waiting_for_same_adapter(tmp_path, monkeypatch):
+    polls = iter([OSError('temporary STOP read failure'), False])
+    def read_stop(attempt, owner):
+        value = next(polls)
+        if isinstance(value, OSError):
+            raise value
+        return value
+
+    class Adapter:
+        calls = 0
+        def wait(self, timeout):
+            self.calls += 1
+            if self.calls == 1:
+                raise subprocess.TimeoutExpired('artificial adapter', timeout)
+            return 0
+
+    adapter = Adapter()
+    monkeypatch.setattr(control, 'stop_requested', read_stop)
+    assert control.wait_adapter(adapter, tmp_path, {'token':'test'}, None) == (0, False)
+    assert adapter.calls == 2
+
+
+def test_expired_allocation_after_dry_check_retains_prelaunch_receipt(tmp_path, monkeypatch):
+    attempt = tmp_path/'job/attempt'
+    attempt.mkdir(parents=True)
+    assignment = dict(job_id='job', attempt_id='attempt', request_sha256='fixed',
+                      request=dict(route={'kind':'artificial'}))
+    worker.atomic(attempt/'ASSIGNMENT.json',assignment)
+    worker.atomic(attempt/'WORKER_PROFILE.json',{})
+    worker.save_state(attempt,'STARTING')
+    horizon = dict(deadline=time.monotonic()+200, rules={'task_seconds':{'q3':60},'drain_seconds':10},
+                   host='pbs-a', minimum_task_seconds=60)
+    monkeypatch.setenv('RPE_PBS_LOCAL_HORIZON', json.dumps(horizon))
+    monkeypatch.setattr(worker,'validate_assignment',lambda *args, **kwargs: assignment['request'])
+    monkeypatch.setattr(worker,'event',lambda *args, **kwargs: None)
+    monkeypatch.setattr(worker.PBSAttempt,'register',lambda *args: None)
+    modes = []
+    def run_adapter(profile, path, mode, output):
+        modes.append(mode)
+        worker.atomic(output/'DRY_CHECK.json',{'status':'DRY_CHECK_PASS'})
+        monkeypatch.setattr(time,'monotonic',lambda: horizon['deadline']-5)
+        return 0
+    monkeypatch.setattr(worker,'_run_adapter',run_adapter)
+    assert worker.supervise(attempt) == 2 and modes == ['dry-check']
+    receipt = worker.read(attempt/'SUPERVISOR_PRELAUNCH_FAILURE.json')
+    assert receipt['attempt_id']=='attempt' and receipt['scientific_execution_started'] is False
+    assert 'remaining time' in receipt['reason'] and not (attempt/'SCIENTIFIC_STARTING.json').exists()

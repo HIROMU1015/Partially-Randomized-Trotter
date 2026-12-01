@@ -324,7 +324,7 @@ def prepared(tmp_path, monkeypatch, hosts=HOSTS, width_count=4, *, shared_quota=
     monkeypatch.setattr(rpe_local0_search, 'Gateway', MockStart)
     monkeypatch.setattr(rpe_pbs.Gateway, 'call', lambda *a, **k: pytest.fail('network call during prepare'))
     monkeypatch.setattr(subprocess, 'run', lambda *a, **k: pytest.fail('external process during prepare'))
-    put(run/'CONTROLLER_CONFIG.json', {'code_root':str(ROOT)})
+    put(run/'CONTROLLER_CONFIG.json', {'code_root':str(ROOT), 'state_directory':str(tmp_path/'state')})
     put(run/'APPLIED_SCOPE.json', dict(run_id=run.name, scope={}, problem_sha256=rpe_local0_search.digest(problem),
                                     round_requested_sha256=rpe_local0_search.digest(spec)))
     put(run/'PROBLEM.json', problem)
@@ -760,15 +760,20 @@ def test_final_export_waits_for_publication_of_accepted_outcome(tmp_path, delta,
     store, row, job = make_attempt(part)
     monkeypatch.setattr(search, '_unexported_jobs', lambda *_: pytest.fail('rescanned H-chain job directories'))
     assert search.export(part) == 0
-    store.complete_hashed('host','job',row['attempt_id'],row['request_sha256'],'1'*64,
+    from trottertracks.rpe_q3_coordinator import staged_result_digest
+    stage = part/'distributed/transfers/job'/row['attempt_id']
+    put(stage/'OUTCOME.json', {'request_id':'job','status':'INCONCLUSIVE'})
+    put(stage/'PROCESS_RETURN.json', {'returncode':0,'signal':None})
+    completion = staged_result_digest({file.name:file for file in stage.iterdir()})
+    store.complete_hashed('host','job',row['attempt_id'],row['request_sha256'],completion,
                           outcome_status='INCONCLUSIVE')
-    put(job/'PROCESS_RETURN.json', {'returncode':0,'signal':None})
+    (job/'PROCESS_RETURN.json').hardlink_to(stage/'PROCESS_RETURN.json')
     put(part/'SEARCH_TERMINATION.json', {'reason':'HCHAIN_SCOPE_COMPLETE'})
     assert search.export(part) == 0
     search.record_coverage(part)
     saved = assignment.read(search.directory/'COVERAGE.json')['parts']['block']
     assert saved['termination'] is None and saved['export_pending'] == 1
-    put(job/'OUTCOME.json', {'request_id':'job','status':'INCONCLUSIVE'})
+    (job/'OUTCOME.json').hardlink_to(stage/'OUTCOME.json')
     assert search.export(part) == 1
     search.record_coverage(part)
     saved = assignment.read(search.directory/'COVERAGE.json')['parts']['block']
@@ -853,3 +858,154 @@ def test_file_assignment_cli_accepts_gateway_apply_alias(monkeypatch, tmp_path, 
     monkeypatch.setattr(sys, "argv", ["rpe_pbs_file_assignment.py", option, str(tmp_path)])
     assignment.main()
     assert applied == [tmp_path]
+
+
+@pytest.mark.parametrize('delta', [False, True])
+def test_replaced_accepted_attempt_and_incomplete_coverage(tmp_path, monkeypatch, delta):
+    from test_rpe_q3_technical_recovery import assignment as make_attempt, age
+    from trottertracks.rpe_q3_coordinator import staged_result_digest
+    from trottertracks.rpe_pbs_offline import all_parts_finished
+    from rpe_pbs_gateway import offline_index
+
+    search = object.__new__(OfflineSearch)
+    search.directory = tmp_path/'shared'
+    search.independent, search.revision, search.profile = True, 0, {}
+    search.plan = dict(schema='RPE_PBS_OFFLINE_PLAN_V2', settings={}, parts=[{'id':'block','owner':'pbs'}],
+                       round={'hchain':{'fixture':True},'executor':{'distributed':{'offline_export_delta':delta}}})
+    part = search.directory/'parts/block'
+    store, first, job = make_attempt(part)
+    from types import SimpleNamespace
+    from threading import Condition
+    from trottertracks import rpe_pbs, rpe_pbs_offline
+    import base64
+    search.plan['parts'][0]['method'] = 'FULL_PF'
+    manager = object.__new__(rpe_pbs.PbsManager)
+    manager.directory, manager.settings, manager.offline_plan = tmp_path/'collector', {}, search.plan
+    manager.executor = SimpleNamespace(computation_source=None,run_dir=tmp_path,state=SimpleNamespace(cv=Condition()))
+    manager.log = lambda *args, **kwargs: None
+    manager._save_offline_cursor = lambda *args: None
+    manager._offline_progress = lambda *args: (dict(jobs=offline_index(search.directory)[0]), None)
+    def chunk(request):
+        raw = (search.directory/'jobs'/request['method']/request['job_id']/request['name']).read_bytes()
+        return dict(size=len(raw), data=base64.b64encode(raw[request['offset']:]).decode(), file_identity=[1,1])
+    monkeypatch.setattr(rpe_pbs, 'Gateway', lambda settings: SimpleNamespace(call=chunk,close=lambda:None))
+    monkeypatch.setattr(rpe_pbs_offline, 'publish_partition_view', lambda path:None)
+    imported = manager.directory/'offline-history/jobs/FULL_PF/job'
+
+    def stage(row, status):
+        source = part/'distributed/transfers/job'/row['attempt_id']
+        put(source/'OUTCOME.json', dict(request_id='job',status=status))
+        put(source/'PROCESS_RETURN.json', dict(returncode=0,signal=None))
+        for name in ('OUTCOME.json','PROCESS_RETURN.json'):
+            (job/name).hardlink_to(source/name)
+        sha = staged_result_digest({path.name:path for path in source.iterdir()})
+        store.complete_hashed('host','job',row['attempt_id'],row['request_sha256'],sha,outcome_status=status)
+        return source
+
+    stage(first,'UNKNOWN')
+    assert search.export(part) == 1
+    manager._collect_independent_history('token')
+    assert assignment.read(imported/'IMPORTED.json')['accepted_owner']['attempt_id'] == first['attempt_id']
+    put(imported/'Q3_EXECUTION_RESOURCES.json', dict(old_attempt=first['attempt_id']))
+    age(store)
+    assert store.requeue_technical_q3('job',first['attempt_id'],3,job)
+    second, = store.claim('host', 1)
+    store.update('host','job',second['attempt_id'],'COMPLETED_PENDING_TRANSFER')
+    put(part/'SEARCH_TERMINATION.json',{'reason':'HCHAIN_SCOPE_COMPLETE'})
+    search.record_coverage(part)
+    assert not all_parts_finished(search.plan,assignment.read(search.directory/'COVERAGE.json')['parts'])
+    source = stage(second,'INCONCLUSIVE')
+    # A damaged staged receipt still shares the published inode. Digest validation catches it.
+    receipt = source/'PROCESS_RETURN.json'
+    original = receipt.read_bytes()
+    receipt.write_bytes(original+b' ')
+    assert search.export(part) == 0
+    search.record_coverage(part)
+    assert not all_parts_finished(search.plan,assignment.read(search.directory/'COVERAGE.json')['parts'])
+    receipt.write_bytes(original)
+    assert search.export(part) == 1
+    assert search.export(part) == 0
+    assert assignment.read(search.directory/'jobs/FULL_PF/job/OUTCOME.json')['status'] == 'INCONCLUSIVE'
+    if delta:
+        records, cursor = offline_index(search.directory,after=1)
+        assert cursor == 2
+    else:
+        from trottertracks.rpe_pbs_offline import export_count
+        assert export_count(search.directory) == 2
+        records = assignment.read(search.directory/'RESULTS.json')
+    assert records['FULL_PF/job']['accepted_owner']['attempt_id'] == second['attempt_id']
+    manager._collect_independent_history('token')
+    manager._collect_independent_history('token')
+    assert assignment.read(imported/'OUTCOME.json')['status'] == 'INCONCLUSIVE'
+    assert assignment.read(imported/'IMPORTED.json')['accepted_owner']['attempt_id'] == second['attempt_id']
+    previous, = (imported/'attempt-history').iterdir()
+    assert assignment.read(previous/'OUTCOME.json')['status'] == 'UNKNOWN'
+    assert (previous/'Q3_EXECUTION_RESOURCES.json').is_file() and not (imported/'Q3_EXECUTION_RESOURCES.json').exists()
+    search.record_coverage(part)
+    assert all_parts_finished(search.plan,assignment.read(search.directory/'COVERAGE.json')['parts'])
+    store.path.rename(store.path.with_suffix('.unavailable'))
+    search.record_coverage(part)
+    saved = assignment.read(search.directory/'COVERAGE.json')['parts']['block']
+    assert saved['termination'] is None and saved['export_hold']=='QUEUE_UNAVAILABLE'
+
+
+@pytest.mark.parametrize('hosts', [('pbs-a',), HOSTS])
+def test_resume_interrupted_reopens_same_packages_after_every_physical_exit(tmp_path, monkeypatch, hosts):
+    run, old, _ = prepare(tmp_path, monkeypatch, hosts=hosts)
+    plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _, multi, packets = assignment.selected_packets(old)
+    original = assignment.read(run/'LAUNCH.json')
+    previous = {}
+    monkeypatch.setattr(assignment, 'on_compute_node', lambda: None)
+    for i, (_, _, _, spec, root) in enumerate(packets):
+        host, token = spec['profile']['host_id'], spec['token']
+        previous[host] = token
+        directory = root/'allocations'/token
+        start = {'job_id':str(i)+'.test', 'epoch':1}
+        physical = str(i)*32
+        put(directory/'SPEC.json',spec)
+        put(directory/'PILOT.json',dict(managed_host=host,token=physical))
+        put(directory/'SESSION_START.json',start)
+        put(directory/'ALLOCATION_END.json',dict(token=token,physical_token=physical,job_id=start['job_id'],
+            job_state='F',job_name='RPE'+physical[:12]))
+    plan_path = Path(spec['profile']['pbs']['offline_plan']['path'])
+    put(plan_path,plan)
+    from test_rpe_q3_technical_recovery import assignment as make_attempt
+    package = plan['packages'][0]['id']
+    part = root/'independent-search/parts'/package
+    store, row, job = make_attempt(part)
+    (part/'OWNER.lock').touch()
+    report = assignment.ended_inventory(plan_path,previous)
+    assert report['packages'][package]['unresolved'][0]['attempt_id'] == row['attempt_id']
+    newer = tmp_path/'resume'
+    slots = {host:'new-'+host for host in hosts}
+    args = (old,newer,report,slots,['/tmp/fixed-inbox'],'/tmp/fixed-gateway')
+    marker = assignment.prepare_interrupted_resume(*args)
+    assert assignment.prepare_interrupted_resume(*args) == marker
+    with pytest.raises(ValueError, match='selection differs'):
+        assignment.prepare_interrupted_resume(old,newer,report,dict.fromkeys(hosts,'another-slot'),args[4],args[5])
+    assert marker['invocation_id'] != original['invocation_id']
+    assert assignment.read(run/'invocations'/original['invocation_id']/'LAUNCH.json') == original
+    with pytest.raises(ValueError):
+        assignment.selected_packets(old)
+    _, _, current = assignment.selected_packets(newer)
+    for _, path, _, spec, root in current:
+        assert assignment.read(path/'OFFLINE_PLAN.json') == plan
+        recovery = assignment.read(path/'ASSIGNMENT.json')['interrupted_resume']
+        assert recovery['previous'] == previous
+        assert spec['token'] not in previous.values()
+        assignment.verify_interrupted_attachment(root,spec,plan,recovery)
+        assignment.verify_interrupted_attachment(root,spec,plan,recovery)
+        foreign = dict(spec, transport_root='/different')
+        with pytest.raises(ValueError,match='fixed worker'):
+            assignment.verify_interrupted_attachment(root,foreign,plan,recovery)
+    assert store.row('job')['attempt_id'] == row['attempt_id']
+    assert store.row('job')['state'] == 'RUNNING' and (job/'SCIENTIFIC_STARTING.json').is_file()
+    control = root/'allocations'/next(iter(previous.values()))/'CONTROL.json'
+    put(control,dict(stop=True))
+    with pytest.raises(ValueError,match='RUN STOP'):
+        assignment.verify_interrupted_attachment(root,spec,plan,recovery)
+    control.unlink()
+    put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP'))
+    with pytest.raises(ValueError,match='RUN STOP'):
+        assignment.verify_interrupted_attachment(root,spec,plan,recovery)

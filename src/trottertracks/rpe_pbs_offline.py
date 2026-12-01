@@ -21,10 +21,14 @@ def delta_export_enabled(plan):
     return (plan.get('round', {}).get('executor', {}).get('distributed') or {}).get('offline_export_delta') is True
 
 
+def manifest_revision(records):
+    return max(len(records), max((r.get('export_revision', 0) for r in records.values()), default=0))
+
+
 def export_count(directory):
     legacy = Path(directory)/'RESULTS.json'
     if legacy.is_file():
-        return len(read(legacy))
+        return manifest_revision(read(legacy))
     index = Path(directory)/'RESULTS.sqlite3'
     if index.is_file():
         with closing(sqlite3.connect(index.resolve().as_uri()+('?mode=rw' if index.with_name(index.name+'-journal').exists() else '?mode=ro'), uri=True, timeout=10)) as db:
@@ -1008,22 +1012,32 @@ class OfflineSearch:
                                                  sample_path=str(self.parts_dir/'STORAGE_USAGE.json'))
             self.storage_ready = True
 
-    def _input_revision(self, part):
+    def _input_revision(self, part, *, child_exit=False):
         # Use the logical queue revision rather than WAL mtime: opening a new
         # process or checkpointing SQLite is not evidence of new inputs.
         db = part/'distributed'/'QUEUE.sqlite3'
         queue = None
+        owned = []
         if db.is_file():
             try:
                 from contextlib import closing
                 with closing(sqlite3.connect(db.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)) as connection:
                     queue = connection.execute('SELECT max(sequence) FROM events').fetchone()[0]
+                    if child_exit:
+                        owned = connection.execute(
+                            "SELECT job_id,attempt_id FROM jobs WHERE host_id='local' AND attempt_id IS NOT NULL "
+                            "AND state IN ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER') "
+                            "ORDER BY job_id").fetchall()
             except sqlite3.OperationalError as error:
                 if not sqlite_busy(error):
                     raise
                 return None  # Do not reopen a held block on an unknown revision.
         paths = (part/'ROUND_RESULT.json', part/'KAPPA_STATE.json',
                  part/'ROUND.json', part/'PROBLEM.json')
+        if child_exit:
+            # An orphaned worker can finish before its controller records a new event.
+            paths += tuple(part/'worker'/job/attempt/name for job, attempt in owned
+                           for name in ('WORKER_STATE.json','PROCESS_RETURN.json','WORKER_COLLECT_RETURN.json'))
         revision = [queue]
         for path in paths:
             try:
@@ -1034,14 +1048,40 @@ class OfflineSearch:
                 revision.append([stat.st_mtime_ns, stat.st_size])
         return revision
 
+    def _child_exit(self, part, code):
+        if (part/'SEARCH_TERMINATION.json').is_file() or (part/'STOP_REQUESTED.json').is_file():
+            return
+        path = part/'BLOCK_STATUS.json'
+        current = read(path) if path.is_file() else {}
+        revision = self._input_revision(part, child_exit=True)
+        reasons = []
+        if (part/'ROUND_RESULT.json').is_file():
+            reasons = sorted({row['stop_reason'] for row in read(part/'ROUND_RESULT.json').get('methods',{}).values()
+                              if row.get('stop_reason')})
+        diagnostic = ''
+        if code and (part/'OFFLINE.log').is_file():
+            with (part/'OFFLINE.log').open('rb') as log:
+                log.seek(max(0, log.seek(0, os.SEEK_END)-4096))
+                lines = log.read().decode(errors='replace').splitlines()
+                diagnostic = next((line.strip()[:512] for line in reversed(lines) if line.strip()), '')
+        signature = [code, reasons, diagnostic, revision[0] if revision else None]
+        failures = current.get('child_failures', 0) + 1 if signature == current.get('child_exit') else 1
+        state = 'CHILD_EXIT_RETRY' if code and failures < 2 else 'WAITING_FOR_CHILD_INPUT'
+        atomic(path, dict(status=state, child_failures=failures, child_exit=signature, input_revision=revision,
+                          returncode=code, observed_epoch=time.time(),
+                          allocation=(self.profile.get('pbs') or {}).get('allocation_dir')))
+
     def _input_wait_unchanged(self, part):
         status = part/'BLOCK_STATUS.json'
-        if not status.is_file():
+        if not status.is_file() or (part/'SEARCH_TERMINATION.json').is_file():
             return False
         saved = read(status)
-        if saved.get('status') != 'WAITING_FOR_INPUTS' or 'input_revision' not in saved:
+        if saved.get('status') not in ('WAITING_FOR_INPUTS', 'WAITING_FOR_CHILD_INPUT') or 'input_revision' not in saved:
             return False
-        revision = self._input_revision(part)
+        if (saved.get('status') == 'WAITING_FOR_CHILD_INPUT' and saved.get('allocation') !=
+                (self.profile.get('pbs') or {}).get('allocation_dir')):
+            return False
+        revision = self._input_revision(part, child_exit=saved['status'] == 'WAITING_FOR_CHILD_INPUT')
         return revision is None or revision == saved['input_revision']
 
     def _hold_input_wait(self, part):
@@ -1067,7 +1107,8 @@ class OfflineSearch:
         if self.process is not None:
             if stop or (not self.independent and not disconnected):
                 self.request_stop()
-            if self.process.poll() is None:
+            code = self.process.poll()
+            if code is None:
                 if time.monotonic() >= self.next_export_at:
                     self.export(self.part)
                     if self.independent:
@@ -1077,7 +1118,9 @@ class OfflineSearch:
                 return True
             added = self.export(self.part)
             if self.independent and not stop:
-                self._hold_input_wait(self.part)
+                self._child_exit(self.part, code)
+                if code == 0:
+                    self._hold_input_wait(self.part)
             self.record_coverage(self.part)
             if added and not self.independent and not (self.part/'SEARCH_TERMINATION.json').exists():
                 self.cursor = (self.cursor-1) % len(self.parts)
@@ -1109,7 +1152,7 @@ class OfflineSearch:
                 if self.independent:
                     coverage = self.directory/'COVERAGE.json'
                     known = read(coverage).get('parts', {}) if coverage.is_file() else {}
-                    if not known.get(part['id'], {}).get('export_reconciled'):
+                    if not known.get(part['id'], {}).get('export_owner_reconciled'):
                         self.export(path)
                         self.record_coverage(path)
                 continue
@@ -1399,6 +1442,13 @@ class OfflineSearch:
                 # Preserve block portability: physical host identity is
                 # attempt-local runtime metadata, never a ROUND field.
                 environment['RPE_Q3_MEASUREMENT_HOST_ID'] = self.profile['host_id']
+            if self.independent and getattr(self, 'allocation_deadline', None) is not None:
+                policy = self.plan['round']['executor']['distributed'].get('pbs') or {}
+                rules = {k: policy[k] for k in ('task_seconds', 'q3_task_seconds', 'preparation_task_seconds',
+                                                'preparation_resource_observations', 'drain_seconds') if k in policy}
+                environment['RPE_PBS_LOCAL_HORIZON'] = json.dumps(dict(
+                    deadline=self.allocation_deadline, host=self.profile['host_id'], rules=rules,
+                    minimum_task_seconds=self.profile['pbs'].get('minimum_task_seconds', 60)))
             allocation = (self.profile.get('pbs') or {}).get('allocation_dir')
             if allocation:
                 # Preserve the physical session for attempt recovery and the
@@ -1410,7 +1460,10 @@ class OfflineSearch:
                                       stdout=log, stderr=subprocess.STDOUT, env=environment, **kwargs)
         self.part = path
         if self.independent:
-            atomic(path/'BLOCK_STATUS.json',dict(status='RUNNING',host_id=self.profile['host_id']))
+            marker = path/'BLOCK_STATUS.json'
+            previous = read(marker) if marker.is_file() else {}
+            atomic(marker, dict(status='RUNNING', host_id=self.profile['host_id'],
+                                **{k:previous[k] for k in ('child_failures','child_exit') if k in previous}))
         self.next_export_at = time.monotonic()+20
         return True
 
@@ -1438,48 +1491,59 @@ class OfflineSearch:
         info = index.stat()
         identity = (info.st_dev, info.st_ino)
         high = db.execute('SELECT coalesce(max(seq),0) FROM results').fetchone()[0]
-        saved, cursor, keys = getattr(self, '_export_key_cache', (None, 0, set()))
+        saved, cursor, keys = getattr(self, '_export_key_cache', (None, 0, {}))
         if saved != identity or high < cursor:
-            cursor, keys = 0, set()
+            cursor, keys = 0, {}
             self._export_methods = {}
             self._export_queues = {}
         if high > cursor:
-            keys.update(row[0] for row in db.execute(
-                'SELECT key FROM results WHERE seq>? AND seq<=?', (cursor, high)))
+            keys.update((key, json.loads(owner) if owner else None) for key, owner in db.execute(
+                "SELECT key,json_extract(record,'$.accepted_owner') FROM results WHERE seq>? AND seq<=?", (cursor, high)))
         self._export_key_cache = identity, high, keys
         return keys
 
-    def _accepted_export_jobs(self, part, known):
+    def _accepted_export_jobs(self, part, known, *, delta=False):
         """Follow committed acceptance events from the independent H-chain controller."""
         queue = part/'distributed/QUEUE.sqlite3'
-        if not (independent_plan(self.plan) and self.plan['round'].get('hchain') and queue.is_file()):
+        if not independent_plan(self.plan):
             return None
+        if not queue.is_file():
+            return {}  # No owner can be verified until the original queue is available.
         cache = getattr(self, '_export_queues', None)
         if cache is None:
             cache = self._export_queues = {}
         info = queue.stat()
         identity = info.st_dev, info.st_ino
-        saved, cursor, waiting = cache.get(part, (None, 0, set()))
+        saved, cursor, waiting = cache.get(part, (None, 0, {}))
         with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
             db.execute('BEGIN')
-            if saved != identity and 'sequence' not in {row[1] for row in db.execute('PRAGMA table_info(events)')}:
-                return None  # Older layouts discover receipts from their job directories.
-            high = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
-            if saved != identity or high < cursor:
-                waiting = set()
-                rows = db.execute("SELECT method,job_id,state FROM jobs WHERE state='ACCEPTED'")
+            cold = saved != identity
+            if cold and 'sequence' not in {row[1] for row in db.execute('PRAGMA table_info(events)')}:
+                cold = True  # Older queues need a fresh owner snapshot on each pass.
+                high = None
             else:
-                rows = db.execute("""SELECT DISTINCT j.method,j.job_id,j.state FROM events e
+                high = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
+            fields = ("j.method,j.job_id,j.state,j.attempt_id,j.completion_sha256,j.request_sha256,"
+                      "json_extract(j.detail,'$.prior_partition_reuse')")
+            if cold or high is None or cursor is None or high < cursor:
+                waiting = {}
+                rows = db.execute(f"SELECT {fields} FROM jobs j WHERE state='ACCEPTED'")
+            else:
+                rows = db.execute(f"""SELECT DISTINCT {fields} FROM events e
                     JOIN jobs j ON j.job_id=e.job_id WHERE e.sequence>? AND e.sequence<=?
                     AND e.event IN ('ACCEPT','REUSE_PARTITION_PREPARATION','Q3_TECHNICAL_REQUEUED')""",
                     (cursor, high))
-            for method, job, state in rows:
+            for method, job, state, attempt, completion, request_sha, reused in rows:
                 path = part/'jobs'/method/job
                 if state == 'ACCEPTED':
-                    waiting.add(path)
+                    waiting[path] = (dict(attempt_id=attempt, completion_sha256=completion), request_sha, reused)
                 else:
-                    waiting.discard(path)
-        waiting = {p for p in waiting if p.parent.name.replace(':', '-')+'/'+p.name not in known}
+                    waiting.pop(path, None)
+        for path, (owner, _, _) in list(waiting.items()):
+            key = path.parent.name.replace(':', '-')+'/'+path.name
+            published = known.get(key) if delta else (known.get(key) or {}).get('accepted_owner')
+            if published == owner:
+                del waiting[path]
         cache[part] = identity, high, waiting
         return waiting
 
@@ -1530,9 +1594,8 @@ class OfflineSearch:
                 self._export_methods = {}
                 self._export_queues = {}
         known = self._delta_export_keys(delta) if delta is not None else published
-        candidates = self._accepted_export_jobs(part, known) if getattr(self, 'plan', None) else None
-        if candidates is None:
-            candidates = self._unexported_jobs(part, known)
+        owners = self._accepted_export_jobs(part, known, delta=delta is not None) if getattr(self,'plan',None) else None
+        candidates = list(owners) if owners is not None else self._unexported_jobs(part, known)
         for job in candidates:
             outcome = job/'OUTCOME.json'
             if not outcome.is_file():
@@ -1550,10 +1613,34 @@ class OfflineSearch:
             if any(not (job/name).is_file() for name in names):
                 incomplete += 1
                 continue
-            receipt = read(job/'PROCESS_RETURN.json')
             request = read(job/'REQUEST.json')
+            source = job
+            owner = None
+            if owners is not None:
+                owner, request_sha, reused = owners[job]
+                if not all(owner.values()) or digest(request) != request_sha:
+                    incomplete += 1
+                    continue
+                if not reused:
+                    try:
+                        from ._pipeline_q3_coordinator import _same_artifact, verified_staged_result
+                    except ImportError:
+                        from .rpe_q3_coordinator import _same_artifact, verified_staged_result
+                    source = part/'distributed/transfers'/job.name/owner['attempt_id']
+                    try:
+                        verified = (all((source/name).is_file() and _same_artifact(source/name, job/name)
+                                        for name in ('OUTCOME.json','PROCESS_RETURN.json'))
+                                    and verified_staged_result(source, job, owner['completion_sha256']))
+                    except (OSError, ValueError):
+                        verified = False
+                    if not verified:
+                        incomplete += 1
+                        continue
+            receipt = read(source/'PROCESS_RETURN.json')
             if (receipt.get('returncode') != 0 or receipt.get('signal') is not None
                     or request.get('request_id') != job.name):
+                if owners is not None and request.get('request_id') == job.name:
+                    owners.pop(job)  # A fresh ACCEPT event reopens this candidate.
                 continue
             origin = None
             if self.independent and method.startswith('PREPARATION-'):
@@ -1598,9 +1685,16 @@ class OfflineSearch:
             destination.mkdir(parents=True, exist_ok=True)
             try:
                 for name in names:
-                    publish_result_file(job/name, destination/name)
+                    publish_result_file((job if name == 'REQUEST.json' else source)/name, destination/name)
                 records[key] = dict(part=part.name, files={name: (destination/name).stat().st_size
                                                            for name in names})
+                if owner:
+                    records[key]['accepted_owner'] = owner
+                    hashes = {}
+                    for name in names:
+                        with (destination/name).open('rb') as stream:
+                            hashes[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+                    records[key]['receipt_sha256'] = hashes
                 if input_artifacts:
                     records[key]['input_artifacts'] = input_artifacts
             except OSError as error:
@@ -1612,6 +1706,7 @@ class OfflineSearch:
                     from .rpe_q3_worker import event
                     event(self.profile, 'PBS_INDEPENDENT_EXPORT_PENDING', job=job.name, reason=str(error))
                 pending[key] = str(error)
+                records.pop(key, None)
                 incomplete += 1
                 continue
             getattr(self, 'export_pending', {}).pop(key, None)
@@ -1643,9 +1738,12 @@ class OfflineSearch:
         if new:
             if delta is not None:
                 with delta:
-                    delta.executemany('INSERT INTO results(key,record) VALUES (?,?)',
+                    delta.executemany('INSERT OR REPLACE INTO results(key,record) VALUES (?,?)',
                         [(key,json.dumps(item,sort_keys=True,separators=(',',':'))) for key,item in records.items()])
             else:
+                revision = manifest_revision(published)
+                for index, record in enumerate(records.values(), start=1):
+                    record['export_revision'] = revision + index
                 published = {**published, **records}
                 atomic(manifest, published)
             self.revision += new
@@ -1696,11 +1794,11 @@ class OfflineSearch:
 
     def _missing_accepted_exports(self, db, part):
         """Reconcile accepted owners against the published index at termination."""
-        rows = db.execute("SELECT method,job_id,json_extract(detail,'$.outcome_status') "
+        rows = db.execute("SELECT method,job_id,json_extract(detail,'$.outcome_status'),attempt_id,completion_sha256 "
                           "FROM jobs WHERE state='ACCEPTED'")
         manifest = self.directory/'RESULTS.json'
         if manifest.is_file():
-            published = read(manifest)
+            published = {k:v.get('accepted_owner') for k,v in read(manifest).items()}
         elif (self.directory/'RESULTS.sqlite3').is_file():
             index = (self.directory/'RESULTS.sqlite3').resolve().as_uri()+'?mode=ro'
             with closing(sqlite3.connect(index, uri=True, timeout=1)) as connection:
@@ -1708,18 +1806,31 @@ class OfflineSearch:
         else:
             published = {}
         missing = 0
-        for method, job, status in rows:
-            if method.replace(':', '-')+'/'+job in published:
+        for method, job, status, attempt, completion in rows:
+            key = method.replace(':', '-')+'/'+job
+            if key in published:
+                if independent_plan(getattr(self,'plan',{})) and published[key] != dict(
+                        attempt_id=attempt, completion_sha256=completion):
+                    missing += 1
                 continue
-            if status in (None, 'UNKNOWN', 'PREPARATION_FAILED'):
+            if attempt and completion and status in (None, 'UNKNOWN', 'PREPARATION_FAILED'):
                 # A positively failed exit is intentionally excluded from export.
                 # UNKNOWN alone cannot identify the adapter's exit status.
-                path = part/'jobs'/method/job/'PROCESS_RETURN.json'
+                source = part/'distributed/transfers'/job/attempt
+                path = source/'PROCESS_RETURN.json'
                 if path.is_file():
                     receipt = read(path)
                     if receipt.get('signal') is not None or (type(receipt.get('returncode')) is int
                                                              and receipt['returncode'] != 0):
-                        continue
+                        try:
+                            from ._pipeline_q3_coordinator import verified_staged_result
+                        except ImportError:
+                            from .rpe_q3_coordinator import verified_staged_result
+                        try:
+                            if verified_staged_result(source, part/'jobs'/method/job, completion):
+                                continue
+                        except (OSError, ValueError):
+                            pass  # Unverifiable evidence still counts as pending.
             missing += 1
         return missing
 
@@ -1751,6 +1862,9 @@ class OfflineSearch:
                         missing = self._missing_accepted_exports(connection, part)
                         from .rpe_q3_recovery import coverage_holds
                         technical_holds=list(coverage_holds(part,connection))
+                        if independent_plan(getattr(self, 'plan', {})):
+                            released = sum(row['state'] == 'UNKNOWN' for row in technical_holds)
+                            missing += sum(n.get('UNKNOWN', 0) for n in counts.values()) - released
                     policy=self.profile.get('pbs',{}).get('successor_task_estimates')
                     if self.independent and policy is not None:
                         seconds=queued_independent_q3_seconds(connection,policy,self.profile['host_id'],part=part)
@@ -1760,11 +1874,19 @@ class OfflineSearch:
                     raise
                 return  # Keep the last valid coverage; do not end the worker.
         observed = dict(counts=counts, termination=termination)
-        if termination and self.independent and not missing:
+        if termination and self.independent and independent_plan(getattr(self, 'plan', {})):
+            if not db.is_file():
+                observed['export_hold'] = 'QUEUE_UNAVAILABLE'
+                observed['termination'] = None
+            missing += sum(total.get(state, 0) for total in counts.values()
+                           for state in ('ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER'))
+        if observed['termination'] and self.independent and not missing:
             observed['export_reconciled'] = True
+            observed['export_owner_reconciled'] = True
         if technical_holds:observed['technical_q3_holds']=technical_holds
         if (incomplete := max(missing, getattr(self,'_delta_export_pending',{}).get(part.name, 0))):
             observed.pop('export_reconciled', None)
+            observed.pop('export_owner_reconciled', None)
             observed['termination'] = None
             observed['export_pending'] = incomplete
         if self.independent:
@@ -1809,13 +1931,15 @@ class OfflineSearch:
 def advance_independent(worker, control):
     """The node-local search is primary, not a fallback for a broken SSH."""
     search = worker.offline_search
+    if hasattr(worker, 'deadline'):
+        search.allocation_deadline = worker.deadline
     marker = worker.directory/'INDEPENDENT_ACTIVE'
     active = False
     coverage = search.directory/'COVERAGE.json'
     if search.process is None and not search.pending() and coverage.is_file():
         saved = read(coverage).get('parts', {})
         if (all_parts_finished(search.plan, saved)
-                and all(saved[p['id']].get('export_reconciled') for p in pbs_units(search.plan))):
+                and all(saved[p['id']].get('export_owner_reconciled') for p in pbs_units(search.plan))):
             worker.offline_active = False
             marker.unlink(missing_ok=True)
             return False

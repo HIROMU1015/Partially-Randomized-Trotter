@@ -195,6 +195,8 @@ def apply(directory, *, generation=None):
         # The ordinary attach/claim path owns the terminal receipt.
         control = root/'allocations'/spec['token']/'CONTROL.json'
         pilot.atomic(control, dict(pilot.read(control, {}), stop=True, release_when_idle=True))
+    if resume := packet.get('interrupted_resume'):
+        verify_interrupted_attachment(root, spec, plan, resume)
     launcher = packet.get('launcher')
     if launcher is not None:
         if launcher['path'] != spec['python'] or hashlib.sha256(Path(launcher['path']).read_bytes()).hexdigest() != launcher['sha256']:
@@ -244,6 +246,21 @@ def apply_command(directory):
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         exact_file(Path(directory)/'HOLD.json', encode({'reason': str(error)}))
         raise
+
+
+def write_delivery(local, packet, plan, parent, interpreter, remote_script, alias, run):
+    session = packet['spec']
+    token = session['token']
+    exact_file(local/'ASSIGNMENT.json', encode(packet))
+    exact_file(local/'OFFLINE_PLAN.json', encode(plan))
+    destination = str(Path(parent)/token)
+    job = '\n'.join(['#!/bin/bash', '#PBS -N RPEa'+token[:11],
+                    '#PBS -q '+session['resources']['queue'], '#PBS -l select=1:ncpus=1:mem=1gb',
+                    '#PBS -l walltime=00:05:00', '#PBS -r n', 'set -eu', 'umask 077',
+                    'exec '+shlex.join([interpreter, '-B', remote_script, '--apply-assignment', destination]), ''])
+    exact_file(local/'attach.pbs', job.encode())
+    exact_file(local/'DELIVERY.json', encode(dict(run=str(run), token=token,
+        destination=destination, gateway=remote_script, ssh_alias=alias)))
 
 
 def prepare(run, output, remote_packet, remote_script, instruction):
@@ -327,16 +344,8 @@ def prepare(run, output, remote_packet, remote_script, instruction):
                 packet = dict(root=str(root), spec=session)
                 if launcher and session['python'] == launcher['path']:
                     packet['launcher'] = launcher
-                exact_file(local/'ASSIGNMENT.json', encode(packet))
-                exact_file(local/'OFFLINE_PLAN.json', encode(plan))
-                destination = str(Path(parents[host])/token)
-                job = '\n'.join(['#!/bin/bash', '#PBS -N RPEa'+token[:11],
-                                '#PBS -q '+session['resources']['queue'], '#PBS -l select=1:ncpus=1:mem=1gb',
-                                '#PBS -l walltime=00:05:00', '#PBS -r n', 'set -eu', 'umask 077',
-                                'exec '+shlex.join([interpreter, '-B', remote_script, '--apply-assignment', destination]), ''])
-                exact_file(local/'attach.pbs', job.encode())
-                exact_file(local/'DELIVERY.json', encode(dict(run=str(confirmed_run), token=token,
-                    destination=destination, gateway=remote_script, ssh_alias=manager.settings['ssh_alias'])))
+                write_delivery(local, packet, plan, parents[host], interpreter, remote_script,
+                               manager.settings['ssh_alias'], confirmed_run)
             if multi:
                 exact_file(output/'DELIVERY.json', encode(dict(run=str(confirmed_run), sessions=tokens)))
             # Treat a deliverable attachment intent as an unresolved owner
@@ -605,7 +614,7 @@ def ended_inventory(plan_path, sessions):
                     pilot.stop_session(directory)
         end_path = directory/'SESSION_END.json'
         end = read(end_path) if end_path.is_file() else None
-        if end is None and plan['settings'].get('file_assignment_shared_stop') is True and all(
+        if end is None and all(
                 (directory/name).is_file() for name in ('SPEC.json','PILOT.json','SESSION_START.json')):
             # A walltime/physical-node exit can kill the keeper before it
             # writes SESSION_END. Use the existing positive scheduler-end
@@ -722,6 +731,138 @@ def ended_inventory(plan_path, sessions):
                 namespace=root.name, plan_sha256=sha, sessions=records, packages=packages)
 
 
+def verify_interrupted_attachment(root, spec, plan, resume):
+    """Fence a single successor fleet on the compute filesystem before any attachment."""
+    import fcntl
+    previous, selected = resume['previous'], resume['selected']
+    hosts = set(plan_hosts(plan))
+    if (set(previous) != hosts or set(selected) != hosts or len(set(selected.values())) != len(hosts)
+            or set(previous.values()) & set(selected.values()) or selected[spec['profile']['host_id']] != spec['token']):
+        raise ValueError('Interrupted recovery session set differs')
+    fixed = spec['profile']['pbs']['offline_plan']
+    marker = root/'recovery'/hashlib.sha256(encode(previous)).hexdigest()
+    marker.mkdir(parents=True, exist_ok=True)
+    with (marker/'OWNER.lock').open('a+b') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        controls = [root/'allocations'/token/'CONTROL.json' for token in previous.values()]
+        if ((root/'independent-search/STOP_REQUESTED.json').exists()
+                or any(path.is_file() and read(path).get('stop') is True for path in controls)):
+            raise ValueError('Interrupted recovery encountered a RUN STOP')
+        record = marker/'SESSIONS.json'
+        if not record.is_file():
+            inventory = ended_inventory(fixed['path'], previous)
+            check_interrupted_inventory(inventory, plan, root, previous)
+        before = read(root/'allocations'/previous[spec['profile']['host_id']]/'SPEC.json')
+        def fixed_fields(value):
+            return {k:v for k,v in value.items() if k not in ('token','managed_reservation','managed_handoff')}
+        if fixed_fields(before) != fixed_fields(spec) or not spec.get('managed_reservation'):
+            raise ValueError('Interrupted recovery changed the fixed worker or resources')
+        exact_file(record, encode(resume))
+
+
+def check_interrupted_inventory(inventory, plan, root, previous):
+    rows = inventory['sessions']
+    if (inventory.get('namespace') != root.name or inventory.get('plan_sha256') != hashlib.sha256(encode(plan)).hexdigest()
+            or set(rows) != set(previous) or set(inventory['packages']) != {p['id'] for p in plan['packages']}
+            or inventory.get('status') not in ('PASS','HOLD')):
+        raise ValueError('Interrupted inventory differs from the selected RUN')
+    interrupted = False
+    for host, token in previous.items():
+        row = rows[host]
+        if row.get('session') != token:
+            raise ValueError('Interrupted inventory names another session')
+        end, proof = row.get('session_end') or {}, row.get('allocation_end') or {}
+        if proof:
+            binding = row.get('pilot') or {}
+            physical = binding.get('token')
+            if (end or binding.get('managed_host') != host or not physical or proof.get('token') != token
+                    or proof.get('physical_token') != physical or proof.get('job_state') not in ('F','X')
+                    or not proof.get('job_id') or proof['job_id'] != (row.get('session_start') or {}).get('job_id')
+                    or proof.get('job_name') != 'RPE'+physical[:12]):
+                raise ValueError('Interrupted allocation identity differs')
+            interrupted = True
+        elif end.get('reason') in ('WORKER_EXIT', 'WORKER_ERROR'):
+            if type(end.get('returncode')) is not int or (end['reason']=='WORKER_EXIT') != (end['returncode']==0):
+                raise ValueError('Interrupted worker exit differs')
+            interrupted |= end['reason'] == 'WORKER_ERROR'
+        else:
+            raise ValueError('Missing ended worker or allocation')
+    if not interrupted:
+        raise ValueError('Use ordinary handoff for a normally ended RUN')
+
+
+def prepare_interrupted_resume(prior, output, inventory, reservations, remote_packet, remote_script):
+    """Resume the same fixed packages and original ledgers on replacement keepers."""
+    from trottertracks.rpe_local0_search import locked, write
+    from trottertracks.rpe_pbs_state import read_pbs_state, StateJournal
+    prior, output = Path(prior).resolve(), Path(output).resolve()
+    if prior == output or not Path(remote_script).is_absolute():
+        raise ValueError('Use a separate recovery packet and fixed compute-site entry')
+    run = Path(read(prior/'DELIVERY.json')['run'])
+    with locked(Path(read(run/'CONTROLLER_CONFIG.json')['state_directory'])):
+        current = read(run/'LAUNCH.json')
+        if any((run/name).exists() for name in ('STOP_REQUESTED.json','EXIT.json','PBS_FILE_ASSIGNMENT_RECOVERY.json')):
+            raise ValueError('Interrupted recovery cannot reopen a stopped or finalized RUN')
+        if current.get('packet') == str(output) and current.get('previous_packet') == str(prior):
+            _, _, packets = selected_packets(output)
+            hosts = {spec['profile']['host_id'] for _, _, _, spec, _ in packets}
+            parents = remote_parents(remote_packet, hosts)
+            if set(reservations) != hosts:
+                raise ValueError('Interrupted recovery reservation set differs')
+            for _, _, delivery, spec, _ in packets:
+                host = spec['profile']['host_id']
+                if (spec['managed_reservation']['slot'] != reservations[host] or
+                        Path(delivery['destination']).parent != Path(parents[host]) or
+                        delivery['gateway'] != remote_script):
+                    raise ValueError('Interrupted recovery selection differs from the prepared packet')
+            return current
+        run, multi, packets = selected_packets(prior)
+        plan = read(run/'PBS_PARTITION_PLAN.json')
+        previous = {s['profile']['host_id']:s['token'] for _,_,_,s,_ in packets}
+        if set(reservations) != set(previous) or len(set(reservations.values())) != len(previous) or not all(
+                re.fullmatch(r'[A-Za-z0-9_.-]+',slot) and slot not in ('.','..') for slot in reservations.values()):
+            raise ValueError('Select a distinct managed reservation for each previous host')
+        root = packets[0][4]
+        check_interrupted_inventory(inventory, plan, root, previous)
+        parents = remote_parents(remote_packet, previous)
+        old = run/'invocations'/current['invocation_id']
+        exact_file(old/'INTERRUPTED_INVENTORY.json', encode(inventory))
+        # Retrying an interrupted preparation selects the same invocation and packets.
+        invocation = uuid.uuid5(uuid.NAMESPACE_URL, str(run)+':'+current['invocation_id']+':resume').hex
+        selected = {h: uuid.uuid5(uuid.UUID(invocation), h).hex for h in previous}
+        recovery = dict(previous=previous, selected=selected)
+        exact_file(old/'INTERRUPTED_RESUME.json', encode(dict(output=str(output), reservations=reservations,
+                    parents=parents, entry=remote_script, sessions=selected)))
+        state_path = run/'distributed/pbs/STATE.json'
+        saved = old/'PBS_STATE.before-resume.json'
+        if not saved.exists():
+            exact_file(saved, encode(read_pbs_state(state_path)))
+        state = read(saved)
+        python = read(run/'distributed/pbs/SETTINGS.json')['gateway_python']
+        for _, path, delivery, before, _ in packets:
+            host = before['profile']['host_id']
+            spec = deepcopy(before)
+            spec.pop('managed_handoff', None)
+            spec['managed_reservation'] = dict(slot=reservations[host], minimum_remaining_seconds=
+                (before.get('managed_reservation') or {}).get('minimum_remaining_seconds',30))
+            spec['token'] = selected[host]
+            packet = dict(read(path/'ASSIGNMENT.json'), spec=spec, interrupted_resume=recovery)
+            validate(root, spec, plan)
+            write_delivery(output/host if multi else output, packet, plan, parents[host], python, remote_script,
+                           delivery['ssh_alias'], run)
+            state['allocations'].pop(previous[host])
+            state['allocations'][selected[host]] = dict(status='INTENT', spec=spec)
+        if multi:
+            exact_file(output/'DELIVERY.json', encode(dict(run=str(run), sessions=selected)))
+        marker = dict(mode='PBS_FILE_ASSIGNMENT', phase='INTERRUPTED_RESUME_PREPARED', invocation_id=invocation,
+                      pid=None, packet=str(output), previous_packet=str(prior))
+        marker.update(dict(sessions=selected) if multi else dict(token=next(iter(selected.values()))))
+        exact_file(run/'invocations'/invocation/'LAUNCH.json', encode(marker))
+        StateJournal(state_path, write).save(state, checkpoint=True)
+        write(run/'LAUNCH.json', marker)
+        return marker
+
+
 def collect_reports(output, inventory_file):
     """Explicit transfer/merge of ended package summaries; raw receipt adoption is separate."""
     run, multi, packets = selected_packets(output)
@@ -753,7 +894,7 @@ def collect_reports(output, inventory_file):
             saved = row['coverage']
             coverage[package] = dict(saved, counts=row['counts'])
             if (saved.get('counts', {}) != row['counts'] or row.get('unresolved')
-                    or saved.get('export_pending')):
+                    or saved.get('export_pending') or saved.get('export_hold')):
                 # Summaries that have actually been saved are still useful
                 # during a candidate-local hold. Never call their coverage
                 # terminal or install a final ownership recovery receipt.
@@ -808,6 +949,8 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--prepare', type=Path, metavar='RUN')
     mode.add_argument('--apply', '--apply-assignment', type=Path, metavar='PACKET')
+    mode.add_argument('--prepare-interrupted-resume', type=Path, metavar='PREVIOUS_PACKET')
+    parser.add_argument('--reservation', action='append', help='HOST=SLOT for interrupted same-RUN recovery')
     mode.add_argument('--publish', type=Path, metavar='LOCAL_PACKET')
     mode.add_argument('--stop', type=Path, metavar='LOCAL_PACKET')
     mode.add_argument('--status', type=Path, metavar='LOCAL_PACKET')
@@ -823,6 +966,15 @@ def main():
     args = parser.parse_args()
     if args.apply:
         apply_command(args.apply)
+    elif args.prepare_interrupted_resume:
+        if not all((args.output, args.inventory_file, args.reservation, args.remote_packet, args.remote_script)):
+            parser.error('Interrupted resume needs output, inventory, reservations, remote packet paths and entry')
+        sys.path.insert(0, str(ROOT/'src'))
+        slots = dict(item.split('=',1) for item in args.reservation)
+        if len(slots) != len(args.reservation):
+            parser.error('Repeated recovery host')
+        print(json.dumps(prepare_interrupted_resume(args.prepare_interrupted_resume, args.output,
+              read(args.inventory_file), slots, args.remote_packet, args.remote_script)))
     elif args.publish:
         print(json.dumps(publish(args.publish, legacy_submit=args.legacy_submit)))
     elif args.stop:

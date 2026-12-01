@@ -1313,3 +1313,20 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 - Q3を再試行待ちに戻してから次の割当前に停止した場合、後継RUNには台帳で確認した消費回数を引き継ぐ。受理済みのraw結果はサブディレクトリの相対パスも含めて完了時のdigestと照合する。
 - 実行が正常終了し、結果の回収だけが失敗した試行は、同じ試行の終了記録と停止状態を確認して回収を再試行する。固定科学版のH4に今回の運用モジュールを重ねる場合は、controller側で `rpe_q3_coordinator`、worker側で `rpe_q3_recovery` も選択する。
 - 差分の書き出しは台帳の新着イベントと書き出し待ちの候補をたどる。終了時に受理済み結果と保存先の索引を照合し、未反映件数を `export_pending` に記録する。照合が完了すると `export_reconciled` が立つ。
+
+### PBS予約の異常終了後に同じ独立探索を再開する
+
+計算ノードの `--ended-inventory` で旧RUNの全sessionを指定し、既存の終了記録を照合する。keeperが異常終了を記録した場合、またはPBSが元の物理予約・ジョブIDの終了（F/X）を確認できた場合に使用する。正常終了後の引継ぎは従来の手順に従う。
+
+再開時は、手元の運用端末で次の形式で配送用packetを作成する。複数ノードの場合は固定PLANの各hostに対して異なる予約と配送先を指定する。
+
+```bash
+python3 -B scripts/rpe_pbs_file_assignment.py \
+  --prepare-interrupted-resume "$previous_packet" --output "$new_packet" \
+  --inventory-file "$ended_inventory" --reservation "$host=$slot" \
+  --remote-packet "$host=$keeper_inbox" --remote-script "$compute_entry"
+```
+
+この操作で再開の配送先が確定する。実際の再開には通常の `--publish` を使う。計算ノードでは旧sessionの終了と新sessionの組を照合してから、固定PLAN、元の台帳・試行ID・消費済み予算・保存結果を使って続行する。利用者によるRUN停止と要レビューの判定は保持する。旧試行の終了と未回収結果の扱いが確定するまで、同じQ3の再割当を保留する。
+
+独立探索の子controllerは計算ノードの残り時間、既存のタスク時間見積もり、drain時間から新規割当の可否を判定する。workerもdry-check後、科学計算を開始する直前に残り時間を再照合する。同じ入力で子が続けて異常終了したときは `BLOCK_STATUS.json` に終了コードを記録して待機する。完了時は受理した試行ID・transferのハッシュと書き出しを照合する。台帳が読めない、試行が継続中、転送が未完了のいずれかであれば完了を保留する。

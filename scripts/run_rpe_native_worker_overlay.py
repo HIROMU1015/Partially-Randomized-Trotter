@@ -20,10 +20,10 @@ def load_overlay():
     names = ('rpe_q3_timing', 'rpe_host_profiles', 'rpe_q3_resources', 'rpe_worker_storage', 'rpe_q3_worker')
     modules = set(selection['modules'])
     required = set(names)
-    if not required <= modules <= required | {'rpe_q3_recovery'}:
+    optional = ('rpe_q3_recovery', 'rpe_pbs_attempt_control')
+    if not required <= modules <= required.union(optional):
         raise ValueError('Incomplete or unsupported native worker operational overlay')
-    if 'rpe_q3_recovery' in modules:
-        names = (*names[:-1], 'rpe_q3_recovery', names[-1])
+    names = (*names[:-1], *(name for name in optional if name in modules), names[-1])
     sys.path.insert(0, str(base/'src'))
     import trottertracks
     for name in names:
@@ -61,7 +61,7 @@ def main():
         print('NATIVE_WORKER_IMPORTS_PASS')
         print(json.dumps({name:getattr(sys.modules.get('trottertracks.'+name),'__file__',None)
                           for name in ('rpe_q3_timing','rpe_host_profiles','rpe_q3_resources',
-                                       'rpe_worker_storage','rpe_q3_worker','rpe_q3_recovery')
+                                       'rpe_worker_storage','rpe_q3_worker','rpe_q3_recovery','rpe_pbs_attempt_control')
                           if 'trottertracks.'+name in sys.modules}))
         return
     if '--mailbox' in sys.argv and sys.argv[sys.argv.index('--mailbox')+1:sys.argv.index('--mailbox')+2] == ['storage-sample']:

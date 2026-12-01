@@ -1379,6 +1379,7 @@ class DistributedExecutor(ConcurrentExecutor):
         from .rpe_q3_store import JobStore
         from . import rpe_q3_coordinator as Q
         self.distributed = deepcopy(distributed)
+        self.local_pbs_horizon = json.loads(os.environ.get('RPE_PBS_LOCAL_HORIZON', 'null'))
         # H-chain Resume restores queue ownership before the runner has ranked its frozen graph.
         self.hchain_priority_pending = distributed.get('hchain_initialize_priority') is True
         self.ready_queue_waves = distributed.get('ready_queue_waves', 2 if distributed.get('work_conserving_search') else 1)
@@ -2774,6 +2775,11 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _fits_host_walltime(self, host, request):
         from .rpe_pbs import fits_request
+        horizon = getattr(self, 'local_pbs_horizon', None)
+        if horizon and host == 'local':
+            remaining = horizon['deadline'] - time.monotonic()
+            return fits_request(request, {'pbs': dict(accepting=remaining > 0, remaining_seconds=remaining,
+                                minimum_task_seconds=horizon['minimum_task_seconds'])}, horizon['rules'], horizon['host'])
         return fits_request(request, self.hosts.get(host, {}).get('resource_report'),
                             self.distributed.get('pbs') or {}, host)
 
@@ -6073,7 +6079,8 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _technical_q3_waiting(self, row, job):
         from .rpe_q3_recovery import retry_blocked_by_detail, retry_proof
-        if row['state'] == 'UNKNOWN' and row['detail'].get('collection_retry_pending'):
+        if row['state'] == 'UNKNOWN' and (row['detail'].get('collection_retry_pending')
+                or row['detail'].get('resource_released') is not True):
             return not retry_blocked_by_detail(row['detail'])
         proof = retry_proof(row, job)
         if proof is None:

@@ -182,6 +182,9 @@ def test_verified_legacy_holds_recover_exact_off_grid_vector(tmp_path,adaptive):
 def test_terminal_independent_coverage_distinguishes_owned_from_ended(tmp_path):
     from trottertracks.rpe_q3_recovery import coverage_holds, unsettled_coverage
     store,row,directory=assignment(tmp_path)
+    store.update('host','job',row['attempt_id'],'UNKNOWN',{})
+    with store._connection() as db:
+        assert list(coverage_holds(tmp_path,db)) == []
     store.update('host','job',row['attempt_id'],'UNKNOWN',dict(resource_released=True,technical_q3_exit=proof(row)))
     with store._connection() as db:
         holds=list(coverage_holds(tmp_path,db))
@@ -335,12 +338,16 @@ def test_previous_independent_block_prelaunch_failure_does_not_charge_new_run(tm
     assert result['spent'].get('FULL_PF',0)==0
 
 
-def test_unknown_without_exit_receipt_retries_and_does_not_claim_proven_exit(tmp_path):
+def test_unknown_without_exit_receipt_preserves_owner_until_worker_releases(tmp_path):
     store,row,directory=assignment(tmp_path)
     detail=dict(automatic_retry=False,reason='LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT')
     store.update('host','job',row['attempt_id'],'UNKNOWN',detail)
     age(store)
-    assert store.technical_q3_candidates()
+    assert not store.requeue_technical_q3('job',row['attempt_id'],3,directory)
+    assert store.row('job')['attempt_id'] == row['attempt_id'] and not store.claim('host',1)
+    detail = dict(detail, resource_released=True)
+    store.update('host','job',row['attempt_id'],'UNKNOWN',detail)
+    age(store)
     assert store.requeue_technical_q3('job',row['attempt_id'],3,directory)
     event=next(e for e in store.events() if e['event']=='Q3_TECHNICAL_REQUEUED')
     assert event['detail']['retry']['session_ended'] is None
@@ -416,7 +423,7 @@ def test_retry_plan_skips_cooldown_and_rechecks_owner_before_commit(tmp_path, mo
     from trottertracks import rpe_q3_recovery as recovery
     store, row, job = assignment(tmp_path)
     attempt = row['attempt_id']
-    store.update('host', 'job', attempt, 'UNKNOWN', {'reason':'unconfirmed'})
+    store.update('host', 'job', attempt, 'UNKNOWN', {'reason':'unconfirmed','resource_released':True})
     with monkeypatch.context() as scoped:
         scoped.setattr(recovery, 'retry_proof', lambda *_: pytest.fail('scanned before cooldown expired'))
         assert store.plan_technical_q3_retry('job', attempt, job) is None

@@ -2157,13 +2157,19 @@ class PbsManager:
                     if not part or (not preparation and method not in methods) or set(item['files']) != set(names):
                         raise ValueError('Independent result outside assigned block')
                     target = history/'jobs'/method/job
-                    if (target/'IMPORTED.json').is_file():
+                    owner = item.get('accepted_owner')
+                    mark = target/'IMPORTED.json'
+                    if mark.is_file() and (not owner or read(mark).get('accepted_owner') == owner):
                         continue
+                    hashes = item.get('receipt_sha256') or {}
+                    if owner and (not owner.get('attempt_id') or not re.fullmatch(r'[0-9a-f]{64}', str(owner.get('completion_sha256')))
+                                  or set(hashes) != set(names) or not all(re.fullmatch(r'[0-9a-f]{64}',str(h)) for h in hashes.values())):
+                        raise ValueError('Incomplete accepted offline result identity')
                     staging = target/'incoming'
                     staging.mkdir(parents=True,exist_ok=True)
                     for name in names:
                         self._receive_independent_file(gateway,token,'offline',name,staging/name,
-                            size=item['files'][name],method=method,job_id=job)
+                            size=item['files'][name],sha=hashes.get(name),method=method,job_id=job)
                     request, receipt, outcome = (read(staging/name) for name in names)
                     hchain = self.offline_plan.get('hchain_preparation')
                     hchain_prep = preparation and hchain is not None and request.get('method') == 'HCHAIN'
@@ -2211,23 +2217,42 @@ class PbsManager:
                         atomic(staging/'ORIGIN.json',origin)
                     elif request.get('optimizer_source') != self.executor.computation_source:
                         raise ValueError('Independent Q3 SOURCE differs')
+                    retry_charges=item.get('technical_retry_charges',0)
+                    if type(retry_charges) is not int or retry_charges<0 or (preparation and retry_charges):
+                        raise ValueError('Invalid imported Q3 retry charge')
+                    if mark.is_file():
+                        if read(target/'REQUEST.json') != request:
+                            raise ValueError('Previously imported request identity differs')
+                        prior = read(target/'OUTCOME.json')
+                        if prior != outcome and (preparation or prior.get('status') != 'UNKNOWN'):
+                            raise ValueError('Previously imported scientific verdict differs')
                     if not preparation:
                         self._import_offline_q3_inputs(gateway, token, item, request, staging, method, job)
+                    measurement_path = staging/'Q3_EXECUTION_RESOURCES.json'
+                    measurement_path.unlink(missing_ok=True)
                     if not preparation and (measurement := item.get('q3_execution_resources')):
                         from .rpe_q3_resources import valid_q3_execution_receipt
                         host = self.state['allocations'][token]['spec']['profile']['host_id']
-                        if valid_q3_execution_receipt(measurement, request, receipt, outcome, policy_host=host):
+                        if valid_q3_execution_receipt(measurement, request, receipt, outcome, policy_host=host,
+                                                      attempt=(owner or {}).get('attempt_id')):
                             try:
                                 atomic(staging/'Q3_EXECUTION_RESOURCES.json',measurement)
                             except OSError:
                                 pass  # optional timing never blocks the original scientific receipt
+                    if mark.is_file():
+                        from .rpe_pbs_offline import publish_result_file
+                        archive = target/'attempt-history'/digest(read(mark))
+                        archive.mkdir(parents=True,exist_ok=True)
+                        for name in (*names, 'Q3_EXECUTION_RESOURCES.json','ORIGIN.json','IMPORTED.json'):
+                            if (target/name).is_file() and not (archive/name).exists():
+                                publish_result_file(target/name, archive/name)
+                        if not measurement_path.is_file():
+                            (target/'Q3_EXECUTION_RESOURCES.json').unlink(missing_ok=True)
                     for name in ('REQUEST.json','PROCESS_RETURN.json','ORIGIN.json','OUTCOME.json','Q3_EXECUTION_RESOURCES.json'):
                         if (staging/name).is_file():
                             (staging/name).replace(target/name)
-                    retry_charges=item.get('technical_retry_charges',0)
-                    if type(retry_charges) is not int or retry_charges<0 or (preparation and retry_charges):
-                        raise ValueError('Invalid imported Q3 retry charge')
                     imported=dict(part=item['part'],token=token)
+                    if owner:imported['accepted_owner']=owner
                     if retry_charges:imported['technical_retry_charges']=retry_charges
                     atomic(target/'IMPORTED.json',imported)
                     learner=getattr(self.executor,'q3_memory_learner',None)

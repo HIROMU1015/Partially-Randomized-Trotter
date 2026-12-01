@@ -279,6 +279,7 @@ class AllocationWorker(Worker):
             plan = json.loads(raw)
             if independent_plan(plan):
                 self.offline_search = OfflineSearch(plan, self.profile, self.directory, self.pbs_resources)
+                self.offline_search.allocation_deadline = deadline
         self._open_readiness()
 
     def _open_readiness(self):

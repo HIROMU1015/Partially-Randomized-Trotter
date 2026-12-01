@@ -167,7 +167,9 @@ def test_independent_keeps_running_connected_claims_disjoint_and_resumes(tmp_pat
     assert replacement.advance(disconnected=False,runnable=True,batch=8)
     assert replacement.part==old
     assert not (old/'STOP_REQUESTED.json').exists()
+    from trottertracks.rpe_q3_store import JobStore
     for obj in (second,replacement):
+        JobStore(obj.part/'distributed/QUEUE.sqlite3')
         atomic(obj.part/'SEARCH_TERMINATION.json',{'reason':'REQUESTED_WIDTH_RULE_EXHAUSTED'})
         obj.process.value=0
         obj.advance(disconnected=False,runnable=True,batch=8)
@@ -550,7 +552,8 @@ def test_native_worker_overlay_can_load_recovery_on_a_base_without_it(tmp_path):
     sources = {
         'rpe_q3_timing': '', 'rpe_host_profiles': '', 'rpe_q3_resources': '', 'rpe_worker_storage': '',
         'rpe_q3_recovery': 'marker = "recovery loaded"\n',
-        'rpe_q3_worker': 'from .rpe_q3_recovery import marker\n',
+        'rpe_pbs_attempt_control': 'from .rpe_q3_recovery import marker\n',
+        'rpe_q3_worker': 'from .rpe_pbs_attempt_control import marker\n',
     }
     hashes = {}
     for name, code in sources.items():
@@ -1415,3 +1418,42 @@ def test_legacy_delta_export_hot_journal_recovers_on_read(tmp_path):
         assert reader()==100
         with sqlite3.connect(index) as saved:
             assert saved.execute('SELECT count(*) FROM results WHERE record LIKE ?',('"x%',)).fetchone()[0]==100
+
+
+def test_child_horizon_and_repeated_crash_through_normal_launch(tmp_path, monkeypatch):
+    import json
+    import time
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    plan = independent_fixture(tmp_path/'run')
+    policy = dict(task_seconds={'q3':60,'compile':180}, drain_seconds=15)
+    plan['round']['executor']['distributed']['pbs']=policy
+    root = tmp_path/'independent'
+    directory = tmp_path/'allocation'
+    directory.mkdir()
+    profile = dict(host_id='pbs1',dp_workers=1,pbs={'library_threads':1,'independent_root':str(root)})
+    launches=[]
+    def launch(command, **kwargs):
+        launches.append(kwargs['env'])
+        return SimpleNamespace(poll=lambda:1)
+    search=OfflineSearch(plan,profile,directory,dict(cpu_count=4,maximum_slots=4,memory_bytes=8*rpe_pbs.GIB),popen=launch)
+    search.validated_entry=ROOT/'scripts/run_rpe_schedule_search.py'
+    now=[100.]
+    monkeypatch.setattr(time,'monotonic',lambda:now[0])
+    search.allocation_deadline=200.
+    search.parts = search.parts[:1]
+    args = dict(disconnected=False,runnable=True,batch=4)
+    assert search.advance(**args)
+    ex=object.__new__(DistributedExecutor)
+    ex.local_pbs_horizon=json.loads(launches[-1]['RPE_PBS_LOCAL_HORIZON'])
+    assert ex._fits_host_walltime('local', {'route':{'kind':'test'}})
+    assert not ex._fits_host_walltime('local', {'preparation':{'stage':'compile'}})
+    part=search.part
+    for _ in range(6):
+        now[0]+=35
+        search.advance(**args)
+    assert len(launches)==2 and not ex._fits_host_walltime('local', {'route':{'kind':'test'}})
+    saved=read(part/'BLOCK_STATUS.json')
+    assert saved['status']=='WAITING_FOR_CHILD_INPUT' and saved['returncode']==1 and saved['child_failures']==2
+    atomic(part/'KAPPA_STATE.json',dict(revision='new artificial input'))
+    now[0]+=35
+    assert search.advance(**args)
