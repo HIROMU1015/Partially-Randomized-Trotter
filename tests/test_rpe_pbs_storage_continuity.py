@@ -60,6 +60,65 @@ def test_independent_admission_sampling_never_reclaims_or_repeats_scan(tmp_path)
     assert storage.parent_compute_storage_report(child)==first
 
 
+def test_timed_subtotals_preserve_joint_hardlink_accounting(tmp_path):
+    first, second = tmp_path/'first', tmp_path/'second'
+    first.mkdir()
+    second.mkdir()
+    shared = first/'shared'
+    shared.write_bytes(b'x'*16384)
+    (second/'shared').hardlink_to(shared)
+    (second/'other\nfile').write_bytes(b'y'*4096)
+    roots = [str(second), str(first)]
+    observations = {}
+    measured = storage._used_bytes(roots, observations=observations)
+    assert measured == storage._used_bytes(roots) == sum(row['bytes'] for row in observations.values())
+    assert list(observations) == [str(first), str(second)]
+    assert observations[str(second)]['bytes'] < storage._used_bytes([str(second)])
+
+
+def test_read_only_storage_is_reused_and_ambiguous_cleanup_gets_a_joint_total(tmp_path):
+    from types import SimpleNamespace
+    history, active = tmp_path/'history', tmp_path/'active'
+    history.mkdir()
+    active.mkdir()
+    shared = history/'shared'
+    shared.write_bytes(b'x'*16384)
+    (active/'shared').hardlink_to(shared)
+    roots = [str(history), str(active)]
+    actual = storage._used_bytes(roots)
+    conservative = sum(storage._used_bytes([root]) for root in roots)
+    assert actual < conservative
+    policy = dict(limit_bytes=conservative*2, roots=roots, sealed_roots=[str(history)],
+                  sample_path=str(tmp_path/'sample.json'))
+    original_statvfs = storage.os.statvfs
+    def statvfs(path):
+        if Path(path) == history:
+            original = original_statvfs(path)
+            return SimpleNamespace(f_flag=original.f_flag|storage.os.ST_RDONLY,
+                                   f_bavail=original.f_bavail, f_frsize=original.f_frsize,
+                                   f_blocks=original.f_blocks, f_bfree=original.f_bfree)
+        return original_statvfs(path)
+    with patch.object(storage.os,'statvfs',side_effect=statvfs), \
+         patch.object(storage,'_used_bytes',wraps=storage._used_bytes) as measure:
+        first = storage.report(policy,refresh=True,proactive=True,measurement_only=True)
+        second = storage.report(policy,refresh=True,proactive=True,measurement_only=True)
+        assert first['used_bytes'] == second['used_bytes'] == conservative
+        assert second['used_bytes_upper_bound'] is True
+        assert second['root_subtotals'][str(history)]['reused'] is True
+        assert [list(call.args[0]) for call in measure.call_args_list] == [[str(history)], [str(active)], [str(active)]]
+        # The separate-usage estimate is above the cleanup threshold.
+        boundary = dict(policy, limit_bytes=conservative*100//80)
+        result = storage.report(boundary,refresh=True,proactive=True,measurement_only=True)
+        assert result['used_bytes'] == actual and not result['reclaim_pending']
+        assert 'used_bytes_upper_bound' not in result
+        assert list(measure.call_args.args[0]) == roots
+        (history/'new-entry').touch()
+        storage.report(policy,refresh=True,proactive=True,measurement_only=True)
+        assert list(measure.call_args_list[-2].args[0]) == [str(history)]
+    result = storage.report(policy,refresh=True,proactive=True,measurement_only=True)
+    assert result['used_bytes'] == storage._used_bytes(roots) and 'used_bytes_upper_bound' not in result
+
+
 def test_maintenance_reclaims_without_using_estimate_for_admission(tmp_path):
     part=tmp_path/'run'/'independent-search'/'parts'/'part';spool,raw,original=independent_attempt(part)
     policy=dict(limit_bytes=50*GIB,roots=[str(tmp_path)],sample_path=str(tmp_path/'maintenance.json'))

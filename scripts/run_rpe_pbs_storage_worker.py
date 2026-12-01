@@ -16,12 +16,23 @@ import zipfile
 
 COMPUTE_DU_TIMEOUT = 150
 MAX_COMPUTE_DU_TIMEOUT = 600
+MAX_STORAGE_SWEEP_SECONDS = 1800
 
 
-def scan_timeout(seconds):
+def scan_timeout(seconds, *, failed=False):
     if type(seconds) not in (int, float) or not 0 <= seconds < float('inf'):
         return COMPUTE_DU_TIMEOUT
-    return max(COMPUTE_DU_TIMEOUT, int(min(MAX_COMPUTE_DU_TIMEOUT, 2*seconds+30)))
+    cap = MAX_STORAGE_SWEEP_SECONDS if failed or seconds > MAX_COMPUTE_DU_TIMEOUT else MAX_COMPUTE_DU_TIMEOUT
+    return max(COMPUTE_DU_TIMEOUT, int(min(cap, 2*seconds+30)))
+
+
+def storage_retry_delay(report):
+    if report.get('reason') != 'STORAGE_USAGE_UNAVAILABLE':
+        return 0
+    seconds = report.get('measurement_seconds')
+    if type(seconds) not in (int, float) or not 0 <= seconds < float('inf'):
+        return 60
+    return max(60, min(900, seconds))
 
 
 def next_storage_scan_age(record, *, max_age, sample_seconds):
@@ -125,6 +136,7 @@ class SharedStorageObservation:
         self.last_poll = None
         self.receipt = None
         self.seen = {}
+        self.retry_at = 0
 
     def observe(self, path):
         now = self.clock()
@@ -149,6 +161,10 @@ class SharedStorageObservation:
                 # Do not renew a previously observed or rolled-back receipt.
                 return None
             self.seen[source['clock_id']] = source['monotonic']
+            # For a foreign sample, start the cooldown when first observed.
+            # The remote wall clock is not a scheduling clock on this node.
+            ended = source['monotonic'] if source['clock_id'] == now['clock_id'] else now['monotonic']
+            self.retry_at = ended + storage_retry_delay(record['report'])
             anchor = (source['monotonic'] if source['clock_id'] == now['clock_id']
                       else self.last_poll)
             # A delayed observation after a long I/O outage is not fresh.
@@ -168,7 +184,7 @@ class SharedStorageObservation:
         # A conservative lower bound on the scan's start; expiry is never
         # later than the actual scan's deadline.
         return dict(policy=self.policy, started_epoch=self.receipt['sampled_epoch'],
-                    timeout_seconds=active['timeout_seconds'])
+                    timeout_seconds=min(active['timeout_seconds'], MAX_COMPUTE_DU_TIMEOUT))
 
 
 def configure_artifact_transport(launcher):
@@ -438,7 +454,7 @@ def main():
         legacy_sample = configured_sample.with_name('STORAGE_COMPUTE_'+policy_key(initial_identity)+'.json')
         # One lock/receipt per stable set of accounting roots. The full policy
         # (including exclusions) must match before a receipt can be reused.
-        base_identity = {k:v for k,v in initial_identity.items() if k != 'excluded_paths'}
+        base_identity = {k:v for k,v in initial_identity.items() if k not in ('excluded_paths', 'sealed_roots')}
         shared_sample = configured_sample.with_name('STORAGE_COMPUTE_CLOCKED_'+policy_key(base_identity)+'.json')
         shared_policy = dict(policy, sample_path=str(shared_sample))
         shared_active = shared_sample.with_suffix('.active.json')
@@ -498,13 +514,16 @@ def main():
                 try:
                     previous = json.loads(previous_path.read_bytes())
                     if previous['policy'] == observer.policy_fingerprint(policy):
-                        timeout = max(timeout, scan_timeout(previous['report'].get('measurement_seconds')))
+                        measured = previous['report']
+                        timeout = max(timeout, scan_timeout(measured.get('measurement_seconds'),
+                                                           failed=bool(storage_retry_delay(measured))))
                 except (OSError, KeyError, ValueError, TypeError):
                     pass
             marker = observer.in_progress
             observation = SharedStorageObservation(initial_identity, stamp)
             published = None
             active_generation = None
+            local_retry_at = 0
 
             def publish():
                 nonlocal published, timeout
@@ -514,7 +533,8 @@ def main():
                     published = observation.generation
                     measured = record['report']
                     # Learn another node's actual sweep duration as well.
-                    suggested = scan_timeout(measured.get('measurement_seconds'))
+                    suggested = scan_timeout(measured.get('measurement_seconds'),
+                                             failed=bool(storage_retry_delay(measured)))
                     if measured.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
                         timeout = max(timeout, suggested)
                     else:
@@ -534,6 +554,7 @@ def main():
                     if identity != observation.policy:
                         observation = SharedStorageObservation(identity, stamp)
                         published, active_generation = None, None
+                        local_retry_at = 0
                         marker.unlink(missing_ok=True)
                     shared_sample.parent.mkdir(parents=True, exist_ok=True)
                     publish()
@@ -564,23 +585,29 @@ def main():
                             marker.unlink(missing_ok=True)
                             active_generation = None
                             due = next_storage_scan_age(record,max_age=observer.max_age,sample_seconds=storage.SAMPLE_SECONDS)
-                            if (record is None or not 0 <= time.time()-record['sampled_epoch'] < due
-                                    or record['report'].get('reason') == 'STORAGE_USAGE_UNAVAILABLE'):
+                            retry_at = max(local_retry_at, observation.retry_at)
+                            if (time.monotonic() >= retry_at
+                                    and (record is None or not 0 <= time.time()-record['sampled_epoch'] < due
+                                         or storage_retry_delay(record['report']))):
                                 active = dict(policy=observer.policy_fingerprint(policy),
                                               base_generation=observation.generation,
                                               scan_clock=stamp(), timeout_seconds=timeout)
                                 storage.atomic_json(shared_active, active)
                                 storage.atomic_json(marker, dict(policy=active['policy'],
-                                                    started_epoch=time.time(), timeout_seconds=timeout))
+                                                    started_epoch=time.time(),
+                                                    timeout_seconds=min(timeout, MAX_COMPUTE_DU_TIMEOUT),
+                                                    sweep_timeout_seconds=timeout))
                                 try:
                                     started = time.monotonic()
                                     result = sample_report(shared_policy, refresh=True, proactive=True,
                                                            measurement_only=True, du_timeout=timeout)
                                     if result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
+                                        local_retry_at = time.monotonic()+storage_retry_delay(result)
                                         if time.monotonic()-started >= timeout or result.get('measurement_error') == 'TimeoutExpired':
                                             print('PBS storage measurement unavailable after %ds' % timeout, file=sys.stderr, flush=True)
-                                            timeout = min(MAX_COMPUTE_DU_TIMEOUT, 2*timeout)
+                                            timeout = min(MAX_STORAGE_SWEEP_SECONDS, 2*timeout)
                                     else:
+                                        local_retry_at = 0
                                         timeout = scan_timeout(result.get('measurement_seconds'))
                                     prior = published
                                     publish()
@@ -593,8 +620,9 @@ def main():
                                     shared_active.unlink(missing_ok=True)
                                     marker.unlink(missing_ok=True)
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                    local_retry_at = max(local_retry_at, time.monotonic()+60)
                     if isinstance(error, subprocess.TimeoutExpired):
-                        timeout = min(MAX_COMPUTE_DU_TIMEOUT, 2*timeout)
+                        timeout = min(MAX_STORAGE_SWEEP_SECONDS, 2*timeout)
                     try:
                         unavailable()
                         marker.unlink(missing_ok=True)

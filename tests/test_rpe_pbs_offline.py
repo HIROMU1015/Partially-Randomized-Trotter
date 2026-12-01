@@ -875,6 +875,7 @@ def test_shared_storage_observes_new_foreign_samples_without_wall_clock_comparis
     active=dict(policy=policy,base_generation=observer.generation,timeout_seconds=150)
     monkeypatch.setattr(launcher.time,'time',lambda:local['epoch'])
     assert observer.in_progress(active,30)['started_epoch']==1005.
+    assert observer.in_progress(dict(active,timeout_seconds=1200),30)['timeout_seconds']==600
     assert observer.in_progress(dict(active,base_generation=['wrong',25]),30) is None
     local.update(epoch=1050.,monotonic=150.)
     assert observer.observe(shared)==record  # repeated read never renews
@@ -888,6 +889,24 @@ def test_shared_storage_observes_new_foreign_samples_without_wall_clock_comparis
     restarted=launcher.SharedStorageObservation(policy,clock)
     assert restarted.observe(shared)['sampled_epoch']==1047.
     assert launcher.SharedStorageObservation(dict(policy,limit_bytes=90),clock).observe(shared) is None
+
+def test_pbs_failed_storage_scan_delays_restart_on_every_node(tmp_path):
+    import run_rpe_pbs_storage_worker as launcher
+    policy = {'limit_bytes':100,'roots':[str(tmp_path)]}
+    foreign = dict(clock_id='node-a:boot', epoch=9000., monotonic=800.)
+    local = dict(clock_id='node-b:boot', epoch=1000., monotonic=300.)
+    shared = tmp_path/'sample.json'
+    failed = dict(reason='STORAGE_USAGE_UNAVAILABLE',measurement_seconds=600)
+    atomic(shared, dict(policy=policy,sampled_epoch=foreign['epoch'],sample_clock=foreign,report=failed))
+    observer = launcher.SharedStorageObservation(policy,lambda:dict(local))
+    assert observer.observe(shared) is None and observer.retry_at == 900.
+    local.update(epoch=1005.,monotonic=305.)
+    assert observer.observe(shared) is None and observer.retry_at == 900.
+    original = launcher.SharedStorageObservation(policy,lambda:dict(foreign,monotonic=880.,epoch=9080.))
+    assert original.observe(shared)['report'] == failed and original.retry_at == 1400.
+    assert launcher.scan_timeout(600,failed=True) == 1230
+    assert launcher.scan_timeout(1800,failed=True) == 1800
+
 
 def test_sampler_parent_waits_for_detached_child_after_abrupt_worker_exit(tmp_path):
     import subprocess

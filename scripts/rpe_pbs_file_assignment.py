@@ -162,7 +162,8 @@ def validate_fleet(plan, sessions):
             raise ValueError('Multi-node package pool has an ineligible stage on host '+host)
     # One molecule's storage limit remains shared, not one quota per node.
     policies = [s['profile'].get('storage_limit') for s in sessions.values()]
-    quotas = {(p['limit_bytes'], tuple(sorted(set(p['roots'])))) for p in policies if p}
+    quotas = {(p['limit_bytes'], tuple(sorted(set(p['roots']))), tuple(sorted(set(p.get('sealed_roots', ())))))
+              for p in policies if p}
     if any(not p for p in policies) or len(quotas) != 1:
         raise ValueError('Multi-node independent search requires the same molecule storage quota and roots')
     for s in sessions.values():

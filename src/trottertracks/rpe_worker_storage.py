@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import sqlite3
 import stat
@@ -293,6 +294,15 @@ def policy_identity(policy):
     identity = dict(limit_bytes=policy['limit_bytes'], roots=policy['roots'])
     if policy.get('incremental_usage') is True:
         identity['incremental_usage']=True
+    if sealed := policy.get('sealed_roots'):
+        roots = list(map(Path, policy['roots']))
+        if (not isinstance(sealed, list)
+                or any(not isinstance(p, str) or Path(p) not in roots or not Path(p).is_absolute()
+                       or Path(p).as_posix() != p or '..' in Path(p).parts for p in sealed)
+                or any(other != Path(p) and (Path(p).is_relative_to(other) or other.is_relative_to(Path(p)))
+                       for p in sealed for other in roots)):
+            raise ValueError('Sealed storage must use whole, disjoint monitored roots')
+        identity['sealed_roots'] = sorted(set(sealed))
     try:
         config = json.loads(storage_exclusion_file(policy).read_bytes())
     except FileNotFoundError:
@@ -347,7 +357,65 @@ def _du_output(command, *, timeout, **kwargs):
                 process.communicate()
 
 
-def _used_bytes(roots, *, timeout=10, excluded_paths=()):
+def _timed_du(command, roots, observations, *, timeout):
+    """Collect each top-level du result as it arrives from an unbuffered pipe."""
+    command = [*command[:1], '--null', *command[1:]]
+    if stdbuf := shutil.which('stdbuf'):
+        command = [stdbuf, '-o0', *command]
+    observations.clear()
+    started = previous = time.monotonic()
+    stop = getattr(_storage_thread, 'stop', None)
+    entries = {os.fsencode(path): str(path) for path in roots}
+    total = None
+    buffer = b''
+    env = dict(os.environ, LC_ALL='C')
+    if stop is not None and stop.is_set():
+        raise subprocess.TimeoutExpired(command, 0)
+    with tempfile.TemporaryFile() as errors, selectors.DefaultSelector() as ready, subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=errors, env=env) as process:
+        ready.register(process.stdout, selectors.EVENT_READ)
+        stream_closed = False
+        try:
+            while True:
+                remaining = started+timeout-time.monotonic()
+                if remaining <= 0 or (stop is not None and stop.is_set()):
+                    raise subprocess.TimeoutExpired(command, timeout)
+                if stream_closed:
+                    try:
+                        status = process.wait(timeout=min(.2, remaining))
+                    except subprocess.TimeoutExpired:
+                        continue
+                    break
+                if not ready.select(min(.2, remaining)):
+                    continue
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    stream_closed = True
+                    continue
+                *rows, buffer = (buffer+chunk).split(b'\0')
+                for row in rows:
+                    count, path = row.split(b'\t', 1)
+                    if path == b'total':
+                        total = int(count)
+                    elif path in entries:
+                        now = time.monotonic()
+                        observations[entries[path]] = dict(bytes=int(count),
+                            **({'seconds': now-previous} if stdbuf else {}))
+                        previous = now
+            if status:
+                errors.seek(0)
+                raise subprocess.CalledProcessError(status, command, stderr=errors.read().decode(errors='replace'))
+            if total is None or buffer or set(observations) != set(entries.values()):
+                raise ValueError('Incomplete du totals')
+            return total
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def _used_bytes(roots, *, timeout=10, excluded_paths=(), observations=None):
+    if observations is not None:
+        observations.clear()
     existing = set()
     for path in roots:
         try:
@@ -365,8 +433,13 @@ def _used_bytes(roots, *, timeout=10, excluded_paths=()):
     command = ['du', '--summarize', '--total', '--block-size=1',
                *('--exclude='+path for path in excluded_paths), '--', *map(str, distinct)]
     deadline = time.monotonic() + timeout
+    def measure(seconds):
+        if observations is not None:
+            return _timed_du(command, distinct, observations, timeout=seconds)
+        output = _du_output(command, text=True, stderr=subprocess.PIPE, timeout=seconds)
+        return int(output.splitlines()[-1].split('\t', 1)[0])
     try:
-        output = _du_output(command, text=True, stderr=subprocess.PIPE, timeout=timeout)
+        return measure(timeout)
     except subprocess.CalledProcessError as error:
         # A worker can retire files during du. Retry only that ordinary race;
         # permission errors and a real timeout must remain unavailable.
@@ -376,8 +449,7 @@ def _used_bytes(roots, *, timeout=10, excluded_paths=()):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, timeout) from error
-        output = _du_output(command, text=True, stderr=subprocess.PIPE, timeout=remaining)
-    return int(output.splitlines()[-1].split('\t', 1)[0])
+        return measure(remaining)
 
 
 class IncrementalStorageLedger:
@@ -450,15 +522,19 @@ class IncrementalStorageLedger:
             return measured
 
 
+def _storage_mounts():
+    entries = []
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        left, right = line.split(' - ', 1)
+        path = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), left.split()[4])
+        entries.append((Path(path), right.split()[0]))
+    return entries
+
+
 def _local_storage_roots(roots):
     """Only local POSIX filesystems with coherent directory stat caching."""
     try:
-        mounts=[]
-        for line in Path('/proc/self/mountinfo').read_text().splitlines():
-            left,right=line.split(' - ',1)
-            mount=left.split()[4]
-            for encoded,decoded in (('\\040',' '),('\\011','\t'),('\\134','\\')):mount=mount.replace(encoded,decoded)
-            mounts.append((Path(mount),right.split()[0]))
+        mounts = _storage_mounts()
         for name in roots:
             path=Path(name).resolve()
             match=max((item for item in mounts if path.is_relative_to(item[0])),key=lambda item:len(item[0].parts))
@@ -472,8 +548,10 @@ _USAGE_LEDGER_LOCK=threading.Lock()
 _USAGE_LEDGER=None
 
 
-def policy_used_bytes(policy,roots,*,timeout,excluded_paths=()):
-    def exact():return _used_bytes(roots,timeout=timeout,excluded_paths=excluded_paths)
+def policy_used_bytes(policy,roots,*,timeout,excluded_paths=(),observations=None):
+    def exact():
+        options = {'observations': observations} if observations is not None else {}
+        return _used_bytes(roots,timeout=timeout,excluded_paths=excluded_paths, **options)
     if policy.get('incremental_usage') is not True or excluded_paths or not _local_storage_roots(roots):return exact()
     global _USAGE_LEDGER
     identity=tuple(sorted(map(str,roots)))
@@ -482,6 +560,81 @@ def policy_used_bytes(policy,roots,*,timeout,excluded_paths=()):
             _USAGE_LEDGER=(identity,IncrementalStorageLedger())
         ledger=_USAGE_LEDGER[1]
     return ledger.measure(roots,timeout=timeout,du=exact)
+
+
+def measure_compute_storage(policy, identity, sample, *, timeout, observations, reclaim_start):
+    """Reuse verified, immutable history for the low-water admission decision."""
+    sealed = identity.get('sealed_roots', ())
+    roots = policy['roots']
+    exclusions = identity.get('excluded_paths', ())
+    def full(seconds):
+        observations.clear()
+        return policy_used_bytes(policy, roots, timeout=seconds, excluded_paths=exclusions,
+                                 observations=observations), False
+
+    if not sealed:
+        return full(timeout)
+    active = [p for p in roots if p not in sealed]
+
+    def seal_identity():
+        resolved = [Path(p).resolve() for p in active]
+        mounts = _storage_mounts()
+        result = {}
+        for name in sealed:
+            path = Path(name)
+            if (path.resolve(strict=True) != path or not os.statvfs(path).f_flag & os.ST_RDONLY
+                    or any(mount != path and mount.is_relative_to(path) for mount, _ in mounts)
+                    or any(path.is_relative_to(p) or p.is_relative_to(path) for p in resolved)):
+                raise ValueError('Storage history is not a disjoint read-only root: '+name)
+            info = path.stat()
+            result[name] = [info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns]
+        return result
+
+    started = time.monotonic()
+    try:
+        binding = seal_identity()
+    except (OSError, ValueError, IndexError):
+        return full(timeout)
+    cache = sample.with_suffix('.sealed.json')
+    try:
+        saved = json.loads(cache.read_bytes())
+    except (OSError, ValueError):
+        saved = {}
+    subtotal = None
+    if isinstance(saved, dict) and saved.get('policy') == identity and saved.get('roots') == binding:
+        subtotal = saved.get('bytes')
+        subtotals = saved.get('subtotals', {})
+        if not isinstance(subtotals, dict) or set(subtotals) != set(sealed) or any(
+                not isinstance(row, dict) or type(row.get('bytes')) is not int or row['bytes'] < 0
+                for row in subtotals.values()):
+            subtotal = None
+        elif sum(row['bytes'] for row in subtotals.values()) != subtotal:
+            subtotal = None
+    if type(subtotal) is not int or subtotal < 0:
+        subtotal = _used_bytes(sealed, timeout=timeout, excluded_paths=exclusions, observations=observations)
+        if seal_identity() != binding:
+            raise ValueError('Read-only storage history changed during measurement')
+        atomic_json(cache, dict(policy=identity, roots=binding, bytes=subtotal, subtotals=observations))
+    else:
+        observations.update({name: dict(row, reused=True) for name, row in subtotals.items()})
+    remaining = timeout-(time.monotonic()-started)
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired('storage usage', timeout)
+    current = {}
+    try:
+        used = _used_bytes(active, timeout=remaining, excluded_paths=exclusions, observations=current)+subtotal
+    finally:
+        observations.update(current)
+    if seal_identity() != binding:
+        raise ValueError('Read-only storage history changed during measurement')
+    # Separate scans can charge cross-root hardlinks twice. Near cleanup,
+    # obtain a joint total before an eviction or hard-limit decision.
+    if used >= reclaim_start:
+        remaining = timeout-(time.monotonic()-started)
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired('storage usage', timeout)
+        return full(remaining)
+    return used, True
 
 
 def _attempt_copies(marker):
@@ -1339,8 +1492,14 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
             if cached is not None:
                 return cached
             started = time.monotonic()
+            observations = {}
             try:
-                used = policy_used_bytes(policy,roots,timeout=du_timeout,excluded_paths=excluded_paths)
+                if measurement_only:
+                    used, upper_bound = measure_compute_storage(policy, identity, sample, timeout=du_timeout,
+                                                               observations=observations, reclaim_start=start)
+                else:
+                    used = policy_used_bytes(policy,roots,timeout=du_timeout,excluded_paths=excluded_paths)
+                    upper_bound = False
                 before, reclaimed, pack_bytes = used, 0, 0
                 cleanup_due = used >= start
                 cleanup_error = None
@@ -1394,6 +1553,8 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                                 reclaim_start_bytes=start, reclaim_target_bytes=target,
                                 reclaim_checked=cleanup_due or bool(compacted or abandoned),
                                 reclaim_pending=(cleanup_due or bool(compacted or abandoned)) and used > target)
+                if upper_bound:
+                    measured['used_bytes_upper_bound'] = True
                 if cleanup_error is not None:
                     measured['cleanup_error'] = cleanup_error
                 if used < before:
@@ -1416,6 +1577,7 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                 measured['excluded_paths'] = list(excluded_paths)
             if measurement_only:
                 measured['admission_sample'] = True
+                measured['root_subtotals'] = observations
             measured['measurement_seconds'] = time.monotonic()-started
             try:
                 clock = stamp()
