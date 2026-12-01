@@ -3,6 +3,7 @@ import json
 import re
 from pathlib import Path
 
+UNCERTAIN_LAUNCH = 'LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT'
 IDENTITY = ('job_id', 'attempt_id', 'request_sha256')
 LEGACY_REASONS = frozenset(('PBS_WALLTIME_TERMINATION_WITHOUT_Q3_OUTCOME',
                             'USER_INTERRUPTED_AT_RUN_SWITCH'))
@@ -255,8 +256,9 @@ def retry_proof(row, directory, *, historical=False, versions=None, repaired_val
     detail=row['detail']
     if row['state']=='ACCEPTED' and (detail.get('outcome_status')!='UNKNOWN' or not row.get('completion_sha256')):
         return None
-    if (row['state'] == 'UNKNOWN' and detail.get('reason') == 'LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT'
-            and (detail.get('resource_released') is not True or detail.get('collection_retry_pending'))):
+    if detail.get('collection_retry_pending'):
+        return None
+    if detail.get('reason') == UNCERTAIN_LAUNCH and retry_blocked_by_detail(detail):
         return None
     if repaired_validation is not None:
         historical = False  # An explicit repair never overrides a STOP or an unsettled owner.
@@ -269,7 +271,7 @@ def retry_proof(row, directory, *, historical=False, versions=None, repaired_val
     archive=directory/'attempt-history'/row['attempt_id']
     transfer=directory.parents[2]/'distributed'/'transfers'/row['job_id']/row['attempt_id']
     copies=(directory,transfer,archive)
-    if retry_blocked_by_saved_evidence(copies,historical=historical,versions=versions,repaired_validation=repaired_validation):
+    if retry_blocked_by_saved_evidence(copies,historical=historical and detail.get('reason') != UNCERTAIN_LAUNCH,versions=versions,repaired_validation=repaired_validation):
         return None
     if proven_technical_exit(row):
         return row['detail']['technical_q3_exit']
@@ -283,8 +285,6 @@ def retry_proof(row, directory, *, historical=False, versions=None, repaired_val
 
 def legacy_retryable(hold):
     # Called only after the ordinary prior-scope/request/parent checks.
-    if hold.get('reason') == 'LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT' and not hold.get('legacy_terminal'):
-        return False
     return not hold.get('replay_exact') and retryable_reason(hold.get('reason'),historical=True)
 
 
@@ -305,29 +305,40 @@ def prior_history_holds(holds):
     return protected
 
 
+def unconfirmed_predecessor(hold):
+    # Untyped entries in a verified partition are exact old distributed UNKNOWN
+    # rows. Missing end evidence is an uncertainty, including for legacy diagnostics.
+    return (hold.get('reason') == UNCERTAIN_LAUNCH or
+            (not hold.get('kind') and hold.get('state', 'UNKNOWN') == 'UNKNOWN' and
+             all(hold.get(k) for k in ('attempt_id','host_id','request_sha256'))))
+
+
 def partition_recovery(hold):
     """Refresh an already validated fixed partition hold on its execution host."""
     from .rpe_q3_store import digest
     hold = dict(hold)
     hold.pop('recovery_blocker', None)
     repaired = hold.get('repaired_validation')
-    if hold.get('replay_exact') or not retryable_reason(hold.get('reason'), historical=not repaired,
+    uncertain = unconfirmed_predecessor(hold)
+    historical = not (repaired or uncertain)
+    if hold.get('replay_exact') or not retryable_reason(hold.get('reason'), historical=historical,
                                                        repaired_validation=repaired):
         return dict(hold, technical_recovery=False)
     method, jid = hold['method'], hold['job_id']
     job = prior_job_directory(hold)
     request = read(job/'REQUEST.json')
     reason = None
-    if not request:
+    if not request and ((job/'REQUEST.json').exists() or not uncertain):
         reason = 'PREDECESSOR_REQUEST_UNAVAILABLE'
-    elif (request.get('request_id') != jid or request.get('method') != method or
+    elif request and (request.get('request_id') != jid or request.get('method') != method or
           any(request.get(key) != hold[key] for key in ('configuration_id', 'N_X', 'N_Y')) or
           digest(request) != hold.get('request_sha256')):
         reason = 'PREDECESSOR_REQUEST_MISMATCH'
-    elif retry_blocked_by_saved_evidence((job,), historical=not repaired, repaired_validation=repaired):
+    elif retry_blocked_by_saved_evidence((job,), historical=historical, repaired_validation=repaired):
         reason = 'PREDECESSOR_RESULT_OR_STOP'
         if (job/'OUTCOME.json').is_file() and not any(f.name == 'STOP' or f.name.endswith('STOP.json')
-                                                      for f in job.rglob('*')):
+                or not historical and f.name in ('PBS_ATTEMPT_STOP_REQUEST.json','PBS_ATTEMPT_INTERRUPTED.json')
+                for f in job.rglob('*')):
             try:
                 outcome = json.loads((job/'OUTCOME.json').read_bytes(), parse_int=str)
             except (OSError, ValueError):
@@ -335,6 +346,10 @@ def partition_recovery(hold):
             if (job/'PROCESS_RETURN.json').is_file() and isinstance(outcome, dict) and outcome.get('request_id') == jid and outcome.get('status') in (
                     'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD','INCONCLUSIVE'):
                 reason = 'PREDECESSOR_RESULT_TO_VALIDATE'
+    elif uncertain:
+        # The parent matched this exact request before freezing the partition.
+        # A node may not mount the old run. Missing files do not prove an exit.
+        reason = uncertain_owner_blocker(job, hold)
     elif hold.get('kind') in ('LEGACY_FAILED_RETURN', 'LOCAL_INTERRUPTED_WRITE', 'PBS_ENDED_UNKNOWN'):
         # The parent validated these typed receipts before packaging this partition.
         return dict(hold, technical_recovery=True, legacy_terminal=True)
@@ -343,6 +358,35 @@ def partition_recovery(hold):
     if reason:
         return dict(hold, technical_recovery=False, recovery_blocker=reason)
     return dict(hold, technical_recovery=True)
+
+
+def uncertain_owner_blocker(job, hold):
+    """Honor newer positive evidence without requiring an unreachable exit receipt."""
+    import sqlite3
+    from contextlib import closing
+
+    if not (hold.get('attempt_id') and hold.get('host_id') and
+            re.fullmatch(r'[0-9a-f]{64}', str(hold.get('request_sha256')))):
+        return 'PREDECESSOR_OWNER_UNCONFIRMED'
+    owner = read(job/'LAUNCH.json')
+    if owner and any(owner.get(k) != hold[k] for k in ('host_id', 'attempt_id')):
+        return 'PREDECESSOR_OWNER_UNCONFIRMED'
+    queue = job.parents[2]/'distributed/QUEUE.sqlite3'
+    if queue.is_file():
+        try:
+            with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+                row = db.execute('SELECT method,host_id,attempt_id,request_sha256,state,detail FROM jobs WHERE job_id=?',
+                                 (hold['job_id'],)).fetchone()
+            if row:
+                if row[:4] != tuple(hold[k] for k in ('method','host_id','attempt_id','request_sha256')):
+                    return 'PREDECESSOR_OWNER_UNCONFIRMED'
+                detail = json.loads(row[5])
+                if (row[4] != 'UNKNOWN' or detail.get('collection_retry_pending') or
+                        retry_blocked_by_detail(detail)):
+                    return 'PREDECESSOR_OWNER_UNCONFIRMED'
+        except (sqlite3.Error, ValueError):
+            return 'PREDECESSOR_OWNER_UNCONFIRMED'
+    return None
 
 
 def prior_terminal_failure(job, *, repaired_validation=None, expected_owner=None):
@@ -377,9 +421,13 @@ def prior_terminal_failure(job, *, repaired_validation=None, expected_owner=None
         proof=retry_proof(row,job,historical=True,repaired_validation=repaired_validation)
         reason=proof['reason'] if proof else None
         if reason:
-            return dict(method=row['method'], job_id=job.name, parent_directory=str(parent),
+            hold = dict(method=row['method'], job_id=job.name, parent_directory=str(parent),
                         configuration_id=request['configuration_id'], N_X=request['N_X'], N_Y=request['N_Y'],
                         reason=reason, technical_recovery=True)
+            if row['detail'].get('reason') == UNCERTAIN_LAUNCH:
+                hold.update(reason=UNCERTAIN_LAUNCH, attempt_id=row['attempt_id'], host_id=row['host_id'],
+                            request_sha256=row['request_sha256'])
+            return hold
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
         return None
     return None
@@ -397,6 +445,8 @@ def released_prior_owner(executor, job, proposal):
         if (old.resolve() != job.resolve() or hold['configuration_id'] != proposal['configuration_id']
                 or O.interleave(hold['N_X'],hold['N_Y']) != tuple(proposal['vector'])):
             continue
+        if unconfirmed_predecessor(hold) and hold.get('request_sha256'):
+            return partition_recovery(hold)['technical_recovery']
         repaired = hold.get('repaired_validation')
         if retry_blocked_by_saved_evidence((job,),historical=not repaired, repaired_validation=repaired):
             return False
@@ -408,6 +458,63 @@ def released_prior_owner(executor, job, proposal):
         return bool(hold.get('legacy_terminal') or prior_terminal_failure(job,
                     repaired_validation=hold.get('repaired_validation')))
     return False
+
+
+def recovery_result_check(executor, holds):
+    """Compare independently validated results only for previously ambiguous attempts."""
+    from collections import defaultdict
+    from . import rpe_method_optimizer as O
+    from .rpe_q3_store import digest
+
+    indexed = defaultdict(list)
+    for hold in holds:
+        if hold.get('parent_directory') and (unconfirmed_predecessor(hold) or hold.get('technical_recovery')
+                or hold.get('recovery_blocker') == 'PREDECESSOR_RESULT_TO_VALIDATE'):
+            indexed[hold['configuration_id'], O.interleave(hold['N_X'], hold['N_Y'])].append(hold)
+    if executor is None or not indexed:
+        return None
+
+    def check(proposal, answer):
+        cid, vector = proposal['configuration_id'], tuple(proposal['vector'])
+        owners = indexed.get((cid, vector))
+        if (not owners or answer.get('status') not in (O.PASS, O.FAIL, 'INCONCLUSIVE')
+                or any(answer.get(k) is None for k in ('MSE_lower','MSE_upper'))):
+            return []
+        current = executor.job_dir(proposal)
+        paths = {current: None}
+        for owner in owners:
+            paths[prior_job_directory(owner)] = owner.get('request_sha256')
+            for base in executor.prior_run_dirs:
+                path = base/'jobs'/owner['method']/owner['job_id']
+                paths.setdefault(path, None)  # A different retry can have its own request digest.
+        selected = (executor.root/answer['job']).resolve() if answer.get('job') else None
+        records = [(answer.get('job'), answer)]
+        for path, expected_digest in paths.items():
+            if not (path/'OUTCOME.json').is_file() or path.resolve() == selected:
+                continue
+            receipt = read(path/'PROCESS_RETURN.json')
+            request = read(path/'REQUEST.json')
+            if (not receipt or receipt.get('returncode') != 0 or receipt.get('signal') is not None
+                    or not request or request.get('request_id') != path.name or request.get('method') != executor.method
+                    or request.get('configuration_id') != cid or (request.get('N_X'),request.get('N_Y')) != O.split(vector)
+                    or expected_digest and digest(request) != expected_digest):
+                continue
+            if not executor.prior_same_route(path, cid, request=request):
+                continue
+            try:
+                outcome, _ = O.job_outcome(path, metadata_only=True)
+                if outcome.get('request_id') != path.name:
+                    continue
+                record = executor.ingest_prior(path, proposal)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue  # A partial or invalid late receipt is not a second scientific result.
+            if (record.get('status') in (O.PASS, O.FAIL, 'INCONCLUSIVE') and record.get('MSE_lower') is not None
+                    and record.get('MSE_upper') is not None and 0 <= record['MSE_lower'] <= record['MSE_upper']):
+                records.append((str(path), record))
+        if len({(r['status'],r['MSE_lower'],r['MSE_upper']) for _, r in records}) > 1:
+            return [dict(job=job, **{k:r[k] for k in ('status','MSE_lower','MSE_upper')}) for job,r in records]
+        return []
+    return check
 
 
 def discover_prior_holds(parents, problem):

@@ -169,6 +169,36 @@ def recovery_heads(group, ordinary, limit, free, order):
         not (free and free(row)), row['vector'] not in targets))[:limit]
 
 
+def quarantine_conflict(check, key, row, answer, known, knowledge):
+    conflicts = check(row, answer)
+    if not conflicts:
+        return False
+    row.update(status='TECHNICAL_HOLD', reason='CONFLICTING_Q3_RESULTS', conflicting_results=conflicts,
+               MSE_lower=None, MSE_upper=None)
+    known.pop(key, None)
+    knowledge.pop(key, None)
+    return True
+
+
+def reconcile_late_results(check, held, registered, known, knowledge, groups):
+    if not check:
+        return False
+    changed = False
+    for key in held:
+        if key in known and key in registered:
+            _, row = registered[key]
+            if quarantine_conflict(check, key, row, known[key], known, knowledge):
+                changed = True
+    if changed:
+        # A withdrawn incumbent may have pruned other vectors before the late receipt.
+        for group in groups.values():
+            group.pop('pending_cache', None)
+            for row in group['rows']:
+                if row['status'] == 'COST_PRUNED':
+                    row.update(status='PENDING', reason=None)
+    return changed
+
+
 def recovery_report(held, result, exclusions, executor=None):
     """Account for each original attempt even when no group was registered."""
     from . import rpe_method_optimizer as O
@@ -186,6 +216,11 @@ def recovery_report(held, result, exclusions, executor=None):
         row = next((r for r in group.get('allocations', ()) if tuple(r['vector']) == vector), {})
         status = row.get('status')
         reason = row.get('reason')
+        if row.get('conflicting_results'):
+            records.append(dict(job_id=h['job_id'], configuration_id=cid, N_X=h['N_X'], N_Y=h['N_Y'],
+                                status='TECHNICAL_HOLD', reason=row['reason'], current_job_id=None,
+                                conflicting_results=row['conflicting_results']))
+            continue
         job_id = None
         if executor is not None and getattr(executor,'store',None) is not None and (group or executor.route(cid)):
             proposal = dict(configuration_id=cid, vector=vector)
@@ -226,7 +261,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         science_approved=True, refresh_ready=None, submit_standby=None, held=(), flagged_stop=None,
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
         refresh_completions=None, answer_now=None, await_dispatch=None,
-        on_feasible=None, price_work_pending=None, retire_allocations=None):
+        on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -243,7 +278,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             read_completed=read_completed,after_drain=after_drain,await_ready=await_ready,
             method_scope=method_scope,refresh_completions=refresh_completions,answer_now=answer_now,
             await_dispatch=await_dispatch,on_feasible=on_feasible,price_work_pending=price_work_pending,
-            retire_allocations=retire_allocations)
+            retire_allocations=retire_allocations, reconcile=reconcile)
     adaptive = policy.get('adaptive_bounds') is True
     exploratory = search.get('exploratory_cost') is True
     feasibility_first = search.get('feasibility_first', False) is True and exploratory
@@ -277,6 +312,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     def absorb(c, row, answer):
         nonlocal incumbent_revision
+        key = (c['configuration_id'], row['vector'])
+        if row.get('conflicting_results'):
+            return
+        if reconcile and key in held_keys and quarantine_conflict(reconcile, key, row, answer, known, knowledge):
+            return
         status = _classification(answer, threshold)
         row.update(status=status, MSE_lower=answer.get('MSE_lower'), MSE_upper=answer.get('MSE_upper'),
                    evidence=answer.get('source'), job=answer.get('job'), reason=answer.get('reason'))
@@ -314,7 +354,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             row['recovery_job_id'] = hold['job_id']
             group.setdefault('recovery_rows', []).append(row)
         group['rows'].append(row)
-        if ready and ((cid, vector) not in held_keys or held_keys[cid, vector].get('technical_recovery')):
+        if ready and ((cid, vector) not in held_keys or held_keys[cid, vector].get('technical_recovery') or saved is not None):
             registered[cid, vector] = (c, row)
         return row
 
@@ -359,7 +399,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         # A past interrupted allocation may predate the current k grid.
         # Revisit its exact vector without changing the grid or MSE rule.
         for (held_cid, vector), hold in held_keys.items():
-            if (held_cid == cid and hold.get('technical_recovery') and vector not in menu
+            if (held_cid == cid and vector not in menu
+                    and (hold.get('technical_recovery') or hold.get('recovery_blocker') == 'PREDECESSOR_RESULT_TO_VALIDATE')
                     and len(vector) == 2*(M+1) and all(type(n) is int and n >= 1 for n in vector)):
                 register_allocation(group, vector, [dict(kind='TECHNICAL_RECOVERY', job_id=hold['job_id'])])
 
@@ -735,10 +776,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 cost, _, _, row, c = min(winners, key=lambda w: w[:3])
                 return dict(cost=cost, vector=row['vector'], candidate=c, record=knowledge[c['configuration_id'], row['vector']])
 
+        conflicts = {(r['configuration_id'], r['vector']) for g in groups.values() for r in g['rows']
+                     if r.get('conflicting_results')} if reconcile else set()
         winning = overall(winners)
         baseline = overall([w for w in winners if w[1] == 12])
         def external(value):
-            if value is None:
+            if value is None or (value['candidate']['configuration_id'], tuple(value['vector'])) in conflicts:
                 return None
             c, record = value['candidate'], value['record']
             vector = value['vector']
@@ -762,7 +805,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         has_pending = any(r['status'] == 'PENDING' for g in rows for r in g['allocations'])
         budget_exhausted = (pending is not None and has_pending and budget is not None
                             and spent + used >= budget)
-        if fatal:
+        if conflicts:
+            stop = 'UNRESOLVED_SCALED_SCOPE'
+        elif fatal:
             stop = 'UNKNOWN_RESULT'
         elif requested_stop and (requested_stop not in ('WORK_SLICE_YIELDED', 'Q3_BUDGET_EXHAUSTED') or has_pending):
             stop = requested_stop
@@ -820,10 +865,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     if after_drain is not None:
         def finalize():
-            if collect_completed():
+            completed = collect_completed()
+            if reconcile_late_results(reconcile, held_keys, registered, known, knowledge, groups) or completed:
                 return summarize()
 
         after_drain(finalize)
+    reconcile_late_results(reconcile, held_keys, registered, known, knowledge, groups)
     return summarize()
 
 

@@ -166,7 +166,7 @@ def test_verified_legacy_holds_recover_exact_off_grid_vector(tmp_path,adaptive):
     from trottertracks.rpe_q3_recovery import legacy_retryable
     assert legacy_retryable({'reason':'TECHNICAL_MEMORY_ERROR'})
     assert not legacy_retryable({'reason':'SCIENTIFIC_STOP'})
-    assert not legacy_retryable({'reason':'LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT'})
+    assert legacy_retryable({'reason':'LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT'})
     candidate=dict(configuration_id='c',name='c',method='PR_PAULI',key={},M=0,kappa_value='4',
                    ready=True,needs=[],labels=[],prices=[1,1])
     calls=[]
@@ -527,8 +527,14 @@ def test_partition_hold_requires_the_exact_ended_owner_and_request(tmp_path):
     write(tmp_path/'LAUNCH.json', {'invocation_id':'original'})
     write(tmp_path/'EXIT.json', {'invocation_id':'original'})
     store.update('host','job',row['attempt_id'],'UNKNOWN',dict(reason=hold['reason'],automatic_retry=False))
-    assert partition_recovery(hold)['recovery_blocker']=='PREDECESSOR_OWNER_UNCONFIRMED'
-    assert partition_recovery(dict(hold,parent_directory=str(tmp_path/'absent')))['recovery_blocker']=='PREDECESSOR_REQUEST_UNAVAILABLE'
+    assert partition_recovery(hold)['technical_recovery']
+    assert partition_recovery(dict(hold,parent_directory=str(tmp_path/'absent')))['technical_recovery']
+    assert not partition_recovery(dict(hold,parent_directory=str(tmp_path/'absent'),request_sha256=None))['technical_recovery']
+    assert partition_recovery(dict(hold,reason='Q3_FAILED_OR_UNCONFIRMED',parent_directory=str(tmp_path/'absent')))['technical_recovery']
+    assert not partition_recovery(dict(hold,reason='USER_REQUESTED_STOP',parent_directory=str(tmp_path/'absent')))['technical_recovery']
+    assert not partition_recovery(dict(hold,attempt_id='foreign'))['technical_recovery']
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(reason=hold['reason'],collection_retry_pending=True))
+    assert not partition_recovery(hold)['technical_recovery']
     store.update('host','job',row['attempt_id'],'UNKNOWN',dict(reason=hold['reason'],resource_released=True))
     assert partition_recovery(hold)['technical_recovery']
     assert not partition_recovery(dict(hold,attempt_id='different'))['technical_recovery']
@@ -642,3 +648,52 @@ def test_exact_recovery_runs_with_one_free_budget_slot_and_reuses_saved_answer(a
     assert calls==[(4,7)]
     S.run(*args,saved,SimpleNamespace(answer=answer),dict(scaled_shots=policy),Fraction(S.EPSILON)**2,1,spent=1,held=[hold])
     assert calls==[(4,7)]
+
+
+@pytest.mark.parametrize('adaptive', [True, False])
+def test_late_unknown_predecessor_compared_with_retry_even_after_drain(tmp_path, adaptive):
+    from types import SimpleNamespace
+    from trottertracks.rpe_q3_recovery import UNCERTAIN_LAUNCH, partition_recovery, recovery_result_check
+    store, old, job = assignment(tmp_path/'old')
+    detail = dict(automatic_retry=False, reason=UNCERTAIN_LAUNCH)
+    store.update('host', 'job', old['attempt_id'], 'UNKNOWN', detail)
+    hold = partition_recovery(dict(method='FULL_PF', configuration_id='cid', job_id='job', N_X=[5], N_Y=[7],
+        host_id='host', attempt_id=old['attempt_id'], request_sha256=old['request_sha256'], reason=UNCERTAIN_LAUNCH,
+        parent_directory=str(tmp_path/'old')))
+    assert hold['technical_recovery'] and not hold.get('legacy_terminal')
+    current = tmp_path/'next/jobs/FULL_PF/job'
+    def answer(path):
+        outcome = json.loads((path/'OUTCOME.json').read_text())
+        return dict(outcome, calls=1, job=str(path), source='ARTIFICIAL')
+    write(current/'OUTCOME.json', dict(request_id='job', status=O.PASS, MSE_lower=0, MSE_upper=0))
+    write(current/'PROCESS_RETURN.json', dict(returncode=0))
+    write(current/'REQUEST.json', old['request'])
+    ex = SimpleNamespace(root=tmp_path, method='FULL_PF', job_dir=lambda _:current, prior_run_dirs=[tmp_path/'old'],
+                         prior_same_route=lambda path,cid,request: request['route']==old['request']['route'],
+                         ingest_prior=lambda path,proposal:answer(path))
+    check = recovery_result_check(ex,[hold])
+    policy = dict(M=[0],grid=dict(min_k=0,max_k=0,divisor=4),adaptive_boundaries=adaptive,compare_paper=False)
+    candidate = dict(method='FULL_PF',name='c',configuration_id='cid',key={},M=0,prices=[1,1],ready=True,needs=[])
+    row = dict(configuration_id='cid',vector=(5,7))
+    finals, known = [], {}
+    S.run('FULL_PF',[candidate],known,SimpleNamespace(answer=lambda _:answer(current)),dict(scaled_shots=policy),
+          Fraction(S.EPSILON)**2,1,held=[hold],reconcile=check,after_drain=finals.append)
+    assert known['cid',(5,7)]['status'] == O.PASS
+    write(job/'PROCESS_RETURN.json', dict(returncode=0))
+    write(job/'OUTCOME.json', dict(request_id='job', status=O.PASS, MSE_lower=0, MSE_upper=0))
+    assert not check(row, answer(current)) and not check(row, answer(job))
+    write(job/'OUTCOME.json', dict(request_id='job', status=O.FAIL, MSE_lower=1, MSE_upper=1))
+    assert len(check(row, answer(job))) == 2
+    result = finals[0]()
+    report, = S.recovery_report([hold],result,[])
+    assert report['reason'] == 'CONFLICTING_Q3_RESULTS'
+    assert {r['job'] for r in report['conflicting_results']} == {str(current),str(job)}
+    assert result['stop_reason'] == 'UNRESOLVED_SCALED_SCOPE'
+    assert ('cid',(5,7)) not in known
+    assert (job/'OUTCOME.json').is_file() and (current/'OUTCOME.json').is_file()
+    # A new RUN can see both receipts before registration, including an off-grid vector.
+    retained = partition_recovery(hold)
+    assert retained['recovery_blocker'] == 'PREDECESSOR_RESULT_TO_VALIDATE'
+    resumed = S.run('FULL_PF',[candidate],{('cid',(5,7)):answer(job)},None,dict(scaled_shots=policy),
+                    Fraction(S.EPSILON)**2,0,held=[retained],reconcile=recovery_result_check(ex,[retained]))
+    assert S.recovery_report([retained],resumed,[])[0]['reason'] == 'CONFLICTING_Q3_RESULTS'

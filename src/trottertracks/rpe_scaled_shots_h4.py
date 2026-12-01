@@ -146,10 +146,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         science_approved=True, refresh_ready=None, submit_standby=None, held=(), flagged_stop=None,
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
         refresh_completions=None, answer_now=None, await_dispatch=None,
-        on_feasible=None, price_work_pending=None, retire_allocations=None):
+        on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
-    from .rpe_scaled_shots import indexed_holds, recovery_heads
+    from .rpe_scaled_shots import indexed_holds, recovery_heads, quarantine_conflict, reconcile_late_results
     from . import rpe_method_optimizer as O
     from .rpe_schedule_search import coarse_priority
 
@@ -185,6 +185,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
              and submit_standby is not None else 1)
 
     def absorb(c, row, answer):
+        key = (c['configuration_id'], row['vector'])
+        if row.get('conflicting_results'):
+            return
+        if reconcile and key in held_keys and quarantine_conflict(reconcile, key, row, answer, known, knowledge):
+            return
         status = _classification(answer, threshold)
         row.update(status=status, MSE_lower=answer.get('MSE_lower'), MSE_upper=answer.get('MSE_upper'),
                    evidence=answer.get('source'), job=answer.get('job'), reason=answer.get('reason'))
@@ -220,7 +225,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             row['recovery_job_id'] = hold['job_id']
             group.setdefault('recovery_rows', []).append(row)
         group['rows'].append(row)
-        if group['ready'] and ((cid, vector) not in held_keys or held_keys[cid,vector].get('technical_recovery')):
+        if group['ready'] and ((cid, vector) not in held_keys or held_keys[cid,vector].get('technical_recovery') or saved is not None):
             registered[cid, vector] = (c, row)
         return row
 
@@ -264,7 +269,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         for vector, aliases in menu.items():
             add_allocation(group, vector, aliases)
         for (held_cid,vector),hold in held_keys.items():
-            if (held_cid==cid and hold.get('technical_recovery') and vector not in menu
+            if (held_cid == cid and vector not in menu
+                    and (hold.get('technical_recovery') or hold.get('recovery_blocker') == 'PREDECESSOR_RESULT_TO_VALIDATE')
                     and len(vector)==2*(M+1) and all(type(n) is int and n>=1 for n in vector)):
                 add_allocation(group,vector,[dict(kind='TECHNICAL_RECOVERY',job_id=hold['job_id'])])
 
@@ -648,10 +654,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 cost, _, _, row, c = min(winners, key=lambda w: w[:3])
                 return dict(cost=cost, vector=row['vector'], candidate=c, record=knowledge[c['configuration_id'], row['vector']])
 
+        conflicts = {(r['configuration_id'], r['vector']) for g in groups.values() for r in g['rows']
+                     if r.get('conflicting_results')} if reconcile else set()
         winning = overall(winners)
         baseline = overall([w for w in winners if w[1] == 12])
         def external(value):
-            if value is None:
+            if value is None or (value['candidate']['configuration_id'], tuple(value['vector'])) in conflicts:
                 return None
             c, record = value['candidate'], value['record']
             vector = value['vector']
@@ -676,7 +684,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         has_pending = any(r['status'] == 'PENDING' for g in rows for r in g['allocations'])
         budget_exhausted = (pending is not None and has_pending and budget is not None
                             and spent + used >= budget)
-        if fatal:
+        if conflicts:
+            stop = 'UNRESOLVED_SCALED_SCOPE'
+        elif fatal:
             stop = 'UNKNOWN_RESULT'
         elif requested_stop and (requested_stop not in ('WORK_SLICE_YIELDED', 'Q3_BUDGET_EXHAUSTED') or has_pending):
             stop = requested_stop
@@ -734,10 +744,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     if after_drain is not None:
         def finalize():
-            if collect_completed():
+            completed = collect_completed()
+            if reconcile_late_results(reconcile, held_keys, registered, known, knowledge, groups) or completed:
                 return summarize()
 
         after_drain(finalize)
+    reconcile_late_results(reconcile, held_keys, registered, known, knowledge, groups)
     return summarize()
 
 

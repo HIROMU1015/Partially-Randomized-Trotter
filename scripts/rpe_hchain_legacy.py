@@ -181,10 +181,10 @@ def checked(settings, plan, *, verify_files=False, metadata_only=False, receipt_
         if (len(identities) != len(charges) or any(row[0] not in candidate_ids for row in identities)
                 or sum(q3_charge(row) for row in charges) != sum(history["spent"].values())):
             raise ValueError("Legacy H-chain Q3 charge inventory is inconsistent")
-        from trottertracks.rpe_q3_recovery import legacy_retryable
+        from trottertracks.rpe_q3_recovery import UNCERTAIN_LAUNCH, legacy_retryable
         # These holds belong to the already reconciled, hash-pinned history
         # and their previous charges are included above. Do not edit LEGACY.
-        history = dict(history, holds=[dict(row, technical_recovery=True, legacy_terminal=True)
+        history = dict(history, holds=[dict(row, technical_recovery=True, legacy_terminal=row.get('reason') != UNCERTAIN_LAUNCH)
             if legacy_retryable(row) else row for row in history['holds']])
         if cache_path is not None and updated != cached:
             # One owning package/controller writes this disposable cache.

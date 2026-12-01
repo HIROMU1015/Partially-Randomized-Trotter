@@ -1920,7 +1920,13 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         resolved = finalize()
                         if resolved is not None:
                             track(resolved)
-                            summary['rule_adopted_best'] = summary['best']
+                            previous = summary['best']
+                            conflicts = (r for r in resolved['scaled_shots'].get('technical_recovery', ())
+                                         if r.get('reason') == 'CONFLICTING_Q3_RESULTS')
+                            if previous and any(all(previous[k] == r[k] for k in ('configuration_id','N_X','N_Y'))
+                                                for r in conflicts):
+                                previous = None
+                            summary['rule_adopted_best'] = previous
                             summary.update(summarize_method(name, cands, resolved, knowledge, threshold))
                             summary['input_requests'] = resolved['input_requests']
                             summary['scaled_shots'] = resolved['scaled_shots']
@@ -1941,6 +1947,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     method_scope = dict(method_scope, L_D_values=range(domain['min'], upper + 1))
                 with (ThreadPoolExecutor(max_workers=1 + history_lanes if stream_initial else 1, thread_name_prefix='rpe-ready-history')
                       if parallel_history else nullcontext()) as history_pool:
+                    from .rpe_q3_recovery import recovery_result_check
                     result = scaled.run(name, cands, knowledge, answer, search, threshold, budget,
                                         spent=spent, free=free, science_approved=science_approved,
                                         method_scope=method_scope, refresh_ready=refresh_ready, submit_standby=submit_standby,
@@ -1950,7 +1957,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         retire_allocations=getattr(ex, 'retire_queued_allocations', None) if executor is not None else None,
                                         read_completed=read_completed, refresh_completions=refresh_completions,
                                         after_drain=after_drain if scaled_finalizers is not None else None,
-                                        held=prior_q3_holds,
+                                        held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),
                                         flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None)
                     track_recovery(result)
                     if executor is not None and (ex.run_dir/'STOP_REQUESTED.json').exists():
