@@ -1472,6 +1472,21 @@ class DistributedExecutor(ConcurrentExecutor):
         self.preparation_holds = {}
         self.preparation_dependencies = {}
         run = Path(args[1]).resolve()
+        self.local_cpu_history = None
+        local = self.distributed.get('local_worker')
+        if (local and (local.get('q3_cpu_policy') or {}).get('independent_auto') is True
+                and not os.environ.get('RPE_NODE_Q3_CPU_DB')):
+            from .rpe_host_profiles import initialize_q3_cpu_history
+            from .rpe_q3_resources import resource_snapshot
+            cpu_count = resource_snapshot(local)['allowed_cpu_count']
+            if type(cpu_count) is not int or cpu_count < 2:
+                raise ValueError('Local Q3 CPU learning needs a known CPU allowance')
+            local.setdefault('slot_policy', {}).setdefault('resource_limits', {})['cpu_count'] = cpu_count
+            distributed = self.distributed
+            self.local_cpu_history = run/'distributed'/('Q3_CPU.' + os.uname().nodename + '.sqlite3')
+            self.local_cpu_history.parent.mkdir(parents=True, exist_ok=True)
+            initialize_q3_cpu_history(self.local_cpu_history)
+            os.environ['RPE_NODE_Q3_CPU_DB'] = str(self.local_cpu_history)
         requested_capacity = kwargs.get('max_concurrent', 1)
         if requested_capacity != 'auto' and (type(requested_capacity) is not int or requested_capacity < 1):
             raise ValueError('Positive max_concurrent_jobs or auto required')
@@ -1649,6 +1664,11 @@ class DistributedExecutor(ConcurrentExecutor):
             # Completed results are immutable and need no scheduler lock. Only
             # inspect actual staged paths, never allocate their huge REQUESTs.
             for row in accepted_rows:self._publish_transfer(row,startup=True)
+            if self.local_cpu_history is not None:
+                for row in accepted_rows:
+                    if not row['method'].startswith('PREPARATION:'):
+                        leaf = run/'distributed/transfers'/row['job_id']/row['attempt_id']
+                        self._learn_local_q3_cpu(self.store.row(row['job_id']), leaf)
             if self.q3_memory_learner is not None and self.q3_memory_learner.policy:
                 from .rpe_q3_memory import observation
                 samples = []
@@ -2223,7 +2243,7 @@ class DistributedExecutor(ConcurrentExecutor):
                        and (task.rule['kind'] != 'preparation' or include_preparation and (rows is None or task.job.name in rows)
                             and (readiness.get(task.job.name,False) if readiness is not None else
                                  self._task_ready(task, None if rows is None else rows[task.job.name], verify=False)))), key=priority)
-        if getattr(self, 'local_pbs_horizon', None):
+        if self._independent_local_host('local'):
             from .rpe_q3_timing import short_q3_order
             from .rpe_scaled_shots import RULE
 
@@ -2427,7 +2447,7 @@ class DistributedExecutor(ConcurrentExecutor):
         have fresh proofs. Using that smaller offer as the next supply ceiling
         makes an idle node self-limiting. This is not an execution-slot offer.
         """
-        if not self._independent_pbs_host(host) or not self._offer_fresh(host):
+        if not self._independent_local_host(host) or not self._offer_fresh(host):
             return 0
         profile = self.distributed.get('local_worker') or {}
         policy = profile.get('slot_policy') or {}
@@ -2836,11 +2856,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 and (placements is None or host in placements)
                 and (inherited_placements is None or host in inherited_placements))
 
-    def _independent_pbs_host(self, host):
-        return host == 'local' and bool(getattr(self, 'local_pbs_horizon', None))
+    def _independent_local_host(self, host):
+        distributed = getattr(self, 'distributed', {})
+        return host == 'local' and (bool(getattr(self, 'local_pbs_horizon', None))
+            or (distributed.get('independent_local_search') is True
+                and distributed.get('execution_hosts') == ['local']))
 
     def _independent_hchain_host(self, host):
-        return self._independent_pbs_host(host) and getattr(self, 'hchain_preparation_priority', None) is not None
+        return self._independent_local_host(host) and getattr(self, 'hchain_preparation_priority', None) is not None
 
     @staticmethod
     def _host_has_executing_q3(host, owned):
@@ -3268,7 +3291,7 @@ class DistributedExecutor(ConcurrentExecutor):
             ready = max(observations, default=0)
         # A successful durable check is supply, even while its latest worker
         # proof is being refreshed. Never confuse it with permission to claim.
-        order = (class_order + pending_class_order if self._independent_pbs_host(host)
+        order = (class_order + pending_class_order if self._independent_local_host(host)
                  else class_order or pending_class_order)
         return dict(controller_invocation=self.invocation, measurement_seconds=now-self.state.allocation_start,
             controller_clock_id=stamp()['clock_id'],
@@ -3307,7 +3330,7 @@ class DistributedExecutor(ConcurrentExecutor):
         return pbs_transport_paths(profile,paths)!=profile
 
     def _resume_eligibility(self, row):
-        """Recheck unassigned H-chain Q3 requests when their PBS profile changes."""
+        """Recheck queued H-chain Q3 requests when their local or PBS binding changes."""
         previous = row['eligibility']
         request = row['request']
         if (not previous or request['route']['kind'] != 'hchain_scoped_q3'
@@ -3315,10 +3338,14 @@ class DistributedExecutor(ConcurrentExecutor):
             return previous
         from .rpe_host_profiles import profile_core, select_host_profile
         profiles = previous.get('execution_profiles') or {}
-        for worker in (self.distributed.get('pbs') or {}).get('workers', []):
-            host = worker['host_id']
+        configured = {worker['host_id']: worker['profile']
+                      for worker in (self.distributed.get('pbs') or {}).get('workers', [])}
+        local = self.distributed.get('local_worker')
+        if local:
+            configured.setdefault(local['host_id'], local)
+        for host, profile in configured.items():
             if host in profiles:
-                live = select_host_profile(worker['profile'], {'request': request})
+                live = select_host_profile(profile, {'request': request})
                 if profile_core(live) != profiles[host]:
                     return None
         return previous
@@ -5479,7 +5506,7 @@ class DistributedExecutor(ConcurrentExecutor):
                      and (self._offer_fresh(host) or self._inflight_direct_offer(host, poll_started))
                      and ((value.get('resource_report') or {}).get('storage') or {}).get('accepting_new_jobs', True))
         probe_slots = max(new_slots, buffer_slots)
-        if may_probe and self._independent_pbs_host(host):
+        if may_probe and self._independent_local_host(host):
             pending_challenges = self._pending_preparation_challenges(host, probe_slots, fingerprints=fingerprints)
         else:
             pending_challenges = self._pending_preparation_challenges(host, probe_slots) if may_probe else []
@@ -6032,6 +6059,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     raise ValueError('Duplicate completion changed artifacts')
                 self._publish_transfer(row)
                 receipt = json.loads((job/'PROCESS_RETURN.json').read_text())
+                if not preparation:
+                    self._learn_local_q3_cpu(row, transfer)
                 if not preparation and self.q3_memory_learner is not None:
                     try:self._learn_q3_memory(row,transfer)
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
@@ -6097,6 +6126,8 @@ class DistributedExecutor(ConcurrentExecutor):
             # Staging is durable and the attempt lock still owns this publication.
             # An unrelated poll or completion need not wait for file copies.
             self._publish_transfer(accepted)
+            if not preparation:
+                self._learn_local_q3_cpu(accepted, transfer)
             if preparation and not duplicate:
                 # Current workers already preserve the provider's process-tree
                 # measurement in the validated outcome. Learn on old transports
@@ -6139,6 +6170,20 @@ class DistributedExecutor(ConcurrentExecutor):
                     lock_wait_seconds=lock_wait, transfer_bytes=transfer_bytes,
                     worker_transfer_seconds=value.get('transfer_seconds'))
             return dict(ok=True, duplicate=duplicate)
+
+    def _learn_local_q3_cpu(self, row, transfer):
+        if self.local_cpu_history is None or row['host_id'] != 'local':
+            return
+        from .rpe_host_profiles import accepted_q3_cpu_sample, q3_measurement_host, record_q3_cpu_samples
+        try:
+            policy_host = q3_measurement_host(self.distributed['local_worker'])
+            sample = accepted_q3_cpu_sample(row, transfer, policy_host)
+            if sample is not None:
+                record_q3_cpu_samples(self.local_cpu_history, [sample])
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+            self.log(event='Q3_CPU_OBSERVATION_FAILED', job_id=row['job_id'], reason=str(error))
 
     def _learn_q3_memory(self,row,transfer):
         if self.q3_memory_learner is None or not self.q3_memory_learner.policy:

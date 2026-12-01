@@ -1676,6 +1676,17 @@ def scope_absolute_kappa(context, problem):
     return context
 
 
+def execution_search_policy(search, executor):
+    """Use the same search policy for standalone local and PBS independent runs."""
+    independent_host = getattr(executor, '_independent_local_host', None)
+    if getattr(executor, 'local_pbs_horizon', None) or (
+            independent_host is not None and independent_host('local')):
+        search = dict(search, prefer_short_q3=True, prune_method_cost_dominated=True)
+        if getattr(executor, 'adaptive_kappa_required', False):
+            search['adaptive_kappa'] = True
+    return search
+
+
 def optimize(root, problem, *, context=None, methods=None, initial='all', extra_results=(), backend=None, max_new=None,
              executor=None, saved_is_free=True, science_approved=True, ready_source=None, scaled_finalizers=None,
              close_executor=True, on_feasible=None, price_work_pending=None):
@@ -1689,11 +1700,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
     backend that does not consult the saved results, e.g. a stand-alone artificial fixture).
     """
     context = scope_absolute_kappa(context or prepare(root, problem), problem)
-    search = problem['search'];threshold = context['tau']
-    if getattr(executor, 'local_pbs_horizon', None):
-        search = dict(search, prefer_short_q3=True, prune_method_cost_dominated=True)
-        if getattr(executor, 'adaptive_kappa_required', False):
-            search['adaptive_kappa'] = True
+    search = execution_search_policy(problem['search'], executor)
+    threshold = context['tau']
     max_new = search['max_new_q3_per_method'] if max_new is None else max_new
     out = {}
     for name in methods or problem['methods']:

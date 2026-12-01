@@ -271,6 +271,31 @@ def record_q3_cpu_samples(path, samples):
               s['task_cpu_count'], s['wall_seconds']) for s in samples))
 
 
+def accepted_q3_cpu_sample(row, transfer, policy_host):
+    """Read a resource sample only from the accepted attempt's bound files."""
+    from .rpe_q3_resources import valid_q3_execution_receipt
+    if row['state'] != 'ACCEPTED' or row['request'].get('preparation'):
+        return None
+    leaf = Path(transfer)
+    sample = json.loads((leaf/'Q3_EXECUTION_RESOURCES.json').read_bytes())
+    if sample.get('cpu_measurement_node') != os.uname().nodename or sample.get('serial_evaluator'):
+        return None
+    request = row['request']
+    runtime = dict(row['eligibility']['execution_profiles'][row['host_id']],
+                   q3_measurement_host_id=policy_host)
+    receipt = json.loads((leaf/'PROCESS_RETURN.json').read_bytes())
+    outcome = json.loads((leaf/'OUTCOME.json').read_bytes())
+    if (sample.get('host_id') == row['host_id']
+            and sample.get('key') == q3_cpu_measurement_key(request, runtime)
+            and sample.get('memory_class_key') == q3_cpu_measurement_key(request, runtime, memory_class=True)
+            and sample.get('dp_workers') == runtime['dp_workers']
+            and sample.get('task_cpu_count') == runtime.get('task_cpu_count')
+            and valid_q3_execution_receipt(sample, request, receipt, outcome,
+                                           policy_host=policy_host, attempt=row['attempt_id'])):
+        return sample
+    return None
+
+
 def apply_pbs_q3_cpu_policies(distributed, policies):
     """Install the same fixed policy for central accounting and worker selection."""
     pbs = distributed['pbs']

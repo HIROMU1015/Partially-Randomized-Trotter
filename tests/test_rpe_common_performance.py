@@ -270,7 +270,8 @@ def test_native_library_threads_are_explicit_bound_and_keep_legacy_environment(m
 
 
 @pytest.mark.parametrize('system,route,initial,overhead', [
-    ('H4', 'pf_b_pf6', 2, 0), ('H6', 'hchain_scoped_q3', 8, 1), ('H8', 'hchain_scoped_q3', 8, 1)])
+    ('H2', 'hchain_scoped_q3', 8, 1), ('H4', 'pf_b_pf6', 2, 0),
+    ('H6', 'hchain_scoped_q3', 8, 1), ('H8', 'hchain_scoped_q3', 8, 1)])
 def test_independent_q3_width_learns_from_ordinary_jobs(tmp_path, monkeypatch, system, route, initial, overhead):
     from concurrent.futures import ThreadPoolExecutor
     path = tmp_path/'cpu.sqlite3'
@@ -310,3 +311,63 @@ def test_independent_q3_width_learns_from_ordinary_jobs(tmp_path, monkeypatch, s
                   host_execution_profile_sha256=P.digest(bound))
     assert P.select_host_profile(same[0], replay) == same[0]
     assert not profile.get('q3_initial_cpu_count')
+
+
+@pytest.mark.parametrize('pbs,hosts,standalone,enabled', [
+    (True, ['local'], False, True),
+    (False, ['local'], True, True),
+    (False, ['local', 'other'], True, False),
+    (False, ['local'], False, False),
+])
+def test_independent_search_enables_same_method_cost_policy(pbs, hosts, standalone, enabled):
+    from trottertracks import rpe_method_optimizer as O
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    from trottertracks.rpe_scaled_shots import MethodCostCutoff
+
+    executor = object.__new__(DistributedExecutor)
+    executor.local_pbs_horizon = {'deadline': 1} if pbs else None
+    executor.distributed = {'execution_hosts': hosts, 'independent_local_search': standalone}
+    executor.adaptive_kappa_required = True
+    original = {'rule': 'RPE_SCALED_SHOTS_V1'}
+    search = O.execution_search_policy(original, executor)
+    assert original == {'rule': 'RPE_SCALED_SHOTS_V1'}
+    assert bool(search.get('prefer_short_q3')) is enabled
+    assert bool(search.get('prune_method_cost_dominated')) is enabled
+    assert bool(search.get('adaptive_kappa')) is enabled
+    for method in ('FULL_PF', 'TRUNCATED_PF'):
+        assert MethodCostCutoff(method, search, True).enabled is enabled
+    assert not MethodCostCutoff('PR_DF', search, True).enabled
+    assert not MethodCostCutoff('FULL_PF', dict(search, exploratory_cost=True), True).enabled
+
+
+def test_local_learning_accepts_only_bound_completed_observations(tmp_path, monkeypatch):
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    from trottertracks.rpe_q3_worker import digest
+
+    monkeypatch.delenv('RPE_Q3_MEASUREMENT_HOST_ID', raising=False)
+    request = dict(_request(system='H2'), request_id='job')
+    profile = _profile(host='local', cpus=4)
+    row = dict(state='ACCEPTED', host_id='local', job_id='job', attempt_id='attempt',
+               request=request, eligibility={'execution_profiles': {'local': profile}})
+    sample = dict(schema='RPE_Q3_EXECUTION_RESOURCES_V1',
+                  key=P.q3_cpu_measurement_key(request, profile),
+                  memory_class_key=P.q3_cpu_measurement_key(request, profile, memory_class=True),
+                  job_id='job', attempt_id='attempt', request_sha256=digest(request),
+                  host_id='local', policy_host_id='local', cpu_measurement_node=os.uname().nodename,
+                  method=request['method'], route_kind=request['route']['kind'],
+                  task_cpu_count=4, dp_workers=3, wall_seconds=1., samples=3, peak_rss_bytes=100)
+    for name, value in (('Q3_EXECUTION_RESOURCES', sample),
+                        ('PROCESS_RETURN', dict(returncode=0, signal=None, wall_seconds=1.)),
+                        ('OUTCOME', dict(request_id='job', status='INCONCLUSIVE'))):
+        (tmp_path/(name+'.json')).write_text(json.dumps(value))
+    assert P.accepted_q3_cpu_sample(row, tmp_path, 'local') == sample
+    assert P.accepted_q3_cpu_sample(dict(row, state='RUNNING'), tmp_path, 'local') is None
+    path = tmp_path/'Q3_CPU.sqlite3'
+    P.initialize_q3_cpu_history(path)
+    executor = SimpleNamespace(local_cpu_history=path, distributed={'local_worker': profile})
+    for _ in range(2):
+        DistributedExecutor._learn_local_q3_cpu(executor, row, tmp_path)
+    with sqlite3.connect(path) as db:
+        assert db.execute('select count(*), max(seconds) from widths').fetchone() == (1, 1.)
+    (tmp_path/'Q3_EXECUTION_RESOURCES.json').write_text(json.dumps(dict(sample, task_cpu_count=2)))
+    assert P.accepted_q3_cpu_sample(row, tmp_path, 'local') is None
