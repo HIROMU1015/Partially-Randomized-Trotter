@@ -70,6 +70,44 @@ def finish(worker, timeout=8):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_exclusive_launch_marker_publishes_only_complete_json(self):
+        from trottertracks import _pipeline_pbs_q3_worker as packaged
+
+        for module in (W, packaged):
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as directory:
+                marker = Path(directory)/'SUPERVISOR_STARTED.json'
+                def observe_partial_write(value, stream, **kwargs):
+                    stream.write('{"pid":')
+                    stream.flush()
+                    self.assertFalse(marker.exists())
+                    stream.write(str(value['pid']) + '}')
+
+                with patch.object(module.json, 'dump', side_effect=observe_partial_write):
+                    module.exclusive(marker, {'pid': 23})
+                with self.assertRaises(FileExistsError):
+                    module.exclusive(marker, {'pid': 45})
+                self.assertEqual(module.read(marker), {'pid': 23})
+
+    def test_legacy_partial_launch_marker_keeps_attempt_owned_during_poll(self):
+        from trottertracks import _pipeline_pbs_q3_worker as packaged
+
+        for module in (W, packaged):
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as directory:
+                profile, assignment = fixture(directory)
+                profile['slot_policy'] = {'mode': 'auto', 'initial_slots': 1, 'max_slots': 1}
+                worker = module.Worker(profile, 'http://127.0.0.1:1', transport=FakeController(assignment))
+                try:
+                    worker._acquire(assignment)
+                    attempt, = worker.records
+                    module.save_state(attempt, 'STARTING')
+                    (attempt/'SUPERVISOR_STARTED.json').write_text('{"pid":')
+                    worker._resource_offer()
+                    self.assertEqual(worker._reconcile(attempt, assignment)['state'], 'UNKNOWN')
+                    self.assertEqual(worker._resource_offer()['occupied'], 1)
+                    self.assertFalse((attempt/'SCIENTIFIC_STARTING.json').exists())
+                finally:
+                    worker.close()
+
     def test_native_service_width_grows_and_launch_does_not_wait_for_transfer(self):
         from concurrent.futures import Future
         from types import SimpleNamespace

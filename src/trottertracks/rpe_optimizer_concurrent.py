@@ -3681,8 +3681,17 @@ class DistributedExecutor(ConcurrentExecutor):
                     return None
                 reasons[host] = 'PBS_PREPARATION_READINESS_WAIT_EXPIRED'
             else:
-                reasons[host] = (((self.hosts.get(host, {}).get('resource_report') or {}).get('storage') or {}).get('reason')
-                                 or 'HOST_HAS_NO_FRESH_ACCEPTING_OFFER')
+                offer = self.hosts.get(host, {})
+                storage = (offer.get('resource_report') or {}).get('storage') or {}
+                reason = storage.get('reason')
+                # A missing usage measurement suspends new claims. Keep watching
+                # this preparation while a participating worker refreshes it.
+                if (request['preparation'].get('provider') == 'HCHAIN_SCOPED'
+                        and offer.get('accepting_new_jobs') is False
+                        and reason in (None, 'STORAGE_MEASUREMENT_PENDING', 'STORAGE_USAGE_UNAVAILABLE')
+                        and (not admission['optional'] or self._offer_fresh(host))):
+                    return None
+                reasons[host] = reason or 'HOST_HAS_NO_FRESH_ACCEPTING_OFFER'
         return dict(status='HOST_ELIGIBILITY_HOLD',
             reason='ALL_PARTICIPATING_PREPARATION_HOSTS_FAIL_OR_UNCHECKED'if targets else'NO_PARTICIPATING_PREPARATION_HOST',
             host_reasons=reasons,probe_host_ids=sorted(targets))

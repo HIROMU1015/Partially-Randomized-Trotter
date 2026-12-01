@@ -570,11 +570,12 @@ REWATCHABLE_PREPARATION_STATES = {"QUEUED", "ASSIGNED", "STARTING", "RUNNING",
 
 
 def rewatch_preparations(store, withheld, pending):
-    """Follow the same reserved job after the existing prelaunch redispatch."""
-    unknown = [job for job, receipt in withheld.items() if receipt["status"] == "UNKNOWN"]
-    if not unknown:
+    """Resume observation when the queue has made progress on the same job."""
+    watchable = [job for job, receipt in withheld.items()
+                 if receipt["status"] in ("UNKNOWN", "HOST_ELIGIBILITY_HOLD")]
+    if not watchable:
         return False
-    states = store.preparation_states(unknown)
+    states = store.preparation_states(watchable)
     resumed = {job for job, (_, state) in states.items() if state in REWATCHABLE_PREPARATION_STATES}
     pending.update(resumed)
     for job in resumed:
@@ -586,7 +587,7 @@ def exhausted_preparation_counts(store, withheld, rows, excluded, execution_host
     """Classify a held single-host block without changing its queue or budget."""
     from trottertracks.rpe_q3_store import proven_prelaunch_exit
     # An ACCEPTED result can race the final watcher poll. Never publish an
-    # exhaustion marker from old UNKNOWN receipts in that case.
+    # exhaustion marker from stale hold receipts in that case.
     if rewatch_preparations(store, dict(withheld), set()):
         return None
     counts = Counter(receipt.get('status', 'UNKNOWN') for receipt in withheld.values())

@@ -1467,6 +1467,65 @@ def test_accepted_prelaunch_redispatch_is_published_by_preparation_watcher(tmp_p
     assert store.row(job)['adopted_epoch'] is not None and store.counts(method) == 1
 
 
+@pytest.mark.parametrize('reason', ['STORAGE_MEASUREMENT_PENDING', 'STORAGE_USAGE_UNAVAILABLE', None])
+def test_storage_pause_keeps_watching_and_publishes_the_same_preparation(tmp_path, reason):
+    from trottertracks.rpe_q3_store import JobStore, digest
+
+    ex = object.__new__(DistributedExecutor)
+    ex.run_dir = tmp_path
+    ex.store = JobStore(tmp_path/'QUEUE.sqlite3')
+    ex.artifact_cache = ArtifactCache(tmp_path/'cas')
+    ex.state = SimpleNamespace(closed=False, failure=None, tasks={})
+    ex.distributed = {'execution_hosts': ['local'], 'preparation_profiles': {'local': {}}}
+    ex.pbs_manager = None
+    job, method, name = 'prep-storage', 'PREPARATION:signal', 'signals/fixture.json'
+    request = dict(request_id=job, route={'kind': 'preparation'}, preparation=dict(
+        stage='signal', provider='HCHAIN_SCOPED', outputs=[name], artificial=True))
+    ex.preparation_pending = {job: {'request': request, 'decision': {'eligible_host_ids': []}}}
+    ex.preparation_holds = {}
+    ex.independent_hchain_preparations = {job}
+    ex.adopt_preparation = ex.store.adopt
+    storage = {'reason': reason}
+    ex.hosts = {'local': {'accepting_new_jobs': False, 'resource_report': {'storage': storage}}}
+    pending = {job}
+
+    def ready():
+        return ex.ready_preparations(pending, wait=False, stop_requested=lambda: False)
+
+    assert not ready() and ex.preparation_result(job) is None
+    assert ex.store.row(job) is None
+    ex.distributed['host_admission'] = {'hosts': {'local': {'accepting': False}}}
+    assert ex.preparation_result(job)['host_reasons'] == {'local': 'HOST_ADMISSION_HOLD'}
+    del ex.distributed['host_admission']
+    storage['reason'] = 'STORAGE_LIMIT_REACHED'
+    assert ready() == [job]
+    receipt = ex.preparation_result(job)
+    assert receipt['host_reasons'] == {'local': 'STORAGE_LIMIT_REACHED'}
+    pending.remove(job)
+    withheld = {job: receipt}
+    assert not hchain.rewatch_preparations(ex.store, withheld, pending)
+
+    ex.hosts['local']['accepting_new_jobs'] = True
+    storage['reason'] = None
+    assert ex.store.reserve(method, job, request, 1, True)
+    owner = ex.store.claim('local', 1)[0]
+    raw = tmp_path/'worker-result'
+    raw.write_bytes(b'fixture')
+    sha = ex.artifact_cache.put_file(raw)
+    ex.store.complete('local', job, owner['attempt_id'], digest(request), {})
+    assert hchain.exhausted_preparation_counts(ex.store, withheld, {}, set(), ['local']) is None
+    assert hchain.rewatch_preparations(ex.store, withheld, pending)
+    assert not withheld and not ready()  # ACCEPTED can precede the result file.
+    outcome = tmp_path/'jobs'/method/job/'OUTCOME.json'
+    outcome.parent.mkdir(parents=True)
+    central.write(outcome, dict(status='PREPARATION_COMPLETE', artifacts={name: sha}))
+    assert ready() == [job]
+    assert hchain.publish_preparation(ex, job, tmp_path)['status'] == 'PREPARATION_COMPLETE'
+    assert (tmp_path/name).read_bytes() == b'fixture'
+    assert ex.store.row(job)['attempt_id'] == owner['attempt_id']
+    assert [e['event'] for e in ex.store.events()].count('ADOPT') == 1
+
+
 def relay_resume_fixture(tmp_path, returncode, **distributed_overrides):
     from trottertracks.rpe_q3_store import JobStore
 

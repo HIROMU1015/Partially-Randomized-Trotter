@@ -26,7 +26,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 # Match the existing adapter: exact DP bounds may contain very long integers.
@@ -52,17 +52,20 @@ def read(path):
 
 def atomic(path, value, *, publish_once=False):
     path = Path(path)
-    temporary = path.with_name(path.name + '.tmp-' + str(os.getpid()) + '-' + str(threading.get_ident()))
-    with temporary.open('w') as stream:
-        json.dump(value, stream, default=str, allow_nan=False)
-        stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
-    if publish_once:
-        try:
+    temporary = path.with_name(f'{path.name}.tmp-{uuid4().hex}')
+    stream = temporary.open('x')
+    try:
+        with stream:
+            json.dump(value, stream, default=str, allow_nan=False)
+            stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
+        if publish_once:
             os.link(temporary, path)
-        finally:
             temporary.unlink()
-    else:
-        os.replace(temporary, path)
+        else:
+            os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     descriptor = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(descriptor)
@@ -71,9 +74,7 @@ def atomic(path, value, *, publish_once=False):
 
 
 def exclusive(path, value):
-    with Path(path).open('x') as stream:
-        json.dump(value, stream, default=str, allow_nan=False)
-        stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
+    atomic(path, value, publish_once=True)
 
 
 def safe_id(value):
@@ -102,6 +103,22 @@ def process_alive(pid, marker):
         return str(marker) in command
     except (OSError, ProcessLookupError):
         return False
+
+
+def launch_pids(attempt, *, include_adapter=False):
+    """Yield recorded PIDs; an unreadable legacy marker still indicates possible ownership."""
+    names = ('SUPERVISOR_STARTED.json', 'SUPERVISOR_LAUNCH.json')
+    if include_adapter:
+        names += ('WORKER_LAUNCH.json',)
+    for name in names:
+        try:
+            marker = read(attempt / name)
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            marker = None
+        pid = marker.get('pid') if isinstance(marker, dict) else None
+        yield pid if type(pid) is int and pid > 0 else None
 
 
 def session_has_live_members(session_id, *, exclude=()):
@@ -145,9 +162,8 @@ def resource_state(attempt, state):
     if (attempt / PBSAttempt.OWNER).is_file():
         detail = read(attempt/'WORKER_STATE.json').get('detail', {})
         return 'EXITED' if detail.get('resource_released') is True else state
-    for name in ('SUPERVISOR_STARTED.json', 'SUPERVISOR_LAUNCH.json', 'WORKER_LAUNCH.json'):
-        marker = attempt / name
-        if marker.is_file() and process_alive(read(marker).get('pid'), attempt):
+    for pid in launch_pids(attempt, include_adapter=True):
+        if pid is None or process_alive(pid, attempt):
             return state
     if failed_dry_check_released(attempt):
         return 'EXITED'
@@ -667,13 +683,10 @@ class Worker:
                 continue
             saved = read(attempt / 'WORKER_PROFILE.json')
             sample = dict(rss_bytes=0, cpu_seconds=0)
-            for name in ('SUPERVISOR_STARTED.json', 'SUPERVISOR_LAUNCH.json'):
-                marker = attempt / name
-                if marker.exists():
-                    pid = read(marker).get('pid')
-                    if process_alive(pid, attempt):
-                        sample = Resources.owned_tree_sample(pid)
-                        break
+            for pid in launch_pids(attempt):
+                if process_alive(pid, attempt):
+                    sample = Resources.owned_tree_sample(pid)
+                    break
             path = attempt / 'OWNED_RESOURCES.json'
             previous = read(path) if path.exists() else {}
             peak = max(previous.get('peak_rss_bytes', 0), sample['rss_bytes'])
@@ -829,9 +842,8 @@ class Worker:
                 state['state'] == 'UNKNOWN' and time.monotonic()>=getattr(self,'_unknown_recheck_after',{}).get(attempt,0) and not (attempt / PBSAttempt.INTERRUPTED).is_file()
                 and (attempt / 'OUTCOME.json').is_file()
                 and (attempt / 'PROCESS_RETURN.json').is_file()):
-            for name in ('SUPERVISOR_STARTED.json', 'SUPERVISOR_LAUNCH.json'):
-                marker = attempt / name
-                if marker.exists() and process_alive(read(marker)['pid'], attempt):
+            for pid in launch_pids(attempt):
+                if process_alive(pid, attempt):
                     return state
             # A process could have started before its first marker was saved.
             # Without a live known supervisor or receipt there is no safe retry.
