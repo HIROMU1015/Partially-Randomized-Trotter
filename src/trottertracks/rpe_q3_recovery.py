@@ -255,6 +255,9 @@ def retry_proof(row, directory, *, historical=False, versions=None, repaired_val
     detail=row['detail']
     if row['state']=='ACCEPTED' and (detail.get('outcome_status')!='UNKNOWN' or not row.get('completion_sha256')):
         return None
+    if (row['state'] == 'UNKNOWN' and detail.get('reason') == 'LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT'
+            and (detail.get('resource_released') is not True or detail.get('collection_retry_pending'))):
+        return None
     if repaired_validation is not None:
         historical = False  # An explicit repair never overrides a STOP or an unsettled owner.
     if not historical and row['state'] == 'UNKNOWN':
@@ -280,10 +283,69 @@ def retry_proof(row, directory, *, historical=False, versions=None, repaired_val
 
 def legacy_retryable(hold):
     # Called only after the ordinary prior-scope/request/parent checks.
+    if hold.get('reason') == 'LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT' and not hold.get('legacy_terminal'):
+        return False
     return not hold.get('replay_exact') and retryable_reason(hold.get('reason'),historical=True)
 
 
-def prior_terminal_failure(job, *, repaired_validation=None):
+def prior_job_directory(hold):
+    parent = Path(hold['parent_directory'])
+    method, jid = hold['method'], hold['job_id']
+    return parent if (parent.parent.name, parent.name) == (method, jid) else parent/'jobs'/method/jid
+
+
+def prior_history_holds(holds):
+    protected = set()
+    for hold in holds:
+        job = prior_job_directory(hold)
+        if hold.get('recovery_blocker') == 'PREDECESSOR_RESULT_TO_VALIDATE':
+            continue  # The ordinary history reader still validates the exact result and route.
+        if not hold.get('technical_recovery') or hold.get('kind') == 'LOCAL_INTERRUPTED_WRITE' or not (job/'OUTCOME.json').is_file():
+            protected.add(job.resolve())
+    return protected
+
+
+def partition_recovery(hold):
+    """Refresh an already validated fixed partition hold on its execution host."""
+    from .rpe_q3_store import digest
+    hold = dict(hold)
+    hold.pop('recovery_blocker', None)
+    repaired = hold.get('repaired_validation')
+    if hold.get('replay_exact') or not retryable_reason(hold.get('reason'), historical=not repaired,
+                                                       repaired_validation=repaired):
+        return dict(hold, technical_recovery=False)
+    method, jid = hold['method'], hold['job_id']
+    job = prior_job_directory(hold)
+    request = read(job/'REQUEST.json')
+    reason = None
+    if not request:
+        reason = 'PREDECESSOR_REQUEST_UNAVAILABLE'
+    elif (request.get('request_id') != jid or request.get('method') != method or
+          any(request.get(key) != hold[key] for key in ('configuration_id', 'N_X', 'N_Y')) or
+          digest(request) != hold.get('request_sha256')):
+        reason = 'PREDECESSOR_REQUEST_MISMATCH'
+    elif retry_blocked_by_saved_evidence((job,), historical=not repaired, repaired_validation=repaired):
+        reason = 'PREDECESSOR_RESULT_OR_STOP'
+        if (job/'OUTCOME.json').is_file() and not any(f.name == 'STOP' or f.name.endswith('STOP.json')
+                                                      for f in job.rglob('*')):
+            try:
+                outcome = json.loads((job/'OUTCOME.json').read_bytes(), parse_int=str)
+            except (OSError, ValueError):
+                outcome = None
+            if (job/'PROCESS_RETURN.json').is_file() and isinstance(outcome, dict) and outcome.get('request_id') == jid and outcome.get('status') in (
+                    'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD','INCONCLUSIVE'):
+                reason = 'PREDECESSOR_RESULT_TO_VALIDATE'
+    elif hold.get('kind') in ('LEGACY_FAILED_RETURN', 'LOCAL_INTERRUPTED_WRITE', 'PBS_ENDED_UNKNOWN'):
+        # The parent validated these typed receipts before packaging this partition.
+        return dict(hold, technical_recovery=True, legacy_terminal=True)
+    elif not prior_terminal_failure(job, repaired_validation=repaired, expected_owner=hold):
+        reason = 'PREDECESSOR_OWNER_UNCONFIRMED'
+    if reason:
+        return dict(hold, technical_recovery=False, recovery_blocker=reason)
+    return dict(hold, technical_recovery=True)
+
+
+def prior_terminal_failure(job, *, repaired_validation=None, expected_owner=None):
     """Validate an exact ended predecessor against its durable queue, read-only."""
     import sqlite3
     from contextlib import closing
@@ -305,6 +367,9 @@ def prior_terminal_failure(job, *, repaired_validation=None):
             return None
         row = dict(raw)
         row['detail'] = json.loads(row['detail'])
+        if expected_owner and any(row[key] != expected_owner[key] for key in ('attempt_id','host_id','request_sha256')
+                                  if key in expected_owner):
+            return None
         if ((row['method'], row['host_id'], row['attempt_id'], row['request_sha256']) !=
                 (job.parent.name, owner.get('host_id'), owner.get('attempt_id'), digest(request))
                 or (request.get('method'), request.get('request_id')) != (row['method'],job.name)):

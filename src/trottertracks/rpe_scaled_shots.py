@@ -145,6 +145,83 @@ def scope_coverage(method_scope, horizons, rows):
                 missing_sample=[dict(zip(axes, row)) for row in sample])
 
 
+def indexed_holds(held):
+    from .rpe_method_optimizer import interleave
+    result = {}
+    for h in held:
+        key = (h['configuration_id'], interleave(h['N_X'], h['N_Y']))
+        # One unresolved owner is enough to block another invocation of this vector.
+        if key not in result or not h.get('technical_recovery'):
+            result[key] = h
+    return result
+
+
+def recovery_heads(group, ordinary, limit, free, order):
+    """Offer exact interrupted allocations through the same per-series window."""
+    recovery = [row for row in group.get('recovery_rows', ()) if row['status'] == 'PENDING']
+    if not recovery:
+        return ordinary
+    # Collect already owned heads first, including ordinary work. All rows here
+    # have passed pending_allocations' scientific pruning for this series.
+    candidates = {row['vector']: row for row in [*ordinary, *sorted(recovery, key=order)]}
+    targets = {row['vector'] for row in recovery}
+    return sorted(candidates.values(), key=lambda row: (
+        not (free and free(row)), row['vector'] not in targets))[:limit]
+
+
+def recovery_report(held, result, exclusions, executor=None):
+    """Account for each original attempt even when no group was registered."""
+    from . import rpe_method_optimizer as O
+    if not held:
+        return []
+    by_id = {g['configuration_id']: g for g in result.get('by_configuration') or ()}
+    protected = indexed_holds(held)
+    excluded = {r['configuration_id']:r['reason'] for r in exclusions}
+    waiting = {(r['configuration_id'], r.get('job_id')):r for r in result.get('dispatch_wait', ())}
+    records = []
+    for h in held:
+        cid = h['configuration_id']
+        group = by_id.get(cid, {})
+        vector = O.interleave(h['N_X'], h['N_Y'])
+        row = next((r for r in group.get('allocations', ()) if tuple(r['vector']) == vector), {})
+        status = row.get('status')
+        reason = row.get('reason')
+        job_id = None
+        if executor is not None and getattr(executor,'store',None) is not None and (group or executor.route(cid)):
+            proposal = dict(configuration_id=cid, vector=vector)
+            job_id = executor.job_dir(proposal).name
+            current = executor.store.row(job_id)
+            if current and current['request'].get('configuration_id') == cid and all(
+                    current['request'].get(key) == h[key] for key in ('N_X','N_Y')):
+                status, reason = current['state'], (current.get('detail') or {}).get('reason')
+            elif (wait := waiting.get((cid,job_id))):
+                status, reason = 'DISPATCH_PENDING', wait.get('reason')
+            else:
+                job_id = None
+        if not job_id and status not in (O.PASS, O.FAIL, 'INCONCLUSIVE', 'COST_PRUNED'):
+            if cid in excluded and not group:
+                reason = excluded[cid]
+                if reason.startswith('RECOVERY_INPUTS_UNAVAILABLE'):
+                    status = 'PREPARATION_WAIT'
+                elif reason in ('ADAPTIVE_KAPPA_NOT_SELECTED','MISSING_ABSOLUTE_KAPPA_FOR_SCOPE_CHECK'):
+                    status = 'SCOPE_WAIT'
+                else:
+                    status = 'SCOPE_EXCLUDED'
+            elif not (owner := protected[cid,vector]).get('technical_recovery'):
+                status, reason = 'HELD', owner.get('recovery_blocker') or owner.get('reason')
+            elif not group:
+                status, reason = 'SCOPE_WAIT', 'CONFIGURATION_NOT_REGISTERED_IN_CURRENT_SCOPE'
+            elif group.get('minimum_status') == 'OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN':
+                status = reason = 'OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN'
+            elif group.get('needs') and status in (None, 'INPUT_WAITING'):
+                status, reason = 'PREPARATION_WAIT', group['needs']
+            elif status in (None, 'PENDING'):
+                status, reason = 'SELECTION_WAIT', result['stop_reason']
+        records.append(dict(job_id=h['job_id'], configuration_id=cid, N_X=h['N_X'], N_Y=h['N_Y'],
+                            status=status, reason=reason, current_job_id=job_id))
+    return records
+
+
 def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spent=0, free=None,
         science_approved=True, refresh_ready=None, submit_standby=None, held=(), flagged_stop=None,
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
@@ -180,7 +257,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                             threshold)[1]
     known = dict(knowledge)
     knowledge.clear()
-    held_keys = {(r['configuration_id'], O.interleave(r['N_X'], r['N_Y'])): r for r in held}
+    held_keys = indexed_holds(held)
     trace, holds = [], []
     used, steps, completed_steps = 0, 0, 0
     pending, fatal, requested_stop = None, False, None
@@ -233,6 +310,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             absorb(c, row, saved)
         elif (cid, vector) in held_keys and not held_keys[cid, vector].get('technical_recovery'):
             row.update(status='TECHNICAL_HOLD', reason='INHERITED_Q3_HOLD')
+        if (hold := held_keys.get((cid, vector))) and hold.get('technical_recovery'):
+            row['recovery_job_id'] = hold['job_id']
+            group.setdefault('recovery_rows', []).append(row)
         group['rows'].append(row)
         if ready and ((cid, vector) not in held_keys or held_keys[cid, vector].get('technical_recovery')):
             registered[cid, vector] = (c, row)
@@ -474,7 +554,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 series = []
                 for group in groups.values():
                     if 'pending_cache' not in group:
-                        group['pending_cache'] = pending_allocations(group, depth)
+                        ordinary = pending_allocations(group, depth)
+                        group['pending_cache'] = recovery_heads(group, ordinary, depth, free, allocation_order)
                     if group['pending_cache']:
                         series.append(group['pending_cache'])
                 # Reading a previously saved out-of-grid PASS can establish
@@ -527,7 +608,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 requested_stop = 'WORK_SLICE_YIELDED'
                 break
         proposals.sort(key=lambda r: ((r['configuration_id'], r['vector']) in yielded,
-                                      free is None or not free(r), r['smallest_grid_k'] is None,
+                                      free is None or not free(r), 'recovery_job_id' not in r, r['smallest_grid_k'] is None,
                                       *allocation_order(r)))
         # A yielded job still owns its allocation and counts against the queue
         # budget. At the cap, keep collecting existing jobs ahead of new work.

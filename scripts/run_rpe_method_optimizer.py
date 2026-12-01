@@ -181,17 +181,8 @@ def make_executor(root, run, routes, expected, problem, spec):
         # A frozen partition can carry old verified no-retry metadata. Apply
         # the current failure policy to that exact historical allocation;
         # never change the pinned partition or earlier evidence itself.
-        from trottertracks.rpe_q3_recovery import legacy_retryable,retry_blocked_by_saved_evidence
-        refreshed=[]
-        for hold in prior_q3_holds:
-            parent=Path(hold['parent_directory'])
-            job=parent if parent.name==hold['job_id'] and parent.parent.name==hold['method'] else parent/'jobs'/hold['method']/hold['job_id']
-            if legacy_retryable(hold) and not retry_blocked_by_saved_evidence((job,),historical=True):
-                hold=dict(hold,technical_recovery=True)
-                if hold.get('kind') in ('LEGACY_FAILED_RETURN','LOCAL_INTERRUPTED_WRITE','PBS_ENDED_UNKNOWN'):
-                    hold['legacy_terminal']=True
-            refreshed.append(hold)
-        prior_q3_holds=refreshed
+        from trottertracks.rpe_q3_recovery import partition_recovery
+        prior_q3_holds = [partition_recovery(hold) for hold in prior_q3_holds]
     scheduler=options.get('scheduler','legacy')
     if scheduler not in('legacy','concurrent'):raise ValueError('Unknown executor.scheduler')
     budgets=spec['max_new_q3_per_method']

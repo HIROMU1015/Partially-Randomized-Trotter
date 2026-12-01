@@ -149,6 +149,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         on_feasible=None, price_work_pending=None, retire_allocations=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
+    from .rpe_scaled_shots import indexed_holds, recovery_heads
     from . import rpe_method_optimizer as O
     from .rpe_schedule_search import coarse_priority
 
@@ -167,7 +168,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                             threshold)[1]
     known = dict(knowledge)
     knowledge.clear()
-    held_keys = {(r['configuration_id'], O.interleave(r['N_X'], r['N_Y'])): r for r in held}
+    held_keys = indexed_holds(held)
     trace, holds = [], []
     used, steps, completed_steps = 0, 0, 0
     pending, fatal, requested_stop = None, False, None
@@ -215,6 +216,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             absorb(c, row, saved)
         elif (cid, vector) in held_keys and not held_keys[cid,vector].get('technical_recovery'):
             row.update(status='TECHNICAL_HOLD', reason='INHERITED_Q3_HOLD')
+        if (hold := held_keys.get((cid, vector))) and hold.get('technical_recovery'):
+            row['recovery_job_id'] = hold['job_id']
+            group.setdefault('recovery_rows', []).append(row)
         group['rows'].append(row)
         if group['ready'] and ((cid, vector) not in held_keys or held_keys[cid,vector].get('technical_recovery')):
             registered[cid, vector] = (c, row)
@@ -462,7 +466,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             series = []
             for group in groups.values():
                 if 'pending_cache' not in group:
-                    group['pending_cache'] = pending_allocations(group, depth)
+                    ordinary = pending_allocations(group, depth)
+                    group['pending_cache'] = recovery_heads(group, ordinary, depth, free, allocation_order)
                 if group['pending_cache']:
                     series.append(group['pending_cache'])
             if retire_allocations is not None:
@@ -509,7 +514,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 requested_stop = 'WORK_SLICE_YIELDED'
                 break
         proposals.sort(key=lambda r: ((r['configuration_id'], r['vector']) in yielded,
-                                      free is None or not free(r), r['smallest_grid_k'] is None,
+                                      free is None or not free(r), 'recovery_job_id' not in r, r['smallest_grid_k'] is None,
                                       *allocation_order(r)))
         # A yielded job still owns its allocation and counts against the queue
         # budget. At the cap, keep collecting existing jobs ahead of new work.

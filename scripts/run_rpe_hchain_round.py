@@ -1153,6 +1153,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             refresh = bool(pending)  # A coarse wave may have unsubmitted ready successors.
                             prices = {cid: row["prices"] for cid, row in rows.items() if row["ready"]}
                             context = dict(candidates=deepcopy([row for cid, row in rows.items() if cid not in excluded]),
+                                           scope_excluded=[dict(configuration_id=cid,reason='SAVED_PRICE_SCREEN')
+                                                           for cid in excluded],
                                            tau=optimizer.tau(problem),
                                            expected=dict(expected), saved=optimizer.SavedBackend([], prices),
                                            catalog={"candidates": []}, generate=None, generation={})

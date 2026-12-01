@@ -1092,6 +1092,35 @@ def run_selector_with_service(selector, service, on_error):
             raise
 
 
+def restore_recovery_configurations(completion, context, problem, routes, targets, installed):
+    """Reinstall only a declared, in-scope READY configuration from the saved producer."""
+    from trottertracks.rpe_preparation_round import snapshot_context
+    from trottertracks.pr_candidate_completion import Held
+    restored = set()
+    for key, record in completion.state['records'].items():
+        cid = record.get('installed_configuration_id') or record.get('configuration_id')
+        if key in installed or record.get('status') != 'READY_FOR_SEARCH' or (record['method'], cid) not in targets:
+            continue
+        snapshot = snapshot_context(context)
+        try:
+            proposed, records = completion.install_snapshot(snapshot, dict(problem, execution_routes=routes), {key})
+            candidates = [c for c in snapshot['candidates'] if (c['method'],c.get('configuration_id')) == (record['method'],cid)]
+            scoped = O.scope_absolute_kappa(dict(snapshot,candidates=candidates,scope_excluded=[]), problem)
+            if scoped.get('scope_excluded'):
+                context.setdefault('scope_excluded', []).extend(scoped['scope_excluded'])
+                continue
+            if (not candidates or not records or records[0].get('installation_hold')
+                    or (records[0].get('installed_configuration_id') or records[0].get('configuration_id')) != cid):
+                raise ValueError((records and records[0].get('installation_hold')) or 'EXACT_CONFIGURATION_NOT_INSTALLED')
+        except (Held, OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+            context.setdefault('scope_excluded', []).append(dict(configuration_id=cid,
+                reason='RECOVERY_INPUTS_UNAVAILABLE: '+str(error)))
+            continue
+        context, routes = snapshot, proposed
+        restored.add(key)
+    return context, routes, restored
+
+
 class LivePriceWork:
     """Persist selector-confirmed feasible points before the full batch ends."""
     def __init__(self, run, initial):
@@ -2384,6 +2413,10 @@ class WidthDriver:
         if (persistent and existing is not None and not existing.state.closed
                 and existing.state.failure is None and not existing._user_stop_requested()):
             executor, optimize = existing, self.waiting_optimize
+            from trottertracks.rpe_q3_recovery import partition_recovery
+            for i, hold in enumerate(getattr(executor, 'prior_q3_holds', ())):
+                if hold.get('recovery_blocker') in ('PREDECESSOR_REQUEST_UNAVAILABLE','PREDECESSOR_OWNER_UNCONFIRMED'):
+                    executor.prior_q3_holds[i] = partition_recovery(hold)
             if advance := getattr(executor, 'advance_cycle', None):
                 advance()
             with executor.state.cv:
@@ -2593,6 +2626,36 @@ class WidthDriver:
         preparation_pool=None
         close_accepted_recovery=None
         try:
+            # Use the normal producers and their ownership checks for in-scope recovery
+            # inputs. An old ID alone cannot introduce another design or horizon.
+            holds = getattr(executor, 'prior_q3_holds', ())
+            recovery_prices = {}
+            def price_targets():
+                targets = live_price.snapshot()
+                for method, cids in recovery_prices.items():
+                    targets[method] = sorted(set(targets.get(method, ())) | cids)
+                return targets
+            targets = {(h['method'], h['configuration_id']) for h in holds if h.get('technical_recovery')}
+            if targets and search.get('rule') == 'RPE_SCALED_SHOTS_V1':
+                # A completed PR preparation can outlive the planner point that
+                # first installed it. Reuse its verified packet through the normal
+                # installation path; selection below still enforces the fixed scope.
+                context, routes, recovered_keys = restore_recovery_configurations(
+                    comp, context, problem, routes, targets, accepted_keys())
+                if recovered_keys:
+                    horizon_keys.update(recovered_keys)
+                    executor.routes, executor.expected = routes, context['expected']
+                    O.apply_published(context['candidates'], routes, exploratory=exploratory)
+                candidates = [c for c in context['candidates'] if (c['method'], c.get('configuration_id')) in targets]
+                scoped = O.scope_absolute_kappa(dict(context, candidates=candidates, scope_excluded=[]), problem)
+                targets = {(c['method'], c['configuration_id']) for c in scoped['candidates']}
+                active_spec['q3_recovery_preparation'] = sorted(cid for _, cid in targets)
+                if exploratory:
+                    for method, cid in targets:
+                        recovery_prices.setdefault(method,set()).add(cid)
+                    shortlist = price_targets()
+                    active_spec['exploratory_price_candidates'] = [
+                        cid for method in ('FULL_PF','TRUNCATED_PF') for cid in shortlist.get(method, ())]
             runtime=K.CLI.preparation_runtime(executor,self.run,active_spec)
             if runtime is not None:
                 comp.bind_stage_executor(runtime)
@@ -2634,7 +2697,7 @@ class WidthDriver:
                     available = {cid for candidate in scope for cid in
                                  (candidate.get('configuration_id'), candidate.get('source_configuration_id')) if cid}
                     with df_price_lock:
-                        comp.prepare_shortlist_prices(set(live_price.snapshot().get('PR_DF', ())) & available,
+                        comp.prepare_shortlist_prices(set(price_targets().get('PR_DF', ())) & available,
                                                       stop_requested=stop_requested, on_ready=ready)
                 horizons = scaled_settings(search['scaled_shots'])['M']
                 if 13 not in horizons:
@@ -2900,7 +2963,7 @@ class WidthDriver:
                     if live_price and not stopped():
                         # New points may arrive while a previous producer owns
                         # its workspace. Refill after that producer returns.
-                        shortlist = live_price.snapshot()
+                        shortlist = price_targets()
                         pf_ids = {cid for method in ('FULL_PF', 'TRUNCATED_PF') for cid in shortlist.get(method, ())}
                         df_ids = set(shortlist.get('PR_DF', ()))
                         if pf_enabled and pf_future is None and pf_ids - pf_price_submitted:
@@ -2914,7 +2977,7 @@ class WidthDriver:
                             df_result_revision=current_revision
                             def live_df():
                                 with df_price_lock:
-                                    comp.prepare_shortlist_prices(set(live_price.snapshot().get('PR_DF', ())),
+                                    comp.prepare_shortlist_prices(set(price_targets().get('PR_DF', ())),
                                         stop_requested=stopped,
                                         on_ready=lambda record: notify_df('PR_DF', record) if notify_df else None)
                             df_future = preparation_pool.submit(live_df)

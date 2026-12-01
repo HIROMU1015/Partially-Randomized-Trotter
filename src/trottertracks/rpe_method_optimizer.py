@@ -965,9 +965,8 @@ class Executor:
         ready = {c['configuration_id']: c for c in candidates if c['ready'] and c['configuration_id']}
         declared = {c['configuration_id'] for c in candidates if c.get('configuration_id')}
         known, refused = {}, []
-        held_jobs = {(Path(item['parent_directory'])/'jobs'/item['method']/item['job_id']).resolve()
-                     for item in getattr(self,'prior_q3_holds', ()) if not item.get('technical_recovery') or
-                     item.get('kind')=='LOCAL_INTERRUPTED_WRITE' or not (Path(item['parent_directory'])/'jobs'/item['method']/item['job_id']/'OUTCOME.json').is_file()}
+        from .rpe_q3_recovery import prior_history_holds
+        held_jobs = prior_history_holds(getattr(self, 'prior_q3_holds', ()))
         for base in self.prior_run_dirs:
             directory=base/'jobs'/self.method
             for job in sorted({p.parent for marker in ('*/OUTCOME.json','*/LAUNCH.json') for p in directory.glob(marker)}):
@@ -1708,6 +1707,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     if hold:
                         c['execution_hold']=hold;c['execution_needs'].append('SAVED_JOB_REVIEW_REQUIRED')
                     else:c.pop('execution_hold',None)
+        prior_q3_holds = [item for item in getattr(executor, 'prior_q3_holds', ()) if item['method'] == name]
         base_candidates = cands
         if search.get('rule') == 'RPE_SCALED_SHOTS_V1':
             from . import rpe_scaled_shots as scaled
@@ -1732,6 +1732,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             # Each scaled allocation series has its own minimum. Its history
             # must be complete before it can propose work.
             initial_ready = [c for c in cands if c['ready'] and c.get('configuration_id')]
+            recoveries = {h['configuration_id'] for h in prior_q3_holds if h.get('technical_recovery')}
+            if recoveries:
+                initial_ready.sort(key=lambda c: c['configuration_id'] not in recoveries)
             cands = [c for c in cands if not (c['ready'] and c.get('configuration_id'))]
         start = initial if isinstance(initial, str) else initial.get(name, [])
         knowledge = ingest(initial_knowledge(context['saved'], cands, start), cands, extra_results)
@@ -1762,7 +1765,6 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                          refused=len(refused), refused_reasons=sorted({r['reason'] for r in refused}))
         else:
             prior = None
-        prior_q3_holds = [item for item in getattr(executor, 'prior_q3_holds', ()) if item['method'] == name]
         if prior_q3_holds and search.get('rule') not in ('METHOD_MINIMUM_PRIORITY_V2', 'RPE_SCALED_SHOTS_V1'):
             raise ValueError('Prior Q3 holds require an isolated-candidate search')
         if search.get('rule') in ('METHOD_MINIMUM_PRIORITY_V2', 'RPE_SCALED_SHOTS_V1'):
@@ -1902,10 +1904,22 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     read_completed = ex.read_scaled_completions
                     refresh_completions = getattr(ex, 'refresh_scaled_completions', None)
 
-                def after_drain(finalize):
+                def track_recovery(result, holds=prior_q3_holds, view=ex if executor is not None else None):
+                    if holds:
+                        recovery = scaled.recovery_report(holds, result, context.get('scope_excluded', ()), view)
+                        result['scaled_shots']['technical_recovery'] = recovery
+                        if (result['stop_reason'].startswith(('EXPLORATORY_GRID_COMPLETE','SCALED_SHOT_GRID_COMPLETE'))
+                                and any(r['status'] in ('HELD','SCOPE_WAIT','PREPARATION_WAIT','SELECTION_WAIT',
+                                                        'DISPATCH_PENDING','QUEUED','ASSIGNED','STARTING','RUNNING',
+                                                        'COMPLETED_PENDING_TRANSFER','UNKNOWN') for r in recovery)):
+                            result['stop_reason'] = 'UNRESOLVED_SCALED_SCOPE'
+                    return result
+
+                def after_drain(finalize, track=track_recovery, name=name, cands=cands, knowledge=knowledge):
                     def update(summary):
                         resolved = finalize()
                         if resolved is not None:
+                            track(resolved)
                             summary['rule_adopted_best'] = summary['best']
                             summary.update(summarize_method(name, cands, resolved, knowledge, threshold))
                             summary['input_requests'] = resolved['input_requests']
@@ -1938,6 +1952,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         after_drain=after_drain if scaled_finalizers is not None else None,
                                         held=prior_q3_holds,
                                         flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None)
+                    track_recovery(result)
                     if executor is not None and (ex.run_dir/'STOP_REQUESTED.json').exists():
                         for future in ready_history.values():
                             future.cancel()

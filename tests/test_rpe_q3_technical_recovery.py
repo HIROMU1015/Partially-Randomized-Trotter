@@ -166,6 +166,7 @@ def test_verified_legacy_holds_recover_exact_off_grid_vector(tmp_path,adaptive):
     from trottertracks.rpe_q3_recovery import legacy_retryable
     assert legacy_retryable({'reason':'TECHNICAL_MEMORY_ERROR'})
     assert not legacy_retryable({'reason':'SCIENTIFIC_STOP'})
+    assert not legacy_retryable({'reason':'LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT'})
     candidate=dict(configuration_id='c',name='c',method='PR_PAULI',key={},M=0,kappa_value='4',
                    ready=True,needs=[],labels=[],prices=[1,1])
     calls=[]
@@ -515,3 +516,129 @@ def test_repaired_predecessor_releases_only_its_named_validation_hold(tmp_path, 
     assert not released_prior_owner(executor,directory,proposal)
     with pytest.raises(ValueError,match='does not match'):
         successor({'job':repaired})
+
+
+def test_partition_hold_requires_the_exact_ended_owner_and_request(tmp_path):
+    from trottertracks.rpe_q3_recovery import partition_recovery
+    store,row,job = assignment(tmp_path)
+    hold = dict(method='FULL_PF',job_id='job',attempt_id=row['attempt_id'],host_id='host',
+                configuration_id='cid',N_X=[5],N_Y=[7],request_sha256=row['request_sha256'],
+                parent_directory=str(tmp_path),reason='LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT')
+    write(tmp_path/'LAUNCH.json', {'invocation_id':'original'})
+    write(tmp_path/'EXIT.json', {'invocation_id':'original'})
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(reason=hold['reason'],automatic_retry=False))
+    assert partition_recovery(hold)['recovery_blocker']=='PREDECESSOR_OWNER_UNCONFIRMED'
+    assert partition_recovery(dict(hold,parent_directory=str(tmp_path/'absent')))['recovery_blocker']=='PREDECESSOR_REQUEST_UNAVAILABLE'
+    store.update('host','job',row['attempt_id'],'UNKNOWN',dict(reason=hold['reason'],resource_released=True))
+    assert partition_recovery(hold)['technical_recovery']
+    assert not partition_recovery(dict(hold,attempt_id='different'))['technical_recovery']
+    assert not partition_recovery(dict(hold,N_X=[6]))['technical_recovery']
+    (job/'STOP').touch()
+    assert partition_recovery(hold)['recovery_blocker']=='PREDECESSOR_RESULT_OR_STOP'
+
+
+@pytest.mark.parametrize('adaptive',[False,True])
+def test_recovery_keeps_the_inflight_head_and_obeys_the_budget(adaptive):
+    from types import SimpleNamespace
+    method='FULL_PF'
+    policy=dict(M=[0],grid=dict(min_k=13,max_k=14,divisor=4),compare_paper=False,
+                adaptive_boundaries=adaptive)
+    menu=S.allocation_menu(0,S.settings(policy))
+    vectors=[next(v for v,aliases in menu.items() if any(a.get('k')==k for a in aliases)) for k in (13,14)]
+    holds=[dict(method=method,configuration_id='c',job_id='old-'+str(i),N_X=[v[0]],N_Y=[v[1]],
+                technical_recovery=True) for i,v in enumerate(vectors)]
+    c=dict(configuration_id='c',name='c',method=method,key={},M=0,ready=True,needs=[],prices=[1,1])
+    attempts=[]
+    def answer(r):
+        attempts.append(r['vector'])
+        return dict(status='DISPATCH_PENDING',reason='Q3_PREFLIGHT_OR_RESULT_PENDING',job_id='current-13')
+    search=dict(scaled_shots=policy)
+    result=S.run(method,[c],{},None,search,Fraction(S.EPSILON)**2,0,held=holds,
+                 free=lambda r:r['vector']==vectors[0],answer_now=answer)
+    assert attempts==[vectors[0]]
+    def row(job_id):
+        if job_id=='current-13':
+            return dict(state='QUEUED',request=dict(configuration_id='c',N_X=[vectors[0][0]],N_Y=[vectors[0][1]]))
+    ex=SimpleNamespace(store=SimpleNamespace(row=row),
+                       job_dir=lambda r:Path('current-13' if r['vector']==vectors[0] else 'current-14'))
+    report=S.recovery_report(holds,result,[],ex)
+    assert [r['status'] for r in report]==['QUEUED','SELECTION_WAIT']
+    assert [r['current_job_id'] for r in report]==['current-13',None]
+
+
+def test_recovery_report_keeps_missing_configurations_preparation_and_pruning():
+    held=[dict(configuration_id=cid,job_id=str(i),N_X=[1],N_Y=[1],technical_recovery=True)
+          for i,cid in enumerate(('missing','inputs','pruned','excluded','ambiguous','done'))]
+    held[4].update(technical_recovery=False,recovery_blocker='PREDECESSOR_OWNER_UNCONFIRMED')
+    result=dict(stop_reason='UNRESOLVED_SCALED_SCOPE',by_configuration=[
+        dict(configuration_id=cid,needs=needs,allocations=[dict(vector=(1,1),status=status,reason=reason)])
+        for cid,needs,status,reason in [('inputs',['SIGNAL','PRICE','ROUTE'],'INPUT_WAITING',None),
+                                        ('pruned',[],'COST_PRUNED','OWN_GRID_PASS_COST_OR_TIE'),
+                                        ('done',[],O.PASS,None)]])
+    rows=S.recovery_report(held,result,[dict(configuration_id='excluded',reason='OUTSIDE_REQUESTED_PR_WIDTHS')])
+    assert [(r['status'],r['reason']) for r in rows]==[
+        ('SCOPE_WAIT','CONFIGURATION_NOT_REGISTERED_IN_CURRENT_SCOPE'),('PREPARATION_WAIT',['SIGNAL','PRICE','ROUTE']),
+        ('COST_PRUNED','OWN_GRID_PASS_COST_OR_TIE'),('SCOPE_EXCLUDED','OUTSIDE_REQUESTED_PR_WIDTHS'),
+        ('HELD','PREDECESSOR_OWNER_UNCONFIRMED'),(O.PASS,None)]
+    conflicting=dict(held[4],job_id='second',technical_recovery=True)
+    assert not S.indexed_holds([held[4],conflicting])['ambiguous',(1,1)]['technical_recovery']
+
+
+def test_recovery_preparation_restores_scoped_exact_packet_and_isolates_missing_packet():
+    from run_rpe_schedule_search import restore_recovery_configurations
+    from types import SimpleNamespace
+    method='PR_DF'
+    targets={(method,cid) for cid in ('missing','ready','outside','duplicate')}
+    entries={cid:dict(method=method, configuration_id=cid,status='READY_FOR_SEARCH') for _,cid in sorted(targets)}
+    attempts=[]
+    def install(context,problem,keys):
+        cid,=keys
+        attempts.append(cid)
+        context['candidates'].append(dict(method=method,configuration_id=cid,L_D=2 if cid=='outside' else 1,
+                                          kappa_value='2',key={}))
+        if cid=='missing':
+            raise FileNotFoundError(cid)
+        return dict(problem['execution_routes'], **{cid:['bound']}),[entries[cid]]
+    problem={'methods':{method:dict(absolute_kappa_values=[2],L_D_values=[1])}}
+    comp=SimpleNamespace(state={'records':entries},install_snapshot=install)
+    context,routes,restored=restore_recovery_configurations(comp,{'candidates':[],'catalog':{'candidates':[]}},
+                                                           problem,{},targets,{'duplicate'})
+    assert restored=={'ready'} and routes=={'ready':['bound']}
+    assert [c['configuration_id'] for c in context['candidates']]==['ready']
+    reasons={r['configuration_id']:r['reason'] for r in context['scope_excluded']}
+    assert reasons['outside']=='OUTSIDE_REQUESTED_L_D_VALUES'
+    assert reasons['missing'].startswith('RECOVERY_INPUTS_UNAVAILABLE')
+    assert 'duplicate' not in attempts
+
+
+def test_late_saved_result_is_validated_by_history_without_rerunning(tmp_path):
+    from trottertracks.rpe_q3_recovery import partition_recovery, prior_history_holds
+    _,row,job=assignment(tmp_path)
+    hold=dict(method='FULL_PF',job_id='job',configuration_id='cid',N_X=[5],N_Y=[7],
+              request_sha256=row['request_sha256'],parent_directory=str(tmp_path),reason='TECHNICAL_MEMORY_ERROR')
+    write(job/'OUTCOME.json',dict(request_id='job',status=O.PASS))
+    write(job/'PROCESS_RETURN.json',dict(returncode=0))
+    retained=partition_recovery(hold)
+    assert retained['recovery_blocker']=='PREDECESSOR_RESULT_TO_VALIDATE'
+    assert not retained['technical_recovery'] and not prior_history_holds([retained])
+    (job/'STOP').touch()
+    assert prior_history_holds([partition_recovery(hold)])=={job.resolve()}
+
+
+@pytest.mark.parametrize('adaptive',[False,True])
+def test_exact_recovery_runs_with_one_free_budget_slot_and_reuses_saved_answer(adaptive):
+    from types import SimpleNamespace
+    method='FULL_PF'
+    policy=dict(M=[0],grid=dict(min_k=0,max_k=2,divisor=4),adaptive_boundaries=adaptive,compare_paper=False)
+    hold=dict(method=method,job_id='old',configuration_id='c',N_X=[4],N_Y=[7],technical_recovery=True)
+    candidate=dict(method=method,name='c',configuration_id='c',key={},M=0,prices=[1,1],ready=True,needs=[])
+    calls=[]
+    def answer(row):
+        calls.append(row['vector'])
+        return dict(status=O.PASS,MSE_lower=0,MSE_upper=0,calls=1,source='ARTIFICIAL')
+    args=(method,[candidate])
+    saved={}
+    S.run(*args,saved,SimpleNamespace(answer=answer),dict(scaled_shots=policy),Fraction(S.EPSILON)**2,1,held=[hold])
+    assert calls==[(4,7)]
+    S.run(*args,saved,SimpleNamespace(answer=answer),dict(scaled_shots=policy),Fraction(S.EPSILON)**2,1,spent=1,held=[hold])
+    assert calls==[(4,7)]
