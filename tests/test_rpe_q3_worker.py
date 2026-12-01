@@ -1161,3 +1161,23 @@ def test_inconclusive_resource_receipts_rebuild_old_terminal_indexes(tmp_path):
             assert W.read(attempt/'OUTCOME.json')==outcome
         finally:
             worker.close()
+
+
+def test_same_node_assignment_poll_waits_for_durable_controller_reply():
+    import io
+    from unittest.mock import patch
+
+    worker = object.__new__(W.Worker)
+    worker.controller = 'http://127.0.0.1:8763'
+    worker.host_id = 'local'
+    worker.profile = {'local_result_manifest': True}
+    with patch.object(W.urllib.request, 'urlopen', side_effect=lambda *a, **k: io.BytesIO(b'{}')) as call:
+        assert worker._http('/v1/poll', {}) == {}
+        assert call.call_args.kwargs['timeout'] == 120
+        worker._http('/v1/state', {})
+        assert call.call_args.kwargs['timeout'] == 10
+        worker._http('/v1/complete', {})
+        assert call.call_args.kwargs['timeout'] == 60
+        worker.profile['local_result_manifest'] = False
+        worker._http('/v1/poll', {})
+        assert call.call_args.kwargs['timeout'] == 10

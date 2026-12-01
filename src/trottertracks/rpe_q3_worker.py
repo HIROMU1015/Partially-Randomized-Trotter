@@ -951,7 +951,16 @@ class Worker:
     def _http(self, endpoint, payload):
         data = json.dumps(payload, allow_nan=False).encode()
         request = urllib.request.Request(self.controller + endpoint, data=data, headers={'Content-Type': 'application/json'})
-        with urllib.request.urlopen(request, timeout=(self.profile.get('completion_timeout_seconds',60) if endpoint=='/v1/complete' else 10)) as response:
+        timeout = 10
+        if endpoint == '/v1/complete':
+            timeout = self.profile.get('completion_timeout_seconds', 60)
+        elif (endpoint == '/v1/poll' and self.host_id == 'local'
+              and self.profile.get('local_result_manifest') is True):
+            # A large, durable same-node queue can take longer than the remote
+            # RPC deadline to publish an assignment. Let the original reply
+            # finish rather than repeatedly claiming and losing its receipt.
+            timeout = 120
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
 
     def _post(self, endpoint, payload):
