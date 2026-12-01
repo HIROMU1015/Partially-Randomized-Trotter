@@ -725,6 +725,52 @@ def test_independent_readiness_expands_beyond_startup_with_cpu_and_memory_headro
     assert preparation_readiness_limit(worker.profile,offer)==12
 
 
+def test_independent_q3_probe_is_not_blocked_by_full_preparation_metadata_window():
+    from trottertracks.rpe_q3_worker import Worker
+    from concurrent.futures import Future
+    worker=object.__new__(Worker)
+    worker.profile={'parallel_hchain_readiness':True,'task_cpu_count':8,
+                    'slot_policy':{'initial_slots':2,'max_slots':96,'resource_limits':{'cpu_count':96}}}
+    prep=[dict(job_id='prep'+str(i),request={'route':{'kind':'preparation'}}) for i in range(4)]
+    worker.eligibility_challenges=prep
+    worker._native_readiness=SimpleNamespace(submit=lambda *args:Future())
+    worker._native_probes,worker._native_proofs={},{}
+    report={'slots':0,'occupied':96}
+    worker._poll_readiness(report,True)
+    assert len(worker._native_probes)==1
+    q3=[dict(job_id='q3'+str(i),request={'route':{'kind':'hchain_scoped_q3'}}) for i in range(2)]
+    worker.eligibility_challenges=prep+q3
+    worker._poll_readiness(report,True)
+    assert set(worker._native_probes)=={'prep0','q30'}
+    worker._poll_readiness(report,True)
+    assert len(worker._native_probes)==2
+    # With available capacity, the Q3 metadata head need not prevent the
+    # other preparation checks from using their usual window.
+    worker._native_probes.clear()
+    worker._poll_readiness({'slots':3,'occupied':0},True)
+    assert set(worker._native_probes)=={'q30','prep0','prep1'}
+
+
+def test_independent_preparation_window_reads_only_needed_state_rows_and_skips_current_proof():
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    ex=object.__new__(DistributedExecutor)
+    ex.distributed={}
+    ex.hosts={}
+    ex.preparation_pending={str(i): {'request': {'id':str(i)},
+        'decision':{'eligible_host_ids':['local']},'reports':{'local':{'id':str(i)}}}
+        for i in range(1000)}
+    chunks=[]
+    ex.store=SimpleNamespace(preparation_states=lambda ids: chunks.append(list(ids)) or
+        {job:('PREPARATION:signal','QUEUED') for job in ids})
+    ex.preparation_probe_offsets={}
+    ex._preparation_probe_targets=lambda:{'local'}
+    ex._host_supports_stage=lambda *args:True
+    ex._pending_preparation_assignment=lambda record,host:record['request']
+    observed=ex._pending_preparation_challenges('local',3,fingerprints={'0':{'id':'0'}})
+    assert [r['id'] for r in observed]==['1','2','3']
+    assert sum(map(len,chunks))==32
+    assert ex._pending_preparation_challenges('local',1)==[{'id':'4'}]
+
 def test_controller_local_preparation_challenges_use_same_resource_window():
     from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
     ex = object.__new__(DistributedExecutor)

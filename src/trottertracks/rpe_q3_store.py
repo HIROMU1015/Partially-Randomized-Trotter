@@ -298,6 +298,26 @@ class JobStore:
                     f'SELECT * FROM {self._read_jobs} WHERE job_id IN ({what})', group))
             return result
 
+    def preparation_readiness_rows(self, job_ids):
+        """Only publication state and proof; do not deserialize large REQUESTs."""
+        ids = list(dict.fromkeys(job_ids))
+        if not ids:
+            return {}
+        transient = ',eligibility_ephemeral' if self.split_eligibility else ''
+        with self._connection() as db:
+            result = {}
+            for row in db.execute(
+                    f'SELECT job_id,state,detail,eligibility{transient} FROM {self._read_jobs} '
+                    'WHERE job_id IN (SELECT value FROM json_each(?))', (json.dumps(ids),)):
+                value = dict(row)
+                value['detail'] = json.loads(value['detail'])
+                value['eligibility'] = json.loads(value['eligibility'])
+                ephemeral = value.pop('eligibility_ephemeral', None)
+                if ephemeral is not None:
+                    value['eligibility'].update(json.loads(ephemeral))
+                result[value['job_id']] = value
+            return result
+
     def owned_rows(self):
         """Reuse the owner snapshot until the durable queue event revision changes.
 
@@ -806,10 +826,16 @@ class JobStore:
                 detail.pop('pbs_rollover_guard',None)
                 if assignment_detail is not None: detail.update(assignment_detail)
                 if assignment_details is not None: detail.update(assignment_details.get(job_id, {}))
+                serialized_detail = canonical(detail)
                 db.execute("UPDATE jobs SET state='ASSIGNED',host_id=?,attempt_id=?,assigned_epoch=?,updated_epoch=?,detail=? WHERE job_id=?",
-                           (host_id, attempt, now, now, canonical(detail), job_id))
+                           (host_id, attempt, now, now, serialized_detail, job_id))
                 self._event(db, job_id, 'ASSIGN', dict(host_id=host_id, attempt_id=attempt))
-                selected.append(self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone()))
+                # The row was read and fully validated in this same write
+                # transaction. Only these columns changed; return the exact
+                # committed representation without decoding the REQUEST twice.
+                row.update(state='ASSIGNED', host_id=host_id, attempt_id=attempt,
+                           assigned_epoch=now, updated_epoch=now, detail=json.loads(serialized_detail))
+                selected.append(row)
                 if len(selected) >= slots:
                     break
             return selected

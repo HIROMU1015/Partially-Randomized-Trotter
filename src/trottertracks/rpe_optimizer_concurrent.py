@@ -2413,6 +2413,40 @@ class DistributedExecutor(ConcurrentExecutor):
         fresh = sum(self._offer_free(host, policy, error, owned=owned) for host in hosts)
         return max(self.capacity, self.state.active + fresh)
 
+    def _independent_q3_supply_lanes(self, host):
+        """Size metadata lookahead from the authorized pool, not today's queue.
+
+        The worker's measured offer can shrink because only a few candidates
+        have fresh proofs. Using that smaller offer as the next supply ceiling
+        makes an idle node self-limiting. This is not an execution-slot offer.
+        """
+        if not self._independent_pbs_host(host) or not self._offer_fresh(host):
+            return 0
+        profile = self.distributed.get('local_worker') or {}
+        policy = profile.get('slot_policy') or {}
+        report = self.hosts.get(host, {}).get('resource_report') or {}
+        resources = report.get('resources') or {}
+        cpu = resources.get('allowed_cpu_count')
+        if (policy.get('mode') != 'auto' or type(cpu) not in (int, float) or cpu < 1
+                or resources.get('allocation_bounds_complete') is False):
+            return 0
+        declared = (policy.get('resource_limits') or {}).get('cpu_count')
+        if type(declared) is int and declared > 0:
+            cpu = min(cpu, declared)
+        hint = (getattr(self.state, 'ready_cpu_supply', {}).get(host) or {}).get('q3_cpus_per_job')
+        per_job = hint if type(hint) is int and hint > 0 else (profile.get('task_cpu_count') or profile.get('dp_workers') or 1)
+        lanes = max(1, int(cpu // max(1, per_job)))
+        slots = policy.get('max_slots')
+        if type(slots) is int and slots > 0:
+            lanes = min(lanes, slots)
+        memory = resources.get('allowed_memory_bytes')
+        peak = report.get('peak_job_rss_bytes')
+        # The offer's memory_slots can itself be limited by today's empty
+        # queue. Use measured RSS against the authorized memory instead.
+        if type(memory) is int and memory > 0 and type(peak) in (int, float) and peak > 0:
+            lanes = min(lanes, max(1, int(memory // (1.5 * peak))))
+        return lanes
+
     def _standby_headroom(self):
         if not self.state.allocation_auto or not self.distributed.get('work_conserving_search'):
             return super()._standby_headroom()
@@ -2438,6 +2472,10 @@ class DistributedExecutor(ConcurrentExecutor):
                              (profile.get('pbs') or {}).get('task_memory_bytes') or 0)
                 potential[host] = min(cpu // per_job, usable_memory(profile, settings) // memory,
                                       slots.get('max_slots') or cpu)
+        if self.ready_queue_waves > 1:
+            for host in self.hosts:
+                if lanes := self._independent_q3_supply_lanes(host):
+                    potential[host] = max(potential.get(host, 0), lanes)
         for host in self.hosts.keys() | potential.keys():
             admission = self._host_admission(host, policy, error)
             offer = self.hosts.get(host, {})
@@ -2504,7 +2542,7 @@ class DistributedExecutor(ConcurrentExecutor):
         local = self.distributed.get('local_worker') or {}
         if self.readiness_connections is not None and host != local.get('host_id'):
             window = min(window, self.readiness_connections.channels_per_host)
-        capacity = self.hosts.get(host, {}).get('capacity')
+        capacity = max(self.hosts.get(host, {}).get('capacity') or 0, self._independent_q3_supply_lanes(host))
         return min(window, self.ready_queue_waves * capacity) if capacity else window
 
     def _live_readiness_has_room(self, host=None):
@@ -2790,6 +2828,52 @@ class DistributedExecutor(ConcurrentExecutor):
                 and (providers is None or host in providers)
                 and (placements is None or host in placements)
                 and (inherited_placements is None or host in inherited_placements))
+
+    def _independent_pbs_host(self, host):
+        return host == 'local' and bool(getattr(self, 'local_pbs_horizon', None))
+
+    def _independent_hchain_host(self, host):
+        return self._independent_pbs_host(host) and getattr(self, 'hchain_preparation_priority', None) is not None
+
+    @staticmethod
+    def _host_has_executing_q3(host, owned):
+        return any(row['host_id'] == host and not row['method'].startswith('PREPARATION:')
+                   and row['state'] in ('ASSIGNED', 'STARTING', 'RUNNING') for row in owned)
+
+    def _independent_q3_challenge(self, host, fingerprints):
+        """Probe one already queued Q3 even when preparation owns all slots.
+
+        The proof is metadata only. Actual assignment still needs the live
+        fingerprint, the worker's resource offer and its atomic queue claim.
+        """
+        with self.state.cv:
+            tasks = tuple(task for task in tasks_with_status(self.state, 'QUEUED')
+                          if task.rule['kind'] in Q3_EXECUTION_ROUTE_KINDS)
+        queue = self._ready_queue(tasks=tasks, include_preparation=False)
+        # Do not read thousands of unrelated preparation rows, or the
+        # entire Q3 queue, just to refresh a single scientific head.
+        for offset in range(0, len(queue), 32):
+            group = queue[offset:offset+32]
+            rows = self.store.rows_for(task.job.name for task in group)
+            for task in group:
+                row = rows.get(task.job.name)
+                if (row is None or row['state'] != 'QUEUED' or row['method'] in self.pbs_held_methods
+                        or host not in (row['eligibility'] or {}).get('eligible_host_ids', ())
+                        or not self._host_supports_stage(host, row['request'])
+                        or not self._fits_host_walltime(host, row['request'])):
+                    continue
+                # Already have a current proof of this queue head; don't keep
+                # sending alternative probes just because the node is occupied.
+                if self.store.eligible(row['request'], row['eligibility'], host, fingerprints,
+                                       row['job_id'], request_sha256=row['request_sha256']):
+                    return []
+                try:
+                    challenge = self._assignment(row, host_id=host)
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                    continue
+                challenge.pop('attempt_id', None)
+                return [challenge]
+        return []
 
     def _hchain_q3_headroom(self, host, queue, rows, owners, pool, profile, settings):
         """Let one ready Q3 accumulate its existing reservation on a PBS node."""
@@ -3148,11 +3232,18 @@ class DistributedExecutor(ConcurrentExecutor):
                     # eligible for a cold trial or a measured free slot.
                     (class_order if fresh else pending_class_order).append(kind)
                     declare(row, kind)
+        headroom_class = None
         if class_admission:
             # Keep estimates for currently owned work even after it is no
             # longer in the ready queue. Ownership and worker RAM checks remain.
-            active = [row['job_id'] for row in self._owned_attempts()
+            owned = self._owned_attempts()
+            active = [row['job_id'] for row in owned
                       if row['host_id'] == host and row['method'].startswith('PREPARATION:')]
+            if self._independent_hchain_host(host) and not self._host_has_executing_q3(host, owned):
+                # Only a current proof can hold back other work for a Q3.
+                # Pending classes still contribute advisory supply, but an
+                # unchecked/erroring candidate must not make resources idle.
+                headroom_class = next((kind for kind in class_order if kind.startswith('q3:')), None)
             for row in self.store.rows_for(active).values():
                 declare(row, self._task_resource_class(row, host))
         ready_now = ready
@@ -3168,6 +3259,10 @@ class DistributedExecutor(ConcurrentExecutor):
                 observations[ready] = now
             recent[host] = observations
             ready = max(observations, default=0)
+        # A successful durable check is supply, even while its latest worker
+        # proof is being refreshed. Never confuse it with permission to claim.
+        order = (class_order + pending_class_order if self._independent_pbs_host(host)
+                 else class_order or pending_class_order)
         return dict(controller_invocation=self.invocation, measurement_seconds=now-self.state.allocation_start,
             controller_clock_id=stamp()['clock_id'],
             usable_results=usable, adopted_results=adopted,
@@ -3175,7 +3270,8 @@ class DistributedExecutor(ConcurrentExecutor):
             decision_wait_scope='SUM_SELECTED_JOB_DEPENDENCY_WAIT_SPANS_SAME_CONTROLLER_CLOCK',
             ready_jobs=ready, ready_jobs_now=ready_now, capacity_ready_jobs=capacity_ready,
             ready_task_classes=sorted(ready_classes), capacity=self.capacity,
-            **({'ready_task_class_order': class_order or pending_class_order, 'mixed_task_class_quotas': True,
+            **({'ready_task_class_order': order, 'mixed_task_class_quotas': True,
+                **({'q3_headroom_class': headroom_class} if headroom_class else {}),
                 'declared_task_class_resources': declared_classes,
                 **({'q3_trial_runtime_cpus': q3_trial_cpus} if q3_trial_memory else {})} if class_admission else {}))
 
@@ -3745,57 +3841,69 @@ class DistributedExecutor(ConcurrentExecutor):
             reason='ALL_PARTICIPATING_PREPARATION_HOSTS_FAIL_OR_UNCHECKED'if targets else'NO_PARTICIPATING_PREPARATION_HOST',
             host_reasons=reasons,probe_host_ids=sorted(targets))
 
-    def _pending_preparation_challenges(self, host, free_slots):
+    def _pending_preparation_challenges(self, host, free_slots, *, fingerprints=None):
         if host not in self._preparation_probe_targets():return []
-        candidates = []
         pending = self.preparation_pending.copy()
-        states = self.store.preparation_states(pending)
-        for job_id, record in pending.items():
-            if not self._host_supports_stage(host, record['request']):
-                continue
-            if job_id in states and states[job_id][1] not in ('QUEUED', 'CANCELLED'):
-                continue
-            if (host in record.get('failures', {}) and
-                    time.time() - record.get('failure_epochs', {}).get(host, 0) < 60):
-                continue
-            candidates.append((job_id, record))
-        if not candidates:
+        ids = list(pending)
+        if not ids:
             self.preparation_probe_offsets.pop(host, None)
             return []
-        start = self.preparation_probe_offsets.get(host, 0) % len(candidates)
+        start = self.preparation_probe_offsets.get(host, 0) % len(ids)
         # Fill the current offer. Even a busy host can check the next request
-        # in advance. Advance past failures and rotate through later requests.
+        # in advance. Scan just enough compact state rows to fill the window.
         target = max(1, free_slots)
         profile = self.distributed.get('local_worker') or {}
         if host == 'local' and profile.get('parallel_hchain_readiness') is True:
-            # Match the local worker's resource-aware metadata window,
-            # including while the scientific admission is still cold.
             from .rpe_q3_resources import preparation_readiness_limit
             offer = self.hosts.get(host, {}).get('resource_report') or {}
             target = preparation_readiness_limit(profile, offer)
-        challenges = []
-        changed = set()
-        for examined, (job_id, record) in enumerate(candidates[start:]+candidates[:start], 1):
-            try:challenges.append(self._pending_preparation_assignment(record,host))
-            except (OSError,KeyError,ValueError,TypeError)as exc:
-                with self.state.cv:
-                    if self.preparation_pending.get(job_id) is not record:
-                        continue
-                    failure=str(exc)
-                    record.setdefault('failure_epochs', {}).setdefault(host, time.time())
-                    if record.setdefault('failures',{}).get(host)!=failure:
-                        record['failures'][host] = failure
-                        record['failure_epochs'][host] = time.time()
-                        changed.add(job_id)
-                    hold=self._preparation_probe_hold(record)
-                    if hold is not None:self.preparation_holds[job_id]=hold
-                continue
+        challenges, changed, examined = [], set(), 0
+        rotated = ids[start:]+ids[:start]
+        batch = max(32, target)
+        checked_at = time.time()
+        for offset in range(0, len(rotated), batch):
+            states = self.store.preparation_states(rotated[offset:offset+batch])
+            for job_id in rotated[offset:offset+batch]:
+                examined += 1
+                record = pending[job_id]
+                state = states.get(job_id, (None, None))[1]
+                if state not in (None, 'QUEUED', 'CANCELLED'):
+                    continue
+                if not self._host_supports_stage(host, record['request']):
+                    continue
+                if (host in record.get('failures', {}) and
+                        checked_at - record.get('failure_epochs', {}).get(host, 0) < 60):
+                    continue
+                # The worker sends only nonexpired exact proofs. A queued
+                # request with the same accepted report doesn't consume the
+                # next preparation metadata window again.
+                if (state == 'QUEUED' and fingerprints and job_id in fingerprints
+                        and host in (record.get('decision') or {}).get('eligible_host_ids', ())
+                        and record.get('reports', {}).get(host) == fingerprints[job_id]):
+                    continue
+                try:
+                    challenges.append(self._pending_preparation_assignment(record, host))
+                except (OSError,KeyError,ValueError,TypeError) as exc:
+                    with self.state.cv:
+                        if self.preparation_pending.get(job_id) is not record:
+                            continue
+                        failure=str(exc)
+                        record.setdefault('failure_epochs', {}).setdefault(host, time.time())
+                        if record.setdefault('failures',{}).get(host)!=failure:
+                            record['failures'][host] = failure
+                            record['failure_epochs'][host] = time.time()
+                            changed.add(job_id)
+                        hold=self._preparation_probe_hold(record)
+                        if hold is not None:self.preparation_holds[job_id]=hold
+                    continue
+                if len(challenges) == target:
+                    break
             if len(challenges) == target:
                 break
         if changed:
             with self.state.cv:
                 self._save_preparation_pending(changed)
-        self.preparation_probe_offsets[host] = (start + examined) % len(candidates)
+        self.preparation_probe_offsets[host] = (start + examined) % len(ids)
         return challenges
 
     def _check_pending_preparation_reports(self, host, fingerprints, errors):
@@ -3823,7 +3931,8 @@ class DistributedExecutor(ConcurrentExecutor):
     def _refresh_pending_preparation(self, host, reports, *, poll_started):
         if not reports or host not in self._preparation_probe_targets():
             return
-        rows = self.store.rows_for(reports)
+        readiness_rows = getattr(self.store, 'preparation_readiness_rows', self.store.rows_for)
+        rows = readiness_rows(reports)
         modified = set()
         ready = []
         for job_id, (record, checked, error) in reports.items():
@@ -3874,7 +3983,7 @@ class DistributedExecutor(ConcurrentExecutor):
             with self.state.cv:
                 if self.hosts[host]['poll_started'] != poll_started or self._user_stop_requested():
                     break
-                current_rows = self.store.rows_for(group)
+                current_rows = readiness_rows(group)
                 reservations = []
                 deferred = {}
                 for job_id in group:
@@ -4892,7 +5001,7 @@ class DistributedExecutor(ConcurrentExecutor):
         value = dict(job_id=row['job_id'], method=row['method'], attempt_id=row['attempt_id'], request=row['request'],
             request_sha256=row['request_sha256'], source_manifest=preparation.get('source', self.source_manifest) if preparation else self.source_manifest,
             input_hashes=inputs,
-            prefix_key=('preparation:'+digest(row['request'])) if preparation else prefix_key(row['request']))
+            prefix_key=('preparation:'+row['request_sha256']) if preparation else prefix_key(row['request']))
         if preparation:
             value['artifact_manifest'] = self._preparation_inputs(row['request'])
         # Eligibility can change only before claim. Assigned rows retain the
@@ -5351,7 +5460,14 @@ class DistributedExecutor(ConcurrentExecutor):
                      and (self._offer_fresh(host) or self._inflight_direct_offer(host, poll_started))
                      and ((value.get('resource_report') or {}).get('storage') or {}).get('accepting_new_jobs', True))
         probe_slots = max(new_slots, buffer_slots)
-        pending_challenges = self._pending_preparation_challenges(host, probe_slots) if may_probe else []
+        if may_probe and self._independent_pbs_host(host):
+            pending_challenges = self._pending_preparation_challenges(host, probe_slots, fingerprints=fingerprints)
+        else:
+            pending_challenges = self._pending_preparation_challenges(host, probe_slots) if may_probe else []
+        if (may_probe and self._independent_hchain_host(host)
+                and not getattr(self, 'hchain_priority_pending', False)
+                and not self._host_has_executing_q3(host, owned)):
+            pending_challenges = self._independent_q3_challenge(host, fingerprints) + pending_challenges
         mark("prepare_readiness_challenges")
         observed_only = value.get('observe_only') is True
         if observed_only:
@@ -5405,6 +5521,7 @@ class DistributedExecutor(ConcurrentExecutor):
             existing=fields.get('eligibility_challenges',[])
             challenges = {item['job_id']:item for item in existing+pending_challenges}
             is_pbs = self.pbs_manager is not None and host in self.pbs_manager.configured
+            prioritize_q3 = is_pbs or self._independent_hchain_host(host)
             if probe_rows:
                 # Workers verify the exact release during their metadata
                 # check. Keep a slow host from holding the shared lock
@@ -5412,7 +5529,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 start = self.poll_probe_offsets.get(host, 0) % len(probe_rows)
                 limit = min(len(probe_rows), max(new_slots, self._host_readiness_limit(host)))
                 ordered = self._prioritize_probe_classes(host, probe_rows[start:]+probe_rows[:start], len(probe_rows), new_slots)
-                window = hchain_q3_probe_window(ordered, 0, limit) if is_pbs else ordered[:limit]
+                window = hchain_q3_probe_window(ordered, 0, limit) if prioritize_q3 else ordered[:limit]
                 for row in window:
                     try:
                         if self._preparation_request(row['request']) is not None:
@@ -5433,6 +5550,9 @@ class DistributedExecutor(ConcurrentExecutor):
             if is_pbs:
                 fields['eligibility_challenges'].sort(
                     key=lambda item: item['request']['route']['kind'] not in Q3_EXECUTION_ROUTE_KINDS)
+            elif prioritize_q3:
+                items = fields['eligibility_challenges']
+                fields['eligibility_challenges'] = hchain_q3_probe_window(items, 0, len(items))
             with s.cv:
                 if self.hosts[host]['poll_started'] == poll_started:
                     hints = getattr(s, 'queue_probe_hints', None)
@@ -5622,6 +5742,11 @@ class DistributedExecutor(ConcurrentExecutor):
         if host == 'local' and self.distributed.get('controller_queue_first'):
             eligible.sort(key=lambda task: not (
                 task.rule['kind'] == 'preparation' and task.demand))
+            if self._independent_hchain_host(host) and not self._host_has_executing_q3(host, owned):
+                first_q3 = next((i for i, task in enumerate(eligible)
+                                 if task.rule['kind'] in Q3_EXECUTION_ROUTE_KINDS), None)
+                if first_q3 is not None:
+                    eligible.insert(0, eligible.pop(first_q3))
         if not eligible:
             return reply(assignments=assignments, stop=False, probe_rows=challenges, host_admission=admission)
         mark('select_assignments')

@@ -989,7 +989,7 @@ def _class_cpu_charge(sample, cpu):
                min(cpu, max(1, sample.get('dp_workers', 0), sample.get('observed_cpu_cores', 0))))
 
 
-def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False, single_trials=(), reserve_trial_headroom=()):
+def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False, single_trials=(), reserve_trial_headroom=(), q3_headroom=None):
     """Pack measured demand in priority order, charging each class separately."""
     def footprint(kind):
         sample = peaks[kind]
@@ -1025,6 +1025,21 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
     memory_bound = len(occupied) + max((int(max(0,free_memory)//rss) for _,rss in footprints),default=0)
     quotas = {}
     total = 0
+    # A direct-local H-chain worker can be busy with preparations even
+    # though a Q3 is already host-compatible. Admit one such Q3 before
+    # refilling preparation, using the same measured or trial footprint.
+    # Do not drain for an impossible footprint or preempt existing jobs.
+    if (mixed and q3_headroom in counts and q3_headroom in offered
+            and not any((job.get('resource_class') or '').startswith('q3:') for job in occupied)):
+        need, rss = footprint(q3_headroom)
+        if need <= cpu and rss <= memory:
+            if (free_cpu < need or free_memory < rss
+                    or explicit is not None and len(occupied) >= explicit):
+                return 0, [], cpu_bound, memory_bound, {}
+            quotas[q3_headroom] = total = 1
+            free_cpu -= need
+            free_memory -= rss
+            counts[q3_headroom] -= 1
     for kind in counts:
         if kind not in offered:
             continue
@@ -1033,16 +1048,16 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
         memory_slots = max(0, int(free_memory // rss))
         fits = min(cpu_slots, memory_slots, counts[kind])
         if kind in single_trials:
-            fits=min(fits, 0 if any(job.get('resource_class')==kind for job in occupied) else 1)
+            fits=min(fits, 0 if quotas.get(kind) or any(job.get('resource_class')==kind for job in occupied) else 1)
         if explicit is not None:
             fits = min(fits, explicit-len(occupied)-total)
-        if (fits <= 0 and kind in reserve_trial_headroom and kind == waiting[0]
+        if (fits <= 0 and not quotas.get(kind) and kind in reserve_trial_headroom and kind == waiting[0]
                 and not any(job.get('resource_class') == kind for job in occupied)):
             # Do not refill the last free resources indefinitely ahead of the
             # next cold trial. Wait only until that one reservation fits.
             break
         if fits > 0:
-            quotas[kind] = fits
+            quotas[kind] = quotas.get(kind, 0) + fits
             total += fits
             if not mixed:
                 return fits, [kind], len(occupied)+cpu_slots, len(occupied)+memory_slots, quotas
@@ -1160,6 +1175,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
     unmeasured_class = False
     offered_classes = None
     class_quotas = None
+    headroom = None
     measured_demand = feedback.get('capacity_ready_jobs', feedback.get('ready_jobs', 0))
     isolated = None
     declared_classes = set()
@@ -1301,7 +1317,14 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             cold_running = {kind for kind in occupied_classes if kind is not None and
                             not peaks.get(kind, {}).get('peak_rss_bytes')}
             previous_trial = state.get('isolated_resource_class')
-            cold_head = waiting[0] if waiting and not peaks.get(waiting[0],{}).get('peak_rss_bytes') else None
+            # The request is advisory; recheck against this offer's actual
+            # occupied classes, since controller feedback can be one poll old.
+            headroom = feedback.get('q3_headroom_class')
+            if (headroom not in waiting or not isinstance(headroom, str) or not headroom.startswith('q3:')
+                    or any(isinstance(kind, str) and kind.startswith('q3:') for kind in occupied_classes)):
+                headroom = None
+            lead = headroom or (waiting[0] if waiting else None)
+            cold_head = lead if lead and not peaks.get(lead,{}).get('peak_rss_bytes') else None
             cold_wait = state.get('cold_class_wait')
             if cold_head is None:
                 state.pop('cold_class_wait',None)
@@ -1325,7 +1348,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             elif cold_head and not ((preparation_trials | q3_trials) & occupied_classes) and (not pack_classes or drain_due or (not occupied and not measured_first)):
                 # Give the highest-priority cold request a turn after current
                 # work drains. Do not use a measured offer to start it.
-                isolated = waiting[0]
+                isolated = cold_head
             if isolated is not None:
                 offered_classes = [isolated]
                 state['isolated_resource_class'] = isolated
@@ -1420,7 +1443,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
         slots, offered_classes, cpu_limit, memory_limit, quotas = _measured_class_slots(
             waiting, offered_classes, peaks, jobs, resources, cpu, memory, explicit, mixed=mixed,
             single_trials=cross_release_trials | preparation_trials | q3_trials,
-            reserve_trial_headroom=preparation_trials | q3_trials)
+            reserve_trial_headroom=preparation_trials | q3_trials, q3_headroom=headroom)
         if mixed:
             class_quotas = quotas
         target = occupied + slots

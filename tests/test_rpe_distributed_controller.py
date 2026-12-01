@@ -275,6 +275,123 @@ class ControllerFailures(unittest.TestCase):
         self.executors.append(result)
         return result
 
+    def test_independent_capacity_counts_fresh_and_saved_compatible_classes(self):
+        ex=object.__new__(DistributedExecutor)
+        ex.distributed={'local_worker':{'host_id':'local','slot_policy':{'separate_task_resources':True}}}
+        ex.local_pbs_horizon={'deadline':1}
+        ex.invocation='fixture'
+        ex.hosts={'local':{'host_fingerprints':{'p':{'fresh':True}},'resource_report':{}}}
+        ex.state=SimpleNamespace(allocation_start=0,failure=None,closed=False)
+        ex._user_stop_requested=lambda:False
+        ex._host_supports_stage=lambda *_:True
+        ex._fits_host_walltime=lambda *_:True
+        ex._fits_host_preparation_forecast=lambda *_,**kw:True
+        ex._owned_attempts=lambda:[]
+        ex._task_resource_class=lambda row,host:row['resource_class']
+        rows={}
+        tasks=[]
+        for job,kind in [('p','preparation'),('q','hchain_scoped_q3'),('r','hchain_scoped_q3')]:
+            tasks.append(SimpleNamespace(job=SimpleNamespace(name=job),status='QUEUED',rule={'kind':kind}))
+            rows[job]={'job_id':job,'state':'QUEUED','request':{'route':{'kind':kind}},
+                'request_sha256':'fixture-'+job,'resource_class':'preparation:p' if job=='p' else 'q3:'+job,
+                'eligibility':{'eligible_host_ids':['local'],'host_fingerprints':{'local':'fixture'}}}
+        ex.store=SimpleNamespace(eligible=lambda req,el,host,facts,jid,**kw:jid in facts,
+                                 rows_for=lambda ids:{job:rows[job] for job in ids})
+        ex._ready_queue=lambda **kw:tasks
+        got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
+        self.assertEqual(got['ready_jobs_now'],1)
+        self.assertEqual(got['capacity_ready_jobs'],3)
+        self.assertEqual(got['ready_task_class_order'],['preparation:p','q3:q','q3:r'])
+        self.assertNotIn('q3_headroom_class',got)  # H4 need not reserve a mixed-stage head
+        ex.hchain_preparation_priority={}
+        got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
+        self.assertNotIn('q3_headroom_class',got)
+        ex.hosts['local']['host_fingerprints']['q']={'fresh':True}
+        got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
+        self.assertEqual(got['q3_headroom_class'],'q3:q')
+        ex._owned_attempts=lambda:[{'host_id':'local','state':'RUNNING','method':'PR_DF','job_id':'running'}]
+        got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
+        self.assertNotIn('q3_headroom_class',got)
+        ex.local_pbs_horizon=None
+        del ex.hosts['local']['host_fingerprints']['q']
+        got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
+        self.assertEqual(got['ready_task_class_order'],['preparation:p'])  # legacy behavior
+
+    def test_independent_metadata_supply_does_not_shrink_with_ready_slot_offer(self):
+        ex=object.__new__(DistributedExecutor)
+        ex.local_pbs_horizon={'deadline':1}
+        ex.distributed={'work_conserving_search':True,'local_worker':{'dp_workers':2,
+            'slot_policy':{'mode':'auto','max_slots':94,'resource_limits':{'cpu_count':94}}}}
+        ex.state=SimpleNamespace(allocation_auto=True,tasks={})
+        ex.pbs_manager=None
+        ex.ready_queue_waves=2
+        ex.hosts={'local':{'capacity':11,'resource_report':{'resources':{'allowed_cpu_count':96},
+                                                           'limits':{'memory_slots':11}}}}
+        ex._host_admission_policy=lambda:(None,None)
+        ex._host_admission=lambda *args:dict(accepting=True,max_slots=None)
+        ex._offer_fresh=lambda *_:True
+        ex._host_supports_stage=lambda *_:True
+        self.assertEqual(ex._independent_q3_supply_lanes('local'),47)
+        ex.hosts['local']['resource_report']['resources']['allowed_cpu_count']=94.0
+        self.assertEqual(ex._independent_q3_supply_lanes('local'),47)
+        self.assertEqual(ex._standby_headroom(),188)
+        ex.local_pbs_horizon=None
+        self.assertEqual(ex._standby_headroom(),44)
+
+    def test_independent_claims_q3_before_preparation_when_no_q3_is_executing(self):
+        from trottertracks.rpe_preparation_queue import normalize_preparation_request
+        ex=self.executor(capacity=2,controller_queue_first=True)
+        q3=self.enqueue(ex,'q3-priority')
+        # The store retains the synthetic fixture. Only the dispatch route
+        # label is substituted, so no numerical adapter can execute.
+        q3.rule=dict(q3.rule,kind='hchain_scoped_q3')
+        prep=normalize_preparation_request(dict(route={'kind':'preparation'},method='ARTIFICIAL',
+            preparation=dict(stage='signal',provider='ARTIFICIAL_SIGNAL',artificial=True,
+                source=ex.source_manifest,identity='priority-prep',outputs=['products'],
+                command=['@PYTHON@','@SOURCE@/scripts/artificial_preparation_leaf.py'])))
+        prep_id=ex.submit_preparation(prep,budget=1,approved=True)
+        ex.local_pbs_horizon={'deadline':1}
+        ex.hchain_preparation_priority={}
+        with patch.object(ex,'_fits_host_walltime',return_value=True),patch.object(ex,'_timing_queue'):
+            reply=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=1,capacity=2))
+        self.assertEqual([a['job_id'] for a in reply['assignments']],[q3.job.name])
+        self.assertEqual(ex.store.row(prep_id)['state'],'QUEUED')
+
+    def test_independent_busy_poll_still_requests_a_q3_proof(self):
+        ex=self.executor()
+        ex.local_pbs_horizon={'deadline':1}
+        ex.hchain_preparation_priority={}
+        q3={'job_id':'q','request':{'route':{'kind':'hchain_scoped_q3'}}}
+        prep={'job_id':'p','request':{'route':{'kind':'preparation'}}}
+        with patch.object(ex,'_independent_q3_challenge',return_value=[q3]) as q, \
+             patch.object(ex,'_pending_preparation_challenges',return_value=[prep]), \
+             patch.object(ex,'_recover_technical_q3'), \
+             patch.object(ex,'_timing_queue'):
+            reply=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=0,capacity=2))
+            q.assert_called_once_with('local',{})
+        self.assertEqual(reply['assignments'],[])
+        self.assertEqual(reply['eligibility_challenges'],[q3,prep])
+
+    def test_independent_q3_proof_is_metadata_only_and_requires_compatible_saved_owner(self):
+        ex=object.__new__(DistributedExecutor)
+        ex.state=SimpleNamespace(cv=threading.Condition(),tasks={})
+        task=SimpleNamespace(job=SimpleNamespace(name='q'),status='QUEUED',rule={'kind':'hchain_scoped_q3'})
+        ex.state.tasks['q']=task
+        ex._ready_queue=lambda **kw:[task]
+        ex.pbs_held_methods=set()
+        ex._host_supports_stage=lambda *_:True
+        ex._fits_host_walltime=lambda *_:True
+        row={'job_id':'q','method':'PR_DF','state':'QUEUED','request':{'route':{'kind':'hchain_scoped_q3'}},
+             'request_sha256':'fixture','eligibility':{'eligible_host_ids':['local']}}
+        ex.store=SimpleNamespace(rows_for=lambda ids:{'q':row},eligible=lambda req,el,host,facts,jid,**kw:jid in facts)
+        ex._assignment=lambda row,host_id:dict(job_id='q',attempt_id=None,request=row['request'])
+        result=ex._independent_q3_challenge('local',{})
+        self.assertEqual(result,[dict(job_id='q',request=row['request'])])
+        self.assertEqual(row['state'],'QUEUED')
+        self.assertEqual(ex._independent_q3_challenge('local',{'q':{'current':True}}),[])
+        row['eligibility']['eligible_host_ids']=['other']
+        self.assertEqual(ex._independent_q3_challenge('local',{}),[])
+
     def test_local_second_slot_only_pairs_sized_price_calibrations(self):
         from types import SimpleNamespace
         trial = DistributedExecutor.__new__(DistributedExecutor)

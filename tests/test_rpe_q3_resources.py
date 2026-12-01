@@ -932,3 +932,42 @@ def test_hchain_price_workload_classes_use_exact_cas_and_broad_peak_until_measur
     state,offer=R.decide_slots(p,state,facts,[completed],f,now=2)
     assert offer['capacity']==32 and state['task_resource_peaks'][light]['peak_rss_bytes']==1_000_000
     assert state['task_resource_peaks'][broad]['peak_rss_bytes']==4_000_000
+
+
+def test_independent_q3_headroom_does_not_let_preparation_consume_its_last_slot():
+    prep='preparation:compile:HCHAIN_SCOPED:fixed:1::'
+    q3='q3:count_dp:FULL_PF:view:adapter:8:26:5'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,max_slots=96)
+    peaks={prep:dict(peak_rss_bytes=1_000_000,dp_workers=1),
+           q3:dict(peak_rss_bytes=10_000_000,dp_workers=8)}
+    prev=dict(task_resource_peaks=peaks)
+    f=feedback(0,1,ready_task_class_order=[prep]*200+[q3]*10,
+               mixed_task_class_quotas=True,q3_headroom_class=q3)
+    memory=2_000_000_000
+    def jobs(n):
+        return [dict(resource_class=prep,state='RUNNING',**peaks[prep]) for _ in range(n)]
+    # Without eight free cores do not refill with preparations, but retain owners.
+    _,wait=R.decide_slots(p,prev,resources(96,memory,memory),jobs(90),f,now=1)
+    assert wait['slots']==0 and wait['occupied']==90
+    # Admit one Q3, then use the remainder for preparations.
+    _,offer=R.decide_slots(p,prev,resources(96,memory,memory),jobs(80),f,now=2)
+    assert offer['admitted_task_class_slots']=={q3:1,prep:8}
+    assert offer['slots']==9 and offer['capacity']==89
+    # Stale feedback never reserves an extra headroom job once one is active.
+    _,active=R.decide_slots(p,prev,resources(96,memory,memory),
+        jobs(80)+[dict(resource_class=q3,state='RUNNING',**peaks[q3])],f,now=3)
+    assert active['admitted_task_class_slots']=={prep:8}
+
+
+def test_independent_cold_q3_headroom_keeps_unrelated_preparation_slots():
+    prep='preparation:compile:HCHAIN_SCOPED:fixed:1::'
+    q3='q3:count_dp:FULL_PF:view:adapter:8:26:5'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,max_slots=96,
+              q3_trial_memory_bytes=100_000_000)
+    prev=dict(task_resource_peaks={prep:dict(peak_rss_bytes=1_000_000,dp_workers=1)})
+    f=feedback(0,1,ready_task_class_order=[q3]*10+[prep]*200,
+               mixed_task_class_quotas=True,q3_headroom_class=q3,q3_trial_runtime_cpus={q3:8})
+    memory=2_000_000_000
+    _,offer=R.decide_slots(p,prev,resources(96,memory,memory),[],f,now=1)
+    assert offer['admitted_task_class_slots']=={q3:1,prep:88}
+    assert q3 in offer['cold_q3_trial_classes']

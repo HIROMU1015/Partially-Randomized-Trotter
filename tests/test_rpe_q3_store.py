@@ -335,9 +335,12 @@ def test_split_eligibility_transient_update_preserves_claim_and_base_row(tmp_pat
     reopened=JobStore(store.path)
     assert reopened.row('job')['eligibility']==changed
     assert reopened.rows_for(['job'])['job']['eligibility']==changed
+    assert reopened.preparation_readiness_rows(['job'])['job']=={
+        k:reopened.row('job')[k] for k in ('job_id','state','detail','eligibility')}
     assert reopened.events()[-1]['detail']['eligibility']==changed
     claimed=reopened.claim('host',1,host_fingerprints={'job':facts})
     assert len(claimed)==1 and claimed[0]['eligibility']==changed
+    assert claimed[0]==reopened.row('job')
 
 
 def test_local_result_verified_inode_skips_rehash_and_detects_replacement(tmp_path,monkeypatch):

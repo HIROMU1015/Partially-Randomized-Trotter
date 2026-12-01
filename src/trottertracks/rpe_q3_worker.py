@@ -1285,17 +1285,32 @@ class Worker:
                 preparation_limit = Resources.preparation_readiness_limit(self.profile, report)
                 limit = max(limit, preparation_limit)
             preparation_pending = sum(Preparation.is_preparation(item) for item,_ in pending.values())
+            mixed_readiness = self.profile.get('parallel_hchain_readiness') is True
+            q3_pending = len(pending) - preparation_pending
+            if mixed_readiness:
+                # Preparations may fill their entire metadata window while
+                # every execution slot is busy. A Q3 gets one independent
+                # check, not a new execution reservation.
+                challenges = list(challenges)
+                index = next((i for i,item in enumerate(challenges) if not Preparation.is_preparation(item)), None)
+                if index is not None:
+                    challenges.insert(0, challenges.pop(index))
             for item in challenges:
                 job = item['job_id']
-                if len(pending) >= limit:
-                    break
+                preparation = Preparation.is_preparation(item)
+                if len(pending) >= limit and not (mixed_readiness and not preparation and not q3_pending):
+                    # The Q3 head already had its turn. A full preparation
+                    # window must not queue an unbounded second batch.
+                    if not mixed_readiness or preparation:
+                        break
+                    continue
                 if job in cache or job in pending or job in result['readiness_errors']:
                     continue
-                preparation = Preparation.is_preparation(item)
                 if preparation and preparation_pending >= preparation_limit:
                     continue
                 pending[job] = (item, self._native_readiness.submit(self._timed_readiness,item,report))
                 preparation_pending += int(preparation)
+                q3_pending += int(not preparation)
             return result
         return self._check_readiness_batch(challenges, report)
 
