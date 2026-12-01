@@ -1302,3 +1302,7 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 - H-chainの `parallel_hchain_readiness` では、workerとcontrollerの準備確認windowを同じ資源算定で選ぶ。startup slot数を上限にせず、実CPU余力・空きRAM・既存pool上限に従う。資源サンプルがない場合は旧startup window、繁忙時は一件の先読みを維持する。準備計算自体の実行許可・予約・固定入力の照合とは区別する。
 - 同一ノードのローカルmanifest独立探索では、5秒間隔の技術的Q3再試行照合を重複なしの別laneで実施する。既存の試行所有・終了証拠・予算・STOP・転送lockをそのまま用い、新たな割当は通常pollでのみ行う。旧遠隔経路の照合順は保持する。poll timingは技術再試行照合とprelaunch readiness復帰を別項目に記録する。
 - 2 CPUのcompile/auditは上述の既存の運用設定で選択する。信号、Q3、科学SOURCE、固定packageには変更を加えない。これらの技術変更にはログインノードの常駐処理は不要。速度改善は通常のRUN切替後に計算ノード上の実測で判断する。
+
+- 混在負荷の準備確認では、workerの資源offerに含まれる実行中attemptごとのCPU予約・同じ資源classの実測から合算した `occupied_cpu_cores` を使う。旧offerでは従来の推定を使う。controllerの準備確認要求とworkerの確認枠は同じCPU・メモリ制限に従う。
+- 固定準備グラフ内の独立したH-chain compile/auditの初回確認待ちは最大16件ずつ保存し、commit済みのものをpollに公開する。後継controllerは同じグラフを再読込して未保存の項目を登録する。`prepare_readiness_challenges` は確認要求を用意する区間の時間。初回登録の書込みとロック取得待ちは既存の `ledger_batching` に累計秒数を出す。
+- 履歴キャッシュの索引照合では、最大16件のSQLiteヘッダーを一括取得する。2秒以上の索引付き履歴照合では `PRIOR_HISTORY_LOOKUP_TIMING` に索引・ヘッダー取得・原本マーカー照合・キャッシュ読出しの時間を記録する。固定科学版のH4でこの改善を使用するときは、後継版の `offline_controller_overlay.modules` に通常のSHA照合付きで `rpe_plan_history_cache` を含める。経過時間の比較には同じclock_idの単調時計を使う。

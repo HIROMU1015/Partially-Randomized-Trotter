@@ -21,6 +21,45 @@ class PreparationQueue(Base.ControllerFailures):
     def submit(self, executor, stage, name, **kwargs):
         return executor.submit_preparation(self.request(stage,name),approved=True,budget=kwargs.pop('budget',8),**kwargs)
 
+    def test_graph_batches_first_readiness_before_any_scientific_reservation(self):
+        from unittest.mock import patch
+        ex = self.executor()
+        ex.distributed['preparation_profiles'] = {'local': {}}
+        tasks = []
+        for i in range(19):
+            request = self.request('compile',str(i))
+            request['preparation']['provider'] = 'HCHAIN_SCOPED'
+            tasks.append(dict(name=str(i), request=request, approved=True, budget=20))
+        # Fail the tail write, then replay the frozen graph. A readiness
+        # entry must not become visible before its SQLite transaction commits.
+        persist = ex.store.save_preparation_readiness
+        def write(batch):
+            if len(batch) == 3:
+                raise OSError('artificial write failure')
+            persist(batch)
+        with patch.object(ex.store, 'artificial', return_value=False), \
+             patch.object(ex, '_preparation_probe_hold', return_value=None):
+            with patch.object(ex.store,'save_preparation_readiness',side_effect=write) as save:
+                with self.assertRaisesRegex(OSError,'artificial write failure'):
+                    ex.configure_preparation_graph(dict(tasks=tasks))
+                self.assertEqual([len(c.args[0]) for c in save.call_args_list],[16,3])
+                self.assertEqual(len(ex.preparation_pending),16)
+                self.assertEqual(ex.state.metrics['initial_readiness_batch_items'],16)
+                self.assertEqual(ex.state.metrics['initial_readiness_batch_commits'],1)
+            self.close_one(ex)
+            ex = self.executor()
+            self.assertEqual(len(ex.preparation_pending),16)
+            ex.distributed['preparation_profiles'] = {'local': {}}
+            with patch.object(ex.store,'artificial',return_value=False), \
+                 patch.object(ex,'_preparation_probe_hold',return_value=None), \
+                 patch.object(ex.store,'save_preparation_readiness',wraps=ex.store.save_preparation_readiness) as save:
+                ids = ex.configure_preparation_graph(dict(tasks=tasks))
+                self.assertEqual([len(c.args[0]) for c in save.call_args_list],[3])
+                self.assertEqual(set(ids.values()),set(ex.preparation_pending))
+                self.assertEqual(ex.store.preparation_reservations(),{})
+                ex.configure_preparation_graph(dict(tasks=tasks))
+                self.assertEqual(save.call_count,1)
+
     def test_hchain_preparation_readiness_reserves_as_one_commit(self):
         from unittest.mock import patch
         from trottertracks.rpe_preparation_queue import normalize_preparation_request

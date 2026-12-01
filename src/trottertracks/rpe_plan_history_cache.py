@@ -654,41 +654,57 @@ class HistoryCache:
                      context_changes={}, current_unresolved=[], evidence=[], scientific_calls=0, collection_calls=0,
                      indexed_out_of_scope=0, memory_hits=0, interrupted=False, process_decodes=0)
 
-        def prefetch(batch):
+        timings = dict(index_seconds=0., header_seconds=0., marker_seconds=0., payload_seconds=0.)
+        def current_signature(job):
+            began = time.monotonic()
+            signature = _signature(job)
+            timings['marker_seconds'] += time.monotonic() - began
+            return signature
+
+        def read_headers(batch):
+            began = time.monotonic()
+            keys = [str(job.resolve()) for job, _ in batch]
+            rows = self.db.execute(
+                'SELECT job, signature, context, rowid FROM evidence WHERE job IN (SELECT value FROM json_each(?))',
+                (json.dumps(keys),))
+            headers = {key: (signature, context, row_id) for key, signature, context, row_id in rows}
+            timings['header_seconds'] += time.monotonic() - began
+            return headers
+
+        def prefetch(batch, headers):
             pending = {}
             if details or inventory is None:
                 return pending
-            # Bound lookahead so several method lanes cannot fill RAM or delay
-            # Stop with thousands of pending reads. Only large cold records.
             for job, _ in batch:
                 if stopped is not None and stopped():
                     break
                 if held and job.resolve() in held:
                     continue
-                signature = _signature(job)
-                if max((value[2] for name, value in signature if value is not None
-                        and name in ('OUTCOME.json', 'COLLECTED_OUTCOME.json')), default=0) < 100_000:
-                    continue
-                header = self.db.execute('SELECT signature, context FROM evidence WHERE job=?',
-                                         (str(job.resolve()),)).fetchone()
-                if header and header[0] == _json(signature) and header[1]:
+                # The lookahead only needs to identify large cold outcomes.
+                # The canonical reader below always checks every marker.
+                outcomes = {}
+                for name in ('OUTCOME.json', 'COLLECTED_OUTCOME.json'):
                     try:
+                        info = (job / name).stat()
+                        outcomes[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+                    except FileNotFoundError:
+                        outcomes[name] = None
+                if not any(value and value[2] >= 100_000 for value in outcomes.values()):
+                    continue
+                header = headers.get(str(job.resolve()))
+                if header and header[1]:
+                    try:
+                        saved_markers = dict(json.loads(header[0]))
                         old = json.loads(header[1])
-                        same_validator = (old.get('schema') == SCHEMA and
-                                          _same_validator(old['validator'],validator))
-                    except (ValueError, AttributeError, TypeError, KeyError):
-                        continue  # let the normal cache reader handle damaged metadata
-                    if same_validator:
-                        cid = old.get('context', {}).get('expected', {}).get('configuration_id')
-                        if cid in ready:
-                            try:
-                                if cid not in contexts:
-                                    contexts[cid] = _json(dict(schema=SCHEMA, validator=validator,
-                                                               context=_context(executor, cid)))
-                                if old['context'] == json.loads(contexts[cid])['context']:
-                                    continue  # warm outcome and current input binding
-                            except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
-                                continue  # let the canonical reader report the failure
+                        cid = old['context']['expected']['configuration_id']
+                        if cid in ready and cid not in contexts:
+                            contexts[cid] = _json(dict(schema=SCHEMA, validator=validator, context=_context(executor, cid)))
+                        if (header[1] == contexts.get(cid) and
+                                all(saved_markers.get(k) == v for k,v in outcomes.items())):
+                            continue
+                    except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError):
+                        pass  # A speculative miss still goes through full validation.
+                signature = current_signature(job)
                 try:
                     pending[job] = (signature, inventory.decode_async(job, signature))
                 except (OSError, RuntimeError):
@@ -701,14 +717,18 @@ class HistoryCache:
             if details:
                 jobs = [(p, None) for p in sorted(directory.iterdir()) if p.is_dir()]
             elif inventory is not None:
+                began = time.monotonic()
                 index = inventory.index(directory, self, stopped=stopped)
+                timings['index_seconds'] += time.monotonic() - began
                 if index is None:
                     if stopped is not None and stopped():
                         stats['interrupted'] = True
                         break
                     continue
                 matching = {name for cid in ready for name in index.configurations.get(cid, ())}
-                matching.update(job.name for job in held if job.parent == directory.resolve())
+                if held:
+                    resolved_directory = directory.resolve()
+                    matching.update(job.name for job in held if job.parent == resolved_directory)
                 stats['indexed_out_of_scope'] += len(index.names) - len(matching & index.names.keys())
                 jobs = [(directory/name, None) for name in sorted(matching)
                         if (directory/name/'OUTCOME.json').is_file() or (directory/name/'LAUNCH.json').is_file()]
@@ -719,7 +739,9 @@ class HistoryCache:
                 if offset % 16 == 0:
                     for _, future in pending.values():
                         future.cancel()
-                    pending = prefetch(jobs[offset:offset+16])
+                    batch = jobs[offset:offset+16]
+                    headers = read_headers(batch) if inventory is not None else {}
+                    pending = prefetch(batch, headers)
                 if stopped is not None and stopped():
                     stats['interrupted'] = True
                     break
@@ -739,7 +761,7 @@ class HistoryCache:
                         stats['unrelated_request_hits'] += 1
                         refused.append(dict(job=str(job), reason=unavailable_reason(previous[1])))
                         continue
-                signature = _signature(job)
+                signature = current_signature(job)
                 present = {name for name, value in signature if value is not None}
                 if not present.intersection(('REQUEST.json', 'LAUNCH.json', 'OUTCOME.json')):
                     continue
@@ -769,7 +791,7 @@ class HistoryCache:
                 saved = writes.get(key)
                 row_id = None
                 if saved is None and inventory is not None:
-                    header = self.db.execute('SELECT signature, context, rowid FROM evidence WHERE job=?', (key,)).fetchone()
+                    header = headers.get(key)
                     if header is not None:
                         saved, row_id = header[:2], header[2]
                 elif saved is None:
@@ -787,8 +809,10 @@ class HistoryCache:
                                 if row is None:
                                     raise ValueError('History cache entry replaced')
                                 return row[0]
+                            began = time.monotonic()
                             cached, memory_hit = inventory.load_payload(
                                 (self.path, key, row_id, saved[0], saved[1]), read_payload)
+                            timings['payload_seconds'] += time.monotonic() - began
                             stats['memory_hits'] += memory_hit
                     except (ValueError, TypeError, zlib.error, KeyError, pickle.UnpicklingError, EOFError):
                         cached = None
@@ -803,7 +827,7 @@ class HistoryCache:
                         refused.append(dict(job=str(job), reason='NO_REQUEST'))
                         continue
                     cached = dict(request=request, record=None)
-                    if signature != _signature(job):
+                    if signature != current_signature(job):
                         refused.append(dict(job=str(job), reason='HISTORY_CHANGED_DURING_VALIDATION'))
                         continue
                     save(key, signature, '', cached)
@@ -820,7 +844,7 @@ class HistoryCache:
                             cached['outcome_status'] = json.loads((job / 'OUTCOME.json').read_text()).get('status')
                         except (OSError, ValueError):
                             cached['outcome_status'] = 'UNKNOWN_BAD_OUTCOME'
-                        if signature == _signature(job):
+                        if signature == current_signature(job):
                             old_context = saved[1] if saved is not None and cached.get('record') is not None else ''
                             save(key, signature, old_context, cached)
                     if details and cached['outcome_status'] not in (O.PASS, O.FAIL, 'INCONCLUSIVE'):
@@ -867,7 +891,7 @@ class HistoryCache:
                         if prepared is not None and prepared[0] == signature:
                             try:
                                 packed = prepared[1].result()
-                                if packed is not None and signature == _signature(job):
+                                if packed is not None and signature == current_signature(job):
                                     decoded = _unpack(packed)
                                     stats['process_decodes'] += 1
                             except Exception:
@@ -889,14 +913,14 @@ class HistoryCache:
                                 stats['current_unresolved'].append(_current_unresolved(job, record['status']))
                             continue
                         cached = dict(cached, record=record, outcome_status=record['status'])
-                    if signature != _signature(job):
+                    if signature != current_signature(job):
                         refused.append(dict(job=str(job), reason='HISTORY_CHANGED_DURING_VALIDATION'))
                         continue
                     updated = not hit or saved[1] != context
                     if details:
                         if 'provenance' not in cached:
                             cached['provenance'] = dict(job=key, sha256=_hashes(job, signature))
-                            if signature != _signature(job):
+                            if signature != current_signature(job):
                                 refused.append(dict(job=str(job), reason='HISTORY_CHANGED_DURING_VALIDATION'))
                                 continue
                             updated = True
@@ -919,5 +943,9 @@ class HistoryCache:
                 future.cancel()
         flush()
         stats.update(known_records=len(known), refused_records=len(refused), wall_seconds=time.monotonic() - started)
+        stats['lookup_timing'] = timings
+        if inventory is not None and stats['wall_seconds'] >= 2:
+            executor.log(event='PRIOR_HISTORY_LOOKUP_TIMING', seconds=stats['wall_seconds'],
+                         scanned=stats['scanned_jobs'], memory_hits=stats['memory_hits'], **timings)
         self.stats_by_method[executor.method] = stats
         return known, refused, stats

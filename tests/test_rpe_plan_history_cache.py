@@ -185,6 +185,22 @@ class SavedHistoryDeltas(unittest.TestCase):
         self.assertEqual(warm['process_decodes'], 0)
         self.assertEqual(warm['cache_hits'], 1)
 
+    def test_indexed_warm_headers_are_read_once_per_window_and_mutation_invalidates(self):
+        jobs = {i:self.evidence(i) for i in range(1,20)}
+        self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(self.executor.prior_history_inventory.close)
+        self.cache.prior_records(self.executor,self.candidates,details=False)
+        statements = []
+        self.cache.db.set_trace_callback(statements.append)
+        known, _, stats = self.cache.prior_records(self.executor,self.candidates,details=False)
+        self.assertEqual(stats['cache_hits'],19)
+        self.assertEqual(len(known),19)
+        self.assertEqual(sum('SELECT job, signature, context, rowid' in sql for sql in statements),2)
+        self.write_outcome(jobs[3],3,O.FAIL)
+        known, _, stats = self.cache.prior_records(self.executor,self.candidates,details=False)
+        self.assertEqual(stats['validated_jobs'],1)
+        self.assertEqual(known['cfg',(3,3)]['status'],O.FAIL)
+
     def test_persistent_warm_results_exact_and_current_prices(self):
         self.evidence(4)
         self.evidence(5, O.FAIL)

@@ -3697,7 +3697,7 @@ class DistributedExecutor(ConcurrentExecutor):
             # including while the scientific admission is still cold.
             from .rpe_q3_resources import preparation_readiness_limit
             offer = self.hosts.get(host, {}).get('resource_report') or {}
-            target = max(target, preparation_readiness_limit(profile, offer))
+            target = preparation_readiness_limit(profile, offer)
         challenges = []
         changed = set()
         for examined, (job_id, record) in enumerate(candidates[start:]+candidates[:start], 1):
@@ -4055,7 +4055,8 @@ class DistributedExecutor(ConcurrentExecutor):
         return False
 
     def submit_preparation(self, request, *, budget='UNLIMITED', approved=False, contract=None,
-                           eligibility=None, dependencies=(), expected_job_id=None, _reservation_batch=None):
+                           eligibility=None, dependencies=(), expected_job_id=None, _reservation_batch=None,
+                           _initial_readiness=None):
         """Reserve one exact preparation, independent of candidate aliases/Q3 budget.
 
         Signal and compile callers may submit together; dependency-bearing work
@@ -4135,14 +4136,18 @@ class DistributedExecutor(ConcurrentExecutor):
             if row is None or row['state'] == 'CANCELLED':
                 if eligibility is None: eligibility = self._preparation_eligibility_for(request, job_id)
                 if not self.store.eligible(request, eligibility):
+                    pending = self.preparation_pending.get(job_id)
                     if (approved is True and budget not in (0,) and self.distributed.get('preparation_profiles')
                             and not self.store.artificial(request) and job_id not in self.preparation_pending):
                         empty=dict(request_sha256=Q.digest(request),eligible_host_ids=[],host_fingerprints={},execution_profiles={},reasons=['PREPARATION_HOST_METADATA_PENDING'])
-                        self.preparation_pending[job_id]=dict(request=request,budget=budget,approved=approved,contract=deepcopy(contract),decision=empty,reports={},failures={},probe_started_epoch=time.time())
-                        self._save_preparation_pending([job_id])
+                        pending = dict(request=request,budget=budget,approved=approved,contract=deepcopy(contract),decision=empty,reports={},failures={},probe_started_epoch=time.time())
+                        if _initial_readiness is None:
+                            self.store.save_preparation_readiness({job_id: pending})
+                            self.preparation_pending[job_id] = pending
+                        else:
+                            pending = _initial_readiness.setdefault(job_id, pending)
                     self.eligibility_holds[job_id] = eligibility
                     self.preparation_holds[job_id] = dict(status='HOST_ELIGIBILITY_HOLD',reason='NO_MATCHING_PREPARATION_STAGE_HOST',host_eligibility=eligibility)
-                    pending = self.preparation_pending.get(job_id)
                     hold = self._preparation_probe_hold(pending) if pending is not None else self.preparation_holds[job_id]
                     if hold is None:
                         self.log(event='PREPARATION_PROBE_PENDING',job=job_id,stage=preparation['stage'])
@@ -4344,6 +4349,30 @@ class DistributedExecutor(ConcurrentExecutor):
     def await_preparation(self, job_id, *, adopt=True):
         return self.preparation_result(job_id,wait=True,adopt=adopt)
 
+    def _publish_initial_readiness(self, staged):
+        if not staged:
+            return
+        start = time.monotonic()
+        with self.state.cv:
+            acquired = time.monotonic()
+            # A concurrent submission or poll may have already established
+            # a newer decision or claimed the same logical request.
+            states = self.store.preparation_states(staged)
+            fresh = {job: record for job, record in staged.items()
+                     if job not in self.preparation_pending and
+                     (job not in states or states[job][1] == 'CANCELLED')}
+            if not fresh:
+                return
+            write_started = time.monotonic()
+            self.store.save_preparation_readiness(fresh)
+            stats = self.state.metrics
+            stats['initial_readiness_write_seconds'] += time.monotonic() - write_started
+            stats['initial_readiness_lock_wait_seconds'] += acquired - start
+            stats['initial_readiness_batch_items'] += len(fresh)
+            stats['initial_readiness_batch_commits'] += 1
+            self.preparation_pending.update(fresh)
+            self.state.cv.notify_all()
+
     def configure_preparation_graph(self, settings, *, skip=None, registration_order=None):
         """Submit an explicitly supplied graph; candidate selection stays outside."""
         from . import rpe_q3_coordinator as Q
@@ -4360,22 +4389,30 @@ class DistributedExecutor(ConcurrentExecutor):
         while pending:
             ready = [item for item in pending if all(name in jobs for name in item.get('dependencies', []))]
             if not ready: raise ValueError('Preparation graph has missing or cyclic dependencies')
-            for item in ready:
-                request = deepcopy(item['request'])
-                prep = request['preparation']
-                if prep.get('dependency_inputs'):
-                    prep['dependency_inputs'] = {jobs.get(name,name):paths for name,paths in prep['dependency_inputs'].items()}
-                predecessors = [jobs[name] for name in item.get('dependencies', [])]
-                if skip is not None and skip(request):
-                    from .rpe_preparation_queue import preparation_job_id
-                    jobs[item['name']] = preparation_job_id(request, source_manifest=self.source_manifest,
-                                                           dependencies=predecessors)
-                else:
-                    jobs[item['name']] = self.submit_preparation(request,budget=item.get('budget',0),approved=item.get('approved') is True,
-                        contract=item.get('contract'),eligibility=item.get('eligibility'),dependencies=predecessors)
-                if (prep.get('provider') == 'HCHAIN_SCOPED' and not predecessors
-                        and not prep.get('dependencies') and not prep.get('dependency_inputs')):
-                    self.independent_hchain_preparations.add(jobs[item['name']])
+            for offset in range(0, len(ready), 16):
+                staged = {}
+                try:
+                    for item in ready[offset:offset+16]:
+                        request = deepcopy(item['request'])
+                        prep = request['preparation']
+                        if prep.get('dependency_inputs'):
+                            prep['dependency_inputs'] = {jobs.get(name,name):paths for name,paths in prep['dependency_inputs'].items()}
+                        predecessors = [jobs[name] for name in item.get('dependencies', [])]
+                        independent = (prep.get('provider') == 'HCHAIN_SCOPED' and not predecessors
+                                       and not prep.get('dependencies') and not prep.get('dependency_inputs'))
+                        if skip is not None and skip(request):
+                            from .rpe_preparation_queue import preparation_job_id
+                            jobs[item['name']] = preparation_job_id(request, source_manifest=self.source_manifest,
+                                                                   dependencies=predecessors)
+                        else:
+                            independent_price = independent and prep.get('stage') in ('compile', 'audit')
+                            jobs[item['name']] = self.submit_preparation(request,budget=item.get('budget',0),approved=item.get('approved') is True,
+                                contract=item.get('contract'),eligibility=item.get('eligibility'),dependencies=predecessors,
+                                _initial_readiness=staged if independent_price else None)
+                        if independent:
+                            self.independent_hchain_preparations.add(jobs[item['name']])
+                finally:
+                    self._publish_initial_readiness(staged)
             # Remove the completed topological layer together, retaining the
             # original node order. The fixed H-chain graph has thousands of
             # independent leaves in one layer.
@@ -5176,6 +5213,7 @@ class DistributedExecutor(ConcurrentExecutor):
                      and ((value.get('resource_report') or {}).get('storage') or {}).get('accepting_new_jobs', True))
         probe_slots = max(new_slots, buffer_slots)
         pending_challenges = self._pending_preparation_challenges(host, probe_slots) if may_probe else []
+        mark("prepare_readiness_challenges")
         observed_only = value.get('observe_only') is True
         if observed_only:
             # Discovery never reserves work. Reuse the last claim's
@@ -6204,6 +6242,8 @@ class DistributedExecutor(ConcurrentExecutor):
                       queue_observer_profile=dict(getattr(self.state,'queue_observer_profile',{})),
                       ledger_batching={key:self.state.metrics.get(key,0) for key in (
                           'preparation_reservation_batch_items','preparation_reservation_batch_commits',
+                          'initial_readiness_write_seconds','initial_readiness_lock_wait_seconds',
+                          'initial_readiness_batch_items','initial_readiness_batch_commits',
                           'worker_state_batch_items','worker_state_batch_commits')},
                       pbs=self.pbs_manager.metrics() if self.pbs_manager else None,
                       host_admission_error=admission_error,

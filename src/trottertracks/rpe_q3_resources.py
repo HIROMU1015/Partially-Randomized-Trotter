@@ -91,7 +91,10 @@ def preparation_readiness_limit(profile, report):
     if resources.get('allowed_cpu_count'):
         cpu = min(cpu, resources['allowed_cpu_count'])
     peak = report.get('peak_job_cpu_cores') or profile.get('task_cpu_count', 1)
-    spare = max(1, int(cpu - report.get('occupied', 0) * max(1, peak)))
+    occupied_cpu = report.get('occupied_cpu_cores')
+    if type(occupied_cpu) not in (int, float) or not math.isfinite(occupied_cpu) or occupied_cpu < report.get('occupied', 0):
+        occupied_cpu = report.get('occupied', 0) * max(1, peak)
+    spare = max(1, int(cpu - occupied_cpu))
     if not resources:
         return max(1, min(spare, initial, bound))
     metadata = controller_metadata_workers(snapshot=resources)
@@ -979,6 +982,11 @@ def cross_release_trial_reservations(measured, waiting):
     return result
 
 
+def _class_cpu_charge(sample, cpu):
+    return max(sample.get('declared_cpu', 0),
+               min(cpu, max(1, sample.get('dp_workers', 0), sample.get('observed_cpu_cores', 0))))
+
+
 def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False, single_trials=(), reserve_trial_headroom=()):
     """Pack measured demand in priority order, charging each class separately."""
     def footprint(kind):
@@ -987,7 +995,7 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
         # Rounding each 1.005-core job to two cores wastes almost half of a
         # node. Sum the actual estimate while keeping the configured CPU
         # footprint as its lower bound.
-        cpu_need = max(sample.get('declared_cpu',0), min(cpu, max(1, sample.get('dp_workers', 0), sample.get('observed_cpu_cores', 0))))
+        cpu_need = _class_cpu_charge(sample, cpu)
         return cpu_need, math.ceil(sample['peak_rss_bytes'] * 1.5)
 
     free_cpu, free_memory = cpu, memory
@@ -1411,6 +1419,14 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 dp_workers_per_q3=dp, peak_job_rss_bytes=reported_peak, peak_job_cpu_cores=observed_cpu, feedback=feedback,
                 memory_estimate_scope='SAMPLED_OWNED_RSS_HEURISTIC_NOT_A_PEAK_MEMORY_GUARANTEE',
                 trial=state.get('trial'), running_jobs_may_exceed_reduced_capacity=occupied>target)
+    if cpu and policy.get('separate_task_resources'):
+        owners = [job for job in jobs if job['state'] in OCCUPIED]
+        if all(_positive(job.get('dp_workers')) for job in owners):
+            # Each owner's fixed runtime and its own class high-water mark
+            # constrain metadata lookahead even before an RSS trial finishes.
+            report['occupied_cpu_cores'] = sum(
+                max(_class_cpu_charge(job, cpu), _class_cpu_charge(peaks.get(job.get('resource_class'), {}), cpu))
+                for job in owners)
     if declared_classes:
         report['declared_trial_classes']=sorted(declared_classes)
         report['memory_estimate_scope']='MAX_OF_DECLARED_RESERVATION_AND_SAMPLED_RSS_WITH_HEADROOM'

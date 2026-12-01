@@ -728,6 +728,7 @@ def test_controller_local_preparation_challenges_use_same_resource_window():
     assert len(ex._pending_preparation_challenges('local',1))==32
     offer['resources']['machine_mem_available_bytes']=8*1024**3
     assert len(ex._pending_preparation_challenges('local',1))==4
+    assert len(ex._pending_preparation_challenges('local',80))==4
 
 
 def test_terminal_pbs_preparation_reuse_requires_actual_session_end(tmp_path):

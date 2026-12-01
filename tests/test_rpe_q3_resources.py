@@ -37,6 +37,24 @@ def feedback(count,seconds,wait=0,**extra):
 
 
 class ResourceTests(unittest.TestCase):
+    def test_mixed_owners_do_not_each_consume_the_q3_peak_for_readiness(self):
+        p = profile(separate_task_resources=True, pack_measured_task_classes=True, max_slots=96,
+                    resource_limits={'cpu_count':96})
+        memory = 300*1024**3
+        measured = dict(state='TRANSFERRED', terminal_success=True, peak_rss_bytes=10**8)
+        jobs = [dict(measured, resource_class='compile', dp_workers=1, observed_cpu_cores=1),
+                dict(measured, resource_class='q3', dp_workers=8, observed_cpu_cores=7.04)]
+        jobs += [dict(jobs[0],state='RUNNING') for _ in range(18)]
+        jobs.append(dict(jobs[1],state='STARTING'))
+        _, offer = R.decide_slots(p, {}, resources(96,memory,memory), jobs)
+        self.assertEqual(offer['occupied_cpu_cores'],26)
+        self.assertEqual(R.preparation_readiness_limit(p,offer),70)
+        old = dict(offer)
+        del old['occupied_cpu_cores']
+        self.assertEqual(R.preparation_readiness_limit(p,old),1)
+        offer['resources']['remaining_group_memory_bytes']=8*1024**3
+        self.assertEqual(R.preparation_readiness_limit(p,offer),4)
+
     def test_process_cgroup_allocation_bounds_are_not_machine_idle_resources(self):
         with tempfile.TemporaryDirectory()as temporary:
             base=Path(temporary);proc=base/'proc';group=base/'cgroup'

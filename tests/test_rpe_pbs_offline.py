@@ -518,7 +518,7 @@ def test_controller_overlay_preserves_fixed_entry_and_checks_identity(tmp_path):
     entry.parent.mkdir();entry.write_text('pass')
     modules={}
     for name in ('rpe_host_profiles','rpe_q3_resources','rpe_q3_recovery','rpe_q3_store','rpe_preparation_bridge',
-                 'rpe_q3_memory','rpe_pbs','rpe_live_q3_readiness','rpe_optimizer_concurrent'):
+                 'rpe_q3_memory','rpe_pbs','rpe_live_q3_readiness','rpe_plan_history_cache','rpe_optimizer_concurrent'):
         path=tmp_path/(name+'.py');path.write_text('pass')
         modules[name]={'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
     search.profile={'pbs':{'offline_controller_overlay':{'base_source':'fixed','modules':modules}}}
