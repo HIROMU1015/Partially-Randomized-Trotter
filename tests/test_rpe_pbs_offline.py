@@ -529,7 +529,7 @@ def test_controller_overlay_preserves_fixed_entry_and_checks_identity(tmp_path):
     entry=tmp_path/'scripts'/'run_rpe_schedule_search.py'
     entry.parent.mkdir();entry.write_text('pass')
     modules={}
-    for name in ('rpe_host_profiles','rpe_q3_resources','rpe_q3_recovery','rpe_q3_store','rpe_q3_coordinator','rpe_preparation_bridge',
+    for name in ('rpe_host_profiles','rpe_q3_resources','rpe_q3_recovery','rpe_q3_store','rpe_pbs_attempt_control','rpe_q3_coordinator','rpe_pbs_ended_handoff','rpe_preparation_bridge',
                  'rpe_q3_memory','rpe_pbs','rpe_live_q3_readiness','rpe_plan_history_cache','rpe_optimizer_concurrent'):
         path=tmp_path/(name+'.py');path.write_text('pass')
         modules[name]={'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
@@ -1011,6 +1011,12 @@ def test_independent_hchain_resource_locator_is_runtime_only(tmp_path, monkeypat
     assert search._start_part(path,{'id':'part'},1)
     assert captured[0]['RPE_HCHAIN_RESOURCE_ALLOCATION']==allocation
     assert read(path/'ROUND.json')==spec
+    # Legacy fixed plans can explicitly opt in via the resumed allocation profile.
+    path = tmp_path/'resumed';path.mkdir()
+    search.directory=tmp_path
+    spec['executor']['distributed']['local_worker']={'q3_cpu_policy':{'independent_auto':True}}
+    assert search._start_part(path,{'id':'part'},1)
+    assert Path(captured[-1]['RPE_NODE_Q3_CPU_DB']).is_file()
 
 
 def test_preparation_budget_weighting_preserves_total_and_zero_leaf_blocks():

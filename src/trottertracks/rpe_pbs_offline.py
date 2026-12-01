@@ -1401,7 +1401,7 @@ class OfflineSearch:
             raise ValueError('PBS controller overlay belongs to another fixed optimizer')
         files = overlay['modules']
         order = ('rpe_q3_timing', 'rpe_host_profiles', 'rpe_q3_resources', 'rpe_q3_recovery', 'rpe_q3_store',
-                 'rpe_q3_coordinator',
+                 'rpe_pbs_attempt_control', 'rpe_q3_coordinator', 'rpe_pbs_ended_handoff',
                  'rpe_preparation_artifacts', 'rpe_worker_storage', 'rpe_preparation_bridge',
                  'rpe_q3_memory', 'rpe_pbs', 'rpe_live_q3_readiness', 'rpe_plan_history_cache', 'rpe_optimizer_concurrent')
         if not {'rpe_q3_store','rpe_optimizer_concurrent'} <= set(files) <= set(order):
@@ -1568,7 +1568,8 @@ class OfflineSearch:
                 # Preserve block portability: physical host identity is
                 # attempt-local runtime metadata, never a ROUND field.
                 environment['RPE_Q3_MEASUREMENT_HOST_ID'] = self.profile['host_id']
-            if self.independent and self.plan.get('settings', {}).get('node_q3_cpu_learning') is True:
+            selected_worker = spec['executor']['distributed'].get('local_worker') or {}
+            if self.independent and (selected_worker.get('q3_cpu_policy') or {}).get('independent_auto') is True:
                 try:
                     from ._pipeline_host_profiles import initialize_q3_cpu_history
                 except ImportError:
