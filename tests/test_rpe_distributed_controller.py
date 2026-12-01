@@ -565,6 +565,27 @@ class ControllerFailures(unittest.TestCase):
                                   origin=dict(kind='CHAIN_LOOKAHEAD_IF_PREVIOUS_PASSES')))
         self.assertEqual([t.job.name for t in executor._ready_queue()], [prepare_id, evaluation.job.name, ahead.job.name])
 
+    def test_independent_pbs_prefers_short_q3_but_backfills_when_it_does_not_fit(self):
+        executor = self.executor(controller_queue_first=True)
+        executor.local_pbs_horizon = dict(deadline=time.monotonic() + 2400, host='pbs-0',
+                                          rules=dict(task_seconds=dict(q3=1200)), minimum_task_seconds=1)
+        view = executor.for_method('PR_PAULI')
+        long = view._enqueue(dict(self.proposal('long'), vector=(80, 80, 80, 80),
+                                  cost=Fraction(20), origin=dict(kind=S.RULE)), demand=True)
+        short = view._enqueue(dict(self.proposal('short'), vector=(4, 4, 4, 4),
+                                   cost=Fraction(100), origin=dict(kind=S.RULE)), demand=False)
+        self.assertEqual([task.job.name for task in executor._ready_queue()], [short.job.name, long.job.name])
+
+        # Simulate an offer too small for the shorter job's resource class.
+        with patch.object(executor, '_fits_host_task_class', side_effect=lambda _, row: row['job_id'] != short.job.name):
+            first, = executor.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments']
+        self.assertEqual(first['job_id'], long.job.name)
+        self.assertEqual(executor.store.row(short.job.name)['state'], 'QUEUED')
+        receipt = [first[key] for key in ('job_id', 'attempt_id', 'request_sha256')]
+        second, = executor.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source,
+                                               durable_assignments=[receipt]))['assignments']
+        self.assertEqual(second['job_id'], short.job.name)
+
     def test_preparation_binding_mismatch_does_not_block_reconciliation_or_q3(self):
         executor = self.executor()
         prep = dict(route=dict(kind='preparation'), method='ARTIFICIAL',

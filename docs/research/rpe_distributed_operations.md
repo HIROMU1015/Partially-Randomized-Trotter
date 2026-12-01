@@ -1391,3 +1391,5 @@ python3 -B scripts/rpe_pbs_file_assignment.py \
 既存の固定PLANでは、科学providerとGit証拠用checkout（旧SOURCEのコード・保存成果・相対locatorを含む）を維持したまま、通常の停止・所有照合後に後継sessionのprofileで `select_common_controller` を選べる。この処理は旧module overlayの選択を外し、明示された固定Q3 adapterがあれば保持する。共通releaseの `run_rpe_pbs_controller.py` は旧checkoutをデータ参照先として扱い、controller自身と遅延読込の運用moduleを共通releaseから読み込む。固定入力・科学実行SOURCE・評価予算・保存結果を変更する必要はない。明示的な旧profileの再現や旧固定版を使用する継続経路も保持する。
 
 割当の適用時に計算ノード側で共通releaseと入口のimportを確認する。新しい複数ノード割当の全profileは同じ共通releaseを使用する。実際のcontroller SHAは `DISTRIBUTED_START` の `controller_source` で確認でき、科学要求の `optimizer_source` は従来の固定計算SOURCEに従う。
+
+PBS内の独立探索では、ショット配分のQ3候補を構成間で比較し、各ラウンドのX/Yカウント表の総セル数をおおまかな実行負荷として優先順位を付ける。負荷が同じ区分では、回路コストの小さい候補を優先する。準備・ホスト照合・CPU・メモリの条件を満たす候補から割り当てるため、先頭の候補が待機中でも、空き枠に収まる候補を進められる。既に割当済みの試行の回収と所有、誤差と回路コストによる採用条件は従来の規則に従う。

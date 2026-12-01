@@ -2212,10 +2212,23 @@ class DistributedExecutor(ConcurrentExecutor):
         if tasks is None:
             with self.state.cv:
                 tasks = tasks_with_status(self.state,'QUEUED')
-        return sorted((task for task in tasks if task.status == 'QUEUED'
+        queue = sorted((task for task in tasks if task.status == 'QUEUED'
                        and (task.rule['kind'] != 'preparation' or include_preparation and (rows is None or task.job.name in rows)
                             and (readiness.get(task.job.name,False) if readiness is not None else
                                  self._task_ready(task, None if rows is None else rows[task.job.name], verify=False)))), key=priority)
+        if getattr(self, 'local_pbs_horizon', None):
+            from .rpe_q3_timing import short_q3_order
+            from .rpe_scaled_shots import RULE
+
+            # Keep preparation and other queue lanes in their existing positions.
+            # Resource and readiness checks can still skip the first candidate.
+            positions = [index for index, task in enumerate(queue)
+                         if task.proposal.get('origin', {}).get('kind') == RULE]
+            ordered = sorted((queue[index] for index in positions),
+                             key=lambda task: short_q3_order(task.proposal))
+            for index, task in zip(positions, ordered):
+                queue[index] = task
+        return queue
 
     def _ready_queue_snapshot(self):
         # This is the dispatch lane: read durable rows once and defer the

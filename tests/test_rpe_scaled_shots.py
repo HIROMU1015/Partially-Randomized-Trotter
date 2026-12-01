@@ -300,6 +300,26 @@ class ScaleTests(unittest.TestCase):
             if budget is None:
                 self.assertEqual(waves[-1], [])  # retire unclaimed, obsolete allocations at exhaustion
 
+    def test_short_q3_preference_interleaves_configurations_and_keeps_circuit_minimum(self):
+        for historical in (False, True):
+            with self.subTest(historical=historical):
+                policy = dict(M=[0], grid=dict(min_k=0, max_k=2, divisor=1), compare_paper=False)
+                if historical:
+                    policy['adaptive_boundaries'] = True
+                cheap = self.candidate('cheap', [1, 1])
+                costly = self.candidate('costly', [100, 100])
+                calls = []
+
+                def evaluate(cid, vector):
+                    calls.append((cid, vector[0]))
+                    return self.bounds(vector[0] == 44)
+
+                result = S.run('PR_PAULI', [cheap, costly], {}, O.FixtureBackend(evaluate, TAU),
+                               dict(scaled_shots=policy, prefer_short_q3=True), TAU, None)
+                self.assertEqual(calls, [(cid, n) for n in (11, 22, 44) for cid in ('cheap', 'costly')])
+                self.assertEqual(result['scaled_shots']['all_M_best']['configuration_id'], 'cheap')
+                self.assertEqual(result['scaled_shots']['all_M_best']['cost'], 88)
+
     def test_optional_feasibility_probe_prefetch_keeps_default_and_finite_contract(self):
         policy=S.settings(dict(M=[0],grid=dict(min_k=-2,max_k=2,divisor=2),compare_paper=False))
         for enabled,budget,expected in ((False,None,0),(True,None,1),(True,2,0)):

@@ -151,6 +151,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     from decimal import DecimalException
     from .rpe_scaled_shots import indexed_holds, recovery_heads, quarantine_conflict, reconcile_late_results
     from . import rpe_method_optimizer as O
+    from .rpe_q3_timing import short_q3_order
     from .rpe_schedule_search import coarse_priority
 
     if threshold != Fraction(EPSILON)**2:
@@ -285,6 +286,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         return (priorities.get(id(row), 1), groups[name, row['configuration_id'], row['M']]['scope_priority'],
                 row['cost'] is None, row['cost'] if row['cost'] is not None else sum(row['vector']),
                 row['M'], row['configuration_id'])
+
+    def dispatch_order(row):
+        order = allocation_order(row)
+        if search.get('prefer_short_q3') is True:
+            return (*short_q3_order(row), *order)
+        return order
 
     boundary_incumbents = {}
 
@@ -521,7 +528,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 break
         proposals.sort(key=lambda r: ((r['configuration_id'], r['vector']) in yielded,
                                       free is None or not free(r), 'recovery_job_id' not in r, r['smallest_grid_k'] is None,
-                                      *allocation_order(r)))
+                                      *dispatch_order(r)))
         # A yielded job still owns its allocation and counts against the queue
         # budget. At the cap, keep collecting existing jobs ahead of new work.
         capped = budget is not None and spent + used >= budget
@@ -545,7 +552,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 from itertools import zip_longest
                 for layer in zip_longest(*(rows[1:] for rows in series)):
                     standby.extend(sorted((r for r in layer if r is not None),
-                                          key=allocation_order))
+                                          key=dispatch_order))
             submit_standby(choice, standby)
         answer = answer_now(choice) if answer_now is not None else (
             backend.answer(choice) if backend is not None else None)

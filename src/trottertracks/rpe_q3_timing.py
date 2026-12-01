@@ -6,6 +6,7 @@ recorded invocation. This module makes no scientific result/price decisions.
 """
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,18 @@ except OSError:
 
 def stamp():
     return dict(clock_id=_CLOCK, monotonic=time.monotonic(), epoch=time.time())
+
+
+@lru_cache(maxsize=1024)
+def q3_workload_bucket(vector):
+    """Rank approximate Q3 work by the total size of its X/Y count tables."""
+    cells = sum((nx + 1) * (ny + 1) for nx, ny in zip(vector[::2], vector[1::2]))
+    return cells.bit_length()
+
+
+def short_q3_order(proposal):
+    cost = proposal['cost']
+    return q3_workload_bucket(proposal['vector']), cost is None, cost
 
 
 def append(path, event, **fields):
