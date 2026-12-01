@@ -2901,10 +2901,10 @@ class DistributedExecutor(ConcurrentExecutor):
     def _independent_hchain_host(self, host):
         return self._independent_local_host(host) and getattr(self, 'hchain_preparation_priority', None) is not None
 
-    def _upper_grid_backfill(self, host, queue, rows, executing_proposals=()):
-        """Allow one higher probe on spare resources while lighter work is outstanding."""
+    def _upper_grid_backfill(self, host, queue, rows, executing_proposals=(), *, buffered_proposals=()):
+        """Use spare resources for one probe, or one band once lighter work has slots."""
         if not self._independent_local_host(host):
-            return set(), False
+            return set(), set(), False
         from .rpe_q3_timing import q3_grid_level
 
         waiting = {}
@@ -2919,15 +2919,28 @@ class DistributedExecutor(ConcurrentExecutor):
             if self._fits_host_walltime(host, row['request']):
                 waiting[task.job.name] = level
         if not waiting:
-            return set(), False
+            return set(), set(), False
         executing = [level for proposal in executing_proposals
                      if (level := q3_grid_level(proposal)) is not None]
         first_waiting = min(waiting.values())
         first_executing = min(executing, default=first_waiting)
         checking = getattr(self, 'live_readiness_grid_levels', {}).copy()
         first_checking = min(checking.values(), default=first_waiting)
-        front = max(0, min(first_waiting, first_executing, first_checking))
-        return {job for job, level in waiting.items() if level > front}, any(level > front for level in executing)
+        first_buffered = min((level for proposal in buffered_proposals
+                              if (level := q3_grid_level(proposal)) is not None), default=first_waiting)
+        first_unreserved = min(first_waiting, first_checking, first_buffered)
+        front = max(0, min(first_executing, first_unreserved))
+        upper = {job for job, level in waiting.items() if level > front}
+        if upper and first_unreserved > front:
+            # Every earlier candidate already has an execution reservation.
+            # Fill slack with the nearest higher band after ordinary work.
+            # Include assigned levels so a second poll cannot jump another band.
+            next_level = min(first_waiting, min((level for level in executing if level > front),
+                                                 default=first_waiting))
+            if first_unreserved >= next_level:
+                farther = {job for job in upper if waiting[job] > next_level}
+                return upper, farther, True
+        return upper, upper, any(level > front for level in executing)
 
     @staticmethod
     def _host_has_executing_q3(host, owned):
@@ -3299,7 +3312,7 @@ class DistributedExecutor(ConcurrentExecutor):
         if class_admission and self._independent_local_host(host):
             with self.state.cv:
                 running = [task.proposal for task in tasks_with_status(self.state, 'RUNNING')]
-            upper, _ = self._upper_grid_backfill(host, pending, rows, running)
+            upper, _, _ = self._upper_grid_backfill(host, pending, rows, running)
         for task in pending:
             row = rows.get(task.job.name)
             if row is not None and task.rule['kind']=='preparation':
@@ -5914,9 +5927,12 @@ class DistributedExecutor(ConcurrentExecutor):
             resource_owners = self._resource_owners(host, owned_now, value.get('resource_report'))
             host_owners = [row for row in owned_now if row['host_id'] == host]
             owner_rows = self.store.rows_for(row['job_id'] for row in host_owners)
-            executing = (row['request'] for row in owner_rows.values()
-                         if row['state'] in ('ASSIGNED', 'STARTING', 'RUNNING'))
-            upper_grid, upper_started = self._upper_grid_backfill(host, queue, rows, executing)
+            executing = (row['request'] for job, row in owner_rows.items()
+                         if row['state'] in ('ASSIGNED', 'STARTING', 'RUNNING') and job not in standby_owners)
+            # A delivered PBS standby request has no launch reservation yet.
+            buffered = (owner_rows[job]['request'] for job in standby_owners if job in owner_rows)
+            upper_grid, limited_grid, probe_blocked = self._upper_grid_backfill(
+                host, queue, rows, executing, buffered_proposals=buffered)
             storage = (value.get('resource_report') or {}).get('storage') or {}
             excluded = {tuple(Path(path).parts[-2:]) for path in storage.get('excluded_paths', ())}
             current_owners = {row['attempt_id'] for row in resource_owners}
@@ -5964,7 +5980,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 if (remaining <= 0 and (not extra or not spare_delivery)) or self._user_stop_requested(): break
                 if task.status != 'QUEUED': continue
                 upper_probe = task.job.name in upper_grid
-                if upper_probe and (upper_started or not remaining):
+                limited_probe = task.job.name in limited_grid
+                if (upper_probe and not remaining) or (limited_probe and probe_blocked):
                     continue
                 row = self.store.row(task.job.name)
                 if row is None or row['state']!='QUEUED':continue
@@ -6035,7 +6052,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     workload = preparation_workload(row['request'], artifact_cache=getattr(self,'artifact_cache',None))
                     if workload:detail['preparation_workload'] = workload
                 planned[row['job_id']] = (task, standby)
-                upper_started |= upper_probe
+                probe_blocked |= limited_probe
                 if class_quotas is not None:
                     class_claimed[task_class] += 1
                 details[row['job_id']] = detail
