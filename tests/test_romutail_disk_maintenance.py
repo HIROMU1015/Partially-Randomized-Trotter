@@ -145,3 +145,151 @@ def test_central_maintenance_enumerates_stopped_runs_once(tmp_path, monkeypatch)
     stopped.assert_called_once_with(state)
     assert duplicates.call_args.kwargs['runs'] is replies.call_args.kwargs['runs']
     assert duplicates.call_args.kwargs['runs'] == candidates
+
+
+@pytest.fixture
+def loose_blobs(tmp_path):
+    repo = tmp_path/'repo'
+    repo.mkdir()
+    call_git(repo, 'init', '-q')
+    call_git(repo, 'remote', 'add', 'origin', 'git@github.com:HIROMU1015/synthetic.git')
+    prefix = random.Random(41).randbytes(128 * 1024)
+    values = [prefix + bytes([i]) for i in range(3)]
+    return repo, {call_git(repo, 'hash-object', '-w', '--stdin', input=v).decode().strip(): v
+                  for v in values}
+
+
+def run_fixture_compaction(repo, tmp_path):
+    return compact(repo, tmp_path/'maintenance', min_age=0, minimum_object_bytes=1,
+                   force=True, min_free=0)['batches'][0]
+
+
+@pytest.mark.parametrize('covered_flat_store', [True, False])
+def test_recheck_existing_packs_before_install(tmp_path, loose_blobs, monkeypatch, covered_flat_store):
+    import compact_rpe_git_objects as maintenance
+    repo, originals = loose_blobs
+    objects = repo/'.git/objects'
+    flat = repo/'.rpe-central/transport-flat/test'
+    flat.mkdir(parents=True)
+    call_git(flat, 'init', '--bare', '-q', 'objects.git')
+    (flat/'TRANSPORT.json').write_text(json.dumps({
+        'alternate_depth': 1, 'paths': {'sample': str(flat/'checkouts/sample')}}))
+    other = flat/'objects.git/objects'
+    for oid in originals:
+        (other/oid[:2]).mkdir(exist_ok=True)
+        os.link(objects/oid[:2]/oid[2:], other/oid[:2]/oid[2:])
+
+    real_check = maintenance.packed_blobs_readable
+
+    def publish_after_inventory(repository, store, ids, work):
+        if store == objects and not any((objects/'pack').glob('*.pack')):
+            for oid in ids:
+                key = call_git(repo, 'pack-objects', str(objects/'pack/pack'),
+                               input=(oid+'\n').encode()).decode().strip()
+                if covered_flat_store:
+                    for ext in ('idx', 'pack'):
+                        name = f'pack-{key}.{ext}'
+                        os.link(objects/'pack'/name, other/'pack'/name)
+        return real_check(repository, store, ids, work)
+
+    monkeypatch.setattr(maintenance, 'packed_blobs_readable', publish_after_inventory)
+    batch = run_fixture_compaction(repo, tmp_path)
+    assert batch['status'] == ('ALREADY_PACKED' if covered_flat_store else 'PACKED_VERIFIED')
+    assert (batch['pack'] is None) == covered_flat_store
+    assert len(list((objects/'pack').glob('*.pack'))) == len(originals) + (not covered_flat_store)
+    for store in (objects, other):
+        for oid, value in originals.items():
+            assert not (store/oid[:2]/oid[2:]).exists()
+            assert call_git(store.parent, 'cat-file', 'blob', oid) == value
+
+
+@pytest.mark.parametrize('failure', ['verified-originals', 'inherited-pair', 'corrupt-original', 'after-prune'])
+def test_rollback_only_owned_pack_with_independent_originals(tmp_path, loose_blobs, monkeypatch, failure):
+    import compact_rpe_git_objects as maintenance
+    repo, originals = loose_blobs
+    objects = repo/'.git/objects'
+    original_run = subprocess.run
+    first = next(iter(originals))
+    loose = objects/first[:2]/first[2:]
+    if failure == 'inherited-pair':
+        original_link = maintenance.link_pack_file
+
+        def simultaneous_install(source, destination, created):
+            if source.suffix == '.pack':
+                for ext in ('.idx', '.pack'):
+                    os.link(source.with_suffix(ext), destination.with_suffix(ext))
+            original_link(source, destination, created)
+
+        monkeypatch.setattr(maintenance, 'link_pack_file', simultaneous_install)
+
+    def fail_check(command, **kwargs):
+        if ('--batch-check' in command and 'GIT_OBJECT_DIRECTORY' not in kwargs.get('env', {})
+                and (failure != 'after-prune' or not loose.exists())):
+            if failure == 'corrupt-original':
+                # Keep the inode and a valid header, but write another blob body.
+                import zlib
+                body = b'Z' * len(originals[first])
+                loose.chmod(0o600)
+                loose.write_bytes(zlib.compress(b'blob ' + str(len(body)).encode() + b'\0' + body))
+            raise subprocess.CalledProcessError(1, command)
+        return original_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', fail_check)
+    batch = run_fixture_compaction(repo, tmp_path)
+    assert batch['status'] == 'BATCH_DEFERRED'
+    for ext in ('idx', 'pack'):
+        assert len(list((objects/'pack').glob('*.'+ext))) == (failure != 'verified-originals')
+    if failure == 'corrupt-original':
+        loose.unlink()  # Only in this fixture, read the retained pack independently.
+    for oid, value in originals.items():
+        assert call_git(repo, 'cat-file', 'blob', oid) == value
+
+
+def test_failed_flat_store_check_removes_only_new_links_in_both_stores(tmp_path, loose_blobs, monkeypatch):
+    repo, originals = loose_blobs
+    primary = repo/'.git/objects'
+    flat = repo/'.rpe-central/transport-flat/test'
+    flat.mkdir(parents=True)
+    call_git(flat, 'init', '--bare', '-q', 'objects.git')
+    (flat/'TRANSPORT.json').write_text(json.dumps({
+        'alternate_depth': 1, 'paths': {'test': str(flat/'checkouts/test')}}))
+    other = flat/'objects.git/objects'
+    for oid in originals:
+        (other/oid[:2]).mkdir(exist_ok=True)
+        os.link(primary/oid[:2]/oid[2:], other/oid[:2]/oid[2:])
+    original_run = subprocess.run
+
+    def fail_flat_check(command, **kwargs):
+        if '--git-dir='+str(other.parent) in command and '--batch-check' in command:
+            raise subprocess.CalledProcessError(1, command)
+        return original_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', fail_flat_check)
+    assert run_fixture_compaction(repo, tmp_path)['status'] == 'BATCH_DEFERRED'
+    for store in (primary, other):
+        assert not list((store/'pack').glob('pack-*'))
+        for oid, raw in originals.items():
+            assert (store/oid[:2]/oid[2:]).is_file()
+            assert call_git(store.parent, 'cat-file', 'blob', oid) == raw
+
+
+def test_existing_pack_removed_during_prune_restores_loose_originals(tmp_path, loose_blobs, monkeypatch):
+    repo, originals = loose_blobs
+    objects = repo/'.git/objects'
+    for oid in originals:
+        call_git(repo, 'pack-objects', str(objects/'pack/pack'), input=(oid+'\n').encode())
+    unlink = Path.unlink
+
+    def remove_first_pack_alongside_loose(path, *args, **kwargs):
+        if path.parent.parent == objects and path.parent != objects/'pack':
+            for pack in (objects/'pack').glob('*.pack'):
+                unlink(pack.with_suffix('.idx'))
+                unlink(pack)
+                break
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', remove_first_pack_alongside_loose)
+    assert run_fixture_compaction(repo, tmp_path)['status'] == 'BATCH_DEFERRED'
+    for oid, raw in originals.items():
+        assert (objects/oid[:2]/oid[2:]).is_file()
+        assert call_git(repo, 'cat-file', 'blob', oid) == raw

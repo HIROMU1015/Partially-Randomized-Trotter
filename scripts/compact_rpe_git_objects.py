@@ -6,6 +6,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -149,6 +150,136 @@ def refresh_multi_pack_index(objects):
     return dict(status='VERIFIED', before=before, after=pack_inventory(objects))
 
 
+def readable_blobs(repository, object_dir, ids):
+    """Read and hash blobs from an isolated object directory, without alternates."""
+    env = dict(git_environment(), GIT_OBJECT_DIRECTORY=str(object_dir), GIT_NO_REPLACE_OBJECTS='1')
+    command = ['git', '-C', str(repository), 'cat-file']
+    request = ('\n'.join(ids) + '\n').encode()
+    headers = subprocess.run(command + ['--batch-check'], env=env, input=request,
+                             capture_output=True, check=True).stdout.splitlines()
+    if len(headers) != len(ids) or any(not line.startswith(oid.encode() + b' blob ')
+                                       for oid, line in zip(ids, headers)):
+        return False
+    # A batch can contain GiBs of inflated blobs. Verify in bounded chunks.
+    with tempfile.TemporaryFile() as queries:
+        queries.write(request)
+        queries.seek(0)
+        with subprocess.Popen(command + ['--batch'], env=env, stdin=queries,
+                              stdout=subprocess.PIPE) as reader, reader.stdout as stream:
+            for oid, expected in zip(ids, headers):
+                if stream.readline().rstrip(b'\n') != expected:
+                    return False
+                size = expected.split()[2]
+                digest = hashlib.sha1(b'blob ' + size + b'\0')
+                remaining = int(size)
+                while remaining:
+                    chunk = stream.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        return False
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                if stream.read(1) != b'\n' or digest.hexdigest() != oid:
+                    return False
+            return reader.wait() == 0
+
+
+def packed_blobs_readable(repository, store, ids, work):
+    # Exclude loose blobs, alternates and cold-storage links. Only these local
+    # pack/index pairs will remain available if this store's loose copies go.
+    with tempfile.TemporaryDirectory(dir=work) as name:
+        view = Path(name)
+        directory = view/'pack'
+        directory.mkdir()
+        for index in (store/'pack').glob('pack-*.idx'):
+            pack = index.with_suffix('.pack')
+            if index.is_symlink() or pack.is_symlink() or not pack.is_file():
+                continue
+            (directory/index.name).symlink_to(index)
+            (directory/pack.name).symlink_to(pack)
+        return readable_blobs(repository, view, ids)
+
+
+def link_pack_file(source, destination, created):
+    """Publish without replacing a concurrent or pre-existing pack component."""
+    identity = source.stat()
+    try:
+        os.link(source, destination)
+    except FileExistsError:
+        if not stat.S_ISREG(destination.lstat().st_mode):
+            raise ValueError('Expected a local regular Git pack component: ' + str(destination))
+        if destination.samefile(source):
+            return
+        with source.open('rb') as left, destination.open('rb') as right:
+            if hashlib.file_digest(left, 'sha256').digest() != hashlib.file_digest(right, 'sha256').digest():
+                raise ValueError('Conflicting existing Git pack component: ' + str(destination))
+    else:
+        created.append((destination, identity))
+
+
+def indexed_by_midx(path):
+    # Git stores pack index basenames as NUL-terminated strings in PNAM.
+    needle = path.with_suffix('.idx').name.encode() + b'\0'
+    directory = path.parent
+    indexes = [directory/'multi-pack-index', *(directory/'multi-pack-index.d').glob('*.midx')]
+    for index in indexes:
+        try:
+            stream = index.open('rb')
+        except FileNotFoundError:
+            continue
+        with stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            if data.find(needle) >= 0:
+                return True
+    return False
+
+
+def restore_loose_names(copies):
+    for pinned, original in copies:
+        if not original.exists():
+            original.parent.mkdir(exist_ok=True)
+            try:
+                os.link(pinned, original)
+            except FileExistsError:
+                pass
+
+
+def rollback_pack(repository, stores, inodes, created, work):
+    if not created:
+        return
+    # A later index or keep marker can give a published pack another owner.
+    for path, identity in created:
+        if (not os.path.samestat(path.lstat(), identity)
+                or any(path.with_suffix(ext).exists() for ext in ('.keep', '.promisor', '.mtimes', '.bitmap', '.rev'))
+                or indexed_by_midx(path)):
+            return
+    with tempfile.TemporaryDirectory(dir=work) as name:
+        originals = Path(name)
+        copies = []
+        for oid, inode in inodes.items():
+            relative = Path(oid[:2])/oid[2:]
+            pinned = originals/relative
+            pinned.parent.mkdir(exist_ok=True)
+            os.link(stores[0]/relative, pinned)
+            info = pinned.lstat()
+            if (info.st_dev, info.st_ino) != inode:
+                return
+            for store in stores:
+                original = store/relative
+                if not os.path.samestat(original.lstat(), info):
+                    return
+                copies.append((pinned, original))
+        if not readable_blobs(repository, originals, list(inodes)):
+            return
+        # Remove indexes before their packs. Hold verified originals until all
+        # names are restored if a concurrent Git prune saw the short-lived pack.
+        try:
+            for path, identity in reversed(created):
+                if not os.path.samestat(path.lstat(), identity):
+                    return
+                path.unlink()
+        finally:
+            restore_loose_names(copies)
+
+
 def compact(repository, state, *, min_age=600, minimum_object_bytes=10*1024**2,
             batch_bytes=BATCH_BYTES, pressure_fraction=0.20, force=False, workers=3,
             proactive_bytes=5*GIB, min_free=MIN_FREE, multi_pack_index=False):
@@ -278,47 +409,81 @@ def compact(repository, state, *, min_age=600, minimum_object_bytes=10*1024**2,
                     return 0, 'LOOSE_INVENTORY_CHANGED'
             if packed >= sum(before.values())*.95:
                 return 0, 'NO_MATERIAL_SAVINGS'
-            with (work/'new.pack').open('rb') as stream:
-                installed = git('index-pack','--stdin','--strict',stdin=stream,text=True,capture_output=True,timeout=900).stdout.split()[-1]
-            index = objects/'pack'/f'pack-{key}.idx'
-            if installed != key or index_ids(index) != set(ids):
-                raise ValueError('Installed pack index differs from the verified pack')
-            check(ids)
-            # The declared flat stores are native Git stores on the same SSD.
-            # Reuse the one immutable pack and index in each, then verify that
-            # Git itself can read the exact object IDs before pruning loose data.
-            for store in stores[1:]:
-                for original in (index.with_suffix('.pack'), index):
-                    destination = store/'pack'/original.name
-                    destination.parent.mkdir(exist_ok=True)
+            for store in stores:
+                (store/'pack').mkdir(exist_ok=True)
+            pack_times = {store: (store/'pack').stat().st_mtime_ns for store in stores}
+            existing = all(packed_blobs_readable(repository, store, ids, work) for store in stores)
+            created = []
+            pinned_copies = []
+            new_bytes = 0
+            try:
+                if not existing:
+                    packed_file = work/'new.pack'
+                    staged_index = work/'new.idx'
+                    for source in (packed_file, staged_index):
+                        source.chmod(0o444)
+                        with source.open('rb') as stream:
+                            os.fsync(stream.fileno())
+                    for store in stores:
+                        directory = store/'pack'
+                        index = directory/f'pack-{key}.idx'
+                        for source in (packed_file, staged_index):
+                            target = index.with_suffix(source.suffix)
+                            # Share the main store's pair even if it existed before this call.
+                            canonical = objects/'pack'/target.name if store != objects else source
+                            link_pack_file(canonical, target, created)
+                        if index_ids(index) != set(ids):
+                            raise ValueError('Installed pack index differs from the verified pack')
+                        check(ids, store)
+                        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                    if any(path.suffix == '.pack' and os.path.samestat(identity, packed_file.stat())
+                           for path, identity in created):
+                        new_bytes = packed_file.stat().st_blocks * 512
+
+                # Only unlink the inventoried loose inodes in their original stores.
+                for _, _, oid, path in rows:
+                    copies = [store/path.relative_to(objects) for store in stores]
                     try:
-                        os.link(original, destination)
-                    except FileExistsError:
-                        if original.stat().st_ino != destination.stat().st_ino:
-                            with original.open('rb') as a, destination.open('rb') as b:
-                                if hashlib.file_digest(a,'sha256').digest() != hashlib.file_digest(b,'sha256').digest():
-                                    raise ValueError('Conflicting flat-store Git pack')
-                linked_index = store/'pack'/index.name
-                if index_ids(linked_index) != set(ids):
-                    raise ValueError('Flat-store pack index differs')
-                check(ids, store)
-            # Only remove these positively installed object IDs. A repo-wide
-            # prune-packed can also discard loose objects whose only pack is
-            # supplied by an unrelated alternate store.
-            for _,_,oid,path in rows:
-                copies=[store/path.relative_to(objects) for store in stores]
+                        if any((info := p.lstat()).st_nlink != len(stores) or
+                               (info.st_dev, info.st_ino) != inodes[oid] for p in copies):
+                            continue
+                    except FileNotFoundError:
+                        continue
+                    if existing:
+                        # Hold the loose bytes until the pack-only read is still
+                        # valid after pruning, even if another writer repacks.
+                        pinned = work/oid
+                        os.link(path, pinned)
+                        info = pinned.lstat()
+                        if (info.st_dev, info.st_ino) != inodes[oid]:
+                            continue
+                        pinned_copies.extend((pinned, copy) for copy in copies)
+                    for copy in copies:
+                        copy.unlink(missing_ok=True)
+                for store in stores:
+                    if (existing and (store/'pack').stat().st_mtime_ns != pack_times[store]
+                            and not packed_blobs_readable(repository, store, ids, work)):
+                        raise ValueError('Previously verified local packs changed while pruning')
+                    check(ids, store)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                restore_loose_names(pinned_copies)
                 try:
-                    if any((info:=p.lstat()).st_nlink!=len(stores) or
-                           (info.st_dev,info.st_ino)!=inodes[oid] for p in copies):continue
-                except FileNotFoundError:continue
-                for p in copies:p.unlink(missing_ok=True)
-            for store in stores:check(ids,store)
-            return sum(before.get(oid,0) for _,_,oid,path in rows
-                       if not any((store/path.relative_to(objects)).exists() for store in stores))-packed, 'PACKED_VERIFIED'
+                    rollback_pack(repository, stores, inodes, created, work)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    print('Pack rollback deferred:', error, flush=True)
+                raise
+            recovered = sum(before[oid] for _, _, oid, path in rows
+                            if not any((store/path.relative_to(objects)).exists() for store in stores))
+            return recovered - new_bytes, 'ALREADY_PACKED' if existing else 'PACKED_VERIFIED'
 
         position = 0
+        (objects/'pack').mkdir(exist_ok=True)
         try:
-            with tempfile.TemporaryDirectory(prefix='git-pack-', dir=state) as tmp, ThreadPoolExecutor(max_workers=workers) as pool:
+            with tempfile.TemporaryDirectory(prefix='git-pack-', dir=objects/'pack') as tmp, ThreadPoolExecutor(max_workers=workers) as pool:
                 pending = {}
                 while position < len(worklist) or pending:
                     while position < len(worklist) and len(pending) < workers:
@@ -342,7 +507,8 @@ def compact(repository, state, *, min_age=600, minimum_object_bytes=10*1024**2,
                             if status in ('NO_MATERIAL_SAVINGS','LOOSE_INVENTORY_CHANGED'):
                                 rejected.update({row[2]:time.time() for row in rows})
                             entry = dict(kind=kind, objects=len(rows), old_bytes=sum(row[1] for row in rows),
-                                         packed_bytes=packed, pack=key, reclaimed_bytes=saved, status=status, stores=len(stores))
+                                         packed_bytes=packed, pack=None if status == 'ALREADY_PACKED' else key,
+                                         reclaimed_bytes=saved, status=status, stores=len(stores))
                             report['reclaimed_bytes'] += saved
                         except (OSError, ValueError, subprocess.SubprocessError) as error:
                             entry = dict(kind=kind, objects=len(rows), status='BATCH_DEFERRED', reason=str(error)[:350])
