@@ -579,7 +579,8 @@ def local_result_manifest(attempt):
         if path.is_symlink() or path.resolve() != path.absolute():
             raise ValueError('Symlink in local result bundle')
         before = path.stat()
-        path.chmod(before.st_mode & ~0o222)
+        if before.st_mode & 0o222:
+            path.chmod(before.st_mode & ~0o222)
         with path.open('rb') as stream:
             files[name] = dict(sha256=hashlib.file_digest(stream,'sha256').hexdigest(),size=before.st_size)
         after = path.stat()
@@ -1220,11 +1221,7 @@ class Worker:
             limit = max(1, int(report.get('slots') or 0))
             preparation_limit = 1
             if self.profile.get('parallel_hchain_readiness') is True:
-                policy = self.profile.get('slot_policy') or {}
-                cpu = (policy.get('resource_limits') or {}).get('cpu_count', 1)
-                peak = report.get('peak_job_cpu_cores') or self.profile.get('task_cpu_count', 1)
-                spare = max(1, int(cpu - report.get('occupied', 0) * max(1, peak)))
-                preparation_limit = max(1, min(spare, policy.get('initial_slots', 1)))
+                preparation_limit = Resources.preparation_readiness_limit(self.profile, report)
                 limit = max(limit, preparation_limit)
             preparation_pending = sum(Preparation.is_preparation(item) for item,_ in pending.values())
             for item in challenges:
@@ -1274,7 +1271,11 @@ class Worker:
         state = self._reconcile(attempt, assignment)
         if state['state'] == 'ASSIGNED':
             self._launch(attempt); state = read(attempt / 'WORKER_STATE.json')
-        payload = dict(job_id=assignment['job_id'], attempt_id=assignment['attempt_id'], state=state['state'], detail=state['detail'])
+        payload = dict(job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
+                       state=state['state'], detail=state['detail'])
+        if 'request_sha256' in assignment:
+            payload['request_sha256'] = assignment['request_sha256']
+        already_accepted = state_report_failed = False
         # Timestamps are not state transitions. Keep the full state receipt
         # locally, but only report a changed state or detail.
         previous=self.reported.get(attempt) or {}
@@ -1282,10 +1283,12 @@ class Worker:
             try:
                 response=self._post('/v1/state', payload)
                 self.reported[attempt] = state
+                already_accepted = (response or {}).get('disposition')=='STATE_ALREADY_ACCEPTED'
                 if (response or {}).get('disposition')=='STATE_OUTSIDE_CURRENT_RUN':
                     outside[attempt]=time.monotonic()+30
                     return
             except (OSError, ValueError, urllib.error.URLError) as error:
+                state_report_failed = True
                 if getattr(error,'code',None)==409:
                     # A generic conflict is not proof of absent ownership.
                     # Ask the current controller about this exact attempt.
@@ -1306,7 +1309,8 @@ class Worker:
                 started = time.monotonic()
                 owner={key:assignment[key] for key in ('job_id','attempt_id','request_sha256')}
                 response=None
-                if self.profile.get('local_result_manifest') is True and not Preparation.is_preparation(assignment):
+                local = self.profile.get('local_result_manifest') is True and not Preparation.is_preparation(assignment)
+                if local:
                     manifest=local_result_manifest(attempt)
                     transfer=dict(local_files=manifest)
                     size=sum(row['size'] for row in manifest.values())
@@ -1314,11 +1318,20 @@ class Worker:
                     files=result_bundle(attempt)
                     transfer=dict(files=files)
                     size=sum(len(v)*3//4-v.count('=') for v in files.values())
-                    if deadline and not Preparation.is_preparation(assignment):
-                        try:observed=self._post('/v1/attempt',owner)
-                        except (OSError,ValueError,urllib.error.URLError):observed={}
-                        if (observed.get('publication_adopted') is True and observed.get('disposition')=='STATE_ALREADY_ACCEPTED'
-                                and observed.get('completion_sha256')==digest(files)):
+                if (deadline or already_accepted or local and state_report_failed) and not Preparation.is_preparation(assignment):
+                    try:observed=self._post('/v1/attempt',owner) or {}
+                    except (OSError,ValueError,urllib.error.URLError):observed={}
+                    if observed.get('disposition')=='STATE_OUTSIDE_CURRENT_RUN':
+                        outside[attempt]=time.monotonic()+30
+                        return
+                    if (observed.get('ok') is True and observed.get('publication_adopted') is True
+                            and observed.get('disposition')=='STATE_ALREADY_ACCEPTED'):
+                        if local:
+                            from .rpe_q3_coordinator import local_result_digest
+                            completion_sha=local_result_digest(result_bundle_paths(attempt),manifest)
+                        else:
+                            completion_sha=digest(files)
+                        if observed.get('completion_sha256')==completion_sha:
                             response=dict(ok=True,duplicate=True,reconciled=True);size=0
                 if response is None:
                     self._upload_artifacts(attempt,assignment)
@@ -1410,12 +1423,13 @@ class Worker:
                             # The authoritative attempt remains in the spool.
                             # Retry the ordinary receipt/launch reconciliation.
                             continue
-            # A cold-start slot count must not freeze the service pool at two
-            # threads after the measured capacity has grown. Launches are
-            # separate from result IO, so a completed transfer cannot delay an
-            # already owned scientific task.
-            width = max(2, self.slots + 1)
-            for attempt, assignment in list(self.records.items()):
+            # A receipt needs no scientific slot. Retain the already-sized
+            # service pool even when admission closes, rotate after each
+            # submission and do not spend a lane on a backed-off transfer.
+            width = self._native_receipt_limit
+            records = list(self.records.items())
+            start = self._native_receipt_cursor % len(records) if records else 0
+            for offset, (attempt, assignment) in enumerate(records[start:]+records[:start]):
                 if (attempt in launches or attempt in self._native_receipts
                         or attempt in self._native_retired or attempt in self._terminal_resources):
                     continue
@@ -1432,6 +1446,11 @@ class Worker:
                     continue
                 if len(self._native_receipts) >= width:
                     continue
+                now = time.monotonic()
+                if (now < getattr(self,'outside_current_run',{}).get(attempt,0) or
+                        (state['state'] == 'COMPLETED_PENDING_TRANSFER' and
+                         now < getattr(self,'_transfer_backoff',{}).get(attempt,(0,1))[0])):
+                    continue
                 if (state['state'] == 'UNKNOWN' and self.reported.get(attempt) == state
                         and not (attempt/'OUTCOME.json').exists()):
                     continue
@@ -1441,6 +1460,7 @@ class Worker:
                     if process is not None and process.poll() is None:
                         continue
                 self._native_receipts[attempt] = pool.submit(self._service_attempt, attempt, assignment)
+                self._native_receipt_cursor = (start+offset+1) % len(records)
             return self._poll_assignments(acquire)
         for attempt, assignment in list(self.records.items()):
             if attempt not in self._terminal_resources:
@@ -1466,7 +1486,9 @@ class Worker:
         # Keep at least one other receipt/launch moving during a bulk transfer.
         bound = (self.profile.get('slot_policy') or {}).get('max_slots', self.profile.get('slots', self.slots))
         bound = max(self.slots, bound)
-        self._native_collection = ThreadPoolExecutor(max_workers=max(2,bound+1),
+        self._native_receipt_limit = max(2,bound+1)
+        self._native_receipt_cursor = 0
+        self._native_collection = ThreadPoolExecutor(max_workers=self._native_receipt_limit,
                                                      thread_name_prefix='rpe-local-receipt')
         self._native_launch = ThreadPoolExecutor(max_workers=bound, thread_name_prefix='rpe-local-launch')
         self._native_readiness = ThreadPoolExecutor(max_workers=bound, thread_name_prefix='rpe-local-readiness')

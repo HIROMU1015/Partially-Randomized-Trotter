@@ -3693,9 +3693,11 @@ class DistributedExecutor(ConcurrentExecutor):
         target = max(1, free_slots)
         profile = self.distributed.get('local_worker') or {}
         if host == 'local' and profile.get('parallel_hchain_readiness') is True:
-            # A first unmeasured scientific slot is not a limit on metadata
-            # lookahead. Use the allocation's existing startup slot policy.
-            target = max(target, min(self.capacity, (profile.get('slot_policy') or {}).get('initial_slots', 1)))
+            # Match the local worker's resource-aware metadata window,
+            # including while the scientific admission is still cold.
+            from .rpe_q3_resources import preparation_readiness_limit
+            offer = self.hosts.get(host, {}).get('resource_report') or {}
+            target = max(target, preparation_readiness_limit(profile, offer))
         challenges = []
         changed = set()
         for examined, (job_id, record) in enumerate(candidates[start:]+candidates[:start], 1):
@@ -3895,6 +3897,32 @@ class DistributedExecutor(ConcurrentExecutor):
             finally:
                 lock.release()
 
+    def _schedule_local_technical_q3_recovery(self):
+        """One independent scan; ordinary local claims need not await it."""
+        s = self.state
+        with s.cv:
+            if s.closed or s.failure or self._user_stop_requested():
+                return
+            future = getattr(s, 'technical_q3_recovery_future', None)
+            if future is not None and not future.done():
+                return
+            if time.monotonic() < getattr(s, 'technical_q3_scan_after', 0):
+                return
+            s.technical_q3_scan_after = time.monotonic()+5
+            pool = getattr(s, 'technical_q3_recovery_pool', None)
+            if pool is None:
+                pool = s.technical_q3_recovery_pool = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix='rpe-local-q3-recovery')
+            s.technical_q3_recovery_future = pool.submit(self._run_local_technical_q3_recovery)
+
+    def _run_local_technical_q3_recovery(self):
+        try:
+            self._recover_technical_q3()
+        except Exception as error:
+            # A scan-level failure is retryable on a later ordinary poll;
+            # it neither grants a new owner nor blocks unrelated dispatch.
+            self.log(event='Q3_TECHNICAL_RECOVERY_SCAN_FAILED', reason=str(error))
+
     def _prelaunch_recovery_challenges(self, host, slots, fingerprints):
         """Use normal host checks and keep an ended attempt's reservation."""
         from .rpe_q3_coordinator import atomic_json, digest
@@ -3907,6 +3935,9 @@ class DistributedExecutor(ConcurrentExecutor):
             if self._user_stop_requested() or self.state.failure or self.state.closed:
                 break
             job_id, request = row['job_id'], row['request']
+            facts = fingerprints.get(job_id)
+            if facts is None and len(challenges) >= slots:
+                continue
             if not self._host_supports_stage(host, request) or not self._fits_host_walltime(host, request):
                 continue
             job = self.run_dir/'jobs'/row['method']/job_id
@@ -3916,7 +3947,6 @@ class DistributedExecutor(ConcurrentExecutor):
             if (transfer/'OUTCOME.json').exists() or (transfer/'PROCESS_RETURN.json').exists():
                 continue
             prep = self._preparation_request(request)
-            facts = fingerprints.get(job_id)
             try:
                 if prep:
                     assignment = self._pending_preparation_assignment(dict(request=request), host)
@@ -5170,13 +5200,20 @@ class DistributedExecutor(ConcurrentExecutor):
             # UNKNOWN ownership can itself account for every slot. Requeue
             # failures even with zero slots; the ordinary next offer still
             # governs actual launch capacity.
-            # Throttle recovery scans across hosts, not scientific dispatch.
-            with s.cv:
-                scan = time.monotonic() >= getattr(s, 'technical_q3_scan_after', 0)
+            # Same-node independent searches run a single recovery scan
+            # alongside ordinary dispatch. Preserve the remote/legacy
+            # protocol's immediate recovery and the same retry conditions.
+            if host == 'local' and self.distributed.get('local_result_manifest') is True:
+                self._schedule_local_technical_q3_recovery()
+            else:
+                with s.cv:
+                    scan = time.monotonic() >= getattr(s, 'technical_q3_scan_after', 0)
+                    if scan:
+                        s.technical_q3_scan_after = time.monotonic()+5
                 if scan:
-                    s.technical_q3_scan_after = time.monotonic()+5
-            if scan:
-                self._recover_technical_q3()
+                    self._recover_technical_q3()
+        mark("technical_q3_recovery")
+        if may_probe:
             if new_slots:
                 pending_challenges.extend(self._prelaunch_recovery_challenges(host, new_slots, fingerprints))
         mark("prelaunch_recovery")
@@ -6216,6 +6253,10 @@ class DistributedExecutor(ConcurrentExecutor):
                          owner_preserved=True,automatic_retry=False)
             self.state.cv.notify_all()
         super().finish()
+        pool = getattr(self.state, 'technical_q3_recovery_pool', None)
+        if pool is not None:
+            # The closed state prevents new scans and further requeues.
+            pool.shutdown(wait=True, cancel_futures=True)
         self._close_live_readiness()
         if self.pbs_manager:
             # A closed controller grants no further jobs. Retain the shared

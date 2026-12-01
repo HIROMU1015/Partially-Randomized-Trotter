@@ -678,6 +678,58 @@ def test_independent_hchain_readiness_can_fill_startup_window():
     assert len(worker._native_probes) == 1
 
 
+def test_independent_readiness_expands_beyond_startup_with_cpu_and_memory_headroom():
+    from trottertracks.rpe_q3_worker import Worker
+    from trottertracks.rpe_q3_resources import preparation_readiness_limit
+    from concurrent.futures import Future
+    worker = object.__new__(Worker)
+    worker.profile = {'parallel_hchain_readiness': True, 'task_cpu_count': 1,
+                      'slot_policy': {'initial_slots': 12, 'max_slots': 96,
+                                      'resource_limits': {'cpu_count': 96}}}
+    worker.eligibility_challenges = [dict(job_id=str(i), request={'route':{'kind':'preparation'}})
+                                     for i in range(100)]
+    worker._native_readiness = SimpleNamespace(submit=lambda *args: Future())
+    gib = 1024**3
+    offer = dict(slots=1, occupied=16, peak_job_cpu_cores=2,
+                 resources=dict(allowed_cpu_count=96,machine_mem_available_bytes=256*gib))
+    for headroom,occupied,expected in ((256,16,64),(8,16,4),(256,48,1)):
+        worker._native_probes, worker._native_proofs = {}, {}
+        offer['resources']['machine_mem_available_bytes']=headroom*gib
+        offer['occupied']=occupied
+        assert preparation_readiness_limit(worker.profile,offer)==expected
+        worker._poll_readiness(offer,True)
+        assert len(worker._native_probes)==expected
+    worker._native_probes, worker._native_proofs = {}, {}
+    offer['occupied']=0
+    offer['resources'].update(allowed_cpu_count=24,remaining_group_memory_bytes=16*gib)
+    worker._poll_readiness(offer,True)
+    assert len(worker._native_probes)==8
+    offer['resources'] = {'allowed_cpu_count':96}
+    assert preparation_readiness_limit(worker.profile,offer)==12
+    offer['resources'].update(machine_mem_available_bytes=256*gib, allocation_bounds_complete=False)
+    assert preparation_readiness_limit(worker.profile,offer)==12
+
+
+def test_controller_local_preparation_challenges_use_same_resource_window():
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    ex = object.__new__(DistributedExecutor)
+    ex.distributed = {'local_worker': {'parallel_hchain_readiness': True,
+        'task_cpu_count': 1, 'slot_policy': {'initial_slots': 12, 'max_slots': 96,
+                                            'resource_limits': {'cpu_count': 96}}}}
+    offer = dict(occupied=16, peak_job_cpu_cores=2,
+                 resources=dict(allowed_cpu_count=96,machine_mem_available_bytes=64*1024**3))
+    ex.hosts = {'local': {'resource_report': offer}}
+    ex.preparation_pending = {str(i): {'request': {'id': str(i)}} for i in range(100)}
+    ex.preparation_probe_offsets = {}
+    ex.store = SimpleNamespace(preparation_states=lambda pending: {})
+    ex._preparation_probe_targets = lambda: {'local'}
+    ex._host_supports_stage = lambda *args: True
+    ex._pending_preparation_assignment = lambda record, host: record['request']
+    assert len(ex._pending_preparation_challenges('local',1))==32
+    offer['resources']['machine_mem_available_bytes']=8*1024**3
+    assert len(ex._pending_preparation_challenges('local',1))==4
+
+
 def test_terminal_pbs_preparation_reuse_requires_actual_session_end(tmp_path):
     import hashlib
     from rpe_hchain_preparation_reuse import ended_pbs_preparation_part

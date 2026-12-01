@@ -99,6 +99,99 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(len(receipts),1)
             self.assertEqual(worker._native_launch._max_workers,8)
 
+    def test_native_receipts_continue_at_zero_slots_and_skip_backoff(self):
+        from concurrent.futures import Future
+        with tempfile.TemporaryDirectory() as directory:
+            profile,assignment=fixture(directory)
+            profile.update(slot_policy=dict(mode='auto',initial_slots=1,max_slots=8))
+            worker=W.Worker(profile,'http://127.0.0.1:1')
+            worker._open_native_lanes()
+            self.addCleanup(worker.close)
+            worker.slots=0
+            attempts=[]
+            for i in range(5):
+                attempt=worker.work/f'job{i}'/'attempt';attempt.mkdir(parents=True)
+                W.save_state(attempt,'COMPLETED_PENDING_TRANSFER')
+                worker.records[attempt]=assignment
+                attempts.append(attempt)
+            worker._transfer_backoff={a:(time.monotonic()+120,2) for a in attempts[:2]}
+            with patch.object(worker._native_collection,'submit',side_effect=lambda *args: Future()), \
+                 patch.object(worker,'_poll_assignments',return_value=0):
+                worker.tick()
+            self.assertEqual(list(worker._native_receipts),attempts[2:])
+
+    def test_native_receipts_rotate_when_all_service_lanes_are_busy(self):
+        from concurrent.futures import Future
+        with tempfile.TemporaryDirectory() as directory:
+            profile,assignment=fixture(directory)
+            worker=W.Worker(profile,'http://127.0.0.1:1')
+            worker._open_native_lanes()
+            self.addCleanup(worker.close)
+            attempts=[]
+            for i in range(5):
+                attempt=worker.work/f'job{i}'/'attempt';attempt.mkdir(parents=True)
+                W.save_state(attempt,'COMPLETED_PENDING_TRANSFER')
+                worker.records[attempt]=assignment
+                attempts.append(attempt)
+            with patch.object(worker._native_collection,'submit',side_effect=lambda *args: Future()), \
+                 patch.object(worker,'_poll_assignments',return_value=0):
+                worker.tick()
+                self.assertEqual(list(worker._native_receipts),attempts[:2])
+                for future in worker._native_receipts.values():future.set_result(None)
+                worker.tick()
+                self.assertEqual(list(worker._native_receipts),attempts[2:4])
+
+    def test_local_result_receipt_requires_exact_adopted_completion(self):
+        for case in ('accepted_on_restart','lost_ack','state_timeout','wrong_digest','unadopted','foreign','not_ok'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                profile,assignment=fixture(directory)
+                profile['local_result_manifest']=True
+                worker=W.Worker(profile,'http://127.0.0.1:1')
+                try:
+                    attempt=worker.work/assignment['job_id']/assignment['attempt_id']
+                    attempt.mkdir(parents=True)
+                    W.atomic(attempt/'ASSIGNMENT.json',assignment)
+                    W.atomic(attempt/'OUTCOME.json',{'artificial':True})
+                    W.atomic(attempt/'PROCESS_RETURN.json',{'returncode':0})
+                    W.save_state(attempt,'COMPLETED_PENDING_TRANSFER')
+                    state=W.read(attempt/'WORKER_STATE.json')
+                    expected=W.digest(W.result_bundle(attempt))
+                    observed=dict(ok=True,disposition='STATE_ALREADY_ACCEPTED',
+                                  completion_sha256=expected,publication_adopted=True)
+                    if case=='wrong_digest':observed['completion_sha256']='wrong'
+                    if case=='unadopted':observed.pop('publication_adopted')
+                    if case=='foreign':observed['disposition']='STATE_OUTSIDE_CURRENT_RUN'
+                    if case=='not_ok':observed['ok']=False
+                    if case=='lost_ack':
+                        worker._transfer_backoff={attempt:(time.monotonic()-1,2)}
+                    def post(endpoint,payload):
+                        if endpoint=='/v1/state':
+                            self.assertEqual(payload['request_sha256'],assignment['request_sha256'])
+                            if case=='state_timeout':raise OSError('Synthetic state reply timeout')
+                            return dict(ok=True,disposition='STATE_ALREADY_ACCEPTED' if case!='lost_ack' else None)
+                        if endpoint=='/v1/attempt':
+                            self.assertEqual(payload['request_sha256'],assignment['request_sha256'])
+                            return observed
+                        if endpoint=='/v1/complete':
+                            self.assertIn('local_files',payload)
+                            if case=='wrong_digest':raise ValueError('Different completion')
+                            return dict(ok=True,duplicate=True)
+                        if endpoint=='/v1/transfer-metric':return dict(ok=True)
+                        raise AssertionError(endpoint)
+                    with patch.object(worker,'_reconcile',return_value=state), \
+                         patch.object(worker,'_upload_artifacts') as upload, \
+                         patch.object(worker,'_post',side_effect=post) as rpc:
+                        worker._service_attempt(attempt,assignment)
+                    endpoints=[call.args[0] for call in rpc.call_args_list]
+                    self.assertIn('/v1/attempt',endpoints)
+                    no_transfer=case in ('accepted_on_restart','lost_ack','state_timeout','foreign')
+                    self.assertEqual('/v1/complete' not in endpoints,no_transfer)
+                    self.assertEqual(not upload.called,no_transfer)
+                    self.assertEqual(W.read(attempt/'WORKER_STATE.json')['state'],
+                                     'COMPLETED_PENDING_TRANSFER' if case in ('wrong_digest','foreign') else 'TRANSFERRED')
+                    if case=='foreign':self.assertIn(attempt,worker.outside_current_run)
+                finally:worker.close()
+
     def test_native_readiness_publishes_fast_result_without_waiting_and_reuses_exact_proof(self):
         from concurrent.futures import Future
         from types import SimpleNamespace

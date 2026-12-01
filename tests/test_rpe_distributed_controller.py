@@ -84,6 +84,85 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(ex.rpc('/v1/complete',payload),dict(ok=True,duplicate=False))
         self.assertEqual(ex.for_method('PR_PAULI').answer(self.proposal('recoverable'))['status'],O.PASS)
 
+    def test_local_technical_recovery_does_not_hold_up_independent_claim(self):
+        ex=self.executor(capacity=2,local_result_manifest=True)
+        first=self.enqueue(ex,'recoverable-local')
+        sibling=self.enqueue(ex,'independent-local')
+        def poll(slots):
+            return ex.rpc('/v1/poll',dict(host_id='local',slots=slots,source_sha=self.source))
+        original,=poll(1)['assignments']
+        self.assertEqual(original['job_id'],first.job.name)
+        ex.state.technical_q3_recovery_future.result(timeout=5)
+        proof=dict({k:original[k] for k in ('job_id','attempt_id','request_sha256')},
+                   reason='TECHNICAL_MEMORY_ERROR',session_ended=True,operator_stop=False,
+                   scientific_execution_started=True)
+        ex.rpc('/v1/state',dict(host_id='local',job_id=original['job_id'],attempt_id=original['attempt_id'],
+            state='UNKNOWN',detail=dict(technical_q3_exit=proof,resource_released=True,automatic_retry=False)))
+        with ex.store._connection(write=True) as db:
+            db.execute('UPDATE jobs SET updated_epoch=? WHERE job_id=?',(time.time()-100,original['job_id']))
+        started,release=threading.Event(),threading.Event()
+        real=ex._recover_technical_q3
+        def recover():
+            started.set()
+            if not release.wait(10):raise AssertionError('Synthetic scan not released')
+            real()
+        ex.state.technical_q3_scan_after=0
+        with patch.object(ex,'_recover_technical_q3',side_effect=recover) as scan, ThreadPoolExecutor(1) as pool:
+            try:
+                claim=pool.submit(poll,1)
+                self.assertTrue(started.wait(5))
+                other,=claim.result(timeout=5)['assignments']
+                self.assertEqual(other['job_id'],sibling.job.name)
+                self.assertFalse(ex.state.technical_q3_recovery_future.done())
+                ex.state.technical_q3_scan_after=0
+                poll(0)
+                self.assertEqual(scan.call_count,1)
+            finally:
+                release.set()
+            ex.state.technical_q3_recovery_future.result(timeout=5)
+        self.assertEqual(ex.store.row(first.job.name)['state'],'QUEUED')
+        ex.rpc('/v1/complete',dict(self.completion(other),host_id='local'))
+        retry,=poll(1)['assignments']
+        self.assertEqual(retry['job_id'],original['job_id'])
+        self.assertNotEqual(retry['attempt_id'],original['attempt_id'])
+        self.assertEqual(ex.store.technical_retry_charges('PR_PAULI'),1)
+        ex.rpc('/v1/complete',dict(self.completion(retry),host_id='local'))
+
+    def test_local_background_recovery_respects_stop_before_requeue(self):
+        ex=self.executor(capacity=1,local_result_manifest=True)
+        task=self.enqueue(ex,'recovery-then-stop')
+        def poll(slots):
+            return ex.rpc('/v1/poll',dict(host_id='local',slots=slots,source_sha=self.source))
+        original,=poll(1)['assignments']
+        ex.state.technical_q3_recovery_future.result(timeout=5)
+        proof=dict({k:original[k] for k in ('job_id','attempt_id','request_sha256')},
+                   reason='TECHNICAL_MEMORY_ERROR',session_ended=True,operator_stop=False,
+                   scientific_execution_started=True)
+        ex.rpc('/v1/state',dict(host_id='local',job_id=original['job_id'],attempt_id=original['attempt_id'],
+            state='UNKNOWN',detail=dict(technical_q3_exit=proof,resource_released=True,automatic_retry=False)))
+        with ex.store._connection(write=True) as db:
+            db.execute('UPDATE jobs SET updated_epoch=? WHERE job_id=?',(time.time()-100,original['job_id']))
+        started,release=threading.Event(),threading.Event()
+        candidates=ex.store.technical_q3_candidates
+        def scan():
+            rows=candidates()
+            started.set()
+            if not release.wait(10):raise AssertionError('Synthetic scan not released')
+            return rows
+        ex.state.technical_q3_scan_after=0
+        with patch.object(ex.store,'technical_q3_candidates',side_effect=scan):
+            try:
+                poll(0)
+                self.assertTrue(started.wait(5))
+                (self.run/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'USER_REQUESTED_STOP'}))
+                self.assertTrue(ex._user_stop_requested())
+            finally:
+                release.set()
+            ex.state.technical_q3_recovery_future.result(timeout=5)
+        self.assertEqual(ex.store.row(task.job.name)['state'],'UNKNOWN')
+        self.assertEqual(ex.store.row(task.job.name)['attempt_id'],original['attempt_id'])
+        self.assertEqual(ex.store.technical_retry_charges('PR_PAULI'),0)
+
     def test_unknown_without_exit_proof_can_requeue_when_all_slots_are_occupied(self):
         ex=self.executor(capacity=1)
         task=self.enqueue(ex,'uncertain-exit')

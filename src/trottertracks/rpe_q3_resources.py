@@ -76,6 +76,32 @@ def controller_metadata_workers(*, concurrent_producers=1, snapshot=None, lane_b
     return min(cpus,max(1,min(headroom)//(2*concurrent_producers*lane_bytes)))
 
 
+def preparation_readiness_limit(profile, report):
+    """Metadata lookahead may grow beyond cold scientific admission.
+
+    This does not reserve scientific slots. Bound active checks by the actual
+    allocation, free memory and the existing worker pool; retain one lookahead
+    at saturation, or the startup window if no resource sample is available.
+    """
+    policy = profile.get('slot_policy') or {}
+    initial = policy.get('initial_slots', 1)
+    bound = policy.get('max_slots', initial)
+    resources = report.get('resources') or {}
+    cpu = (policy.get('resource_limits') or {}).get('cpu_count', 1)
+    if resources.get('allowed_cpu_count'):
+        cpu = min(cpu, resources['allowed_cpu_count'])
+    peak = report.get('peak_job_cpu_cores') or profile.get('task_cpu_count', 1)
+    spare = max(1, int(cpu - report.get('occupied', 0) * max(1, peak)))
+    if not resources:
+        return max(1, min(spare, initial, bound))
+    metadata = controller_metadata_workers(snapshot=resources)
+    headroom_known = any(type(resources.get(key)) is int and resources[key] >= 0
+                         for key in ('machine_mem_available_bytes', 'remaining_group_memory_bytes'))
+    if not headroom_known or resources.get('allocation_bounds_complete') is False:
+        metadata = min(metadata, initial)
+    return max(1, min(bound, spare, metadata))
+
+
 def resource_snapshot(profile, *, proc_root='/proc', cgroup_root='/sys/fs/cgroup', affinity=None, environ=None):
     """Observe process/allocation bounds; do not equate idle host CPUs to a grant."""
     proc, groups = Path(proc_root), Path(cgroup_root)

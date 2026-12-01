@@ -1294,3 +1294,11 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 - 同一ノードの独立controller/workerでは、既存のhash照合付きローカルQ3結果manifest転送を既定で使用する（明示無効化設定は保持する）。原本・所有・終了照合、準備CASの検証は従来どおり。通常状態通知のまとめ書きはSQLite上の既存attempt・状態遷移照合を維持しながら、探索全体のキューlockから分離する。長い書込み待ちは `WORKER_STATE_BATCH_WRITE_TIMING` で観測する。UNKNOWN照合は従来のlockを使う。
 - compile/auditのX/Y軸並列は既存機能を利用し、必要な分子・工程だけに `pbs_preparation_resources` の2 CPU設定を選べる。1 CPUの計測値を2 CPUの実測と見なさず、選択したCPU数の新classで資源観測を行う。H8等の将来の新規RUNでは既存 `packages_per_node` でノード間の残作業の偏りを軽減できるが、固定済みのpackageや科学予算を稼働中に再分割しない。
 - 旧keeperへの短時間の制御ジョブは `qsub -f` を用い、ログインノードにqsubのバックグラウンド処理を残さない。これらの変更は通常の停止・照合・固定release切替で反映する。実機の速度・CPU改善率は配備後の実測が必要であり、人工回帰試験から推定しない。
+
+### 独立探索の完了receiptと準備readinessの改善（2026-12-01）
+
+- 同一ノードのQ3ローカルmanifest転送でも、既存の `/v1/attempt` の完全一致した所有、受理済みかつ採用済みの結果digestを利用する。受理通知の消失時または再接続時の受理済み状態通知では、immutableな原本から従来のBase64完了digestをstream計算し、一致したときに限り再転送せず `TRANSFERRED` とする。未採用・不一致なら通常の完了処理、別RUNの所有なら従来の保留とする。
+- native workerの回収laneは科学slotの増減から分離し、既存の最大slot policyで確保したpoolを使用する。回収順は巡回し、再送backoff中のattemptにはlaneを割り当てない。科学的なlaunchのCPU/RAM入場判定は変更しない。
+- H-chainの `parallel_hchain_readiness` では、workerとcontrollerの準備確認windowを同じ資源算定で選ぶ。startup slot数を上限にせず、実CPU余力・空きRAM・既存pool上限に従う。資源サンプルがない場合は旧startup window、繁忙時は一件の先読みを維持する。準備計算自体の実行許可・予約・固定入力の照合とは区別する。
+- 同一ノードのローカルmanifest独立探索では、5秒間隔の技術的Q3再試行照合を重複なしの別laneで実施する。既存の試行所有・終了証拠・予算・STOP・転送lockをそのまま用い、新たな割当は通常pollでのみ行う。旧遠隔経路の照合順は保持する。poll timingは技術再試行照合とprelaunch readiness復帰を別項目に記録する。
+- 2 CPUのcompile/auditは上述の既存の運用設定で選択する。信号、Q3、科学SOURCE、固定packageには変更を加えない。これらの技術変更にはログインノードの常駐処理は不要。速度改善は通常のRUN切替後に計算ノード上の実測で判断する。
