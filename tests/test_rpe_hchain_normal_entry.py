@@ -1025,6 +1025,14 @@ def test_imported_summary_uses_existing_inline_input_and_counts_attempt_once(tmp
     assert rows[cid]['ready'] and routes['PR_DF'][0]['configurations']==route['configurations']
     again,charges,rejected=legacy.recovered_summary_records(settings,plan,dict(history,records=records),rows,routes,expected)
     assert again==[] and charges=={} and rejected==0
+    # A verified execution is still charged to its case when its bundle
+    # cannot be reused. Parent planning and child execution need the same charge.
+    central.write(job/'IMPORTED.json',{'part':'package','token':'token','technical_retry_charges':2})
+    mismatched = dict(route,configurations={cid:{'different':{'sha256':'changed'}}},
+                      configuration_ids=[cid])
+    for by_case, key in [(True, cid), (False, 'PR_DF')]:
+        result = legacy.recovered_summary_records(settings,plan,history,rows,{'PR_DF':[mismatched]},expected,by_case=by_case)
+        assert result == ([], {key:3}, 1)
     # An imported result with a mismatching evaluated identity is not trusted.
     bad=dict(identity,configuration_id='different')
     central.write(job/'OUTCOME.json',dict(request_id='job',route=route['kind'],identity=bad,status=optimizer.PASS,MSE_lower=1,MSE_upper=1))
@@ -1845,3 +1853,31 @@ def test_successor_rebuilds_accepted_inconclusive_peaks_from_legacy_slot_cache(t
     # Changed execution runtime does not inherit the receipt even on the same node.
     other=tmp_path/'different'
     assert seed_prior_worker_resources(other,settings,{'local_worker':dict(current,work_dir=str(other/'worker'),dp_workers=4)},[prior])==0
+
+
+@pytest.mark.parametrize('summary', [False, True])
+def test_partition_legacy_budget_counts_charges_including_prelaunch_and_retries(tmp_path, monkeypatch, summary):
+    from rpe_hchain_legacy import selected_history, remaining
+    from test_rpe_pbs_file_assignment import prepared
+    from trottertracks.rpe_pbs_offline import prepare_plan, restrict_round
+    run, _, _ = prepared(tmp_path,monkeypatch)
+    spec = central.load(run/'ROUND.requested.json')
+    spec['hchain']['legacy'] = {'reuse_accepted_summary':summary}
+    history = dict(records=[dict(configuration_id='case-1',technical_retry_charges=2),
+                            dict(configuration_id='case-2')],
+                   holds=[dict(configuration_id='case-3',technical_attempt_charge=0)],
+                   spent={'PR_DF':4})
+    monkeypatch.setattr(hchain.legacy_io,'checked',lambda *args: (tmp_path,history))
+    if summary:
+        monkeypatch.setattr(hchain, 'preflight_context', lambda *args, **kwargs:
+            {'legacy': {'q3_charges_by_case': {'case-1': 3, 'case-2': 1, 'case-3': 0}}})
+    fixed = prepare_plan(run,spec['hchain']['pbs_offline_search'],round_spec=spec)
+    unused = 0
+    for part in fixed['parts']:
+        child = restrict_round(fixed,[part])
+        candidates = {cid:{'method':'PR_DF'} for cid in child['hchain']['case_ids']}
+        prior = selected_history(history, candidates)
+        charge = {'case-1':3,'case-2':1,'case-3':0,'case-4':0}[part['case_ids'][0]]
+        assert prior['spent'].get('PR_DF',0) == charge
+        unused += remaining(child['max_new_q3_per_method'], prior)['PR_DF']
+    assert unused == spec['max_new_q3_per_method']['PR_DF'] - history['spent']['PR_DF']

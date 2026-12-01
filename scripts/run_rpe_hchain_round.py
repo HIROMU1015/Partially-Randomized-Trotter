@@ -75,9 +75,13 @@ def preflight_context(problem, spec, *, run=None):
         legacy_io.install(plan, legacy, rows, routes, expected)
         if legacy_io.summary_continuation(spec['hchain']):
             legacy=legacy[0],legacy_io.recovered_summary_holds(spec['hchain'],legacy[1],rows)
-            records,charges,rejected=legacy_io.recovered_summary_records(spec['hchain'],plan,legacy[1],rows,routes,expected)
-            history=legacy[1];spent=dict(Counter(history['spent'])+Counter(charges))
-            legacy=legacy[0],dict(history,records=[*history['records'],*records],spent=spent,
+            history = legacy[1]
+            case_charges = legacy_io.charges_by_case(history['records'], history['holds'])
+            records, imported_charges, rejected = legacy_io.recovered_summary_records(
+                spec['hchain'], plan, history, rows, routes, expected, by_case=True)
+            case_charges.update(imported_charges)
+            spent = dict(Counter(history['spent']) + legacy_io.charges_by_method(imported_charges, rows))
+            legacy=legacy[0],dict(history,records=[*history['records'],*records],spent=spent, q3_charges_by_case=dict(case_charges),
                                   recovered_summary_imports=len(records),rejected_summary_imports=rejected)
     return dict(candidates=list(rows.values()), expected=expected, routes=routes, legacy=legacy[1] if legacy else None)
 
@@ -845,10 +849,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     if legacy is not None:
         if "case_ids" in settings:
             directory, history = legacy
-            records = [r for r in history["records"] if r["configuration_id"] in selected]
-            holds = [r for r in history["holds"] if r["configuration_id"] in selected]
-            spent = dict(Counter(rows[r["configuration_id"]]["method"] for r in (*records, *holds)))
-            legacy = directory, dict(history, records=records, holds=holds, spent=spent)
+            legacy = directory, legacy_io.selected_history(history, rows)
         legacy_io.restore_receipts(run, legacy, plan=seed_plan if "case_ids" in settings else None,
                                    available_only=legacy_io.summary_continuation(settings))
         legacy_io.install(plan, legacy, rows, routes, expected)

@@ -467,6 +467,57 @@ def exact_hchain_preparation_weights(plan, parts, settings, budgets, run, provid
     return stages
 
 
+def bind_file_assignment_parent(run, spec, pbs):
+    """Anchor child coverage checks to the named predecessor, even with empty input lists."""
+    from .rpe_q3_worker import safe_id
+    handoff = pbs.get('managed_run_handoff') or {}
+    continuation = spec.get('continuation') or {}
+    parent_id = continuation.get('parent_run_id') or handoff.get('parent_run_id')
+    if not parent_id:
+        return
+    parent = Path(continuation.get('parent_directory') or run.parent/safe_id(parent_id)).resolve()
+    if parent == run.resolve() or parent.name != parent_id:
+        raise ValueError('PBS continuation parent identity differs')
+    launch = read(parent/'LAUNCH.json')
+    if launch.get('mode') != 'PBS_FILE_ASSIGNMENT':
+        return
+    old_plan = read(parent/'PBS_PARTITION_PLAN.json')
+    previous = old_plan['round'].get('hchain') or {}
+    settings = spec['hchain']
+    if not previous.get('plan') or previous['plan']['sha256'] != settings['plan']['sha256']:
+        return  # Only the physical reservation is reusable across scientific plans.
+    inventory = read(parent/'PBS_FILE_ASSIGNMENT_RECOVERY.json')
+    root = Path(read(parent/'distributed/pbs/SETTINGS.json')['remote_root'])
+    if inventory['status'] != 'PASS' or inventory['namespace'] != root.name or not root.is_absolute():
+        raise ValueError('Missing settled PBS continuation parent')
+    packages = {unit['id'] for unit in old_plan['packages']}
+    if 'sessions' in inventory:
+        sessions = inventory['sessions'].values()
+        selected = set(launch['sessions'].values()) if 'sessions' in launch else {launch['token']}
+        if set(inventory['packages']) != packages or inventory['plan_sha256'] != digest(old_plan):
+            raise ValueError('PBS continuation parent inventory differs from its plan')
+    else:
+        sessions, selected = [inventory], {launch['token']}
+        if packages != {inventory['package']}:
+            raise ValueError('PBS continuation parent package differs')
+    if {row['session'] for row in sessions} != selected:
+        raise ValueError('PBS continuation parent sessions differ')
+    started = {str(root/'allocations'/safe_id(row['session'])): row['session_start']['job_id']
+               for row in sessions if row.get('session_start')}
+    explicit = settings.get('pbs_continuation_parent')
+    if explicit is not None:
+        if (explicit['session_directory'] not in started or started[explicit['session_directory']] != explicit['pbs_job']
+                or explicit['package'] not in packages):
+            raise ValueError('Explicit PBS continuation parent differs from the named RUN')
+    elif started:
+        session = min(started)
+        settings['pbs_continuation_parent'] = dict(session_directory=session, pbs_job=started[session],
+                                                   package=min(packages))
+    elif (any(not r.get('unstarted') for r in inventory.get('packages', {}).values()) or
+          any(previous.get(key) for key in ('pbs_continuation_parent', 'pbs_q3_predecessors', 'pbs_preparation_predecessors'))):
+        raise ValueError('PBS continuation parent has history but no started session')
+
+
 def prepare_plan(run, settings, *, round_spec=None):
     scope, problem = (read(run/name) for name in ('APPLIED_SCOPE.json', 'PROBLEM.json'))
     round_spec = deepcopy(round_spec if round_spec is not None else read(run/'ROUND.json'))
@@ -506,6 +557,8 @@ def prepare_plan(run, settings, *, round_spec=None):
         if not parts or len(parts) < 2 and not pbs_only:
             return None  # No disjoint split; use the ordinary shared queue.
         pbs = distributed.get('pbs') or {}
+        if hchain:
+            bind_file_assignment_parent(run, round_spec, pbs)
         if hchain and not pbs.get('workers'):
             raise ValueError('Independent H-chain search requires PBS worker profiles')
         pbs_cpu = (pbs.get('resources') or {}).get('ncpus',0)*len(pbs.get('workers',[]))
@@ -548,16 +601,15 @@ def prepare_plan(run, settings, *, round_spec=None):
         charges = {}
         if hchain and 'legacy' in round_spec['hchain']:
             from .rpe_hchain_scope import fixed_plan
-            from rpe_hchain_legacy import checked, summary_continuation
+            from rpe_hchain_legacy import charges_by_case, checked, summary_continuation
             _, physical = fixed_plan(round_spec['hchain'])
             _, history = checked(round_spec['hchain'], physical)
             if summary_continuation(round_spec['hchain']) and any(type(cap) is int for cap in budgets.values()):
                 from run_rpe_hchain_round import preflight_context
-                history=preflight_context(problem,round_spec,run=run)['legacy']
-            by_id=Counter()
-            for row in (*history['records'],*history['holds']):
-                by_id[row['configuration_id']]+=row.get('technical_attempt_charge',1)+row.get('technical_retry_charges',0)
-            charges = {p['id']:sum(by_id[cid] for cid in p['case_ids']) for p in parts}
+                by_id = preflight_context(problem,round_spec,run=run)['legacy']['q3_charges_by_case']
+            else:
+                by_id = charges_by_case(history['records'], history['holds'])
+            charges = {p['id']:sum(by_id.get(cid, 0) for cid in p['case_ids']) for p in parts}
         if hchain and round_spec['hchain'].get('pbs_q3_predecessors'):
             # Finite budgets need the ended package's compact charge inventory
             # before assigning disjoint block quotas. The child verifies it
@@ -2158,6 +2210,24 @@ def merge_partition_maps(plan, central, remote):
     return document
 
 
+def partition_method_stop(reasons):
+    """Report the least complete outcome across the same method's partitions."""
+    from .rpe_scaled_shots import GRID_COMPLETE_STOPS
+    reasons = set(reasons)
+    if len(reasons) == 1:
+        return reasons.pop()
+    unresolved = reasons - GRID_COMPLETE_STOPS - {'Q3_BUDGET_EXHAUSTED', 'STEP_LIMIT'}
+    if unresolved:
+        return unresolved.pop() if len(unresolved) == 1 and None not in unresolved else 'MIXED_PARTITION_STOPS'
+    if 'STEP_LIMIT' in reasons:
+        return 'STEP_LIMIT'
+    if 'Q3_BUDGET_EXHAUSTED' in reasons:
+        return 'Q3_BUDGET_EXHAUSTED'
+    prefix = 'EXPLORATORY' if any(reason.startswith('EXPLORATORY') for reason in reasons) else 'SCALED_SHOT'
+    suffix = '_WITH_INCONCLUSIVE' if any(reason.endswith('_WITH_INCONCLUSIVE') for reason in reasons) else ''
+    return prefix + '_GRID_COMPLETE' + suffix
+
+
 def merge_partition_reports(plan, central, remote, coverage, scope_map=None):
     """Aggregate reported feasible minima; do not infer a global proof."""
     from .rpe_kappa_schedule import _frac
@@ -2191,16 +2261,24 @@ def merge_partition_reports(plan, central, remote, coverage, scope_map=None):
         combined['by_configuration']=list(rows.values())
         combined['new_calls']=sum(item.get('new_calls',0) for item in items)
         if any('hchain_search_stop' in item for item in items):
-            combined['partition_hchain_search_stops'] = [item.get('hchain_search_stop') for item in items]
+            stops = [item.get('hchain_search_stop') for item in items]
+            combined['partition_hchain_search_stops'] = stops
+            if None in stops:
+                combined.pop('hchain_search_stop', None)
+            else:
+                combined['hchain_search_stop'] = partition_method_stop(stops)
         combined['partition_stop_reasons']=[item.get('stop_reason') for item in items]
         if 'budget' in combined:
             combined['budget']=dict(combined['budget'],max_new_q3=plan['round']['max_new_q3_per_method'][method],
                 spent_before=sum((item.get('budget') or {}).get('spent_before',0) for item in items),
                 new_calls=combined['new_calls'])
         combined['best']=best([item.get('best') for item in items])
-        pending=any(not coverage.get(p['id'],{}).get('termination') for p in parts)
-        if pending:
-            combined['stop_reason']='PBS_BLOCKS_PENDING'
+        pending = any(not coverage.get(p['id'], {}).get('termination')
+                      or method not in remote.get(p['id'], {}).get('methods', {}) for p in parts)
+        if any(p.get('owner') == 'central' and p['method'] == method for p in plan['parts']):
+            pending |= method not in (central or {}).get('methods', {})
+        combined['stop_reason'] = ('PBS_BLOCKS_PENDING' if pending else
+                                   partition_method_stop(combined['partition_stop_reasons']))
         scaled=[item['scaled_shots'] for item in items if item.get('scaled_shots')]
         if scaled:
             merged=deepcopy(scaled[0])

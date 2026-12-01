@@ -1,5 +1,6 @@
 """Reuse reconciled H-chain predecessor inputs and Q3 in the common controller."""
 import hashlib
+from collections import Counter
 from functools import lru_cache
 import json
 import os
@@ -177,8 +178,8 @@ def checked(settings, plan, *, verify_files=False, metadata_only=False, receipt_
         candidate_ids = {case["id"] for case in plan["cases"]}
         charges = (*history["records"], *history["holds"])
         identities = {(row["configuration_id"], tuple(row["N_X"]), tuple(row["N_Y"])) for row in charges}
-        if (len(identities) != len(charges) or len(charges) != sum(history["spent"].values())
-                or any(row[0] not in candidate_ids for row in identities)):
+        if (len(identities) != len(charges) or any(row[0] not in candidate_ids for row in identities)
+                or sum(q3_charge(row) for row in charges) != sum(history["spent"].values())):
             raise ValueError("Legacy H-chain Q3 charge inventory is inconsistent")
         from trottertracks.rpe_q3_recovery import legacy_retryable
         # These holds belong to the already reconciled, hash-pinned history
@@ -308,13 +309,41 @@ def install(plan, legacy, rows, routes, expected):
         routes[method].append(route)
 
 
+def q3_charge(row):
+    attempt = row.get('technical_attempt_charge', 1)
+    retries = row.get('technical_retry_charges', 0)
+    if type(attempt) is not int or attempt not in (0, 1) or type(retries) is not int or retries < 0:
+        raise ValueError('Invalid historical retry charge')
+    return attempt + retries
+
+
+def charges_by_case(records, holds):
+    charges = Counter()
+    for row in (*records, *holds):
+        charges[row['configuration_id']] += q3_charge(row)
+    return charges
+
+
+def charges_by_method(case_charges, candidates):
+    spent = Counter()
+    for cid, charge in case_charges.items():
+        spent[candidates[cid]['method']] += charge
+    return spent
+
+
+def selected_history(history, candidates):
+    records = [r for r in history['records'] if r['configuration_id'] in candidates]
+    holds = [r for r in history['holds'] if r['configuration_id'] in candidates]
+    spent = charges_by_method(charges_by_case(records, holds), candidates)
+    return dict(history, records=records, holds=holds, spent=dict(spent))
+
+
 def recovered_summary_holds(settings, history, rows):
     """Carry exact positively ended independent Q3 holds into the new RUN.
 
     The caller has already verified terminal scheduler ownership and final
     coverage. Retain the old charge; a new call consumes the new RUN budget.
     """
-    from collections import Counter
     from trottertracks.rpe_q3_recovery import validation_hold
     holds=list(history['holds']); spent=Counter(history['spent'])
     seen={(h['parent_directory'],h['method'],h['job_id']) for h in holds}
@@ -334,27 +363,23 @@ def recovered_summary_holds(settings, history, rows):
                 vector=optimizer.interleave(row['N_X'],row['N_Y'])
                 if len(vector)!=2*(rows[cid]['M']+1) or any(type(n) is not int or n<1 for n in vector):
                     raise ValueError('Historical technical Q3 allocation differs from fixed scope')
-                charges=row.get('technical_retry_charges',0)
-                attempt_charge=row.get('technical_attempt_charge',1)
-                if (type(charges) is not int or charges<0 or type(attempt_charge) is not int
-                        or attempt_charge not in (0,1)):raise ValueError('Invalid historical retry charge')
+                charge = q3_charge(row)
                 directory=str(parent/'distributed/pbs/offline-history/jobs'/method/row['job_id'])
                 key=(directory,method,row['job_id'])
                 if key in seen:continue
-                seen.add(key);spent[method]+=attempt_charge+charges
+                seen.add(key);spent[method]+=charge
                 holds.append(dict(row,parent_directory=directory,
                                   technical_recovery=not validation_hold(row['reason']),legacy_terminal=True))
     return dict(history,holds=holds,spent=dict(spent))
 
 
-def recovered_summary_records(settings, plan, history, rows, routes, expected):
+def recovered_summary_records(settings, plan, history, rows, routes, expected, *, by_case=False):
     """Continue from additional results already imported by older packages.
 
     Those imports carry the exact prepared inputs in the original request.
     Use the same validation as the normal H-chain adapter; no new evaluation
     or reanalysis of the saved bound. Retain packet identity across candidates.
     """
-    from collections import Counter
     from rpe_hchain_q3 import declared_provider_contract
     from trottertracks.rpe_pbs_state import read_pbs_state
     def key(r):return r['configuration_id'],tuple(r['N_X']),tuple(r['N_Y'])
@@ -393,7 +418,8 @@ def recovered_summary_records(settings, plan, history, rows, routes, expected):
                 retry_charges=receipt.get('technical_retry_charges',0)
                 if type(retry_charges) is not int or retry_charges<0:
                     raise ValueError('Invalid historical Q3 retry charge')
-                seen.add(ident);charges[method]+=1+retry_charges
+                seen.add(ident)
+                charges[cid if by_case else method] += 1 + retry_charges
                 bundle=route['configurations'][cid]
                 if cid in installed:
                     current=installed[cid]['configurations'][cid]

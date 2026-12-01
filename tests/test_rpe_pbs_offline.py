@@ -1504,3 +1504,21 @@ def test_partial_scope_and_compact_child_diagnostics_survive_parent_merge(tmp_pa
     assert len(merged['adaptive_price_calibration'])==2
     assert all(r['adaptive_shots']=={'wait':False} for r in merged['methods'][method]['by_configuration'])
     assert merged['methods'][method]['partition_hchain_search_stops']==['INPUT_WAIT','INPUT_WAIT']
+
+
+def test_partition_method_stop_is_order_independent_and_waits_for_missing_reports():
+    from trottertracks.rpe_pbs_offline import merge_partition_reports
+    method = 'PR_DF'
+    spec = {'methods': [method], 'hchain': {'fixture': True}}
+    stops = {'a': 'SCALED_SHOT_GRID_COMPLETE', 'b': 'Q3_BUDGET_EXHAUSTED'}
+    reports = {key: {'methods': {method: {'stop_reason': reason}}} for key, reason in stops.items()}
+    coverage = {k: {'termination': {'reason': reason}} for k, reason in
+                [('a', 'HCHAIN_SCOPE_COMPLETE'), ('b', 'Q3_BUDGET_EXHAUSTED')]}
+    for order in ('ab', 'ba'):
+        plan = dict(round=spec, parts=[dict(id=k, method=method) for k in order])
+        def merged(remote):
+            return merge_partition_reports(plan, None, remote, coverage)['methods'][method]
+        result = merged(reports)
+        assert result['stop_reason'] == 'Q3_BUDGET_EXHAUSTED'
+        assert set(result['partition_stop_reasons']) == set(stops.values())
+        assert merged({'a': reports['a']})['stop_reason'] == 'PBS_BLOCKS_PENDING'

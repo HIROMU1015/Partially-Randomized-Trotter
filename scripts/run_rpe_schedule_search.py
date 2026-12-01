@@ -3350,8 +3350,10 @@ class WidthDriver:
             self.log(event='PLAN_END',wall_seconds=time.monotonic()-started,proposals=len(proposals),
                      base_context_overlapped=bool(parallel_context))
             started=time.monotonic();self.log(event='INPUTS_START')
-            if not overlap:self.complete_points()
-            self.save();self.log(event='INPUTS_END',wall_seconds=time.monotonic()-started,deferred_to_batch=overlap)
+            if not overlap:
+                self.complete_points()
+                self.save()
+            self.log(event='INPUTS_END',wall_seconds=time.monotonic()-started,deferred_to_batch=overlap)
             if self.a.plan_only or self.spec.get('science_approved')is not True:
                 self.state['stop']=dict(reason='REQUESTED_WIDTH_METADATA_ONLY',UTC=K.now());self.save();return
             started=time.monotonic();self.log(event='V2_BATCH_START')

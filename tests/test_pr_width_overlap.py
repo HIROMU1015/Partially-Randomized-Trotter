@@ -86,7 +86,19 @@ def records(path):
 class WidthOverlap(unittest.TestCase):
     def test_explicit_overlap_advances_ready_queue_and_keeps_late_work_same_invocation_and_budget(self):
         with tempfile.TemporaryDirectory(prefix='pr-width-overlap-')as tmp:
-            args,Driver,observations=setup(tmp,True);d=call(args,Driver)
+            args,Driver,observations=setup(tmp,True)
+            checkpoints = []
+            original_log = Driver.log
+            def observe(driver, **row):
+                if row['event'] in ('INPUTS_START', 'INPUTS_END'):
+                    info = driver.state_file.stat()
+                    checkpoints.append((row['event'], info.st_ino, info.st_mtime_ns))
+                return original_log(driver, **row)
+            with patch.object(Driver, 'log', observe):
+                d=call(args,Driver)
+            self.assertTrue(checkpoints)
+            self.assertEqual(checkpoints[1::2], [('INPUTS_END', inode, mtime)
+                for _, inode, mtime in checkpoints[::2]])
             self.assertCountEqual(observations['waited'],['PR_PAULI','PR_DF'])
             self.assertTrue(any(t!=threading.get_ident()for t in observations['threads']))
             queue=records(d.run/'PROGRESS.jsonl')

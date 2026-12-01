@@ -1157,3 +1157,59 @@ def test_successor_checks_started_siblings_and_ancestor_packages(tmp_path):
     successor['pbs_preparation_predecessors'].pop()
     with pytest.raises(ValueError,match='Missing started package'):
         check_predecessor_coverage(successor)
+
+@pytest.mark.parametrize('fleet', [False, True])
+def test_new_plan_binds_known_parent_with_empty_predecessor_lists(tmp_path, monkeypatch, fleet):
+    from trottertracks.rpe_pbs_offline import prepare_plan, restrict_round, digest
+    from rpe_hchain_pbs_history import check_predecessor_coverage
+    run, _, _ = prepared(tmp_path, monkeypatch)
+    spec = assignment.read(run/'ROUND.requested.json')
+    settings = spec['hchain']['pbs_offline_search']
+    spec['hchain']['plan'] = {'sha256':'science'}
+    pbs = spec['executor']['distributed']['pbs']
+    parent = tmp_path/'previous'
+    root = tmp_path/'remote'/'old'
+    session = root/'allocations'/'token'
+    if fleet:
+        pbs['managed_run_handoff'] = dict(parent_run_id=parent.name, sessions={'one':'token','two':'token2'})
+    else:
+        spec['continuation'] = dict(parent_run_id=parent.name, parent_directory=str(parent))
+    old = dict(round={'hchain':{'plan':{'sha256':'science'}}}, packages=[{'id':'unit'}])
+    put(parent/'PBS_PARTITION_PLAN.json',old)
+    put(parent/'distributed/pbs/SETTINGS.json',{'remote_root':str(root)})
+    row = dict(session='token',session_start={'job_id':'10.pbs'})
+    if fleet:
+        put(parent/'LAUNCH.json',dict(mode='PBS_FILE_ASSIGNMENT',sessions={'one':'token','two':'token2'}))
+        inventory = dict(sessions={'one':row,'two':dict(row, session='token2')},
+                         packages={'unit':{}},plan_sha256=digest(old))
+    else:
+        put(parent/'LAUNCH.json',dict(mode='PBS_FILE_ASSIGNMENT',token='token'))
+        inventory = dict(row,package='unit')
+    put(parent/'PBS_FILE_ASSIGNMENT_RECOVERY.json',dict(inventory,status='PASS',namespace=root.name))
+    plan = prepare_plan(run,settings,round_spec=spec)
+    child = restrict_round(plan,plan['parts'])['hchain']
+    assert 'pbs_continuation_parent' not in spec['hchain']
+    assert child['pbs_continuation_parent'] == dict(session_directory=str(session),pbs_job='10.pbs',package='unit')
+    saved = root/'old-plan.json'
+    put(saved,old)
+    put(session/'SPEC.json',{'token':'token','profile':{'pbs':{'independent_root':str(root/'independent'),
+        'offline_plan':{'sha256':hashlib.sha256(saved.read_bytes()).hexdigest(),'path':str(saved)}}}})
+    put(session/'SESSION_START.json',row['session_start'])
+    put(session/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0))
+    folder = root/'independent/parts/unit/distributed'
+    folder.mkdir(parents=True)
+    with sqlite3.connect(folder/'QUEUE.sqlite3') as db:
+        db.execute('CREATE TABLE jobs(method)')
+        db.execute("INSERT INTO jobs VALUES('PR_DF')")
+    with pytest.raises(ValueError,match='Missing started package'):
+        check_predecessor_coverage(child)
+    child['pbs_q3_predecessors'] = [child['pbs_continuation_parent']]
+    check_predecessor_coverage(child)
+    spec['hchain']['pbs_continuation_parent'] = dict(child['pbs_continuation_parent'],pbs_job='wrong')
+    with pytest.raises(ValueError,match='differs from the named RUN'):
+        prepare_plan(run,settings,round_spec=spec)
+    if fleet:
+        del spec['hchain']['pbs_continuation_parent']
+        spec['hchain']['plan'] = {'sha256':'different-science'}
+        physical_handoff = prepare_plan(run,settings,round_spec=spec)
+        assert 'pbs_continuation_parent' not in physical_handoff['round']['hchain']
