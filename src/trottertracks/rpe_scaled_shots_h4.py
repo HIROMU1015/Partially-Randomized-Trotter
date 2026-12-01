@@ -149,16 +149,18 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
-    from .rpe_scaled_shots import (indexed_holds, recovery_heads, quarantine_conflict,
+    from .rpe_scaled_shots import (indexed_holds, recovery_heads, progressive_grid_heads,
+                                  scaled_reservation_order, quarantine_conflict,
                                    reconcile_late_results, MethodCostCutoff)
     from . import rpe_method_optimizer as O
-    from .rpe_q3_timing import short_q3_order
+    from .rpe_q3_timing import progressive_q3_order, short_q3_order
     from .rpe_schedule_search import coarse_priority
 
     if threshold != Fraction(EPSILON)**2:
         raise ValueError('Scaled search must use the exact saved R08 MSE threshold')
     policy = settings(search['scaled_shots'])
     exploratory = search.get('exploratory_cost') is True
+    progressive = search.get('progressive_scaled_q3') is True
     feasibility_first = search.get('feasibility_first', False) is True and exploratory
     groups = {}
     registered = {}
@@ -298,6 +300,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     def dispatch_order(row):
         order = allocation_order(row)
+        if progressive:
+            return (*progressive_q3_order(row), *order)
         if search.get('prefer_short_q3') is True:
             return (*short_q3_order(row), *order)
         return order
@@ -403,6 +407,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             elif not cutoff.prune(group, row):
                 grid.append(row)
         if grid:
+            if progressive:
+                return progressive_grid_heads(grid, limit, policy, has_incumbent=(
+                    best is not None or feasible_k is not None or cutoff.key(group) in cutoff.limits))
             if feasibility_first:
                 all_grid = sorted((r for r in group['rows'] if r['smallest_grid_k'] is not None),
                                   key=lambda r: r['smallest_grid_k'])
@@ -490,7 +497,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             for group in groups.values():
                 if 'pending_cache' not in group:
                     ordinary = pending_allocations(group, depth)
-                    group['pending_cache'] = recovery_heads(group, ordinary, depth, free, allocation_order)
+                    group['pending_cache'] = recovery_heads(group, ordinary, depth, free,
+                        dispatch_order if progressive else allocation_order, progressive=progressive)
                 if group['pending_cache']:
                     series.append(group['pending_cache'])
             if retire_allocations is not None:
@@ -546,8 +554,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 requested_stop = 'WORK_SLICE_YIELDED'
                 break
         proposals.sort(key=lambda r: ((r['configuration_id'], r['vector']) in yielded,
-                                      free is None or not free(r), 'recovery_job_id' not in r, r['smallest_grid_k'] is None,
-                                      *dispatch_order(r)))
+                                      free is None or not free(r),
+                                      *scaled_reservation_order(r, dispatch_order(r), progressive=progressive)))
         # A yielded job still owns its allocation and counts against the queue
         # budget. At the cap, keep collecting existing jobs ahead of new work.
         capped = budget is not None and spent + used >= budget
@@ -572,6 +580,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 for layer in zip_longest(*(rows[1:] for rows in series)):
                     standby.extend(sorted((r for r in layer if r is not None),
                                           key=dispatch_order))
+            if progressive:
+                standby.sort(key=dispatch_order)
             submit_standby(choice, standby)
         answer = answer_now(choice) if answer_now is not None else (
             backend.answer(choice) if backend is not None else None)

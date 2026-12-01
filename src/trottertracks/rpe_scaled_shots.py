@@ -156,17 +156,47 @@ def indexed_holds(held):
     return result
 
 
-def recovery_heads(group, ordinary, limit, free, order):
+def recovery_heads(group, ordinary, limit, free, order, *, progressive=False):
     """Offer exact interrupted allocations through the same per-series window."""
     recovery = [row for row in group.get('recovery_rows', ()) if row['status'] == 'PENDING']
     if not recovery:
         return ordinary
-    # Collect already owned heads first, including ordinary work. All rows here
-    # have passed pending_allocations' scientific pruning for this series.
+    # All rows have passed scientific pruning. Keep both ordinary and
+    # recovery candidates in the staged order when that policy is active.
     candidates = {row['vector']: row for row in [*ordinary, *sorted(recovery, key=order)]}
+    if progressive:
+        return sorted(candidates.values(), key=order)[:limit]
     targets = {row['vector'] for row in recovery}
     return sorted(candidates.values(), key=lambda row: (
         not (free and free(row)), row['vector'] not in targets))[:limit]
+
+
+def scaled_reservation_order(row, order, *, progressive):
+    recovery = ('recovery_job_id' not in row, row['smallest_grid_k'] is None)
+    return (*order, *recovery) if progressive else (*recovery, *order)
+
+
+def progressive_grid_heads(grid, limit, policy, *, has_incumbent):
+    """Prefer dense small allocations, then probe every second distinct grid step.
+
+    The unit allocation is the dense/sparse boundary. Keep skipped vectors
+    pending. After finding a comparable PASS, or exhausting the forward probes,
+    finish any remaining lower-cost points without inferring their MSE.
+    """
+    ordered = sorted(grid, key=lambda row: row['smallest_grid_k'])
+    light = [row for row in ordered if row['smallest_grid_k'] <= 0]
+    if light:
+        return light[:limit]
+    if not has_incumbent:
+        bounds = policy['grid']
+        first = max(0, bounds['min_k'])
+        probes = [row for row in ordered if any(
+            alias['kind'] == 'GRID' and (alias['k'] == bounds['max_k']
+                or (alias['k'] - first) % 2 == 0)
+            for alias in row['aliases'])]
+        if probes:
+            return probes[:1]
+    return ordered[:1]
 
 
 def quarantine_conflict(check, key, row, answer, known, knowledge):
@@ -375,7 +405,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
-    from .rpe_q3_timing import short_q3_order
+    from .rpe_q3_timing import progressive_q3_order, short_q3_order
     from .rpe_schedule_search import coarse_priority
 
     if threshold != Fraction(EPSILON)**2:
@@ -393,6 +423,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     adaptive = policy.get('adaptive_bounds') is True
     cutoff = MethodCostCutoff(name, search, adaptive)
     exploratory = search.get('exploratory_cost') is True
+    progressive = search.get('progressive_scaled_q3') is True
     feasibility_first = search.get('feasibility_first', False) is True and exploratory
     groups = {}
     registered = {}
@@ -537,6 +568,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     def dispatch_order(row):
         order = allocation_order(row)
+        if progressive:
+            return (*progressive_q3_order(row), *order)
         if search.get('prefer_short_q3') is True:
             return (*short_q3_order(row), *order)
         return order
@@ -635,6 +668,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if extension is not None:
                 grid.append(extension)
         if grid:
+            if progressive:
+                return progressive_grid_heads(grid, limit, policy, has_incumbent=(
+                    best is not None or feasible_k is not None or cutoff.key(group) in cutoff.limits))
             if feasibility_first:
                 all_grid = sorted((r for r in group['rows'] if r['smallest_grid_k'] is not None),
                                   key=lambda r: r['smallest_grid_k'])
@@ -722,7 +758,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 for group in groups.values():
                     if 'pending_cache' not in group:
                         ordinary = pending_allocations(group, depth)
-                        group['pending_cache'] = recovery_heads(group, ordinary, depth, free, allocation_order)
+                        group['pending_cache'] = recovery_heads(group, ordinary, depth, free,
+                            dispatch_order if progressive else allocation_order, progressive=progressive)
                     if group['pending_cache']:
                         series.append(group['pending_cache'])
                 # Reading a previously saved out-of-grid PASS can establish
@@ -784,8 +821,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 requested_stop = 'WORK_SLICE_YIELDED'
                 break
         proposals.sort(key=lambda r: ((r['configuration_id'], r['vector']) in yielded,
-                                      free is None or not free(r), 'recovery_job_id' not in r, r['smallest_grid_k'] is None,
-                                      *dispatch_order(r)))
+                                      free is None or not free(r),
+                                      *scaled_reservation_order(r, dispatch_order(r), progressive=progressive)))
         # A yielded job still owns its allocation and counts against the queue
         # budget. At the cap, keep collecting existing jobs ahead of new work.
         capped = budget is not None and spent + used >= budget
@@ -810,6 +847,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 for layer in zip_longest(*(rows[1:] for rows in series)):
                     standby.extend(sorted((r for r in layer if r is not None),
                                           key=dispatch_order))
+            if progressive:
+                standby.sort(key=dispatch_order)
             submit_standby(choice, standby)
         answer = answer_now(choice) if answer_now is not None else (
             backend.answer(choice) if backend is not None else None)

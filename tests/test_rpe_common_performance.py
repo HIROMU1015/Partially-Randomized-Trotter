@@ -332,6 +332,7 @@ def test_independent_search_enables_same_method_cost_policy(pbs, hosts, standalo
     search = O.execution_search_policy(original, executor)
     assert original == {'rule': 'RPE_SCALED_SHOTS_V1'}
     assert bool(search.get('prefer_short_q3')) is enabled
+    assert bool(search.get('progressive_scaled_q3')) is enabled
     assert bool(search.get('prune_method_cost_dominated')) is enabled
     assert bool(search.get('adaptive_kappa')) is enabled
     for method in ('FULL_PF', 'TRUNCATED_PF'):

@@ -6,6 +6,7 @@ recorded invocation. This module makes no scientific result/price decisions.
 """
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from fractions import Fraction
 from functools import lru_cache
 import json
 import os
@@ -35,6 +36,21 @@ def q3_workload_bucket(vector):
 def short_q3_order(proposal):
     cost = proposal['cost']
     return q3_workload_bucket(proposal['vector']), cost is None, cost
+
+
+def q3_grid_level(proposal):
+    """Use the smallest multiplier representing this exact shot vector."""
+    origin = proposal.get('origin') or {}
+    if origin.get('kind') != 'RPE_SCALED_SHOTS_V1':
+        return None
+    return min((Fraction(a['k'], a['divisor']) for a in (origin.get('aliases') or ())
+                if isinstance(a, dict) and a.get('kind') == 'GRID' and type(a.get('k')) is int
+                and type(a.get('divisor')) is int and a['divisor'] > 0), default=None)
+
+
+def progressive_q3_order(proposal):
+    level = q3_grid_level(proposal)
+    return (level is None, level, *short_q3_order(proposal))
 
 
 def append(path, event, **fields):

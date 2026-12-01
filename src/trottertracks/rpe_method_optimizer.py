@@ -1681,7 +1681,8 @@ def execution_search_policy(search, executor):
     independent_host = getattr(executor, '_independent_local_host', None)
     if getattr(executor, 'local_pbs_horizon', None) or (
             independent_host is not None and independent_host('local')):
-        search = dict(search, prefer_short_q3=True, prune_method_cost_dominated=True)
+        search = dict(search, prefer_short_q3=True, prune_method_cost_dominated=True,
+                      progressive_scaled_q3=True)
         if getattr(executor, 'adaptive_kappa_required', False):
             search['adaptive_kappa'] = True
     return search

@@ -320,6 +320,58 @@ class ScaleTests(unittest.TestCase):
                 self.assertEqual(result['scaled_shots']['all_M_best']['configuration_id'], 'cheap')
                 self.assertEqual(result['scaled_shots']['all_M_best']['cost'], 88)
 
+    def test_progressive_grid_fills_light_points_then_returns_to_a_skip_after_pass(self):
+        for historical in (False, True):
+            with self.subTest(historical=historical):
+                policy = dict(M=[0], grid=dict(min_k=-2, max_k=5, divisor=1), compare_paper=False)
+                if historical:
+                    policy['adaptive_boundaries'] = True
+                calls = []
+
+                def evaluate(cid, vector):
+                    calls.append(vector[0])
+                    # k=2 fails although the skipped k=1 passes.
+                    return self.bounds(vector[0] in (22, 176))
+
+                result = S.run('PR_PAULI', [self.candidate('a', [1, 1])], {},
+                    O.FixtureBackend(evaluate, TAU), dict(scaled_shots=policy,
+                        progressive_scaled_q3=True, exploratory_cost=historical,
+                        feasibility_first=True), TAU, None)
+                self.assertEqual(calls, [3, 6, 11, 44, 176, 22])
+                self.assertEqual(result['by_configuration'][0]['best']['N_X'], [22])
+
+    def test_progressive_grid_fallback_keeps_skipped_points_when_probes_fail(self):
+        policy = dict(M=[0], grid=dict(min_k=0, max_k=5, divisor=1), compare_paper=False)
+        search = dict(scaled_shots=policy, progressive_scaled_q3=True)
+        calls = []
+
+        def evaluate(cid, vector):
+            calls.append(vector[0])
+            return self.bounds(vector[0] == 88)
+
+        result = S.run('PR_PAULI', [self.candidate('a', [1, 1])], {},
+            O.FixtureBackend(evaluate, TAU), search, TAU, None)
+        self.assertEqual(calls, [11, 44, 176, 352, 22, 88])
+        self.assertEqual(result['by_configuration'][0]['best']['N_X'], [88])
+
+    def test_progressive_grid_can_prune_an_unstarted_expensive_retry_after_light_pass(self):
+        policy = dict(M=[0], grid=dict(min_k=0, max_k=5, divisor=1), compare_paper=False)
+        search = dict(scaled_shots=policy, progressive_scaled_q3=True)
+        hold = dict(configuration_id='a', N_X=[352], N_Y=[352], job_id='interrupted',
+                    technical_recovery=True)
+        calls = []
+
+        def evaluate(cid, vector):
+            calls.append(vector[0])
+            return self.bounds(vector[0] == 11)
+
+        result = S.run('PR_PAULI', [self.candidate('a', [1, 1])], {},
+            O.FixtureBackend(evaluate, TAU), search, TAU, None, held=[hold])
+        self.assertEqual(calls, [11])
+        retry, = [row for row in result['by_configuration'][0]['allocations']
+                  if row.get('recovery_job_id') == 'interrupted']
+        self.assertEqual(retry['status'], 'COST_PRUNED')
+
     def test_method_cutoff_prunes_only_same_method_horizon_and_fixed_prices(self):
         for historical in (False, True):
             policy = dict(M=[0, 1], grid=dict(min_k=-2, max_k=0, divisor=2), compare_paper=False)
