@@ -38,15 +38,19 @@ def short_q3_order(proposal):
     return q3_workload_bucket(proposal['vector']), cost is None, cost
 
 
-def q3_grid_coordinate(proposal):
-    """Return the smallest grid exponent and the divisor for its step size."""
+def q3_grid_coordinates(proposal):
+    """Return the grid exponents and divisors representing this shot vector."""
     origin = proposal.get('origin') or {}
     if origin.get('kind') != 'RPE_SCALED_SHOTS_V1':
-        return None
-    points = ((Fraction(a['k'], a['divisor']), a['divisor']) for a in (origin.get('aliases') or ())
-              if isinstance(a, dict) and a.get('kind') == 'GRID' and type(a.get('k')) is int
-              and type(a.get('divisor')) is int and a['divisor'] > 0)
-    return min(points, key=lambda point: (point[0], -point[1]), default=None)
+        return ()
+    return tuple((Fraction(a['k'], a['divisor']), a['divisor']) for a in (origin.get('aliases') or ())
+                 if isinstance(a, dict) and a.get('kind') == 'GRID' and type(a.get('k')) is int
+                 and type(a.get('divisor')) is int and a['divisor'] > 0)
+
+
+def q3_grid_coordinate(proposal):
+    """Return the smallest grid exponent and the divisor for its step size."""
+    return min(q3_grid_coordinates(proposal), key=lambda point: (point[0], -point[1]), default=None)
 
 
 def q3_grid_level(proposal):

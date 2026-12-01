@@ -721,7 +721,7 @@ class ControllerFailures(unittest.TestCase):
         between = submit('PR_PAULI', 'between', 1, 4)
         light = submit('FULL_PF', 'light', 0, 34)
         blocked = submit('FULL_PF', 'waiting', 0, 35)
-        farther = submit('PR_PAULI', 'farther', 3, 10)
+        farther = submit('PR_PAULI', 'farther', 4, 10)
 
         def prepare(identity):
             prep = normalize_preparation_request(dict(route={'kind': 'preparation'}, method='ARTIFICIAL',
@@ -739,43 +739,50 @@ class ControllerFailures(unittest.TestCase):
             first = executor.rpc('/v1/poll', offer)['assignments']
         ids = [a['job_id'] for a in first]
         self.assertEqual(set(ids[:2]), {light, prepare_id})
-        self.assertEqual(ids[2:], [between, *upper])
+        self.assertEqual(ids[2:], upper)
         self.assertEqual(executor.store.row(blocked)['state'], 'QUEUED')
         receipts = [[a[k] for k in ('job_id', 'attempt_id', 'request_sha256')] for a in first]
         second = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
         self.assertEqual([a['job_id'] for a in second], [blocked])
         receipts += [[a[k] for k in ('job_id', 'attempt_id', 'request_sha256')] for a in second]
         self.assertEqual(executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments'], [])
+        self.assertEqual(executor.store.row(between)['state'], 'QUEUED')
         self.assertEqual(executor.store.row(farther)['state'], 'QUEUED')
 
         for assignment in [*first, *second]:
             if assignment['job_id'] in (light, blocked):
                 executor.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
         third, = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
-        self.assertEqual(third['job_id'], farther)
+        # An intermediate point may later be the lowest pending work.
+        self.assertEqual(third['job_id'], between)
+        executor.rpc('/v1/complete', dict(self.completion(third), host_id='local'))
+        fourth, = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
+        self.assertEqual(fourth['job_id'], farther)
 
-    def test_independent_grid_window_uses_the_divisor_of_pending_lower_check(self):
+    def test_independent_grid_stride_uses_the_divisor_of_pending_lower_check(self):
         executor = self.executor(capacity=5, controller_queue_first=True)
         executor.local_pbs_horizon = dict(deadline=time.monotonic() + 2400, host='pbs-0',
                                           rules=dict(task_seconds=dict(q3=1200)), minimum_task_seconds=1)
         view = executor.for_method('PR_PAULI')
 
-        def submit(name, k):
+        def submit(name, *ks):
             proposal = dict(self.proposal(name),
-                origin=dict(kind=S.RULE, aliases=[dict(kind='GRID', k=k, divisor=8)]))
+                origin=dict(kind=S.RULE, aliases=[dict(kind='GRID', k=k, divisor=8) for k in ks]))
             return view._enqueue(proposal, demand=True).job.name
 
-        near = [submit(f'near-{i}', 0) for i in range(2)]
+        near = [submit('near', 0), submit('rounded-alias', -1, 0)]
+        between = submit('between', -1)
         farther = submit('farther', 1)
         executor.live_readiness_grid_coordinates[('checking', 'fixture')] = (Fraction(-2, 8), 8)
         offer = dict(host_id='local', slots=5, source_sha=self.source)
         first = executor.rpc('/v1/poll', offer)['assignments']
-        self.assertEqual([a['job_id'] for a in first], near)
+        self.assertEqual({a['job_id'] for a in first}, set(near))
+        self.assertEqual(executor.store.row(between)['state'], 'QUEUED')
         self.assertEqual(executor.store.row(farther)['state'], 'QUEUED')
         executor.live_readiness_grid_coordinates.clear()
         receipts = [[a[k] for k in ('job_id', 'attempt_id', 'request_sha256')] for a in first]
-        second, = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
-        self.assertEqual(second['job_id'], farther)
+        second = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
+        self.assertEqual([a['job_id'] for a in second], [between, farther])
 
     def test_preparation_binding_mismatch_does_not_block_reconciliation_or_q3(self):
         executor = self.executor()

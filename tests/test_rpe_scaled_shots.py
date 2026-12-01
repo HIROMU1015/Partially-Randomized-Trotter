@@ -343,16 +343,22 @@ class ScaleTests(unittest.TestCase):
     def test_progressive_grid_fallback_keeps_skipped_points_when_probes_fail(self):
         policy = dict(M=[0], grid=dict(min_k=0, max_k=5, divisor=1), compare_paper=False)
         search = dict(scaled_shots=policy, progressive_scaled_q3=True)
-        calls = []
+        for passing_shots in (88, 352):
+            with self.subTest(passing_shots=passing_shots):
+                calls = []
 
-        def evaluate(cid, vector):
-            calls.append(vector[0])
-            return self.bounds(vector[0] == 88)
+                def evaluate(cid, vector):
+                    calls.append(vector[0])
+                    return self.bounds(vector[0] == passing_shots)
 
-        result = S.run('PR_PAULI', [self.candidate('a', [1, 1])], {},
-            O.FixtureBackend(evaluate, TAU), search, TAU, None)
-        self.assertEqual(calls, [11, 44, 176, 352, 22, 88])
-        self.assertEqual(result['by_configuration'][0]['best']['N_X'], [88])
+                result = S.run('PR_PAULI', [self.candidate('a', [1, 1])], {},
+                    O.FixtureBackend(evaluate, TAU), search, TAU, None)
+                # The odd endpoint is still considered, after cheaper gaps.
+                expected = [11, 44, 176, 22, 88]
+                if passing_shots == 352:
+                    expected.append(352)
+                self.assertEqual(calls, expected)
+                self.assertEqual(result['by_configuration'][0]['best']['N_X'], [passing_shots])
 
     def test_progressive_grid_can_prune_an_unstarted_expensive_retry_after_light_pass(self):
         policy = dict(M=[0], grid=dict(min_k=0, max_k=5, divisor=1), compare_paper=False)

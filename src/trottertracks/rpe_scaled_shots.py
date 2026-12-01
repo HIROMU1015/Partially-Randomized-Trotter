@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 
 RULE = 'RPE_SCALED_SHOTS_V1'
+PROGRESSIVE_K_STRIDE = 2
 GRID_COMPLETE_STOPS = frozenset({
     'SCALED_SHOT_GRID_COMPLETE', 'EXPLORATORY_GRID_COMPLETE',
     'SCALED_SHOT_GRID_COMPLETE_WITH_INCONCLUSIVE', 'EXPLORATORY_GRID_COMPLETE_WITH_INCONCLUSIVE',
@@ -188,11 +189,9 @@ def progressive_grid_heads(grid, limit, policy, *, has_incumbent):
     if light:
         return light[:limit]
     if not has_incumbent:
-        bounds = policy['grid']
-        first = max(0, bounds['min_k'])
+        first = max(0, policy['grid']['min_k'])
         probes = [row for row in ordered if any(
-            alias['kind'] == 'GRID' and (alias['k'] == bounds['max_k']
-                or (alias['k'] - first) % 2 == 0)
+            alias['kind'] == 'GRID' and (alias['k'] - first) % PROGRESSIVE_K_STRIDE == 0
             for alias in row['aliases'])]
         if probes:
             return probes[:1]

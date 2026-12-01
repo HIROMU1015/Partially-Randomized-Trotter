@@ -2902,34 +2902,40 @@ class DistributedExecutor(ConcurrentExecutor):
         return self._independent_local_host(host) and getattr(self, 'hchain_preparation_priority', None) is not None
 
     def _upper_grid_backfill(self, host, queue, rows, owned_proposals=()):
-        """Prioritize lower work and allow any fitting work up to two grid steps ahead."""
+        """Prioritize lower work, then allow the band exactly two grid steps ahead."""
         if not self._independent_local_host(host):
             return set(), set()
-        from .rpe_q3_timing import q3_grid_coordinate
+        from .rpe_q3_timing import q3_grid_coordinate, q3_grid_coordinates
+        from .rpe_scaled_shots import PROGRESSIVE_K_STRIDE
 
         waiting = {}
         for task in queue:
-            point = q3_grid_coordinate(task.proposal)
-            row = rows.get(task.job.name) if point is not None else None
+            aliases = q3_grid_coordinates(task.proposal)
+            row = rows.get(task.job.name) if aliases else None
             if row is None or row['state'] != 'QUEUED' or row['method'] in self.pbs_held_methods:
                 continue
             decision = row['eligibility']
             if decision is not None and host not in decision['eligible_host_ids']:
                 continue
             if self._fits_host_walltime(host, row['request']):
-                waiting[task.job.name] = point
+                waiting[task.job.name] = aliases
         if not waiting:
             return set(), set()
         checking = getattr(self, 'live_readiness_grid_coordinates', {}).copy()
-        points = [*waiting.values(), *checking.values()]
+        points = [point for aliases in waiting.values() for point in aliases]
+        points.extend(checking.values())
         points.extend(point for proposal in owned_proposals
                       if (point := q3_grid_coordinate(proposal)) is not None)
         # Anchor to the lowest outstanding allocation, including owned work
-        # and initial checks, so repeated polls do not advance the window.
+        # and initial checks, so repeated polls do not advance the band.
         front, divisor = min(points, key=lambda point: (point[0], -point[1]))
-        limit = front + Fraction(2, divisor)
-        upper = {job for job, (level, _) in waiting.items() if level > front}
-        deferred = {job for job, (level, _) in waiting.items() if level > limit}
+        next_level = front + Fraction(PROGRESSIVE_K_STRIDE, divisor)
+        upper = {job for job, aliases in waiting.items()
+                 if all(level != front for level, _ in aliases)}
+        # Rounded aliases can give the same exact allocation at both k+1
+        # and k+2. Keep its single job eligible at the next allowed band.
+        deferred = {job for job in upper
+                    if all(level != next_level for level, _ in waiting[job])}
         return upper, deferred
 
     @staticmethod
