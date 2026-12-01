@@ -718,8 +718,10 @@ class ControllerFailures(unittest.TestCase):
                 demand=True).job.name
 
         upper = [submit('PR_PAULI', f'upper-{i}', 2, 5) for i in range(3)]
+        between = submit('PR_PAULI', 'between', 1, 4)
         light = submit('FULL_PF', 'light', 0, 34)
-        farther = submit('PR_PAULI', 'farther', 4, 10)
+        blocked = submit('FULL_PF', 'waiting', 0, 35)
+        farther = submit('PR_PAULI', 'farther', 3, 10)
 
         def prepare(identity):
             prep = normalize_preparation_request(dict(route={'kind': 'preparation'}, method='ARTIFICIAL',
@@ -732,36 +734,48 @@ class ControllerFailures(unittest.TestCase):
         self.assertLess([t.job.name for t in executor._ready_queue()].index(light), 2)
 
         offer = dict(host_id='local', slots=8, source_sha=self.source)
-        first = executor.rpc('/v1/poll', offer)['assignments']
+        with patch.object(executor, '_fits_host_task_class',
+                          side_effect=lambda _, row: row['job_id'] != blocked):
+            first = executor.rpc('/v1/poll', offer)['assignments']
         ids = [a['job_id'] for a in first]
         self.assertEqual(set(ids[:2]), {light, prepare_id})
-        self.assertEqual(ids[2:], upper[:1])
+        self.assertEqual(ids[2:], [between, *upper])
+        self.assertEqual(executor.store.row(blocked)['state'], 'QUEUED')
         receipts = [[a[k] for k in ('job_id', 'attempt_id', 'request_sha256')] for a in first]
-        light_a = next(a for a in first if a['job_id'] == light)
-        # Delivery to a PBS standby buffer does not reserve launch resources.
-        detail = executor.store.row(light)['detail']
-        detail['pbs_launch_resources'] = dict(standby=True, cpu=1, memory_bytes=1024, seconds=1, order=1)
-        executor.store.update('local', light, light_a['attempt_id'], 'ASSIGNED', detail)
-        self.assertEqual(executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments'], [])
-        executor.rpc('/v1/state', dict(host_id='local', job_id=light, attempt_id=light_a['attempt_id'],
-                                       state='RUNNING'))
-        # A lighter request still undergoing initial checks may not have a queue row yet.
-        executor.live_readiness_grid_levels[('checking', 'fixture')] = Fraction(-1, 4)
-        self.assertEqual(executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments'], [])
-        executor.live_readiness_grid_levels.clear()
-
-        # With lighter work already running, give the next band the spare
-        # slots without blocking a newly ready preparation or jumping farther.
-        another_prep = prepare('next-other-method')
         second = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
-        self.assertEqual([a['job_id'] for a in second], [another_prep, *upper[1:]])
-        self.assertEqual(executor.store.row(light)['state'], 'RUNNING')
+        self.assertEqual([a['job_id'] for a in second], [blocked])
         receipts += [[a[k] for k in ('job_id', 'attempt_id', 'request_sha256')] for a in second]
         self.assertEqual(executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments'], [])
         self.assertEqual(executor.store.row(farther)['state'], 'QUEUED')
-        executor.rpc('/v1/complete', dict(self.completion(light_a), host_id='local'))
+
+        for assignment in [*first, *second]:
+            if assignment['job_id'] in (light, blocked):
+                executor.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
         third, = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
         self.assertEqual(third['job_id'], farther)
+
+    def test_independent_grid_window_uses_the_divisor_of_pending_lower_check(self):
+        executor = self.executor(capacity=5, controller_queue_first=True)
+        executor.local_pbs_horizon = dict(deadline=time.monotonic() + 2400, host='pbs-0',
+                                          rules=dict(task_seconds=dict(q3=1200)), minimum_task_seconds=1)
+        view = executor.for_method('PR_PAULI')
+
+        def submit(name, k):
+            proposal = dict(self.proposal(name),
+                origin=dict(kind=S.RULE, aliases=[dict(kind='GRID', k=k, divisor=8)]))
+            return view._enqueue(proposal, demand=True).job.name
+
+        near = [submit(f'near-{i}', 0) for i in range(2)]
+        farther = submit('farther', 1)
+        executor.live_readiness_grid_coordinates[('checking', 'fixture')] = (Fraction(-2, 8), 8)
+        offer = dict(host_id='local', slots=5, source_sha=self.source)
+        first = executor.rpc('/v1/poll', offer)['assignments']
+        self.assertEqual([a['job_id'] for a in first], near)
+        self.assertEqual(executor.store.row(farther)['state'], 'QUEUED')
+        executor.live_readiness_grid_coordinates.clear()
+        receipts = [[a[k] for k in ('job_id', 'attempt_id', 'request_sha256')] for a in first]
+        second, = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
+        self.assertEqual(second['job_id'], farther)
 
     def test_preparation_binding_mismatch_does_not_block_reconciliation_or_q3(self):
         executor = self.executor()
