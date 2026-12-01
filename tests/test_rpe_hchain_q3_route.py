@@ -26,7 +26,7 @@ def write(path, data):
     return hashlib.sha256(raw).hexdigest()
 
 
-def prepared(tmp_path, cid):
+def prepared(tmp_path, cid, *, owner="fixture"):
     inputs = tmp_path / cid
     inputs.mkdir()
     config, signals, prices = (inputs / name for name in ("configuration", "signals", "prices"))
@@ -34,7 +34,7 @@ def prepared(tmp_path, cid):
     config_sha = write(config, dict(id=cid, spec=dict(binding=binding, M=0, formula="S2", L_D=4),
                                    rounds=[dict(m=0, q_PF=1, R_outer=1, actual_delta_pf=0.1)]))
     signals_sha = write(signals, dict(M=0, h=0.1, target=-1.0, status="SIGNAL_PACKETS_READY",
-                                    scope_owner="fixture", run_id="fixture", compiler="test",
+                                    scope_owner=owner, run_id=owner, compiler="test",
                                     methods={"PR-DF": [dict(m=0, candidate=dict(q=1, R_outer=1,
                                         formula="S2", prefix=4), signal=dict(raw=dict(real=1.0, imag=0.0)))]}))
     entry = dict(configuration=str(config), configuration_sha256=config_sha,
@@ -43,7 +43,7 @@ def prepared(tmp_path, cid):
                  status="ADMITTED", unit_price_RZ=10) for axis in ("X", "Y")]
     write(prices, dict(compiler="test", signal_packet_sha256=signals_sha,
                        methods={"PR-DF": dict(entry, axes=axes)}))
-    route = hchain.prepared_route(entry, prices, owner="fixture", target=-1.0, binding=binding,
+    route = hchain.prepared_route(entry, prices, owner=owner, target=-1.0, binding=binding,
                                   interpreter=sys.executable)
     shutil.rmtree(inputs)
     return route
@@ -237,7 +237,8 @@ def test_prior_route_inline_hash_cache_is_exact_and_bounded(tmp_path):
 
 
 @pytest.mark.parametrize('cas',[False, True])
-def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas):
+@pytest.mark.parametrize('legacy_owner',[False, True])
+def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner):
     """No solver: preserve an exact old adaptive allocation after a repartition."""
     import sqlite3
     from trottertracks.rpe_q3_store import digest
@@ -260,7 +261,7 @@ def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas):
     other=mapped_case(plan,seeds[3],'1.5',mapper,plan['adaptive_kappa_mapper'])
     for case in (dynamic,other):old._add(case)
     old.waves=[[dynamic,other]]
-    cid=dynamic['id']; route=prepared(tmp_path,cid)
+    cid=dynamic['id']; route=prepared(tmp_path,cid,owner='legacy-case-owner' if legacy_owner else plan['owner'])
     request=dict(request_id='oldjob',method='PR_DF',configuration_id=cid,N_X=[1],N_Y=[1],cost=20,
                  expected=dict(configuration_id=cid,M=0),route=route)
     identity=hchain.request_inputs(request)[-1]
@@ -287,6 +288,21 @@ def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas):
     assert inherited and new.waves==[[dynamic]]
     rows={cid:dict(method='PR_DF',M=0,ready=False)}
     routes={'PR_DF':[]};expected={}
+    if legacy_owner:
+        # Only the already verified route for this very candidate may
+        # authorize its historical owner. A different owner or input hash
+        # still fails the ordinary scope and prepared-packet checks.
+        with pytest.raises(ValueError, match='route differs from fixed scope'):
+            history.recover(plan,sources,rows,{'PR_DF':[]},{},[])
+        wrong = dict(route, scope_owner='unrelated-owner')
+        with pytest.raises(ValueError, match='route differs from fixed scope'):
+            history.recover(plan,sources,rows,{'PR_DF':[wrong]},{},[])
+        different = json.loads(json.dumps(route))
+        different['configurations'][cid]['signal_packet']['sha256'] = '0'*64
+        with pytest.raises(ValueError, match='prepared inputs conflict'):
+            history.recover(plan,sources,rows,{'PR_DF':[different]},{},[])
+        routes['PR_DF'].append(route)
+        rows[cid]['ready'] = True
     records,holds,spent=history.recover(plan,sources,rows,routes,expected,[])
     assert len(records)==1 and not holds and spent=={'PR_DF':2}
     assert records[0]['MSE_lower']==0 and rows[cid]['ready']

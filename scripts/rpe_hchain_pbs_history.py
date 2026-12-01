@@ -197,7 +197,14 @@ def recover(plan, sources, rows, routes, expected, existing):
                     holds.append(hold)
                 continue
             route = request['route']
-            if (route['binding'] != plan['binding'] or route['scope_owner'] != plan['owner']
+            # Legacy preparation installs a verified, case-specific route
+            # before PBS history is recovered. Its original owner is part
+            # of the signal packet identity and may differ from the merged
+            # plan owner. Require that exact installed owner and, below,
+            # the same input hashes. An uninstalled case still requires the
+            # fixed plan owner.
+            owner = installed[cid]['scope_owner'] if cid in installed else plan['owner']
+            if (route['binding'] != plan['binding'] or route['scope_owner'] != owner
                     or route['target_energy'] != plan['target']
                     or (plan.get('provider_contract') and route.get('provider_contract') !=
                         declared_provider_contract(plan['binding'],plan['provider_contract']))):
