@@ -1445,6 +1445,8 @@ class DistributedExecutor(ConcurrentExecutor):
         self.live_readiness_planning = set()
         self.live_readiness_host_counts = Counter()
         self.live_readiness_host_pools = {}
+        self.readiness_io_lane = None
+        self.readiness_metadata_cache = None
         self.poll_probe_offsets = {}
         self.pbs_q3_check_queue = {}
         self.live_readiness_workers = max(1, len(kwargs.get('problem', args[4] if len(args)>4 else {}).get('methods', {})))
@@ -1464,6 +1466,18 @@ class DistributedExecutor(ConcurrentExecutor):
             raise ValueError('Positive live readiness limits required')
         self.live_readiness_pool = (ThreadPoolExecutor(max_workers=self.live_readiness_max_workers or self.live_readiness_workers, thread_name_prefix='rpe-q3-readiness')
                                     if self.distributed.get('live_q3_readiness') is True else None)
+        if self.local_pbs_horizon and self.live_readiness_pool is not None:
+            from .rpe_readiness_io import ReadinessIOLane
+            from .rpe_worker_storage import _local_storage_roots
+            if self.controller_parallel:
+                self.readiness_io_lane = ReadinessIOLane(
+                    min(self.live_readiness_workers,self.live_readiness_max_workers or self.live_readiness_workers))
+            # A scratch cache on NFS would create yet more shared I/O.
+            try:
+                if _local_storage_roots([tempfile.gettempdir()]):
+                    self.readiness_metadata_cache = tempfile.TemporaryDirectory(prefix='rpe-readiness-io-')
+            except OSError:
+                pass  # disposable optimisation; the original verification still works
         self.readiness_connections = None
         if self.live_readiness_pool is not None and self.controller_parallel:
             from .rpe_live_q3_readiness import ReadinessConnections
@@ -2543,6 +2557,9 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _live_readiness_window(self):
         maximum = self.live_readiness_max_workers or self.live_readiness_workers
+        lane = getattr(self,'readiness_io_lane',None)
+        if lane is not None:
+            maximum = min(maximum, lane.window)
         if not self.state.allocation_auto:
             return maximum if self.controller_parallel else min(maximum, self.live_readiness_workers)
         if maximum <= self.live_readiness_workers:
@@ -2589,6 +2606,10 @@ class DistributedExecutor(ConcurrentExecutor):
             pool.shutdown(wait=False, cancel_futures=True)
         if self.readiness_connections is not None:
             self.readiness_connections.close()
+        cache = getattr(self,'readiness_metadata_cache',None)
+        if cache is not None:
+            try:cache.cleanup()
+            except OSError:pass  # disposable scratch; never obstruct STOP
 
     def _dispatch_live_checks(self, key, participants, check, receive, finish):
         """Use separate bounded lanes and publish each host as it finishes."""
@@ -2618,7 +2639,17 @@ class DistributedExecutor(ConcurrentExecutor):
                     self.live_readiness_host_counts[host] -= 1
                     try:
                         if not self.state.closed and not future.cancelled():
-                            receive(*future.result())
+                            observed_host, result = future.result()
+                            lane = getattr(self,'readiness_io_lane',None)
+                            local = self.distributed.get('local_worker') or {}
+                            if lane is not None and host == local.get('host_id'):
+                                change = lane.observe(result, inflight=self.live_readiness_host_counts[host]+1,
+                                    maximum=self.live_readiness_max_workers or self.live_readiness_workers)
+                                if change:
+                                    self.log(event='Q3_READINESS_IO_WINDOW',host_id=host,old=change[0],
+                                             new=change[1],seconds=result.get('readiness_seconds'),
+                                             status=result.get('status'))
+                            receive(observed_host, result)
                     except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                         self.log(event='Q3_HOST_READINESS_ERROR', job=key[0], host_id=host, reason=str(error))
                     finally:

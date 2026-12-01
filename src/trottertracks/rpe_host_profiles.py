@@ -71,7 +71,7 @@ def route_matches(rule, assignment):
             and rule.get('horizon_risk_commit') == risk.get('commit'))
 
 
-def validate_adapter_profile(profile):
+def validate_adapter_profile(profile, *, readiness_cache=None):
     root, manifest = profile.get('adapter_root'), profile.get('adapter_manifest')
     if root is None and manifest is None:
         return None
@@ -84,12 +84,14 @@ def validate_adapter_profile(profile):
         relative = PurePosixPath(name)
         if relative.is_absolute() or '..' in relative.parts:
             raise ValueError('Unsafe adapter manifest path')
-        if hashlib.sha256((root / name).read_bytes()).hexdigest() != expected:
+        actual = (readiness_cache.file_sha(root/name) if readiness_cache is not None
+                  else hashlib.sha256((root/name).read_bytes()).hexdigest())
+        if actual != expected:
             raise ValueError('Adapter SOURCE hash differs: ' + name)
     return dict(root=str(root), **deepcopy(manifest))
 
 
-def check_runtime_profile(profile):
+def check_runtime_profile(profile, *, readiness_cache=None):
     """Run declared source/AST checks in the actual interpreter, without imports or DP."""
     import ast
     jobs = []
@@ -104,10 +106,13 @@ def check_runtime_profile(profile):
             path = PurePosixPath(name)
             if path.is_absolute() or '..' in path.parts:
                 raise ValueError('Unsafe runtime source path')
-            raw = subprocess.check_output(['git', 'show', check['view_commit'] + ':' + name], cwd=view)
-            if (view / name).read_bytes() != raw:
-                raise ValueError('Fixed runtime source bytes differ: ' + name)
-            hashes[name] = hashlib.sha256(raw).hexdigest()
+            def verify():
+                raw = subprocess.check_output(['git', 'show', check['view_commit'] + ':' + name], cwd=view)
+                if (view / name).read_bytes() != raw:
+                    raise ValueError('Fixed runtime source bytes differ: ' + name)
+                return hashlib.sha256(raw).hexdigest()
+            hashes[name] = (readiness_cache.verified_git_file(view/name,check['view_commit'],verify)
+                            if readiness_cache is not None else verify())
         guard = ast.parse((view / check['guard_path']).read_text())
         expected = [ast.literal_eval(node.value) for node in guard.body if isinstance(node, ast.Assign)
                     and any(isinstance(t, ast.Name) and t.id == check['guard_constant'] for t in node.targets)]

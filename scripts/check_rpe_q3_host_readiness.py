@@ -37,6 +37,7 @@ def main():
     parser.add_argument('--assignment', required=True, type=Path)
     parser.add_argument('--profile', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--metadata-cache', type=Path, help='Controller-owned local scratch observation cache')
     parser.add_argument('--adapter-root', type=Path, help='Separately fixed adapter checkout; original assignment SOURCE is preserved')
     args = parser.parse_args()
     output = args.output.resolve()
@@ -48,6 +49,13 @@ def main():
                   python_version=sys.version)
     stage = 'READ_PLAN_INPUTS'
     try:
+        cache = None
+        if args.metadata_cache:
+            path = Path(__file__).resolve().parents[1]/'src/trottertracks/rpe_readiness_io.py'
+            spec = importlib.util.spec_from_file_location('_readiness_io',path)
+            io = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(io)
+            cache = io.ReadinessObservationCache(args.metadata_cache)
         if hasattr(sys, 'set_int_max_str_digits'):
             sys.set_int_max_str_digits(0)
         profile = json.loads(args.profile.read_text())
@@ -90,12 +98,12 @@ def main():
             result['compact_q3_sqlite'] = 'PASS'
         if profile.get('runtime_checks'):
             stage = 'FIXED_RUNTIME_AST_PRECHECK'
-            result['runtime_precheck'] = profile_helper().check_runtime_profile(profile)
+            result['runtime_precheck'] = profile_helper().check_runtime_profile(profile, **({'readiness_cache':cache} if cache is not None else {}))
             if result['runtime_precheck']['status'] != 'PASS':
                 raise ValueError('Fixed execution runtime AST guard did not pass')
         stage = 'EXISTING_ADAPTER_DRY_CHECK'
         adapter_output = output / 'adapter'
-        adapter = profile_helper().validate_adapter_profile(profile)
+        adapter = profile_helper().validate_adapter_profile(profile, **({'readiness_cache':cache} if cache is not None else {}))
         adapter_root = Path(adapter['root']) if adapter else root
         command = [profile['interpreter'], '-B',
                    str(adapter_root / 'scripts/run_rpe_optimizer_q3_job.py'),

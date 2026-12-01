@@ -147,8 +147,15 @@ with tempfile.TemporaryDirectory(prefix='rpe-q3-live-') as directory:
         return subprocess.run(['git', *args], cwd=repo, capture_output=True,
                               env=dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0'), **kwargs)
 
-    def unavailable_inputs(repo):
-        rows = assignment['input_hashes'] + payload.get('input_dependencies', [])
+    cache = None
+    if payload.get('metadata_cache'):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('_rpe_local_readiness_io',payload['metadata_cache_helper'])
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        cache = helper.ReadinessObservationCache(payload['metadata_cache'])
+
+    def unavailable_inputs(repo, rows):
         if not rows:
             return []
         locators = [os.fsencode(row['commit'] + ':' + row['path']) for row in rows]
@@ -169,7 +176,9 @@ with tempfile.TemporaryDirectory(prefix='rpe-q3-live-') as directory:
     # Install their missing objects only; the checkout and its refs stay fixed.
     missing = []
     for repo in sorted(repositories):
-        locators = unavailable_inputs(repo)
+        rows = assignment['input_hashes'] + payload.get('input_dependencies', [])
+        locators = (cache.missing_git_inputs(repo, rows, lambda pending: unavailable_inputs(repo,pending))
+                    if cache is not None else unavailable_inputs(repo,rows))
         if not locators:
             continue
         if 'input_pack' in payload:
@@ -205,9 +214,21 @@ with tempfile.TemporaryDirectory(prefix='rpe-q3-live-') as directory:
     request = base/'ASSIGNMENT.json'
     request.write_text(json.dumps(assignment))
     output = base/'check'
-    checked = subprocess.run([sys.executable, '-B', str(root/'scripts/check_rpe_q3_host_readiness.py'),
-                               '--assignment', str(request), '--profile', str(profile), '--output', str(output)],
-                              capture_output=True, text=True, timeout=90)
+    command = [sys.executable, '-B', str(root/'scripts/check_rpe_q3_host_readiness.py'),
+               '--assignment', str(request), '--profile', str(profile), '--output', str(output)]
+    if cache is not None:
+        command += ['--metadata-cache', payload['metadata_cache']]
+    try:
+        checked = subprocess.run(command, capture_output=True, text=True, timeout=90)
+    except subprocess.TimeoutExpired as error:
+        # The local controller started this probe in its own session. The
+        # inner timeout kills only its direct child in subprocess.run; also
+        # stop the remaining descendants of this read-only probe.
+        if payload.get('local_probe_group') and os.getpgrp()==os.getpid():
+            import signal
+            print(json.dumps(dict(status='HOLD',reason=str(error))),flush=True)
+            os.killpg(os.getpgrp(),signal.SIGKILL)
+        raise
     result = json.loads((output/'READINESS.json').read_text()) if (output/'READINESS.json').exists() else {}
     if checked.returncode or result.get('status') != 'REAL_HOST_DRY_CHECK_PASS':
         dry = result.get('adapter_result') or {}
@@ -222,6 +243,32 @@ with tempfile.TemporaryDirectory(prefix='rpe-q3-live-') as directory:
                               fingerprint=fingerprint, profile=profile_core(effective),
                               evaluator=(result.get('adapter_result') or {}).get('evaluator'))))
 """
+
+
+def run_local_readiness_probe(command, payload, *, timeout=120):
+    """A timed-out read-only probe must not leave adapter/Git children behind."""
+    if os.name != 'posix' or not payload.get('local_probe_group'):
+        return subprocess.run(command,input=json.dumps(payload),text=True,
+                              capture_output=True,timeout=timeout)
+    import signal
+    process = subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE,text=True,start_new_session=True)
+    try:
+        stdout, stderr = process.communicate(json.dumps(payload),timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:os.killpg(process.pid,signal.SIGKILL)
+        except ProcessLookupError:pass
+        try:process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # The signal is already pending for blocked kernel I/O. The
+            # direct probe is reaped separately; don't wait forever on a
+            # pipe held open by a D-state descendant.
+            for stream in (process.stdin,process.stdout,process.stderr):
+                if stream is not None:stream.close()
+            try:process.wait(timeout=5)
+            except subprocess.TimeoutExpired:pass  # SIGKILL pending on kernel I/O
+        raise
+    return subprocess.CompletedProcess(command,process.returncode,stdout,stderr)
 
 
 def _supply_inputs(executor, payload, invoke, response):
@@ -523,6 +570,12 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
                     local_profile['central_artifact_cache_directory'] = str(executor.artifact_cache.root)
                     local_profile.setdefault('work_dir',str(executor.run_dir/'distributed'/'server2-worker'))
                 payload.update(profile=local_profile, worker_root=str(root))
+                metadata = getattr(executor,'readiness_metadata_cache',None)
+                # The common checker accepts the cache flag; an older native
+                # overlay remains on its original no-cache validation path.
+                helper = Path(__file__).with_name('rpe_readiness_io.py')
+                if metadata is not None and not (root/'NATIVE_WORKER_OVERLAY.json').is_file() and (root/'src/trottertracks/rpe_readiness_io.py').is_file():
+                    payload.update(metadata_cache=metadata.name,metadata_cache_helper=str(helper))
                 if (root/'NATIVE_WORKER_OVERLAY.json').is_file():
                     payload['native_worker_script'] = str(executor.worker_script)
                 distributed=executor.distributed
@@ -530,9 +583,15 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
                     payload['deployment']=dict(deployment=dict(manifest=distributed['release_manifest'],
                                                               layout=distributed['local_deployment_layout']))
                 def invoke(data):
-                    checked = subprocess.run([sys.executable, '-B', '-c', _HOST_PROBE],
-                                             input=json.dumps(data), text=True, capture_output=True, timeout=120)
+                    if getattr(executor,'local_pbs_horizon',None) and os.name=='posix':
+                        data=dict(data,local_probe_group=True)
+                    checked = run_local_readiness_probe([sys.executable, '-B', '-c', _HOST_PROBE],data)
                     if checked.returncode:
+                        if data.get('local_probe_group'):
+                            try:
+                                hold=json.loads(checked.stdout)
+                                if hold.get('status')=='HOLD':return hold
+                            except (ValueError,AttributeError):pass
                         return dict(status='HOLD', reason='LOCAL_Q3_PROBE_FAILED: '+checked.stderr.strip()[-1200:])
                     return json.loads(checked.stdout)
             else:

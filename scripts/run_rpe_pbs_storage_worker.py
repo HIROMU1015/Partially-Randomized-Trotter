@@ -24,6 +24,25 @@ def scan_timeout(seconds):
     return max(COMPUTE_DU_TIMEOUT, int(min(MAX_COMPUTE_DU_TIMEOUT, 2*seconds+30)))
 
 
+def next_storage_scan_age(record, *, max_age, sample_seconds):
+    """Keep low-water samples until safely before their existing expiry.
+
+    Near the reclaim threshold, failed or unfenced observations keep the
+    original cadence. This never extends an admission lease or excludes bytes.
+    """
+    report = (record or {}).get('report', {})
+    used, limit = report.get('used_bytes'), report.get('limit_bytes')
+    if type(limit) is not int or limit <= 0:
+        return sample_seconds
+    start = report.get('reclaim_start_bytes',limit*80//100)
+    if (report.get('accepting_new_jobs') is True and report.get('reason') is None
+            and type(used) is int and type(start) is int
+            and 0 <= used < min(start,limit*80//100)
+            and not report.get('reclaim_pending')):
+        return max(sample_seconds,max_age-2*sample_seconds)
+    return sample_seconds
+
+
 class GatewayStorage:
     def __init__(self, sample, *, max_age, local_clock=False, policy_fingerprint=None):
         self.policy_fingerprint = policy_fingerprint or (lambda policy: {key: policy[key] for key in ('limit_bytes', 'roots')})
@@ -544,7 +563,8 @@ def main():
                             record = publish()
                             marker.unlink(missing_ok=True)
                             active_generation = None
-                            if (record is None or not 0 <= time.time()-record['sampled_epoch'] < storage.SAMPLE_SECONDS
+                            due = next_storage_scan_age(record,max_age=observer.max_age,sample_seconds=storage.SAMPLE_SECONDS)
+                            if (record is None or not 0 <= time.time()-record['sampled_epoch'] < due
                                     or record['report'].get('reason') == 'STORAGE_USAGE_UNAVAILABLE'):
                                 active = dict(policy=observer.policy_fingerprint(policy),
                                               base_generation=observation.generation,
