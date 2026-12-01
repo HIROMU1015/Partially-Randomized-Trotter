@@ -365,3 +365,18 @@ def test_failed_workspace_reclamation_only_opens_attempts_with_git_workspaces(tm
     monkeypatch.setattr(storage, 'compact_failed_preparation_workspaces', lambda path: examined.append(path) or 0)
     assert storage._reclaim([str(spool)], [str(spool)], 100, 0, remeasure=False) == (100, 0)
     assert examined == [first, second]
+
+
+def test_du_disappearing_file_retry_keeps_total_deadline_and_owned_subprocess(tmp_path):
+    import subprocess
+    errors=subprocess.CalledProcessError(1,['du'],stderr='du: No such file or directory')
+    with patch.object(storage,'_du_output',side_effect=[errors,'4096\ttotal\n']) as du, \
+         patch.object(storage.time,'monotonic',side_effect=[10.,17.]):
+        assert storage._used_bytes([str(tmp_path)],timeout=20)==4096
+    assert [call.kwargs['timeout'] for call in du.call_args_list]==[20,13.]
+    with patch.object(storage,'_du_output',side_effect=errors) as du, \
+         patch.object(storage.time,'monotonic',side_effect=[10.,31.]):
+        import pytest
+        with pytest.raises(subprocess.TimeoutExpired):
+            storage._used_bytes([str(tmp_path)],timeout=20)
+    assert du.call_count==1

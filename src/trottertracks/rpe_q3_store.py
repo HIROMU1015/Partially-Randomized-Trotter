@@ -732,7 +732,7 @@ class JobStore:
                           VALUES(?,?,?,?,?,'QUEUED',?,?,?)''',
                        (job_id, method, encoded, request_sha, encoded_contract, now, now, persistent))
         else:
-            db.execute("UPDATE jobs SET state='QUEUED',enqueued_epoch=?,updated_epoch=?,eligibility=? WHERE job_id=?",
+            db.execute("UPDATE jobs SET state='QUEUED',enqueued_epoch=?,updated_epoch=?,eligibility=?,detail=json_remove(detail,'$.cancellation') WHERE job_id=?",
                        (now, now, persistent, job_id))
         self._write_eligibility_ephemeral(db,job_id,transient)
         self._event(db, job_id, 'RESERVE')
@@ -775,17 +775,23 @@ class JobStore:
                     self._event(db,job_id,'HOST_ELIGIBILITY_UPDATED' if available else 'HOST_ELIGIBILITY_HOLD',dict(eligibility_sha256=key))
                 return available
 
-    def cancel(self, method, job_id):
+    def cancel(self, method, job_id, *, cancellation=None):
         with self._connection(write=True) as db:
-            old = db.execute('SELECT method,state FROM jobs WHERE job_id=?', (job_id,)).fetchone()
+            old = db.execute('SELECT method,state,detail FROM jobs WHERE job_id=?', (job_id,)).fetchone()
             if old is None:
                 return False
             if old['method'] != method:
                 raise ValueError('Job method changed')
             if old['state'] != 'QUEUED':
                 return False
-            db.execute("UPDATE jobs SET state='CANCELLED',updated_epoch=? WHERE job_id=?", (time.time(), job_id))
-            self._event(db, job_id, 'CANCEL_QUEUED')
+            if cancellation is None:
+                db.execute("UPDATE jobs SET state='CANCELLED',updated_epoch=? WHERE job_id=?", (time.time(), job_id))
+            else:
+                detail = json.loads(old['detail'])
+                detail['cancellation'] = cancellation
+                db.execute("UPDATE jobs SET state='CANCELLED',updated_epoch=?,detail=? WHERE job_id=?",
+                           (time.time(), canonical(detail), job_id))
+            self._event(db, job_id, 'CANCEL_QUEUED', {'cancellation': cancellation} if cancellation else None)
             return True
 
     def claim(self, host_id, slots, cached_prefixes=(), allowed_jobs=None, host_fingerprints=None, *, assignment_detail=None, assignment_details=None, expected=None):

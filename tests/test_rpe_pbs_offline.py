@@ -848,22 +848,46 @@ def test_sampling_survives_worker_child_drain(monkeypatch):
     assert waited==[123]
 
 
-def test_session_restart_seeds_only_identical_fresh_measurement(tmp_path):
-    import time
+def test_shared_storage_observes_new_foreign_samples_without_wall_clock_comparison(tmp_path, monkeypatch):
     import run_rpe_pbs_storage_worker as launcher
     from trottertracks import rpe_worker_storage as storage
-    shared,sample=tmp_path/'shared.json',tmp_path/'session.json'
-    policy={'limit_bytes':100,'roots':[str(tmp_path)]}
-    record=dict(policy=policy,sampled_epoch=time.time()-3,report={'used_bytes':80,'accepting_new_jobs':True})
-    atomic(shared,record)
-    assert launcher.seed_fresh_storage_sample(shared,sample,policy,30,storage)
-    assert read(sample)==record
-    sample.unlink()
-    assert not launcher.seed_fresh_storage_sample(shared,sample,dict(policy,limit_bytes=90),30,storage)
-    record['sampled_epoch']-=60;atomic(shared,record)
-    assert not launcher.seed_fresh_storage_sample(shared,sample,policy,30,storage)
-    assert not sample.exists()
-
+    shared = tmp_path/'shared.json'
+    policy = {'limit_bytes':100,'roots':[str(tmp_path)]}
+    local = dict(clock_id='node-a:boot',epoch=1000.,monotonic=100.)
+    def clock():
+        return dict(local)
+    def generation(n, epoch, owner='node-b:boot', accepting=True):
+        record = dict(policy=policy,sampled_epoch=epoch,
+                      sample_clock=dict(clock_id=owner,epoch=epoch,monotonic=n),
+                      report=dict(used_bytes=80,accepting_new_jobs=accepting,measurement_seconds=60))
+        atomic(shared,record)
+    observer=launcher.SharedStorageObservation(policy,clock)
+    generation(20,2000.)
+    assert observer.observe(shared) is None  # unknown foreign generation on startup
+    local.update(epoch=1005.,monotonic=105.)
+    assert observer.observe(shared) is None
+    generation(25,2005.)
+    local.update(epoch=1010.,monotonic=110.)
+    record=observer.observe(shared)
+    assert record['sampled_epoch']==1005.
+    assert record['source_sampled_epoch']==2005.
+    assert record['report']['accepting_new_jobs']
+    active=dict(policy=policy,base_generation=observer.generation,timeout_seconds=150)
+    monkeypatch.setattr(launcher.time,'time',lambda:local['epoch'])
+    assert observer.in_progress(active,30)['started_epoch']==1005.
+    assert observer.in_progress(dict(active,base_generation=['wrong',25]),30) is None
+    local.update(epoch=1050.,monotonic=150.)
+    assert observer.observe(shared)==record  # repeated read never renews
+    assert observer.in_progress(active,30) is None
+    generation(20,2000.)  # a rolled-back receipt cannot become fresh
+    assert observer.observe(shared) is None
+    generation(35,2015.,accepting=False)
+    assert not observer.observe(shared)['report']['accepting_new_jobs']
+    # A same-boot sample can seed a restart at its actual monotonic age.
+    generation(147,1047.,owner='node-a:boot')
+    restarted=launcher.SharedStorageObservation(policy,clock)
+    assert restarted.observe(shared)['sampled_epoch']==1047.
+    assert launcher.SharedStorageObservation(dict(policy,limit_bytes=90),clock).observe(shared) is None
 
 def test_sampler_parent_waits_for_detached_child_after_abrupt_worker_exit(tmp_path):
     import subprocess

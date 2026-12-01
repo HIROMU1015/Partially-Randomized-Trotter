@@ -840,10 +840,11 @@ class ConcurrentExecutor(O.Executor):
             for task in tasks_with_status(self.state,'QUEUED'):
                 if task.status=='QUEUED' and task.owner[0]==self.method and task.owner[1] in configurations \
                         and task.rule['kind']!='preparation':
-                    self._cancel(task)
+                    self._cancel(task, cancellation=dict(reason='CONFIGURATION_PRICE_PRUNED'))
 
     def retire_queued_allocations(self, keys):
         """Retire only explicitly resolved/pruned allocations, not a changed ranking."""
+        reasons = keys if isinstance(keys, dict) else {}
         keys = set(keys)
         if not keys:return
         def identity(proposal):
@@ -853,7 +854,11 @@ class ConcurrentExecutor(O.Executor):
             for task in tasks_with_status(self.state,'QUEUED'):
                 if (task.status == 'QUEUED' and task.owner[0] == self.method
                         and task.rule['kind'] != 'preparation' and identity(task.proposal) in keys):
-                    self._cancel(task)
+                    decision = reasons.get(identity(task.proposal))
+                    if decision is None:
+                        self._cancel(task)
+                    else:
+                        self._cancel(task, cancellation=O.jsonable(decision))
 
     def _enqueue_demand(self, proposal):
         return self._enqueue(proposal, demand=True)
@@ -959,17 +964,19 @@ class ConcurrentExecutor(O.Executor):
         with self.state.cv:
             return list(self.state.observations.get(self.method, ()))
 
-    def _cancel(self,t):
+    def _cancel(self,t, *, cancellation=None):
         transition_task(self.state,t,'CANCELLED');self.state.reserved[t.view.method]-=1
         self.state.metrics['queued_cancelled']+=1;t.event.set()
         self.state.cv.notify_all()
-        t.view.log(event='CANCEL_QUEUED',job=t.job.name)
+        t.view.log(event='CANCEL_QUEUED',job=t.job.name, **({'cancellation': cancellation} if cancellation else {}))
 
     def hold_configuration(self,proposal,answer):
         super().hold_configuration(proposal,answer)
         with self.state.cv:
             for task in tasks_with_status(self.state,'QUEUED'):
-                if task.owner==(self.method,proposal['configuration_id']):self._cancel(task)
+                if task.owner==(self.method,proposal['configuration_id']):
+                    self._cancel(task, cancellation=dict(reason='CONFIGURATION_HELD',
+                                                         detail=answer.get('reason')))
             self.state.cv.notify_all()  # running workers finish and preserve their outcomes
 
     def _dispatch(self):
@@ -991,7 +998,7 @@ class ConcurrentExecutor(O.Executor):
         if not (self.run_dir/'STOP_REQUESTED.json').exists():return False
         with self.state.cv:
             for task in tasks_with_status(self.state,'QUEUED'):
-                self._cancel(task)
+                self._cancel(task, cancellation=dict(reason='USER_STOP_REQUESTED'))
             self.state.cv.notify_all()
         return True
 
@@ -1006,7 +1013,7 @@ class ConcurrentExecutor(O.Executor):
             for task in tasks_with_status(self.state,'QUEUED'):
                 if task.status=='QUEUED':
                     task.error=str(error)
-                    try:self._cancel(task)
+                    try:self._cancel(task, cancellation=dict(reason='EXECUTOR_FAILURE'))
                     except OSError:pass  # the queue event is already released
             self.state.cv.notify_all()
 
@@ -1287,7 +1294,7 @@ class ConcurrentExecutor(O.Executor):
                     if (self.method is None and getattr(s, 'retain_queued_preparation', False)
                             and t.demand and t.rule['kind'] == 'preparation'):
                         continue
-                    self._cancel(t)
+                    self._cancel(t, cancellation=dict(reason='EXECUTOR_CLOSE'))
             while (any(t.status=='RUNNING'and(self.method is None or t.view.method==self.method)for t in s.tasks.values())
                    or (self.wait_for_running and any(self.method is None or job.parent.name==self.method for job in s.external))):
                 s.cv.wait(.1)
@@ -4702,21 +4709,12 @@ class DistributedExecutor(ConcurrentExecutor):
     def _late_parent_replay(self, hold, view, proposal, parent_job, request):
         """Retire only an unowned replay; accept a late parent with exact durable ownership."""
         job=view.job_dir(proposal)
-        with self.state.cv:
-            row=self.store.row(job.name)
-            if row is not None and row['state']=='QUEUED' and row.get('attempt_id') is None:
-                if row.get('detail',{}).get('prelaunch_recovery'):
-                    return False
-                task=self.state.tasks.get(job)
-                if task is not None:
-                    if task.status!='QUEUED':return False
-                    view._cancel(task)
-                else:
-                    self.store.cancel(view.method,job.name)
-                row=self.store.row(job.name)
-            if (row is not None and (row['state']!='CANCELLED' or row.get('attempt_id') is not None)
-                    or (job/'LAUNCH.json').exists() or (job/'STARTING.json').exists()):
-                return False
+        row=self.store.row(job.name)
+        if row and (row['state'] not in ('QUEUED','CANCELLED') or row.get('attempt_id') is not None
+                    or row.get('detail',{}).get('prelaunch_recovery')):
+            return False
+        if (job/'LAUNCH.json').exists() or (job/'STARTING.json').exists():
+            return False
         database=Path(hold['parent_directory'])/'distributed/QUEUE.sqlite3'
         if not database.is_file():return False
         db=sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True)
@@ -4733,8 +4731,28 @@ class DistributedExecutor(ConcurrentExecutor):
         if not view.same_route(parent_job,proposal['configuration_id']):
             return False
         result=view.ingest_prior(parent_job,proposal)
-        return bool(result and result['status'] in (O.PASS,O.FAIL,'INCONCLUSIVE'))
-
+        if not result or result['status'] not in (O.PASS,O.FAIL,'INCONCLUSIVE'):
+            return False
+        decision=dict(reason='PRIOR_Q3_LATE_PARENT_VALIDATED', status=result['status'],
+                      parent_job_id=parent_job.name)
+        with self.state.cv:
+            row=self.store.row(job.name)
+            if (job/'LAUNCH.json').exists() or (job/'STARTING.json').exists():
+                return False
+            if row is not None and row['state']=='QUEUED' and row.get('attempt_id') is None:
+                if row.get('detail',{}).get('prelaunch_recovery'):
+                    return False
+                task=self.state.tasks.get(job)
+                if task is not None:
+                    if task.status!='QUEUED':return False
+                    view._cancel(task, cancellation=decision)
+                else:
+                    self.store.cancel(view.method,job.name,cancellation=decision)
+                row=self.store.row(job.name)
+            if (row is not None and (row['state']!='CANCELLED' or row.get('attempt_id') is not None)
+                    or (job/'LAUNCH.json').exists() or (job/'STARTING.json').exists()):
+                return False
+        return True
 
     def replay_prior_q3(self, *, wait=True):
         """Dispatch authorized exact replays; nonblocking calls retain unresolved holds."""
@@ -4947,12 +4965,13 @@ class DistributedExecutor(ConcurrentExecutor):
             self.state.cv.notify_all()
         return True
 
-    def _cancel(self, task):
+    def _cancel(self, task, *, cancellation=None):
         row = self.store.row(task.job.name)
         if row and row['state'] == 'QUEUED' and row['detail'].get('prelaunch_recovery') is True:
-            super()._cancel(task)  # preserve the original reservation for the next Resume
+            super()._cancel(task, cancellation=cancellation)  # preserve the original reservation for the next Resume
             return
-        if self.store.cancel(task.view.method, task.job.name): super()._cancel(task)
+        if self.store.cancel(task.view.method, task.job.name, cancellation=cancellation):
+            super()._cancel(task, cancellation=cancellation)
 
     def launched(self, method):
         return self.store.counts(method, started_only=True)

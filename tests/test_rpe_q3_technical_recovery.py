@@ -697,3 +697,29 @@ def test_late_unknown_predecessor_compared_with_retry_even_after_drain(tmp_path,
     resumed = S.run('FULL_PF',[candidate],{('cid',(5,7)):answer(job)},None,dict(scaled_shots=policy),
                     Fraction(S.EPSILON)**2,0,held=[retained],reconcile=recovery_result_check(ex,[retained]))
     assert S.recovery_report([retained],resumed,[])[0]['reason'] == 'CONFLICTING_Q3_RESULTS'
+
+
+def test_recovery_reporting_preserves_selector_pruning_after_queue_cancellation(tmp_path):
+    from types import SimpleNamespace
+    from trottertracks.rpe_q3_store import JobStore
+    hold=dict(configuration_id='c',job_id='old',N_X=[1],N_Y=[2],technical_recovery=True)
+    proposal=dict(configuration_id='c',N_X=[1],N_Y=[2],route=dict(kind='artificial'))
+    store=JobStore(tmp_path/'queue.sqlite3')
+    assert store.reserve('FULL_PF','current',proposal,1,True)
+    decision=dict(status='COST_PRUNED',reason=S.METHOD_COST_LIMIT,method_cost_cutoff=6)
+    assert store.cancel('FULL_PF','current',cancellation=decision)
+    assert store.row('current')['detail']['cancellation']==decision
+    executor=SimpleNamespace(store=store,job_dir=lambda p:Path('current'))
+    result=dict(stop_reason='UNRESOLVED_SCALED_SCOPE',by_configuration=[
+        dict(configuration_id='c',allocations=[dict(vector=(1,2),**decision)])])
+    report,=S.recovery_report([hold],result,[],executor)
+    assert report['status']=='COST_PRUNED'
+    assert report['queue_state']=='CANCELLED'
+    assert report['reason']==S.METHOD_COST_LIMIT
+    assert report['method_cost_cutoff']==6
+    import sqlite3
+    with sqlite3.connect(store.path) as db:
+        event=db.execute("SELECT detail FROM events WHERE event='CANCEL_QUEUED'").fetchone()[0]
+    assert json.loads(event)['cancellation']==decision
+    assert store.reserve('FULL_PF','current',proposal,1,True)
+    assert 'cancellation' not in store.row('current')['detail']

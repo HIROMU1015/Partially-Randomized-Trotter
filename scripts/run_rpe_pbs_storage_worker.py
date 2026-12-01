@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Start the fixed PBS transport with allocation-local gateway storage samples."""
+import fcntl
 import hashlib
 import json
 import os
@@ -93,19 +94,62 @@ class GatewayStorage:
         return unavailable
 
 
-def seed_fresh_storage_sample(shared_sample, sample, expected_policy, max_age, storage):
-    """Reuse the previous session's actual fresh scan, never renew its epoch."""
-    try:
-        record = json.loads(shared_sample.read_bytes())
-        if (record['policy'] == expected_policy
-                and 0 <= time.time()-record['sampled_epoch'] <= max_age):
-            # Caller verifies the shared filename's policy, but compare the
-            # complete expected policy as well before accepting its sample.
-            storage.atomic_json(sample, record)
-            return True
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return False
+class SharedStorageObservation:
+    """Translate shared receipts to this node's clock without renewing them.
+
+    Same-boot monotonic timestamps are comparable. For a foreign clock, a
+    changed generation after the previous successful read bounds its age.
+    """
+    def __init__(self, policy, clock):
+        self.policy, self.clock = policy, clock
+        self.generation = None
+        self.last_poll = None
+        self.receipt = None
+        self.seen = {}
+
+    def observe(self, path):
+        now = self.clock()
+        try:
+            record = json.loads(path.read_bytes())
+            source = record['sample_clock']
+            generation = [source['clock_id'], source['monotonic']]
+            if (record['policy'] != self.policy or not isinstance(source['clock_id'], str)
+                    or type(source['monotonic']) not in (int, float)
+                    or not 0 <= source['monotonic'] < float('inf')
+                    or record['sampled_epoch'] != source['epoch']
+                    or not isinstance(record['report'], dict)):
+                return None
+        except FileNotFoundError:
+            self.last_poll = now['monotonic']
+            self.generation, self.receipt = None, None
+            return None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if generation != self.generation:
+            if source['monotonic'] <= self.seen.get(source['clock_id'], -1):
+                # Do not renew a previously observed or rolled-back receipt.
+                return None
+            self.seen[source['clock_id']] = source['monotonic']
+            anchor = (source['monotonic'] if source['clock_id'] == now['clock_id']
+                      else self.last_poll)
+            # A delayed observation after a long I/O outage is not fresh.
+            self.generation, self.receipt = generation, None
+            if anchor is not None and 0 <= now['monotonic']-anchor:
+                self.receipt = dict(record, sampled_epoch=now['epoch']-(now['monotonic']-anchor),
+                                    source_sampled_epoch=record['sampled_epoch'])
+        self.last_poll = now['monotonic']
+        return self.receipt
+
+    def in_progress(self, active, max_age):
+        """Only a real shared scan started against this observed generation."""
+        if (self.receipt is None or active['policy'] != self.policy
+                or active['base_generation'] != self.generation
+                or not 0 <= time.time()-self.receipt['sampled_epoch'] <= max_age):
+            return None
+        # A conservative lower bound on the scan's start; expiry is never
+        # later than the actual scan's deadline.
+        return dict(policy=self.policy, started_epoch=self.receipt['sampled_epoch'],
+                    timeout_seconds=active['timeout_seconds'])
 
 
 def configure_artifact_transport(launcher):
@@ -335,6 +379,7 @@ def main():
         raise ValueError('PBS profile is outside its allocation')
     sys.path.insert(0, str(script.parents[1]/'src'))
     from trottertracks import rpe_worker_storage as storage
+    from trottertracks.rpe_q3_timing import stamp
     sample = directory/'STORAGE_USAGE_GATEWAY.json'
     compute_sampling = profile['pbs'].get('compute_storage_sampling') is True
     sample_report = storage.report
@@ -345,7 +390,7 @@ def main():
         from trottertracks import _pbs_storage_report as sampler
         sample_report = sampler.report
     observer = GatewayStorage(sample, max_age=30 if compute_sampling else 2*storage.SAMPLE_SECONDS, local_clock=compute_sampling,
-                              policy_fingerprint=sampler.policy_identity if sampler else None)
+                              policy_fingerprint=(sampler or storage).policy_identity if compute_sampling else None)
     storage.report = observer.report
     os.environ.update(RPE_PBS_OPERATIONAL_LAUNCHER=str(launcher),
                       RPE_PBS_TRANSPORT_ROOT=str(script.parents[1]))
@@ -362,20 +407,23 @@ def main():
     stop_sampling = threading.Event()
     if compute_sampling and profile.get('storage_limit') and not worker_only:
         policy = dict(profile['storage_limit'], sample_path=str(sample))
-        if sampler:
-            policy['exclusion_file'] = str(sampler.storage_exclusion_file(profile['storage_limit']))
+        policy['exclusion_file'] = str((sampler or storage).storage_exclusion_file(profile['storage_limit']))
 
         # A shared-filesystem policy can have several physical reservations.
         # Reuse the existing report lock/cache for exactly that byte policy;
         # each allocation still gets its own fresh receipt and observation.
-        policy_key = hashlib.sha256(json.dumps(observer.policy_fingerprint(policy),
-                                               sort_keys=True).encode()).hexdigest()[:16]
+        initial_identity = observer.policy_fingerprint(policy)
+        def policy_key(identity):
+            return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
         configured_sample = Path(profile['storage_limit']['sample_path'])
-        shared_sample = configured_sample.with_name('STORAGE_COMPUTE_'+policy_key+'.json')
+        legacy_sample = configured_sample.with_name('STORAGE_COMPUTE_'+policy_key(initial_identity)+'.json')
+        # One lock/receipt per stable set of accounting roots. The full policy
+        # (including exclusions) must match before a receipt can be reused.
+        base_identity = {k:v for k,v in initial_identity.items() if k != 'excluded_paths'}
+        shared_sample = configured_sample.with_name('STORAGE_COMPUTE_CLOCKED_'+policy_key(base_identity)+'.json')
         shared_policy = dict(policy, sample_path=str(shared_sample))
-        seed_fresh_storage_sample(shared_sample, sample, observer.policy_fingerprint(policy),
-                                  observer.max_age, storage)
-
+        shared_active = shared_sample.with_suffix('.active.json')
+        shared_lock = shared_sample.with_suffix('.sampler.lock')
         # Admission uses one allocation-local measurement. The previous
         # sampler mixed multiple full-directory rechecks into that measurement,
         # leaving no current capacity offer for minutes.
@@ -425,67 +473,118 @@ def main():
             except OSError:
                 pass
             timeout = COMPUTE_DU_TIMEOUT
-            try:
-                previous = json.loads(shared_sample.read_bytes())
-                if previous['policy'] == observer.policy_fingerprint(policy):
-                    timeout = scan_timeout(previous['report'].get('measurement_seconds'))
-            except (OSError, KeyError, ValueError, TypeError):
-                pass
-            while not stop_sampling.is_set():
-                marker = observer.in_progress
-                temp = marker.with_suffix('.tmp')
-                retry_measurement = False
+            # Scan duration is useful across clock domains; the old receipt
+            # is not trusted merely because it exists.
+            for previous_path in (legacy_sample, shared_sample):
                 try:
-                    started = time.monotonic()
-                    temp.write_text(json.dumps(dict(policy=observer.policy_fingerprint(policy),
-                                                    started_epoch=time.time(), timeout_seconds=timeout)))
-                    os.replace(temp, marker)
-                    # No spool/caches on this measurement-only path.
-                    # The same byte policy and exclusions still apply.
-                    result = sample_report(shared_policy, refresh=False, proactive=True, measurement_only=True,
-                                           du_timeout=timeout)
-                    if result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
-                        if time.monotonic()-started >= timeout:
-                            print('PBS storage measurement unavailable after %ds' % timeout, file=sys.stderr, flush=True)
-                            timeout = min(MAX_COMPUTE_DU_TIMEOUT, 2*timeout)
+                    previous = json.loads(previous_path.read_bytes())
+                    if previous['policy'] == observer.policy_fingerprint(policy):
+                        timeout = max(timeout, scan_timeout(previous['report'].get('measurement_seconds')))
+                except (OSError, KeyError, ValueError, TypeError):
+                    pass
+            marker = observer.in_progress
+            observation = SharedStorageObservation(initial_identity, stamp)
+            published = None
+            active_generation = None
+
+            def publish():
+                nonlocal published, timeout
+                record = observation.observe(shared_sample)
+                if record is not None and observation.generation != published:
+                    storage.atomic_json(sample, record)
+                    published = observation.generation
+                    measured = record['report']
+                    # Learn another node's actual sweep duration as well.
+                    suggested = scan_timeout(measured.get('measurement_seconds'))
+                    if measured.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
+                        timeout = max(timeout, suggested)
                     else:
-                        timeout = scan_timeout(result.get('measurement_seconds'))
-                    # Preserve the actual sample epoch, not the time a second
-                    # allocation reads it. An unavailable scan never renews a
-                    # previously positive measurement.
-                    try:
-                        record = json.loads(shared_sample.read_bytes())
-                        if record['policy'] != observer.policy_fingerprint(policy) or record['report'] != result:
-                            raise ValueError('Shared measurement unavailable')
-                        retry_measurement = result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE'
-                        # Preserve a still-valid positive receipt on a transient
-                        # read failure. Its original epoch and admission expiry
-                        # are unchanged; a real quota hold replaces it normally.
-                        if not (retry_measurement and observer.report(policy).get('accepting_new_jobs')):
-                            storage.atomic_json(sample, record)
-                    except (OSError, ValueError, KeyError, TypeError):
-                        storage.atomic_json(sample, dict(policy=observer.policy_fingerprint(policy),
-                            sampled_epoch=time.time(), report=dict(limit_bytes=policy['limit_bytes'],
-                            used_bytes=None, accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE')))
-                    if result and result.get('reclaim_pending'):
+                        timeout = suggested
+                    if measured.get('reclaim_pending'):
                         maintenance_due.set()
+                return record
+
+            def unavailable():
+                storage.atomic_json(sample, dict(policy=observer.policy_fingerprint(policy),
+                    sampled_epoch=time.time(), report=dict(limit_bytes=policy['limit_bytes'],
+                    used_bytes=None, accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE')))
+
+            while not stop_sampling.is_set():
+                try:
+                    identity = observer.policy_fingerprint(policy)
+                    if identity != observation.policy:
+                        observation = SharedStorageObservation(identity, stamp)
+                        published, active_generation = None, None
+                        marker.unlink(missing_ok=True)
+                    shared_sample.parent.mkdir(parents=True, exist_ok=True)
+                    publish()
+                    with shared_lock.open('a+b') as lock:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            # A different allocation measures the same policy.
+                            # Follow its receipt and real scan, without du or
+                            # comparing the two nodes' wall-clock timestamps.
+                            try:
+                                publish()
+                                active = json.loads(shared_active.read_bytes())
+                                generation = active['scan_clock']
+                                if generation != active_generation:
+                                    marker.unlink(missing_ok=True)
+                                    local = observation.in_progress(active, observer.max_age)
+                                    if local is not None:
+                                        storage.atomic_json(marker, local)
+                                    active_generation = generation
+                            except (OSError, ValueError, KeyError, TypeError):
+                                marker.unlink(missing_ok=True)
+                                active_generation = None
+                        else:
+                            # Another allocation may have completed since the
+                            # pre-lock read. Never initiate a redundant fresh scan.
+                            record = publish()
+                            marker.unlink(missing_ok=True)
+                            active_generation = None
+                            if (record is None or not 0 <= time.time()-record['sampled_epoch'] < storage.SAMPLE_SECONDS
+                                    or record['report'].get('reason') == 'STORAGE_USAGE_UNAVAILABLE'):
+                                active = dict(policy=observer.policy_fingerprint(policy),
+                                              base_generation=observation.generation,
+                                              scan_clock=stamp(), timeout_seconds=timeout)
+                                storage.atomic_json(shared_active, active)
+                                storage.atomic_json(marker, dict(policy=active['policy'],
+                                                    started_epoch=time.time(), timeout_seconds=timeout))
+                                try:
+                                    started = time.monotonic()
+                                    result = sample_report(shared_policy, refresh=True, proactive=True,
+                                                           measurement_only=True, du_timeout=timeout)
+                                    if result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
+                                        if time.monotonic()-started >= timeout or result.get('measurement_error') == 'TimeoutExpired':
+                                            print('PBS storage measurement unavailable after %ds' % timeout, file=sys.stderr, flush=True)
+                                            timeout = min(MAX_COMPUTE_DU_TIMEOUT, 2*timeout)
+                                    else:
+                                        timeout = scan_timeout(result.get('measurement_seconds'))
+                                    prior = published
+                                    publish()
+                                    if published == prior:
+                                        # No new durable capacity measurement.
+                                        unavailable()
+                                    if result.get('reclaim_pending'):
+                                        maintenance_due.set()
+                                finally:
+                                    shared_active.unlink(missing_ok=True)
+                                    marker.unlink(missing_ok=True)
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                     if isinstance(error, subprocess.TimeoutExpired):
-                        print('PBS storage scan timed out after %ds' % timeout, file=sys.stderr, flush=True)
                         timeout = min(MAX_COMPUTE_DU_TIMEOUT, 2*timeout)
-                        retry_measurement = True
                     try:
-                        storage.atomic_json(sample, dict(policy=observer.policy_fingerprint(policy),
-                            sampled_epoch=time.time(), report=dict(limit_bytes=policy['limit_bytes'],
-                            used_bytes=None, accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE')))
-                    except OSError:
-                        pass  # last sample ages out; next scan retries
-                finally:
-                    try:
+                        unavailable()
                         marker.unlink(missing_ok=True)
                     except OSError:
-                        pass
-                stop_sampling.wait(min(5, storage.SAMPLE_SECONDS) if retry_measurement else storage.SAMPLE_SECONDS)
+                        pass  # old sample ages out; next scan retries
+                stop_sampling.wait(storage.SAMPLE_SECONDS)
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError:
+                pass
 
         threads = [threading.Thread(target=maintain_storage, name='pbs-storage-maintenance', daemon=True),
                    threading.Thread(target=sample_storage, name='pbs-storage-sample', daemon=True)]

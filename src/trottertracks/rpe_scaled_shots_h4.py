@@ -502,7 +502,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                             deferred.pop(key)
                     retired.intersection_update(terminal)
                 if terminal - retired:
-                    retire_allocations(terminal - retired)
+                    retire_allocations({key: {
+                        field: registered[key][1][field]
+                        for field in ('status', 'reason', 'method_cost_cutoff')
+                        if field in registered[key][1]
+                    } for key in terminal - retired})
                     retired.update(terminal)
             heads = [rows[0] for rows in series]
             series_dirty = False

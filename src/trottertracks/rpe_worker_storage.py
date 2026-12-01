@@ -19,6 +19,7 @@ import time
 import uuid
 
 from .rpe_q3_coordinator import atomic_json, _sync_directory
+from .rpe_q3_timing import stamp
 from .rpe_preparation_artifacts import worker_cache
 from .rpe_dp_prefix_reuse import PrefixStore
 
@@ -363,6 +364,7 @@ def _used_bytes(roots, *, timeout=10, excluded_paths=()):
         return 0
     command = ['du', '--summarize', '--total', '--block-size=1',
                *('--exclude='+path for path in excluded_paths), '--', *map(str, distinct)]
+    deadline = time.monotonic() + timeout
     try:
         output = _du_output(command, text=True, stderr=subprocess.PIPE, timeout=timeout)
     except subprocess.CalledProcessError as error:
@@ -371,7 +373,10 @@ def _used_bytes(roots, *, timeout=10, excluded_paths=()):
         errors = [line for line in (error.stderr or '').splitlines() if line.strip()]
         if not errors or not all('No such file or directory' in line for line in errors):
             raise
-        output = subprocess.check_output(command, text=True, stderr=subprocess.PIPE, timeout=timeout)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, timeout) from error
+        output = _du_output(command, text=True, stderr=subprocess.PIPE, timeout=remaining)
     return int(output.splitlines()[-1].split('\t', 1)[0])
 
 
@@ -1413,7 +1418,11 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                 measured['admission_sample'] = True
             measured['measurement_seconds'] = time.monotonic()-started
             try:
-                atomic_json(sample, dict(policy=identity, cleanup=cleanup, sampled_epoch=time.time(), report=measured))
+                clock = stamp()
+                receipt = dict(policy=identity, cleanup=cleanup, sampled_epoch=clock['epoch'], report=measured)
+                if measurement_only:
+                    receipt['sample_clock'] = clock
+                atomic_json(sample, receipt)
             except OSError as error:
                 if error.errno not in (errno.ENOSPC,errno.EDQUOT):raise
                 # The measurement remains valid even when its diagnostic

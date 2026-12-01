@@ -223,13 +223,20 @@ def recovery_report(held, result, exclusions, executor=None):
                                 conflicting_results=row['conflicting_results']))
             continue
         job_id = None
+        queue_state = None
         if executor is not None and getattr(executor,'store',None) is not None and (group or executor.route(cid)):
             proposal = dict(configuration_id=cid, vector=vector)
             job_id = executor.job_dir(proposal).name
             current = executor.store.row(job_id)
             if current and current['request'].get('configuration_id') == cid and all(
                     current['request'].get(key) == h[key] for key in ('N_X','N_Y')):
-                status, reason = current['state'], (current.get('detail') or {}).get('reason')
+                queue_state = current['state']
+                # Retirement of an unstarted queue reservation is not itself
+                # the scientific decision. Preserve the selector's reason.
+                if queue_state != 'CANCELLED' or status not in (O.PASS, O.FAIL, 'INCONCLUSIVE', 'COST_PRUNED', 'TECHNICAL_HOLD'):
+                    status, reason = queue_state, (current.get('detail') or {}).get('reason')
+                    if queue_state == 'CANCELLED':
+                        reason = (current.get('detail') or {}).get('cancellation', {}).get('reason') or reason
             elif (wait := waiting.get((cid,job_id))):
                 status, reason = 'DISPATCH_PENDING', wait.get('reason')
             else:
@@ -253,8 +260,13 @@ def recovery_report(held, result, exclusions, executor=None):
                 status, reason = 'PREPARATION_WAIT', group['needs']
             elif status in (None, 'PENDING'):
                 status, reason = 'SELECTION_WAIT', result['stop_reason']
-        records.append(dict(job_id=h['job_id'], configuration_id=cid, N_X=h['N_X'], N_Y=h['N_Y'],
-                            status=status, reason=reason, current_job_id=job_id))
+        record = dict(job_id=h['job_id'], configuration_id=cid, N_X=h['N_X'], N_Y=h['N_Y'],
+                      status=status, reason=reason, current_job_id=job_id)
+        if queue_state == 'CANCELLED':
+            record['queue_state'] = queue_state
+        if status == 'COST_PRUNED' and 'method_cost_cutoff' in row:
+            record['method_cost_cutoff'] = row['method_cost_cutoff']
+        records.append(record)
     return records
 
 
@@ -728,7 +740,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                             deferred.pop(key)
                     retired.intersection_update(terminal)
                 if terminal - retired:
-                    retire_allocations(terminal - retired)
+                    retire_allocations({key: {
+                        field: registered[key][1][field]
+                        for field in ('status', 'reason', 'method_cost_cutoff')
+                        if field in registered[key][1]
+                    } for key in terminal - retired})
                     retired.update(terminal)
             heads = [rows[0] for rows in series]
             series_dirty = False

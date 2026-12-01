@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+import pytest
 from unittest.mock import Mock
 
 from trottertracks.rpe_local0_search import Gateway, RequestError
@@ -374,7 +375,8 @@ def test_nonblocking_replay_keeps_pending_exact_owner_and_late_parent_hold(tmp_p
     assert len(ex.prior_q3_holds) == 1
 
 
-def test_late_parent_accepted_receipt_cancels_only_unowned_replay_and_reuses(tmp_path):
+@pytest.mark.parametrize('parent_accepted,valid_result', [(True,True),(False,True),(True,False)])
+def test_late_parent_accepted_receipt_cancels_only_unowned_replay_and_reuses(tmp_path,parent_accepted,valid_result):
     from trottertracks.rpe_q3_store import JobStore
     from types import SimpleNamespace
     import threading
@@ -389,7 +391,8 @@ def test_late_parent_accepted_receipt_cancels_only_unowned_replay_and_reuses(tmp
     row,=old.claim('old-host',1,allowed_jobs=[job.name])
     old.update('old-host',job.name,row['attempt_id'],'RUNNING')
     old.update('old-host',job.name,row['attempt_id'],'COMPLETED_PENDING_TRANSFER')
-    old.complete('old-host',job.name,row['attempt_id'],row['request_sha256'],{'OUTCOME.json':'fixture'})
+    if parent_accepted:
+        old.complete('old-host',job.name,row['attempt_id'],row['request_sha256'],{'OUTCOME.json':'fixture'})
     (job/'OUTCOME.json').write_text('{}')
     (job/'LAUNCH.json').write_text(json.dumps({'host_id':'old-host','attempt_id':row['attempt_id']}))
     successor=tmp_path/'successor'
@@ -404,10 +407,15 @@ def test_late_parent_accepted_receipt_cancels_only_unowned_replay_and_reuses(tmp
     view=Mock(method='PR_PAULI')
     view.job_dir.return_value=successor/'jobs'/'PR_PAULI'/job.name
     view.same_route.return_value=True
-    view.ingest_prior.return_value={'status':FAIL}
+    view.ingest_prior.return_value={'status':FAIL if valid_result else 'UNKNOWN'}
     ex.for_method=Mock(return_value=view)
-    assert ex.replay_prior_q3(wait=False)
+    assert ex.replay_prior_q3(wait=False) is (parent_accepted and valid_result)
+    if not (parent_accepted and valid_result):
+        assert ex.store.row(job.name)['state']=='QUEUED'
+        assert len(ex.prior_q3_holds)==1
+        return
     assert ex.store.row(job.name)['state']=='CANCELLED'
+    assert ex.store.row(job.name)['detail']['cancellation']['reason']=='PRIOR_Q3_LATE_PARENT_VALIDATED'
     assert ex.store.row(job.name)['attempt_id'] is None
     assert ex.prior_q3_holds==[]
     view._enqueue.assert_not_called()
