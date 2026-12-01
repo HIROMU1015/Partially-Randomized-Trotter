@@ -378,8 +378,11 @@ def _run_adapter(profile, attempt, mode, output):
             except Exception as error:
                 # A launched adapter still needs its exit receipt on marker/log failure.
                 launch_error = error
-        with Resources.sample_q3_execution(process.pid, measurement_assignment is not None) as sample:
-            code, stopped = PBSAttempt.wait_adapter(process, attempt, owner, exclusive)
+        try:
+            with Resources.sample_q3_execution(process.pid, measurement_assignment is not None) as sample:
+                code, stopped = PBSAttempt.wait_adapter(process, attempt, owner, exclusive)
+        finally:
+            process.wait()  # Preserve ownership on a monitoring error, as in the native worker.
     receipt = dict(returncode=code if code >= 0 else None, signal=-code if code < 0 else None,
                    wall_seconds=time.monotonic() - started, automatic_retry=False)
     destination = 'PROCESS_RETURN.json' if mode == 'execute' else 'WORKER_' + mode.upper() + '_RETURN.json'
@@ -815,20 +818,27 @@ class Worker:
         with (attempt / 'WORKER_SUPERVISOR.log').open('a') as log:
             process = subprocess.Popen(command, cwd=profile['root'], env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            self.processes[attempt] = process
         exclusive(attempt / 'SUPERVISOR_LAUNCH.json', dict(pid=process.pid, epoch=time.time()))
-        self.processes[attempt] = process
+
+    def _poll_supervisor(self, attempt, process):
+        code = process.poll()
+        if code is not None and self.processes.pop(attempt, None) is process:
+            # A collection thread and the worker loop may observe the same exit.
+            event(self.profile, 'SUPERVISOR_RETURN', job_id=attempt.parent.name, attempt_id=attempt.name,
+                  returncode=code if code >= 0 else None, signal=-code if code < 0 else None)
+        return code
+
+    def _reap_supervisors(self):
+        # Transfer can retire the attempt before its detached supervisor exits.
+        for attempt, process in self.processes.copy().items():
+            self._poll_supervisor(attempt, process)
 
     def _reconcile(self, attempt, assignment):
-        state = read(attempt / 'WORKER_STATE.json')
         process = self.processes.get(attempt)
-        if process is not None:
-            code = process.poll()
-            if code is None:
-                return read(attempt / 'WORKER_STATE.json')
-            self.processes.pop(attempt)
-            event(self.profile, 'SUPERVISOR_RETURN', job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
-                  returncode=code if code >= 0 else None, signal=-code if code < 0 else None)
-            state = read(attempt / 'WORKER_STATE.json')
+        if process is not None and self._poll_supervisor(attempt, process) is None:
+            return read(attempt / 'WORKER_STATE.json')
+        state = read(attempt / 'WORKER_STATE.json')
         proof = state.get('detail', {}).get('pbs_attempt_exit')
         if state['state'] in ('STARTING', 'RUNNING', 'UNKNOWN') and (attempt / PBSAttempt.OWNER).is_file():
             if not proof:
@@ -1049,6 +1059,7 @@ class Worker:
             self._receive_assignment(assignment)
 
     def tick(self, acquire=True):
+        self._reap_supervisors()
         for attempt, assignment in list(self.records.items()):
             try:self._service_attempt(attempt, assignment)
             except OSError as error:
@@ -1085,10 +1096,13 @@ class Worker:
         finally:
             # Stopping polling never signals the detached scientific process.
             event(self.profile, 'WORKER_STOP', pending=self.pending())
-            self.lock.close()
+            self.close()
 
     def close(self):
-        self.lock.close()
+        try:
+            self._reap_supervisors()
+        finally:
+            self.lock.close()
 
 
 def mailbox(profile, action, payload=None):

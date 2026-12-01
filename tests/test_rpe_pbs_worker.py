@@ -283,6 +283,7 @@ class AdmissionTests(unittest.TestCase):
     def worker(self, directory):
         worker = P.AllocationWorker.__new__(P.AllocationWorker)
         worker.directory = Path(directory)
+        worker.processes = {}
         worker.deadline = time.monotonic()+1
         worker.minimum_task_seconds = 5
         worker.idle_release_seconds = 0
@@ -636,5 +637,6 @@ def test_pipeline_disk_full_does_not_drop_owner_or_other_receipts(tmp_path):
     def reconcile(path,assignment):
         calls.append(assignment['job_id'])
         if assignment['job_id']=='a':raise OSError(errno.ENOSPC,'fixture')
-    worker=SimpleNamespace(records=attempts,_service_attempt=reconcile,_poll_assignments=lambda acquire:37)
+    worker=SimpleNamespace(records=attempts,_reap_supervisors=lambda:None,
+                           _service_attempt=reconcile,_poll_assignments=lambda acquire:37)
     assert W.Worker.tick(worker)==37 and calls==['a','b'] and len(attempts)==2

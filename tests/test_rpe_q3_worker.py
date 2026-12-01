@@ -804,6 +804,84 @@ print(json.dumps(dict(limit=getattr(sys,'get_int_max_str_digits',lambda:0)(),
             self.assertFalse((attempt/'SCIENTIFIC_STARTING.json').exists())
             resumed.close()
 
+    def test_terminal_attempt_reaps_supervisor_after_transfer_or_supersession(self):
+        import os
+        from trottertracks import _pipeline_pbs_q3_worker as packaged
+
+        for module, terminal in ((W, 'TRANSFERRED'), (W, 'SUPERSEDED'), (packaged, 'TRANSFERRED')):
+            with self.subTest(module=module.__name__, terminal=terminal), tempfile.TemporaryDirectory() as directory:
+                profile, assignment = fixture(directory)
+                worker = module.Worker(profile, 'http://127.0.0.1:1', transport=FakeController(assignment))
+                try:
+                    worker._acquire(assignment)
+                    attempt, = worker.records
+                    if module is W:
+                        worker._open_native_lanes()
+                    module.save_state(attempt, terminal)
+                    original = (attempt/'WORKER_STATE.json').read_bytes()
+                    with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read(); sys.exit(7)'],
+                                          stdin=subprocess.PIPE) as child:
+                        worker.processes[attempt] = child
+                        worker.tick(acquire=False)
+                        self.assertIs(worker.processes.get(attempt), child)
+                        child.stdin.close()
+                        # Observe an exit without consuming the worker's wait status.
+                        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                        worker.tick(acquire=False)
+                        worker.tick(acquire=False)
+                        self.assertNotIn(attempt, worker.processes)
+                        with self.assertRaises(ChildProcessError):
+                            os.waitpid(child.pid, os.WNOHANG)
+                    events = [json.loads(row) for row in (worker.work/'WORKER_EVENTS.jsonl').read_text().splitlines()]
+                    returns = [e for e in events if e['event'] == 'SUPERVISOR_RETURN']
+                    self.assertEqual([(e['job_id'], e['attempt_id'], e['returncode']) for e in returns],
+                                     [(assignment['job_id'], assignment['attempt_id'], 7)])
+                    self.assertEqual((attempt/'WORKER_STATE.json').read_bytes(), original)
+                finally:
+                    worker.close()
+
+    def test_failed_launch_marker_still_tracks_child_through_close(self):
+        import os
+        from trottertracks import _pipeline_pbs_q3_worker as packaged
+
+        for module in (W, packaged):
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as directory:
+                profile, assignment = fixture(directory)
+                worker = module.Worker(profile, 'http://127.0.0.1:1', transport=FakeController(assignment))
+                try:
+                    worker._acquire(assignment)
+                    attempt, = worker.records
+                    with subprocess.Popen([sys.executable, '-c', 'pass']) as child, \
+                            patch.dict(os.environ, RPE_PBS_OPERATIONAL_LAUNCHER='fixture', RPE_PBS_TRANSPORT_ROOT=directory), \
+                            patch.object(module.subprocess, 'Popen', return_value=child), \
+                            patch.object(module, 'exclusive', side_effect=OSError('fixture marker failure')):
+                        with self.assertRaisesRegex(OSError, 'fixture marker failure'):
+                            worker._launch(attempt)
+                        self.assertIs(worker.processes[attempt], child)
+                        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                        worker.close()
+                        self.assertEqual(child.returncode, 0)
+                        self.assertEqual(module.read(attempt/'WORKER_STATE.json')['state'], 'STARTING')
+                finally:
+                    if not worker.lock.closed:
+                        worker.close()
+
+    def test_adapter_monitor_error_reaps_child_without_publishing_success(self):
+        from trottertracks import _pipeline_pbs_q3_worker as packaged
+
+        for module in (W, packaged):
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as directory:
+                profile, _ = fixture(directory)
+                attempt = Path(directory)
+                with subprocess.Popen([sys.executable, '-c', 'pass']) as child, \
+                        patch.object(module.subprocess, 'Popen', return_value=child), \
+                        patch.object(module, '_adapter_command', return_value=['unused']), \
+                        patch.object(module.PBSAttempt, 'wait_adapter', side_effect=OSError('fixture monitor error')):
+                    with self.assertRaisesRegex(OSError, 'fixture monitor error'):
+                        module._run_adapter(profile, attempt, 'execute', attempt/'unused')
+                    self.assertEqual(child.returncode, 0)
+                    self.assertFalse((attempt/'PROCESS_RETURN.json').exists())
+
     def test_polling_restart_adopts_live_supervisor_and_saved_exit(self):
         with tempfile.TemporaryDirectory() as temporary:
             profile, assignment = fixture(temporary)

@@ -306,6 +306,7 @@ class AllocationWorker(Worker):
     def tick(self, acquire=True):
         if getattr(self, 'collection', None) is None:
             return super().tick(acquire=acquire)
+        self._reap_supervisors()
         for attempt, future in list(self.collection_inflight.items()):
             if future.done():
                 del self.collection_inflight[attempt]
@@ -673,7 +674,9 @@ class AllocationWorker(Worker):
                 if getattr(self, 'offline_search', None) is not None:
                     from .rpe_pbs_offline import advance_independent
                     busy = advance_independent(self, control)
-                if not busy:
+                if busy:
+                    self._reap_supervisors()
+                else:
                     self.tick(acquire=self.accepting())
                 self.heartbeat()
                 if self.draining and not busy and not self.pending():

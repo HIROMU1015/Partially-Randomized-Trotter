@@ -1086,20 +1086,27 @@ class Worker:
         with (attempt / 'WORKER_SUPERVISOR.log').open('a') as log:
             process = subprocess.Popen(command, cwd=profile['root'], env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            self.processes[attempt] = process
         exclusive(attempt / 'SUPERVISOR_LAUNCH.json', dict(pid=process.pid, epoch=time.time()))
-        self.processes[attempt] = process
+
+    def _poll_supervisor(self, attempt, process):
+        code = process.poll()
+        if code is not None and self.processes.pop(attempt, None) is process:
+            # A collection thread and the worker loop may observe the same exit.
+            event(self.profile, 'SUPERVISOR_RETURN', job_id=attempt.parent.name, attempt_id=attempt.name,
+                  returncode=code if code >= 0 else None, signal=-code if code < 0 else None)
+        return code
+
+    def _reap_supervisors(self):
+        # Transfer can retire the attempt before its detached supervisor exits.
+        for attempt, process in self.processes.copy().items():
+            self._poll_supervisor(attempt, process)
 
     def _reconcile(self, attempt, assignment):
-        state = read(attempt / 'WORKER_STATE.json')
         process = self.processes.get(attempt)
-        if process is not None:
-            code = process.poll()
-            if code is None:
-                return read(attempt / 'WORKER_STATE.json')
-            self.processes.pop(attempt)
-            event(self.profile, 'SUPERVISOR_RETURN', job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
-                  returncode=code if code >= 0 else None, signal=-code if code < 0 else None)
-            state = read(attempt / 'WORKER_STATE.json')
+        if process is not None and self._poll_supervisor(attempt, process) is None:
+            return read(attempt / 'WORKER_STATE.json')
+        state = read(attempt / 'WORKER_STATE.json')
         proof = state.get('detail', {}).get('pbs_attempt_exit')
         if state['state'] in ('STARTING', 'RUNNING', 'UNKNOWN') and (attempt / PBSAttempt.OWNER).is_file():
             if not proof:
@@ -1484,6 +1491,7 @@ class Worker:
         return active
 
     def tick(self, acquire=True):
+        self._reap_supervisors()
         pool = getattr(self, '_native_collection', None)
         if pool is not None:
             launches = self._native_launches
@@ -1624,7 +1632,10 @@ class Worker:
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
                 setattr(self, name, None)
-        self.lock.close()
+        try:
+            self._reap_supervisors()
+        finally:
+            self.lock.close()
 
 
 def _mailbox_submit(worker, payload, *, offer=None):

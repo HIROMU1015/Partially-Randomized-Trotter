@@ -324,6 +324,7 @@ class AllocationWorker(Worker):
     def tick(self, acquire=True):
         if getattr(self, 'collection', None) is None:
             return super().tick(acquire=acquire)
+        self._reap_supervisors()
         self._pump_collection()
         if (self.profile['pbs'].get('standby_waves') and self.buffer_cpu >= self.pbs_resources['cpu_count']//2
                 and time.monotonic() < self.next_assignment_poll):
@@ -991,7 +992,9 @@ class AllocationWorker(Worker):
                 self._sync_drain(control)
                 self.dispatch_wakeup.clear()
                 offline_busy = self._offline_tick(control)
-                if not offline_busy:
+                if offline_busy:
+                    self._reap_supervisors()
+                else:
                     self.tick(acquire=self.accepting())
                 self.heartbeat()
                 if self.draining and not offline_busy and not self.pending():
