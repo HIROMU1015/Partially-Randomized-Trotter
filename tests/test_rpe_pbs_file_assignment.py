@@ -832,6 +832,24 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
     assert inventory['status'] == 'PASS' and saved['q3_charges'] == {cid:1}
     assert recover(fixed, [(saved,part,seeds,None)], {cid:{}}, {}, {}, []) == ([],[],{'PR_DF':1})
 
+    # A stopped session may have no terminal coverage snapshot. An accepted
+    # UNKNOWN result must still expose the exact hold for operator recovery.
+    from trottertracks.rpe_q3_coordinator import staged_result_digest
+    row, = store.claim('local', 1)
+    store.update('local', 'job', row['attempt_id'], 'RUNNING')
+    code = 'GOOD_SET_NOT_CLOSED_UNDER_ORIGINAL_DECODER'
+    stage = part/'distributed/transfers/job'/row['attempt_id']
+    for name, value in [('OUTCOME.json', dict(status='UNKNOWN', reason=code, request_id='job')),
+                        ('PROCESS_RETURN.json', dict(returncode=0, signal=None, automatic_retry=False))]:
+        put(job/name, value)
+        put(stage/name, value)
+    completion = staged_result_digest({p.name:p for p in stage.iterdir()})
+    store.complete_hashed('local','job',row['attempt_id'],row['request_sha256'],completion,outcome_status='UNKNOWN')
+    saved = assignment.ended_inventory(plan_path, prepared_run['sessions'])['packages'][part.name]
+    hold, = saved['technical_q3_holds']
+    assert (hold['reason'], hold['attempt_id'], hold['request_sha256']) == (code, row['attempt_id'], row['request_sha256'])
+    assert rpe_pbs.settled_package_inventory(saved, plan) and saved['q3_charges'] == {cid:2}
+
 
 def test_multi_node_leaf_reuse_requires_quiescent_siblings_and_package_owner(tmp_path,monkeypatch):
     import fcntl

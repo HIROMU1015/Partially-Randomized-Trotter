@@ -15,7 +15,7 @@ def test_hchain_initializes_only_missing_live_q3_policy(tmp_path, monkeypatch, p
     provider = SimpleNamespace(select_cases=lambda plan, cases: plan)
     monkeypatch.setattr(hchain, "load_provider", lambda _: (provider, None))
     monkeypatch.setattr(hchain.legacy_io, "checked", lambda *a, **k: None)
-    monkeypatch.setattr(hchain, "price_screen", lambda *_: None)
+    monkeypatch.setattr(hchain, "price_screen", lambda *_, full_plan: None)
     configured = {"host_id": "pbs-fixture", "root": "/fixed/source", "interpreter": "/fixed/python"}
     distributed = {"live_q3_readiness": True, "pbs": {"remote_root": "/scratch/runs/",
                    "workers": [{"host_id": configured["host_id"], "profile": configured}]}}
@@ -73,17 +73,15 @@ def test_h8_batch_splits_before_phase_cache_overflow(tmp_path, monkeypatch):
 
 
 def test_pbs_profile_binding_keeps_preparation_provider_through_round_start(tmp_path, monkeypatch):
-    monkeypatch.setattr(hchain, "selected_plan", lambda *_: ({"owner": "fixture"}, []))
+    monkeypatch.setattr(hchain, "selected_plan", lambda *_: ({"owner": "fixture", "cases": []}, []))
     monkeypatch.setattr(hchain.scope, "provider_root", lambda _: tmp_path)
     plan_provider = SimpleNamespace(select_cases=lambda plan, cases: plan)
-    preparation_worker = SimpleNamespace(h8_preparation_priority=Mock())
+    preparation_worker = SimpleNamespace(h8_preparation_priority=Mock(return_value={}))
     monkeypatch.setattr(hchain, "load_provider", lambda _: (plan_provider, preparation_worker))
     monkeypatch.setattr(hchain.legacy_io, "checked", lambda *a, **k: None)
-    monkeypatch.setattr(hchain, "price_screen", lambda *_: None)
-    priority = Mock(side_effect=lambda graph, executor, plan, run, worker: worker.h8_preparation_priority())
+    monkeypatch.setattr(hchain, "price_screen", lambda *_, full_plan: None)
+    priority = Mock(side_effect=lambda graph, executor, plan, run, worker, screen, **kwargs: worker.h8_preparation_priority())
     monkeypatch.setattr(hchain, "preparation_priorities", priority)
-    monkeypatch.setattr(hchain, "task_graph", lambda *a: {})
-    monkeypatch.setattr(hchain, "write", lambda *a: None)
     pbs = {"remote_root": "/scratch/runs", "workers": [{"host_id": "pbs-fixture", "profile": {}}]}
     spec = {"hchain": {}, "methods": [], "science_approved": True,
             "executor": {"distributed": {"live_q3_readiness": True, "pbs": pbs,

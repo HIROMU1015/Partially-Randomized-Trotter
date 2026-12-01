@@ -746,7 +746,10 @@ def ended_inventory(plan_path, sessions):
                         if charged_retries and not (part/'ROUND.json').is_file():
                             raise ValueError('Charged Q3 retries are missing their fixed ROUND: '+package)
                         if (accepted_q3 or charged_retries or record.get('technical_q3_holds')) and (part/'ROUND.json').is_file():
-                            record['q3_charges'] = charge_inventory(part)
+                            accepted_holds = []
+                            record['q3_charges'] = charge_inventory(part, accepted_validation_holds=accepted_holds)
+                            if accepted_holds:
+                                record.setdefault('technical_q3_holds', []).extend(accepted_holds)
                         elif not accepted_q3:
                             record['q3_charges'] = {}
                 elif any((part/name).exists() for name in ('jobs','worker','PROGRESS.jsonl','ROUND_RESULT.json')):

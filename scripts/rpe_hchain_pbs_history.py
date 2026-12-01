@@ -357,7 +357,7 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=())
                      (not h.get('technical_recovery') or key(h) not in held_vectors)], dict(spent)
 
 
-def charge_inventory(part):
+def charge_inventory(part, *, accepted_validation_holds=None):
     """Compact per-seed charges for planning a finite successor budget."""
     from trottertracks.rpe_hchain_scope import fixed_plan, provider_root
     from run_rpe_hchain_round import load_provider
@@ -370,6 +370,11 @@ def charge_inventory(part):
         adaptive = AdaptiveCases(plan,seeds,worker,part/'ADAPTIVE_CASES.json',
                                  settings['plan']['sha256'],preserve_seed=bool(settings.get('legacy')))
     charges = Counter()
-    for cid, _, _, _, amount in raw_history(part,seeds,adaptive):
+    for cid, _, _, hold, amount in raw_history(part,seeds,adaptive):
         charges[cid] += amount
+        if (accepted_validation_holds is not None and hold and hold['state'] == 'ACCEPTED'
+                and not hold['technical_recovery']):
+            fields = ('job_id', 'method', 'state', 'attempt_id', 'request_sha256', 'configuration_id',
+                      'N_X', 'N_Y', 'reason', 'technical_retry_charges', 'technical_attempt_charge')
+            accepted_validation_holds.append({field: hold[field] for field in fields})
     return dict(charges)
