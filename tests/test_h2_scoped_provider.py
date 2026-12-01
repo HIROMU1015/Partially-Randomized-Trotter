@@ -1,0 +1,275 @@
+"""Route artificial four-mode DF data through the H2 provider."""
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "scripts/h2_df"), str(ROOT / "src"), str(ROOT / "scripts")]
+import h2_scope_backend as backend
+import h2_df_worker as worker
+import h2_df_prices as entry
+
+
+def test_metadata_menu():
+    scope = backend.read(ROOT / "scripts/h2_df/scope.json")
+    rows = backend.scope_cases(scope)
+    assert Counter(c["method"] for c in rows) == {"FULL_PF": 60, "TRUNCATED_PF": 180, "PR_DF": 180}
+    assert set(c["formula"] for c in rows if c["method"] == "PR_DF") == {"2nd"}
+    for method, expected in (("FULL_PF", {3}), ("TRUNCATED_PF", {0, 1, 2}), ("PR_DF", {0, 1, 2})):
+        assert {c["prefix"] for c in rows if c["method"] == method} == expected
+    with pytest.raises(ValueError, match="H2 scope"):
+        backend.scope_cases(dict(scope, system="H6"))
+    scope["methods"]["PR_DF"]["prefixes"] = [3]
+    with pytest.raises(ValueError):
+        backend.scope_cases(scope)
+
+
+def test_h2_independent_pbs_profile(tmp_path, monkeypatch):
+    snapshot = tmp_path / backend.SNAPSHOT
+    snapshot.write_bytes(b"synthetic input")
+    source = tmp_path / "synthetic.py"
+    source.write_text("# synthetic provider\n")
+    sha = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    monkeypatch.setattr(backend, "ROOT", tmp_path)
+    monkeypatch.setattr(backend, "SNAPSHOT_SHA", sha)
+    monkeypatch.setattr(backend, "SOURCE_FILES", [source.name])
+    monkeypatch.setattr(backend, "subprocess", SimpleNamespace(
+        check_output=lambda *args, **kwargs: "fixture-revision",
+        run=lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=source.read_bytes())))
+    plan, settings, template = (tmp_path / name for name in ("plan.json", "offline.json", "round.json"))
+    plan.write_text(json.dumps(dict(scope=dict(system="H2", methods=["PR_DF"]), binding=dict(snapshot=sha),
+                                    provider_files=backend.source_hashes(),
+                                    provider_contract=dict(startup_source_files=[source.name]))))
+    template.write_text(json.dumps(dict(executor=dict(scheduler="concurrent"), max_new_q3_per_method=dict(PR_DF=1))))
+    offline = dict(mode="independent", code_root="/synthetic/compute")
+    settings.write_text(json.dumps(offline))
+    profile = backend.deployment_profile(plan, tmp_path, template, settings)["hchain_profiles"]["H2"]["hchain"]
+    assert profile["pbs_nodes"] == 1 and profile["pbs_offline_search"] == offline
+    settings.write_text("{}")
+    with pytest.raises(ValueError, match="independent"):
+        backend.deployment_profile(plan, tmp_path, template, settings)
+
+
+def synthetic_input(tmp_path, monkeypatch, *, mixed=False):
+    from trotterlib.df_hamiltonian import DFHamiltonian, PhysicalSector
+    from trotterlib.df_partial_randomized_pf import df_hamiltonian_hash
+    from trotterlib.pr2_s0_s1_validation import _state_hash
+
+    sector = PhysicalSector.spin_sector(n_qubits=4, nelec_alpha=1, nelec_beta=1)
+    matrices = np.array([np.diag(values) for values in ((1, 2, 1, 2), (3, 1, 3, 1), (1, -1, 1, -1))], dtype=complex)
+    if mixed:
+        for spin in (0, 1):
+            matrices[0, spin, spin + 2] = matrices[0, spin + 2, spin] = .25
+    ham = DFHamiltonian(0.125, np.diag([.1,.2,.1,.2]).astype(complex), np.array([.25,-.125,.125]), tuple(matrices), {})
+    full = np.zeros(16, complex)
+    full[sector.basis_indices[0]] = 1
+    if mixed:
+        full[sector.basis_indices[0]] = 2.0**-.5
+        full[sector.basis_indices[-1]] = 1j * 2.0**-.5
+    state = full[sector.basis_indices]
+    path = tmp_path / backend.SNAPSHOT
+    np.savez(path, constant=[ham.constant], one_body=ham.one_body, lambdas=ham.lambdas, g_matrices=matrices,
+             state_vector=full, sector_state_vector=state, sector_basis_indices=sector.basis_indices)
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    record = dict(sha256=sha, hamiltonian_metadata={}, hamiltonian_hash=df_hamiltonian_hash(ham),
+                  state_hash=_state_hash(full, state), state_energy=-.125, raw_df_receipt=dict(sha256="fixture"))
+    receipt = tmp_path / "synthetic.json"
+    receipt.write_text(json.dumps({"old_snapshot_receipt": {"saved": record}}))
+    load_json = backend.read
+    monkeypatch.setattr(backend, "read", lambda path: load_json(receipt if path == ROOT / backend.RECORD else path))
+    monkeypatch.setattr(backend, "SNAPSHOT_SHA", sha)
+    return ham, sector, full
+
+
+@pytest.mark.parametrize("formula,prefix", [("2nd", 1), ("4th", 0), ("4th(m5_best)", 2)])
+def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix):
+    import rpe_hchain_q3 as q3
+    import run_rpe_hchain_preparation as preparation
+    from trotterlib.rte import finite_rte_distribution
+
+    ham, sector, _ = synthetic_input(tmp_path, monkeypatch)
+    occupations = np.array([[i >> j & 1 for j in range(4)] for i in range(16)])
+    occupied = sector.basis_indices[0]
+    one = (occupations @ ham.one_body.diagonal()).real
+    fragment = np.array([lam * (occupations @ g.diagonal()).real**2
+                         for lam, g in zip(ham.lambdas, ham.g_matrices, strict=True)])
+    scope = backend.read(ROOT / "scripts/h2_df/scope.json")
+    scope.update(M=1, calibration_max_m=1, price_paths=1)
+    for method, spec in scope["methods"].items():
+        spec.update(formulas=[formula], width_over_h=[1])
+        if method != "FULL_PF":
+            spec["prefixes"] = [prefix]
+        if method == "PR_DF":
+            spec["kappas"] = [1]
+    state = worker.startup(tmp_path, scope)
+    monkeypatch.setattr(worker, "STATE", state)
+    plan = backend.fixed_plan(scope, state)
+    assert plan["provider_contract"]["rank"] == 3
+    assert set(plan["adaptive_kappa_mapper"]) == {str(prefix)}
+    worker.write(tmp_path / "PLAN.json", plan)
+    identity = preparation.run(plan, None, None, tmp_path, tmp_path, worker,
+                               check_startup=True, check_full_startup=True)
+    assert identity["status"] == "HCHAIN_STARTUP_IDENTITY_PASS"
+    # The distributed stage may be the first writer in a fresh work directory.
+    probe = plan["designs"][0]["anchors"][0]
+    scratch = tmp_path / "fresh-worker"
+    preparation.run(plan, "compile", [[probe["id"], 0]], tmp_path, scratch, worker, cpus=2)
+    assert entry.receipt_counts(plan, probe, scratch / "prices" / (probe["id"] + "-0.json"), 0)
+    (tmp_path / "signals").mkdir()
+    for case in plan["cases"]:
+        for cell in case["rounds"]:
+            signal = worker.signal(cell)
+            assert cell["system"] == "H2"
+            raw = signal["signal"]["raw"]
+            p = cell["prefix"]
+            head = ham.constant + one[occupied] + fragment[:p, occupied].sum()
+            tail = fragment[p:, occupied].sum()
+            identity = fragment[p:].sum(axis=0).mean()
+            expected = np.exp(-1j * cell["T"] * (head + identity))
+            if cell["method"] == "PR":
+                # Independently evaluate the normalized K=2 cubic on a DF eigenstate.
+                weights = state.helpers["core"].weights(formula)
+                counts = state.helpers["core"].allocation(weights, cell["R_outer"])
+                for weight, count in zip(weights, counts, strict=True):
+                    dt = weight * cell["T"] / (cell["q"] * count)
+                    z = -1j * dt * (tail - identity)
+                    norm = finite_rte_distribution(dt * state.lambdas[p], 2).exact_finite_distribution
+                    expected *= ((1 + z + z*z/2 + z**3/6) / norm)**(count * cell["q"])
+            assert complex(raw["real"], raw["imag"]) == pytest.approx(expected, abs=2e-12)
+            worker.write(tmp_path / "signals" / (cell["id"] + ".json"), dict(signal, owner=plan["owner"]))
+            monkeypatch.setattr(worker.pool, "use_spare_axis", lambda: case["method"] == "PR_DF")
+            price = worker.price(cell, 0, plan["price_cohort"])
+            worker.write_price(tmp_path / "prices" / (cell["id"] + "-0.json"), dict(price, owner=plan["owner"]))
+    models, errors = entry.price_models(plan, tmp_path)
+    assert not errors
+    for case in plan["cases"]:
+        prices, config, route = q3.prepared_case(entry, tmp_path, plan, case, models, interpreter=sys.executable)
+        counts = [1, 2]
+        cost = sum(counts[p["m"]] * entry.exact(p["unit_price_RZ"]) for p in prices)
+        request = dict(method=case["method"], configuration_id=case["id"], route=route, N_X=counts, N_Y=counts,
+                       expected=dict(configuration_id=case["id"]), cost=backend.enc(cost))
+        assert q3.request_inputs(request)[2] == counts
+        assert [p["axis"] for p in prices] == ["X", "Y"] * 2
+        assert entry.read(Path(config["configuration"]))["spec"]["binding"] == state.binding
+    (tmp_path / backend.SNAPSHOT).write_bytes(b"foreign")
+    with pytest.raises(ValueError, match="checksum"):
+        worker.startup(tmp_path, scope)
+
+
+def test_mixed_orbitals_signal_matches_controlled_circuit(tmp_path, monkeypatch):
+    from qiskit.quantum_info import Statevector
+
+    _, _, psi = synthetic_input(tmp_path, monkeypatch, mixed=True)
+    scope = backend.read(ROOT / "scripts/h2_df/scope.json")
+    scope.update(M=1, calibration_max_m=1)
+    del scope["methods"]["PR_DF"]
+    for spec in scope["methods"].values():
+        spec["width_over_h"] = [1]
+    scope["methods"]["TRUNCATED_PF"]["prefixes"] = [1]
+    state = worker.startup(tmp_path, scope)
+    monkeypatch.setattr(worker, "STATE", state)
+    initial = Statevector(np.concatenate((psi, psi)) / np.sqrt(2))
+    for case in state.cases:
+        cell = case["rounds"][-1]
+        evo = state.pieces[case["prefix"]].assemble(cell, state.helpers["core"], [],
+                                                    worker.scalar(cell), lambda _: "artificial")
+        lo, hi = np.split(initial.evolve(evo.circuit).data, 2)
+        raw = worker.signal(cell)["signal"]["raw"]
+        assert complex(raw["real"], raw["imag"]) == pytest.approx(2 * np.vdot(lo, hi), abs=2e-11)
+
+
+def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch):
+    from trottertracks import rpe_local0_search as central
+    from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
+    from trottertracks.rpe_hchain_mapper import restore_worker_cases
+    from trottertracks.rpe_scaled_shots import allocation_menu
+    from test_rpe_hchain_normal_entry import pool, transport
+    import run_rpe_hchain_round as runner
+
+    synthetic_input(tmp_path, monkeypatch)
+    scope = backend.read(ROOT / "scripts/h2_df/scope.json")
+    state = worker.startup(tmp_path, scope)
+    plan = backend.fixed_plan(scope, state)
+    path = tmp_path / "PLAN.json"
+    worker.write(path, plan)
+    fixed_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    settings = dict(plan=dict(path=str(path), sha256=fixed_sha), provider_root=str(ROOT),
+                    provider_directory=backend.WORKER_DIR, provider_source=dict(commit="test", files=plan["provider_files"]),
+                    assets=dict(controller_path=str(tmp_path), files={backend.SNAPSHOT: backend.SNAPSHOT_SHA}),
+                    pbs_nodes=1, adaptive_kappa=True, adaptive_price_calibration=True, adaptive_kappa_planning=True)
+    offline = dict(mode="independent", code_root="/artificial/compute")
+    settings["pbs_offline_search"] = offline
+    pbs = pool(tmp_path)
+    pbs["workers"] = pbs["workers"][:1]
+    template = tmp_path / "ROUND.json"
+    central.write(template, dict(executor=dict(scheduler="concurrent", distributed=transport(pbs)),
+                                 max_new_q3_per_method={m: 0 for m in scope["methods"]}))
+    config = dict(state_directory=str(tmp_path / "state"), code_root=str(ROOT), python=sys.executable,
+                  code_source="test", computation_source="test",
+                  hchain_profiles={"H2": dict(entry="method", round=str(template), hchain=settings)})
+    preview = central.Gateway(config).handle(dict(action="preview", scope=dict(system="H2", widths_to_two=1)))
+    assert preview["status"] == "PREVIEW" and not preview["started"]
+    shots = preview["applied"]["search"]["scaled_shots"]
+    assert shots["adaptive_bounds"] and len(allocation_menu(12, shots)) == 29
+    real_entry, real_worker = runner.load_provider(ROOT / backend.WORKER_DIR, plan["provider_contract"])
+    assert (real_entry, real_worker) == (entry, worker)
+    file = tmp_path / "adaptive.json"
+    args = (plan, plan["cases"], worker, file, fixed_sha)
+    adaptive = AdaptiveCases(*args)
+    simulated = [dict(configuration_id=c["id"], minimum_status="GRID_MINIMUM_CONFIRMED",
+                      best=dict(cost=10-backend.exact(c["kappa"]).numerator))
+                 for c in adaptive.physical_cases if c["method"] == "PR_DF"]
+    additional = adaptive.advance({"PR_DF": {"by_configuration": simulated}})
+    assert len(adaptive.families) == 60
+    assert any(backend.exact(c["kappa"]) == 8 for c in additional)
+    assert restore_worker_cases(dict(plan, adaptive_cases=additional), state, worker) == plan["cases"] + additional
+    assert AdaptiveCases(*args).waves == adaptive.waves
+
+
+def test_adaptive_prices_require_matching_cohort_and_holdout(tmp_path, monkeypatch):
+    from trottertracks import rpe_hchain_adaptive_price as calibration
+    import run_rpe_hchain_round as runner
+
+    synthetic_input(tmp_path, monkeypatch)
+    scope = backend.read(ROOT / "scripts/h2_df/scope.json")
+    scope.update(M=3, calibration_max_m=2, price_paths=2)
+    scope["methods"] = {"PR_DF": dict(formulas=["2nd"], prefixes=[1], width_over_h=[1], K=2, kappas=[1])}
+    state = worker.startup(tmp_path, scope)
+    plan = backend.fixed_plan(scope, state)
+    case, = state.cases
+    plan.update(adaptive_price_calibration=True, designs=calibration.designs([case], worker))
+    design, = plan["designs"]
+    (tmp_path / "prices").mkdir()
+    (tmp_path / "signals").mkdir()
+    for cell in case["rounds"]:
+        worker.write(tmp_path / "signals" / (cell["id"] + ".json"),
+                     dict(candidate=cell, signal=dict(raw=dict(real=.9, imag=.1)), owner=plan["owner"]))
+    for c in [*design["anchors"], design["holdout"]]:
+        for index in range(2):
+            base = 7 + c["q"] + c["q"] * c["R_outer"] + index
+            last = tmp_path / "prices" / f"{c['id']}-{index}.json"
+            receipt = dict(candidate=c, owner=plan["owner"], cohort=plan["price_cohort"], compiler=plan["compiler"],
+                           preparation_hash=state.preparation_sources["1"], index=index, axes={"X": {"rz": base}, "Y": {"rz": base+2}})
+            worker.write(last, receipt)
+    worker.write(last, dict(receipt, cohort="foreign"))
+    rejected = calibration.progress(entry, plan, tmp_path)
+    assert rejected["designs"][0]["adaptive_status"] == "CALIBRATION_OR_VALIDATION_UNADMITTED"
+    worker.write(last, receipt)
+    accepted = calibration.progress(entry, plan, tmp_path)
+    assert accepted["designs"][0]["adaptive_status"] == "VALIDATED"
+    rows = {case["id"]: runner.candidate(plan, case)}
+    routes = {"PR_DF": []}
+    settings = dict(methods=["PR_DF"], max_new_q3_per_method={"PR_DF": "UNLIMITED"})
+    assert runner.install_ready(entry, accepted, tmp_path, rows, routes, {}, settings, final=False) == {"PR_DF"}
+    axes = rows[case["id"]]["price_axes"]
+    assert any(axis["kind"] == "CONDITIONAL_COMPILED_PRICE_MODEL" for axis in axes)
+    for axis in axes:
+        c = case["rounds"][axis["m"]]
+        expected = 7.5 + c["q"] + c["q"]*c["R_outer"] + (2 if axis["axis"] == "Y" else 0)
+        assert entry.exact(axis["unit_price_RZ"]) == expected
