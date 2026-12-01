@@ -320,6 +320,85 @@ class ScaleTests(unittest.TestCase):
                 self.assertEqual(result['scaled_shots']['all_M_best']['configuration_id'], 'cheap')
                 self.assertEqual(result['scaled_shots']['all_M_best']['cost'], 88)
 
+    def test_method_cutoff_prunes_only_same_method_horizon_and_fixed_prices(self):
+        for historical in (False, True):
+            policy = dict(M=[0, 1], grid=dict(min_k=-2, max_k=0, divisor=2), compare_paper=False)
+            if historical:
+                policy['adaptive_boundaries'] = True
+            candidates = [
+                self.candidate('cheap', [1, 1]),
+                self.candidate('expensive', [100, 100]),
+                self.candidate('other-horizon', [100]*4, M=1),
+                self.candidate('other-policy', [100, 100]),
+            ]
+            for c in candidates:
+                c['method'] = 'FULL_PF'
+                c['price_quote'] = {'policy': 'OTHER' if c['name'] == 'other-policy' else 'FIXED'}
+            calls, retired = [], set()
+            def evaluate(cid, vector):
+                calls.append(cid)
+                return self.bounds(True)
+            result = S.run('FULL_PF', candidates, {}, O.FixtureBackend(evaluate, TAU),
+                           dict(scaled_shots=policy, prune_method_cost_dominated=True), TAU, None,
+                           retire_allocations=retired.update)
+            # Historical adaptive lower extensions may make several calls;
+            # one shot per axis of expensive is already dearer than cheap.
+            self.assertIn('cheap', calls)
+            self.assertNotIn('expensive', calls)
+            self.assertIn('other-horizon', calls)
+            self.assertIn('other-policy', calls)
+            row = next(r for r in result['by_configuration'] if r['configuration_id'] == 'expensive')
+            self.assertEqual(row['minimum_status'], 'METHOD_COST_DOMINATED_CONFIGURATION_UNRESOLVED')
+            self.assertTrue(all(a['reason'] == S.METHOD_COST_LIMIT for a in row['allocations']))
+            self.assertTrue(all(('expensive', a['vector']) in retired for a in row['allocations']))
+            self.assertEqual(result['scaled_shots']['all_M_best']['configuration_id'], 'cheap')
+
+    def test_method_cutoff_finds_each_methods_minimum_without_other_method_cutoffs(self):
+        policy = dict(M=[0], grid=dict(min_k=-2,max_k=0,divisor=2),compare_paper=False)
+        for method, price in [('FULL_PF', 1), ('TRUNCATED_PF', 10), ('PR_DF', 100)]:
+            candidates = [dict(self.candidate('cheap',[price]*2),method=method),
+                          dict(self.candidate('expensive',[price*100]*2),method=method)]
+            calls=[]
+            def evaluate(cid,vector):
+                calls.append(cid)
+                return self.bounds(True)
+            result = S.run(method,candidates,{},O.FixtureBackend(evaluate,TAU),
+                           dict(scaled_shots=policy,prune_method_cost_dominated=True),TAU,None)
+            self.assertEqual(calls,['cheap'])
+            self.assertEqual(result['scaled_shots']['all_M_best']['cost'],12*price)
+            self.assertEqual(result['incumbent_scope'],'METHOD_AND_HORIZON')
+
+    def test_method_cutoff_keeps_unpriced_exploration_and_adaptive_PR(self):
+        policy = dict(M=[0], grid=dict(min_k=-2,max_k=0,divisor=2),compare_paper=False)
+        for exploratory, adaptive in ((True,False),(False,True)):
+            candidates = [self.candidate('cheap',[1,1]),self.candidate('expensive',[100,100])]
+            calls=[]
+            def evaluate(cid, vector):
+                calls.append(cid)
+                return self.bounds(True)
+            S.run('PR_PAULI', candidates, {}, O.FixtureBackend(evaluate,TAU),
+                  dict(scaled_shots=dict(policy, adaptive_bounds=adaptive), exploratory_cost=exploratory,
+                       prune_method_cost_dominated=True), TAU,None)
+            self.assertIn('expensive',calls)
+
+    def test_method_cutoff_keeps_lower_boundary_and_reopens_on_incumbent_loss(self):
+        search = dict(prune_method_cost_dominated=True)
+        cutoff = S.MethodCostCutoff('FULL_PF', search, True)
+        def group(cid,price,rows,method='FULL_PF'):
+            return dict(candidate=dict(self.candidate(cid,[price]*2),method=method),rows=rows)
+        passed = dict(cost=12,status=O.PASS,smallest_grid_k=0)
+        low = dict(cost=16,status='PENDING',smallest_grid_k=-2)
+        high = dict(cost=32,status='PENDING',smallest_grid_k=0)
+        groups = {'a':group('a',1,[passed]),'b':group('b',2,[low,high]),
+                  'other':group('other',100,[dict(passed,cost=1)],method='TRUNCATED_PF')}
+        cutoff.refresh(groups)
+        self.assertFalse(cutoff.prune(groups['b'],low))  # can unlock cheaper k
+        self.assertTrue(cutoff.prune(groups['b'],high))
+        passed['status']='TECHNICAL_HOLD'
+        cutoff.invalidate()
+        cutoff.refresh(groups)
+        self.assertEqual(high['status'],'PENDING')  # unrelated method minimum cannot keep it pruned
+
     def test_optional_feasibility_probe_prefetch_keeps_default_and_finite_contract(self):
         policy=S.settings(dict(M=[0],grid=dict(min_k=-2,max_k=2,divisor=2),compare_paper=False))
         for enabled,budget,expected in ((False,None,0),(True,None,1),(True,2,0)):

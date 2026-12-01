@@ -196,6 +196,7 @@ def reconcile_late_results(check, held, registered, known, knowledge, groups):
             for row in group['rows']:
                 if row['status'] == 'COST_PRUNED':
                     row.update(status='PENDING', reason=None)
+                    row.pop('method_cost_cutoff', None)
     return changed
 
 
@@ -257,6 +258,103 @@ def recovery_report(held, result, exclusions, executor=None):
     return records
 
 
+METHOD_COST_LIMIT = 'METHOD_INCUMBENT_COST_LIMIT'
+
+
+class MethodCostCutoff:
+    """Only compare fixed, comparable price objectives in one method/horizon.
+
+    Exploratory model prices may change after validation. Adaptive PR families
+    need their own minima to choose further kappa values, so neither uses this
+    cross-configuration cutoff. A lower boundary that can unlock a cheaper
+    extension must still be evaluated.
+    """
+    def __init__(self, name, search, adaptive):
+        schedule = (search.get('schedule_wide_by_method') or {}).get(name, {})
+        adaptive_kappa = (search.get('adaptive_kappa') is True or schedule.get('adaptive_kappa') is True
+                          or schedule.get('adaptive_absolute_kappa') is True)
+        self.enabled = (search.get('prune_method_cost_dominated') is True
+                        and search.get('exploratory_cost') is not True
+                        and not ((adaptive or adaptive_kappa) and name.startswith('PR_')))
+        self.adaptive = adaptive
+        self.limits = {}
+        self.dirty = True
+
+    def invalidate(self):
+        self.dirty = True
+
+    @staticmethod
+    def key(group):
+        c = group['candidate']
+        prices = c.get('prices')
+        if (prices is None or len(prices) != 2 * (c['M'] + 1)
+                or not all(type(p) in (int, Fraction) and p >= 0 for p in prices)):
+            return None
+        policy = (c.get('price_quote') or {}).get('policy')
+        return c['method'], c['M'], policy, c.get('price_status')
+
+    def refresh(self, groups, *, force=False):
+        if not self.enabled or not (self.dirty or force):
+            return
+        self.dirty = False
+        limits = {}
+        from .rpe_method_optimizer import PASS
+        for group in groups.values():
+            key = self.key(group)
+            if key is None:
+                continue
+            cost = min((r['cost'] for r in group['rows']
+                        if r['status'] == PASS and not r.get('conflicting_results')
+                        and r['smallest_grid_k'] is not None and r['cost'] is not None),
+                       default=None)
+            if cost is not None:
+                limits[key] = min(limits.get(key, cost), cost)
+        if limits == self.limits:
+            return
+        previous, self.limits = self.limits, limits
+        for group in groups.values():
+            key = self.key(group)
+            if previous.get(key) == limits.get(key):
+                continue
+            group.pop('pending_cache', None)
+            for row in group['rows']:
+                if row['status'] == 'COST_PRUNED' and row.get('reason') == METHOD_COST_LIMIT:
+                    if self.dominates(group, row):
+                        row['method_cost_cutoff'] = limits[key]
+                    else:
+                        row.update(status='PENDING', reason=None)
+                        row.pop('method_cost_cutoff', None)
+
+    def dominates(self, group, row):
+        if not self.enabled or row['smallest_grid_k'] is None or row['cost'] is None:
+            return False
+        limit = self.limits.get(self.key(group))
+        if limit is None or row['cost'] < limit:
+            return False
+        if self.adaptive and sum(group['candidate']['prices']) < limit:
+            # A PASS at the lower edge can open cheaper, as yet unregistered k.
+            # Do not discard this decision point even if it cannot itself win.
+            first = min(r['smallest_grid_k'] for r in group['rows']
+                        if r['smallest_grid_k'] is not None)
+            if row['smallest_grid_k'] == first:
+                return False
+        return True
+
+    def prune(self, group, row):
+        if self.dominates(group, row):
+            row.update(status='COST_PRUNED', reason=METHOD_COST_LIMIT,
+                       method_cost_cutoff=self.limits[self.key(group)])
+            return True
+        return False
+
+    @staticmethod
+    def is_pruned(row):
+        return row['status'] == 'COST_PRUNED' and row.get('reason') == METHOD_COST_LIMIT
+
+    def incomplete_configuration(self, group):
+        return any(self.is_pruned(r) for r in group['rows'])
+
+
 def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spent=0, free=None,
         science_approved=True, refresh_ready=None, submit_standby=None, held=(), flagged_stop=None,
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
@@ -281,6 +379,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             await_dispatch=await_dispatch,on_feasible=on_feasible,price_work_pending=price_work_pending,
             retire_allocations=retire_allocations, reconcile=reconcile)
     adaptive = policy.get('adaptive_bounds') is True
+    cutoff = MethodCostCutoff(name, search, adaptive)
     exploratory = search.get('exploratory_cost') is True
     feasibility_first = search.get('feasibility_first', False) is True and exploratory
     groups = {}
@@ -316,9 +415,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         key = (c['configuration_id'], row['vector'])
         if row.get('conflicting_results'):
             return
+        prior_pass = row['status'] == O.PASS
         if reconcile and key in held_keys and quarantine_conflict(reconcile, key, row, answer, known, knowledge):
+            if prior_pass:
+                cutoff.invalidate()
             return
         status = _classification(answer, threshold)
+        if prior_pass or status == O.PASS:
+            cutoff.invalidate()
+        row.pop('method_cost_cutoff', None)
         row.update(status=status, MSE_lower=answer.get('MSE_lower'), MSE_upper=answer.get('MSE_upper'),
                    evidence=answer.get('source'), job=answer.get('job'), reason=answer.get('reason'))
         if status in evaluated:
@@ -362,6 +467,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     def register(c):
         nonlocal series_dirty
         series_dirty = True
+        cutoff.invalidate()
         if adaptive:
             for competing in groups.values():
                 competing.pop('pending_cache', None)
@@ -510,7 +616,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 row.update(status='COST_PRUNED', reason='OWN_GRID_PASS_DOMINATES_INTEGER_COUNTS')
             elif best is not None and (row['cost'], k) >= (best['cost'], best['smallest_grid_k']):
                 row.update(status='COST_PRUNED', reason='OWN_GRID_PASS_COST_OR_TIE')
-            else:
+            elif not cutoff.prune(group, row):
                 grid.append(row)
         if adaptive and not grid:
             extension = expand_grid(group)
@@ -598,6 +704,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             # A pending dispatch does not change any series. Recompute a group's
             # head only after its own evidence changes or it is registered anew.
             while True:
+                cutoff.refresh(groups)
                 revision = incumbent_revision
                 series = []
                 for group in groups.values():
@@ -615,6 +722,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if retire_allocations is not None:
                 terminal = {key for key, (_, row) in registered.items()
                             if row['status'] in evaluated or row['status'] in ('COST_PRUNED', 'TECHNICAL_HOLD')}
+                if cutoff.enabled:
+                    for key in terminal.intersection(deferred):
+                        if cutoff.is_pruned(registered[key][1]):
+                            deferred.pop(key)
+                    retired.intersection_update(terminal)
                 if terminal - retired:
                     retire_allocations(terminal - retired)
                     retired.update(terminal)
@@ -710,6 +822,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             break
 
     def summarize():
+        cutoff.refresh(groups, force=True)
         rows = []
         winners = []
         unresolved_rows = False
@@ -748,6 +861,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     verdict = 'PROVISIONAL_GRID_MINIMUM' if not blockers else 'PROVISIONAL_EVALUATED_MINIMUM'
                 elif feasible is not None:
                     verdict = 'MSE_PASS_COST_UNAVAILABLE'
+            if cutoff.incomplete_configuration(group):
+                verdict = 'METHOD_COST_DOMINATED_CONFIGURATION_UNRESOLVED'
             if c.get('unsupported_horizon'):
                 verdict = 'OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN'
             key = dict(c.get('key', {}), M=c['M'])
@@ -859,7 +974,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             shortlist = dict(cost_stage='EXPLORATORY_SHORTLIST', estimated_order=estimated_order,
                 unpriced_feasible=[dict(configuration_id=r['configuration_id'], M=r['M'])
                                    for r in rows if r.get('mse_feasible') and r['best'] is None])
-        return dict(rule=RULE, incumbent_scope='CONFIGURATION_AND_HORIZON', incumbent=winning,
+        return dict(rule=RULE, incumbent_scope=('METHOD_AND_HORIZON' if cutoff.enabled else
+                                                'CONFIGURATION_AND_HORIZON'), incumbent=winning,
                     input_requests=input_requests,
                     trace=trace, held=holds, dispatch_wait=list(deferred.values()), pending_request=pending if pending is None or pending['status'] == 'PENDING' else None, new_calls=used, stop_reason=stop,
                     by_configuration=rows, scaled_shots=dict(policy=policy, scope_coverage=coverage,

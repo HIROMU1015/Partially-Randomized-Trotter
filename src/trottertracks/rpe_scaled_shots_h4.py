@@ -149,7 +149,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
-    from .rpe_scaled_shots import indexed_holds, recovery_heads, quarantine_conflict, reconcile_late_results
+    from .rpe_scaled_shots import (indexed_holds, recovery_heads, quarantine_conflict,
+                                   reconcile_late_results, MethodCostCutoff)
     from . import rpe_method_optimizer as O
     from .rpe_q3_timing import short_q3_order
     from .rpe_schedule_search import coarse_priority
@@ -189,9 +190,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         key = (c['configuration_id'], row['vector'])
         if row.get('conflicting_results'):
             return
+        prior_pass = row['status'] == O.PASS
         if reconcile and key in held_keys and quarantine_conflict(reconcile, key, row, answer, known, knowledge):
+            if prior_pass:
+                cutoff.invalidate()
             return
         status = _classification(answer, threshold)
+        if prior_pass or status == O.PASS:
+            cutoff.invalidate()
+        row.pop('method_cost_cutoff', None)
         row.update(status=status, MSE_lower=answer.get('MSE_lower'), MSE_upper=answer.get('MSE_upper'),
                    evidence=answer.get('source'), job=answer.get('job'), reason=answer.get('reason'))
         if status in evaluated:
@@ -206,6 +213,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     series_dirty = True
 
     adaptive = policy.get('adaptive_boundaries') is True
+    cutoff = MethodCostCutoff(name, search, adaptive)
 
     def add_allocation(group, vector, aliases):
         c = group['candidate']
@@ -233,6 +241,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     def register(c):
         nonlocal series_dirty
         series_dirty = True
+        cutoff.invalidate()
         M, cid = c['M'], c['configuration_id']
         parent = c.get('source_configuration_id')
         if parent and c.get('horizon_preparation'):
@@ -391,7 +400,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 row.update(status='COST_PRUNED', reason='OWN_GRID_PASS_DOMINATES_INTEGER_COUNTS')
             elif best is not None and (row['cost'], k) >= (best['cost'], best['smallest_grid_k']):
                 row.update(status='COST_PRUNED', reason='OWN_GRID_PASS_COST_OR_TIE')
-            else:
+            elif not cutoff.prune(group, row):
                 grid.append(row)
         if grid:
             if feasibility_first:
@@ -476,6 +485,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             # head only after its own evidence changes or it is registered anew.
             if adaptive:
                 refresh_boundary_incumbents()
+            cutoff.refresh(groups)
             series = []
             for group in groups.values():
                 if 'pending_cache' not in group:
@@ -486,6 +496,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if retire_allocations is not None:
                 terminal = {key for key, (_, row) in registered.items()
                             if row['status'] in evaluated or row['status'] in ('COST_PRUNED', 'TECHNICAL_HOLD')}
+                if cutoff.enabled:
+                    for key in terminal.intersection(deferred):
+                        if cutoff.is_pruned(registered[key][1]):
+                            deferred.pop(key)
+                    retired.intersection_update(terminal)
                 if terminal - retired:
                     retire_allocations(terminal - retired)
                     retired.update(terminal)
@@ -581,6 +596,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             break
 
     def summarize():
+        cutoff.refresh(groups, force=True)
         if adaptive:
             refresh_boundary_incumbents()
         rows = []
@@ -626,6 +642,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     verdict = 'NO_CONFIRMED_GRID_POINT'
                 else:
                     verdict = 'PROVISIONAL_EVALUATED_MINIMUM' if exploratory else 'EVALUATED_MINIMUM'
+            if cutoff.incomplete_configuration(group):
+                verdict = 'METHOD_COST_DOMINATED_CONFIGURATION_UNRESOLVED'
             if c.get('unsupported_horizon'):
                 verdict = 'OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN'
             key = dict(c.get('key', {}), M=c['M'])
@@ -738,7 +756,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             shortlist = dict(cost_stage='EXPLORATORY_SHORTLIST', estimated_order=estimated_order,
                 unpriced_feasible=[dict(configuration_id=r['configuration_id'], M=r['M'])
                                    for r in rows if r.get('mse_feasible') and r['best'] is None])
-        return dict(rule=RULE, incumbent_scope='CONFIGURATION_AND_HORIZON', incumbent=winning,
+        return dict(rule=RULE, incumbent_scope=('METHOD_AND_HORIZON' if cutoff.enabled else
+                                                'CONFIGURATION_AND_HORIZON'), incumbent=winning,
                     input_requests=input_requests,
                     trace=trace, held=holds, dispatch_wait=list(deferred.values()), pending_request=pending if pending is None or pending['status'] == 'PENDING' else None, new_calls=used, stop_reason=stop,
                     by_configuration=rows, scaled_shots=dict(policy=policy, scope_coverage=coverage,

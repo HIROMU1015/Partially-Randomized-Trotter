@@ -926,6 +926,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         distributed['pbs_held_methods'] = list(held_results)
     spec = dict(spec, executor=dict(spec["executor"], distributed=distributed))
     executor, optimize = make_executor(root, run, routes, expected, problem, spec)
+    if adaptive is not None:
+        executor.adaptive_kappa_required = True
     if legacy is not None:
         executor.prior_q3_holds.extend(row for row in legacy[1]["holds"] if row["configuration_id"] in selected)
     if pbs_holds:

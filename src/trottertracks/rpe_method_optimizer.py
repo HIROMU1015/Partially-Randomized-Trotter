@@ -1691,7 +1691,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
     context = scope_absolute_kappa(context or prepare(root, problem), problem)
     search = problem['search'];threshold = context['tau']
     if getattr(executor, 'local_pbs_horizon', None):
-        search = dict(search, prefer_short_q3=True)
+        search = dict(search, prefer_short_q3=True, prune_method_cost_dominated=True)
+        if getattr(executor, 'adaptive_kappa_required', False):
+            search['adaptive_kappa'] = True
     max_new = search['max_new_q3_per_method'] if max_new is None else max_new
     out = {}
     for name in methods or problem['methods']:
