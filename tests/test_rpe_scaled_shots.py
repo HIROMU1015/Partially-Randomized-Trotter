@@ -29,6 +29,41 @@ TAU = F(S.EPSILON)**2
 METHODS = ['FULL_PF', 'TRUNCATED_PF', 'PR_PAULI', 'PR_DF']
 
 
+@pytest.mark.parametrize(('method', 'retain_frontier', 'selects'), [
+    ('FULL_PF', False, True),
+    ('TRUNCATED_PF', False, True),
+    ('PR_DF', True, True),
+    ('PR_DF', False, False),
+])
+def test_h2_mk_expansion_uses_each_methods_cost_incumbent(method, retain_frontier, selects):
+    executor = SimpleNamespace(_independent_local_host=lambda host: host == 'local',
+                               adaptive_kappa_required=True)
+    policy = dict(M=[7], grid=dict(min_k=-12, max_k=16, divisor=4),
+                  compare_paper=False, h2_mk_expansion=True)
+    search = O.execution_search_policy(dict(scaled_shots=policy, balance_horizon_q3=True), executor)
+    prepared = dict(method=method, M=7, ready=True, needs=[],
+                    price_status='SOURCE_BOUND_HCHAIN_PRICES', terminal_shot_minimum=2,
+                    prices=[1] * 16)
+    candidates = [dict(prepared, configuration_id='eligible', name='eligible'),
+                  dict(prepared, configuration_id='over-cost', name='over-cost', prices=[2] * 16)]
+    incumbent = dict(cost=F(52), retain_adaptive_frontier=retain_frontier)
+    calls = []
+
+    def evaluate(cid, vector):
+        calls.append((cid, vector))
+        return 2 * TAU, 2 * TAU
+
+    result = S.run(method, candidates, {}, O.FixtureBackend(evaluate, TAU), search, TAU, None,
+                   external_incumbent=incumbent)
+
+    expected = [('eligible', (4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2))]
+    assert calls == (expected if selects else [])
+    if selects:
+        assert result['incumbent_scope'] == 'METHOD_ACROSS_HORIZONS'
+    else:
+        assert result['by_configuration'][0]['mk_bounds']['wait'] == 'M_K_BOUNDS_UNAVAILABLE'
+
+
 @pytest.mark.parametrize('common_controller',[False,True])
 def test_width_report_child_resumes_without_waiting_for_report_generation(tmp_path, monkeypatch, common_controller):
     if common_controller:

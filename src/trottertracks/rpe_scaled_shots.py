@@ -317,11 +317,13 @@ class MethodCostCutoff:
     """
     def __init__(self, name, search, adaptive, external_incumbent=None):
         schedule = (search.get('schedule_wide_by_method') or {}).get(name, {})
-        adaptive_kappa = (search.get('adaptive_kappa') is True or schedule.get('adaptive_kappa') is True
-                          or schedule.get('adaptive_absolute_kappa') is True)
+        is_pr_method = name.startswith('PR_')
+        adaptive_kappa = is_pr_method and (
+            search.get('adaptive_kappa') is True or schedule.get('adaptive_kappa') is True
+            or schedule.get('adaptive_absolute_kappa') is True)
         fixed_prices = search.get('exploratory_cost') is not True
         self.native_enabled = (search.get('prune_method_cost_dominated') is True and fixed_prices
-                               and not ((adaptive or adaptive_kappa) and name.startswith('PR_')))
+                               and not (is_pr_method and (adaptive or adaptive_kappa)))
         self.retain_adaptive_frontier = (fixed_prices
             and (external_incumbent or {}).get('retain_adaptive_frontier') is True)
         self.external_incumbent = external_incumbent if fixed_prices and (
