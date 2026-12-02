@@ -242,13 +242,14 @@ def test_independent_export_only_accepts_bound_completed_resource_sample(tmp_pat
     (leaf/'Q3_EXECUTION_RESOURCES.json').write_text(json.dumps(sample))
     receipt=dict(returncode=0,signal=None,wall_seconds=1.);outcome=dict(request_id='j',status='INCONCLUSIVE')
     owner=SimpleNamespace(profile={'host_id':'pbs-0'})
-    assert OfflineSearch._q3_resource_receipt(owner,tmp_path,'j',req,receipt,outcome)==sample
+    timing_class = P.q3_cpu_measurement_key(req, profile, timing_class=True)
+    assert OfflineSearch._q3_resource_receipt(owner,tmp_path,'j',req,receipt,outcome)==dict(sample, timing_class=timing_class)
     # Older eligibility saved the DP count but omitted the coordinator CPU.
     legacy = dict(profile)
     legacy.pop('task_cpu_count')
     with sqlite3.connect(d/'QUEUE.sqlite3') as db:
         db.execute('update jobs set eligibility=?', (json.dumps({'execution_profiles': {'local': legacy}}),))
-    assert OfflineSearch._q3_resource_receipt(owner,tmp_path,'j',req,receipt,outcome)==sample
+    assert OfflineSearch._q3_resource_receipt(owner,tmp_path,'j',req,receipt,outcome)==dict(sample, timing_class=timing_class)
     wrong = dict(sample,task_cpu_count=9)
     (leaf/'Q3_EXECUTION_RESOURCES.json').write_text(json.dumps(wrong))
     assert OfflineSearch._q3_resource_receipt(owner,tmp_path,'j',req,receipt,outcome) is None
@@ -313,6 +314,47 @@ def test_independent_q3_width_learns_from_ordinary_jobs(tmp_path, monkeypatch, s
     assert not profile.get('q3_initial_cpu_count')
 
 
+def test_independent_q3_uses_similar_samples_only_as_an_initial_cpu_hint(tmp_path):
+    path = tmp_path/'timing.sqlite3'
+    P.initialize_q3_cpu_history(path)
+    profile = _profile()
+    measured, waiting = _request(), dict(_request(), N_X=[9, 5])
+    cls = P.q3_cpu_measurement_key(measured, profile, timing_class=True)
+    assert P.q3_cpu_measurement_key(waiting, profile, timing_class=True) == cls
+    assert P.q3_cpu_measurement_key(waiting, profile) != P.q3_cpu_measurement_key(measured, profile)
+    assert P.q3_cpu_measurement_key(waiting, _profile('elsewhere'), timing_class=True) != cls
+    assert P.q3_cpu_measurement_key(_request(system='H6'), profile, timing_class=True) != cls
+    original = P.q3_cpu_measurement_key(measured, profile)
+    samples = [dict(key=original, timing_class=cls, job_id=f'{cpu}-{i}',
+                    task_cpu_count=cpu, dp_workers=cpu-1, wall_seconds=seconds)
+               for cpu, seconds in ((4, 12.), (8, 9.)) for i in range(2)]
+    P.record_q3_cpu_samples(path, samples + samples)
+    key = P.q3_cpu_measurement_key(waiting, profile)
+    assert P.pinned_q3_width(path, key, 'first', 8, 1, 12, cls) == 4
+    assert P.pinned_q3_width(path, key, 'first', 8, 1, 12, None) == 4
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT seconds FROM widths WHERE workload=?', (key,)).fetchall() == [(None,)]
+    assert P.q3_timing_seconds(path) == {cls: {4: 12., 8: 9.}}
+
+
+def test_independent_q3_time_order_preserves_grid_and_unmeasured_slots():
+    from fractions import Fraction
+    from trottertracks.rpe_q3_timing import reorder_measured_q3
+
+    runtime = _profile()
+    requests = {name: dict(_request(), method=method) for name, method in (
+        ('slow', 'FULL_PF'), ('unknown', 'B0I'), ('fast', 'PR_DF'), ('upper', 'PR_DF'))}
+    rows = {name: dict(request=request, eligibility=dict(execution_profiles={'local': runtime}))
+            for name, request in requests.items()}
+    queue = [SimpleNamespace(job=SimpleNamespace(name=name), proposal=dict(vector=(8,8,5,5), cost=100))
+             for name in requests]
+    grid = [(i, Fraction(level), task) for i, (level, task) in enumerate(zip([4, 4, 4, 6], queue))]
+    seconds = {P.q3_cpu_measurement_key(requests[name], runtime, timing_class=True): {8: duration}
+               for name, duration in (('slow', 30.), ('fast', 7.))}
+    reorder_measured_q3(queue, grid, rows, seconds)
+    assert [task.job.name for task in queue] == ['fast', 'unknown', 'slow', 'upper']
+
+
 @pytest.mark.parametrize('pbs,hosts,standalone,enabled', [
     (True, ['local'], False, True),
     (False, ['local'], True, True),
@@ -361,7 +403,8 @@ def test_local_learning_accepts_only_bound_completed_observations(tmp_path, monk
                         ('PROCESS_RETURN', dict(returncode=0, signal=None, wall_seconds=1.)),
                         ('OUTCOME', dict(request_id='job', status='INCONCLUSIVE'))):
         (tmp_path/(name+'.json')).write_text(json.dumps(value))
-    assert P.accepted_q3_cpu_sample(row, tmp_path, 'local') == sample
+    timing_class = P.q3_cpu_measurement_key(request, profile, timing_class=True)
+    assert P.accepted_q3_cpu_sample(row, tmp_path, 'local') == dict(sample, timing_class=timing_class)
     assert P.accepted_q3_cpu_sample(dict(row, state='RUNNING'), tmp_path, 'local') is None
     path = tmp_path/'Q3_CPU.sqlite3'
     P.initialize_q3_cpu_history(path)

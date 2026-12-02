@@ -63,6 +63,27 @@ def progressive_q3_order(proposal):
     return (level is None, level, *short_q3_order(proposal))
 
 
+def reorder_measured_q3(queue, grid, rows, estimates):
+    """Refine times within each grid level; leave unknown slots in place."""
+    from .rpe_host_profiles import q3_cpu_measurement_key
+
+    measured = defaultdict(list)
+    for index, level, _ in grid:
+        task = queue[index]
+        row = rows.get(task.job.name) or {}
+        runtime = ((row.get('eligibility') or {}).get('execution_profiles') or {}).get('local')
+        if not runtime:
+            continue
+        key = q3_cpu_measurement_key(row['request'], runtime, timing_class=True)
+        cpu = runtime.get('task_cpu_count') or runtime.get('dp_workers')
+        if (seconds := estimates.get(key, {}).get(cpu)) is not None:
+            measured[level].append((index, seconds, task))
+    for entries in measured.values():
+        ordered = sorted(entries, key=lambda entry: (entry[1], *short_q3_order(entry[2].proposal)))
+        for (index, _, _), (_, _, task) in zip(entries, ordered):
+            queue[index] = task
+
+
 def append(path, event, **fields):
     """Append small metadata; never serialize numerical DP results."""
     row = dict(stamp(), event=event, pid=os.getpid(), **fields)

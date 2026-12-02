@@ -157,7 +157,7 @@ def q3_measurement_host(profile):
             (os.environ.get('RPE_Q3_MEASUREMENT_HOST_ID') if host=='local' else None) or host)
 
 
-def q3_cpu_measurement_key(request, profile, *, memory_class=False):
+def q3_cpu_measurement_key(request, profile, *, memory_class=False, timing_class=False):
     """Bind timing to the same fixed execution route and exact shot workload."""
     route = request.get('route') or {}
     if q3_cpu_class(request, Q3_EXECUTION_ROUTE_KINDS) is None:
@@ -167,8 +167,19 @@ def q3_cpu_measurement_key(request, profile, *, memory_class=False):
     execution = {k: v for k, v in (request.get('execution_profile') or {}).items() if k != 'dp_workers'}
     shots = (dict(rounds=len(request['N_X']), peak_bits=max((*request['N_X'],*request['N_Y'])).bit_length())
              if memory_class else dict(N_X=request['N_X'], N_Y=request['N_Y']))
+    scope = dict(scope=route.get('scope_owner'), binding=route.get('binding'))
+    if timing_class:
+        nx, ny = request['N_X'], request['N_Y']
+        if len(nx) != len(ny) or not nx:
+            return None
+        shots = dict(rounds=len(nx), work_bits=sum((x+1)*(y+1) for x,y in zip(nx,ny)).bit_length(),
+                     peak_bits=max((*nx,*ny)).bit_length())
+        binding = route.get('binding') or {}
+        scope = dict(timing_class=1, scope=route.get('scope_owner'),
+                     system=binding.get('system') if isinstance(binding, dict) else None,
+                     max_width_source=route.get('max_width_source'))
     return digest(dict(method=request['method'], route=route['kind'], view=route['view_commit'],
-        risk=route.get('horizon_risk_source'), scope=route.get('scope_owner'), binding=route.get('binding'),
+        risk=route.get('horizon_risk_source'), **scope,
         optimizer_source=request.get('optimizer_source'), **shots, execution=execution,
         host=q3_measurement_host(profile), root=profile['root'], interpreter=profile['interpreter'],
         adapter_root=profile.get('adapter_root'), adapter=(profile.get('adapter_manifest') or {}).get('commit'),
@@ -213,6 +224,9 @@ def initialize_q3_cpu_history(path):
         db.execute("""CREATE TABLE IF NOT EXISTS widths (
             workload TEXT, overhead INTEGER, job TEXT, cpu INTEGER NOT NULL, seconds REAL,
             PRIMARY KEY(workload, overhead, job)) WITHOUT ROWID""")
+        db.execute("""CREATE TABLE IF NOT EXISTS q3_performance (
+            workload TEXT, overhead INTEGER, cpu INTEGER, job TEXT, seconds REAL NOT NULL, serial INTEGER NOT NULL,
+            PRIMARY KEY(workload, overhead, cpu, job)) WITHOUT ROWID""")
 
 
 def _next_q3_width(rows, start, overhead, capacity):
@@ -245,7 +259,7 @@ def _next_q3_width(rows, start, overhead, capacity):
 
 
 @lru_cache(maxsize=4096)
-def pinned_q3_width(path, key, job, start, overhead, capacity):
+def pinned_q3_width(path, key, job, start, overhead, capacity, timing_class=None):
     """All readers, including concurrent controller and worker probes, agree."""
     import sqlite3
     args = key, overhead, job
@@ -256,7 +270,18 @@ def pinned_q3_width(path, key, job, start, overhead, capacity):
             db.execute('BEGIN IMMEDIATE')
             row = db.execute(query, args).fetchone()
             if row is None:
-                rows = db.execute('SELECT cpu,seconds FROM widths WHERE workload=? AND overhead=?', args[:2])
+                rows = db.execute('SELECT cpu,seconds FROM widths WHERE workload=? AND overhead=?', args[:2]).fetchall()
+                if timing_class and max(Counter(cpu for cpu, seconds in rows if seconds).values(), default=0) < 2:
+                    try:
+                        estimates = _q3_width_medians(db.execute("""SELECT cpu, seconds FROM q3_performance
+                            WHERE workload=? AND overhead=? AND cpu BETWEEN ? AND ? AND serial=0""",
+                            (timing_class, overhead, overhead+1, min(start, capacity))))
+                    except sqlite3.OperationalError as error:
+                        if 'no such table' not in str(error):
+                            raise
+                        estimates = {}  # history created by a previous launcher
+                    if estimates:
+                        start = min(estimates, key=lambda cpu: (cpu*estimates[cpu], estimates[cpu], cpu))
                 cpu = _next_q3_width(rows, start, overhead, capacity)
                 db.execute('INSERT INTO widths VALUES(?,?,?,?,NULL)', (*args, cpu))
                 return cpu
@@ -268,12 +293,42 @@ def pinned_q3_width(path, key, job, start, overhead, capacity):
 def record_q3_cpu_samples(path, samples):
     """Only the exporter passes receipts from verified, accepted attempts."""
     import sqlite3
+    samples = tuple(samples)
     with closing(sqlite3.connect(path, timeout=5)) as db, db:
         db.executemany("""INSERT INTO widths VALUES(?,?,?,?,?)
             ON CONFLICT(workload,overhead,job) DO UPDATE SET seconds=excluded.seconds
             WHERE widths.cpu=excluded.cpu AND widths.seconds IS NULL""",
             ((s['key'], s['task_cpu_count'] - s['dp_workers'], s['job_id'],
-              s['task_cpu_count'], s['wall_seconds']) for s in samples))
+              s['task_cpu_count'], s['wall_seconds']) for s in samples if not s.get('serial_evaluator')))
+        # A class sample only informs ranking or the first CPU-width choice;
+        # it never contributes a measurement to another exact shot vector.
+        rows = [(s['timing_class'], s['task_cpu_count']-s['dp_workers'], s['task_cpu_count'], s['job_id'],
+                 s['wall_seconds'], int(bool(s.get('serial_evaluator'))))
+                for s in samples if s.get('timing_class')]
+        if rows:
+            db.executemany('INSERT OR IGNORE INTO q3_performance VALUES (?,?,?,?,?,?)', rows)
+
+
+def _q3_width_medians(rows):
+    times = defaultdict(list)
+    for cpu, seconds in rows:
+        if seconds > 0 and math.isfinite(seconds):
+            times[cpu].append(seconds)
+    return {cpu: median(values) for cpu, values in times.items() if len(values) >= 2}
+
+
+def q3_timing_seconds(path):
+    """Snapshot estimated seconds by similar workload and reserved CPU width."""
+    import sqlite3
+
+    groups = defaultdict(list)
+    kinds = defaultdict(set)
+    with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro', uri=True, timeout=.1)) as db:
+        for workload, cpu, seconds, serial in db.execute('SELECT workload,cpu,seconds,serial FROM q3_performance'):
+            groups[workload].append((cpu, seconds))
+            kinds[workload].add(serial)
+    return {workload: _q3_width_medians(rows) for workload, rows in groups.items()
+            if len(kinds[workload]) == 1}
 
 
 def accepted_q3_cpu_sample(row, transfer, policy_host):
@@ -283,7 +338,7 @@ def accepted_q3_cpu_sample(row, transfer, policy_host):
         return None
     leaf = Path(transfer)
     sample = json.loads((leaf/'Q3_EXECUTION_RESOURCES.json').read_bytes())
-    if sample.get('cpu_measurement_node') != os.uname().nodename or sample.get('serial_evaluator'):
+    if sample.get('cpu_measurement_node') != os.uname().nodename:
         return None
     request = row['request']
     runtime = dict(row['eligibility']['execution_profiles'][row['host_id']],
@@ -294,10 +349,10 @@ def accepted_q3_cpu_sample(row, transfer, policy_host):
             and sample.get('key') == q3_cpu_measurement_key(request, runtime)
             and sample.get('memory_class_key') == q3_cpu_measurement_key(request, runtime, memory_class=True)
             and sample.get('dp_workers') == runtime['dp_workers']
-            and sample.get('task_cpu_count') == runtime.get('task_cpu_count')
+            and sample.get('task_cpu_count') == (runtime.get('task_cpu_count') or runtime['dp_workers'])
             and valid_q3_execution_receipt(sample, request, receipt, outcome,
                                            policy_host=policy_host, attempt=row['attempt_id'])):
-        return sample
+        return dict(sample, timing_class=q3_cpu_measurement_key(request, runtime, timing_class=True))
     return None
 
 
@@ -364,7 +419,8 @@ def apply_independent_q3_width(base, source, selected, request):
     if not key:
         return
     start = selected.get('task_cpu_count') or selected['dp_workers']
-    cpu = pinned_q3_width(path, key, job, start, initial - dp, capacity)
+    timing_class = q3_cpu_measurement_key(request, source, timing_class=True)
+    cpu = pinned_q3_width(path, key, job, start, initial - dp, capacity, timing_class)
     selected.update(q3_initial_cpu_count=initial, dp_workers=cpu - (initial - dp))
     if source.get('task_cpu_count') is not None:
         selected['task_cpu_count'] = cpu

@@ -2259,7 +2259,7 @@ class DistributedExecutor(ConcurrentExecutor):
                             and (readiness.get(task.job.name,False) if readiness is not None else
                                  self._task_ready(task, None if rows is None else rows[task.job.name], verify=False)))), key=priority)
         if self._independent_local_host('local'):
-            from .rpe_q3_timing import q3_grid_level, short_q3_order
+            from .rpe_q3_timing import q3_grid_level, reorder_measured_q3, short_q3_order
             from .rpe_scaled_shots import RULE
 
             # Keep preparation and other queue lanes in their existing positions.
@@ -2274,6 +2274,22 @@ class DistributedExecutor(ConcurrentExecutor):
                     if (level := q3_grid_level(queue[index].proposal)) is not None]
             for (index, _, _), (_, _, task) in zip(grid, sorted(grid, key=lambda entry: entry[1])):
                 queue[index] = task
+            if rows is not None and len(grid) > 1 and (path := os.environ.get('RPE_NODE_Q3_CPU_DB')):
+                from .rpe_host_profiles import q3_timing_seconds
+
+                now = time.monotonic()
+                refreshed, estimates = getattr(self, '_q3_timing_estimates', (float('-inf'), {}))
+                if now-refreshed >= 5:
+                    try:
+                        estimates = q3_timing_seconds(path)
+                    except (OSError, ValueError, sqlite3.Error):
+                        pass
+                    self._q3_timing_estimates = (now, estimates)
+                if estimates:
+                    # The first sort can change the level at a slot.
+                    ordered_grid = [(index, q3_grid_level(queue[index].proposal), queue[index])
+                                    for index, _, _ in grid]
+                    reorder_measured_q3(queue, ordered_grid, rows, estimates)
         return queue
 
     def _ready_queue_snapshot(self):

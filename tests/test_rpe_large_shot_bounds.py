@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,6 +73,23 @@ def exercise_fixed_runtime():
             combined = bounds.combine([result['certificate'], refined['certificate']], threshold, expected_rounds=3)
             assert lower <= bounds._decode(combined['MSE_lower']) <= reference
             assert reference <= bounds._decode(combined['MSE_upper']) <= upper
+
+    rows = [dict(m=m, N_X=8, N_Y=7, raw=dict(real=0.6, imag=0.35)) for m in range(3)]
+    small = dict(h=0.1, target=0., probability_rule=probability_rule, risk=risk, total=total,
+                 maximum_round_cells=2, maximum_round_pairs=8)
+    first = bounds.evaluate(rows, **small, threshold=threshold)
+    lo, hi = (bounds._decode(first[key]) for key in ('MSE_lower', 'MSE_upper'))
+    between = (lo + hi)/2
+    assert lo < between < hi
+    params = dict(small, threshold=between)
+    with patch.object(risk, 'binomial_axis', wraps=risk.binomial_axis) as uncached:
+        expected = [bounds.evaluate(rows, **params)['certificate'], bounds.refine(rows, **params)['certificate']]
+    with patch.object(risk, 'binomial_axis', wraps=risk.binomial_axis) as cached:
+        assert bounds.evaluate_certificates(rows, **params) == expected
+        assert 0 < cached.call_count < uncached.call_count
+        assert cached.call_count <= 2*len(rows)
+    with patch.object(bounds, 'COUNT_WINDOW_CACHE_BYTES', 0):
+        assert bounds.evaluate_certificates(rows, **params) == expected
 
     shots = [16*(11+4*(12-m)) for m in range(13)]
     rows = [dict(m=m,N_X=n,N_Y=n,raw=dict(real=1.0,imag=0.0)) for m,n in enumerate(shots)]

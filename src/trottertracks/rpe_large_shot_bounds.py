@@ -3,6 +3,7 @@
 from fractions import Fraction
 from itertools import product
 import math
+import sys
 
 import numpy as np
 
@@ -15,6 +16,7 @@ MAX_ROUND_CELLS = 16384
 MAX_ROUND_PAIRS = 1 << 22
 TAIL_PER_AXIS = Fraction(1, 1 << 48)
 REFINEMENT_MASS_BITS = 80
+COUNT_WINDOW_CACHE_BYTES = 32 << 20
 
 
 def _encode(value):
@@ -46,33 +48,46 @@ def _window(axis):
     return order
 
 
-def _count_support(row, risk, probability_rule, maximum_cells):
-    axes = []
+def _count_windows(row, risk, probability_rule):
     for name, component in (('N_X', 'real'), ('N_Y', 'imag')):
         raw, shots = row['raw'][component], row[name]
         p = risk._axis_probability(raw, probability_rule)
         if (p.denominator.bit_length()-1)*shots > MAX_AXIS_INTEGER_BITS:
             raise ValueError('Binomial axis exceeds the declared integer-size scope')
-        axes.append(risk.binomial_axis(raw, shots, probability_rule=probability_rule))
-    xs, ys = map(_window, axes)
-    xaxis, yaxis = axes
-    while len(xs)*len(ys) > maximum_cells:
-        xmass = xaxis['numerators'][xs[-1]] * yaxis['denominator']
-        ymass = yaxis['numerators'][ys[-1]] * xaxis['denominator']
-        if len(ys) == 1 or (len(xs) > 1 and xmass <= ymass):
-            xs.pop()
+        axis = risk.binomial_axis(raw, shots, probability_rule=probability_rule)
+        yield (tuple((axis['counts'][i], axis['numerators'][i]) for i in _window(axis)), axis['denominator'])
+
+
+def _count_support(row, risk, probability_rule, maximum_cells, windows=None):
+    m = row['m']
+    if windows is not None and m in windows['rounds']:
+        axes = windows['rounds'][m]
+    else:
+        axes = tuple(_count_windows(row, risk, probability_rule))
+        if windows is not None:
+            size = sum(sys.getsizeof(denominator) + sum(
+                sys.getsizeof(pair) + sys.getsizeof(pair[0]) + sys.getsizeof(pair[1]) for pair in cells)
+                for cells, denominator in axes)
+            if size <= windows['remaining']:
+                windows['rounds'][m] = axes
+                windows['remaining'] -= size
+    (xs, xd), (ys, yd) = axes
+    nx, ny = len(xs), len(ys)
+    while nx*ny > maximum_cells:
+        xmass = xs[nx-1][1] * yd
+        ymass = ys[ny-1][1] * xd
+        if ny == 1 or (nx > 1 and xmass <= ymass):
+            nx -= 1
         else:
-            ys.pop()
-    xx = [risk.S.count_mean(xaxis['counts'][i], row['N_X'])['mean'] for i in xs]
-    yy = [risk.S.count_mean(yaxis['counts'][i], row['N_Y'])['mean'] for i in ys]
+            ny -= 1
+    xs, ys = xs[:nx], ys[:ny]
+    xx = [risk.S.count_mean(count, row['N_X'])['mean'] for count, _ in xs]
+    yy = [risk.S.count_mean(count, row['N_Y'])['mean'] for count, _ in ys]
     # Match the frozen atan2 and wrap operation order, including signed zeros.
     xy = list(product(xx, yy))
     phases = risk.F._wrap(np.fromiter((math.atan2(y, x) for x, y in xy), float, len(xy)))
     zeros = np.fromiter((x == 0 and y == 0 for x, y in xy), bool, len(xy))
-    xw = [xaxis['numerators'][i] for i in xs]
-    yw = [yaxis['numerators'][i] for i in ys]
-    denominator = xaxis['denominator']*yaxis['denominator']
-    return phases, zeros, xw, yw, denominator
+    return phases, zeros, [weight for _, weight in xs], [weight for _, weight in ys], xd*yd
 
 
 def _closure(decoder, phases, zeros, previous, q):
@@ -120,7 +135,7 @@ def summarize(certificate, threshold, *, expected_rounds):
 
 
 def evaluate(rows, *, h, target, probability_rule, threshold, risk, total,
-             maximum_round_cells=MAX_ROUND_CELLS, maximum_round_pairs=MAX_ROUND_PAIRS):
+             maximum_round_cells=MAX_ROUND_CELLS, maximum_round_pairs=MAX_ROUND_PAIRS, _windows=None):
     """Use pinned risk helpers while leaving probability outside the proof in the MSE."""
     if not supports(rows) or not math.isfinite(h) or h <= 0 or not math.isfinite(target):
         raise ValueError('Invalid finite-support evaluation inputs')
@@ -142,7 +157,7 @@ def evaluate(rows, *, h, target, probability_rule, threshold, risk, total,
             continue
         previous_count = max(1, len(previous))
         limit = min(maximum_round_cells, maximum_round_pairs//previous_count)
-        phases, zeros, xw, yw, denominator = _count_support(row, risk, probability_rule, limit)
+        phases, zeros, xw, yw, denominator = _count_support(row, risk, probability_rule, limit, _windows)
         values, keep = _closure(decoder, phases, zeros, previous, 1 << m)
         admitted = values[keep]
         if not np.all(np.isfinite(admitted)) or np.any(np.abs(admitted) > math.pi):
@@ -167,7 +182,7 @@ def evaluate(rows, *, h, target, probability_rule, threshold, risk, total,
 
 
 def refine(rows, *, h, target, probability_rule, threshold, risk, total,
-           maximum_round_cells=MAX_ROUND_CELLS, maximum_round_pairs=MAX_ROUND_PAIRS):
+           maximum_round_cells=MAX_ROUND_CELLS, maximum_round_pairs=MAX_ROUND_PAIRS, _windows=None):
     """Propagate lower masses through exact evidence from the fixed decoder.
 
     Each mass is rounded down to a multiple of 2**-80. Loss of mass from
@@ -192,7 +207,8 @@ def refine(rows, *, h, target, probability_rule, threshold, risk, total,
             evidence.append(dict(m=m, retained_probability=_encode(Fraction()),
                                  window_probability=_encode(Fraction()), checked_pairs=0, represented_cells=0))
             continue
-        phases, zeros, xw, yw, denominator = _count_support(row, risk, probability_rule, maximum_round_cells)
+        phases, zeros, xw, yw, denominator = _count_support(
+            row, risk, probability_rule, maximum_round_cells, _windows)
         weights = [(x*y << REFINEMENT_MASS_BITS)//denominator for x, y in product(xw, yw)]
         selected = sorted(states, key=lambda state: (-states[state], state))[:maximum_round_pairs//len(phases)]
         next_states = {}
@@ -223,6 +239,17 @@ def refine(rows, *, h, target, probability_rule, threshold, risk, total,
     certificate = dict(schema=SCHEMA, rounds=evidence, loss_cap=_encode(cap), terminal_loss=_encode(terminal),
                        refinement='RETAINED_STATE_DP', mass_grid_bits=REFINEMENT_MASS_BITS)
     return dict(summarize(certificate, threshold, expected_rounds=len(rows)), certificate=certificate)
+
+
+def evaluate_certificates(rows, **options):
+    # Keep only the selected axis windows for this trial. Each stage can
+    # still trim them independently for its own transition budget.
+    windows = dict(rounds={}, remaining=COUNT_WINDOW_CACHE_BYTES)
+    initial = evaluate(rows, _windows=windows, **options)
+    certificates = [initial['certificate']]
+    if initial['status'] == 'INCONCLUSIVE':
+        certificates.append(refine(rows, _windows=windows, **options)['certificate'])
+    return certificates
 
 
 def combine(certificates, threshold, *, expected_rounds):

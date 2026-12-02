@@ -1941,7 +1941,7 @@ class OfflineSearch:
             pending = getattr(self, '_pending_cpu_samples', {})
             for key, record in records.items():
                 sample = record.get('q3_execution_resources') or {}
-                if sample.get('cpu_measurement_node') == os.uname().nodename and not sample.get('serial_evaluator'):
+                if sample.get('cpu_measurement_node') == os.uname().nodename:
                     pending[key] = sample
             if pending:
                 try:
@@ -1990,7 +1990,7 @@ class OfflineSearch:
                     and sample['dp_workers']==runtime['dp_workers']
                     and (runtime.get('task_cpu_count') is None or sample['task_cpu_count']==runtime['task_cpu_count'])
                     and valid_q3_execution_receipt(sample,request,receipt,outcome,policy_host=host,attempt=row[0])):
-                return sample
+                return dict(sample, timing_class=q3_cpu_measurement_key(request, runtime, timing_class=True))
         except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
             # Optional measurements must not interrupt lossless Q3 export.
             # Keep the original receipt in the block for later inspection.

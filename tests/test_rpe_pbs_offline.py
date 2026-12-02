@@ -991,9 +991,11 @@ def test_bundled_resource_receipt_export_uses_matching_validator(tmp_path, monke
         db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?)',('j','a','local',digest(req),'ACCEPTED',
             __import__('json').dumps({'execution_profiles':{'local':runtime}})))
     assert search.export(part)==1
-    assert read(search.directory/'RESULTS.json')['PR_DF/j']['q3_execution_resources']==sample
+    timing_class = profiles.q3_cpu_measurement_key(req, measured, timing_class=True)
+    assert read(search.directory/'RESULTS.json')['PR_DF/j']['q3_execution_resources']==dict(sample, timing_class=timing_class)
     with sqlite3.connect(search.cpu_history) as db:
         assert db.execute('SELECT job,cpu,seconds FROM widths').fetchall() == [('j',2,2.)]
+        assert db.execute('SELECT workload,job,cpu,seconds FROM q3_performance').fetchall() == [(timing_class,'j',2,2.)]
 
 
 def test_interrupted_export_hardlink_does_not_block_other_results(tmp_path, monkeypatch):

@@ -616,13 +616,18 @@ _FINITE_SUPPORT_SERIAL_FILES = {
     'scripts/run_rpe_optimizer_q3_job.py': '94e83b45874b51be2a6af3ffef2820af17310ce230b02d11a98f1732890b737b',
     'src/trottertracks/rpe_large_shot_bounds.py': '80e851014196dec7e044d4caaf9fd08fdf5aa647a818483aa7ee6f820e6bc605',
 }
+_CACHED_FINITE_SUPPORT_SERIAL_FILES = {
+    'scripts/run_rpe_optimizer_q3_job.py': '9d91acc34ea437dfd6baab7b802278b5100079990b4aba9f768232363e7e844a',
+    'src/trottertracks/rpe_large_shot_bounds.py': 'e06a0945c3502eb46966d48ff0eff056b2273315e37b4e9c402d79232d498d14',
+}
 
 
 def finite_support_serial(runtime, evaluator, *, library_threads=1):
     files = (runtime.get('adapter_manifest') or {}).get('files', {})
     return (evaluator == 'RPE_FINITE_SUPPORT_MSE_V1' and library_threads == 1
             and runtime.get('library_threads', (runtime.get('pbs') or {}).get('library_threads', 1)) == 1
-            and all(files.get(name) == sha for name, sha in _FINITE_SUPPORT_SERIAL_FILES.items()))
+            and any(all(files.get(name) == sha for name, sha in expected.items())
+                    for expected in (_FINITE_SUPPORT_SERIAL_FILES, _CACHED_FINITE_SUPPORT_SERIAL_FILES)))
 
 
 def runtime_cpu_footprint(runtime, *, request=None, evaluator=None, library_threads=1):

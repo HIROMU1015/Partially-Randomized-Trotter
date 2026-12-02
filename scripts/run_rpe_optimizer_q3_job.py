@@ -400,10 +400,7 @@ def finite_support_outcome(request, case, inputs, route, out, source, metadata, 
         stage(out, 'SCIENTIFIC_ROUTE_START', evaluator=kernel.SCHEMA)
         args = dict(h=h, target=target, probability_rule=inputs['options']['probability_rule'],
                     threshold=threshold, risk=route.binding.Q.D, total=route.binding.Q)
-        report = kernel.evaluate(rows, **args)
-        certificates = [report['certificate']]
-        if report['status'] == 'INCONCLUSIVE':
-            certificates.append(kernel.refine(rows, **args)['certificate'])
+        certificates = kernel.evaluate_certificates(rows, **args)
         evidence.parent.mkdir()
         write(evidence, dict(input_sha256=fingerprint, certificates=certificates))
         stage(out, 'SCIENTIFIC_ROUTE_RETURNED', evaluator=kernel.SCHEMA)
