@@ -240,13 +240,17 @@ def task_graph(executor, plan, run, worker, settings, budgets):
     return dict(tasks=definitions)
 
 
-def submit_price_probes(executor, plan, work, settings, budgets, seen, pending, requests, dynamic_ranks):
+def submit_price_probes(executor, plan, work, settings, budgets, seen, pending, requests, dynamic_ranks,
+                        *, pending_limit=None):
     if executor._user_stop_requested():
-        return
-    for key, cell in sorted(work.items(), key=lambda item: circuit_size(item[1])):
+        return False
+    ordered = work.items() if pending_limit is not None else sorted(work.items(), key=lambda item: circuit_size(item[1]))
+    for key, cell in ordered:
         stage, _, index = key
         if not budgets.get(stage) or key in seen:
             continue
+        if pending_limit is not None and len(pending) >= pending_limit:
+            return True
         task = batch_definition(executor, plan, [(stage, cell, index)], settings, budgets)
         request = task['request']
         job = executor.submit_preparation(request, budget=task['budget'], approved=True, contract=task['contract'])
@@ -255,6 +259,7 @@ def submit_price_probes(executor, plan, work, settings, budgets, seen, pending, 
         requests[job] = request
         if dynamic_ranks is not None:
             dynamic_ranks[job] = dispatch_preparation_order('price',cell,(0,1))
+    return False
 
 
 def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *, dynamic_ranks=None):
@@ -1148,6 +1153,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             last_idle_check = 0.
             last_ready_install = float("-inf")
             refresh = True
+            price_backlog = False
             initial_ready = {row["method"] for row in rows.values() if row["ready"]
                              and spec["max_new_q3_per_method"][row["method"]] == "UNLIMITED"}
             while not executor._user_stop_requested():
@@ -1211,7 +1217,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         initial_ready.update(method for method in spec['methods'] if live_source.has_new(method))
                     future = None
                     live_source = None
-                if initial_price_plan is not None and refresh:
+                price_window = (max(1, executor.capacity) * executor.ready_queue_waves if stopping is not None else 0)
+                if initial_price_plan is not None and (refresh or (price_backlog and len(pending) < price_window)):
                     selected = provider.select_cases(initial_price_plan, [c for c in initial_price_plan['cases']
                                                      if c['id'] not in excluded and not rows[c['id']]['ready']])
                     prior_ranks = len(dynamic_ranks)
@@ -1228,7 +1235,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         active = stopping.active_matches(selected, run, incumbent, terminal_price_bounds)
                         plan, work = stopping.progress(provider, selected, run, active_matched=active,
                                                        cache=adaptive_price_cache, forecasts=price_forecasts)
-                        submit_price_probes(executor, plan, work, settings, budgets, seen_audits, pending, requests, dynamic_ranks)
+                        price_backlog = submit_price_probes(executor, plan, work, settings, budgets, seen_audits,
+                                                            pending, requests, dynamic_ranks, pending_limit=price_window)
                     if len(dynamic_ranks)!=prior_ranks:install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
                 if (future is not None and live_source is not None and refresh
                         and (not pending or time.monotonic()-last_ready_install>=1)):

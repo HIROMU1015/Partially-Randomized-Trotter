@@ -155,16 +155,17 @@ def grades(models):
 
 def progress(provider, plan, run, *, active_matched, cache, forecasts):
     """Use completed looks in order, scheduling missing paths for the next look only."""
-    designs, work, observed_paths = [], {}, {}
+    designs, work, validation, observed_paths = [], {}, {}, {}
 
-    def have(cell, n):
+    def have(cell, n, *, independent=False):
         cid = cell['id']
         key = cid, n
         if key not in observed_paths:
             observed_paths[key] = [i for i in range(n) if not (run/'prices'/f'{cid}-{i}.json').is_file()]
         missing = observed_paths[key]
+        queue = validation if independent else work
         for i in missing:
-            work[stage_for(cell), cid, i] = cell
+            queue[stage_for(cell), cid, i] = cell
         return not missing
 
     for original in plan['designs']:
@@ -196,7 +197,7 @@ def progress(provider, plan, run, *, active_matched, cache, forecasts):
                     break
             for n in looks:
                 design['path_counts'][holdout['id']] = n
-                if not have(holdout, n):
+                if not have(holdout, n, independent=True):
                     design['adaptive_status'] = 'WAITING_FOR_VALIDATION'
                     break
                 models, errors = provider.price_models(dict(plan, designs=[design]), run, require_holdout=True)
@@ -234,4 +235,4 @@ def progress(provider, plan, run, *, active_matched, cache, forecasts):
             design['anchors'].append(holdout)
         if design['adaptive_status'] in ('VALIDATED', 'VALIDATION_HELD', 'CALIBRATION_OR_VALIDATION_UNADMITTED'):
             cache[key] = design
-    return dict(plan, designs=designs), work
+    return dict(plan, designs=designs), {**validation, **work}

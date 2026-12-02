@@ -448,3 +448,25 @@ def test_h2_matched_price_worker_reconstructs_an_adaptive_kappa_case(tmp_path, m
     with pytest.raises(preparation.StartupMismatch, match='schedule'):
         preparation.run(dict(packet, adaptive_cases=[]), 'audit', targets, tmp_path, tmp_path, worker,
                         check_startup=True)
+
+
+def test_h2_probe_queue_yields_for_collection_and_preserves_validation_priority(monkeypatch):
+    import run_rpe_hchain_round as runner
+
+    monkeypatch.setattr(runner, 'batch_definition', lambda _ex, _plan, batch, *_:
+                        dict(request=batch[0][1], budget='UNLIMITED', contract={}))
+    issued = []
+
+    def submit(request, **_):
+        issued.append(request['id'])
+        return request['id']
+
+    executor = SimpleNamespace(_user_stop_requested=lambda: False, submit_preparation=submit)
+    work = {('audit', 'validation', 0): {'id': 'validation'}, ('compile', 'calibration', 0): {'id': 'calibration'}}
+    seen, pending, requests = set(), set(), {}
+    budgets = {'audit': 'UNLIMITED', 'compile': 'UNLIMITED'}
+    assert runner.submit_price_probes(executor, {}, work, {}, budgets, seen, pending, requests, None, pending_limit=1)
+    assert issued == ['validation']
+    pending.remove('validation')
+    assert not runner.submit_price_probes(executor, {}, work, {}, budgets, seen, pending, requests, None, pending_limit=1)
+    assert issued == ['validation', 'calibration']
