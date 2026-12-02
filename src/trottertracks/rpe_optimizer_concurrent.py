@@ -27,7 +27,7 @@ import signal
 import sqlite3
 
 from . import rpe_method_optimizer as O
-from .rpe_q3_timing import stamp, compact_queue_reasons
+from .rpe_q3_timing import stamp, compact_queue_reasons, q3_horizon_lane
 # This operational module may be selected ahead of an older frozen profile
 # module. Keep its route vocabulary available in that supported resume path.
 try:
@@ -39,6 +39,11 @@ except ImportError:
     ))
 
 LIVE_READINESS_RETRY_SECONDS = 10
+
+
+def q3_dispatch_lane(proposal, method):
+    horizon = q3_horizon_lane(proposal)
+    return (method, horizon) if horizon is not None else None
 
 
 def readiness_hold_signature(decision):
@@ -2287,7 +2292,7 @@ class DistributedExecutor(ConcurrentExecutor):
                             and (readiness.get(task.job.name,False) if readiness is not None else
                                  self._task_ready(task, None if rows is None else rows[task.job.name], verify=False)))), key=priority)
         if self._independent_local_host('local'):
-            from .rpe_q3_timing import (balance_q3_horizons, q3_grid_level, q3_horizon_lane,
+            from .rpe_q3_timing import (balance_q3_horizons, q3_grid_level,
                                         reorder_measured_q3, short_q3_order)
             from .rpe_scaled_shots import RULE
 
@@ -2953,10 +2958,10 @@ class DistributedExecutor(ConcurrentExecutor):
         return self._independent_local_host(host) and getattr(self, 'hchain_preparation_priority', None) is not None
 
     def _upper_grid_backfill(self, host, queue, rows, owned_proposals=()):
-        """Prioritize lower work, then allow the band exactly two grid steps ahead."""
+        """Keep the two-step band within each balanced method and horizon."""
         if not self._independent_local_host(host):
             return set(), set()
-        from .rpe_q3_timing import q3_grid_coordinate, q3_grid_coordinates, q3_horizon_lane
+        from .rpe_q3_timing import q3_grid_coordinate, q3_grid_coordinates
         from .rpe_scaled_shots import PROGRESSIVE_K_STRIDE
 
         waiting = {}
@@ -2969,29 +2974,29 @@ class DistributedExecutor(ConcurrentExecutor):
             if decision is not None and host not in decision['eligible_host_ids']:
                 continue
             if self._fits_host_walltime(host, row['request']):
-                waiting[task.job.name] = q3_horizon_lane(task.proposal), aliases
+                waiting[task.job.name] = q3_dispatch_lane(task.proposal, row['method']), aliases
         if not waiting:
             return set(), set()
         checking = getattr(self, 'live_readiness_grid_coordinates', {}).copy()
         points = defaultdict(list)
-        for M, aliases in waiting.values():
-            points[M].extend(aliases)
-        for level, divisor, *horizon in checking.values():
-            points[horizon[0] if horizon else None].append((level, divisor))
+        for lane, aliases in waiting.values():
+            points[lane].extend(aliases)
+        for level, divisor, *lane in checking.values():
+            points[lane[0] if lane else None].append((level, divisor))
         for proposal in owned_proposals:
             if (point := q3_grid_coordinate(proposal)) is not None:
-                points[q3_horizon_lane(proposal)].append(point)
+                points[q3_dispatch_lane(proposal, proposal.get('method'))].append(point)
         # Anchor to the lowest outstanding allocation, including owned work
         # and initial checks, so repeated polls do not advance the band.
-        fronts = {M: min(lane, key=lambda point: (point[0], -point[1])) for M, lane in points.items()}
-        upper = {job for job, (M, aliases) in waiting.items()
-                 if all(level != fronts[M][0] for level, _ in aliases)}
+        fronts = {lane: min(values, key=lambda point: (point[0], -point[1])) for lane, values in points.items()}
+        upper = {job for job, (lane, aliases) in waiting.items()
+                 if all(level != fronts[lane][0] for level, _ in aliases)}
         # Rounded aliases can give the same exact allocation at both k+1
         # and k+2. Keep its single job eligible at the next allowed band.
         deferred = set()
         for job in upper:
-            M, aliases = waiting[job]
-            front, divisor = fronts[M]
+            lane, aliases = waiting[job]
+            front, divisor = fronts[lane]
             next_level = front + Fraction(PROGRESSIVE_K_STRIDE, divisor)
             if all(level != next_level for level, _ in aliases):
                 deferred.add(job)
@@ -3369,7 +3374,8 @@ class DistributedExecutor(ConcurrentExecutor):
         deferred = set()
         if class_admission and self._independent_local_host(host):
             with self.state.cv:
-                running = [task.proposal for task in tasks_with_status(self.state, 'RUNNING')]
+                running = [dict(task.proposal, method=task.view.method)
+                           for task in tasks_with_status(self.state, 'RUNNING')]
             upper, deferred = self._upper_grid_backfill(host, pending, rows, running)
         for task in pending:
             if task.job.name in deferred:
@@ -3779,10 +3785,10 @@ class DistributedExecutor(ConcurrentExecutor):
                     future = self.live_readiness_pool.submit(check)
                     self.live_readiness_inflight[key] = future
                     if self._independent_local_host('local'):
-                        from .rpe_q3_timing import q3_grid_coordinate, q3_horizon_lane
+                        from .rpe_q3_timing import q3_grid_coordinate
                         if (point := q3_grid_coordinate(request)) is not None:
-                            M = q3_horizon_lane(request)
-                            self.live_readiness_grid_coordinates[key] = (*point, M) if M is not None else point
+                            lane = q3_dispatch_lane(request, request['method'])
+                            self.live_readiness_grid_coordinates[key] = (*point, lane) if lane is not None else point
                     if self.controller_parallel:
                         self.live_readiness_planning.add(key)
             if not blocking or future is None or eligible['eligible_host_ids']:
