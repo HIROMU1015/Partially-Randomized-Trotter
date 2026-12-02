@@ -260,6 +260,31 @@ def test_cli_preserves_startup_failure_even_with_provider_package_shadowing(tmp_
     assert not (output/'signals').exists()
 
 
+def test_cli_passes_spectral_signal_callback_from_provider(tmp_path, monkeypatch):
+    plan = tmp_path / 'PLAN.json'
+    plan.write_text('{}')
+    provider = SimpleNamespace(__file__=str(tmp_path / 'h6_scope_worker.py'))
+
+    def prepare_tail_spectra():
+        pytest.fail('The CLI must pass the callback to run')
+
+    monkeypatch.setitem(sys.modules, 'h6_scope_worker', provider)
+    monkeypatch.setitem(sys.modules, 'h8_scope_backend', SimpleNamespace(prepare_tail_spectra=prepare_tail_spectra))
+    monkeypatch.setattr(sys, 'path', list(sys.path))
+    monkeypatch.setattr(sys, 'argv', [
+        'prepare', '--provider', str(tmp_path), '--assets', str(tmp_path), '--plan', str(plan),
+        '--output', str(tmp_path / 'output'), '--stage', 'signal', '--targets', '[["leaf",0]]', '--spectral-signals',
+    ])
+    monkeypatch.setattr(hchain, 'os', SimpleNamespace(environ={}))
+    monkeypatch.setattr(hchain, 'preparation_cpus', lambda: 1)
+    callbacks = []
+    monkeypatch.setattr(hchain, 'run', lambda *args, **kwargs: callbacks.append(kwargs['prepare_spectra']))
+
+    hchain.main()
+
+    assert callbacks == [prepare_tail_spectra]
+
+
 def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_replacement(tmp_path, monkeypatch):
     import subprocess
     from run_rpe_hchain_round import rewatch_preparation_imports

@@ -491,13 +491,12 @@ def main():
         if Path(h6_scope_worker.__file__).resolve().parent != args.provider.resolve():
             raise ValueError("H-chain preparation worker is outside the fixed provider view")
         if args.spectral_signals:
-            from h8_scope_backend import prepare_tail_spectra
+            from h8_scope_backend import prepare_tail_spectra as prepare_spectra
     except ImportError:
         if not args.check_startup:
             write_startup_failure(args.output, plan_bytes, args.stage, 'provider_import', numerical_startup=False)
         raise
 
-        prepare_spectra = prepare_tail_spectra
     try:
         result = run(plan, args.stage, args.targets, args.assets, args.output, h6_scope_worker,
             prepare_spectra=prepare_spectra, cpus=preparation_cpus(), check_startup=args.check_startup,check_full_startup=args.check_full_startup,
