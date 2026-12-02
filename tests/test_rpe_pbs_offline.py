@@ -735,9 +735,22 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
         search._start_part(path,unit,1)
 
 
-def test_resume_and_restore_storage_limit_with_explicit_cleanup_thresholds(tmp_path):
+@pytest.mark.parametrize('bundled', [False, True])
+def test_resume_and_restore_storage_limit_with_explicit_cleanup_thresholds(tmp_path, monkeypatch, bundled):
     from copy import deepcopy
+    from types import ModuleType
+    import trottertracks
     from trottertracks import rpe_pbs_offline as offline
+
+    if bundled:
+        # The launcher updates the offline coordinator and sampler while the
+        # fixed checkout can still supply its older storage module.
+        from trottertracks import rpe_worker_storage as sampler
+        name = 'trottertracks.rpe_worker_storage'
+        legacy = ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, legacy)
+        monkeypatch.setattr(trottertracks, 'rpe_worker_storage', legacy)
+        monkeypatch.setitem(sys.modules, 'trottertracks._pbs_storage_report', sampler)
 
     plan = independent_fixture(tmp_path/'run')
     unit = offline.pbs_units(plan)[0]

@@ -456,7 +456,10 @@ def main():
         legacy_sample = configured_sample.with_name('STORAGE_COMPUTE_'+policy_key(initial_identity)+'.json')
         # One lock/receipt per stable set of accounting roots. The full policy
         # (including exclusions) must match before a receipt can be reused.
-        policy_details = ('excluded_paths', 'sealed_roots', *(sampler or storage).RECLAIM_WATERMARK_FIELDS)
+        watermarks = ('reclaim_start_bytes', 'reclaim_target_bytes')
+        if any(key in policy and key not in initial_identity for key in watermarks):
+            raise ValueError('Storage sampler does not support explicit cleanup thresholds')
+        policy_details = ('excluded_paths', 'sealed_roots', *watermarks)
         base_identity = {k:v for k,v in initial_identity.items() if k not in policy_details}
         shared_sample = configured_sample.with_name('STORAGE_COMPUTE_CLOCKED_'+policy_key(base_identity)+'.json')
         shared_policy = dict(policy, sample_path=str(shared_sample))

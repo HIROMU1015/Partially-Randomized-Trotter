@@ -1836,7 +1836,7 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
         return dict(limit_bytes=limit, used_bytes=None, accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE')
 
 
-def _compact_ended_provider_copies(pbs_runs, roots, target):
+def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()):
     """Recover clean checkout copies stranded before the normal PF cleanup."""
     try:
         from .rpe_saved_layout import provider_workspaces
@@ -1845,6 +1845,7 @@ def _compact_ended_provider_copies(pbs_runs, roots, target):
     from .rpe_q3_coordinator import digest
 
     monitored = [Path(root).resolve() for root in roots]
+    excluded = set(map(Path, excluded_paths))
     compacted = reclaimed = 0
     stop = getattr(_storage_thread, 'stop', None)
 
@@ -1884,7 +1885,8 @@ def _compact_ended_provider_copies(pbs_runs, roots, target):
 
     for handoff in sorted(Path(pbs_runs).glob('*/independent-search/parts/*/STOP_REQUESTED.json')):
         part = handoff.parent
-        if part.resolve() != part or not any(part.is_relative_to(root) for root in monitored):
+        if (part.resolve() != part or not any(part.is_relative_to(root) for root in monitored)
+                or any(part.is_relative_to(path) for path in excluded)):
             continue
         try:
             lock = part/'OWNER.lock'
@@ -1903,7 +1905,7 @@ def _compact_ended_provider_copies(pbs_runs, roots, target):
                 journals = [queue.with_name(queue.name+suffix) for suffix in ('-wal', '-journal')]
                 if any(path.is_symlink() or path.exists() and path.stat().st_size for path in journals):
                     continue  # Do not ignore uncheckpointed ownership records.
-                protected = set()
+                protected = set(excluded)
                 with closing(sqlite3.connect(queue.as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
                     for state, raw, expected in db.execute(
                             "SELECT state,request,request_sha256 FROM jobs WHERE state NOT IN ('ACCEPTED','CANCELLED')"):
@@ -1917,7 +1919,8 @@ def _compact_ended_provider_copies(pbs_runs, roots, target):
                         protected.update(path.resolve() for path in request_paths(request)
                                          if path.is_relative_to(part/'pf_auto'))
                 cache_path = part/'pf_auto/cache/pf-metadata'
-                if cache_path.resolve() != cache_path:
+                if (cache_path.resolve() != cache_path
+                        or any(cache_path.is_relative_to(path) or path.is_relative_to(cache_path) for path in excluded)):
                     continue
                 cache = worker_cache({'artifact_cache_directory': str(cache_path)})
                 for workspace in sorted(workspaces):
@@ -1971,8 +1974,10 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
         used = measured['used_bytes']
         goal = max(0, used-target_bytes)
         estimated = max(0, used-shared['bytes'])
+        identity = policy_identity(policy)
+        exclusions = identity.get('excluded_paths', ())
         estimated, removed = _reclaim(candidates, roots, estimated, goal,
-            du_timeout=du_timeout, excluded_paths=policy_identity(policy).get('excluded_paths', ()), remeasure=False)
+            du_timeout=du_timeout, excluded_paths=exclusions, remeasure=False)
         pack_bytes = 0
         if estimated > goal:
             pack_bytes = _share_transferred_git_packs(candidates, roots, estimated-goal)
@@ -1997,7 +2002,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
         result = dict(status='CHECKED', copied_files=removed, shared_files=shared['files'],
                       shared_bytes=shared['bytes']+pack_bytes, evicted_prefix_checkpoints=evicted)
         if pbs_runs and estimated > goal and policy.get('reclaim_ended_provider_sources') is True:
-            compacted, bytes_freed = _compact_ended_provider_copies(pbs_runs, roots, estimated-goal)
+            compacted, bytes_freed = _compact_ended_provider_copies(
+                pbs_runs, roots, estimated-goal, excluded_paths=(*exclusions, *identity.get('sealed_roots', ())))
             result.update(compacted_provider_workspaces=compacted, reclaimed_provider_bytes=bytes_freed)
         return result
 

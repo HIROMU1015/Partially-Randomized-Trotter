@@ -1539,7 +1539,10 @@ class OfflineSearch:
                 # Existing blocks may have been created before live local
                 # readiness was connected. This changes no physical inputs.
                 if self.independent and name == 'ROUND.json':
-                    from .rpe_worker_storage import RECLAIM_WATERMARK_FIELDS, reclaim_watermarks
+                    try:
+                        from ._pbs_storage_report import RECLAIM_WATERMARK_FIELDS, reclaim_watermarks
+                    except ImportError:
+                        from .rpe_worker_storage import RECLAIM_WATERMARK_FIELDS, reclaim_watermarks
 
                     migrated = deepcopy(previous)
                     settings = migrated['executor']['distributed']

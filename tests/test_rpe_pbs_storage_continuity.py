@@ -423,6 +423,15 @@ def test_maintenance_compacts_only_unprotected_provider_source_in_ended_packages
     journal.write_bytes(b'uncheckpointed ledger')
     assert reclaim()['compacted_provider_workspaces'] == 0
     journal.unlink()
+    exclusions = tmp_path/'STORAGE_EXCLUSIONS.json'
+    write(exclusions, {'excluded_paths': [str(clean.parent)]})
+    assert reclaim()['compacted_provider_workspaces'] == 0
+    assert (clean/'src/base.py').is_file()
+    exclusions.unlink()
+    policy['sealed_roots'] = [str(clean.parent)]
+    assert reclaim()['compacted_provider_workspaces'] == 0
+    assert (clean/'src/base.py').is_file()
+    del policy['sealed_roots']
     result = reclaim()
     assert result['compacted_provider_workspaces'] == 1 and result['reclaimed_provider_bytes'] > 0
     assert (owned/'src/base.py').is_file() and (referenced/'src/base.py').is_file()
