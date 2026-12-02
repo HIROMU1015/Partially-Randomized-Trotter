@@ -7,6 +7,8 @@ UNCERTAIN_LAUNCH = 'LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT'
 IDENTITY = ('job_id', 'attempt_id', 'request_sha256')
 LEGACY_REASONS = frozenset(('PBS_WALLTIME_TERMINATION_WITHOUT_Q3_OUTCOME',
                             'USER_INTERRUPTED_AT_RUN_SWITCH'))
+PREPARATION_HORIZON_HOLD = 'PBS_PREPARATION_HORIZON_REJECTED_BEFORE_EXECUTION'
+SUPERVISOR_HORIZON_REASON = 'ValueError: PBS allocation has insufficient remaining time before execution'
 
 
 def technical_exception_reason(summary, *, preparation=False):
@@ -589,11 +591,12 @@ def coverage_holds(directory, db):
 
 
 def ended_preparation_holds(part, db, sessions):
-    """Classify strictly proved, uncollected H-chain prep interruptions.
+    """Classify strictly proved, uncollected H-chain preparation exits.
 
     The old record stays UNKNOWN and its evidence stays intact. Only a
     different ended-run successor may regenerate the missing preparation leaf.
     """
+    from .rpe_dry_check_recovery import supervisor_prelaunch_rejection
     from .rpe_q3_store import digest
     import fcntl
     part = Path(part)
@@ -612,17 +615,11 @@ def ended_preparation_holds(part, db, sessions):
                 continue
             request, detail = json.loads(raw), json.loads(detail_raw)
             prep = request['preparation']
-            proof = detail.get('pbs_attempt_exit') or {}
-            session = terminal.get(proof.get('token'))
-            if (session is None or detail.get('resource_released') is not True
+            if (detail.get('resource_released') is not True
                     or detail.get('automatic_retry') is not False or detail.get('collection_retry_pending')
-                    or proof.get('session_ended') is not True or proof.get('operator_stop') is not False
-                    or proof.get('job_id') != jid or proof.get('attempt_id') != attempt
-                    or proof.get('request_sha256') != sha or digest(request) != sha
+                    or digest(request) != sha
                     or request.get('request_id') != jid or request.get('method') != 'HCHAIN'
-                    or prep.get('provider') != 'HCHAIN_SCOPED' or method != 'PREPARATION:'+prep['stage']
-                    or proof.get('pbs_job_id') != session['session_start']['job_id']
-                    or Path(proof['allocation_dir']) != root/'allocations'/session['session']):
+                    or prep.get('provider') != 'HCHAIN_SCOPED' or method != 'PREPARATION:'+prep['stage']):
                 continue
             worker = part/'worker'/jid/attempt
             job = part/'jobs'/method/jid
@@ -631,14 +628,36 @@ def ended_preparation_holds(part, db, sessions):
                 continue
             owner, assignment, receipt, state = (read(worker/name) for name in (
                 'PBS_ATTEMPT_OWNER.json','ASSIGNMENT.json','PROCESS_RETURN.json','WORKER_STATE.json'))
-            if (not all((owner,assignment,receipt,state)) or read(job/'REQUEST.json') != request
-                    or any(owner.get(k)!=proof.get(k) for k in ('job_id','attempt_id','request_sha256',
-                        'allocation_dir','token','pbs_job_id','clock_id','supervisor_pid'))
-                    or any(assignment.get(k)!=proof.get(k) for k in ('job_id','attempt_id','request_sha256'))
+            identity = dict(job_id=jid, attempt_id=attempt, request_sha256=sha)
+            if (not all((owner,assignment,state)) or read(job/'REQUEST.json') != request
+                    or any(owner.get(k)!=v or assignment.get(k)!=v for k,v in identity.items())
                     or assignment.get('request') != request or assignment.get('method') != method
-                    or state.get('state')!='UNKNOWN' or (state.get('detail') or {}).get('resource_released') is not True
-                    or (state.get('detail') or {}).get('pbs_attempt_exit') != proof
-                    or receipt.get('automatic_retry') is not False or not interrupted_signal(receipt)):
+                    or state.get('state')!='UNKNOWN' or (state.get('detail') or {}).get('resource_released') is not True):
+                continue
+            session = terminal.get(owner.get('token'))
+            if (session is None or owner.get('pbs_job_id') != session['session_start']['job_id']
+                    or Path(owner['allocation_dir']) != root/'allocations'/session['session']):
+                continue
+            if detail.get('reason') == SUPERVISOR_HORIZON_REASON:
+                prelaunch = supervisor_prelaunch_rejection(worker, assignment)
+                if (not prelaunch or prelaunch != detail.get('prelaunch_rejection')
+                        or prelaunch != state['detail'].get('prelaunch_rejection')
+                        or owner.get('supervisor_pid') != (read(worker/'SUPERVISOR_STARTED.json') or {}).get('pid')
+                        or prelaunch.get('reason') != SUPERVISOR_HORIZON_REASON):
+                    continue
+                reason = PREPARATION_HORIZON_HOLD
+            else:
+                proof = detail.get('pbs_attempt_exit') or {}
+                reason = interrupted_signal(receipt)
+                if (not reason or receipt.get('automatic_retry') is not False
+                        or any(proof.get(k) != owner[k] for k in (*IDENTITY,'allocation_dir','token','pbs_job_id',
+                                                                 'clock_id','supervisor_pid'))
+                        or proof.get('session_ended') is not True or proof.get('operator_stop') is not False
+                        or state['detail'].get('pbs_attempt_exit') != proof):
+                    continue
+            if reason == PREPARATION_HORIZON_HOLD and any(
+                    (d/name).exists() for d in (job,transfer)
+                    for name in ('PROCESS_RETURN.json','SCIENTIFIC_STARTING.json','PREPARATION_STARTED.json')):
                 continue
             # An existing output/receipt might still be collectable. Do not
             # convert that situation to a new calculation or erase any files.
@@ -654,8 +673,8 @@ def ended_preparation_holds(part, db, sessions):
             with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
                 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 yield dict(job_id=jid,method=method,state='UNKNOWN',attempt_id=attempt,
-                    request_sha256=sha,reason=interrupted_signal(receipt),session_ended=True,
-                    resource_released=True,session=session['session'],pbs_job=proof['pbs_job_id'])
+                    request_sha256=sha,reason=reason,session_ended=True,
+                    resource_released=True,session=session['session'],pbs_job=owner['pbs_job_id'])
         except (OSError,ValueError,KeyError,TypeError,AttributeError):
             continue
 
@@ -685,7 +704,8 @@ def unsettled_coverage(coverage):
                     or not key[0].startswith('PREPARATION:')
                     or row.get('session_ended') is not True or row.get('resource_released') is not True
                     or not row.get('session') or not row.get('pbs_job')
-                    or row.get('reason') not in ('WORKER_ABNORMAL_SIGNAL_2','WORKER_ABNORMAL_SIGNAL_9','WORKER_ABNORMAL_SIGNAL_15')
+                    or row.get('reason') not in ('WORKER_ABNORMAL_SIGNAL_2','WORKER_ABNORMAL_SIGNAL_9',
+                                                 'WORKER_ABNORMAL_SIGNAL_15', PREPARATION_HORIZON_HOLD)
                     or re.fullmatch(r'[0-9a-f]{64}',str(row.get('request_sha256'))) is None):
                 return True
             seen.add(key)

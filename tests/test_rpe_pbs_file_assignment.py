@@ -1257,10 +1257,12 @@ def test_new_plan_binds_known_parent_with_empty_predecessor_lists(tmp_path, monk
 
 
 @pytest.mark.parametrize('fault', [None,'output','unreleased','owner','no_signal','stop'])
-def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_path,monkeypatch,fault):
+@pytest.mark.parametrize('horizon', [False, True])
+def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_path,monkeypatch,fault,horizon):
     from trottertracks.rpe_q3_store import JobStore
     from trottertracks.rpe_pbs_offline import restrict_round
     from trottertracks import rpe_pbs
+    from trottertracks.rpe_q3_recovery import PREPARATION_HORIZON_HOLD, SUPERVISOR_HORIZON_REASON
     run,output,prepared=prepare(tmp_path,monkeypatch)
     plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
     _,_,packets=assignment.selected_packets(output)
@@ -1292,12 +1294,26 @@ def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_pat
                clock_id='fixture:boot',supervisor_pid=1)
     proof=dict(owner,session_ended=True,operator_stop=False)
     detail=dict(resource_released=fault!='unreleased',automatic_retry=False,pbs_attempt_exit=proof)
+    if horizon:
+        receipt = dict(job_id=jid, attempt_id=attempt, request_sha256=row['request_sha256'],
+                       supervisor_pid=1, reason=SUPERVISOR_HORIZON_REASON, returncode=2,
+                       scientific_execution_started=False)
+        detail.pop('pbs_attempt_exit')
+        detail.update(reason=SUPERVISOR_HORIZON_REASON, prelaunch_rejection=dict(
+            kind='SUPERVISOR_FAILED_BEFORE_EXECUTION',job_id=jid,attempt_id=attempt,
+            request_sha256=row['request_sha256'],reason=SUPERVISOR_HORIZON_REASON,
+            returncode=2,signal=None,scientific_execution_started=False))
+        put(worker/'SUPERVISOR_STARTED.json',dict(pid=1))
+        put(worker/'SUPERVISOR_LAUNCH.json',dict(pid=1))
+        if fault!='no_signal':
+            put(worker/'SUPERVISOR_PRELAUNCH_FAILURE.json',receipt)
     store.update('local',jid,attempt,'RUNNING')
     store.update('local',jid,attempt,'UNKNOWN',detail)
     put(job/'REQUEST.json',request)
     put(worker/'ASSIGNMENT.json',dict(job_id=jid,attempt_id=attempt,request_sha256=row['request_sha256'],request=request,method=method))
     put(worker/'PBS_ATTEMPT_OWNER.json',dict(owner,supervisor_pid=2) if fault=='owner' else owner)
-    put(worker/'PROCESS_RETURN.json',dict(returncode=None,signal=None if fault=='no_signal' else 15,automatic_retry=False))
+    if not horizon:
+        put(worker/'PROCESS_RETURN.json',dict(returncode=None,signal=None if fault=='no_signal' else 15,automatic_retry=False))
     put(worker/'WORKER_STATE.json',dict(state='UNKNOWN',detail=detail))
     (worker/'WORKER_PROCESS.lock').touch()
     if fault=='output':put(worker/'prices/output.json',dict(result=1))
@@ -1310,7 +1326,8 @@ def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_pat
         assert not rpe_pbs.settled_package_inventory(saved,plan)
     else:
         hold,=saved['technical_preparation_holds']
-        assert hold['attempt_id']==attempt and hold['reason']=='WORKER_ABNORMAL_SIGNAL_15'
+        assert hold['attempt_id']==attempt
+        assert hold['reason']==(PREPARATION_HORIZON_HOLD if horizon else 'WORKER_ABNORMAL_SIGNAL_15')
         assert result['status']=='PASS' and not saved['unresolved']
         assert rpe_pbs.settled_package_inventory(saved,plan)
         assert not rpe_pbs.settled_package_inventory(dict(saved,technical_preparation_holds=[]),plan)
