@@ -90,12 +90,22 @@ def test_parallel_storage_matches_joint_du_across_batches(tmp_path):
     (work/'25'/'pointer').symlink_to(history, target_is_directory=True)
     skip = work/'10'
     (skip/'excluded').write_bytes(b'y'*65536)
+    recovery = work.parent/'pf_auto/price-recovery/recheck-2/candidates'
+    recovery.mkdir(parents=True)
+    for i in range(49):
+        (recovery/str(i)).mkdir()
+        (recovery/str(i)/'shared').hardlink_to(result)
     roots = [str(history), str(active), str(work), str(tmp_path/'not-created')]
     exclusions = (str(skip),)
     observations = {}
     expected = storage._used_bytes(roots, excluded_paths=exclusions)
-    assert storage._parallel_used_bytes(roots, timeout=10, excluded_paths=exclusions,
-                                        observations=observations) == expected
+    with patch.object(storage, '_du_output', wraps=storage._du_output) as scan:
+        assert storage._parallel_used_bytes(roots, timeout=10, excluded_paths=exclusions,
+                                            observations=observations) == expected
+    recovery_prefix = str(recovery) + '/'
+    visited = [{arg for arg in call.args[0] if arg.startswith(recovery_prefix)} for call in scan.call_args_list]
+    assert sum(bool(batch) for batch in visited) >= 3
+    assert set().union(*visited) == {str(item) for item in recovery.iterdir()}
     assert set(observations) == {str(active), str(history)}
     assert sum(row['bytes'] for row in observations.values()) == expected
     policy = dict(roots=roots, limit_bytes=50*GIB, parallel_usage_scan=True,

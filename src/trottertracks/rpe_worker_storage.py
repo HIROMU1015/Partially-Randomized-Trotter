@@ -468,8 +468,9 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
             raise ValueError('Worker storage root is not a directory: ' + str(root))
 
     excluded = set(map(Path, excluded_paths))
-    split_names = {'independent-search', 'parts', 'jobs', 'worker', 'workers', 'allocations',
-                   'completion', 'pf_auto', 'candidates', 'distributed', 'transfers', 'artifacts'}
+    split_children = {'parts', 'jobs', 'price-recovery', 'tool-recovery'}
+    split_names = split_children | {'independent-search', 'worker', 'workers', 'allocations',
+                                    'completion', 'pf_auto', 'candidates', 'distributed', 'transfers', 'artifacts'}
     totals = dict.fromkeys(distinct, 0)
     shared_inodes = {}
 
@@ -493,14 +494,14 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
         info = path.lstat()
         # Limit pre-enumeration to the shared layout's container directories.
         # Each leaf goes to a single find process, including unknown subtrees.
-        if (depth <= 6 and stat.S_ISDIR(info.st_mode) and
-                (path.name in split_names or path.parent.name in ('parts', 'jobs')
+        if (depth <= 7 and stat.S_ISDIR(info.st_mode) and
+                (path.name in split_names or path.parent.name in split_children
                  or path == root and (root/'independent-search').is_dir())):
             record(root, f'{info.st_dev}:{info.st_ino}'.encode(), info.st_blocks*512, info.st_nlink)
             with os.scandir(path) as entries:
                 for entry in entries:
                     child = Path(entry.path)
-                    if (child.name in split_names or path.name in ('parts', 'jobs')) and entry.is_dir(follow_symlinks=False):
+                    if (child.name in split_names or path.name in split_children) and entry.is_dir(follow_symlinks=False):
                         split(root, child, depth+1, pieces)
                     elif child not in excluded:
                         pieces.append(str(child))
