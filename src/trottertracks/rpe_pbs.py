@@ -25,6 +25,7 @@ import uuid
 from .rpe_q3_timing import stamp, append
 from .rpe_q3_worker import atomic, digest, read
 from .rpe_pbs_worker import runtime_cpu_footprint, task_cpu_footprint
+from .rpe_pbs_paths import MOLECULES_DIRECTORY, encode_run_path, hydrogen_chain, runs_base
 from .rpe_worker_storage import SAMPLE_SECONDS, prefix_caches
 
 
@@ -965,8 +966,29 @@ def pbs_transport_paths(value, paths):
     return paths.get(value, value) if isinstance(value, str) else value
 
 
+def pin_molecule_directory(distributed, hchain, problem):
+    """Pin the output path only when creating a new PBS-only independent RUN."""
+    pbs = distributed.get('pbs')
+    offline = (hchain or {}).get('pbs_offline_search')
+    if offline is None:
+        legacy = distributed.get('pbs_offline_search') or {}
+        offline = legacy if legacy.get('file_assignment_pbs_only') is True else {}
+    system = problem.get('problem', {}).get('system')
+    if (pbs and pbs.get('workers') and pbs.get('namespace_by_run', True)
+            and offline.get('mode') == 'independent' and hydrogen_chain(system)
+            and not distributed.get('local_worker') and not (distributed.get('relay') or {}).get('workers')):
+        pbs['molecule_directory'] = system
+        if pinned := distributed.get('pbs_pinned_settings'):
+            pinned['molecule_directory'] = system
+
+
 def namespaced_remote_root(settings, run_dir):
     root = settings['remote_root']
+    molecule = settings.get('molecule_directory')
+    if molecule is not None:
+        if not hydrogen_chain(molecule) or not settings.get('namespace_by_run', True):
+            raise ValueError('PBS molecule directory requires a hydrogen-chain system and a distinct RUN namespace')
+        root = root.rstrip('/')+'/'+MOLECULES_DIRECTORY+'/'+molecule
     if settings.get('namespace_by_run', True):
         namespace = digest(dict(controller_run=str(Path(run_dir).resolve())))[:20]
         return root.rstrip('/')+'/'+namespace
@@ -981,7 +1003,12 @@ def include_run_storage_root(settings):
     """
     for worker in settings['workers']:
         policy = worker['profile'].get('storage_limit')
-        if not policy or not policy.pop('include_run_root', False):
+        if not policy:
+            continue
+        include_run = policy.pop('include_run_root', False)
+        root = Path(settings['remote_root'])
+        if not include_run and not (settings.get('molecule_directory') and
+                not any(root.is_relative_to(Path(path)) for path in policy['roots'])):
             continue
         if not settings.get('namespace_by_run', True):
             raise ValueError('RUN-scoped storage requires a distinct PBS namespace')
@@ -1146,9 +1173,14 @@ def managed_run_handoff(run, settings, prior_runs):
     pbs = parent/'distributed/pbs'
     previous = read(pbs/'SETTINGS.json')
     old_root = Path(previous['remote_root'])
-    if (str(old_root) != namespaced_remote_root(settings, parent)
+    # The origin may be a legacy flat RUN or a molecule-specific RUN at the
+    # same PBS base. Validate the path against the freshly derived RUN key.
+    previous_layout = dict(settings, molecule_directory=previous.get('molecule_directory'))
+    new_root = Path(namespaced_remote_root(settings, run))
+    if (str(old_root) != namespaced_remote_root(previous_layout, parent)
             or previous.get('ssh_alias') != settings.get('ssh_alias')):
         raise ValueError('PBS handoff requires the same gateway host and reservation namespace')
+    origin = encode_run_path(new_root, old_root)
     allocations = read_pbs_state(pbs/'STATE.json')['allocations']
     queue_path = parent/'distributed/QUEUE.sqlite3'
     file_assignment = launch.get('mode') == 'PBS_FILE_ASSIGNMENT' and not queue_path.exists()
@@ -1195,7 +1227,8 @@ def managed_run_handoff(run, settings, prior_runs):
                     or not (profile.get('pbs') or {}).get('independent_root')):
                 raise ValueError('PBS file-assignment terminal session differs: '+host)
             result[host] = dict(namespace=old_root.name, session=token,
-                                pilot_token=pilot['token'], job_id=selected['session_start']['job_id'])
+                                pilot_token=pilot['token'], job_id=selected['session_start']['job_id'],
+                                **origin)
             continue
         observed = record.get('observed') or {}
         if (profile['host_id'] != host or host in incomplete or observed.get('host_id') != host
@@ -1214,7 +1247,7 @@ def managed_run_handoff(run, settings, prior_runs):
                     for unit in coverage['packages'])):
                 raise ValueError('PBS independent package ownership is unresolved: '+host)
         result[host] = dict(namespace=old_root.name, session=token,
-                            pilot_token=observed['pilot_token'], job_id=observed['job_id'])
+                            pilot_token=observed['pilot_token'], job_id=observed['job_id'], **origin)
     return result
 
 
@@ -3193,7 +3226,7 @@ class PbsManager:
         profile.setdefault('prefix_cache_directory', prefix_cache_path(self.settings['remote_root'], host))
         profile.setdefault('artifact_cache_directory', self.settings['remote_root']+'/cache/'+host+'/artifacts')
         if self.settings.get('namespace_by_run', True):
-            pool = Path(self.settings['remote_root']).parent/'preparation-metadata-cache'
+            pool = runs_base(Path(self.settings['remote_root']))/'preparation-metadata-cache'
             storage = profile.get('storage_limit') or {}
             if any(pool.is_relative_to(Path(root)) for root in storage.get('roots', [])):
                 profile.setdefault('preparation_metadata_cache_directory', str(pool))

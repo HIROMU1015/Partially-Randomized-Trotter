@@ -20,12 +20,16 @@ import uuid
 
 import rpe_pbs_gateway as gateway
 from rpe_pbs_gateway import atomic, read, safe_id
+try:
+    from rpe_pbs_paths import RESERVED_NODES, decode_run_path, encode_run_path, run_molecule, runs_base
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
+    from trottertracks.rpe_pbs_paths import RESERVED_NODES, decode_run_path, encode_run_path, run_molecule, runs_base
 
 
 TERMINAL = {'F', 'X', 'SUBMIT_REJECTED', 'SUBMIT_LOST','RELEASED_UNSUBMITTED', 'HISTORY_ABSENT_NODE_LOCK_FREE'}
 SUBMIT_RECHECK_SECONDS = 30
 POOL_NAME = 'shared-node'
-RESERVED_NODES = 'reserved-nodes'
 RESOURCES = dict(queue='workq', ncpus=96, mem='350gb', walltime='24:00:00')
 SUCCESSOR_RESOURCES = dict(RESOURCES, walltime='72:00:00')
 
@@ -491,37 +495,44 @@ def managed_pool(root, host):
 def session_pool(root, binding):
     host = binding.get('managed_host')
     if host is None:
-        return root.parent/POOL_NAME
+        return runs_base(root)/POOL_NAME
     origin = binding.get('managed_origin')
-    return managed_pool(root.parent/safe_id(origin) if origin is not None else root,
-                        binding.get('managed_origin_host', host))
+    origin_root = root if origin is None else decode_run_path(
+        root, origin, binding.get('managed_origin_path'))
+    return managed_pool(origin_root, binding.get('managed_origin_host', host))
 
 
 def current_managed_pool(root, host):
     local = managed_pool(root, host)
     origin = read(local/'ORIGIN.json')
-    return local if origin is None else managed_pool(root.parent/safe_id(origin['namespace']),
-                                                      origin.get('host', host))
+    if origin is None:
+        return local
+    origin_root = decode_run_path(root, origin['namespace'], origin.get('namespace_path'))
+    return managed_pool(origin_root, origin.get('host', host))
 
 
 def managed_binding(root, host, pool, token):
     binding = dict(token=token, managed_host=host)
     if pool != managed_pool(root, host):
-        binding['managed_origin'] = pool.parents[1].name
+        origin = pool.parents[1]
+        binding['managed_origin'] = origin.name
+        if hint := encode_run_path(root, origin):
+            binding['managed_origin_path'] = hint['namespace_path']
         if pool.name != host:
             binding['managed_origin_host'] = pool.name
     return binding
 
 
 def record_managed_origin(local_pool, pool):
-    origin = dict(namespace=pool.parents[1].name)
+    target = pool.parents[1]
+    origin = dict(namespace=target.name, **encode_run_path(local_pool.parents[1], target))
     if local_pool.name != pool.name:
         origin['host'] = pool.name
     atomic(local_pool/'ORIGIN.json', origin)
 
 
 def reserved_node_pool(root, slot):
-    return managed_pool(root.parent/RESERVED_NODES, slot)
+    return managed_pool(runs_base(root)/RESERVED_NODES, slot)
 
 
 def named_reservation_pool(pool):
@@ -907,7 +918,7 @@ def attach_managed(root, spec):
         raise ValueError('Select a named reservation or a managed RUN handoff')
     source = None
     if transfer is not None:
-        predecessor = root.parent/safe_id(transfer['namespace'])
+        predecessor = decode_run_path(root, transfer['namespace'], transfer.get('namespace_path'))
         if predecessor == root:
             raise ValueError('Managed PBS handoff requires a different run')
         source = predecessor/'allocations'/safe_id(transfer['session'])
@@ -1137,7 +1148,7 @@ def detach_managed_session(root, directory):
         return dict(returncode=0, detached=True)
 
 def session_snapshot(root, finished=None, *, scheduler=None, force=False):
-    pool = root.parent/POOL_NAME
+    pool = runs_base(root)/POOL_NAME
     current = read(pool/'CURRENT.json', {}).get('token')
     handover = read(pool/'allocations'/safe_id(current)/'HANDOVER.json', {}) if current else {}
     retained = handover.get('retained_predecessor') if handover.get('state') == 'ACTIVE' else None
@@ -1213,7 +1224,7 @@ def session_snapshot(root, finished=None, *, scheduler=None, force=False):
 
 
 def handle(root, value, finished, scheduler=None):
-    pool = root.parent/POOL_NAME
+    pool = runs_base(root)/POOL_NAME
     action = value['action']
     if action == 'managed_capabilities':
         return dict(managed_keeper=True, mode='shared-pool', worker_session_replacement=True)

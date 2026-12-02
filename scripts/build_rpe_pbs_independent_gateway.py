@@ -17,6 +17,7 @@ def build(output, *, shared_pilot=False):
              'rpe_pbs_pilot.py':ROOT/'scripts/rpe_pbs_pilot.py',
              'rpe_pbs_gateway.py':ROOT/'scripts/rpe_pbs_gateway.py',
              'rpe_pbs_file_assignment.py':ROOT/'scripts/rpe_pbs_file_assignment.py',
+             'rpe_pbs_paths.py':ROOT/'src/trottertracks/rpe_pbs_paths.py',
              'rpe_dry_check_recovery.py':ROOT/'src/trottertracks/rpe_dry_check_recovery.py',
              'rpe_q3_recovery.py':ROOT/'src/trottertracks/rpe_q3_recovery.py'}
     output.parent.mkdir(parents=True,exist_ok=True)

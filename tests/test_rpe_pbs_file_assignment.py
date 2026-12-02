@@ -16,8 +16,9 @@ import rpe_pbs_file_assignment as assignment
 import rpe_pbs_pilot as pilot
 
 
-def fixture(tmp_path):
-    root = tmp_path/('a'*20)
+def fixture(tmp_path, molecule=None):
+    base = tmp_path/'molecules'/molecule if molecule else tmp_path
+    root = base/('a'*20)
     pool = pilot.reserved_node_pool(root, 'standby')
     generation = pool/'allocations'/('b'*32)
     generation.mkdir(parents=True)
@@ -33,6 +34,9 @@ def fixture(tmp_path):
                 settings=dict(mode='independent', source='e'*40, code_root=str(runtime), interpreter=sys.executable),
                 parts=[dict(id='one', owner='pbs'), dict(id='two', owner='pbs')],
                 packages=[dict(id='package', members=['one', 'two'])])
+    if molecule:
+        plan['problem'] = {'problem':{'system':molecule}}
+        plan['round']['executor'] = {'distributed':{'pbs':{'molecule_directory':molecule}}}
     sha = hashlib.sha256(assignment.encode(plan)).hexdigest()
     spec = dict(token='c'*32, resources=resources, python=sys.executable,
                 transport_root=str(runtime), run_id='/local/search-test', reason=dict(independent_blocks=True),
@@ -90,8 +94,9 @@ def test_pf_fixed_inputs_are_restored_in_the_mapped_provider_before_attachment(t
         assert assignment.apply(packet)['pilot'] == 'original'
 
 
-def test_new_keeper_inbox_is_scoped_to_its_generation(tmp_path):
-    root, pool, generation, packet, spec, plan, observed = fixture(tmp_path)
+@pytest.mark.parametrize('molecule', [None, 'H6'])
+def test_new_keeper_inbox_is_scoped_to_its_generation(tmp_path, molecule):
+    root, pool, generation, packet, spec, plan, observed = fixture(tmp_path, molecule)
     inbox = generation/'assignments'/spec['token']
     inbox.parent.mkdir()
     packet.rename(inbox)
@@ -102,6 +107,8 @@ def test_new_keeper_inbox_is_scoped_to_its_generation(tmp_path):
         submit.assert_not_called()
     assert (inbox/'APPLIED.json').is_file()
     assert len(list((generation/'sessions').glob('*.json'))) == 1
+    assert pool == tmp_path/'reserved-nodes/managed-nodes/standby'
+    assert pilot.claim(pool, generation, '123.prism') == root/'allocations'/spec['token']
 
 
 def test_new_assignment_cannot_take_an_active_session(tmp_path):
@@ -314,12 +321,14 @@ def put(path, value):
     path.write_bytes(assignment.encode(value))
 
 
-def prepared(tmp_path, monkeypatch, hosts=HOSTS, width_count=4, *, shared_quota=True, stage_capabilities=None):
+def prepared(tmp_path, monkeypatch, hosts=HOSTS, width_count=4, *, shared_quota=True,
+             stage_capabilities=None, molecule_directory=False):
     run, output, remote = tmp_path/'run', tmp_path/'packet', tmp_path/'remote'
     problem = dict(problem={'system':'H8'})
     settings = dict(mode='independent', code_root=str(ROOT), interpreter=sys.executable,
                     source='a'*40, packages_per_node=1, memory_bytes_per_task=1024**3)
-    quota = dict(limit_bytes=50*1024**3, roots=[str(remote)], sample_path=str(remote/'storage.json'))
+    quota = dict(limit_bytes=50*1024**3, roots=[str(remote/'older-h8' if molecule_directory else remote)],
+                 sample_path=str(remote/'storage.json'))
     workers = [dict(host_id=host, profile=dict(host_id=host, root=str(ROOT), interpreter=sys.executable,
         dp_workers=1, slots=4, slot_policy={'max_slots':4}, storage_limit=dict(quota))) for host in hosts]
     if not shared_quota:
@@ -337,6 +346,8 @@ def prepared(tmp_path, monkeypatch, hosts=HOSTS, width_count=4, *, shared_quota=
     spec = dict(science_approved=True, methods=['PR_DF'], round_id='fixed',
         max_new_q3_per_method={'PR_DF':11}, hchain={'pbs_offline_search':settings},
         executor={'distributed':distributed})
+    if molecule_directory:
+        rpe_pbs.pin_molecule_directory(distributed, spec['hchain'], problem)
     fixed = dict(owner='artificial', binding={'system':'H8'}, scope={'price_paths':1}, designs=[],
         cases=[dict(id=f'case-{i}', method='PR_DF', width_over_h=i, rounds=[]) for i in range(1,width_count+1)])
     monkeypatch.setattr(rpe_hchain_scope, 'fixed_plan', lambda _: (None, fixed))
@@ -367,8 +378,9 @@ def prepare(tmp_path, monkeypatch, **kwargs):
     return run, output, result
 
 
-def test_prepare_two_nodes_one_fixed_plan_and_budget(tmp_path, monkeypatch):
-    run, output, result = prepare(tmp_path, monkeypatch)
+@pytest.mark.parametrize('molecule_directory', [False, True])
+def test_prepare_two_nodes_one_fixed_plan_and_budget(tmp_path, monkeypatch, molecule_directory):
+    run, output, result = prepare(tmp_path, monkeypatch, molecule_directory=molecule_directory)
     plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
     assert result['sessions'].keys() == set(HOSTS)
     assert len(set(result['sessions'].values())) == 2
@@ -391,6 +403,15 @@ def test_prepare_two_nodes_one_fixed_plan_and_budget(tmp_path, monkeypatch):
         assert spec['profile']['pbs']['independent_root'] == str(root/'independent-search')
         assert spec['profile']['pbs']['offline_common_controller'] is True
         assert str(root) in spec['profile']['pbs']['offline_plan']['path']
+        if molecule_directory:
+            assert root.parent == tmp_path/'remote/molecules/H8'
+            assert str(root) in spec['profile']['storage_limit']['roots']
+            assert pilot.reserved_node_pool(root, spec['managed_reservation']['slot']) == (
+                tmp_path/'remote/reserved-nodes/managed-nodes'/('reservation-'+host))
+            with pytest.raises(ValueError, match='fixed molecule directory'):
+                assignment.validate(root.parent.with_name('H6')/root.name, spec, plan)
+        else:
+            assert root.parent == tmp_path/'remote'
 
 
 def test_single_packet_unchanged_and_undersized_or_different_quota_rejected(tmp_path, monkeypatch):

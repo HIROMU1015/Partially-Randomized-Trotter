@@ -879,11 +879,16 @@ class Tests(unittest.TestCase):
         self.assertGreaterEqual(result['preflight']['elapsed_seconds'],0)
 
     def test_fixed_pbs_only_preview_and_prepare_remove_other_compute_paths(self):
+        problem_path = pathlib.Path(self.config['problem'])
+        problem = load(problem_path)
+        problem['problem']['system'] = 'H4'
+        write(problem_path, problem)
         path = pathlib.Path(self.config['round'])
         spec = load(path)
         distributed = spec.setdefault('executor', {}).setdefault('distributed', {})
         distributed.update(local_worker={'host_id':'local'}, relay={'workers':[]},
             required_hosts=['local'], preparation_profiles={'local':{},'pbs-0':{}},
+            pbs_offline_search={'mode':'independent', 'file_assignment_pbs_only':True},
             pbs={'workers':[{'host_id':'pbs-0'}]})
         write(path, spec)
         gateway = Gateway(self.config)
@@ -898,6 +903,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(pinned['required_hosts'], [])
         self.assertNotIn('local_worker', pinned)
         self.assertNotIn('relay', pinned)
+        self.assertEqual(pinned['pbs']['molecule_directory'], 'H4')
 
         value['scope']['pbs_reservations'] = {'pbs-0':'standby-a'}
         named = gateway.handle(dict(value, action='preview'))
@@ -908,6 +914,7 @@ class Tests(unittest.TestCase):
         pinned = load(run/'ROUND.requested.json')['executor']['distributed']
         self.assertEqual(pinned['pbs']['managed_reservations'], {'pbs-0':'standby-a'})
         self.assertEqual(pinned['execution_hosts'], ['pbs-0'])
+        self.assertEqual(pinned['pbs']['molecule_directory'], 'H4')
 
     def test_non_pbs_scope_can_partition_h4_onto_an_explicit_host(self):
         path = pathlib.Path(self.config['round'])

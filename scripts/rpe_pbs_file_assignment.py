@@ -56,6 +56,12 @@ def plan_hosts(plan):
 def validate(root, spec, plan):
     if not root.is_absolute() or not re.fullmatch(r'[0-9a-f]{20}', root.name):
         raise ValueError('Expected ordinary PBS RUN namespace')
+    import rpe_pbs_pilot as pilot
+    requested = (plan.get('round', {}).get('executor', {}).get('distributed') or {}).get('pbs') or {}
+    molecule = pilot.run_molecule(root)
+    if molecule != requested.get('molecule_directory') or (
+            molecule is not None and molecule != plan['problem']['problem'].get('system')):
+        raise ValueError('RUN namespace differs from the fixed molecule directory')
     if not re.fullmatch(r'[0-9a-f]{32}', spec['token']):
         raise ValueError('Expected fixed worker session token')
     if bool(spec.get('managed_reservation')) == bool(spec.get('managed_handoff')):
@@ -207,7 +213,7 @@ def apply(directory, *, generation=None):
             token = read(pool/'CURRENT.json')['token']
         else:
             transfer = spec['managed_handoff']
-            predecessor = root.parent/pilot.safe_id(transfer['namespace'])
+            predecessor = pilot.decode_run_path(root, transfer['namespace'], transfer.get('namespace_path'))
             old = predecessor/'allocations'/pilot.safe_id(transfer['session'])
             pool = pilot.session_pool(predecessor, read(old/'PILOT.json'))
             token = transfer['pilot_token']

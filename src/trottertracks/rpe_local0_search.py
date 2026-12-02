@@ -1002,6 +1002,8 @@ class Gateway:
                     spec.setdefault('compact_family_metadata',True)
                 distributed=spec.get('executor',{}).get('distributed')
                 if distributed:
+                    from .rpe_pbs import pin_molecule_directory
+                    pin_molecule_directory(distributed, spec.get('hchain'), problem)
                     # Pin transport identity on newly prepared runs only.
                     # Existing RUNS/ROUND.requested remain byte-for-byte unchanged.
                     if distributed.get('preparation') is not None:

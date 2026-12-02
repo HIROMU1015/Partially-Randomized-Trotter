@@ -335,7 +335,9 @@ def test_run_handoff_replays_owner_commit_after_lost_response(tmp_path,scheduler
 
 
 @pytest.mark.parametrize('named', [False, True])
-def test_controller_attaches_new_run_using_existing_predecessor_records(tmp_path, scheduler, named):
+@pytest.mark.parametrize('old_molecule,new_molecule', [(None,None), (None,'H6'), ('H6','H6')])
+def test_controller_attaches_new_run_using_existing_predecessor_records(
+        tmp_path, scheduler, named, old_molecule, new_molecule):
     import sqlite3
     from contextlib import closing
     from trottertracks.rpe_pbs import PbsManager, managed_run_handoff, namespaced_remote_root
@@ -348,12 +350,15 @@ def test_controller_attaches_new_run_using_existing_predecessor_records(tmp_path
                     workers=[dict(host_id=host, profile={})],
                     resources=dict(queue='workq',ncpus=16,mem='64gb',walltime='12:00:00'),
                     managed_run_handoff=dict(parent_run_id=parent.name,sessions={host:'old'}))
-    previous_root = Path(namespaced_remote_root(settings, parent))
+    old_settings = dict(settings, molecule_directory=old_molecule) if old_molecule else dict(settings)
+    if new_molecule:
+        settings['molecule_directory'] = new_molecule
+    previous_root = Path(namespaced_remote_root(old_settings, parent))
     new_root = Path(namespaced_remote_root(settings, run))
     if named:
-        admin = previous_root.parent/P.RESERVED_NODES
+        admin = tmp_path/'gateway'/P.RESERVED_NODES
         reserved = G.handle(admin,dict(action='reserve_nodes',slots=['standby'],resources=settings['resources']))
-        old_settings = dict(settings, managed_reservations={host:'standby'})
+        old_settings['managed_reservations'] = {host:'standby'}
         del old_settings['managed_run_handoff']
         old_gateway = SimpleNamespace(call=lambda value:G.handle(previous_root,value))
         manager = PbsManager(SimpleNamespace(run_dir=parent),old_settings,gateway=old_gateway)
@@ -381,7 +386,8 @@ def test_controller_attaches_new_run_using_existing_predecessor_records(tmp_path
         (parent/'STOP_REQUESTED.json',{'reason':'USER_REQUESTED_STOP'}),
         (parent/'PROBLEM.json',{'problem':{'system':'ARTIFICIAL'}}),
         (run/'PROBLEM.json',{'problem':{'system':'ARTIFICIAL'}}),
-        (pbs/'SETTINGS.json',G.read(pbs/'SETTINGS.json',{'remote_root':str(previous_root)})),
+        (pbs/'SETTINGS.json',G.read(pbs/'SETTINGS.json',
+            dict(old_settings, remote_root=str(previous_root)))),
         (pbs/'STATE.json',{'allocations':{old_token:{'spec':old_spec,'observed':snapshot(previous_root)[0]}}}),
     ]:
         G.atomic(path,value)
@@ -409,6 +415,11 @@ def test_controller_attaches_new_run_using_existing_predecessor_records(tmp_path
     finally:
         manager.lock.close()
     assert submitted['managed_handoff']['pilot_token'] == pilot
+    if new_molecule and not old_molecule:
+        assert submitted['managed_handoff']['namespace_path'] == previous_root.name
+        if not named:
+            assert P.current_managed_pool(new_root, host) == physical_pool
+            assert G.read(new_root/'allocations'/submitted['token']/'PILOT.json')['managed_origin_path'] == previous_root.name
     replacement = P.claim(physical_pool,gen,'1.prism')
     assert replacement == new_root/'allocations'/submitted['token']
     assert G.read(replacement/'SPEC.json')['run_id'] == str(run)
@@ -518,6 +529,7 @@ def test_gateway_packaging_default_and_explicit_shared_mode(tmp_path):
     with ZipFile(standard) as z:
         assert b'def ensure(root, spec)' in z.read('__main__.py')
         assert 'rpe_pbs_pilot.py' in z.namelist()
+        assert 'rpe_pbs_paths.py' in z.namelist()
     with ZipFile(shared) as z:assert b'def reserve_locked' in z.read('__main__.py')
     for path in (standard,shared):
         p=subprocess.run([sys.executable,str(path),'--help'],capture_output=True,text=True)
