@@ -531,7 +531,7 @@ def fixed_pf_input_digest(provider):
 
 
 def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), partial_axes=None,
-                      verified_provider_inputs=None):
+                      verified_provider_inputs=None, live_receipts=None):
     from concurrent.futures import ThreadPoolExecutor
     from .pf_saved_prices import (catalog_receipt_locators, completed_partial, prior_waves, receipt_locators,
                                   receipt_objects, reconciliation_locators, reconciliation_snapshot)
@@ -598,7 +598,7 @@ def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), parti
                 axis.setdefault('checked_legacy_evidence', [])
                 if found or missing:
                     axis.update(checked_receipts=found, unavailable_receipts=missing)
-    audits = receipt_locators(waves, index=True)
+    audits = receipt_locators(waves, index=True, live_receipts=live_receipts)
     locators = {cid: reconciliation_locators(waves, settings, row, audits=audits) for cid, row in pending}
     objects = receipt_objects(root, (loc['commit']+':'+loc['path']
                                     for receipts in locators.values() for loc in receipts))
@@ -871,7 +871,8 @@ def prepare_next(root,problem,context,spec,run,routes,stage_executor,*,stop_requ
         reconsider_prices(root, run, spec, price_settings, records, shortlist=shortlist - resumed_audits,
                           partial_axes={c['configuration_id']: c['price_needs'] for c in context['candidates']
                                         if c.get('price_needs')},
-                          verified_provider_inputs=verified_provider_inputs)
+                          verified_provider_inputs=verified_provider_inputs,
+                          live_receipts=getattr(stage_executor, 'pf_audit_receipts', None))
         for row in records.values():
             if row['status'] in PRICE_RECHECK_STATES and 'price_reconciliation' in row:
                 row['price_axis_actions'] = price_axis_actions(row['price_reconciliation'])

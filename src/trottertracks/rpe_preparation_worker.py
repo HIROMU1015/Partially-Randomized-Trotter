@@ -4,6 +4,7 @@ Only the command supplied by the central planner is executed. Paths, Python and
 compiler resolve from a stage profile; output workspaces and Git publications
 are owned by one attempt. Dry-check probes identities, never scientific leaves.
 """
+from contextlib import ExitStack
 from copy import deepcopy
 from functools import lru_cache
 import errno
@@ -163,6 +164,25 @@ def preparation_environment(profile,*,declared_core=None):
         env.update(OPENBLAS_CORETYPE=core, OPENBLAS_NUM_THREADS='1',
                    OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
     return env
+
+
+def use_local_compiler_temporary_files(stack, env):
+    """Move only tool-managed temporary files to an available PBS-local directory."""
+    if env.get('RPE_PBS_INDEPENDENT_PREPARATION') != '1':
+        return
+    from .rpe_worker_storage import _local_storage_roots
+
+    for name in dict.fromkeys(filter(None, (env.get('PBS_JOBFS'), env.get('TMPDIR')))):
+        root = Path(name)
+        if not root.is_absolute() or not root.is_dir() or not _local_storage_roots([root]):
+            continue
+        try:
+            scratch = stack.enter_context(tempfile.TemporaryDirectory(
+                prefix='rpe-compile-', dir=root, ignore_cleanup_errors=True))
+        except OSError:
+            continue
+        env.update(TMPDIR=scratch, TEMP=scratch, TMP=scratch)
+        return
 
 
 def _runtime(profile, requirements, *, runtime_cache=None):
@@ -1059,8 +1079,11 @@ def execute(assignment, base_profile, directory):
     if not spec.get('artificial'):
         sampler=threading.Thread(target=sample_resources,name='preparation-resource-sample',daemon=True)
         sampler.start()
-    with (directory/'PREPARATION_BODY.log').open('xb') as log:
+    with ExitStack() as resources:
         try:
+            if spec['stage'] == 'compile' and profile.get('host_id') == 'local':
+                use_local_compiler_temporary_files(resources, env)
+            log = resources.enter_context((directory/'PREPARATION_BODY.log').open('xb'))
             process = subprocess.run(command, cwd=source, env=env, stdout=log, stderr=subprocess.STDOUT)
         except OSError as error:
             if error.errno != errno.E2BIG:

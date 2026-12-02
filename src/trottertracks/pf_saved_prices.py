@@ -10,36 +10,125 @@ from pathlib import Path
 from contextlib import closing
 import sqlite3
 import subprocess
+import threading
 
 
-def receipt_locators(waves, physical_ids=None, *, index=False):
-    """Read only outputs of the existing audited PF stage in this search."""
+_AUDIT_OUTPUTS = (
+    '*AUDIT.RESULT.json',
+    'recovered_prices/*/PF_AUDIT.RESULT.json',
+    'price_probes/*/q*/*AUDIT.RESULT.json',
+)
+_AUDIT_FOLDER = '*/pf_auto/pf_completion/provider_workspace/docs/research/distributed_selected_pf/*/'
+
+
+def _receipt_paths(wave):
     from itertools import chain
 
+    for candidate_root in candidate_roots(wave):
+        yield from sorted(chain.from_iterable(
+            candidate_root.glob(_AUDIT_FOLDER + pattern) for pattern in _AUDIT_OUTPUTS))
+
+
+def _receipt_rows(raw):
+    try:
+        audit = json.loads(raw)
+        if audit['status'] == 'AUDIT_PASS':
+            for row in audit['prices']:
+                if row['gate'] == 'C_IMPLEMENTATION_GUARD_PASS':
+                    physical = row.get('physical_id')
+                    if isinstance(physical, (str, type(None))):
+                        yield physical, row['price_evidence']['source']
+    except (KeyError, TypeError, ValueError):
+        return
+
+
+def _scan_receipts(wave):
+    for path in _receipt_paths(wave):
+        try:
+            yield from _receipt_rows(path.read_bytes())
+        except OSError:
+            continue
+
+
+class LivePFAuditReceipts:
+    """Index the one wave this independent controller owns and publishes."""
+
+    def __init__(self, wave):
+        self.wave = wave.resolve()
+        self.lock = threading.Lock()
+        self.entries = None
+        self.unread = set()
+        self.snapshot = None
+
+    def rows(self, wave):
+        if wave.resolve() != self.wave:
+            # Other runs can still receive old results. Keep the normal read
+            # path for directories this controller does not own.
+            return _scan_receipts(wave)
+        with self.lock:
+            if self.entries is None:
+                self.unread = set(_receipt_paths(self.wave))
+                self.entries = {}
+                self.snapshot = None
+            for path in tuple(self.unread):
+                try:
+                    raw = path.read_bytes()
+                except FileNotFoundError:
+                    self.unread.remove(path)
+                except OSError:
+                    continue
+                else:
+                    self.entries[path] = tuple(_receipt_rows(raw))
+                    self.unread.remove(path)
+                    self.snapshot = None
+            if self.snapshot is None:
+                self.snapshot = tuple(row for path in sorted(self.entries) for row in self.entries[path])
+            return self.snapshot
+
+    def published(self, path, raw):
+        try:
+            path = path.resolve()
+        except (OSError, RuntimeError):
+            with self.lock:
+                self.entries = None
+            return
+        if not path.is_relative_to(self.wave):
+            return
+        parts = path.relative_to(self.wave).parts
+        if parts[:1] == ('candidates',):
+            start = 1
+        elif parts[:2] == ('price-recovery', 'candidates'):
+            start = 2
+        elif len(parts) > 3 and parts[0] == 'price-recovery' and parts[1].startswith('recheck-') and parts[2] == 'candidates':
+            start = 3
+        else:
+            return
+        relative = Path(*parts[start:])
+        if not any(len(relative.parts) == len(Path(_AUDIT_FOLDER + pattern).parts)
+                   and relative.match(_AUDIT_FOLDER + pattern) for pattern in _AUDIT_OUTPUTS):
+            return
+        with self.lock:
+            if self.entries is not None:
+                self.entries[path] = tuple(_receipt_rows(raw))
+                self.unread.discard(path)
+                self.snapshot = None
+
+
+def receipt_locators(waves, physical_ids=None, *, index=False, live_receipts=None):
+    """Read only outputs of the existing audited PF stage in this search."""
     if isinstance(waves, Path):
         waves = (waves,)
     result = []
     by_physical = defaultdict(list)
-    for candidate_root in chain.from_iterable(map(candidate_roots, waves)):
-        provider = '*/pf_auto/pf_completion/provider_workspace/docs/research/distributed_selected_pf/*/'
-        paths = chain(candidate_root.glob(provider+'*AUDIT.RESULT.json'),
-                      candidate_root.glob(provider+'recovered_prices/*/PF_AUDIT.RESULT.json'),
-                      candidate_root.glob(provider+'price_probes/*/q*/*AUDIT.RESULT.json'))
-        for path in sorted(paths):
-            try:
-                audit = json.loads(path.read_bytes())
-                if audit['status'] == 'AUDIT_PASS':
-                    for row in audit['prices']:
-                        physical = row.get('physical_id')
-                        if row['gate'] == 'C_IMPLEMENTATION_GUARD_PASS' and (
-                                physical_ids is None or physical in physical_ids):
-                            locator = row['price_evidence']['source']
-                            if index:
-                                by_physical[physical].append(locator)
-                            else:
-                                result.append(locator)
-            except (OSError, KeyError, TypeError, ValueError):
+    for wave in waves:
+        rows = live_receipts.rows(wave) if live_receipts is not None else _scan_receipts(wave)
+        for physical, locator in rows:
+            if physical_ids is not None and physical not in physical_ids:
                 continue
+            if index:
+                by_physical[physical].append(locator)
+            else:
+                result.append(locator)
     if index:
         return by_physical
     return list({json.dumps(loc, sort_keys=True): loc for loc in result}.values())
@@ -55,13 +144,13 @@ def prior_waves(run, spec):
             if (p := Path(path).resolve()) != run.resolve() and (p/'pf_auto'/'WAVES.json').is_file()]
 
 
-def price_indexes(waves, settings, physical_ids=None, *, audits=None):
+def price_indexes(waves, settings, physical_ids=None, *, audits=None, live_receipts=None):
     locators = list(settings.get('saved_price_receipts', ()))
     recovered = settings.get('recovered_price_receipts_by_physical_id', {})
     for physical in recovered.keys() if physical_ids is None else physical_ids:
         locators.extend(recovered.get(physical, ()))
     if audits is None:
-        locators.extend(receipt_locators(waves, physical_ids))
+        locators.extend(receipt_locators(waves, physical_ids, live_receipts=live_receipts))
     else:
         for physical in physical_ids or audits.keys():
             locators.extend(audits.get(physical, ()))

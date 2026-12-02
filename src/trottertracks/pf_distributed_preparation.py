@@ -576,6 +576,7 @@ def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_re
     metadata_cache = ArtifactCache(wave_root/'cache'/'pf-metadata')
     metadata_root = Path(__file__).resolve().parents[2]
     metadata_env = os.environ.copy()
+    live_receipts = getattr(runtime, 'pf_audit_receipts', None)
     snapshot = getattr(runtime, 'settings', {}).get('df_snapshot_directory')
     if snapshot:
         metadata_env['RPE_PF_PREFLIGHT_SNAPSHOT'] = str(snapshot)
@@ -600,7 +601,8 @@ def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_re
         price_index = run/'SAVED_PRICE_INDEX.json'
         if not price_index.exists():
             write_shared_json(metadata_cache, price_index,
-                              dict(root=str(root), locators=price_indexes([wave_root, *earlier_waves], settings)))
+                              dict(root=str(root), locators=price_indexes([wave_root, *earlier_waves], settings,
+                                                                         live_receipts=live_receipts)))
         price_args = ['--saved-price-index', str(price_index)]
         if not owner_input.exists():
             owners = set(request.get('prior_owner_directories', ()))
@@ -804,7 +806,8 @@ def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_re
                         owner=adaptive_price_owner(waves,leaf,physical)
                         if owner is not None and not any((owner/(tag+'.RESULT.json')).exists() for tag in ('PF_AUDIT','PF_HOLDOUT_AUDIT')):
                             raise PreparationWait('ORIGINAL_PF_PHYSICAL_PRICE_OWNER:'+str(owner))
-                        write_shared_json(metadata_cache, index, dict(root=str(root),locators=price_indexes(waves,settings)))
+                        write_shared_json(metadata_cache, index, dict(root=str(root),
+                                          locators=price_indexes(waves, settings, live_receipts=live_receipts)))
                     plan=local('probe-plan',stage_folder=leaf,group=group,q=q,metadata_options=['--saved-price-index',str(index)])
                     [req]=plan['prepared']['pending']['requests'];physical=req['physical_candidate']['id']
                     rows=deepcopy(plan['direct_prices']);cells=plan['new_compile_cells']

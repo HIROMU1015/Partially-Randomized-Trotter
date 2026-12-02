@@ -1,12 +1,78 @@
 """Selection and resume boundaries without scientific providers or numeric H4 calls."""
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from trottertracks import pf_candidate_selection as S
+
+
+def test_independent_audit_index_reads_new_prices_without_rescanning(tmp_path, monkeypatch):
+    from trottertracks import pf_saved_prices as saved
+    from trottertracks.rpe_preparation_bridge import DistributedPreparationBridge
+
+    def audit(price):
+        return json.dumps({'status': 'AUDIT_PASS', 'prices': [{
+            'gate': 'C_IMPLEMENTATION_GUARD_PASS',
+            'physical_id': price,
+            'price_evidence': {'source': {'commit': 'a' * 40, 'path': price+'.json'}},
+        }]}).encode()
+
+    def output(wave, prefix, name):
+        return (wave/prefix/'id/pf_auto/pf_completion/provider_workspace/docs/research'
+                /'distributed_selected_pf/id'/name)
+
+    run = tmp_path/'run'
+    wave, prior = run/'pf_auto', tmp_path/'prior/pf_auto'
+    current = output(wave, 'candidates', 'PF_AUDIT.RESULT.json')
+    old = output(prior, 'candidates', 'PF_AUDIT.RESULT.json')
+    for path, name in ((current, 'current'), (old, 'old')):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(audit(name))
+    executor = SimpleNamespace(run_dir=run)
+    bridge = DistributedPreparationBridge(executor, run, {'index_live_pf_audits': True})
+    live = bridge.pf_audit_receipts
+
+    scan = saved._receipt_paths
+    scans = []
+    def track_scan(root):
+        scans.append(root)
+        return scan(root)
+    monkeypatch.setattr(saved, '_receipt_paths', track_scan)
+    assert set(saved.receipt_locators([wave, prior], index=True, live_receipts=live)) == {'current', 'old'}
+    assert scans == [wave, prior]
+
+    # A returned audit normally arrives via artifact import. Cover top-level
+    # holdout, matching recovered-price and adaptive probe stages.
+    names = {
+        'holdout': 'PF_HOLDOUT_AUDIT.RESULT.json',
+        'recovered': 'recovered_prices/r5/PF_AUDIT.RESULT.json',
+        'probe': 'price_probes/g2/q4/PF_AUDIT.RESULT.json',
+    }
+    for name, relative in names.items():
+        path = output(wave, 'price-recovery/recheck-2/candidates', relative)
+        artifact = 'workspace/' + path.relative_to(run).as_posix()
+        transfer = tmp_path/'transfer'
+        source = transfer/artifact
+        source.parent.mkdir(parents=True, exist_ok=True)
+        raw = audit(name)
+        source.write_bytes(raw)
+        bridge._import_result({'status': 'PREPARATION_COMPLETE', 'artifact_directory': str(transfer),
+                               'artifacts': {artifact: hashlib.sha256(raw).hexdigest()}},
+                              {'preparation': {'controller_root': str(run)}})
+        assert path.read_bytes() == raw
+
+    # A different run can receive a late result without this controller.
+    old.write_bytes(audit('late'))
+    expected = {'current', 'late', *names}
+    assert set(saved.receipt_locators([wave, prior], index=True, live_receipts=live)) == expected
+    assert scans == [wave, prior, prior]
+    resumed = saved.LivePFAuditReceipts(wave)
+    assert saved.receipt_locators([wave, prior], live_receipts=resumed) == saved.receipt_locators([wave, prior])
 
 
 def candidate(cid, p, formula='2nd', shift='100', t2=()):

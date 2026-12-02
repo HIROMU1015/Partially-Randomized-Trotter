@@ -518,6 +518,13 @@ class DistributedPreparationBridge:
         self.compact_bindings = {}
         self.stage_return_locks={}
         self.accepted_revision=0
+        self.pf_audit_receipts = None
+        if self.settings.get('index_live_pf_audits') is True:
+            from .pf_saved_prices import LivePFAuditReceipts
+
+            if getattr(executor, 'pf_audit_receipts', None) is None:
+                executor.pf_audit_receipts = LivePFAuditReceipts(Path(executor.run_dir)/'pf_auto')
+            self.pf_audit_receipts = executor.pf_audit_receipts
 
     def recover_accepted_stages(self, completion, *, stop_requested=lambda:False, failures=None):
         """Import exact accepted owners without waiting for candidate traversal.
@@ -2640,6 +2647,7 @@ class DistributedPreparationBridge:
         if private:workspaces['private']=Path(private)
         paired_events = (paired_df_event_outputs(request['preparation'], artifacts)
                          if result.get('status') == 'PREPARATION_COMPLETE' else set())
+        receipts = getattr(self.executor, 'pf_audit_receipts', None)
         for name, sha in artifacts.items():
             if request['preparation'].get('inputs',{}).get(name)==sha:
                 continue  # Another independent branch may now have newer output.
@@ -2681,6 +2689,8 @@ class DistributedPreparationBridge:
                             temporary.unlink(missing_ok=True)
                 else:
                     destination.write_bytes(raw)
+            if receipts is not None and destination.name.endswith('AUDIT.RESULT.json'):
+                receipts.published(destination, raw)
 
     def call(self, completion, command, directory, stage, output=None, science=True, *, wait=True):
         from .pr_candidate_completion import Held, PreparationWait, put

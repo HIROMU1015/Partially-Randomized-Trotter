@@ -713,6 +713,32 @@ def test_selected_bundled_offline_module_is_not_shadowed_by_pinned_root(tmp_path
     assert result.__file__.startswith(str(packed))
     assert sys.modules[name] is result and trottertracks.rpe_pbs_offline is result
 
+def test_independent_compiler_uses_private_local_temporary_files(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from trottertracks.rpe_preparation_worker import use_local_compiler_temporary_files
+    from trottertracks import rpe_worker_storage
+
+    local, shared = tmp_path/'local', tmp_path/'shared'
+    local.mkdir()
+    shared.mkdir()
+    monkeypatch.setattr(rpe_worker_storage, '_local_storage_roots', lambda roots: roots == [local])
+    env = {'RPE_PBS_INDEPENDENT_PREPARATION': '1', 'PBS_JOBFS': str(local), 'TMPDIR': str(shared)}
+    with ExitStack() as contexts:
+        use_local_compiler_temporary_files(contexts, env)
+        scratch = Path(env['TMPDIR'])
+        assert scratch.parent == local
+        assert env['TEMP'] == env['TMP'] == str(scratch)
+        (scratch/'regenerable.tmp').write_bytes(b'compiled fixture')
+    assert not scratch.exists()
+    assert list(shared.iterdir()) == []
+
+    fallback = {'RPE_PBS_INDEPENDENT_PREPARATION': '1', 'PBS_JOBFS': str(shared), 'TMPDIR': str(shared)}
+    with ExitStack() as contexts:
+        use_local_compiler_temporary_files(contexts, fallback)
+    assert fallback['TMPDIR'] == str(shared)
+    assert 'TEMP' not in fallback
+
+
 def test_shared_local_git_inputs_omit_bundle_only_with_visible_locators(tmp_path, monkeypatch):
     import subprocess
     from trottertracks.rpe_preparation_bridge import DistributedPreparationBridge
@@ -1513,6 +1539,7 @@ def test_child_horizon_and_repeated_crash_through_normal_launch(tmp_path, monkey
     search.parts = search.parts[:1]
     args = dict(disconnected=False,runnable=True,batch=4)
     assert search.advance(**args)
+    assert launches[-1]['RPE_PBS_INDEPENDENT_PREPARATION'] == '1'
     ex=object.__new__(DistributedExecutor)
     ex.local_pbs_horizon=json.loads(launches[-1]['RPE_PBS_LOCAL_HORIZON'])
     assert ex.local_pbs_horizon['deadline'] == deadline
