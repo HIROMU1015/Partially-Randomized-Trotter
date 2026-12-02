@@ -1,6 +1,7 @@
 """Host-wide intake limits and reclamation of acknowledged worker copies."""
 from contextlib import ExitStack, closing
 from concurrent.futures import ThreadPoolExecutor
+from itertools import zip_longest
 import ctypes
 import errno
 import fcntl
@@ -452,6 +453,97 @@ def _used_bytes(roots, *, timeout=10, excluded_paths=(), observations=None):
         return measure(remaining)
 
 
+def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
+    """Measure one namespace in parallel without charging shared inodes twice."""
+    started = time.monotonic()
+    deadline = started + timeout
+    stop = getattr(_storage_thread, 'stop', None)
+    observations.clear()
+    existing = sorted({Path(path).resolve() for path in roots if Path(path).exists()},
+                      key=lambda path: (len(path.parts), str(path)))
+    distinct = [path for index, path in enumerate(existing)
+                if not any(path.is_relative_to(parent) for parent in existing[:index])]
+    for root in distinct:
+        if not root.is_dir():
+            raise ValueError('Worker storage root is not a directory: ' + str(root))
+
+    excluded = set(map(Path, excluded_paths))
+    split_names = {'independent-search', 'parts', 'jobs', 'worker', 'workers', 'allocations',
+                   'completion', 'pf_auto', 'candidates', 'distributed', 'transfers', 'artifacts'}
+    totals = dict.fromkeys(distinct, 0)
+    shared_inodes = {}
+
+    def record(root, inode, allocated, links):
+        # Single-link files cannot occur in two disjoint traversal paths.
+        if links <= 1:
+            totals[root] += allocated
+            return
+        previous = shared_inodes.get(inode)
+        if previous is None:
+            shared_inodes[inode] = root, allocated
+        else:
+            owner, size = previous
+            shared_inodes[inode] = min(owner, root), max(size, allocated)
+
+    def split(root, path, depth, pieces):
+        if path in excluded:
+            return
+        if time.monotonic() >= deadline or (stop is not None and stop.is_set()):
+            raise subprocess.TimeoutExpired('storage walk', timeout)
+        info = path.lstat()
+        # Limit pre-enumeration to the shared layout's container directories.
+        # Each leaf goes to a single find process, including unknown subtrees.
+        if (depth <= 6 and stat.S_ISDIR(info.st_mode) and
+                (path.name in split_names or path.parent.name in ('parts', 'jobs')
+                 or path == root and (root/'independent-search').is_dir())):
+            record(root, f'{info.st_dev}:{info.st_ino}'.encode(), info.st_blocks*512, info.st_nlink)
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    child = Path(entry.path)
+                    if (child.name in split_names or path.name in ('parts', 'jobs')) and entry.is_dir(follow_symlinks=False):
+                        split(root, child, depth+1, pieces)
+                    elif child not in excluded:
+                        pieces.append(str(child))
+            return
+        pieces.append(str(path))
+
+    # Round-robin between the batches of each monitored root. Large active
+    # areas such as worker attempts are split across the same bounded pool.
+    root_batches = []
+    for root in distinct:
+        paths = []
+        split(root, root, 0, paths)
+        root_batches.append([(root, paths[offset:offset+24]) for offset in range(0, len(paths), 24)])
+    batches = (batch for wave in zip_longest(*root_batches) for batch in wave if batch is not None)
+
+    prune = []
+    for path in excluded_paths:
+        if prune:
+            prune.append('-o')
+        prune.extend(('-path',path))
+    if prune:
+        prune = ['(', *prune, ')', '-prune', '-o']
+
+    def measure(batch):
+        root, paths = batch
+        set_storage_stop_event(stop)
+        remaining = deadline-time.monotonic()
+        command = ['find', *paths, '-ignore_readdir_race', *prune, '-printf', '%D:%i %b %n\\n']
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return root, _du_output(command, timeout=remaining, stderr=subprocess.PIPE)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for root, output in pool.map(measure, batches):
+            for line in output.splitlines():
+                inode, blocks, links = line.split()
+                record(root, inode, int(blocks)*512, int(links))
+    for root, allocated in shared_inodes.values():
+        totals[root] += allocated
+    observations.update((str(root), dict(bytes=total)) for root, total in totals.items())
+    return sum(totals.values())
+
+
 class IncrementalStorageLedger:
     """Local allocated-block inventory with exact inode deduplication.
 
@@ -569,6 +661,9 @@ def measure_compute_storage(policy, identity, sample, *, timeout, observations, 
     exclusions = identity.get('excluded_paths', ())
     def full(seconds):
         observations.clear()
+        if policy.get('parallel_usage_scan') is True:
+            return _parallel_used_bytes(roots, timeout=seconds, excluded_paths=exclusions,
+                                        observations=observations), False
         return policy_used_bytes(policy, roots, timeout=seconds, excluded_paths=exclusions,
                                  observations=observations), False
 

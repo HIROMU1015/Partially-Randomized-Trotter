@@ -76,6 +76,36 @@ def test_timed_subtotals_preserve_joint_hardlink_accounting(tmp_path):
     assert observations[str(second)]['bytes'] < storage._used_bytes([str(second)])
 
 
+def test_parallel_storage_matches_joint_du_across_batches(tmp_path):
+    active, history = tmp_path/'active', tmp_path/'history'
+    work = active/'independent-search/parts/package/worker'
+    work.mkdir(parents=True)
+    history.mkdir()
+    for i in range(27):
+        (work/str(i)).mkdir()
+    result = work/'0'/'data'
+    result.write_bytes(b'x'*16384)
+    (work/'26'/'same').hardlink_to(result)
+    (history/'same').hardlink_to(result)
+    (work/'25'/'pointer').symlink_to(history, target_is_directory=True)
+    skip = work/'10'
+    (skip/'excluded').write_bytes(b'y'*65536)
+    roots = [str(history), str(active), str(work), str(tmp_path/'not-created')]
+    exclusions = (str(skip),)
+    observations = {}
+    expected = storage._used_bytes(roots, excluded_paths=exclusions)
+    assert storage._parallel_used_bytes(roots, timeout=10, excluded_paths=exclusions,
+                                        observations=observations) == expected
+    assert set(observations) == {str(active), str(history)}
+    assert sum(row['bytes'] for row in observations.values()) == expected
+    policy = dict(roots=roots, limit_bytes=50*GIB, parallel_usage_scan=True,
+                  sample_path=str(tmp_path/'sample.json'))
+    write(tmp_path/'STORAGE_EXCLUSIONS.json', dict(excluded_paths=list(exclusions)))
+    measured = storage.report(policy, refresh=True, proactive=True, measurement_only=True)
+    assert measured['used_bytes'] == expected
+    assert measured['accepting_new_jobs']
+
+
 def test_read_only_storage_is_reused_and_ambiguous_cleanup_gets_a_joint_total(tmp_path):
     from types import SimpleNamespace
     history, active = tmp_path/'history', tmp_path/'active'
