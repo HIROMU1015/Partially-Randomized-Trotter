@@ -1,5 +1,7 @@
 # Validation status
 
+[H₂のRZ価格停止規則をq128で追加検証](docs/research/h2_rz_stop_validation_followup_20261203/README.md)。固定H₂ DF3・Qiskit 1.3.0。Full PF/B0Iの24系列はq4停止でq128と両軸一致。PR-DFは小qで高Rのずれを検出し、対象Rの追加較正で大きな点誤差を縮小。高R3条件の停止判定は保留。
+
 [H₂ RZ価格の停止q実測](docs/research/h2_rz_stop_validation_20261203/README.md)。固定H₂ DF3・Qiskit 1.3.0。Full PF/B0Iの24系列はq=4で停止しq=64のX/Y誤差0%。PR-DFの規則Bはq=4/6/32に停止し、固定Rと実探索Rの12条件中7件が5%以内、5件は経路分散を含め判定保留。
 
 [p7粗幅Yoshida4の価格接続と最安更新](docs/research/h4_saved_rpe_cost_catalog_20261116/run01/REPORT.md)：p7・標準Yoshida4・要求幅32h/5 A_SHAPEの既存Q3適合点へ26軸価格を接続し、p7保存集合内最安を372035410 RZへ更新。直接16軸56433222、モデル10軸315602188 RZ。モデル全体84.831223%と総額中q>80外挿75.400727%を区別。旧S2適合395962678と当時のPR探索予算・SOURCEを保全。粗幅B_PRICEは別配分の不適合/nullのまま。固定20入力49点（適合35/不適合13/価格待ち1）、回帰12 PASS、新科学call0、公開後STOP。

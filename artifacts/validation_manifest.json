@@ -2034,6 +2034,14 @@
   "artifact_inventory": {
     "present": [
       {
+        "path": "docs/research/h2_rz_stop_validation_followup_20261203",
+        "kind": "directory",
+        "supports": [
+          "h2_rz_stop_validation_followup_20261203"
+        ],
+        "reason": "Preserves the new receipts, dated rule freeze, development comparison, and independent q128 assessment."
+      },
+      {
         "path": "docs/research/h2_rz_stop_validation_20261203",
         "kind": "directory",
         "supports": [
@@ -3196,6 +3204,19 @@
     ]
   },
   "result_sets": [
+    {
+      "id": "h2_rz_stop_validation_followup_20261203",
+      "status": "source_present_no_current_ci",
+      "summary": "H2 RZ price stopping-rule follow-up with pre-frozen q128 forecasts and an independent measured cohort.",
+      "counts": {
+        "q64_replay_rows": 48,
+        "q128_conditions": 36,
+        "new_price_pairs": 248
+      },
+      "completion_criteria": [
+        "Verify the frozen predictions and raw receipt references for the independent q128 cohort."
+      ]
+    },
     {
       "id": "h2_rz_stop_validation_20261203",
       "status": "source_present_no_current_ci",
