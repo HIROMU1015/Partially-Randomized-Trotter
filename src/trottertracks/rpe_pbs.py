@@ -1148,13 +1148,14 @@ def managed_run_handoff(run, settings, prior_runs):
     from .rpe_q3_worker import safe_id
 
     run = run.resolve()
-    parent = run.parent/safe_id(handoff['parent_run_id'])
+    parent_id = safe_id(handoff['parent_run_id'])
+    parents = {Path(path).resolve() for path in prior_runs if Path(path).name == parent_id}
     sessions = handoff['sessions']
     hosts = {worker['host_id'] for worker in settings['workers']}
-    if (not settings.get('namespace_by_run', True) or parent == run
-            or parent not in {Path(path).resolve() for path in prior_runs}
+    if (not settings.get('namespace_by_run', True) or len(parents) != 1 or run in parents
             or not isinstance(sessions, dict) or not sessions or not sessions.keys() <= hosts):
         raise ValueError('PBS handoff requires a distinct prior RUN and explicit configured hosts')
+    parent = parents.pop()
     launch, ended = read(parent/'LAUNCH.json'), read(parent/'EXIT.json')
     if (not launch.get('invocation_id') or launch['invocation_id'] != ended.get('invocation_id')
             or read(parent/'STOP_REQUESTED.json').get('reason') != 'USER_REQUESTED_STOP'):

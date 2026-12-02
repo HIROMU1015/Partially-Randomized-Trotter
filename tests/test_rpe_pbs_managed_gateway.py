@@ -343,7 +343,7 @@ def test_controller_attaches_new_run_using_existing_predecessor_records(
     from trottertracks.rpe_pbs import PbsManager, managed_run_handoff, namespaced_remote_root
 
     parent = tmp_path/'controller'/'search-old'
-    run = parent.with_name('search-new')
+    run = (tmp_path/'new-evidence'/'search-new') if new_molecule else parent.with_name('search-new')
     host = 'pbs-0'
     settings = dict(remote_root=str(tmp_path/'gateway'), python=sys.executable,
                     transport_root=str(tmp_path/'transport-v2'), transport_source='v2',
