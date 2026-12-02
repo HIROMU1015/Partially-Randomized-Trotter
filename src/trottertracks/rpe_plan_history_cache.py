@@ -373,6 +373,20 @@ def _directory_version(path):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
+@lru_cache(maxsize=16)
+def _nfs_device(device):
+    number = f'{os.major(device)}:{os.minor(device)}'
+    try:
+        with open('/proc/self/mountinfo') as mounts:
+            for row in mounts:
+                mount, _, filesystem = row.partition(' - ')
+                if mount.split()[2:3] == [number] and filesystem.split(' ', 1)[0] in ('nfs', 'nfs4'):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
 def _request_configuration(job):
     try:
         cid = json.loads((job/'REQUEST.json').read_bytes()).get('configuration_id')
@@ -398,6 +412,24 @@ class _DirectoryIndex:
             else:
                 configurations[cid].append(name)
         return cls(version, names, dict(configurations), tuple(pending))
+
+    def on_pbs_device(self, version, cache_path):
+        if (not self.version or len(self.version) != len(version)
+                or self.version[0] == version[0] or self.version[1] != version[1]
+                or not _nfs_device(version[0])):
+            return self
+        # A PBS node can mount the same NFS export under a different device
+        # number. Compare it only with an index kept on that same export.
+        try:
+            if cache_path.stat().st_dev != version[0]:
+                return self
+        except OSError:
+            return self
+        old_device = self.version[0]
+        if any(dev != old_device for (dev, _), _ in self.names.values()):
+            return self  # a nested mount requires normal revalidation
+        return self.build((version[0], *self.version[1:]),
+                          {name: ((version[0], ino), cid) for name, ((_, ino), cid) in self.names.items()})
 
 
 def history_decode_bootstrap(modules, owner_pid):
@@ -461,7 +493,7 @@ class HistoryInventory:
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
 
-    def index(self, directory, history, *, stopped=None):
+    def index(self, directory, history, *, stopped=None, seeds=()):
         version = _directory_version(directory)
         if version is None:
             return None
@@ -478,9 +510,9 @@ class HistoryInventory:
         if not owner:
             observed = future.result()
             return observed if observed is None or observed.version == version else self.index(
-                directory, history, stopped=stopped)
+                directory, history, stopped=stopped, seeds=seeds)
         try:
-            index = history.refresh_directory(directory, version, current, stopped)
+            index = history.refresh_directory(directory, version, current, stopped, seeds=seeds)
         except BaseException as error:
             with self.lock:
                 del self.pending[directory]
@@ -555,18 +587,61 @@ class HistoryCache:
     def __exit__(self, *exc):
         self.close()
 
-    def refresh_directory(self, directory, version, current, stopped):
+    def _pbs_index_seeds(self, executor):
+        # PBS layouts retain the block ID and explicitly list their prior
+        # RUN roots. Only reuse directory metadata from those blocks.
+        if not (getattr(executor, 'distributed', None) or {}).get('local_result_manifest'):
+            return ()
+        run = executor.run_dir
+        if run.parent.name != 'parts' or run.parent.parent.name != 'independent-search':
+            return ()
+        return tuple(
+            base/'parts'/run.name/'cache'/'prior-q3'/self.path.name
+            for base in reversed(executor.prior_run_dirs)
+            if base.name == 'independent-search' and base != run.parent.parent)
+
+    @staticmethod
+    def _saved_directory(db, key):
+        row = db.execute('SELECT version FROM history_directory WHERE directory=?', (key,)).fetchone()
+        if row is None:
+            return None
+        try:
+            version = tuple(json.loads(row[0]))
+        except (ValueError, TypeError):
+            return None
+        rows = db.execute('SELECT job, device, inode, configuration FROM history_job WHERE directory=?', (key,))
+        return _DirectoryIndex.build(version, {name: ((dev, ino), cid) for name, dev, ino, cid in rows})
+
+    def refresh_directory(self, directory, version, current, stopped, *, seeds=()):
+        from contextlib import closing
+
         key = str(directory)
+        inherited = False
+        rebased = False
+        stored_version = current.version if current is not None else None
         if current is None:
-            row = self.db.execute('SELECT version FROM history_directory WHERE directory=?', (key,)).fetchone()
-            if row is not None:
-                try:
-                    saved_version = tuple(json.loads(row[0]))
-                except (ValueError, TypeError, AttributeError):
-                    saved_version = None
-                saved = self.db.execute(
-                    'SELECT job, device, inode, configuration FROM history_job WHERE directory=?', (key,))
-                current = _DirectoryIndex.build(saved_version, {name: ((dev, ino), cid) for name, dev, ino, cid in saved})
+            current = self._saved_directory(self.db, key)
+            if current is not None:
+                stored_version = current.version
+                if seeds:
+                    current = current.on_pbs_device(version, self.path)
+                    rebased = stored_version != current.version
+            else:
+                for seed in seeds:
+                    try:
+                        with closing(sqlite3.connect(seed.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+                            db.execute('BEGIN')
+                            saved = self._saved_directory(db, key)
+                    except (OSError, sqlite3.Error):
+                        continue
+                    if saved is None:
+                        continue
+                    saved = saved.on_pbs_device(version, seed)
+                    if current is None or saved.version == version:
+                        current = saved
+                    if saved.version == version:
+                        break
+                inherited = current is not None
         previous = current.names if current is not None else {}
         names = previous.copy()
         modified = {}
@@ -599,7 +674,7 @@ class HistoryCache:
                 if cid is not None:
                     names[name] = previous[name][0], cid
                     modified[name] = names[name]
-        if current is not None and current.version == version and not modified:
+        if current is not None and current.version == version and not modified and not (inherited or rebased):
             return current
         with self.db:
             # Other controllers may share this disposable index. Do not
@@ -607,13 +682,15 @@ class HistoryCache:
             # stale revision. The current local index is still usable.
             self.db.execute('BEGIN IMMEDIATE')
             saved=self.db.execute('SELECT version FROM history_directory WHERE directory=?',(key,)).fetchone()
-            if (saved is None or current is not None and saved[0]==_json(current.version)
+            if (saved is None or stored_version is not None and saved[0]==_json(stored_version)
                     or saved is not None and saved[0]==_json(version)):
                 if _directory_version(directory)==version:
+                    removed = () if inherited else previous.keys() - names.keys()
                     self.db.executemany('DELETE FROM history_job WHERE directory=? AND job=?',
-                                        ((key, name) for name in previous.keys() - names.keys()))
+                                        ((key, name) for name in removed))
                     self.db.executemany('INSERT OR REPLACE INTO history_job VALUES (?, ?, ?, ?, ?)',
-                                        ((key, name, *identity, cid) for name, (identity, cid) in modified.items()))
+                                        ((key, name, *identity, cid) for name, (identity, cid) in
+                                         (names if inherited or rebased else modified).items()))
                     self.db.execute('INSERT OR REPLACE INTO history_directory VALUES (?, ?)', (key, _json(version)))
         return _DirectoryIndex.build(version, names)
 
@@ -630,6 +707,7 @@ class HistoryCache:
         stopped = None if details else getattr(executor, '_user_stop_requested', None)
         request_configurations = executor.prior_request_configurations
         inventory = None if details else getattr(executor, 'prior_history_inventory', None)
+        seeds = self._pbs_index_seeds(executor) if inventory is not None else ()
         validator = _validator(executor)
         contexts, comparisons = {}, {}
         known, refused = {}, []
@@ -725,7 +803,7 @@ class HistoryCache:
                 jobs = [(p, None) for p in sorted(directory.iterdir()) if p.is_dir()]
             elif inventory is not None:
                 began = time.monotonic()
-                index = inventory.index(directory, self, stopped=stopped)
+                index = inventory.index(directory, self, stopped=stopped, seeds=seeds)
                 timings['index_seconds'] += time.monotonic() - began
                 if index is None:
                     if stopped is not None and stopped():
@@ -885,6 +963,11 @@ class HistoryCache:
                         hit = not comparisons[pair]
                         for field in comparisons[pair]:
                             stats['context_changes'][field] = stats['context_changes'].get(field, 0) + 1
+                    export_reader = getattr(executor, 'prior_export_record', None)
+                    exported_owner = (export_reader(job) if export_reader is not None and 'LAUNCH.json' not in present
+                                      else None)
+                    if hit and cached.get('exported_owner') != exported_owner:
+                        hit = False
                     if hit:
                         record = cached['record']
                         stats['cache_hits'] += 1
@@ -920,7 +1003,8 @@ class HistoryCache:
                             if details:
                                 stats['current_unresolved'].append(_current_unresolved(job, record['status']))
                             continue
-                        cached = dict(cached, record=record, outcome_status=record['status'])
+                        cached = dict(cached, record=record, outcome_status=record['status'],
+                                      exported_owner=exported_owner)
                     if signature != current_signature(job):
                         refused.append(dict(job=str(job), reason='HISTORY_CHANGED_DURING_VALIDATION'))
                         continue

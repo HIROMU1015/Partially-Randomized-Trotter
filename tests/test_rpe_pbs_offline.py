@@ -508,6 +508,46 @@ def test_fixed_input_recovery_preserves_pre_science_stop_and_refuses_owned_job(t
     assert read(archive/'ROUND.json')['fixed'] is True
 
 
+def test_fixed_successor_keeps_previous_runtime_stop_and_sees_saved_history(tmp_path):
+    from trottertracks.rpe_pbs_offline import part_documents, pbs_units
+
+    parent = tmp_path/'old-controller'
+    old_plan = independent_fixture(parent)
+    old_history = tmp_path/'old-pbs'/'independent-search'
+    unit = pbs_units(old_plan)[0]
+    old_part = old_history/'parts'/unit['id']
+    old_part.mkdir(parents=True)
+    stop = dict(reason='RUNTIME_EXCEPTION', error_type='OperationalError', message='database is locked')
+    atomic(old_part/'KAPPA_STATE.json', {'stop': stop})
+    old_checkpoint = (old_part/'KAPPA_STATE.json').read_bytes()
+
+    next_run = tmp_path/'next-controller'
+    initial = independent_fixture(next_run)
+    spec = read(next_run/'ROUND.json')
+    spec['executor']['prior_run_dirs'] = [str(parent)]
+    atomic(next_run/'ROUND.json', spec)
+    settings = dict(initial['settings'], path_map={str(parent): str(old_history)})
+    plan = prepare_plan(next_run, settings)
+    new_history = tmp_path/'next-pbs'/'independent-search'
+    profile = dict(host_id='pbs-0', dp_workers=1, pbs=dict(independent_root=str(new_history)))
+    allocation = tmp_path/'next-pbs'/'allocations'/'new-session'
+    calls = []
+    search = OfflineSearch(plan, profile, allocation,
+                           dict(cpu_count=4, maximum_slots=4, memory_bytes=8*rpe_pbs.GIB),
+                           popen=lambda cmd, **kw: calls.append(cmd) or SimpleNamespace())
+    search.validated_entry = ROOT/'scripts/run_rpe_schedule_search.py'
+    assert search.advance(disconnected=False, runnable=True, batch=2)
+    assert calls and search.part.is_relative_to(new_history)
+    problem, before = part_documents(old_plan, unit, search.profile, old_part)
+    assert read(search.part/'PROBLEM.json') == problem
+    after = read(search.part/'ROUND.json')
+    assert after['max_new_q3_per_method'] == before['max_new_q3_per_method']
+    assert str(old_history) in after['executor']['prior_run_dirs']
+    assert (old_part/'KAPPA_STATE.json').read_bytes() == old_checkpoint
+    assert not (search.part/'KAPPA_STATE.json').exists()
+    search.claim.close()
+
+
 def test_independent_storage_recovery_refreshes_blocked_offer(tmp_path):
     from types import SimpleNamespace
     from trottertracks.rpe_pbs_offline import advance_independent

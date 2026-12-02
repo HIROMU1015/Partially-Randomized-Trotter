@@ -2,6 +2,7 @@
 from collections import Counter
 from contextlib import closing
 from copy import deepcopy
+from functools import lru_cache
 import os
 import fcntl
 import hashlib
@@ -48,6 +49,35 @@ def open_delta_export(directory):
     except BaseException:
         db.close()
         raise
+
+
+@lru_cache(maxsize=4)
+def _export_manifest_snapshot(path, revision):
+    return json.loads(path.read_bytes())
+
+
+def independent_q3_export_record(job):
+    """Read the committed owner record for an exported Q3 result."""
+    job = Path(job)
+    if job.parent.parent.name != 'jobs':
+        return None
+    root = job.parents[2]
+    key = f'{job.parent.name}/{job.name}'
+    manifest = root/'RESULTS.json'
+    try:
+        try:
+            info = manifest.stat()
+        except FileNotFoundError:
+            index = root/'RESULTS.sqlite3'
+            if not index.is_file():
+                return None
+            with closing(sqlite3.connect(index.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+                row = db.execute('SELECT record FROM results WHERE key=?', (key,)).fetchone()
+            return json.loads(row[0]) if row is not None else None
+        revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        return _export_manifest_snapshot(manifest, revision).get(key)
+    except (OSError, ValueError, AttributeError, sqlite3.Error):
+        return None
 
 
 def queued_independent_q3_seconds(connection,policy,host,*,part=None):

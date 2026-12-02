@@ -12,6 +12,7 @@ import time
 import types
 import unittest
 import ast
+import hashlib
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -84,6 +85,83 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue(same(old, new, reader, set(), df_signal=True))
         items['new']['signal'] = {'corrected': 0.5000001}
         self.assertFalse(same(old, new, reader, set(), df_signal=True))
+
+    def test_independent_export_releases_old_incompatible_q3_with_proof_only(self):
+        from contextlib import closing
+        from trottertracks.rpe_pbs_offline import open_delta_export
+        from trottertracks.rpe_plan_history_cache import HistoryCache, HistoryInventory
+
+        for delta in (False, True):
+            with self.subTest(delta=delta), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                old_run = root/'old'/'independent-search'
+                ex = C.ConcurrentExecutor.__new__(C.ConcurrentExecutor)
+                ex.root = root
+                ex.run_dir = root/'new'
+                ex.prior_run_dirs = [old_run]
+                ex.method = 'PR_DF'
+                ex.contract = 'fixed'
+                ex.optimizer_source = 'science'
+                ex.exploratory_cost = True
+                ex.prior_history_inventory = HistoryInventory()
+                ex.prior_request_configurations = {}
+                ex.prior_q3_holds = []
+                ex.log = lambda **kw: None
+                cid = 'case'
+                old_locator = {'commit': 'old', 'path': 'signal.json'}
+                new_locator = {'commit': 'new', 'path': 'signal.json'}
+                old_entry = {'binding_id': 'old', 'total_configuration_id': 'total', 'signal_packet': old_locator}
+                new_entry = dict(old_entry, binding_id='now', signal_packet=new_locator)
+                old = {'kind': 'prdf_d2_common_entry', 'configurations': {cid: old_entry}}
+                now = dict(old, configurations={cid: new_entry})
+                ex.route = lambda _: now
+                ex.expected = {}
+                proposal = dict(configuration_id=cid, vector=(1, 1))
+                job = old_run/'jobs'/ex.method/ex.job_dir(proposal).name
+                job.mkdir(parents=True)
+                request = dict(request_id=job.name, method=ex.method, configuration_id=cid, N_X=[1], N_Y=[1],
+                               optimizer_source=ex.optimizer_source, route=old, expected=ex.expected_for(cid, old))
+                outcome = dict(request_id=job.name, status=O.PASS, route=old['kind'], MSE_lower=0, MSE_upper=1,
+                               identity=dict(request['expected'], signal_packet=old_locator, contract_matches=True,
+                                             allocation=[{'m': 0, 'N_X': 1, 'N_Y': 1}]))
+                records = {'REQUEST.json': request, 'PROCESS_RETURN.json': {'returncode': 0},
+                           'OUTCOME.json': outcome}
+                for name, data in records.items():
+                    (job/name).write_text(json.dumps(data))
+                key = f'{ex.method}/{job.name}'
+                evidence = {'accepted_owner': {'attempt_id': 'old-attempt', 'completion_sha256': 'a'*64},
+                            'receipt_sha256': {n: hashlib.sha256((job/n).read_bytes()).hexdigest() for n in records}}
+                self.assertEqual(ex.prior_job(proposal), job)
+                def publish(record):
+                    if delta:
+                        with closing(open_delta_export(old_run)) as db, db:
+                            db.execute('INSERT OR REPLACE INTO results(key,record) VALUES (?,?)', (key, json.dumps(record)))
+                    else:
+                        (old_run/'RESULTS.json').write_text(json.dumps({key: record}))
+
+                publish(evidence)
+                with patch.object(O.Reader, 'read', return_value={'signal': 1}):
+                    self.assertTrue(ex.prior_same_route(job, cid))
+                    self.assertEqual(ex.prior_job(proposal), job)
+                    with HistoryCache(root/'history.sqlite3') as history:
+                        candidates = [dict(configuration_id=cid, ready=True, prices=None)]
+                        self.assertTrue(history.prior_records(ex, candidates)[0])
+                        self.assertEqual(history.prior_records(ex, candidates)[2]['cache_hits'], 1)
+                        publish(dict(evidence, receipt_sha256=dict(evidence['receipt_sha256'], **{'OUTCOME.json': '0'*64})))
+                        self.assertFalse(history.prior_records(ex, candidates)[0])
+                        publish(evidence)
+                new_entry['signal_packet'] = dict(new_locator, path='different.json')
+                reader = types.SimpleNamespace(read=lambda loc: {'signal': loc['commit']})
+                with patch.object(O, 'Reader', return_value=reader):
+                    self.assertIsNone(ex.prior_job(proposal))
+                    (job/'STOP.json').touch()
+                    self.assertEqual(ex.prior_job(proposal), job)
+                    (job/'STOP.json').unlink()
+                    ex.prior_q3_holds = [dict(method=ex.method, job_id=job.name, parent_directory=str(job))]
+                    self.assertEqual(ex.prior_job(proposal), job)
+                    ex.prior_q3_holds = []
+                    (job/'OUTCOME.json').write_text(json.dumps(dict(records['OUTCOME.json'], extra=True)))
+                    self.assertEqual(ex.prior_job(proposal), job)
 
     def test_native_pf_template_request_accepts_a_partial_registry(self):
         executor = C.ConcurrentExecutor.__new__(C.ConcurrentExecutor)

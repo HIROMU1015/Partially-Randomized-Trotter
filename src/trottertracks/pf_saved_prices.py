@@ -1,5 +1,6 @@
 """Reuse committed PF prices with their original C implementation admission."""
 from collections import defaultdict
+from concurrent.futures import Future
 from copy import deepcopy
 from functools import lru_cache
 import gzip
@@ -112,6 +113,35 @@ class LivePFAuditReceipts:
                 self.entries[path] = tuple(_receipt_rows(raw))
                 self.unread.discard(path)
                 self.snapshot = None
+
+
+class PFAuditBatch:
+    """Share prior-wave reads among the candidates in one preparation pass."""
+
+    def __init__(self, live, earlier_waves=()):
+        self.live = live
+        self.earlier_waves = tuple(earlier_waves)
+        self.lock = threading.Lock()
+        self.prior = {}
+
+    def rows(self, wave):
+        wave = Path(wave)
+        if wave == self.live.wave or wave not in self.earlier_waves and wave.resolve() == self.live.wave:
+            return self.live.rows(wave)
+        with self.lock:
+            result = self.prior.get(wave)
+            if result is None:
+                result = self.prior[wave] = Future()
+                scan = True
+            else:
+                scan = False
+        if scan:
+            try:
+                result.set_result(tuple(_scan_receipts(wave)))
+            except BaseException as error:
+                result.set_exception(error)
+                raise
+        return result.result()
 
 
 def receipt_locators(waves, physical_ids=None, *, index=False, live_receipts=None):

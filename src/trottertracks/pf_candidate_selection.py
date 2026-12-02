@@ -251,7 +251,8 @@ def _refresh(root,problem,context,methods,registry,artificial):
     return after
 
 
-def prepare(root,problem,context,spec,run,routes,*,stage_executor=None,excluded=(),selection=None):
+def prepare(root,problem,context,spec,run,routes,*,stage_executor=None,excluded=(),selection=None,
+            audit_receipts=None):
     """One automatic finite selection, existing D request, same optimizer context.
 
     plan never starts science; complete is the existing explicitly authorized
@@ -304,8 +305,10 @@ def prepare(root,problem,context,spec,run,routes,*,stage_executor=None,excluded=
     helper_spec=dict(spec,methods=sorted({item['configuration_body']['spec']['split'].get('original_PF_method')=='B0I'and'TRUNCATED_PF'or'FULL_PF'for item in selected})if not manual else [m for m in methods if m in PF.METHODS],pf_completion=completion)
     from .pr_candidate_completion import Held, PreparationWait
     try:
-        response=PF.complete_selected(root,helper_spec,folder,
-            **({'stage_executor':stage_executor}if stage_executor is not None else{}))
+        options = {'stage_executor':stage_executor} if stage_executor is not None else {}
+        if audit_receipts is not None:
+            options['audit_receipts'] = audit_receipts
+        response=PF.complete_selected(root,helper_spec,folder,**options)
     except Held as error:
         # The fixed selector and stage markers retain the owner and request.
         # A candidate lacking an eligible host/receipt must not cancel PR or
@@ -817,6 +820,11 @@ def prepare_next(root,problem,context,spec,run,routes,stage_executor,*,stop_requ
             announce(context, routes)
     recovery = run/'pf_auto'/'price-recovery'
     distributed_completion = stage_executor is not None and settings.get('mode') == 'complete'
+    live_audits = getattr(stage_executor, 'pf_audit_receipts', None)
+    audit_receipts = None
+    if distributed_completion and live_audits is not None and settings.get('recover_saved_price_rounds', True):
+        from .pf_saved_prices import PFAuditBatch, prior_waves
+        audit_receipts = PFAuditBatch(live_audits, prior_waves(run, spec))
     shortlist = {c['configuration_id'] for c in context['candidates'] if c.get('prices') is None
                  and c['configuration_id'] in spec.get('exploratory_price_candidates', ())}
     resumed_audits = set()
@@ -872,7 +880,7 @@ def prepare_next(root,problem,context,spec,run,routes,stage_executor,*,stop_requ
                           partial_axes={c['configuration_id']: c['price_needs'] for c in context['candidates']
                                         if c.get('price_needs')},
                           verified_provider_inputs=verified_provider_inputs,
-                          live_receipts=getattr(stage_executor, 'pf_audit_receipts', None))
+                          live_receipts=audit_receipts or live_audits)
         for row in records.values():
             if row['status'] in PRICE_RECHECK_STATES and 'price_reconciliation' in row:
                 row['price_axis_actions'] = price_axis_actions(row['price_reconciliation'])
@@ -992,7 +1000,8 @@ def prepare_next(root,problem,context,spec,run,routes,stage_executor,*,stop_requ
         try:
             after,_,status=prepare(root,problem,snapshot_context(context),one_spec,candidate_folder,
                                   deepcopy(routes),stage_executor=stage_executor,
-                                  selection=selection_for_candidate(selection,chosen,shared,candidate_folder))
+                                  selection=selection_for_candidate(selection,chosen,shared,candidate_folder),
+                                  **({'audit_receipts':audit_receipts} if audit_receipts is not None else {}))
         except subprocess.CalledProcessError as error:
             failure=metadata_tool_failure(error,candidate_folder,one_settings)
             if failure is None:

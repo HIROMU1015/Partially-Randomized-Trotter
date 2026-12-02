@@ -30,6 +30,7 @@ from functools import lru_cache, wraps
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 from pathlib import Path
 import sys
@@ -242,6 +243,20 @@ def selected_worker_policy(spec):
     from trottertracks.rpe_release_registry import common_worker_policy
     common = common_worker_policy(spec['release_worker_policy'])
     return dict(common, **selected)
+
+
+def preparation_price_revision(store):
+    """Read advisory preparation progress, deferring only SQLite contention."""
+    revision = getattr(store, 'preparation_completion_revision', None)
+    if revision is None:
+        return 0
+    try:
+        return revision()
+    except sqlite3.OperationalError as error:
+        from trottertracks.rpe_pbs_offline import sqlite_busy
+        if not sqlite_busy(error):
+            raise
+        return None
 
 
 def bind_local_run_spool(distributed, run_dir, binding):
@@ -2960,7 +2975,8 @@ class WidthDriver:
                 installed=ready_keys()
                 pf_price_submitted = set(active_spec.get('exploratory_price_candidates', ()))
                 df_price_submitted = set(shortlist.get('PR_DF', ())) if df_future is not None else set()
-                df_result_revision = executor.store.preparation_completion_revision() if runtime is not None and hasattr(getattr(executor,'store',None),'preparation_completion_revision') else 0
+                price_store = getattr(executor, 'store', None) if runtime is not None else None
+                df_result_revision = preparation_price_revision(price_store) if df_price_submitted else 0
                 bootstrap = preparation_pool.submit(self.bootstrap_families) if parallel_families else None
                 pending=preparation_pool.submit(prepare)
                 def refill_price_work():
@@ -2977,10 +2993,13 @@ class WidthDriver:
                             args = (ROOT, problem, snapshot_context(context), active_spec, self.run, deepcopy(routes), runtime)
                             pf_price_submitted = pf_ids
                             pf_future = preparation_pool.submit(prepare_pf)
-                        current_revision=executor.store.preparation_completion_revision() if runtime is not None and hasattr(getattr(executor,'store',None),'preparation_completion_revision') else 0
-                        if df_enabled() and df_future is None and (df_ids - df_price_submitted or df_ids and current_revision!=df_result_revision):
+                        watch_df = bool(df_ids and df_future is None and df_enabled())
+                        current_revision = preparation_price_revision(price_store) if watch_df else None
+                        changed_revision = current_revision is not None and current_revision != df_result_revision
+                        if watch_df and (df_ids - df_price_submitted or changed_revision):
                             df_price_submitted = df_ids
-                            df_result_revision=current_revision
+                            if current_revision is not None:
+                                df_result_revision = current_revision
                             def live_df():
                                 with df_price_lock:
                                     comp.prepare_shortlist_prices(set(price_targets().get('PR_DF', ())),

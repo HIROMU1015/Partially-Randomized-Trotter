@@ -5,7 +5,7 @@ reserve its budget before any worker can receive it.  A lost connection never
 expires an assignment; recovery must reconcile the same host and attempt.
 This stores execution state, not evidence of user permission.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -569,7 +569,10 @@ class JobStore:
                 ORDER BY completed_epoch,job_id""")]
 
     def preparation_completion_revision(self):
-        with self._connection() as db:
+        # This is an advisory poll. Avoid write-connection setup and leave
+        # contention to the caller's next polling pass.
+        uri = self.path.absolute().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
             row=db.execute("SELECT sequence FROM events WHERE event IN ('ACCEPT','ADOPT') AND job_id LIKE 'prep-%' ORDER BY sequence DESC LIMIT 1").fetchone()
             return row[0] if row else 0
 

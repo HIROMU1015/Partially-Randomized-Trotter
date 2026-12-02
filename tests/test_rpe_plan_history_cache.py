@@ -462,6 +462,56 @@ if __name__ == '__main__':
     unittest.main()
 
 
+def test_pbs_history_index_seeds_successor_without_copying_outcome_cache(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks import rpe_plan_history_cache as history
+
+    old = tmp_path/'old'/'independent-search'
+    new = tmp_path/'new'/'independent-search'/'parts'/'block'
+    prior = old/'jobs'/'PR_DF'
+    (prior/'one').mkdir(parents=True)
+    (prior/'one'/'REQUEST.json').write_text('{"configuration_id": "original"}')
+    old_cache = old/'parts'/'block'/'cache'/'prior-q3'/'PR_DF.sqlite3'
+    with HistoryCache(old_cache) as cache:
+        assert HistoryInventory().index(prior, cache).configurations == {'original': ['one']}
+        cache.db.execute('INSERT INTO evidence VALUES (?, ?, ?, ?)', ('unused', '', '', b'not transferred'))
+        observed = history._directory_version(prior)
+        previous_device = observed[0] + 1
+        cache.db.execute('UPDATE history_directory SET version=?', (history._json((previous_device, *observed[1:])),))
+        cache.db.execute('UPDATE history_job SET device=?', (previous_device,))
+        cache.db.commit()
+
+    view = SimpleNamespace(run_dir=new, distributed=dict(local_result_manifest=True), prior_run_dirs=[old])
+    monkeypatch.setattr(history, '_nfs_device', lambda dev: dev == observed[0])
+    with HistoryCache(new/'cache'/'prior-q3'/'PR_DF.sqlite3') as cache:
+        seeds = cache._pbs_index_seeds(view)
+        assert seeds == (old_cache,)
+        original_scan = history.os.scandir
+        with monkeypatch.context() as checked:
+            def scan(path):
+                assert path != prior, 'a matching index requires no directory scan'
+                return original_scan(path)
+            checked.setattr(history.os, 'scandir', scan)
+            inventory = HistoryInventory()
+            assert inventory.index(prior, cache, seeds=seeds).configurations == {'original': ['one']}
+            assert HistoryInventory().index(prior, cache).names.keys() == {'one'}
+        assert cache.db.execute('SELECT count(*) FROM evidence').fetchone()[0] == 0
+
+        cache.db.execute('UPDATE history_directory SET version=?', (history._json((previous_device, *observed[1:])),))
+        cache.db.execute('UPDATE history_job SET device=?', (previous_device,))
+        cache.db.commit()
+        (prior/'two').mkdir()
+        (prior/'two'/'REQUEST.json').write_text('{"configuration_id": "new"}')
+        request_configuration = history._request_configuration
+        def read_new(job):
+            assert job.name == 'two'
+            return request_configuration(job)
+        monkeypatch.setattr(history, '_request_configuration', read_new)
+        assert HistoryInventory().index(prior, cache, seeds=seeds).configurations == {
+            'original': ['one'], 'new': ['two']}
+        assert cache.db.execute('SELECT DISTINCT device FROM history_job').fetchall() == [(observed[0],)]
+
+
 def test_history_decode_child_exits_when_parent_disappears(tmp_path):
     import os,subprocess,time
     from trottertracks.rpe_plan_history_cache import history_decode_bootstrap

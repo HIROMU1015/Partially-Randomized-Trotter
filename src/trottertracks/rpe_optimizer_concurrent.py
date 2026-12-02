@@ -570,9 +570,7 @@ class ConcurrentExecutor(O.Executor):
                     or before.get('total_configuration_id') != expected['total_configuration_id']):
                 return False
             receipt = O.load_json(job/'PROCESS_RETURN.json')
-            if (old['request_id'] != job.name or type(receipt['returncode']) is not int
-                    or receipt['returncode'] != 0 or receipt.get('signal') is not None
-                    or not (job/'LAUNCH.json').is_file()):
+            if old['request_id'] != job.name or not self._prior_completed_receipt(job, receipt):
                 return False
             older = self.prior_route_fields(old['route'], cid)
             newer = self.prior_route_fields(route, cid)
@@ -612,6 +610,33 @@ class ConcurrentExecutor(O.Executor):
         except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.CalledProcessError):
             return False
 
+    @staticmethod
+    def prior_export_record(job):
+        from .rpe_pbs_offline import independent_q3_export_record
+        return independent_q3_export_record(job)
+
+    def _prior_completed_receipt(self, job, receipt):
+        if type(receipt.get('returncode')) is not int or receipt['returncode'] != 0 or receipt.get('signal') is not None:
+            return False
+        if (job/'LAUNCH.json').is_file():
+            return True
+        # PBS exports the accepted result and its byte hashes, without the
+        # original launch marker. Verify that proof before relying on its exit.
+        record = self.prior_export_record(job)
+        if not isinstance(record, dict):
+            return False
+        owner = record.get('accepted_owner') or {}
+        hashes = record.get('receipt_sha256') or {}
+        names = {'REQUEST.json', 'OUTCOME.json', 'PROCESS_RETURN.json'}
+        if (not isinstance(owner, dict) or not isinstance(hashes, dict) or not owner.get('attempt_id')
+                or not re.fullmatch(r'[0-9a-f]{64}', str(owner.get('completion_sha256'))) or hashes.keys() != names):
+            return False
+        for name, expected in hashes.items():
+            with (job/name).open('rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
+                    return False
+        return True
+
     def ingest_prior(self, job, proposal):
         if not (job/'OUTCOME.json').exists():
             if (summary:=self.accepted_summary(job,proposal)) is not None:return summary
@@ -633,22 +658,25 @@ class ConcurrentExecutor(O.Executor):
     def _ended_incompatible_prior(self, job, proposal):
         # Recalculate only a different evaluation after proving the old owner
         # finished. An explicit hold or failed/absent exit still owns its job.
+        from .rpe_q3_recovery import prior_job_directory
+
         if not getattr(self, 'exploratory_cost', False) or self.route(proposal['configuration_id']) is None:
             return False
         if ((job/'STOP.json').exists() or (job/'STOP').exists() or any(
-                Path(row['parent_directory']).resolve() == job.parents[2].resolve()
-                and row['method'] == self.method and row['job_id'] == job.name
+                row['method'] == self.method and row['job_id'] == job.name
+                and prior_job_directory(row).resolve() == job.resolve()
                 for row in getattr(self, 'prior_q3_holds', ()))):
             return False
         try:
             receipt = O.load_json(job/'PROCESS_RETURN.json')
             request = O.load_json(job/'REQUEST.json')
-            out, _ = O.job_outcome(job, metadata_only=True)
-            if (receipt['returncode'] != 0 or receipt.get('signal') is not None
-                    or request['request_id'] != job.name or not (job/'LAUNCH.json').is_file()
+            if (request.get('method') != self.method or request['request_id'] != job.name
                     or request['configuration_id'] != proposal['configuration_id']
                     or O.interleave(request['N_X'], request['N_Y']) != tuple(proposal['vector'])
-                    or out['request_id'] != job.name or out['status'] not in (O.PASS, O.FAIL, 'INCONCLUSIVE')):
+                    or not self._prior_completed_receipt(job, receipt)):
+                return False
+            out, _ = O.job_outcome(job, metadata_only=True)
+            if out['request_id'] != job.name or out['status'] not in (O.PASS, O.FAIL, 'INCONCLUSIVE'):
                 return False
         except (OSError, ValueError, KeyError, TypeError):
             return False

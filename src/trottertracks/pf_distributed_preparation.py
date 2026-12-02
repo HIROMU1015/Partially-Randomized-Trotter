@@ -533,13 +533,14 @@ def run_adaptive_prices(value, folder, *, probe, freeze, finish):
     return finish(results)
 
 
-def complete_selected(root, spec, run, request, entry, output, runtime, *, inherited_registry=None):
+def complete_selected(root, spec, run, request, entry, output, runtime, *, inherited_registry=None,
+                      audit_receipts=None):
     """Complete the fixed PF contract and retain only unique data on a local hold."""
     from .pr_candidate_completion import Held, PreparationWait
 
     try:
         return _complete_selected(root, spec, run, request, entry, output, runtime,
-                                  inherited_registry=inherited_registry)
+                                  inherited_registry=inherited_registry, audit_receipts=audit_receipts)
     except Held as error:
         if (not isinstance(error, PreparationWait) and inherited_registry is None
                 and getattr(runtime, 'settings', {}).get('compact_held_pf_source') is True):
@@ -561,7 +562,8 @@ def _compact_selected_source(workspace, marker, cache_path):
         pass  # Optional maintenance must preserve the original result or hold.
 
 
-def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_registry=None):
+def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_registry=None,
+                       audit_receipts=None):
     """Original finite PF contract; no independent candidate/shot selection."""
     from .pr_candidate_completion import PreparationWait
     if not Path(entry).is_file():
@@ -576,7 +578,7 @@ def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_re
     metadata_cache = ArtifactCache(wave_root/'cache'/'pf-metadata')
     metadata_root = Path(__file__).resolve().parents[2]
     metadata_env = os.environ.copy()
-    live_receipts = getattr(runtime, 'pf_audit_receipts', None)
+    live_receipts = audit_receipts or getattr(runtime, 'pf_audit_receipts', None)
     snapshot = getattr(runtime, 'settings', {}).get('df_snapshot_directory')
     if snapshot:
         metadata_env['RPE_PF_PREFLIGHT_SNAPSHOT'] = str(snapshot)
@@ -592,7 +594,7 @@ def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_re
         request = dict(request, adaptive_price_calibration=True)
     saved_signals = {}
     from .pf_saved_prices import prior_waves
-    earlier_waves = prior_waves(wave_root.parent, spec)
+    earlier_waves = audit_receipts.earlier_waves if audit_receipts is not None else prior_waves(wave_root.parent, spec)
     if inherited_registry is not None:
         # Resume the exact owner check and plan already bound to this workspace.
         request = read(owner_input)

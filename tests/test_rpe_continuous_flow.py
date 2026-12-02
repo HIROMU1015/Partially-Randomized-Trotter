@@ -21,6 +21,39 @@ from trottertracks.rpe_q3_coordinator import digest
 import run_rpe_schedule_search as S
 
 
+def test_preparation_price_poll_survives_sqlite_lock_and_reads_revision(tmp_path):
+    from contextlib import closing
+    import sqlite3
+    import pytest
+    from trottertracks.rpe_q3_store import JobStore
+
+    store = JobStore(tmp_path/'queue.sqlite3')
+    finished = threading.Event()
+    observations = []
+    with closing(sqlite3.connect(store.path, isolation_level=None)) as writer:
+        writer.execute('PRAGMA journal_mode=DELETE')
+        writer.execute('BEGIN EXCLUSIVE')
+        writer.execute("""INSERT INTO events(job_id,event,epoch,detail)
+                          VALUES ('prep-fixture','ACCEPT',0,'{}')""")
+
+        def selector():
+            assert finished.wait(3)
+            return 'continued'
+
+        def service():
+            observations.append(S.preparation_price_revision(store))
+            if len(observations) == 1:
+                writer.commit()
+            if observations[-1] == 1:
+                finished.set()
+
+        assert S.run_selector_with_service(selector, service, Mock()) == 'continued'
+        assert observations[:2] == [None, 1]
+        writer.execute('ALTER TABLE events RENAME TO broken_fixture')
+        with pytest.raises(sqlite3.OperationalError, match='no such table'):
+            S.preparation_price_revision(store)
+
+
 def test_background_receipts_follow_exact_owner_even_outside_selected_wave(tmp_path):
     root=tmp_path/'run';root.mkdir();rows={}
     for job,owner in [('accepted-a','accepted-a'),('accepted-b','accepted-b'),('old-alias','other-owner')]:
@@ -57,7 +90,7 @@ def test_validator_ignores_only_unreferenced_stdlib_imports():
     filename = 'rpe_optimizer_concurrent.py'
     source = (ROOT/'src/trottertracks'/filename).read_bytes()
     original = _validation_digest_bytes(filename, source)
-    assert original == _validation_digest_bytes(filename, source.replace(b'import hashlib\n',b'',1))
+    assert original == _validation_digest_bytes(filename, b'import csv\n'+source)
     template = b'import hashlib\nclass DistributedExecutor:\n def ingest(self):\n  return hashlib.sha256(b"input").hexdigest()\n'
     assert _validation_digest_bytes(filename, template) != _validation_digest_bytes(filename, template.replace(b'input',b'other'))
     assert _validation_digest_bytes(filename, template) != _validation_digest_bytes(filename, template.replace(b'import hashlib\n',b'import hashlib as unused\n'))

@@ -75,6 +75,27 @@ def test_independent_audit_index_reads_new_prices_without_rescanning(tmp_path, m
     assert saved.receipt_locators([wave, prior], live_receipts=resumed) == saved.receipt_locators([wave, prior])
 
 
+def test_parallel_pf_candidates_share_a_prior_scan_and_next_pass_sees_late_receipt(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from trottertracks import pf_saved_prices as saved
+
+    prior = tmp_path/'prior'/'pf_auto'
+    live = saved.LivePFAuditReceipts(tmp_path/'current'/'pf_auto')
+    scans = []
+    def scan(path):
+        scans.append(path)
+        return [('axis', {'path': 'old' if len(scans) == 1 else 'late'})]
+
+    monkeypatch.setattr(saved, '_scan_receipts', scan)
+    batch = saved.PFAuditBatch(live)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(lambda _: saved.receipt_locators(prior, live_receipts=batch), range(16))) == [
+            [{'path': 'old'}]] * 16
+    assert scans == [prior]
+    assert saved.receipt_locators(prior, live_receipts=saved.PFAuditBatch(live)) == [{'path': 'late'}]
+    assert scans == [prior, prior]
+
+
 def candidate(cid, p, formula='2nd', shift='100', t2=()):
     return dict(configuration_id=cid,method='TRUNCATED_PF',key=dict(p=p,formula=formula,delta_over_h='2'),
                 ready=False,needs=['SIGNAL_13ROUND_PACKET','PRICE_26AXIS'],
