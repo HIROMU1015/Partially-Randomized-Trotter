@@ -1751,6 +1751,11 @@
   },
   "relevant_commits": [
     {
+      "sha": "d76335a6566bed7abd3c16c6df57a2acfd183c17",
+      "role": "h2_rz_stop_validation_source",
+      "description": "Fixed H2 DF3 circuit and adaptive price policy used by the December 3 stopping-rule experiment."
+    },
+    {
       "sha": "cf285c0ac1e3d587df4a8eb6bee2279a12ced462",
       "role": "audit_base",
       "description": "GitHub main commit whose committed validation evidence was audited."
@@ -2028,6 +2033,14 @@
   ],
   "artifact_inventory": {
     "present": [
+      {
+        "path": "docs/research/h2_rz_stop_validation_20261203",
+        "kind": "directory",
+        "supports": [
+          "h2_rz_stop_validation_20261203"
+        ],
+        "reason": "Contains the report, per-axis comparison, original price receipts, frozen forecasts, fixed inputs, and analysis source."
+      },
       {
         "path": "artifacts/track_d_h4_reference_validation/2026-11-06",
         "kind": "directory",
@@ -3183,6 +3196,19 @@
     ]
   },
   "result_sets": [
+    {
+      "id": "h2_rz_stop_validation_20261203",
+      "status": "source_present_no_current_ci",
+      "summary": "Local H2 DF3 RZ-price stopping-rule experiment with frozen forecasts and direct q=64 validation.",
+      "counts": {
+        "series": 30,
+        "q64_conditions": 36,
+        "saved_price_pairs": 744
+      },
+      "completion_criteria": [
+        "Verify all archived receipt bytes and the frozen forecast hash before using the published comparisons."
+      ]
+    },
     {
       "id": "track_d_c3_q4_q8",
       "status": "STOP_FAILURE",
