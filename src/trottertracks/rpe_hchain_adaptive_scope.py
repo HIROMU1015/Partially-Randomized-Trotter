@@ -40,7 +40,8 @@ def kappa_frontier(cases, results, aliases=None):
         if case['method'] != 'PR_DF':
             continue
         family = family_key(case)
-        row = indexed.get(aliases.get(case['id'], case['id']), {})
+        physical_id = aliases.get(case['id'], case['id'])
+        row = indexed.get(physical_id, {})
         best = row.get('best')
         complete = not row.get('unresolved_competitors') and not (row.get('adaptive_shots') or {}).get('wait')
         verdict = row.get('minimum_status')
@@ -52,13 +53,25 @@ def kappa_frontier(cases, results, aliases=None):
                     (_frac(a['cost']), _frac(a['smallest_grid_k'])) < (_frac(best['cost']), _frac(best['smallest_grid_k'])))]
         pending = (dict(configuration_id=case['id'], kappa=str(_frac(case['kappa'])),
                         reason='INCONCLUSIVE_COMPETITOR', count=len(blockers)) if blockers and not settled else None)
-        families[family].append(dict(blocker=pending, kappa=_frac(case['kappa']), status=status,
-                                     best=_frac(best['cost']) if status == 'FEASIBLE' else None))
+        point = dict(blocker=pending, kappa=_frac(case['kappa']), status=status, physical_id=physical_id,
+                     best=_frac(best['cost']) if status == 'FEASIBLE' else None)
+        if complete and verdict == 'METHOD_COST_DOMINATED_CONFIGURATION_UNRESOLVED':
+            lower = row.get('adaptive_cost_lower_bound')
+            if lower is not None:
+                cost = None if best is None else _frac(best['cost'])
+                lower = _frac(lower)
+                if cost is not None and cost <= lower:
+                    point.update(status='FEASIBLE', best=cost)
+                else:
+                    point.update(status='COST_LIMITED', best=cost, cost_lower=lower)
+        families[family].append(point)
     frontier = []
-    for (formula, prefix, width, order), points in sorted(families.items(), key=lambda item: str(item[0])):
+    for (formula, prefix, width, order, *horizon), points in sorted(families.items(), key=lambda item: str(item[0])):
         choices, status = adaptive_kappa_points(points)
         frontier.append(dict(formula=formula, prefix=prefix, width_over_h=str(width), K=order,
                              status=status, next=[dict(kappa=str(kappa), reason=reason) for kappa, reason in choices]))
+        if horizon:
+            frontier[-1]['M'] = horizon[0]
         blocked = [p['blocker'] for p in points if p['blocker']]
         if blocked:
             frontier[-1]['unresolved_points'] = blocked
@@ -151,6 +164,8 @@ class AdaptiveCases:
             wave = []
             for family in self.frontier(results):
                 key = family['formula'], family['prefix'], _frac(family['width_over_h']), family['K']
+                if 'M' in family:
+                    key = (*key, family['M'])
                 for point in family['next']:
                     case = mapped_case(self.plan, self.families[key][0], point['kappa'], self.worker, self.mapping)
                     self._add(case)

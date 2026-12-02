@@ -3,6 +3,7 @@ from collections import Counter
 from fractions import Fraction
 import hashlib
 from trottertracks import price_model_validation as linear
+from trottertracks.rpe_hchain_scope import H2_MAX_Q3_HORIZON
 from h2_df_schedule import AXES, LABELS, design_key, digest, enc, exact, group_key, path_count, read, select_cases
 from h2_df_worker import read_price, write
 
@@ -59,9 +60,14 @@ def ready_batch(plan, run, methods, completed, require_all=()):
     cases = [case for case in plan["cases"] if case["id"] not in completed and case["method"] in methods
              and all(cell["id"] in signals and (cell["id"] in direct or group_key(cell) in fitted)
                      for cell in case["rounds"])]
-    outstanding = Counter(case["method"] for case in plan["cases"] if case["id"] not in completed)
-    ready_counts = Counter(case["method"] for case in cases)
+    def q3_horizon(case):
+        return case.get("M", plan["scope"]["M"]) <= H2_MAX_Q3_HORIZON
+
+    outstanding = Counter(case["method"] for case in plan["cases"]
+                          if case["id"] not in completed and q3_horizon(case))
+    ready_counts = Counter(case["method"] for case in cases if q3_horizon(case))
     cases = [case for case in cases if case["method"] not in require_all
+             or not q3_horizon(case)
              or ready_counts[case["method"]] == outstanding[case["method"]]]
     if cases and not require_all and (priority := plan.get("exploration_priority")):
         tier = min(priority[case["id"]] for case in cases)
@@ -148,7 +154,7 @@ def candidate_inputs(run, plan, case, models):
     folder.mkdir(parents=True, exist_ok=True)
     scope = plan["scope"]
     h = float(exact(scope["h"]))
-    M = scope["M"]
+    M = case.get("M", scope["M"])
     axes, signals, canonical = [], [], []
     for cell in case["rounds"]:
         m = cell["m"]

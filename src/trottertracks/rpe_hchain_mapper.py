@@ -22,7 +22,8 @@ def _frac(value):
 
 
 def family_key(case):
-    return case['formula'], case['prefix'], _frac(case['width_over_h']), case.get('K')
+    key = case['formula'], case['prefix'], _frac(case['width_over_h']), case.get('K')
+    return (*key, case['M']) if 'M' in case else key
 
 
 def physical_schedule(case):

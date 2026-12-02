@@ -2287,13 +2287,20 @@ class DistributedExecutor(ConcurrentExecutor):
                             and (readiness.get(task.job.name,False) if readiness is not None else
                                  self._task_ready(task, None if rows is None else rows[task.job.name], verify=False)))), key=priority)
         if self._independent_local_host('local'):
-            from .rpe_q3_timing import q3_grid_level, reorder_measured_q3, short_q3_order
+            from .rpe_q3_timing import (balance_q3_horizons, q3_grid_level, q3_horizon_lane,
+                                        reorder_measured_q3, short_q3_order)
             from .rpe_scaled_shots import RULE
 
             # Keep preparation and other queue lanes in their existing positions.
             # Resource and readiness checks can still skip the first candidate.
             positions = [index for index, task in enumerate(queue)
-                         if task.proposal.get('origin', {}).get('kind') == RULE]
+                         if task.proposal.get('origin', {}).get('kind') == RULE
+                         and q3_horizon_lane(task.proposal) is None]
+            balanced = [index for index, task in enumerate(queue)
+                        if q3_horizon_lane(task.proposal) is not None]
+            for index, task in zip(balanced, balance_q3_horizons(
+                    (queue[index] for index in balanced), lambda task: task.proposal), strict=True):
+                queue[index] = task
             ordered = sorted((queue[index] for index in positions),
                              key=lambda task: short_q3_order(task.proposal))
             for index, task in zip(positions, ordered):
@@ -2949,7 +2956,7 @@ class DistributedExecutor(ConcurrentExecutor):
         """Prioritize lower work, then allow the band exactly two grid steps ahead."""
         if not self._independent_local_host(host):
             return set(), set()
-        from .rpe_q3_timing import q3_grid_coordinate, q3_grid_coordinates
+        from .rpe_q3_timing import q3_grid_coordinate, q3_grid_coordinates, q3_horizon_lane
         from .rpe_scaled_shots import PROGRESSIVE_K_STRIDE
 
         waiting = {}
@@ -2962,24 +2969,32 @@ class DistributedExecutor(ConcurrentExecutor):
             if decision is not None and host not in decision['eligible_host_ids']:
                 continue
             if self._fits_host_walltime(host, row['request']):
-                waiting[task.job.name] = aliases
+                waiting[task.job.name] = q3_horizon_lane(task.proposal), aliases
         if not waiting:
             return set(), set()
         checking = getattr(self, 'live_readiness_grid_coordinates', {}).copy()
-        points = [point for aliases in waiting.values() for point in aliases]
-        points.extend(checking.values())
-        points.extend(point for proposal in owned_proposals
-                      if (point := q3_grid_coordinate(proposal)) is not None)
+        points = defaultdict(list)
+        for M, aliases in waiting.values():
+            points[M].extend(aliases)
+        for level, divisor, *horizon in checking.values():
+            points[horizon[0] if horizon else None].append((level, divisor))
+        for proposal in owned_proposals:
+            if (point := q3_grid_coordinate(proposal)) is not None:
+                points[q3_horizon_lane(proposal)].append(point)
         # Anchor to the lowest outstanding allocation, including owned work
         # and initial checks, so repeated polls do not advance the band.
-        front, divisor = min(points, key=lambda point: (point[0], -point[1]))
-        next_level = front + Fraction(PROGRESSIVE_K_STRIDE, divisor)
-        upper = {job for job, aliases in waiting.items()
-                 if all(level != front for level, _ in aliases)}
+        fronts = {M: min(lane, key=lambda point: (point[0], -point[1])) for M, lane in points.items()}
+        upper = {job for job, (M, aliases) in waiting.items()
+                 if all(level != fronts[M][0] for level, _ in aliases)}
         # Rounded aliases can give the same exact allocation at both k+1
         # and k+2. Keep its single job eligible at the next allowed band.
-        deferred = {job for job in upper
-                    if all(level != next_level for level, _ in waiting[job])}
+        deferred = set()
+        for job in upper:
+            M, aliases = waiting[job]
+            front, divisor = fronts[M]
+            next_level = front + Fraction(PROGRESSIVE_K_STRIDE, divisor)
+            if all(level != next_level for level, _ in aliases):
+                deferred.add(job)
         return upper, deferred
 
     @staticmethod
@@ -3764,9 +3779,10 @@ class DistributedExecutor(ConcurrentExecutor):
                     future = self.live_readiness_pool.submit(check)
                     self.live_readiness_inflight[key] = future
                     if self._independent_local_host('local'):
-                        from .rpe_q3_timing import q3_grid_coordinate
+                        from .rpe_q3_timing import q3_grid_coordinate, q3_horizon_lane
                         if (point := q3_grid_coordinate(request)) is not None:
-                            self.live_readiness_grid_coordinates[key] = point
+                            M = q3_horizon_lane(request)
+                            self.live_readiness_grid_coordinates[key] = (*point, M) if M is not None else point
                     if self.controller_parallel:
                         self.live_readiness_planning.add(key)
             if not blocking or future is None or eligible['eligible_host_ids']:

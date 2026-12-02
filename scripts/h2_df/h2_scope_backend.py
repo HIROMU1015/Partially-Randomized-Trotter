@@ -27,21 +27,24 @@ SOURCE_FILES = [RECORD, f"{ARCHIVED_SRC}/trottertracks/resource_applicability/h6
                     "h2_scope_backend", "h2_df_schedule", "h2_df_worker", "h2_df_circuits",
                     "h2_df_prices", "h2_df_axes")),
                 "scripts/h46_b3_fast_fingerprint.py", "scripts/h46_long_time_native.py",
-                "scripts/h46_new2_native.py", "scripts/h46_new2_core.py", "src/trotterlib/h46_m5_plan.py"]
+                "scripts/h46_new2_native.py", "scripts/h46_new2_core.py", "src/trotterlib/h46_m5_plan.py",
+                "src/trottertracks/rpe_hchain_scope.py"]
 PACKAGES = {"numpy": "1.26.4", "qiskit": "1.3.0"}
 
 
 def scope_cases(scope):
     if scope.get("system") != "H2":
         raise ValueError("The H2 adapter requires an H2 scope")
-    if type(scope.get("M")) is not int or scope["M"] < 1:
-        raise ValueError("The fixed Q3 evaluator needs at least two rounds (M >= 1)")
-    from trottertracks import rpe_scaled_shots
-    rpe_scaled_shots.settings(dict(scope["scaled_shots"], M=[scope["M"]]))
+    if type(scope.get("M")) is not int or scope["M"] < 0:
+        raise ValueError("H2 requires a nonnegative maximum round")
+    from trottertracks.rpe_hchain_scope import shot_policy
+    horizons = shot_policy(scope)["M"]
     cases = list(case_rows(scope, RANK))
     if "prefixes" in scope["methods"].get("FULL_PF", {}) and scope["methods"]["FULL_PF"]["prefixes"] != [RANK]:
         raise ValueError("H2 Full PF uses the complete rank-3 prefix")
-    return cases
+    if len(horizons) == 1:
+        return cases
+    return [dict(case, M=M) for case in cases for M in horizons]
 
 
 def load_inputs(assets, scope):

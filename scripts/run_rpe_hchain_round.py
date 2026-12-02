@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from rpe_hchain_q3 import prepared_case
+from rpe_hchain_q3 import h2_terminal_shot_minimum, prepared_case
 import rpe_hchain_legacy as legacy_io
 from run_rpe_hchain_preparation import planned_inputs, preparation_request, publish_preparation, recover_failed_batch
 from trottertracks import rpe_hchain_scope as scope
@@ -29,6 +29,11 @@ def selected_plan(settings, problem, methods):
     if (plan["binding"] != problem["problem"]["binding"] or plan["target"] != problem["target"]["energy_ha"]
             or plan["scope"]["M"] != problem["rpe"]["M"]):
         raise ValueError("H-chain plan differs from the applied problem")
+    frozen_shots = plan["scope"].get("scaled_shots", {})
+    applied_shots = problem.get("search", {}).get("scaled_shots", {})
+    if (frozen_shots.get("h2_mk_expansion") or applied_shots.get("h2_mk_expansion")) and (
+            scope.shot_policy(plan["scope"]) != scaled.settings(applied_shots)):
+        raise ValueError("H2 M/k settings differ from the fixed PLAN")
     cases = [case for case in plan["cases"] if case["method"] in methods]
     if "case_ids" in settings:
         ids = settings["case_ids"]
@@ -42,7 +47,7 @@ def selected_plan(settings, problem, methods):
 def candidate(plan, case):
     method, cid = case["method"], case["id"]
     system = plan["scope"]["system"]
-    horizon = plan["scope"]["M"]
+    horizon = case.get("M", plan["scope"]["M"])
     pr = method == "PR_DF"
     key = dict(n_atoms=int(system[1:]), formula=case["formula"],
                width_over_h=str(optimizer.frac(case["width_over_h"])))
@@ -51,6 +56,13 @@ def candidate(plan, case):
                family="PR" if pr else "PF", key=key, caps=scaled.base_shots(horizon),
                labels=[], saved_points=[], M=horizon, ready=False, prices=None, signal_source=None,
                needs=["SIGNAL_OR_PRICE_EVIDENCE"], price_status="INCOMPLETE_HCHAIN_PREPARATION")
+    if system == "H2":
+        if "M" in case:
+            row["native_horizon"] = True
+        if horizon == 0:
+            row.update(unsupported_horizon=True, execution_needs=["SINGLE_ROUND_Q3_NOT_QUALIFIED"])
+        elif horizon > scope.H2_MAX_Q3_HORIZON:
+            row.update(unsupported_horizon=True, execution_needs=[scope.H2_Q3_HORIZON_HOLD])
     if pr:
         key.update(kappa=str(optimizer.frac(case["kappa"])), K=case["K"])
         row["kappa_value"] = key["kappa"]
@@ -60,6 +72,8 @@ def candidate(plan, case):
 def preflight_context(problem, spec, *, run=None):
     scope.provider_root(spec["hchain"])
     plan, cases = selected_plan(spec["hchain"], problem, spec["methods"])
+    legacy_io.method_cost_incumbents(Path(__file__).resolve().parents[1], spec["hchain"],
+                                     plan, problem, spec["methods"])
     rows = {case["id"]: candidate(plan, case) for case in cases}
     expected, routes = {}, {method: [] for method in spec["methods"]}
     distributed = spec["executor"]["distributed"]
@@ -424,14 +438,17 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         try:
             models=shared_models if shared_models is not None else models_for(provider.select_cases(ready,[case]))
             axes, entry, route = prepared_case(provider, run, plan, case, models, interpreter=sys.executable)
+            if plan["scope"].get("scaled_shots", {}).get("h2_mk_expansion"):
+                rows[cid]["terminal_shot_minimum"] = h2_terminal_shot_minimum(route, rows[cid], plan["compiler"], axes)
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
             rows[cid]["preparation_hold"] = str(error)
             continue
         rows[cid].update(ready=True, needs=[], prices=[optimizer.frac(axis["unit_price_RZ"]) for axis in axes],
                          signal_source=entry["signal_packet"], price_axes=axes,
                          price_status="SOURCE_BOUND_HCHAIN_PRICES")
-        expected[cid] = dict(M=rows[cid]["M"], signal_source=entry["signal_packet"])
-        routes[method].append(route)
+        if not rows[cid].get("unsupported_horizon"):
+            expected[cid] = dict(M=rows[cid]["M"], signal_source=entry["signal_packet"])
+            routes[method].append(route)
         changed.add(method)
     return changed
 
@@ -732,6 +749,9 @@ class HChainReadySource:
             bindings = dict(view.expected)
             for row in rows:
                 cid = row['configuration_id']
+                if row.get('unsupported_horizon'):
+                    added.append(row)
+                    continue
                 route = trial.route(cid)
                 if route is None or trial.refresh_execution_hold(cid):
                     # Not delivered. A later publication may resolve the
@@ -754,6 +774,7 @@ class HChainReadySource:
 def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None, pbs_held_methods=()):
     settings = spec["hchain"]
     plan, cases = selected_plan(settings, problem, spec["methods"])
+    cost_incumbents = legacy_io.method_cost_incumbents(root, settings, plan, problem, spec["methods"])
     rows = {case["id"]: candidate(plan, case) for case in cases}
     from trottertracks.rpe_pbs_offline import fixed_case_selection
     selection = settings.get('partition_case_selection')
@@ -766,6 +787,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         write(run / "HCHAIN_PLAN.json", dict(owner=plan["owner"], scientific_calls=0,
             candidates=dict(Counter(row["method"] for row in rows.values()))))
         return
+    if (plan["scope"].get("scaled_shots", {}).get("h2_mk_expansion")
+            and set(spec["methods"]) - cost_incumbents.keys()):
+        raise ValueError("The H2 M/k search requires a comparable adopted cost incumbent for each selected method")
     if spec.get("science_approved") is not True:
         raise ValueError("Use the ordinary Start or Resume for an executing H-chain round")
     if partition is None:
@@ -1170,6 +1194,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                            tau=optimizer.tau(problem),
                                            expected=dict(expected), saved=optimizer.SavedBackend([], prices),
                                            catalog={"candidates": []}, generate=None, generation={})
+                            if cost_incumbents:
+                                context['method_cost_incumbents'] = cost_incumbents
                             options = {}
                             if streaming:
                                 live_source = HChainReadySource(executor, rows)

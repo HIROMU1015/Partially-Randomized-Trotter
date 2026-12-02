@@ -19,8 +19,8 @@ def settings(value=None):
     if isinstance(supplied,dict) and 'adaptive_boundaries' in supplied:
         from .rpe_scaled_shots_h4 import settings as historical_settings
         return historical_settings(supplied)
-    if not isinstance(supplied, dict) or set(supplied) - (set(DEFAULT) | {'adaptive_bounds'}):
-        raise ValueError('Expected M, grid, compare_paper and/or adaptive_bounds')
+    if not isinstance(supplied, dict) or set(supplied) - (set(DEFAULT) | {'adaptive_bounds', 'h2_mk_expansion'}):
+        raise ValueError('Invalid scaled-shot settings')
     result = dict(DEFAULT, **supplied)
     horizon, grid = result['M'], result['grid']
     if (not isinstance(horizon, list) or not horizon
@@ -37,6 +37,12 @@ def settings(value=None):
         if type(supplied['adaptive_bounds']) is not bool:
             raise ValueError('adaptive_bounds must be a boolean')
         policy['adaptive_bounds'] = supplied['adaptive_bounds']
+    if 'h2_mk_expansion' in supplied:
+        if type(supplied['h2_mk_expansion']) is not bool:
+            raise ValueError('h2_mk_expansion must be a boolean')
+        if supplied['h2_mk_expansion'] and (policy['compare_paper'] or policy.get('adaptive_bounds')):
+            raise ValueError('H2 M/k expansion uses its own complete cost-bounded allocation window')
+        policy['h2_mk_expansion'] = supplied['h2_mk_expansion']
     return policy
 
 
@@ -303,20 +309,25 @@ METHOD_COST_LIMIT = 'METHOD_INCUMBENT_COST_LIMIT'
 
 
 class MethodCostCutoff:
-    """Only compare fixed, comparable price objectives in one method/horizon.
+    """Compare fixed price objectives within a horizon or a qualified H2 scope.
 
-    Exploratory model prices may change after validation. Adaptive PR families
-    need their own minima to choose further kappa values, so neither uses this
-    cross-configuration cutoff. A lower boundary that can unlock a cheaper
-    extension must still be evaluated.
+    Exploratory prices cannot use a cutoff. Adaptive PR ordinarily needs
+    each local minimum. The H2 opt-in passes a lower bound for cost-limited
+    points to the adaptive selector, which retains every possible next probe.
     """
-    def __init__(self, name, search, adaptive):
+    def __init__(self, name, search, adaptive, external_incumbent=None):
         schedule = (search.get('schedule_wide_by_method') or {}).get(name, {})
         adaptive_kappa = (search.get('adaptive_kappa') is True or schedule.get('adaptive_kappa') is True
                           or schedule.get('adaptive_absolute_kappa') is True)
-        self.enabled = (search.get('prune_method_cost_dominated') is True
-                        and search.get('exploratory_cost') is not True
-                        and not ((adaptive or adaptive_kappa) and name.startswith('PR_')))
+        fixed_prices = search.get('exploratory_cost') is not True
+        self.native_enabled = (search.get('prune_method_cost_dominated') is True and fixed_prices
+                               and not ((adaptive or adaptive_kappa) and name.startswith('PR_')))
+        self.retain_adaptive_frontier = (fixed_prices
+            and (external_incumbent or {}).get('retain_adaptive_frontier') is True)
+        self.external_incumbent = external_incumbent if fixed_prices and (
+            not adaptive_kappa or self.retain_adaptive_frontier) else None
+        self.enabled = self.native_enabled or self.external_incumbent is not None
+        self.shared_key = (name, None, None, 'SOURCE_BOUND_HCHAIN_PRICES')
         self.adaptive = adaptive
         self.limits = {}
         self.dirty = True
@@ -324,21 +335,29 @@ class MethodCostCutoff:
     def invalidate(self):
         self.dirty = True
 
-    @staticmethod
-    def key(group):
+    def key(self, group):
         c = group['candidate']
         prices = c.get('prices')
         if (prices is None or len(prices) != 2 * (c['M'] + 1)
                 or not all(type(p) in (int, Fraction) and p >= 0 for p in prices)):
             return None
         policy = (c.get('price_quote') or {}).get('policy')
-        return c['method'], c['M'], policy, c.get('price_status')
+        status = c.get('price_status')
+        if self.external_incumbent is not None and (c['method'], None, policy, status) == self.shared_key:
+            return self.shared_key
+        if self.native_enabled:
+            return c['method'], c['M'], policy, status
+
+    def shared_limit(self, group):
+        if self.external_incumbent is not None and self.key(group) == self.shared_key:
+            return self.limits.get(self.shared_key)
 
     def refresh(self, groups, *, force=False):
         if not self.enabled or not (self.dirty or force):
             return
         self.dirty = False
-        limits = {}
+        limits = ({self.shared_key: self.external_incumbent['cost']}
+                  if self.external_incumbent is not None else {})
         from .rpe_method_optimizer import PASS
         for group in groups.values():
             key = self.key(group)
@@ -363,16 +382,21 @@ class MethodCostCutoff:
                     if self.dominates(group, row):
                         row['method_cost_cutoff'] = limits[key]
                     else:
-                        row.update(status='PENDING', reason=None)
+                        status = 'INPUT_WAITING' if group['candidate'].get('unsupported_horizon') else 'PENDING'
+                        row.update(status=status, reason=None)
                         row.pop('method_cost_cutoff', None)
 
     def dominates(self, group, row):
-        if not self.enabled or row['smallest_grid_k'] is None or row['cost'] is None:
+        if not self.enabled or row['cost'] is None:
             return False
-        limit = self.limits.get(self.key(group))
+        if row['smallest_grid_k'] is None and not (self.retain_adaptive_frontier
+                and {a['kind'] for a in row.get('aliases', ())} == {'UNIT_REFERENCE'}):
+            return False
+        key = self.key(group)
+        limit = self.limits.get(key)
         if limit is None or row['cost'] < limit:
             return False
-        if self.adaptive and sum(group['candidate']['prices']) < limit:
+        if self.adaptive and key != self.shared_key and sum(group['candidate']['prices']) < limit:
             # A PASS at the lower edge can open cheaper, as yet unregistered k.
             # Do not discard this decision point even if it cannot itself win.
             first = min(r['smallest_grid_k'] for r in group['rows']
@@ -393,18 +417,18 @@ class MethodCostCutoff:
         return row['status'] == 'COST_PRUNED' and row.get('reason') == METHOD_COST_LIMIT
 
     def incomplete_configuration(self, group):
-        return any(self.is_pruned(r) for r in group['rows'])
+        return any(r['smallest_grid_k'] is not None and self.is_pruned(r) for r in group['rows'])
 
 
 def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spent=0, free=None,
         science_approved=True, refresh_ready=None, submit_standby=None, held=(), flagged_stop=None,
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
         refresh_completions=None, answer_now=None, await_dispatch=None,
-        on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None):
+        on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
-    from .rpe_q3_timing import progressive_q3_order, short_q3_order
+    from .rpe_q3_timing import balance_q3_horizons, progressive_q3_order, short_q3_order
     from .rpe_schedule_search import coarse_priority
 
     if threshold != Fraction(EPSILON)**2:
@@ -419,10 +443,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             method_scope=method_scope,refresh_completions=refresh_completions,answer_now=answer_now,
             await_dispatch=await_dispatch,on_feasible=on_feasible,price_work_pending=price_work_pending,
             retire_allocations=retire_allocations, reconcile=reconcile)
+    mk_expansion = policy.get('h2_mk_expansion') is True
     adaptive = policy.get('adaptive_bounds') is True
-    cutoff = MethodCostCutoff(name, search, adaptive)
+    cutoff = MethodCostCutoff(name, search, adaptive, external_incumbent)
     exploratory = search.get('exploratory_cost') is True
-    progressive = search.get('progressive_scaled_q3') is True
+    balance_horizons = search.get('balance_horizon_q3') is True
+    progressive = balance_horizons or search.get('progressive_scaled_q3') is True
     feasibility_first = search.get('feasibility_first', False) is True and exploratory
     groups = {}
     registered = {}
@@ -493,6 +519,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                    aliases=aliases, smallest_grid_k=min(grid) if grid else None,
                    cost=O.cost(vector, prices) if known_prices else None,
                    status='PENDING' if ready else 'INPUT_WAITING')
+        if balance_horizons:
+            row['origin']['balance_horizon_q3'] = True
         saved = known.get((cid, vector))
         if saved is not None and (known_prices or exploratory):
             absorb(c, row, saved)
@@ -533,16 +561,31 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         priority = coarse_priority(search.get('coarse_axes', {}), name, coordinates)
         group = dict(candidate=c, rows=[], scope_priority=priority)
         groups[c['method'], cid or c['name'], M] = group
-        if c.get('unsupported_horizon'):
+        if c.get('unsupported_horizon') and not mk_expansion:
             return
-        kappa = c.get('kappa_value')
-        if policy['compare_paper'] and name.startswith('PR_') and kappa is None:
-            group['paper_comparison_pending'] = 'ABSOLUTE_KAPPA_MISSING'
-        try:
-            menu = allocation_menu(M, policy, kappa=kappa)
-        except (DecimalException, OverflowError, ValueError) as error:
-            group['paper_comparison_pending'] = type(error).__name__
-            menu = allocation_menu(M, policy)
+        if mk_expansion:
+            from .rpe_mk_pruning import cost_bounded_allocations
+            minimum = c.get('terminal_shot_minimum')
+            if cutoff.key(group) != cutoff.shared_key or minimum is None:
+                group['adaptive_wait'] = ('M_K_INPUTS_UNAVAILABLE' if not c.get('ready')
+                                          else 'M_K_BOUNDS_UNAVAILABLE')
+                return
+            divisor = policy['grid']['divisor']
+            ceiling = cutoff.external_incumbent['cost']
+            menu = {}
+            for k, counts in cost_bounded_allocations(M, divisor, c['prices'], ceiling, minimum):
+                menu[O.interleave(counts, counts)] = [
+                    dict(kind='GRID', k=k, divisor=divisor, value=f'2^({Fraction(k, divisor)})')]
+            group['terminal_shot_minimum'] = minimum
+        else:
+            kappa = c.get('kappa_value')
+            if policy['compare_paper'] and name.startswith('PR_') and kappa is None:
+                group['paper_comparison_pending'] = 'ABSOLUTE_KAPPA_MISSING'
+            try:
+                menu = allocation_menu(M, policy, kappa=kappa)
+            except (DecimalException, OverflowError, ValueError) as error:
+                group['paper_comparison_pending'] = type(error).__name__
+                menu = allocation_menu(M, policy)
         for vector, aliases in menu.items():
             register_allocation(group, vector, aliases)
         # A past interrupted allocation may predate the current k grid.
@@ -573,6 +616,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             return (*short_q3_order(row), *order)
         return order
 
+    def reservation_priority(row):
+        return (row['configuration_id'], row['vector']) in yielded, free is None or not free(row)
+
     def expand_grid(group):
         """Extend an evaluated endpoint by one distinct integer allocation.
 
@@ -583,6 +629,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         c = group['candidate']
         rows = group['rows']
         group.pop('adaptive_wait', None)
+        if cutoff.retain_adaptive_frontier:
+            group.pop('adaptive_stop', None)
         prices = c.get('prices')
         if (not c.get('ready') or c.get('execution_needs') or prices is None
                 or len(prices) != 2 * (c['M'] + 1) or any(p < 0 for p in prices) or not any(prices)):
@@ -593,9 +641,18 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if not points or any(r['status'] in ('PENDING', 'INPUT_WAITING', 'IN_PROGRESS') for r in points):
                 return None
             best = best_for(group, True)
-            incumbent = min((r['cost'] for g in groups.values() if g is not group
-                             if (r := best_for(g, True)) is not None), default=None)
-            if best is not None and best is points[0] and max(best['vector']) > 1:
+            # Keep each native horizon's result available to its κ search.
+            shared_limit = cutoff.shared_limit(group)
+            incumbent = shared_limit
+            if incumbent is None and not cutoff.retain_adaptive_frontier:
+                incumbent = min((r['cost'] for g in groups.values() if g is not group
+                                 and (not balance_horizons or g['candidate']['M'] == c['M'])
+                                 if (r := best_for(g, True)) is not None), default=None)
+            open_cheaper_tail = (shared_limit is not None
+                                 and sum(prices) < shared_limit <= points[0]['cost'])
+            # A registered grid entirely above the limit can still have a
+            # cheaper lower extension. Reach it without evaluating the edge.
+            if open_cheaper_tail or (best is not None and best is points[0] and max(best['vector']) > 1):
                 direction, edge = -1, points[0]
             elif best is None and all(r['status'] == O.FAIL for r in points):
                 direction, edge = 1, points[-1]
@@ -608,9 +665,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 n = [dyadic_count(b, k, divisor) for b in base_shots(c['M'])]
                 vector = O.interleave(n, n)
                 if vector != tuple(edge['vector']):
-                    break
+                    cost = O.cost(vector, prices)
+                    if not open_cheaper_tail or cost < shared_limit:
+                        break
                 k += direction
-            cost = O.cost(vector, prices)
             proposal = dict(configuration_id=c['configuration_id'], vector=vector,
                             N_X=n, N_Y=n, M=c['M'], cost=cost,
                             origin=dict(kind=RULE, M=c['M']))
@@ -624,7 +682,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     if cost >= incumbent:
                         group['adaptive_stop'] = dict(reason='METHOD_INCUMBENT_COST', next_k=k, cost=cost)
                         return None
-                elif cost >= best['cost']:
+                elif best is not None and cost >= best['cost']:
                     return None
                 elif incumbent is not None and O.cost((1,) * len(vector), prices) >= incumbent:
                     group['adaptive_stop'] = dict(reason='METHOD_INCUMBENT_SHOT_FLOOR', next_k=k, cost=cost)
@@ -639,11 +697,18 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             else:
                 row = register_allocation(group, vector, [alias])
             if row['status'] == 'PENDING':
+                if cutoff.retain_adaptive_frontier and cutoff.prune(group, row):
+                    return None
                 return row
             # A known extension may already be complete. Only a new endpoint
             # that still satisfies the same rule can extend again.
 
     def pending_allocations(group, limit=1):
+        if mk_expansion and group['candidate'].get('unsupported_horizon'):
+            for row in group['rows']:
+                if row['status'] == 'INPUT_WAITING':
+                    cutoff.prune(group, row)
+            return []
         best = best_for(group, True)
         feasible_k = min((r['smallest_grid_k'] for r in group['rows']
                           if r['status'] == O.PASS and r['smallest_grid_k'] is not None), default=None) if exploratory else None
@@ -654,7 +719,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 continue
             k = row['smallest_grid_k']
             if k is None:
-                reference.append(row)
+                if policy['compare_paper'] or not cutoff.prune(group, row):
+                    reference.append(row)
             elif exploratory and feasible_k is not None and k > feasible_k:
                 # A higher common multiplier cannot lower any integer shot count.
                 row.update(status='COST_PRUNED', reason='OWN_GRID_PASS_DOMINATES_INTEGER_COUNTS')
@@ -819,9 +885,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if not can_continue:
                 requested_stop = 'WORK_SLICE_YIELDED'
                 break
-        proposals.sort(key=lambda r: ((r['configuration_id'], r['vector']) in yielded,
-                                      free is None or not free(r),
-                                      *scaled_reservation_order(r, dispatch_order(r), progressive=progressive)))
+        if balance_horizons:
+            from itertools import groupby
+            from operator import itemgetter
+            ranked = sorted(((reservation_priority(row), row) for row in proposals), key=itemgetter(0))
+            proposals = [row for _, batch in groupby(ranked, key=itemgetter(0))
+                         for row in balance_q3_horizons((row for _, row in batch), lambda row: row)]
+        else:
+            proposals.sort(key=lambda r: (*reservation_priority(r),
+                                          *scaled_reservation_order(r, dispatch_order(r), progressive=progressive)))
         # A yielded job still owns its allocation and counts against the queue
         # budget. At the cap, keep collecting existing jobs ahead of new work.
         capped = budget is not None and spent + used >= budget
@@ -846,7 +918,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 for layer in zip_longest(*(rows[1:] for rows in series)):
                     standby.extend(sorted((r for r in layer if r is not None),
                                           key=dispatch_order))
-            if progressive:
+            if balance_horizons:
+                standby = list(balance_q3_horizons(standby, lambda row: row))
+            elif progressive:
                 standby.sort(key=dispatch_order)
             submit_standby(choice, standby)
         answer = answer_now(choice) if answer_now is not None else (
@@ -885,7 +959,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         for group in groups.values():
             c = group['candidate']
             pending_allocations(group)
-            if adaptive and group.get('adaptive_wait'):
+            if (adaptive or mk_expansion) and group.get('adaptive_wait'):
                 unresolved_rows = True
             best = best_for(group, True)
             compare = best_for(group, False)
@@ -915,9 +989,14 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     verdict = 'PROVISIONAL_GRID_MINIMUM' if not blockers else 'PROVISIONAL_EVALUATED_MINIMUM'
                 elif feasible is not None:
                     verdict = 'MSE_PASS_COST_UNAVAILABLE'
-            if cutoff.incomplete_configuration(group):
+            omitted = cutoff.incomplete_configuration(group)
+            case_cost_limit = cutoff.shared_limit(group) if cutoff.retain_adaptive_frontier else None
+            limited_kappa = case_cost_limit is not None and (omitted
+                or (group.get('adaptive_stop') or {}).get('reason') in (
+                    'METHOD_INCUMBENT_COST', 'METHOD_INCUMBENT_SHOT_FLOOR'))
+            if omitted or limited_kappa:
                 verdict = 'METHOD_COST_DOMINATED_CONFIGURATION_UNRESOLVED'
-            if c.get('unsupported_horizon'):
+            if c.get('unsupported_horizon') and (not mk_expansion or blockers or group.get('adaptive_wait')):
                 verdict = 'OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN'
             key = dict(c.get('key', {}), M=c['M'])
             spec = (c.get('generated_configuration') or {}).get('spec', {})
@@ -936,11 +1015,16 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                        comparison_delta_RZ=None if best is None or compare is None else compare['cost']-best['cost'],
                        paper_comparison_pending=group.get('paper_comparison_pending'),
                        allocations=group['rows'], promising=len(blockers), required_rounds=c.get('required_rounds'))
+            if limited_kappa:
+                row['adaptive_cost_lower_bound'] = case_cost_limit
             if exploratory:
                 row.update(mse_feasible=feasible, cost_status='PROVISIONAL' if c.get('prices') else 'UNAVAILABLE',
                            price_source=c.get('price_source'))
             if adaptive:
                 row['adaptive_shots'] = dict(wait=group.get('adaptive_wait'), stop=group.get('adaptive_stop'))
+            if mk_expansion:
+                row['mk_bounds'] = dict(terminal_shots=group.get('terminal_shot_minimum'),
+                                        wait=group.get('adaptive_wait'))
             if 'horizon_preparation' in c:
                 row['horizon_preparation'] = c['horizon_preparation']
             rows.append(row)
@@ -974,8 +1058,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                               (r['status'] in unresolved or exploratory and r['status'] == O.PASS and r['cost'] is None)
                               and (r['cost'] is None or r['cost'] < limit)
                               for g in groups for r in g['allocations'])
+            can_improve = can_improve or any(g['adaptive_cost_lower_bound'] < limit for g in groups
+                                             if 'adaptive_cost_lower_bound' in g)
             if exploratory:
                 return 'PROVISIONAL_EVALUATED_MINIMUM' if can_improve else 'PROVISIONAL_GRID_MINIMUM'
+            if balance_horizons and any(g['minimum_status'] == 'OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN' for g in groups):
+                return 'EVALUATED_MINIMUM'
             return 'EVALUATED_MINIMUM' if can_improve else 'MINIMUM_WITHIN_REGISTERED_CANDIDATES'
         coverage = scope_coverage(method_scope, policy['M'], rows)
         has_pending = any(r['status'] == 'PENDING' for g in rows for r in g['allocations'])
@@ -1028,8 +1116,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             shortlist = dict(cost_stage='EXPLORATORY_SHORTLIST', estimated_order=estimated_order,
                 unpriced_feasible=[dict(configuration_id=r['configuration_id'], M=r['M'])
                                    for r in rows if r.get('mse_feasible') and r['best'] is None])
-        return dict(rule=RULE, incumbent_scope=('METHOD_AND_HORIZON' if cutoff.enabled else
-                                                'CONFIGURATION_AND_HORIZON'), incumbent=winning,
+        incumbent_scope = 'METHOD_AND_HORIZON' if cutoff.enabled else 'CONFIGURATION_AND_HORIZON'
+        if cutoff.external_incumbent is not None:
+            incumbent_scope = 'METHOD_ACROSS_HORIZONS'
+            shortlist['method_cost_incumbent'] = cutoff.external_incumbent
+        return dict(rule=RULE, incumbent_scope=incumbent_scope, incumbent=winning,
                     input_requests=input_requests,
                     trace=trace, held=holds, dispatch_wait=list(deferred.values()), pending_request=pending if pending is None or pending['status'] == 'PENDING' else None, new_calls=used, stop_reason=stop,
                     by_configuration=rows, scaled_shots=dict(policy=policy, scope_coverage=coverage,
@@ -1066,6 +1157,10 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
     for original in candidates:
         original_id = original['configuration_id']
         original_M = original.get('M', problem['rpe']['M'])
+        if original.get('native_horizon'):
+            if original_M in policy['M']:
+                result.append(original)
+            continue
         c = dict(original, M=original_M)
         known = by_id.get(original_id) or {}
         c['key'] = dict(c['key'])

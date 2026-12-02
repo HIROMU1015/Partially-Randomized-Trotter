@@ -9,6 +9,24 @@ from . import rpe_scaled_shots as scaled
 
 
 STAGES = ("signal", "compile", "audit")
+H2_MAX_Q3_HORIZON = 12
+H2_Q3_HORIZON_HOLD = "OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN"
+
+
+def shot_policy(frozen):
+    config = frozen["scaled_shots"]
+    if frozen["system"] == "H2":
+        horizons = config.get("M", [frozen["M"]])
+    else:
+        horizons = [frozen["M"]]
+    policy = scaled.settings(dict(config, M=horizons))
+    expanding = policy.get("h2_mk_expansion") is True
+    if expanding and frozen["system"] != "H2":
+        raise ValueError("The M/k expansion is qualified for the fixed H2 plan")
+    if frozen["system"] == "H2" and (
+            policy["M"][0] < (0 if expanding else 1) or policy["M"][-1] != frozen["M"]):
+        raise ValueError("H2 shot horizons must end at the fixed plan's M and use its supported lower endpoint")
+    return policy
 
 
 def fixed_plan(settings):
@@ -297,16 +315,24 @@ def resolve(config, requested):
         max_steps = stop.get("max_steps_per_method", spec.get("max_steps_per_method", 100000))
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("A positive optimization step limit is required")
-        policy = scaled.settings(dict(frozen["scaled_shots"], M=[frozen["M"]]))
+        policy = shot_policy(frozen)
+        native_horizons = system == "H2" and len(policy["M"]) > 1
+        if native_horizons and (
+                {case.get("M") for case in plan["cases"]} != set(policy["M"])
+                or any(len(case["rounds"]) != case["M"] + 1 for case in plan["cases"])):
+            raise ValueError("The fixed H2 PLAN must bind a schedule for each requested M")
         if "adaptive_shots" in scope:
             if type(scope["adaptive_shots"]) is not bool:
                 raise ValueError("adaptive_shots must be a boolean")
             policy["adaptive_bounds"] = scope["adaptive_shots"]
+            policy = scaled.settings(policy)
         problem = dict(problem=dict(system=system, binding=plan["binding"]), rpe=dict(M=frozen["M"]),
                        target=dict(energy_ha=plan["target"]), accuracy=dict(epsilon_E_decimal=scaled.EPSILON),
                        methods={m: dict(frozen["methods"][m], family="PR" if m == "PR_DF" else "PF") for m in methods},
                        execution_routes={}, search=dict(rule=scaled.RULE, scaled_shots=policy,
                            work_conserving_search=True, max_steps_per_method=max_steps))
+        if native_horizons:
+            problem["search"]["balance_horizon_q3"] = True
         spec.update(hchain=settings, methods=methods, max_new_q3_per_method=budgets,
                     max_steps_per_method=max_steps, science_approved=requested["action"] in ("start", "prepare"))
         settings.setdefault("batch_sizes", {})

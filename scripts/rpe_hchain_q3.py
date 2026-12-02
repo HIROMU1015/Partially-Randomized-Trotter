@@ -167,7 +167,20 @@ def prepared_case(provider, directory, plan, case, models, *, interpreter, view=
     return axes, entry, route
 
 
-def request_inputs(request):
+def h2_terminal_shot_minimum(route, candidate, compiler, axes):
+    """Use only the terminal mean of the same checked, symmetric Q3 packet."""
+    from trottertracks.rpe_mk_pruning import minimum_terminal_shots, terminal_noise_factor
+
+    cid, M = candidate["configuration_id"], candidate["M"]
+    shot_cost = sum(exact_price(axis["unit_price_RZ"]) for axis in axes)
+    request = dict(route=route, configuration_id=cid, method=candidate["method"], cost=shot_cost,
+                   expected=dict(configuration_id=cid, M=M), N_X=[1] * (M + 1), N_Y=[1] * (M + 1))
+    _, rows, _, h, _, _, _ = request_inputs(request, expected_compiler=compiler)
+    raw = rows[-1]["signal"]["raw"]
+    return minimum_terminal_shots(M, h, EPSILON, noise_factor=terminal_noise_factor(raw["real"], raw["imag"]))
+
+
+def request_inputs(request, *, expected_compiler=None):
     route = request["route"]
     if route["kind"] != KIND or route["view_commit"] != RISK_COMMIT:
         raise ValueError("Wrong scoped Q3 route or risk source")
@@ -220,6 +233,8 @@ def request_inputs(request):
     if len(shots) != M + 1 or shots != request["N_Y"] or any(type(n) is not int or n <= 0 for n in shots):
         raise ValueError("The scoped evaluator requires a positive symmetric allocation")
     signal_sha = bundle["signal_packet"]["sha256"]
+    if expected_compiler is not None and signals["compiler"] != expected_compiler:
+        raise ValueError("Registered prices use a different compiler")
     price = check_registered_prices(registry, signal_sha, signals["compiler"], name, M)
     if price["configuration_id"] != cid or price["configuration_sha256"] != bundle["configuration"]["sha256"]:
         raise ValueError("Registered prices belong to a different configuration")

@@ -81,7 +81,7 @@ def case_rows(scope, rank):
 def rounds(scope, case, lambda_R=None):
     h = Fraction(float(exact(scope["h"])))
     width = h * exact(case["width_over_h"])
-    for m in range(scope["M"] + 1):
+    for m in range(case.get("M", scope["M"]) + 1):
         T = h * (1 << m)
         q = math.ceil(T / width)
         r = None
