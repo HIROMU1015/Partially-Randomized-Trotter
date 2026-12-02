@@ -203,9 +203,15 @@ def retain(path, data):
         write(path, data)
 
 
+def registration_root(run, plan):
+    """Keep earlier registrations readable when the frozen scope changes price policy."""
+    return run / 'h2-price-stop' if plan.get('h2_price_continuation') is True else run
+
+
 def candidate_inputs(run, plan, case, models):
     cid, method = case["id"], case["method"]
-    folder = run / "cases" / cid
+    registered = registration_root(run, plan)
+    folder = registered / 'cases' / cid
     folder.mkdir(parents=True, exist_ok=True)
     scope = plan["scope"]
     h = float(exact(scope["h"]))
@@ -234,7 +240,7 @@ def candidate_inputs(run, plan, case, models):
                     raise ValueError(f"H2 price model step differs from the physical step at {m}/{axis}")
                 price = linear.predict(estimate, features(cell))
                 kind = "CONDITIONAL_COMPILED_PRICE_MODEL"
-                proof = run / "price_models" / f"{digest(str((key, axis)))}.json"
+                proof = registered / 'price_models' / f"{digest(str((key, axis)))}.json"
                 evidence = dict(path=str(proof), sha256=sha(proof), direct_observation=False,
                                 calibration_step=step,
                                 target_step=cell["actual_step"])

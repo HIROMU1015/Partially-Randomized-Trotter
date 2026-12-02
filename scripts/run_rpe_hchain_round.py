@@ -44,6 +44,17 @@ def selected_plan(settings, problem, methods):
     return plan, cases
 
 
+def check_h2_price_continuation(settings, plan):
+    original = settings.get('h2_frozen_plan_provider')
+    if original is None:
+        return False
+    if (settings.get('h2_price_stopping') is not True or plan['scope']['system'] != 'H2'
+            or original['provider_source']['files'] != plan['provider_files']):
+        raise ValueError('H2 price continuation must retain the original fixed PLAN provider')
+    scope.provider_root(original)
+    return True
+
+
 def candidate(plan, case):
     method, cid = case["method"], case["id"]
     system = plan["scope"]["system"]
@@ -447,8 +458,9 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         ready=provider.select_cases(plan,recovered)
     if not ready["cases"]:
         return changed
-    model_dir = run / "price_models"
-    model_dir.mkdir(exist_ok=True)
+    registered = provider.registration_root(run, plan) if plan.get('h2_price_continuation') is True else run
+    model_dir = registered / 'price_models'
+    model_dir.mkdir(parents=True, exist_ok=True)
     def models_for(subset):
         adaptive_price = subset.get('adaptive_price_calibration') is True
         if adaptive_price:
@@ -819,6 +831,8 @@ class HChainReadySource:
 def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None, pbs_held_methods=()):
     settings = spec["hchain"]
     plan, cases = selected_plan(settings, problem, spec["methods"])
+    if check_h2_price_continuation(settings, plan):
+        plan = dict(plan, h2_price_continuation=True)
     cost_incumbents = legacy_io.method_cost_incumbents(root, settings, plan, problem, spec["methods"])
     rows = {case["id"]: candidate(plan, case) for case in cases}
     from trottertracks.rpe_pbs_offline import fixed_case_selection

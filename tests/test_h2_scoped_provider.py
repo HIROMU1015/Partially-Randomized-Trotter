@@ -298,6 +298,10 @@ def test_h2_matched_r_stopping_through_preparation_and_q3(tmp_path, monkeypatch,
     monkeypatch.setattr(worker, 'startup', lambda *_: state)
     fixed = backend.fixed_plan(scope, state)
     plan = runner.h2_stopping_plan(fixed, [case], worker.stopping)
+    plan['h2_price_continuation'] = True
+    old_price = tmp_path / 'cases' / case['id'] / 'REGISTERED_PRICES.json'
+    old_price.parent.mkdir(parents=True)
+    old_price.write_bytes(b'original registration')
     design, = plan['designs']
     assert design['matched_R'] == 19
     assert {(c['q'], c['R_outer']) for c in design['anchors']} == {(1, 1), (2, 1), (1, 2), (4, 2), (4, 19)}
@@ -372,10 +376,15 @@ def test_h2_matched_r_stopping_through_preparation_and_q3(tmp_path, monkeypatch,
                            check_startup=True)['status'] == 'HCHAIN_STARTUP_IDENTITY_PASS'
     with pytest.raises(ValueError, match='path index'):
         list(preparation.leaves(packet, 'audit', [[targets[0][0], 32]]))
-    rows, routes = {case['id']: runner.candidate(fixed, case)}, {'PR_DF': []}
-    selected = runner.install_ready(entry, result, tmp_path, rows, routes, {},
+    rows, routes, expected_inputs = {case['id']: runner.candidate(fixed, case)}, {'PR_DF': []}, {}
+    selected = runner.install_ready(entry, result, tmp_path, rows, routes, expected_inputs,
                                     dict(methods=['PR_DF'], max_new_q3_per_method={'PR_DF': 'UNLIMITED'}), final=True)
     assert selected == (set() if verdict == 'HOLD' else {'PR_DF'})
+    assert old_price.read_bytes() == b'original registration'
+    if selected:
+        registered = tmp_path / 'h2-price-stop' / 'cases' / case['id']
+        assert expected_inputs[case['id']]['signal_source'] == str(registered / 'SIGNALS.json')
+        assert (registered / 'REGISTERED_PRICES.json').is_file()
 
     store = SimpleNamespace(
         metric_rows=lambda: [dict(method='PREPARATION:audit', job_id='held-receipt', state='ACCEPTED', adopted_epoch=None)],
