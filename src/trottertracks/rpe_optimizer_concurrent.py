@@ -6544,7 +6544,10 @@ class DistributedExecutor(ConcurrentExecutor):
             return dict(status='DISPATCH_PENDING', reason='Q3_PREFLIGHT_OR_RESULT_PENDING',
                         job_id=job.name, probe_revision=revision, calls=0)
         if task is False:
-            if job.name in self.eligibility_holds:
+            hold = self.eligibility_holds.get(job.name)
+            if hold and hold['reasons'] == ['Q3_NO_ACCEPTING_PROBE_HOST']:
+                return dict(status='DISPATCH_PENDING', reason='Q3_NO_ACCEPTING_PROBE_HOST', job_id=job.name, calls=0)
+            if hold is not None:
                 return self._held_answer(proposal)
             return dict(status='BUDGET_EXHAUSTED', calls=0)
         result = self.answer(proposal, allow_new=False)
@@ -6581,10 +6584,10 @@ class DistributedExecutor(ConcurrentExecutor):
             revision = getattr(self.state, 'probe_revision', 0)
             if any(revision != row['probe_revision'] for row in q3):
                 return True
-            technical = {row['job_id'] for row in pending if row['reason'] == 'Q3_TECHNICAL_RECOVERY_PENDING'}
-            if technical:
+            if any(row['reason'] in ('Q3_TECHNICAL_RECOVERY_PENDING', 'Q3_NO_ACCEPTING_PROBE_HOST')
+                   for row in pending):
                 self.state.cv.wait(.25)
-                return True  # recheck budget/STOP and the usual retry queue
+                return True  # recheck host admission, budget and STOP
             queue_wait = any(row['reason'] == 'Q3_QUEUE_WINDOW_FULL' for row in pending)
             if queue_wait or (q3 and self.live_readiness_inflight) or any(
                     task.job.name in jobs and task.status in ('QUEUED', 'RUNNING', 'DONE')
