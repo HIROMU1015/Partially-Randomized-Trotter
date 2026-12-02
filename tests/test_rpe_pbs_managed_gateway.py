@@ -132,6 +132,24 @@ def test_named_reservations_are_independent_of_runs_and_preserve_a_keeper_on_han
     assert len(scheduler.submissions)==2 and not scheduler.deletions
 
 
+@pytest.mark.parametrize('first_has_null', [False, True])
+def test_named_reservation_reuses_omitted_or_null_walltime(tmp_path, scheduler, first_has_null):
+    admin = tmp_path/P.RESERVED_NODES
+    without_walltime = dict(queue='workq', ncpus=96, mem='350gb')
+    null_walltime = dict(without_walltime, walltime=None)
+    initial, retry = (null_walltime, without_walltime) if first_has_null else (without_walltime, null_walltime)
+    first = dict(action='reserve_nodes', slots=['standby'], resources=initial)
+    reserved = G.handle(admin, first)
+
+    assert G.handle(admin, dict(first, resources=retry)) == reserved
+    assert len(scheduler.submissions) == 1
+    assert '#PBS -l walltime=' not in (scheduler.submissions[0]/'worker.pbs').read_text()
+    timed = dict(first, resources=dict(without_walltime, walltime='48:00:00'))
+    with pytest.raises(ValueError, match='different fixed resources'):
+        G.handle(admin, timed)
+    assert len(scheduler.submissions) == 1
+
+
 def test_named_reservation_never_falls_back_to_a_new_submission(tmp_path, scheduler):
     admin = tmp_path/P.RESERVED_NODES
     root = tmp_path/'run'

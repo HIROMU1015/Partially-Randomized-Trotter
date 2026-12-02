@@ -197,7 +197,9 @@ class SpoolTransport:
             saved = dict(request_id=request_id, endpoint=endpoint,payload=payload,clock=stamp())
             atomic(request,saved)
         response = self.responses / (request_id + '.json')
-        limit = min(self.deadline, time.monotonic() + self.timeout_seconds)
+        limit = time.monotonic() + self.timeout_seconds
+        if self.deadline is not None:
+            limit = min(self.deadline, limit)
         while True:
             if self.heartbeat:
                 self.heartbeat()

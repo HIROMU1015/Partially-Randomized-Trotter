@@ -206,7 +206,9 @@ class SpoolTransport:
             atomic(request, dict(request_id=request_id, endpoint=endpoint,
                                  payload=payload, clock=stamp()))
         response = self.responses / (request_id + '.json')
-        limit = min(self.deadline, time.monotonic() + self.timeout_seconds)
+        limit = time.monotonic() + self.timeout_seconds
+        if self.deadline is not None:
+            limit = min(self.deadline, limit)
         service = getattr(self, 'service_during_poll', None) if endpoint == '/v1/poll' else None
         while True:
             if self.heartbeat:

@@ -663,11 +663,16 @@ def reserved_node_snapshot(root, slots, *, resources=None):
     result = {}
     pools = {slot:reserved_node_pool(root, slot) for slot in slots}
     with managed_pool_locks(*pools.values()):
-        for slot, pool in pools.items():
-            current = read(pool/'CURRENT.json', {}).get('token')
-            if (resources is not None and current and
-                    read(pool/'allocations'/safe_id(current)/'SPEC.json')['resources'] != resources):
-                raise ValueError('Named PBS reservation has different fixed resources: '+slot)
+        if resources is not None:
+            requested = dict(resources, walltime=resources.get('walltime'))
+            for slot, pool in pools.items():
+                current = read(pool/'CURRENT.json', {}).get('token')
+                if not current:
+                    continue
+                fixed = read(pool/'allocations'/safe_id(current)/'SPEC.json')['resources']
+                # Existing reservations may store either JSON null or an omitted key.
+                if dict(fixed, walltime=fixed.get('walltime')) != requested:
+                    raise ValueError('Named PBS reservation has different fixed resources: '+slot)
         for slot, pool in pools.items():
             current = read(pool/'CURRENT.json', {}).get('token')
             if current is None:

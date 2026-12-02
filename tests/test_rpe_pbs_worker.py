@@ -259,6 +259,27 @@ class SpoolTests(unittest.TestCase):
             self.assertEqual(len(requests), 1)
             self.assertEqual(json.loads(requests[0].read_text())['endpoint'], '/v1/complete')
 
+    def test_poll_with_no_allocation_deadline_uses_rpc_timeout(self):
+        from trottertracks import _pipeline_pbs_q3_worker as transport
+        with patch.dict(sys.modules, {'trottertracks._collection_q3_worker': transport}):
+            from trottertracks import _pipeline_pbs_worker as pipeline
+
+        for module in (P, pipeline):
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as directory:
+                spool = module.SpoolTransport(directory, deadline=None,
+                                              timeout_seconds=.01, poll_seconds=.001)
+                payload = dict(slots=1)
+                with self.assertRaisesRegex(TimeoutError, 'PBS gateway response remains pending'):
+                    spool('/v1/poll', payload)
+
+                request, = spool.requests.glob('*.json')
+                saved = P.read(request)
+                P.atomic(spool.responses/request.name,
+                         dict(ok=True, request_id=saved['request_id'], result=dict(assignments=[])))
+                self.assertEqual(spool('/v1/poll', payload)['assignments'], [])
+                self.assertFalse(request.exists())
+                self.assertFalse((spool.responses/request.name).exists())
+
     def test_response_roundtrip_cleans_only_consumed_message(self):
         with tempfile.TemporaryDirectory() as directory:
             transport = P.SpoolTransport(directory, deadline=time.monotonic()+5,
