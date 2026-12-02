@@ -193,7 +193,7 @@ def preparation_priority(plan, run, size):
         required = {}
         for cell in case["rounds"]:
             cid = cell["id"]
-            direct, fitted = price_dependencies[group_key(cell)]
+            direct, fitted = price_dependencies[price_key(plan, cell)]
             if direct is not None and cid not in direct:
                 break
             if cid not in signals:

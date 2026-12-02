@@ -55,6 +55,13 @@ def check_h2_price_continuation(settings, plan):
     return True
 
 
+def frozen_preparation_priority_plan(plan, worker):
+    """Use the previous probe set to rank a retained preparation graph."""
+    from trottertracks.rpe_hchain_adaptive_price import designs
+
+    return dict(plan, h2_price_stopping=False, designs=designs(plan['cases'], worker))
+
+
 def candidate(plan, case):
     method, cid = case["method"], case["id"]
     system = plan["scope"]["system"]
@@ -1090,13 +1097,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         graph = (load_preparation_graph(graph_path) if graph_path.exists()
                  else task_graph(executor, preparation_plan, run, worker, settings, budgets)
                  if preparation_plan["cases"] else dict(tasks=[]))
+        previous_priority_plan = (frozen_preparation_priority_plan(full_plan, worker)
+                                  if settings.get('h2_frozen_plan_provider') and graph_path.exists() else None)
         # Preserve the frozen graph and its budget. The old H8 worker's
         # nearest-ready-candidate priority is an execution order only.
         small_price_size = settings.get("small_price_priority_size", 64)
         if type(small_price_size) is not int or small_price_size < 1:
             raise ValueError("small_price_priority_size must be positive")
         priority_descriptors = preparation_priority_descriptors(graph, executor)
-        ranks = preparation_priorities(graph, executor, plan, run, worker, screen,
+        ranks = preparation_priorities(graph, executor, previous_priority_plan or plan, run, worker, screen,
             small_price_size=small_price_size, descriptors=priority_descriptors)
         # The rank table is complete before graph registration begins. Large
         # independent graphs must not keep already eligible leaves idle while
@@ -1163,7 +1172,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     elif receipt["status"] != "PREPARATION_COMPLETE":
                         withheld[job] = receipt
                 if priority_dirty and time.monotonic() - last_priority_refresh >= 30:
-                    ranks=preparation_priorities(graph, executor, initial_price_plan or plan, run, worker, screen,
+                    ranks=preparation_priorities(graph, executor, previous_priority_plan or initial_price_plan or plan, run, worker, screen,
                         small_price_size=small_price_size, descriptors=priority_descriptors)
                     install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
                     last_priority_refresh = time.monotonic()

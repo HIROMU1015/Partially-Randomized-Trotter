@@ -299,6 +299,10 @@ def test_h2_matched_r_stopping_through_preparation_and_q3(tmp_path, monkeypatch,
     fixed = backend.fixed_plan(scope, state)
     plan = runner.h2_stopping_plan(fixed, [case], worker.stopping)
     plan['h2_price_continuation'] = True
+    assert callable(worker.preparation_priority(plan, tmp_path, runner.circuit_size))
+    before = runner.frozen_preparation_priority_plan(fixed, worker)
+    assert callable(worker.preparation_priority(before, tmp_path, runner.circuit_size))
+    assert set(preparation.planned_inputs(before, 'compile')) != set(preparation.planned_inputs(plan, 'compile'))
     old_price = tmp_path / 'cases' / case['id'] / 'REGISTERED_PRICES.json'
     old_price.parent.mkdir(parents=True)
     old_price.write_bytes(b'original registration')
