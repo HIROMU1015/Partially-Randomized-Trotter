@@ -236,6 +236,70 @@ def test_prior_route_inline_hash_cache_is_exact_and_bounded(tmp_path):
     finally:cache.cache_clear()
 
 
+@pytest.mark.parametrize('journal', ['checkpointed', 'wal', 'changed-wal'])
+def test_ended_pbs_history_keeps_charges_without_shared_sqlite_locks(tmp_path, monkeypatch, journal):
+    import os
+    import sqlite3
+    from contextlib import closing
+    import rpe_hchain_pbs_history as history
+    import rpe_hchain_preparation_reuse as reuse
+    from trottertracks.rpe_q3_store import digest
+
+    queue = tmp_path/'distributed/QUEUE.sqlite3'
+    queue.parent.mkdir()
+    wal = queue.with_name(queue.name+'-wal')
+    seed = dict(id='candidate', method='PR_DF', formula='S2', prefix=1, width_over_h=1)
+    jid = 'prior-job'
+    request = dict(request_id=jid, configuration_id=seed['id'], method=seed['method'])
+    folder = tmp_path/'jobs'/seed['method']/jid
+    folder.mkdir(parents=True)
+    write(folder/'REQUEST.json', request)
+    connect = sqlite3.connect
+
+    openings = []
+
+    def connect_with_shared_lock_error(database, *args, **kwargs):
+        if database == queue.as_uri()+'?mode=ro':
+            raise sqlite3.OperationalError('locking protocol')
+        openings.append(database)
+        return connect(database, *args, **kwargs)
+
+    with closing(connect(queue)) as source:
+        source.execute('PRAGMA journal_mode=WAL')
+        source.execute('CREATE TABLE events(job_id, event, detail)')
+        source.execute('CREATE TABLE jobs(method, job_id, state, request, request_sha256, attempt_id, completion_sha256)')
+        source.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        source.execute('INSERT INTO jobs VALUES (?,?,?,?,?,?,?)',
+                       (seed['method'], jid, 'QUEUED', json.dumps(request), digest(request), None, None))
+        source.execute('INSERT INTO events VALUES (?,?,?)', (jid, 'Q3_TECHNICAL_REQUEUED', '{"charged":1}'))
+        source.commit()
+        if journal == 'checkpointed':
+            source.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        original = queue.read_bytes(), wal.read_bytes()
+        monkeypatch.setattr(reuse.sqlite3, 'connect', connect_with_shared_lock_error)
+        if journal == 'changed-wal':
+            copyfile = reuse.shutil.copyfile
+
+            def copy_and_touch_wal(path, target):
+                copyfile(path, target)
+                if path == wal:
+                    info = wal.stat()
+                    os.utime(wal, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+
+            monkeypatch.setattr(reuse.shutil, 'copyfile', copy_and_touch_wal)
+            with pytest.raises(ValueError, match='Ended predecessor queue changed while being read'):
+                list(history.raw_history(tmp_path, [seed], None))
+            assert not openings
+        else:
+            assert list(history.raw_history(tmp_path, [seed], None)) == [(seed['id'], request, None, None, 1)]
+            opened, = openings
+            if journal == 'checkpointed':
+                assert opened == queue.as_uri()+'?mode=ro&immutable=1'
+            else:
+                assert isinstance(opened, Path) and opened != queue and not opened.parent.exists()
+        assert (queue.read_bytes(), wal.read_bytes()) == original
+
+
 @pytest.mark.parametrize('cas',[False, True])
 @pytest.mark.parametrize('legacy_owner',[False, True])
 def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner):

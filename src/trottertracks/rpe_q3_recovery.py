@@ -8,6 +8,7 @@ IDENTITY = ('job_id', 'attempt_id', 'request_sha256')
 LEGACY_REASONS = frozenset(('PBS_WALLTIME_TERMINATION_WITHOUT_Q3_OUTCOME',
                             'USER_INTERRUPTED_AT_RUN_SWITCH'))
 PREPARATION_HORIZON_HOLD = 'PBS_PREPARATION_HORIZON_REJECTED_BEFORE_EXECUTION'
+PF_CACHE_READ_ONLY_HOLD = 'PBS_PF_CACHE_READ_ONLY_BEFORE_EXECUTION'
 SUPERVISOR_HORIZON_REASON = 'ValueError: PBS allocation has insufficient remaining time before execution'
 
 
@@ -565,12 +566,15 @@ def archive_attempt(directory, archive):
             move(path,archive/path.name)
 
 
+Q3_LEDGER_METHODS = "SELECT DISTINCT method FROM jobs WHERE method NOT LIKE 'PREPARATION:%'"
+
+
 def coverage_holds(directory, db):
     """Compact existing terminal Q3 ownership for a finished independent block."""
     from .rpe_q3_store import digest
-    rows = db.execute("""SELECT job_id,method,state,host_id,attempt_id,request_sha256,detail,completion_sha256,request
-        FROM jobs WHERE method NOT LIKE 'PREPARATION:%' AND (state='UNKNOWN'
-             OR state='ACCEPTED' AND json_extract(detail,'$.outcome_status')='UNKNOWN')""")
+    rows = db.execute(f"""SELECT job_id,method,state,host_id,attempt_id,request_sha256,detail,completion_sha256,request
+        FROM jobs WHERE method IN ({Q3_LEDGER_METHODS}) AND state IN ('UNKNOWN','ACCEPTED') AND (state='UNKNOWN'
+             OR json_extract(detail,'$.outcome_status')='UNKNOWN') ORDER BY rowid""")
     for raw in rows:
         row = dict(zip(('job_id','method','state','host_id','attempt_id','request_sha256','detail','completion_sha256','request'),raw))
         row['detail'], request = json.loads(row['detail']), json.loads(row['request'])
@@ -590,13 +594,13 @@ def coverage_holds(directory, db):
                 technical_attempt_charge=int(proof.get('scientific_execution_started') is not False))
 
 
-def ended_preparation_holds(part, db, sessions):
+def ended_preparation_holds(part, db, sessions, *, legacy_pf=False):
     """Classify strictly proved, uncollected H-chain preparation exits.
 
     The old record stays UNKNOWN and its evidence stays intact. Only a
     different ended-run successor may regenerate the missing preparation leaf.
     """
-    from .rpe_dry_check_recovery import supervisor_prelaunch_rejection
+    from .rpe_dry_check_recovery import dry_check_rejection, supervisor_prelaunch_rejection
     from .rpe_q3_store import digest
     import fcntl
     part = Path(part)
@@ -617,9 +621,13 @@ def ended_preparation_holds(part, db, sessions):
             prep = request['preparation']
             if (detail.get('resource_released') is not True
                     or detail.get('automatic_retry') is not False or detail.get('collection_retry_pending')
-                    or digest(request) != sha
-                    or request.get('request_id') != jid or request.get('method') != 'HCHAIN'
-                    or prep.get('provider') != 'HCHAIN_SCOPED' or method != 'PREPARATION:'+prep['stage']):
+                    or digest(request) != sha or request.get('request_id') != jid
+                    or method != 'PREPARATION:'+prep['stage']):
+                continue
+            if legacy_pf:
+                if method != 'PREPARATION:signal' or prep.get('provider') != 'PF_SIGNALS':
+                    continue
+            elif request.get('method') != 'HCHAIN' or prep.get('provider') != 'HCHAIN_SCOPED':
                 continue
             worker = part/'worker'/jid/attempt
             job = part/'jobs'/method/jid
@@ -638,7 +646,21 @@ def ended_preparation_holds(part, db, sessions):
             if (session is None or owner.get('pbs_job_id') != session['session_start']['job_id']
                     or Path(owner['allocation_dir']) != root/'allocations'/session['session']):
                 continue
-            if detail.get('reason') == SUPERVISOR_HORIZON_REASON:
+            if legacy_pf:
+                prelaunch = dry_check_rejection(worker, assignment)
+                if (not prelaunch or prelaunch['kind'] != 'FAILED_DRY_CHECK_BEFORE_EXECUTION'
+                        or prelaunch != detail.get('prelaunch_rejection')
+                        or prelaunch != state['detail'].get('prelaunch_rejection')
+                        or owner.get('supervisor_pid') != (read(worker/'SUPERVISOR_STARTED.json') or {}).get('pid')):
+                    continue
+                with (worker/'WORKER_DRY-CHECK.log').open('rb') as log:
+                    log.seek(max(0, (worker/'WORKER_DRY-CHECK.log').stat().st_size-4096))
+                    tail = log.read(4096)
+                if (b'in _metadata_input_repository' not in tail
+                        or not re.search(rb"OSError: \[Errno 30\] Read-only file system: '[^'\n]+/IMPORT\.lock'", tail)):
+                    continue
+                reason = PF_CACHE_READ_ONLY_HOLD
+            elif detail.get('reason') == SUPERVISOR_HORIZON_REASON:
                 prelaunch = supervisor_prelaunch_rejection(worker, assignment)
                 if (not prelaunch or prelaunch != detail.get('prelaunch_rejection')
                         or prelaunch != state['detail'].get('prelaunch_rejection')
@@ -655,7 +677,7 @@ def ended_preparation_holds(part, db, sessions):
                         or proof.get('session_ended') is not True or proof.get('operator_stop') is not False
                         or state['detail'].get('pbs_attempt_exit') != proof):
                     continue
-            if reason == PREPARATION_HORIZON_HOLD and any(
+            if reason in (PREPARATION_HORIZON_HOLD, PF_CACHE_READ_ONLY_HOLD) and any(
                     (d/name).exists() for d in (job,transfer)
                     for name in ('PROCESS_RETURN.json','SCIENTIFIC_STARTING.json','PREPARATION_STARTED.json')):
                 continue
@@ -705,7 +727,9 @@ def unsettled_coverage(coverage):
                     or row.get('session_ended') is not True or row.get('resource_released') is not True
                     or not row.get('session') or not row.get('pbs_job')
                     or row.get('reason') not in ('WORKER_ABNORMAL_SIGNAL_2','WORKER_ABNORMAL_SIGNAL_9',
-                                                 'WORKER_ABNORMAL_SIGNAL_15', PREPARATION_HORIZON_HOLD)
+                                                 'WORKER_ABNORMAL_SIGNAL_15', PREPARATION_HORIZON_HOLD,
+                                                 PF_CACHE_READ_ONLY_HOLD)
+                    or (row.get('reason') == PF_CACHE_READ_ONLY_HOLD and key[0] != 'PREPARATION:signal')
                     or re.fullmatch(r'[0-9a-f]{64}',str(row.get('request_sha256'))) is None):
                 return True
             seen.add(key)

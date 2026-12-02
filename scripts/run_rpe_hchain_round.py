@@ -808,7 +808,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     inherited_adaptive_only = False
     if any(settings.get(k) for k in ('pbs_continuation_parent','pbs_preparation_predecessors','pbs_q3_predecessors')):
         import rpe_hchain_pbs_history as pbs_history_io
+        coverage_started = time.monotonic()
         pbs_history_io.check_predecessor_coverage(settings)
+        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='coverage',
+                              seconds=round(time.monotonic()-coverage_started, 3))), flush=True)
     if settings.get('pbs_q3_predecessors'):
         pbs_history = list(pbs_history_io.predecessors(settings, full_plan, worker))
     if settings.get('adaptive_kappa') is True and 'PR_DF' in spec['methods']:
@@ -881,12 +884,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         spec = dict(spec, max_new_q3_per_method=legacy_io.remaining(spec["max_new_q3_per_method"], history))
     pbs_holds = []
     if pbs_history:
+        recovery_started = time.monotonic()
         recovered, pbs_holds, charged = pbs_history_io.recover(
             full_plan, pbs_history, rows, routes, expected, extra,
             seed_aliases=adaptive.aliases if adaptive is not None else ())
         extra = [*extra, *recovered]
         spec = dict(spec,max_new_q3_per_method=legacy_io.remaining(spec["max_new_q3_per_method"], {'spent':charged}))
         inherited.update(pbs_q3_recovered=len(recovered),pbs_q3_held=len(pbs_holds),pbs_q3_spent=charged)
+        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='q3', predecessors=len(pbs_history),
+                              recovered=len(recovered), seconds=round(time.monotonic()-recovery_started, 3))), flush=True)
     distributed = spec["executor"]["distributed"]
     if partition is not None:
         distributed = dict(distributed, pbs_offline_plan=partition)
@@ -981,7 +987,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             from rpe_hchain_preparation_reuse import reuse_prior_leaves
             reuse_plan = (provider.select_cases(plan,[c for c in plan['cases'] if not rows[c['id']]['ready']])
                           if pbs_history and adaptive is not None else preparation_plan)
-            reuse_prior_leaves(executor,reuse_plan,settings,budgets,run)
+            reuse_started = time.monotonic()
+            reused = reuse_prior_leaves(executor,reuse_plan,settings,budgets,run)
+            if pbs_history:
+                print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='preparation', reused=reused,
+                                      seconds=round(time.monotonic()-reuse_started, 3))), flush=True)
         from trottertracks.rpe_preparation_queue import load_preparation_graph
         graph = (load_preparation_graph(graph_path) if graph_path.exists()
                  else task_graph(executor, preparation_plan, run, worker, settings, budgets)

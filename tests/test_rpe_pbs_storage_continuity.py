@@ -1,6 +1,8 @@
 """Storage-only regressions; no scientific adapter or PBS submission."""
 import json
 import sqlite3
+import subprocess
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -185,6 +187,73 @@ def test_molecule_storage_splits_sibling_runs_by_default(tmp_path):
                                 proactive=True, measurement_only=True)
     parallel.assert_not_called()
     assert report['used_bytes'] == expected and report['accepting_new_jobs']
+
+
+def test_molecule_storage_counts_remaining_files_after_concurrent_removals(tmp_path):
+    molecule = tmp_path/'runs/molecules/H4'
+    worker = molecule/('a'*20)/'independent-search/parts/package/worker'
+    worker.mkdir(parents=True)
+    shared = worker/'result'
+    shared.write_bytes(b'x'*16384)
+    (molecule/'result-link').hardlink_to(shared)
+    transient_dir = worker/'artifacts'
+    transient_dir.mkdir()
+    transient = molecule/'tmp_obj_\nname'
+    transient.write_bytes(b'discarded')
+    policy = dict(roots=[str(molecule)], limit_bytes=50*GIB, sample_path=str(tmp_path/'sample.json'))
+    lstat, find = Path.lstat, storage._du_output
+
+    def remove_before_stat(path, *args, **kwargs):
+        if path == transient_dir:
+            transient_dir.rmdir()
+        return lstat(path, *args, **kwargs)
+
+    def remove_before_find(command, **kwargs):
+        if str(transient) in command:
+            transient.unlink()
+        return find(command, **kwargs)
+
+    with (patch.object(storage._storage_thread, 'stop', threading.Event(), create=True),
+          patch.object(Path, 'lstat', remove_before_stat),
+          patch.object(storage, '_du_output', side_effect=remove_before_find)):
+        result = storage.report(policy, refresh=True, proactive=True, measurement_only=True)
+    expected = storage._used_bytes([str(molecule)])
+    assert not transient_dir.exists() and not transient.exists()
+    assert result['accepting_new_jobs'] and result['used_bytes'] == expected
+    assert result['root_subtotals'] == {str(molecule): {'bytes': expected}}
+
+
+def test_parallel_storage_errors_other_than_disappearance_block_admission(tmp_path):
+    molecule = tmp_path/'runs/molecules/H4'
+    molecule.mkdir(parents=True)
+    (molecule/'existing').write_bytes(b'bytes')
+    policy = dict(roots=[str(molecule)], limit_bytes=50*GIB, sample_path=str(tmp_path/'sample.json'))
+    failure = subprocess.CalledProcessError(
+        1, ['find'], output=b'1:2 8 1\n',
+        stderr=b"find: 'missing': No such file or directory\nfind: 'existing': Permission denied\n",
+    )
+
+    with patch.object(storage, '_du_output', side_effect=failure):
+        result = storage.report(policy, refresh=True, proactive=True, measurement_only=True)
+    assert not result['accepting_new_jobs']
+    assert result['reason'] == 'STORAGE_USAGE_UNAVAILABLE' and result['used_bytes'] is None
+
+
+def test_parallel_storage_rejects_root_removed_during_scan(tmp_path):
+    molecule = tmp_path/'runs/molecules/H4'
+    molecule.mkdir(parents=True)
+    (molecule/'existing').write_bytes(b'bytes')
+    policy = dict(roots=[str(molecule)], limit_bytes=50*GIB, sample_path=str(tmp_path/'sample.json'))
+    find = storage._du_output
+
+    def remove_root_before_find(command, **kwargs):
+        molecule.rename(tmp_path/'moved')
+        return find(command, **kwargs)
+
+    with patch.object(storage, '_du_output', side_effect=remove_root_before_find):
+        result = storage.report(policy, refresh=True, proactive=True, measurement_only=True)
+    assert not result['accepting_new_jobs']
+    assert result['reason'] == 'STORAGE_USAGE_UNAVAILABLE' and result['used_bytes'] is None
 
 
 def test_read_only_storage_is_reused_and_ambiguous_cleanup_gets_a_joint_total(tmp_path):
@@ -538,7 +607,6 @@ def test_failed_workspace_reclamation_only_opens_attempts_with_git_workspaces(tm
 
 
 def test_du_disappearing_file_retry_keeps_total_deadline_and_owned_subprocess(tmp_path):
-    import subprocess
     errors=subprocess.CalledProcessError(1,['du'],stderr='du: No such file or directory')
     with patch.object(storage,'_du_output',side_effect=[errors,'4096\ttotal\n']) as du, \
          patch.object(storage.time,'monotonic',side_effect=[10.,17.]):

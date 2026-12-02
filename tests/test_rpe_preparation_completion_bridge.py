@@ -1147,6 +1147,8 @@ def test_pf_provider_sparse_index_keeps_source_and_publication(tmp_path):
     git('add','.');git('commit','-qm','fixed');source=git('rev-parse','HEAD')
     workspace=tmp_path/'provider';create_provider_workspace(root,workspace,source)
     assert git('config','--bool','index.sparse',cwd=workspace)=='true'
+    assert git('config','gc.auto',cwd=workspace)=='0'
+    assert git('config','--bool','maintenance.auto',cwd=workspace)=='false'
     assert (workspace/'.git/index').stat().st_size < (root/'.git/index').stat().st_size/4
     assert not (workspace/'docs/archive').exists()
     (workspace/'src/new.py').write_text('candidate evidence')

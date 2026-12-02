@@ -800,11 +800,11 @@ def ended_inventory(plan_path, sessions):
                             record['technical_q3_holds'] = holds
                             record['unresolved'] = [r for r in record['unresolved']
                                 if (r['job_id'], r['attempt_id'], r['request_sha256']) not in keys]
-                        if (plan.get('round', {}).get('hchain') and any(
-                                r['state']=='UNKNOWN' and r['method'].startswith('PREPARATION:')
-                                for r in record['unresolved'])):
+                        if any(r['state']=='UNKNOWN' and r['method'].startswith('PREPARATION:')
+                               for r in record['unresolved']):
                             from trottertracks.rpe_q3_recovery import ended_preparation_holds
-                            preparations = list(ended_preparation_holds(part, db, records))
+                            preparations = list(ended_preparation_holds(
+                                part, db, records, legacy_pf=not plan.get('round', {}).get('hchain')))
                             if preparations:
                                 record['technical_preparation_holds'] = preparations
                                 keys = {(r['job_id'],r['attempt_id'],r['request_sha256']) for r in preparations}

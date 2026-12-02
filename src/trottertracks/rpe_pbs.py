@@ -1058,7 +1058,7 @@ def select_named_pbs_reservations(distributed, slots, execution_hosts=None):
 
 
 def settled_package_inventory(row, plan):
-    from .rpe_q3_recovery import unsettled_coverage, validation_hold
+    from .rpe_q3_recovery import PF_CACHE_READ_ONLY_HOLD, unsettled_coverage, validation_hold
     counts = row.get('counts')
     if row.get('unresolved') or not isinstance(counts,dict):
         return False
@@ -1076,7 +1076,8 @@ def settled_package_inventory(row, plan):
         return False
     preparation_holds = row.get('technical_preparation_holds', [])
     if (not isinstance(preparation_holds,list) or any(not isinstance(r,dict) for r in preparation_holds)
-            or preparation_holds and not plan.get('round',{}).get('hchain')):
+            or not plan.get('round',{}).get('hchain') and any(
+                r.get('reason') != PF_CACHE_READ_ONLY_HOLD for r in preparation_holds)):
         return False
     return not unsettled_coverage(dict(counts=counts, technical_q3_holds=holds,
                                       technical_preparation_holds=preparation_holds, termination=True))

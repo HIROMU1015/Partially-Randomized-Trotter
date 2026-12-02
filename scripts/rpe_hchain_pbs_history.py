@@ -4,14 +4,12 @@ Raw receipts and CAS bytes stay on PBS shared storage; no gateway or scientific
 evaluation is needed. A successor may repartition whole fixed seed families.
 """
 from collections import Counter
-from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
-import sqlite3
 import sys
 
-from rpe_hchain_preparation_reuse import ended_pbs_preparation_part
+from rpe_hchain_preparation_reuse import ended_pbs_preparation_part, read_ended_pbs_queue
 from rpe_hchain_q3 import METHOD_LABELS, declared_provider_contract, request_inputs
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
@@ -63,7 +61,7 @@ def check_predecessor_coverage(settings):
             queue = sibling/'distributed/QUEUE.sqlite3'
             required = set()
             if queue.is_file():
-                with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+                with read_ended_pbs_queue(queue) as db:
                     for (method,) in db.execute('SELECT DISTINCT method FROM jobs'):
                         required.add(kinds[0] if method.startswith('PREPARATION:') else kinds[1])
             elif any((sibling/name).exists() for name in ('jobs','worker','PROGRESS.jsonl','ROUND_RESULT.json')):
@@ -148,7 +146,7 @@ def protected_seed_ids(settings, plan, seeds, sources, extra, options):
             continue
         queue = part/'distributed/QUEUE.sqlite3'
         if queue.is_file():
-            with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+            with read_ended_pbs_queue(queue) as db:
                 protected.update(cid for cid, in db.execute(
                     "SELECT DISTINCT json_extract(request,'$.configuration_id') FROM jobs WHERE method='PR_DF'"))
     return list(dict.fromkeys([*owners, *(c['id'] for c in seeds if c['id'] in protected)]))
@@ -203,14 +201,17 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None):
         if (part/'jobs').exists():
             raise ValueError('Previous PBS Q3 jobs have no queue')
         return
-    with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+    with read_ended_pbs_queue(queue) as db:
         retry = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
             retry = dict(db.execute("SELECT job_id,sum(json_extract(detail,'$.charged')) FROM events "
                                     "WHERE event='Q3_TECHNICAL_REQUEUED' GROUP BY job_id"))
-        from trottertracks.rpe_q3_recovery import coverage_holds, validation_hold
+        from trottertracks.rpe_q3_recovery import Q3_LEDGER_METHODS, coverage_holds, validation_hold
+        # A covering method index is cheap to scan, even if preparation
+        # requests make up most of the ledger pages. Retain unknown methods
+        # here so they still go through the original scope checks.
         holds = {r['job_id']: r for r in coverage_holds(part, db)} if db.execute(
-            "SELECT 1 FROM jobs WHERE method NOT LIKE 'PREPARATION:%' AND state IN ('UNKNOWN','ACCEPTED') LIMIT 1").fetchone() else {}
+            f"SELECT 1 FROM jobs WHERE method IN ({Q3_LEDGER_METHODS}) AND state IN ('UNKNOWN','ACCEPTED') LIMIT 1").fetchone() else {}
         for jid, requested in (repaired_attempts or {}).items():
             held = holds.get(jid)
             if (not held or not validation_hold(held['reason']) or
@@ -218,7 +219,7 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None):
                 raise ValueError('Repaired validation does not match the held attempt: '+jid)
         for method, jid, state, data, sha, attempt, completion in db.execute(
                 "SELECT method,job_id,state,request,request_sha256,attempt_id,completion_sha256 FROM jobs "
-                "WHERE method NOT LIKE 'PREPARATION:%'"):
+                f"WHERE rowid IN (SELECT rowid FROM jobs WHERE method IN ({Q3_LEDGER_METHODS})) ORDER BY rowid"):
             charge = retry.get(jid, 0)
             if state in ('QUEUED','CANCELLED') and not charge and not attempt:
                 continue

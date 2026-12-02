@@ -1,14 +1,16 @@
 """Reuse accepted H-chain leaves without creating another scientific owner."""
 import base64
 from collections import Counter
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
 import hashlib
 import math
 import os
 import json
 from pathlib import Path
+import shutil
 import sqlite3
+import tempfile
 
 from run_rpe_hchain_preparation import leaves, planned_inputs, preparation_request
 from trottertracks.rpe_preparation_artifacts import ArtifactCache
@@ -68,15 +70,65 @@ def _completion(prior,row):
                  ('PROCESS_RETURN.json','OUTCOME.json','PREPARATION_RECEIPT.json'))
 
 
+@contextmanager
+def read_ended_pbs_queue(queue):
+    """Read a queue whose writers have already been reconciled and ended."""
+    queue = queue.resolve()
+    files = (queue, queue.with_name(queue.name+'-wal'), queue.with_name(queue.name+'-journal'))
+
+    def identity(path):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+    before = tuple(map(identity, files))
+    if before[0] is None:
+        raise FileNotFoundError(queue)
+
+    def verify_source():
+        if tuple(map(identity, files)) != before:
+            raise ValueError('Ended predecessor queue changed while being read: '+str(queue))
+
+    with ExitStack() as stack:
+        if not any(version is not None and version[-1] for version in before[1:]):
+            # A cleanly checkpointed predecessor can be read without the
+            # shared WAL locks or a copy of its large main database.
+            db = sqlite3.connect(queue.as_uri()+'?mode=ro&immutable=1', uri=True)
+        else:
+            from trottertracks.rpe_worker_storage import _local_storage_roots
+            scratch_roots = (os.environ.get('PBS_JOBFS'), os.environ.get('TMPDIR'), '/tmp')
+            scratch = next((root for root in map(Path, filter(None, scratch_roots))
+                            if root.is_absolute() and root.is_dir() and _local_storage_roots([root])), None)
+            if scratch is None:
+                db = sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True)
+            else:
+                directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='rpe-queue-', dir=scratch)))
+                # Retain the committed WAL frames and rebuild the index on
+                # local storage. Any journal recovery affects only this copy.
+                for path, version in zip(files, before):
+                    if version is not None:
+                        shutil.copyfile(path, directory/path.name)
+                verify_source()
+                db = sqlite3.connect(directory/queue.name)
+        stack.enter_context(closing(db))
+        db.execute('PRAGMA query_only=ON')
+        yield db
+    verify_source()
+
+
 def _accepted_rows(db, *, terminal_pbs=False):
     try:
-        suffix = '?mode=ro' if terminal_pbs else '?mode=ro&immutable=1'
-        with closing(sqlite3.connect(db.as_uri()+suffix,uri=True)) as connection:
+        read_queue = (read_ended_pbs_queue(db) if terminal_pbs else
+                      closing(sqlite3.connect(db.as_uri()+'?mode=ro&immutable=1', uri=True)))
+        with read_queue as connection:
             connection.row_factory=sqlite3.Row
             adopted = '' if terminal_pbs else ' AND adopted_epoch IS NOT NULL'
             yield from connection.execute("""SELECT job_id,attempt_id,host_id,request,contract,request_sha256,
                 completion_sha256,eligibility FROM jobs WHERE state='ACCEPTED'""" + adopted +
-                " AND method LIKE 'PREPARATION:%' AND json_extract(request,'$.preparation.provider')='HCHAIN_SCOPED'")
+                " AND method IN (SELECT DISTINCT method FROM jobs WHERE method LIKE 'PREPARATION:%')"
+                " AND json_extract(request,'$.preparation.provider')='HCHAIN_SCOPED' ORDER BY rowid")
     except (OSError,sqlite3.Error):
         return  # optional reuse cannot prevent a normal fresh graph
 

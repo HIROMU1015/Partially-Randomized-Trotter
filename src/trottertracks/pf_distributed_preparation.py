@@ -52,7 +52,10 @@ def create_provider_workspace(original, workspace, source):
     workspace=Path(workspace)
     if workspace.exists():
         raise ValueError('Unidentified PF producer workspace; preserve it')
-    subprocess.run(['git','clone','--shared','--no-checkout',str(original),str(workspace)],check=True,
+    # These per-candidate clones publish small receipts on shared storage.
+    # Keep their regular Git commands from spawning competing repack jobs.
+    subprocess.run(['git','clone','-c','gc.auto=0','-c','maintenance.auto=false',
+                    '--shared','--no-checkout',str(original),str(workspace)],check=True,
                    stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     from .rpe_metadata_bundle import flatten_new_clone_alternates
     flatten_new_clone_alternates(workspace)

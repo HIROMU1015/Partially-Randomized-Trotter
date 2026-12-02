@@ -485,12 +485,25 @@ def remember_imported_bundle(repo, path, sha):
 def _metadata_input_repository(profile, root, spec):
     bundles = metadata_bundles(spec)
     if not bundles: return root
-    cache = worker_cache(profile)
     target = _metadata_repository_path(profile, root)
-    directory = target.parent; directory.mkdir(parents=True, exist_ok=True)
+    directory = target.parent
+    import_lock = directory/'IMPORT.lock'
+    if target.is_dir():
+        try:
+            ready_lock = import_lock.open('rb')
+        except FileNotFoundError:
+            pass
+        else:
+            with ready_lock:
+                fcntl.flock(ready_lock, fcntl.LOCK_SH)
+                receipts = _bundle_receipts(target)
+                if all(imported_bundle_heads(target, bundle, receipts) is not None for bundle in bundles):
+                    return target
+    cache = worker_cache(profile)
+    directory.mkdir(parents=True, exist_ok=True)
     marker = directory/'IMPORTED.json'
     from .rpe_metadata_bundle import bundle_heads, restore_bundle
-    with (directory/'IMPORT.lock').open('a') as lock:
+    with import_lock.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not target.exists():
             subprocess.run(['git','clone','--shared','--bare',str(root),str(target)],check=True,capture_output=True)

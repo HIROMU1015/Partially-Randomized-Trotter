@@ -473,9 +473,12 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
                       key=lambda path: (len(path.parts), str(path)))
     distinct = [path for index, path in enumerate(existing)
                 if not any(path.is_relative_to(parent) for parent in existing[:index])]
+    root_identities = {}
     for root in distinct:
-        if not root.is_dir():
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode):
             raise ValueError('Worker storage root is not a directory: ' + str(root))
+        root_identities[root] = info.st_dev, info.st_ino
 
     excluded = set(map(Path, excluded_paths))
     split_children = {'parts', 'jobs', 'price-recovery', 'tool-recovery'}
@@ -501,15 +504,26 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
             return
         if time.monotonic() >= deadline or (stop is not None and stop.is_set()):
             raise subprocess.TimeoutExpired('storage walk', timeout)
-        info = path.lstat()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if path == root:
+                raise
+            return  # A child was retired after enumeration.
         # Limit pre-enumeration to the shared layout's container directories.
         # Each leaf goes to a single find process, including unknown subtrees.
         molecule_root = path == root and is_molecule_directory(root)
         if (depth <= 7 and stat.S_ISDIR(info.st_mode) and
                 (molecule_root or path.name in split_names or path.parent.name in split_children
                  or (path == root or run_molecule(path)) and (path/'independent-search').is_dir())):
+            try:
+                entries = os.scandir(path)
+            except FileNotFoundError:
+                if path == root:
+                    raise
+                return
             record(root, f'{info.st_dev}:{info.st_ino}'.encode(), info.st_blocks*512, info.st_nlink)
-            with os.scandir(path) as entries:
+            with entries:
                 for entry in entries:
                     child = Path(entry.path)
                     if child in excluded:
@@ -546,6 +560,7 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
         prune.extend(('-path',path))
     if prune:
         prune = ['(', *prune, ')', '-prune', '-o']
+    find_env = dict(os.environ, LC_ALL='C')
 
     def measure(batch):
         root, paths = batch
@@ -554,13 +569,30 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
         command = ['find', *paths, '-ignore_readdir_race', *prune, '-printf', '%D:%i %b %n\\n']
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, timeout)
-        return root, _du_output(command, timeout=remaining, stderr=subprocess.PIPE)
+        try:
+            output = _du_output(command, timeout=remaining, stderr=subprocess.PIPE, env=find_env)
+        except subprocess.CalledProcessError as error:
+            # GNU find may still report a vanished starting path or an ENOENT
+            # elsewhere in the walk despite -ignore_readdir_race. The other
+            # entries were measured. Any other diagnostic invalidates the scan.
+            errors = (error.stderr or b'').splitlines()
+            if (error.returncode != 1 or error.output is None or not errors
+                    or not all(re.fullmatch(rb'find: .+: No such file or directory', line) for line in errors)):
+                raise
+            output = error.output
+        return root, output
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         for root, output in pool.map(measure, batches):
             for line in output.splitlines():
                 inode, blocks, links = line.split()
                 record(root, inode, int(blocks)*512, int(links))
+    # Losing a monitored root would leave the walk incomplete even if find
+    # reported only missing entries. Also reject a root replaced mid-scan.
+    for root, identity in root_identities.items():
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != identity:
+            raise ValueError('Worker storage root changed during scan: ' + str(root))
     for root, allocated in shared_inodes.values():
         totals[root] += allocated
     observations.update((str(root), dict(bytes=total)) for root, total in totals.items())
