@@ -932,6 +932,7 @@ def part_documents(plan, part, profile, path):
         distributed['host_eligibility'] = {'schema':'RPE_Q3_HOST_ELIGIBILITY_V1','jobs':{}}
         if distributed.get('preparation'):
             distributed['preparation']['local_shared_git_inputs'] = True
+            distributed['preparation']['compact_held_pf_source'] = True
     distributed.update(bind='127.0.0.1', port=0, local_worker=selected, preparation_profiles={'local': selected},
                        execution_hosts=['local'], live_q3_readiness=True, worker_script=str(worker_script))
     if 'computation_source' in distributed:
@@ -1524,6 +1525,8 @@ class OfflineSearch:
                             old_profile.setdefault('slot_policy', {})['q3_trial_memory_bytes'] = memory
                     if current.get('preparation', {}).get('local_shared_git_inputs') is True:
                         settings['preparation']['local_shared_git_inputs'] = True
+                    if current.get('preparation', {}).get('compact_held_pf_source') is True:
+                        settings['preparation']['compact_held_pf_source'] = True
                     # The new allocation owns a fresh sampler path and
                     # transport. Neither is part of the scientific contract.
                     if common_controller_root(self.plan, self.profile):

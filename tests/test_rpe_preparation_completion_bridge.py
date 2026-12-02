@@ -1159,6 +1159,133 @@ def test_pf_provider_sparse_index_keeps_source_and_publication(tmp_path):
     assert git('show',source+':docs/archive/71.json',cwd=workspace)=='71'
 
 
+def test_independent_pf_hold_retains_the_same_candidate_for_resume(tmp_path, monkeypatch):
+    from trottertracks import pf_distributed_preparation as PF
+    from trottertracks.rpe_worker_storage import restore_provider_source
+
+    root = tmp_path/'source'
+    root.mkdir()
+
+    def git(*args, cwd=root):
+        return subprocess.check_output(['git', '-c', 'user.name=fixture', '-c',
+            'user.email=fixture@example.invalid', *args], cwd=cwd, text=True).strip()
+
+    git('init', '-q')
+    (root/'scripts').mkdir()
+    (root/'scripts/provider.py').write_text('# fixed source')
+    git('add', '.')
+    git('commit', '-qm', 'fixed provider')
+    source = git('rev-parse', 'HEAD')
+    leaf = tmp_path/'pf_auto/price-recovery/recheck-2/candidates/id/pf_auto/pf_completion'
+    leaf.mkdir(parents=True)
+    workspace = leaf/'provider_workspace'
+    PF.create_provider_workspace(root, workspace, source)
+    PF.put(leaf/'PROVIDER_SOURCE.json', dict(root=str(root), source=source))
+    evidence = workspace/'docs/research/distributed_selected_pf/id'
+    PF.put(evidence/'PLAN.json', {'scope': 'same candidate'})
+    PF.put(evidence/'STOP.json', {'reason': 'preserve this original stop'})
+    git('add', '--sparse', '--', str(evidence), cwd=workspace)
+    git('commit', '-qm', 'fixed candidate plan', cwd=workspace)
+    head = git('rev-parse', 'HEAD', cwd=workspace)
+    runtime = SimpleNamespace(settings={'compact_held_pf_source': True})
+
+    def pause(*unused, **kwargs):
+        raise C.PreparationWait('in progress')
+
+    monkeypatch.setattr(PF, '_complete_selected', pause)
+    output = leaf/'RESPONSE.json'
+    with pytest.raises(C.PreparationWait):
+        PF.complete_selected(root, {}, leaf, {}, None, output, runtime)
+    assert (workspace/'scripts/provider.py').is_file()
+
+    def hold(*unused, **kwargs):
+        raise C.Held('manual reconciliation required')
+
+    monkeypatch.setattr(PF, '_complete_selected', hold)
+    with pytest.raises(C.Held, match='manual reconciliation required'):
+        PF.complete_selected(root, {}, leaf, {}, None, output, runtime)
+    assert not (workspace/'scripts/provider.py').exists()
+    assert PF.read(evidence/'STOP.json') == {'reason': 'preserve this original stop'}
+    assert git('rev-parse', 'HEAD', cwd=workspace) == head
+
+    restore_provider_source(workspace)
+    assert (workspace/'scripts/provider.py').read_text() == '# fixed source'
+    assert PF.read(evidence/'PLAN.json') == {'scope': 'same candidate'}
+    assert git('rev-parse', 'HEAD', cwd=workspace) == head
+
+
+def test_independent_pf_workspace_reuses_locally_available_git_objects(tmp_path, monkeypatch):
+    from trottertracks.rpe_preparation_worker import _clone, _guard_owned_source
+
+    root = tmp_path/'source'
+    root.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(root), '-c', 'user.name=fixture',
+            '-c', 'user.email=fixture@example.invalid', *args], text=True).strip()
+
+    git('init', '-q')
+    (root/'scripts').mkdir()
+    (root/'scripts/provider.py').write_bytes(b'# fixed source')
+    git('add', '.')
+    git('commit', '-qm', 'fixed provider')
+    source = git('rev-parse', 'HEAD')
+    stored = ArtifactCache(tmp_path/'artifacts')
+    executor = SimpleNamespace(artifact_cache=stored,
+        local_shared_git_object_directories=str(root/'.git/objects'),
+        local_shared_preparation_providers={'PF_COMPILE'})
+    bridge = object.__new__(B.DistributedPreparationBridge)
+    bridge.settings = {'local_shared_git_inputs': True}
+    bridge.executor = executor
+    bridge.lock = threading.Lock()
+    monkeypatch.setattr(bridge, '_pack_bundle', lambda *args: {'sha256': 'pack'})
+    files = {'scripts/provider.py': hashlib.sha256(b'# fixed source').hexdigest()}
+    view = {'source': {'commit': source, 'files': files}, 'input_git_bundles': []}
+
+    assert bridge._workspace_bundle(root, view, Path('workspace'), [], local_provider='PF_COMPILE') is None
+    assert git('for-each-ref', 'refs/rpe-preparation') == ''
+    workspace = _clone(root, tmp_path/'attempt/workspace', [], stored, source_files=files)
+    _guard_owned_source(workspace, view['source'])
+
+    # Use the bundled path if the destination is remote or storage is incomplete.
+    assert bridge._workspace_bundle(root, view, Path('workspace'), [],
+                                    local_provider='PF_HOLDOUT_COMPILE')['workspace_objects']
+    empty = tmp_path/'empty'
+    subprocess.run(['git', 'init', '-q', '--bare', str(empty)], check=True)
+    executor.local_shared_git_object_directories = str(empty/'objects')
+    assert bridge._workspace_bundle(root, view, Path('workspace'), [],
+                                    local_provider='PF_COMPILE')['workspace_objects']
+
+
+def test_git_locator_delivery_batches_local_hits_and_copies_missing_evidence(tmp_path):
+    from trottertracks.rpe_live_q3_readiness import copy_git_locators
+
+    source, target = tmp_path/'source', tmp_path/'target'
+
+    def git(root, *args):
+        return subprocess.check_output(['git', '-C', str(root), '-c', 'user.name=fixture', '-c',
+            'user.email=fixture@example.invalid', *args], text=True).strip()
+
+    source.mkdir()
+    git(source, 'init', '-q')
+    (source/'saved old.json').write_text('original receipt')
+    git(source, 'add', '.')
+    git(source, 'commit', '-qm', 'first candidate')
+    previous = git(source, 'rev-parse', 'HEAD')
+    git(source, 'clone', '-q', '--no-local', str(source), str(target))
+    (source/'new\nprice.json').write_text('new receipt')
+    (source/'other.json').write_text('unused')
+    git(source, 'add', '.')
+    git(source, 'commit', '-qm', 'second candidate')
+    current = git(source, 'rev-parse', 'HEAD')
+    locators = [(previous, 'saved old.json'), (current, 'new\nprice.json')]
+    copy_git_locators(source, target, locators)
+    assert [git(target, 'show', commit+':'+name) for commit, name in locators] == [
+        'original receipt', 'new receipt']
+    # A repeat with all referenced objects present requires no reachable source.
+    copy_git_locators(tmp_path/'unavailable-source', target, locators)
+
+
 def test_stable_bundle_generations_bound_request_growth_and_reconstruct(tmp_path):
     import random
     root=tmp_path/'controller';root.mkdir()

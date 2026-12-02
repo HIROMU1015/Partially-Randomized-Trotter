@@ -1737,23 +1737,35 @@ class DistributedPreparationBridge:
         the normal worker still verifies each content hash and fixed SOURCE.
         Do not replace a requested workspace checkout with locator-only data.
         """
-        providers=getattr(getattr(self,'executor',None),'local_shared_preparation_providers',set())
-        if (not self.settings.get('local_shared_git_inputs') and provider not in providers) or not input_hashes:
+        if not input_hashes:
             return False
-        directories=getattr(getattr(self,'executor',None),'local_shared_git_object_directories',None) or os.environ.get('GIT_ALTERNATE_OBJECT_DIRECTORIES')
-        if not directories:return False
         expressions = [source+'^{commit}', *sorted({row['commit']+':'+row['path']
                                                    for row in input_hashes})]
-        with tempfile.TemporaryDirectory(prefix='rpe-shared-git-check-') as temporary:
-            subprocess.run(['git','init','--bare','--quiet',temporary],check=True,
-                           capture_output=True)
-            result = subprocess.run(['git','--git-dir='+temporary,'cat-file','--batch-check'],
-                input='\n'.join(expressions)+'\n',text=True,capture_output=True,check=True,
-                env=dict(os.environ,GIT_ALTERNATE_OBJECT_DIRECTORIES=directories))
-            rows = result.stdout.splitlines()
-            return (len(rows)==len(expressions) and
-                    all(len(row.split())==3 and row.split()[1] in ('commit','blob','tree')
-                        for row in rows))
+        return self._shared_local_git_objects(expressions, provider)
+
+    def _shared_local_git_objects(self, expressions, provider, *, require_local_placement=False):
+        executor = getattr(self, 'executor', None)
+        providers = getattr(executor, 'local_shared_preparation_providers', set())
+        directories = getattr(executor, 'local_shared_git_object_directories', None)
+        if require_local_placement:
+            if provider not in providers or not directories:
+                return False
+        elif provider not in providers and not self.settings.get('local_shared_git_inputs'):
+            return False
+        directories = directories or os.environ.get('GIT_ALTERNATE_OBJECT_DIRECTORIES')
+        if not directories or any('\n' in expression or '\r' in expression for expression in expressions):
+            return False
+        try:
+            with tempfile.TemporaryDirectory(prefix='rpe-shared-git-check-') as temporary:
+                subprocess.run(['git', 'init', '--bare', '--quiet', temporary], check=True, capture_output=True)
+                result = subprocess.run(['git', '--git-dir='+temporary, 'cat-file', '--batch-check'],
+                    input='\n'.join(expressions)+'\n', text=True, capture_output=True, check=True,
+                    env=dict(os.environ, GIT_ALTERNATE_OBJECT_DIRECTORIES=directories, GIT_NO_LAZY_FETCH='1'))
+        except (OSError, subprocess.SubprocessError):
+            return False
+        rows = result.stdout.splitlines()
+        return (len(rows) == len(expressions) and
+                all(len(row.split()) == 3 and row.split()[1] in ('commit', 'blob', 'tree') for row in rows))
 
     def _bundle(self, root, source, input_hashes=(), *, tracked_workspace=False, shared_base=False, provider=None):
         if not tracked_workspace and self._shared_local_git_inputs(source, input_hashes, provider=provider):
@@ -1958,7 +1970,7 @@ class DistributedPreparationBridge:
                     self.bundle_hashes[key] = sha
         return dict(sha256=sha, ref=ref, checkout_input_head=checkout)
 
-    def _workspace_bundle(self, root, view, prefix, outputs, *, extra_directories=()):
+    def _workspace_bundle(self, root, view, prefix, outputs, *, extra_directories=(), local_provider=None):
         """Carry the Git objects an owned sparse workspace needs to materialize."""
         from .rpe_preparation_worker import checkout_directories, output_directories
 
@@ -1992,6 +2004,14 @@ class DistributedPreparationBridge:
             # commit expands a sparse index.
             add_listing(commit, ('-r','-t'),
                         sorted(directories | {'.github','LICENSES',*extra_directories}))
+        if (local_provider is not None and self.settings.get('local_shared_git_inputs') is True
+                and self._shared_local_git_objects(
+                    [base+'^{commit}', base+'^{tree}', checkout+'^{tree}',
+                     *(oid.decode() for oid in sorted(objects))],
+                    local_provider, require_local_placement=True)):
+            # The worker uses this same object store and keeps its usual
+            # source-hash check and owned checkout, including on resume.
+            return None
         key = hashlib.sha256(b'\0'.join(sorted(objects))).hexdigest()
         ref = 'refs/rpe-preparation/input-bundles/workspace-' + base + '-' + key
         with self.lock:
@@ -2429,8 +2449,10 @@ class DistributedPreparationBridge:
             # The PF workspace also expands the index containing fixed
             # references when adding the provider's declared output paths.
             extra_directories = ('references',) if pf_compile else ()
-            prep['input_git_bundles'].append(self._workspace_bundle(
-                root, prep, Path('workspace'), declared, extra_directories=extra_directories))
+            bundle = self._workspace_bundle(root, prep, Path('workspace'), declared,
+                extra_directories=extra_directories, local_provider=stage if pf_compile else None)
+            if bundle is not None:
+                prep['input_git_bundles'].append(bundle)
             for alias, view in workspaces.items():
                 view['input_git_bundles'].append(self._workspace_bundle(
                     workspace_roots[alias], view, Path('workspaces')/alias, declared,

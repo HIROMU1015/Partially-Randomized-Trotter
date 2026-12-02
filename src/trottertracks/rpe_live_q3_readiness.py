@@ -326,14 +326,31 @@ def copy_git_locators(source, destination, locators):
     from .rpe_preparation_artifacts import artifact_path
 
     env = dict(os.environ, GIT_NO_LAZY_FETCH='1')
-    expressions = set()
+    targets = {}
     for commit, name in locators:
         path = artifact_path(name)
         if not re.fullmatch(r'[0-9a-f]{40}', commit):
             raise ValueError('Git locator must use a fixed commit')
-        named = commit+':'+path.as_posix()
-        if subprocess.run(['git', 'cat-file', '-e', named], cwd=destination, env=env,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        targets[commit+':'+path.as_posix()] = (commit, path)
+    # Most locators already resolve from the destination or its shared
+    # alternates. Inspect them in one Git process before packing a delta.
+    batch = sorted(name for name in targets if '\n' not in name and '\r' not in name)
+    present = set()
+    checked = False
+    if batch:
+        result = subprocess.run(['git', 'cat-file', '--batch-check=%(objectname)'], cwd=destination,
+            env=env, input=os.fsencode('\n'.join(batch)+'\n'), capture_output=True)
+        rows = result.stdout.splitlines()
+        checked = result.returncode == 0 and len(rows) == len(batch)
+        if checked:
+            present.update(name for name, row in zip(batch, rows) if re.fullmatch(rb'[0-9a-f]{40}', row))
+    expressions = set()
+    for named, (commit, path) in targets.items():
+        if named in present:
+            continue
+        if (not checked or '\n' in named or '\r' in named) and subprocess.run(
+                ['git', 'cat-file', '-e', named], cwd=destination, env=env,
+                capture_output=True).returncode == 0:
             continue
         expressions.update({commit, commit+'^{tree}'})
         expressions.update(commit+':'+part.as_posix() for part in (*path.parents, path)

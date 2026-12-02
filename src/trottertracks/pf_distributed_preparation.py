@@ -533,7 +533,35 @@ def run_adaptive_prices(value, folder, *, probe, freeze, finish):
     return finish(results)
 
 
-def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_registry=None):
+def complete_selected(root, spec, run, request, entry, output, runtime, *, inherited_registry=None):
+    """Complete the fixed PF contract and retain only unique data on a local hold."""
+    from .pr_candidate_completion import Held, PreparationWait
+
+    try:
+        return _complete_selected(root, spec, run, request, entry, output, runtime,
+                                  inherited_registry=inherited_registry)
+    except Held as error:
+        if (not isinstance(error, PreparationWait) and inherited_registry is None
+                and getattr(runtime, 'settings', {}).get('compact_held_pf_source') is True):
+            run = Path(run)
+            marker = run/'PROVIDER_SOURCE.json'
+            if marker.is_file():
+                wave = next((parent for parent in reversed(run.parents) if parent.name == 'pf_auto'), run)
+                _compact_selected_source(run/'provider_workspace', marker, wave/'cache/pf-metadata')
+        raise
+
+
+def _compact_selected_source(workspace, marker, cache_path):
+    from .rpe_preparation_artifacts import ArtifactCache
+    from .rpe_worker_storage import compact_provider_source
+
+    try:
+        compact_provider_source(workspace, read(marker)['source'], metadata_cache=ArtifactCache(cache_path))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass  # Optional maintenance must preserve the original result or hold.
+
+
+def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_registry=None):
     """Original finite PF contract; no independent candidate/shot selection."""
     from .pr_candidate_completion import PreparationWait
     if not Path(entry).is_file():
@@ -648,7 +676,7 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
         source=git(original,'rev-parse','HEAD')
         create_provider_workspace(original,workspace,source)
         put(marker,dict(root=str(original),source=source))
-    from .rpe_worker_storage import compact_provider_source, restore_provider_source
+    from .rpe_worker_storage import restore_provider_source
     restore_provider_source(workspace)
     fixed=read(marker)
     if fixed['root']!=str(original):raise ValueError('PF provider changed on resume')
@@ -975,11 +1003,7 @@ def complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_reg
     publish_pf_locators(workspace, root, registry, items)
     put(registry_output,registry)
     put(output,dict(response,items=items,registry_file=registry_output))
-    # Only completed provider work is compacted; all evidence stays in place.
-    try:
-        compact_provider_source(workspace, fixed['source'], metadata_cache=metadata_cache)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass  # optional disk maintenance must not invalidate the result
+    _compact_selected_source(workspace, marker, metadata_cache.root)
 
 
 def terminal_model_prices(parent, config, method, table, model, physical_id):
