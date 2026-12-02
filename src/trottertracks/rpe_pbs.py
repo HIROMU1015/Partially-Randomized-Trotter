@@ -645,7 +645,8 @@ def packed_resources(requests, profile, settings, host, *, selected=None):
     cpu_limit = min(resources['ncpus'], limits.get('cpu_count', resources['ncpus']))
     memory_limit = usable_memory(profile, settings)
     cpus = memory = count = reserved_storage = 0
-    storage_limit = (profile.get('storage_limit') or {}).get('limit_bytes')
+    storage_policy = profile.get('storage_limit') or {}
+    storage_limit = None if storage_policy.get('filesystem_only') is True else storage_policy.get('limit_bytes')
     from .rpe_q3_resources import preparation_forecast
     max_slots = profile.get('slot_policy', {}).get('max_slots') or cpu_limit
     # A preparation task without a memory estimate needs the whole pool. Give
@@ -3029,7 +3030,8 @@ class PbsManager:
                     forecast = preparation_forecast(request, self.settings.get('preparation_resource_observations'), host=host)
                     if forecast:
                         profile = self.configured[host]['profile']
-                        storage_limit = (profile.get('storage_limit') or {}).get('limit_bytes')
+                        storage_policy = profile.get('storage_limit') or {}
+                        storage_limit = None if storage_policy.get('filesystem_only') is True else storage_policy.get('limit_bytes')
                         if type(storage_limit) is int and forecast.get('storage_bytes', 0) > storage_limit:continue
                         try:
                             cpu, memory = resource_need(request, profile, self.settings, host)

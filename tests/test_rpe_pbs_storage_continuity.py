@@ -76,6 +76,35 @@ def test_timed_subtotals_preserve_joint_hardlink_accounting(tmp_path):
     assert observations[str(second)]['bytes'] < storage._used_bytes([str(second)])
 
 
+def test_filesystem_only_admission_checks_headroom_without_a_tree_scan(tmp_path):
+    from types import SimpleNamespace
+    from run_rpe_pbs_storage_worker import GatewayStorage
+
+    sample = tmp_path/'STORAGE_USAGE_GATEWAY.json'
+    policy = dict(limit_bytes=50*GIB, roots=[str(tmp_path)], sample_path=str(sample),
+                  filesystem_only=True, parallel_usage_scan=True)
+    gateway = GatewayStorage(sample, max_age=30, local_clock=True, policy_fingerprint=storage.policy_identity)
+    with (patch.object(storage, '_used_bytes') as du,
+          patch.object(storage, '_parallel_used_bytes') as parallel,
+          patch.object(storage.shutil, 'disk_usage', return_value=SimpleNamespace(free=7*GIB)) as disk):
+        measured = storage.report(policy, refresh=True, measurement_only=True)
+        assert measured['limit_bytes'] is None and measured['used_bytes'] is None
+        assert measured['filesystem_min_free_bytes'] == 5*GIB and measured['accepting_new_jobs']
+        assert not measured['reclaim_pending']
+        assert gateway.report(policy) == measured
+        assert not gateway.report(dict(policy, filesystem_only=False))['accepting_new_jobs']
+        assert storage.report(dict(policy, parent_compute_sample=str(sample))) == measured
+        assert DistributedExecutor._fits_preparation_storage({'storage': measured}, {'storage_bytes':GIB}, GIB)
+        assert not DistributedExecutor._fits_preparation_storage({'storage': measured}, {'storage_bytes':GIB}, 2*GIB)
+        disk.return_value = SimpleNamespace(free=4*GIB)
+        assert storage.report(policy, refresh=True, measurement_only=True)['reason'] == 'FILESYSTEM_SPACE_LOW'
+        disk.side_effect = OSError('temporary statvfs failure')
+        failed = storage.report(policy, refresh=True, measurement_only=True)
+        assert not failed['accepting_new_jobs'] and failed['reason'] == 'STORAGE_USAGE_UNAVAILABLE'
+        du.assert_not_called()
+        parallel.assert_not_called()
+
+
 def test_parallel_storage_matches_joint_du_across_batches(tmp_path):
     active, history = tmp_path/'active', tmp_path/'history'
     work = active/'independent-search/parts/package/worker'

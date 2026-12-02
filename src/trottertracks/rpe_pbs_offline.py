@@ -1564,10 +1564,11 @@ class OfflineSearch:
                                 and 'roots' in old_quota and 'roots' in new_quota
                                 and set(old_quota['roots']) == set(new_quota['roots'])):
                             old_quota['roots'] = deepcopy(new_quota['roots'])
-                            if 'sealed_roots' in new_quota:
-                                old_quota['sealed_roots'] = deepcopy(new_quota['sealed_roots'])
-                            else:
-                                old_quota.pop('sealed_roots', None)
+                            for key in ('sealed_roots', 'parallel_usage_scan', 'filesystem_only'):
+                                if key in new_quota:
+                                    old_quota[key] = deepcopy(new_quota[key])
+                                else:
+                                    old_quota.pop(key, None)
                     if spec.get('hchain') and (adapter := (self.profile.get('pbs', {}).get('offline_controller_overlay') or {}).get('q3_adapter')):
                         for old_profile,new_profile in ((settings['local_worker'],current['local_worker']),
                                 (settings['preparation_profiles']['local'],current['preparation_profiles']['local'])):

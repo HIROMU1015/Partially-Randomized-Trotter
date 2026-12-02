@@ -3208,6 +3208,10 @@ class DistributedExecutor(ConcurrentExecutor):
         # declared zero-byte footprint may fit exactly at the reservation
         # boundary, but unmeasured work may not consume nonexistent space.
         known_zero = 'storage_bytes' in forecast and type(needed) is int and needed == 0
+        if storage.get('filesystem_only') is True:
+            return (type(free) is int and type(minimum) is int
+                    and (free-reserved > minimum or known_zero and free-reserved == minimum)
+                    and free-reserved-needed >= minimum)
         return (type(used) is int and type(limit) is int
                 and (used + reserved < limit or known_zero and used + reserved == limit)
                 and used + reserved + needed <= limit

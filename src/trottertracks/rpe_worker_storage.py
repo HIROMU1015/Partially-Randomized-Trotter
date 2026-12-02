@@ -43,7 +43,8 @@ def reusable_low_water_sample(policy, observation, age):
     if not 0 <= age < STALE_LOW_WATER_SECONDS or observation.get('reason') is not None:
         return None
     used=observation.get('used_bytes');old_free=observation.get('filesystem_free_bytes')
-    if type(used) is not int or type(old_free) is not int:return None
+    filesystem_only = policy.get('filesystem_only') is True and observation.get('filesystem_only') is True
+    if type(old_free) is not int or (not filesystem_only and type(used) is not int):return None
     try:
         roots=[Path(root) for root in policy['roots']]
         if not roots or not all(root.exists() for root in roots):return None
@@ -51,7 +52,7 @@ def reusable_low_water_sample(policy, observation, age):
     except (OSError,ValueError):return None
     start,_=reclaim_watermarks(policy['limit_bytes'],proactive=True)
     minimum=observation.get('filesystem_min_free_bytes',policy['limit_bytes']//10)
-    if free<minimum or used+max(0,old_free-free)>=start:return None
+    if free<minimum or (not filesystem_only and used+max(0,old_free-free)>=start):return None
     return dict(observation,filesystem_free_bytes=free,measurement_in_progress=True,
                 measurement_age_seconds=age)
 
@@ -293,6 +294,8 @@ def policy_identity(policy):
     A removed config immediately invalidates a prior discounted sample.
     """
     identity = dict(limit_bytes=policy['limit_bytes'], roots=policy['roots'])
+    if policy.get('filesystem_only') is True:
+        return dict(identity, filesystem_only=True)
     if policy.get('incremental_usage') is True:
         identity['incremental_usage']=True
     if sealed := policy.get('sealed_roots'):
@@ -1467,9 +1470,62 @@ def _exchange_pack_directories(left, right):
     return True
 
 
+def filesystem_free_by_root(roots):
+    free = {}
+    for name in roots:
+        root = Path(name)
+        while not root.exists():
+            if root.parent == root:
+                raise OSError('Cannot check free space for ' + name)
+            root = root.parent
+        free[name] = shutil.disk_usage(root).free
+    return free
+
+
+def filesystem_only_report(identity, sample, *, measurement_only, cache_only):
+    """Check physical headroom while the per-run ceiling is suspended."""
+    result = dict(filesystem_only=True, limit_bytes=None, used_bytes=None, filesystem_free_bytes=None,
+                  filesystem_min_free_bytes=identity['limit_bytes']//10,
+                  accepting_new_jobs=False, reclaim_pending=False,
+                  reason='STORAGE_MEASUREMENT_PENDING' if cache_only else 'STORAGE_USAGE_UNAVAILABLE')
+    if cache_only:
+        try:
+            saved = json.loads(sample.read_bytes())
+            if (saved['policy'] == identity
+                    and 0 <= time.time()-saved['sampled_epoch'] < SAMPLE_SECONDS):
+                return saved['report']
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return result
+    started = time.monotonic()
+    try:
+        free = filesystem_free_by_root(identity['roots'])
+        low = [root for root, amount in free.items() if amount < result['filesystem_min_free_bytes']]
+        result.update(filesystem_free_bytes=min(free.values()), filesystem_low_space_roots=low,
+                      accepting_new_jobs=not low, reason='FILESYSTEM_SPACE_LOW' if low else None)
+    except (OSError, ValueError) as error:
+        result['measurement_error'] = type(error).__name__
+    result['measurement_seconds'] = time.monotonic()-started
+    clock = stamp()
+    receipt = dict(policy=identity, sampled_epoch=clock['epoch'], report=result)
+    if measurement_only:
+        result.update(admission_sample=True, root_subtotals={})
+        receipt['sample_clock'] = clock
+    try:
+        atomic_json(sample, receipt)
+    except OSError as error:
+        if error.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        result.update(accepting_new_jobs=False, persist_error=type(error).__name__)
+        if result['reason'] is None:
+            result['reason'] = 'STORAGE_USAGE_UNAVAILABLE'
+    return result
+
+
 def parent_compute_storage_report(policy):
     """Observe the allocation's single capacity sampler; never run another du."""
-    unavailable = dict(limit_bytes=policy['limit_bytes'], used_bytes=None,
+    limit = None if policy.get('filesystem_only') is True else policy['limit_bytes']
+    unavailable = dict(limit_bytes=limit, used_bytes=None,
                        accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE')
     try:
         sample = Path(policy['parent_compute_sample'])
@@ -1514,6 +1570,8 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
             or not sample.is_absolute()):
         raise ValueError('Worker storage requires a positive byte limit and absolute paths')
     identity = policy_identity(policy)
+    if identity.get('filesystem_only'):
+        return filesystem_only_report(identity, sample, measurement_only=measurement_only, cache_only=cache_only)
     excluded_paths = identity.get('excluded_paths', ())
     start, target = reclaim_watermarks(limit, proactive=proactive)
     caches = list(dict.fromkeys([*([prefix_cache] if prefix_cache else []), *cache_directories]))
@@ -1629,12 +1687,7 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                     # temporary copies; never offer based on an unsafe estimate.
                     cleanup_error = type(error).__name__ + ': ' + str(error)
                     used = policy_used_bytes(policy,roots,timeout=du_timeout,excluded_paths=excluded_paths)
-                filesystem_free = {}
-                for name in roots:
-                    root = Path(name)
-                    while not root.exists():
-                        root = root.parent
-                    filesystem_free[name] = shutil.disk_usage(root).free
+                filesystem_free = filesystem_free_by_root(roots)
                 min_free = limit // 10
                 low_roots = [name for name,free in filesystem_free.items() if free < min_free]
             except (OSError, ValueError, subprocess.SubprocessError) as error:

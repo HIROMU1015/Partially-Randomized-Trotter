@@ -67,7 +67,8 @@ class GatewayStorage:
     def report(self, policy, **_):
         if policy is None:
             return None
-        unavailable = dict(limit_bytes=policy['limit_bytes'], used_bytes=None,
+        limit = None if policy.get('filesystem_only') is True else policy['limit_bytes']
+        unavailable = dict(limit_bytes=limit, used_bytes=None,
                            accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE')
         try:
             data = json.loads(self.sample.read_bytes())
@@ -544,8 +545,9 @@ def main():
                 return record
 
             def unavailable():
+                limit = None if policy.get('filesystem_only') is True else policy['limit_bytes']
                 storage.atomic_json(sample, dict(policy=observer.policy_fingerprint(policy),
-                    sampled_epoch=time.time(), report=dict(limit_bytes=policy['limit_bytes'],
+                    sampled_epoch=time.time(), report=dict(limit_bytes=limit,
                     used_bytes=None, accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE')))
 
             while not stop_sampling.is_set():
