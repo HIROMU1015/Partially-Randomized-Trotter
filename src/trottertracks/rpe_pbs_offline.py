@@ -1622,7 +1622,7 @@ class OfflineSearch:
                 self.cpu_history = self.directory/('Q3_CPU.' + os.uname().nodename + '.sqlite3')
                 initialize_q3_cpu_history(self.cpu_history)
                 environment['RPE_NODE_Q3_CPU_DB'] = str(self.cpu_history)
-            if self.independent and getattr(self, 'allocation_deadline', None) is not None:
+            if self.independent and hasattr(self, 'allocation_deadline'):
                 policy = self.plan['round']['executor']['distributed'].get('pbs') or {}
                 rules = {k: policy[k] for k in ('task_seconds', 'q3_task_seconds', 'preparation_task_seconds',
                                                 'preparation_resource_observations', 'drain_seconds') if k in policy}

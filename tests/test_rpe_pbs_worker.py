@@ -299,6 +299,31 @@ class AdmissionTests(unittest.TestCase):
         worker._terminal_preparation_observations = {}
         return worker
 
+    def test_unbounded_worker_still_honors_stop_and_emits_json_null(self):
+        from trottertracks import _pipeline_pbs_q3_worker as transport
+        with patch.dict(sys.modules, {'trottertracks._collection_q3_worker': transport}):
+            from trottertracks import _pipeline_pbs_worker as pipeline
+        actual = dict(allocation(), walltime_seconds=None, remaining_seconds=None)
+        for module in (P, pipeline):
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as directory:
+                p = profile()
+                _, resources = module.allocation_profile(p, actual,
+                    environ=dict(PBS_JOBID='41.prism'), snapshot={})
+                old = self.worker(directory)
+                worker = module.AllocationWorker.__new__(module.AllocationWorker)
+                worker.__dict__.update(old.__dict__, deadline=None, last_heartbeat=-1,
+                                       pbs_resources=resources, slots=1, start_clock=P.stamp(),
+                                       exit_reason=None)
+                worker.heartbeat(force=True)
+                saved = json.loads((Path(directory)/'STATE.json').read_text())
+                self.assertIsNone(saved['remaining_seconds'])
+                self.assertTrue(saved['accepting'])
+                P.atomic(Path(directory)/'CONTROL.json', dict(stop=True))
+                worker.heartbeat(force=True)
+                saved = json.loads((Path(directory)/'STATE.json').read_text())
+                self.assertEqual(saved['state'], 'DRAINING')
+                self.assertFalse(saved['accepting'])
+
     def test_busy_preparation_readiness_does_not_block_q3_assignment(self):
         with tempfile.TemporaryDirectory() as directory:
             worker = self.worker(directory)

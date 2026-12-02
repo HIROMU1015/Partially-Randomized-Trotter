@@ -3021,12 +3021,10 @@ class DistributedExecutor(ConcurrentExecutor):
         return None
 
     def _fits_host_walltime(self, host, request):
-        from .rpe_pbs import fits_request
+        from .rpe_pbs import fits_local_pbs_request, fits_request
         horizon = getattr(self, 'local_pbs_horizon', None)
         if horizon and host == 'local':
-            remaining = horizon['deadline'] - time.monotonic()
-            return fits_request(request, {'pbs': dict(accepting=remaining > 0, remaining_seconds=remaining,
-                                minimum_task_seconds=horizon['minimum_task_seconds'])}, horizon['rules'], horizon['host'])
+            return fits_local_pbs_request(request, horizon)
         return fits_request(request, self.hosts.get(host, {}).get('resource_report'),
                             self.distributed.get('pbs') or {}, host)
 

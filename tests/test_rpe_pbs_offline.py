@@ -1489,7 +1489,8 @@ def test_legacy_delta_export_hot_journal_recovers_on_read(tmp_path):
             assert saved.execute('SELECT count(*) FROM results WHERE record LIKE ?',('"x%',)).fetchone()[0]==100
 
 
-def test_child_horizon_and_repeated_crash_through_normal_launch(tmp_path, monkeypatch):
+@pytest.mark.parametrize('deadline', [200., None])
+def test_child_horizon_and_repeated_crash_through_normal_launch(tmp_path, monkeypatch, deadline):
     import json
     import time
     from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
@@ -1508,19 +1509,21 @@ def test_child_horizon_and_repeated_crash_through_normal_launch(tmp_path, monkey
     search.validated_entry=ROOT/'scripts/run_rpe_schedule_search.py'
     now=[100.]
     monkeypatch.setattr(time,'monotonic',lambda:now[0])
-    search.allocation_deadline=200.
+    search.allocation_deadline=deadline
     search.parts = search.parts[:1]
     args = dict(disconnected=False,runnable=True,batch=4)
     assert search.advance(**args)
     ex=object.__new__(DistributedExecutor)
     ex.local_pbs_horizon=json.loads(launches[-1]['RPE_PBS_LOCAL_HORIZON'])
+    assert ex.local_pbs_horizon['deadline'] == deadline
     assert ex._fits_host_walltime('local', {'route':{'kind':'test'}})
-    assert not ex._fits_host_walltime('local', {'preparation':{'stage':'compile'}})
+    assert ex._fits_host_walltime('local', {'preparation':{'stage':'compile'}}) == (deadline is None)
     part=search.part
     for _ in range(6):
         now[0]+=35
         search.advance(**args)
-    assert len(launches)==2 and not ex._fits_host_walltime('local', {'route':{'kind':'test'}})
+    assert len(launches)==2
+    assert ex._fits_host_walltime('local', {'route':{'kind':'test'}}) == (deadline is None)
     saved=read(part/'BLOCK_STATUS.json')
     assert saved['status']=='WAITING_FOR_CHILD_INPUT' and saved['returncode']==1 and saved['child_failures']==2
     atomic(part/'KAPPA_STATE.json',dict(revision='new artificial input'))

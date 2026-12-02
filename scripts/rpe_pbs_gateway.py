@@ -77,6 +77,29 @@ def seconds(value):
     return values[0]*3600 + values[1]*60 + values[2]
 
 
+def requested_walltime(resources):
+    value = resources.get('walltime')
+    if value is not None and (not isinstance(value, str)
+            or not re.fullmatch(r'[0-9]+:[0-5][0-9]:[0-5][0-9]', value)
+            or seconds(value) <= 0):
+        raise ValueError('PBS walltime must be a positive HH:MM:SS value')
+    return value
+
+
+def allocation_walltime(job, *, requested=None, require_usage=False):
+    """Use PBS's effective limit, including defaults applied at submission."""
+    limit = job['Resource_List'].get('walltime')
+    if limit is None:
+        if requested is not None:
+            raise ValueError('PBS has not reported the requested allocation walltime')
+        return None, None
+    used = job.get('resources_used', {}).get('walltime')
+    if used is None and require_usage:
+        raise ValueError('PBS has not reported the reservation walltime usage')
+    wall = seconds(limit)
+    return wall, max(0, wall-seconds(used or '00:00:00'))
+
+
 def memory_bytes(value):
     match = re.fullmatch(r'(\d+)([kmgt]?b)?', str(value).lower())
     if not match:
@@ -108,11 +131,11 @@ def record_allocation(directory):
     resources = job['Resource_List']
     if int(resources.get('nodect', 1)) != 1:
         raise ValueError('Initial PBS worker requires a single allocated node')
-    wall = seconds(resources['walltime'])
-    used = seconds(job.get('resources_used', {}).get('walltime', '00:00:00'))
+    requested = read(directory/'SPEC.json', {}).get('resources', {}).get('walltime')
+    wall, remaining = allocation_walltime(job, requested=requested)
     allocation = dict(job_id=job_id, ncpus=int(resources['ncpus']),
         memory_bytes=memory_bytes(resources['mem']), walltime_seconds=wall,
-        remaining_seconds=max(0, wall-used), select_nodes=1,
+        remaining_seconds=remaining, select_nodes=1,
         exec_host=job.get('exec_host'), exec_vnode=job.get('exec_vnode'),
         allocation_source='PBS_QSTAT_RESOURCE_LIST', recorded_epoch=time.time())
     atomic(directory/'ALLOCATION.json', allocation)
@@ -172,7 +195,8 @@ def ensure_legacy(root, spec):
         resources = spec['resources']
         if type(resources['ncpus']) is not int or resources['ncpus'] < 1:
             raise ValueError('Explicit positive PBS ncpus required')
-        memory_bytes(resources['mem']); seconds(resources['walltime'])
+        memory_bytes(resources['mem'])
+        walltime = requested_walltime(resources)
         if resources['queue'] not in ('workq', 'large'):
             raise ValueError('Unconfigured queue')
         profile = dict(spec['profile']); profile['pbs'] = dict(profile.get('pbs') or {}, allocation_dir=str(directory))
@@ -183,7 +207,7 @@ def ensure_legacy(root, spec):
         script = '\n'.join([
             '#!/bin/bash', '#PBS -N RPE' + token[:12], '#PBS -q ' + resources['queue'],
             '#PBS -l select=1:ncpus=%d:mem=%s' % (resources['ncpus'], resources['mem']),
-            '#PBS -l walltime=' + resources['walltime'], '#PBS -r n',
+            *(['#PBS -l walltime=' + walltime] if walltime is not None else []), '#PBS -r n',
             '#PBS -h' if resources.get('initial_hold') else '# RPE submission hold disabled',
             '#PBS -o ' + str(directory/'PBS.stdout'), '#PBS -e ' + str(directory/'PBS.stderr'),
             'set -eu', 'umask 077',

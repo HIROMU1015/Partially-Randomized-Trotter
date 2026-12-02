@@ -527,12 +527,8 @@ def supervise(attempt):
         PBSAttempt.before_launch(attempt, PBSAttempt.local_supervisor(attempt), exclusive)
         if local_horizon := os.environ.get('RPE_PBS_LOCAL_HORIZON'):
             # A queued assignment or a slow dry-check may have consumed the remaining margin.
-            from .rpe_pbs import fits_request
-            horizon = json.loads(local_horizon)
-            remaining = horizon['deadline'] - time.monotonic()
-            if not fits_request(assignment['request'], {'pbs': dict(accepting=remaining > 0,
-                    remaining_seconds=remaining, minimum_task_seconds=horizon['minimum_task_seconds'])},
-                    horizon['rules'], horizon['host']):
+            from .rpe_pbs import fits_local_pbs_request
+            if not fits_local_pbs_request(assignment['request'], json.loads(local_horizon)):
                 raise ValueError('PBS allocation has insufficient remaining time before execution')
         exclusive(attempt / 'SCIENTIFIC_STARTING.json', dict(epoch=time.time(), automatic_retry=False))
         _run_adapter(profile, attempt, 'execute', attempt)

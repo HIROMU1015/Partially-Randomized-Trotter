@@ -99,7 +99,8 @@ def allocation_profile(profile, allocation, *, environ=None, snapshot=None):
         raise ValueError('PBS worker supports exactly one allocated node')
     ncpus = int(_positive(allocation['ncpus'], 'allocation ncpus'))
     memory = int(_positive(allocation['memory_bytes'], 'allocation memory_bytes'))
-    _positive(allocation['walltime_seconds'], 'allocation walltime_seconds')
+    if allocation['walltime_seconds'] is not None:
+        _positive(allocation['walltime_seconds'], 'allocation walltime_seconds')
     resolved = deepcopy(profile)
     pbs = resolved['pbs']
     threads = int(_positive(pbs.get('library_threads', 1), 'library_threads'))
@@ -579,10 +580,15 @@ class AllocationWorker(Worker):
         return snapshot
 
     def remaining(self):
-        return max(0., self.deadline - time.monotonic())
+        return math.inf if self.deadline is None else max(0., self.deadline - time.monotonic())
+
+    def reported_remaining(self):
+        remaining = self.remaining()
+        return None if remaining == math.inf else remaining
 
     def accepting(self):
-        return not getattr(self,'paused',False) and not self.draining and not self.stop.is_set() and self.remaining() > self.drain_seconds + self.minimum_task_seconds
+        return (not getattr(self,'paused',False) and not self.draining and not self.stop.is_set()
+                and self.remaining() > self.drain_seconds + self.minimum_task_seconds)
 
     def _sync_drain(self, control):
         """Admission pause is reversible; a real session STOP is not."""
@@ -612,7 +618,7 @@ class AllocationWorker(Worker):
                      hostname=socket.gethostname(), pid=os.getpid(),
                      source_sha=self.profile['pbs']['worker_source'],
                      resources=self.pbs_resources, capacity=self.slots,
-                     remaining_seconds=self.remaining(),
+                     remaining_seconds=self.reported_remaining(),
                      start_clock=self.start_clock,
                      exit_reason=self.exit_reason,rollover_guard=True,partition_handoff_protocol=(getattr(getattr(self,"offline_search",None),"plan",{}).get("settings",{}).get("partition_contact_protocol",1)))
         if getattr(self, 'offline_search', None) is not None:
@@ -630,7 +636,7 @@ class AllocationWorker(Worker):
         if endpoint == '/v1/poll':
             payload = deepcopy(payload)
             pbs = dict(job_id=self.pbs_resources['actual']['job_id'],
-                       remaining_seconds=self.remaining(),
+                       remaining_seconds=self.reported_remaining(),
                        minimum_task_seconds=self.minimum_task_seconds,
                        drain_seconds=self.drain_seconds, accepting=self.accepting())
             if 'sized_task_memory_bytes' in self.profile['pbs']:
@@ -657,7 +663,7 @@ class AllocationWorker(Worker):
             save_state(attempt, 'UNKNOWN', reason='PBS_ADMISSION_DEADLINE_BEFORE_LAUNCH',
                        scientific_execution_started=False, automatic_retry=False)
             event(self.profile, 'PBS_ADMISSION_HOLD', job_id=Path(attempt).parent.name,
-                  attempt_id=Path(attempt).name, remaining_seconds=self.remaining())
+                  attempt_id=Path(attempt).name, remaining_seconds=self.reported_remaining())
             return
         super()._launch(attempt)
 
@@ -719,9 +725,11 @@ def run(profile_path, *, allocation_dir=None, poll_seconds=1.):
     directory = Path(profile['pbs']['allocation_dir']).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     allocation = read(directory / 'ALLOCATION.json')
-    remaining = min(float(allocation.get('remaining_seconds', allocation['walltime_seconds'])),
-                    float(allocation['walltime_seconds']))
-    deadline = time.monotonic() + remaining
+    walltime = allocation['walltime_seconds']
+    deadline = None
+    if walltime is not None:
+        remaining = min(float(allocation.get('remaining_seconds', walltime)), float(walltime))
+        deadline = time.monotonic() + remaining
     resolved, resources = allocation_profile(profile, allocation)
     for variable in THREAD_VARIABLES:
         os.environ[variable] = str(resources['library_threads'])

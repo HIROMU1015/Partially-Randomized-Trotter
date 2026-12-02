@@ -878,8 +878,21 @@ def fits_request(request, report, settings, host_id=None):
         required = task_memory_estimate(request, settings, host_id)
         if required is None or required > slot_memory:
             return False
-    return (pbs.get('accepting', False) and
-            pbs.get('remaining_seconds', 0) >= estimate + settings.get('drain_seconds', 30))
+    remaining = pbs.get('remaining_seconds', 0)
+    return (pbs.get('accepting', False) and (remaining is None
+            or remaining >= estimate + settings.get('drain_seconds', 30)))
+
+
+def fits_local_pbs_request(request, horizon):
+    deadline = horizon['deadline']
+    remaining = None if deadline is None else deadline - time.monotonic()
+    return fits_request(request, {'pbs': dict(accepting=remaining is None or remaining > 0,
+        remaining_seconds=remaining, minimum_task_seconds=horizon['minimum_task_seconds'])},
+        horizon['rules'], horizon['host'])
+
+
+def minimum_pbs_remaining(*limits):
+    return min((limit for limit in limits if limit is not None), default=None)
 
 
 def apply_q3_adapter(distributed, selection):
@@ -1776,7 +1789,8 @@ class PbsManager:
                 admission = (payload.get('resource_report') or {}).get('pbs')
                 current = allocation.get('worker') or {}
                 if admission is not None:
-                    admission['remaining_seconds'] = min(admission.get('remaining_seconds',0), current.get('remaining_seconds',0))
+                    admission['remaining_seconds'] = minimum_pbs_remaining(
+                        admission.get('remaining_seconds',0), current.get('remaining_seconds',0))
                     admission['accepting'] = admission.get('accepting',False) and current.get('accepting',False)
                     spec = self.state['allocations'][token]['spec']
                     if spec['profile'].get('pbs', {}).get('per_task_resources'):
@@ -1789,8 +1803,8 @@ class PbsManager:
                         admission.pop('resource_pool', None)
                     record=self.state['allocations'][token]
                     if record.get('launcher_rollover_requested'):
-                        admission['remaining_seconds']=min(admission['remaining_seconds'],
-                                                          self._rollover_backfill_remaining(record))
+                        admission['remaining_seconds']=minimum_pbs_remaining(admission['remaining_seconds'],
+                                                                           self._rollover_backfill_remaining(record))
                         admission['accepting']=(admission['accepting'] and admission['remaining_seconds']>0
                                                 and current.get('rollover_guard') is True)
                         # Do not put new rollover work into a delayed standby

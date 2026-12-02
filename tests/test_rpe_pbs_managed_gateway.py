@@ -246,6 +246,10 @@ def test_continuation_reuses_keeper_with_separate_spools_and_fences_old_owner(tm
     with pytest.raises(ValueError,match='has been stopped'):
         ensure(other,stopped)
     assert P.managed_owner(P.managed_pool(old,host))['namespace'] == old.name
+    walltime = job['Resource_List'].pop('walltime')
+    with pytest.raises(ValueError,match='has not reported the requested allocation walltime'):
+        ensure(new,second)
+    job['Resource_List']['walltime'] = walltime
     del job['resources_used']
     with pytest.raises(ValueError,match='has not reported.*walltime'):
         ensure(new,second)
@@ -424,9 +428,13 @@ def test_legacy_token_is_not_converted_or_resubmitted(tmp_path,scheduler):
 
 @pytest.mark.parametrize('new_run', [False, True])
 @pytest.mark.parametrize('named', [False, True])
-def test_keeper_runs_two_artificial_workers_in_one_reservation(tmp_path,scheduler,monkeypatch,new_run,named):
+@pytest.mark.parametrize('walltime_mode', ['explicit', 'pbs_default', 'unset'])
+def test_keeper_runs_two_artificial_workers_in_one_reservation(tmp_path,scheduler,monkeypatch,new_run,named,walltime_mode):
     root=tmp_path/'run'; next_root=tmp_path/'continuation' if new_run else root
     host='pbs-h8-0'; a=spec(root,'old',host); b=spec(next_root,'new',host,version='v2')
+    if walltime_mode != 'explicit':
+        a['resources'].pop('walltime')
+        b['resources'].pop('walltime')
     if named:
         G.handle(tmp_path/P.RESERVED_NODES,dict(action='reserve_nodes',slots=['standby'],resources=a['resources']))
         reservation = dict(slot='standby',minimum_remaining_seconds=30)
@@ -438,11 +446,17 @@ def test_keeper_runs_two_artificial_workers_in_one_reservation(tmp_path,schedule
         script=Path(s['transport_root'])/'scripts'/'run_rpe_pbs_worker.py';script.parent.mkdir(parents=True)
         script.write_text('import argparse,json\nfrom pathlib import Path\np=argparse.ArgumentParser();p.add_argument("--profile");a=p.parse_args();d=Path(a.profile).parent\nassert json.loads((d/"ALLOCATION.json").read_text())["job_id"]=="1.prism"\n(d/"ARTIFICIAL_RETURN.json").write_text(json.dumps({"job":"1.prism","version":json.loads(Path(a.profile).read_text())["pbs"]["worker_source"]}))\n(d/"STATE.json").write_text(json.dumps({"state":"EXITED","accepting":False}))\n')
     pilot=ensure(root,a)['pilot'];gen=scheduler.submissions[0];scheduler.jobs['1.prism']['job_state']='R'
+    assert ('#PBS -l walltime=' in (gen/'worker.pbs').read_text()) == (walltime_mode=='explicit')
+    job = scheduler.jobs['1.prism']
+    if walltime_mode == 'pbs_default':
+        job['Resource_List']['walltime'] = '03:00:00'
+        job['resources_used']['walltime'] = '00:01:00'
+    elif walltime_mode == 'unset':
+        job.pop('resources_used')
     if new_run:
         b['managed_handoff']=dict(namespace=root.name,session='old',pilot_token=pilot,
                                   job_id='1.prism',minimum_remaining_seconds=30)
-    actual=dict(job_id='1.prism',ncpus=16,memory_bytes=64*1024**3,walltime_seconds=43200,remaining_seconds=43200)
-    monkeypatch.setattr(G,'record_allocation',lambda directory:actual)
+    monkeypatch.setenv('PBS_JOBID','1.prism')
     monkeypatch.setattr(P.ctypes,'CDLL',lambda *a,**k:SimpleNamespace(prctl=lambda *a:0))
     waitpid=P.os.waitpid
     monkeypatch.setattr(P.os,'waitpid',lambda pid,*a: (_ for _ in ()).throw(ChildProcessError()) if pid == -1 else waitpid(pid,*a))
@@ -469,6 +483,14 @@ def test_keeper_runs_two_artificial_workers_in_one_reservation(tmp_path,schedule
         d=namespace/'allocations'/sess
         assert G.read(d/'ARTIFICIAL_RETURN.json')==dict(job='1.prism',version=ver)
         assert G.read(d/'SESSION_END.json')['returncode']==0
+        saved=G.read(d/'ALLOCATION.json')
+        expected={'explicit':43200,'pbs_default':10800,'unset':None}[walltime_mode]
+        assert saved['walltime_seconds']==expected
+        if expected is None:
+            assert saved['remaining_seconds'] is None
+        else:
+            budget=expected-(60 if walltime_mode=='pbs_default' else 0)
+            assert budget-5 <= saved['remaining_seconds'] <= budget
 
 
 def test_gateway_packaging_default_and_explicit_shared_mode(tmp_path):

@@ -213,8 +213,11 @@ def prepare_generation(pool, resources, predecessor=None, *, after_exit=False, w
     command = [sys.executable, '-B', str(Path(sys.argv[0]).resolve()),
                '--serve', str(directory)]
     script = ['#!/bin/bash', '#PBS -N RPE' + token[:12], '#PBS -q ' + resources['queue'],
-              '#PBS -l select=1:ncpus={ncpus}:mem={mem}'.format(**resources),
-              '#PBS -l walltime=' + resources['walltime'], '#PBS -r n']
+              '#PBS -l select=1:ncpus={ncpus}:mem={mem}'.format(**resources)]
+    walltime = gateway.requested_walltime(resources)
+    if walltime is not None:
+        script.append('#PBS -l walltime=' + walltime)
+    script.append('#PBS -r n')
     if exclusive_host:
         script.append('#PBS -l place=exclhost')
     if after_exit:
@@ -582,13 +585,11 @@ def bind_run_handoff(root, local_pool, pool, source, spec):
             or observed['scheduler'].get('Job_Name') != 'RPE'+current[:12]):
         raise ValueError('The selected physical PBS reservation is no longer running')
     resources = observed['scheduler'].get('Resource_List', {})
-    used = observed['scheduler'].get('resources_used', {}).get('walltime')
-    if used is None:
-        raise ValueError('PBS has not reported the selected reservation walltime usage')
-    remaining = gateway.seconds(resources['walltime']) - gateway.seconds(used)
+    _, remaining = gateway.allocation_walltime(observed['scheduler'],
+        requested=fixed['resources'].get('walltime'), require_usage=True)
     need = spec['resources']
     minimum = transfer['minimum_remaining_seconds']
-    if (type(minimum) is not int or minimum < 0 or remaining <= minimum
+    if (type(minimum) is not int or minimum < 0 or (remaining is not None and remaining <= minimum)
             or not compatible_resources(fixed['resources'], need)
             or int(resources['ncpus']) < need['ncpus']
             or gateway.memory_bytes(resources['mem']) < gateway.memory_bytes(need['mem'])):
@@ -645,12 +646,10 @@ def bind_reserved_node(root, local_pool, pool, spec):
     actual = row['scheduler']['Resource_List']
     have = read(generation/'SPEC.json')['resources']
     need = spec['resources']
-    used = row['scheduler'].get('resources_used', {}).get('walltime')
-    if row['status'] == 'R' and used is None:
-        raise ValueError('PBS has not reported the named reservation walltime usage')
+    _, remaining = gateway.allocation_walltime(row['scheduler'],
+        requested=have.get('walltime'), require_usage=row['status'] == 'R')
     minimum = (spec.get('managed_reservation') or {}).get('minimum_remaining_seconds', 0)
-    remaining = gateway.seconds(actual['walltime']) - gateway.seconds(used or '00:00:00')
-    if (type(minimum) is not int or minimum < 0 or remaining <= minimum
+    if (type(minimum) is not int or minimum < 0 or (remaining is not None and remaining <= minimum)
             or not compatible_resources(have, need) or int(actual['ncpus']) < need['ncpus']
             or gateway.memory_bytes(actual['mem']) < gateway.memory_bytes(need['mem'])):
         raise ValueError('Named PBS reservation lacks CPU, RAM or remaining walltime')
@@ -703,13 +702,11 @@ def reserved_nodes_action(root, value):
     if len(set(slots)) != len(slots):
         raise ValueError('Supply distinct named PBS reservation slots')
     resources = value['resources']
-    if (not isinstance(resources, dict) or set(resources) != {'queue','ncpus','mem','walltime'}
+    if (not isinstance(resources, dict) or set(resources)-{'walltime'} != {'queue','ncpus','mem'}
             or resources['queue'] not in ('workq','large') or type(resources['ncpus']) is not int
-            or resources['ncpus'] < 1 or gateway.memory_bytes(resources['mem']) < 1
-            or not isinstance(resources['walltime'],str)
-            or not re.fullmatch(r'[0-9]+:[0-5][0-9]:[0-5][0-9]',resources['walltime'])
-            or gateway.seconds(resources['walltime']) < 1):
-        raise ValueError('Supply explicit PBS queue, CPU, RAM and walltime')
+            or resources['ncpus'] < 1 or gateway.memory_bytes(resources['mem']) < 1):
+        raise ValueError('Supply explicit PBS queue, CPU and RAM')
+    gateway.requested_walltime(resources)
     return reserved_node_snapshot(root, slots, resources=resources)
 
 
@@ -894,7 +891,8 @@ def attach_managed(root, spec):
     resources = spec['resources']
     if type(resources['ncpus']) is not int or resources['ncpus'] < 1:
         raise ValueError('Explicit positive PBS ncpus required')
-    gateway.memory_bytes(resources['mem']); gateway.seconds(resources['walltime'])
+    gateway.memory_bytes(resources['mem'])
+    gateway.requested_walltime(resources)
     if resources['queue'] not in ('workq', 'large'):
         raise ValueError('Unconfigured queue')
     local_pool = managed_pool(root, host)
@@ -1273,14 +1271,16 @@ def serve(generation):
     generation_spec = retry_session_io(read, generation/'SPEC.json')
     predecessor = generation_spec.get('predecessor')
     after_exit = generation_spec.get('after_predecessor_exit') is True
+    requested = generation_spec['resources'] if generation_spec.get('run_managed') else RESOURCES
     while True:
         try:
             actual = gateway.record_allocation(generation)
             if predecessor:
                 observed = physical(pool, generation.name)
+                expected_wall = (requested if generation_spec.get('run_managed') else SUCCESSOR_RESOURCES).get('walltime')
                 if (observed['status'] != 'R' or observed['job_id'] != actual['job_id'] or
                         observed['scheduler'].get('Job_Name') != 'RPE'+generation.name[:12] or
-                        actual['walltime_seconds'] != gateway.seconds((generation_spec['resources'] if generation_spec.get('run_managed') else SUCCESSOR_RESOURCES)['walltime'])):
+                        (expected_wall is not None and actual['walltime_seconds'] != gateway.seconds(expected_wall))):
                     raise ValueError('Successor scheduler receipt differs')
             break
         except (KeyError, OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -1291,14 +1291,14 @@ def serve(generation):
                 return
             time.sleep(5)
     job_id = actual['job_id']
-    requested = generation_spec['resources'] if generation_spec.get('run_managed') else RESOURCES
     if (actual['ncpus'] != requested['ncpus'] or actual['memory_bytes'] != gateway.memory_bytes(requested['mem'])):
         raise ValueError('Scheduler allocation differs from requested pool')
     # PBS is Linux. Reap detached supervisors from a finished worker before
     # lending its resource pool to a different run, including UNKNOWN exits.
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise OSError(ctypes.get_errno(), 'Cannot track detached worker children')
-    deadline = time.monotonic() + actual['remaining_seconds']
+    remaining = actual['remaining_seconds']
+    deadline = float('inf') if remaining is None else time.monotonic() + remaining
     with retry_session_io((generation/'NODE.lock').open, 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if predecessor and generation_spec.get('retain_predecessor'):
@@ -1343,7 +1343,8 @@ def serve(generation):
                        '--profile', str(directory/'PROFILE.json')]
             def record_session_allocation():
                 atomic(directory/'ALLOCATION.json', dict(actual,
-                       remaining_seconds=max(0, int(deadline-time.monotonic())), recorded_epoch=time.time()))
+                       remaining_seconds=None if remaining is None else max(0, int(deadline-time.monotonic())),
+                       recorded_epoch=time.time()))
             with retry_session_io((directory/'PBS.stdout').open,'ab') as out, retry_session_io((directory/'PBS.stderr').open,'ab') as err:
                 retry_session_io(record_session_allocation)
                 returncode = 127
