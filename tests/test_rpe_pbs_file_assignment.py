@@ -420,6 +420,18 @@ def test_prepare_two_nodes_one_fixed_plan_and_budget(tmp_path, monkeypatch, mole
                 assignment.validate(root.parent.with_name('H6')/root.name, spec, plan)
         else:
             assert root.parent == tmp_path/'remote'
+    fleet = {host: spec for host, _, _, spec, _ in packets}
+    for spec in fleet.values():
+        spec['profile']['storage_limit'].update(limit_bytes=100*1024**3,
+            reclaim_start_bytes=40*1024**3, reclaim_target_bytes=35*1024**3)
+    assignment.validate_fleet(plan, fleet)
+    fleet[HOSTS[0]]['profile']['storage_limit']['reclaim_target_bytes'] = 34*1024**3
+    with pytest.raises(ValueError, match='same molecule storage quota, cleanup policy'):
+        assignment.validate_fleet(plan, fleet)
+    fleet[HOSTS[0]]['profile']['storage_limit'].update(reclaim_target_bytes=35*1024**3,
+                                                      reclaim_ended_provider_sources=True)
+    with pytest.raises(ValueError, match='same molecule storage quota, cleanup policy'):
+        assignment.validate_fleet(plan, fleet)
 
 
 def test_single_packet_unchanged_and_undersized_or_different_quota_rejected(tmp_path, monkeypatch):

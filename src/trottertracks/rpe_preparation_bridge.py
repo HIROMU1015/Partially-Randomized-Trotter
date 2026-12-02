@@ -1134,9 +1134,12 @@ class DistributedPreparationBridge:
         cache = self.executor.artifact_cache
         input_name = output+'/df_prices/INPUTS.json'
         input_sha = preparation['inputs'][input_name]
-        if cache.missing([input_sha, *(manifest[name] for name in candidates)]):
+        try:
+            raw = cache.read_verified_bytes(input_sha)
+        except FileNotFoundError:
             return None
-        raw = cache.path(input_sha).read_bytes()
+        if cache.missing(manifest[name] for name in candidates):
+            return None
         command = preparation['command']
         fixed_commit = command[command.index('--inputs-commit')+1]
 

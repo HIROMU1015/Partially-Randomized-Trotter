@@ -148,9 +148,7 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
     budget = budgets.get(spec['stage'], 0)
     try:
         plan_sha = spec['inputs']['PLAN.json']
-        if executor.artifact_cache.missing([plan_sha]):
-            return None
-        plan = json.loads(executor.artifact_cache.path(plan_sha).read_bytes())
+        plan = json.loads(executor.artifact_cache.read_verified_bytes(plan_sha))
         targets_pos = spec['command'].index('--targets') + 1
         targets = json.loads(spec['command'][targets_pos])
         selected = list(leaves(plan, spec['stage'], targets))
@@ -165,7 +163,7 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
         outputs = [name, event_name] if event_name in spec['outputs'] else [name]
         if all(path in saved for path in outputs):
             try:
-                value = json.loads(executor.artifact_cache.path(saved[name]).read_bytes())
+                value = json.loads(executor.artifact_cache.read_verified_bytes(saved[name]))
                 if value.get('owner') != plan['owner']:
                     return None
             except (OSError, ValueError, AttributeError):

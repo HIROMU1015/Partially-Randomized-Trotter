@@ -251,9 +251,36 @@ class ArtifactCache:
         return dict(files=count, bytes=size)
 
     def get(self, hashes):
-        missing = self.missing(hashes)
+        blobs, missing = {}, []
+        for sha in dict.fromkeys(hashes):
+            try:
+                raw = self.read_verified_bytes(sha)
+            except FileNotFoundError:
+                missing.append(sha)
+                continue
+            blobs[sha] = base64.b64encode(raw).decode('ascii')
         if missing:raise ValueError('Missing cached artifacts: ' + ','.join(missing))
-        return {sha:base64.b64encode(self.path(sha).read_bytes()).decode('ascii') for sha in dict.fromkeys(hashes)}
+        return blobs
+
+    def read_verified_bytes(self, sha):
+        """Read a blob and verify the same bytes the caller will consume."""
+        path = self.path(sha)
+        try:
+            before = self._identity(path)
+        except FileNotFoundError:
+            if self.missing([sha]):
+                raise
+            before = self._identity(path)
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != sha:
+            self._verified.pop(sha, None)
+            raise ValueError('Corrupt cached artifact: '+sha)
+        after = self._identity(path)
+        if before[:4] != after[:4]:
+            raise ValueError('Cached artifact changed during verification: '+sha)
+        if before == after:
+            self._verified[sha] = after
+        return raw
 
     def materialize(self, manifest, destination, *, immutable=False):
         """Publish verified blobs at their named paths. Workspaces get private copies."""
@@ -278,7 +305,10 @@ class ArtifactCache:
                     except FileExistsError:
                         pass  # Another reader materialized the result first.
                     except OSError as error:
-                        if error.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK):
+                        # An immutable archive can be readable while its
+                        # filesystem forbids creating another hardlink.
+                        if error.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK,
+                                               errno.EROFS, errno.EPERM, errno.EACCES):
                             raise
                     else:
                         after=self._identity(source)

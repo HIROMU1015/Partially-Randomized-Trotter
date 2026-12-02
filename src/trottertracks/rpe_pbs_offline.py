@@ -1539,6 +1539,8 @@ class OfflineSearch:
                 # Existing blocks may have been created before live local
                 # readiness was connected. This changes no physical inputs.
                 if self.independent and name == 'ROUND.json':
+                    from .rpe_worker_storage import RECLAIM_WATERMARK_FIELDS, reclaim_watermarks
+
                     migrated = deepcopy(previous)
                     settings = migrated['executor']['distributed']
                     if 'host_eligibility' not in settings:
@@ -1593,11 +1595,18 @@ class OfflineSearch:
                                     old_profile['slot_policy'][key] = new_profile['slot_policy'][key]
                         old_quota = old_profile.get('storage_limit') or {}
                         new_quota = new_profile.get('storage_limit') or {}
-                        if (old_quota.get('limit_bytes') == new_quota.get('limit_bytes')
+                        old_limit, new_limit = old_quota.get('limit_bytes'), new_quota.get('limit_bytes')
+                        explicit = any(key in quota for quota in (old_quota, new_quota)
+                                       for key in RECLAIM_WATERMARK_FIELDS)
+                        if ((old_limit == new_limit or explicit and type(new_limit) is int and new_limit > 0)
                                 and 'roots' in old_quota and 'roots' in new_quota
                                 and set(old_quota['roots']) == set(new_quota['roots'])):
+                            if explicit:
+                                reclaim_watermarks(new_limit, proactive=True, policy=new_quota)
+                                old_quota['limit_bytes'] = new_limit
                             old_quota['roots'] = deepcopy(new_quota['roots'])
-                            for key in ('sealed_roots', 'parallel_usage_scan', 'filesystem_only'):
+                            for key in ('sealed_roots', 'parallel_usage_scan', 'filesystem_only',
+                                        'reclaim_ended_provider_sources', *RECLAIM_WATERMARK_FIELDS):
                                 if key in new_quota:
                                     old_quota[key] = deepcopy(new_quota[key])
                                 else:

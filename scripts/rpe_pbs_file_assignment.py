@@ -169,10 +169,11 @@ def validate_fleet(plan, sessions):
     # One molecule's storage limit remains shared, not one quota per node.
     policies = [s['profile'].get('storage_limit') for s in sessions.values()]
     quotas = {(p['limit_bytes'], tuple(sorted(set(p['roots']))), tuple(sorted(set(p.get('sealed_roots', ())))),
-               p.get('filesystem_only') is True)
+               p.get('filesystem_only') is True, p.get('reclaim_start_bytes'), p.get('reclaim_target_bytes'),
+               p.get('reclaim_ended_provider_sources') is True)
               for p in policies if p}
     if any(not p for p in policies) or len(quotas) != 1:
-        raise ValueError('Multi-node independent search requires the same molecule storage quota and roots')
+        raise ValueError('Multi-node independent search requires the same molecule storage quota, cleanup policy and roots')
     for s in sessions.values():
         policy = s['profile']['storage_limit']
         if not any(Path(s['profile']['pbs']['independent_root']).is_relative_to(Path(root)) for root in policy['roots']):

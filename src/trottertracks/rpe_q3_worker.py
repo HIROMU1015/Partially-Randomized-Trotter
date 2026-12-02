@@ -304,7 +304,7 @@ def validate_assignment(profile, assignment, *, runtime_cache=None):
                                                        for root in policy.get('roots',()))):
             identity=Storage.policy_identity(policy)
             if not any(cache.is_relative_to(Path(root)) for root in identity.get('excluded_paths',())):
-                _,target=Storage.reclaim_watermarks(limit,proactive=True)
+                _,target=Storage.reclaim_watermarks(limit,proactive=True,policy=identity)
                 # Split the disposable allowance among the distinct
                 # monitored prefix caches rather than giving each the quota.
                 execution['prefix_cache_max_bytes']=Storage.implicit_prefix_budget(

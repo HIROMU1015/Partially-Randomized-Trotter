@@ -1,8 +1,10 @@
 """Artificial accepted preparation receipts; never call a scientific provider."""
 from contextlib import closing
 import base64
+import errno
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -16,7 +18,8 @@ from trottertracks.rpe_preparation_artifacts import ArtifactCache
 from trottertracks.rpe_q3_coordinator import digest
 
 
-def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports=False, retired_diagnostic=False):
+def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports=False, retired_diagnostic=False,
+            extra_leaf=False, split_batches=False, mismatched_profile=False):
     prior=tmp_path/'prior';run=tmp_path/'new';prior.mkdir();run.mkdir()
     for name in ('LAUNCH.json','EXIT.json'):
         (prior/name).write_text(json.dumps({'invocation_id':'ended'}))
@@ -26,8 +29,9 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
               scope={'system':'H8','price_paths':1},price_cohort='fixed-cohort',
               cases=[dict(rounds=[cell,another])],
               designs=[dict(anchors=[cell,another],holdout=None)])
-    packet=dict(plan,cases=[dict(rounds=[cell])] if stage=='signal' else [],
-                designs=[] if stage=='signal' else [dict(anchors=[cell],holdout=None)])
+    batch = [cell, another] if extra_leaf else [cell]
+    packet=dict(plan,cases=[dict(rounds=batch)] if stage=='signal' else [],
+                designs=[] if stage=='signal' else [dict(anchors=batch,holdout=None)])
     settings=dict(plan={'sha256':'a'*64},provider_source={'commit':'b'*40,'files':{'source.py':'c'*64}},
                   assets={'kind':'directory','files':{'asset':'d'*64},'controller_path':'fixed'},
                   openblas_coretype='HASWELL')
@@ -38,43 +42,57 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
         old.put({checksum:base64.b64encode(raw).decode()})
         return checksum
     packet_sha=put(json.dumps(packet).encode())
-    request=preparation_request(packet,packet_sha,stage,[['leaf',0]],
-                source=settings['provider_source'],assets=settings['assets'],openblas_coretype='HASWELL')
-    request['request_id']='job'
-    if legacy_imports:request['preparation']['runtime_requirements']['imports']=['numpy']
-    req_sha=digest(request)
-    prep=request['preparation']
-    name=prep['outputs'][0];manifest={}
-    value={'owner':plan['owner'],'candidate':dict(cell,id='wrong') if changed_candidate else cell,'data':'saved exact bytes'}
-    if stage!='signal':
-        side=prep['outputs'][1];manifest[side]=put(b'artificial events')
-        value.update(index=0,cohort=plan['price_cohort'],compiler=plan['compiler'],
-                     events={'sha256':manifest[side],'size_bytes':len(b'artificial events'),'file':Path(side).name})
-    manifest[name]=put(json.dumps(value).encode())
-    process={'returncode':0,'signal':None}
-    receipt=dict(source=prep['source'],returncode=0,signal=None,
-        runtime={'openblas_coretype':'HASWELL','packages':prep['runtime_requirements']['packages']},
-        numerical_environment={'OPENBLAS_CORETYPE':'HASWELL','OPENBLAS_NUM_THREADS':'1',
-                               'OMP_NUM_THREADS':'1','MKL_NUM_THREADS':'1'})
-    outcome=dict(status='PREPARATION_COMPLETE',request_id='job',request_sha256=req_sha,
-                 stage=stage,source_manifest=prep['source'],artifacts=manifest)
-    stage_dir=prior/'distributed/transfers/job/attempt';stage_dir.mkdir(parents=True)
-    files={}
-    for filename,obj in (('PROCESS_RETURN.json',process),('OUTCOME.json',outcome),
-                         ('PREPARATION_RECEIPT.json',receipt)):
-        raw=json.dumps(obj).encode();(stage_dir/filename).write_bytes(raw)
-        files[filename]=base64.b64encode(raw).decode()
-    if retired_diagnostic:
-        published=prior/'jobs'/('PREPARATION:'+stage)/'job';published.mkdir(parents=True)
-        raw=b'fixed archived timing\n';(published/'TRANSPORT_TIMING.jsonl').write_bytes(raw)
-        files['TRANSPORT_TIMING.jsonl']=base64.b64encode(raw).decode()
+    manifest={}
+    for item in batch:
+        basename = f"signals/{item['id']}.json" if stage == 'signal' else f"prices/{item['id']}-0.json"
+        value={'owner':plan['owner'],'candidate':dict(item,id='wrong') if changed_candidate else item,
+               'data':'saved exact bytes'}
+        if stage!='signal':
+            side = str(Path(basename).with_suffix('.events.json.xz'))
+            events = ('artificial events for '+item['id']).encode()
+            manifest[side]=put(events)
+            value.update(index=0,cohort=plan['price_cohort'],compiler=plan['compiler'],
+                         events={'sha256':manifest[side],'size_bytes':len(events),'file':Path(side).name})
+        manifest[basename]=put(json.dumps(value).encode())
     contract={'evaluation':{'fixed_plan_sha256':settings['plan']['sha256']}}
     db=prior/'distributed/QUEUE.sqlite3'
     with closing(sqlite3.connect(db)) as con, con:
         con.execute('CREATE TABLE jobs(job_id,attempt_id,host_id,request,contract,request_sha256,completion_sha256,eligibility,state,adopted_epoch,method)')
-        con.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?)',('job','attempt','synthetic',
-                    json.dumps(request),json.dumps(contract),req_sha,digest(files),'null','ACCEPTED',1,'PREPARATION:'+stage))
+        batches = [[item] for item in batch] if split_batches else [batch]
+        for index, items in enumerate(batches):
+            job = 'job' if index == 0 else f'job-{index}'
+            request=preparation_request(packet,packet_sha,stage,[[item['id'],0] for item in items],
+                        source=settings['provider_source'],assets=settings['assets'],openblas_coretype='HASWELL')
+            request['request_id'] = job
+            prep=request['preparation']
+            if legacy_imports:prep['runtime_requirements']['imports']=['numpy']
+            req_sha=digest(request)
+            process={'returncode':0,'signal':None}
+            receipt=dict(source=prep['source'],returncode=0,signal=None,
+                runtime={'openblas_coretype':'HASWELL','packages':prep['runtime_requirements']['packages']},
+                numerical_environment={'OPENBLAS_CORETYPE':'HASWELL','OPENBLAS_NUM_THREADS':'1',
+                                       'OMP_NUM_THREADS':'1','MKL_NUM_THREADS':'1'})
+            outcome=dict(status='PREPARATION_COMPLETE',request_id=job,request_sha256=req_sha,
+                         stage=stage,source_manifest=prep['source'],artifacts={p:manifest[p] for p in prep['outputs']})
+            eligibility = None
+            if mismatched_profile:
+                eligibility = {'execution_profiles': {'synthetic': {'host_id': 'synthetic'}}}
+                outcome['execution_profile_sha256'] = digest({'host_id': 'other'})
+            stage_dir=prior/'distributed/transfers'/job/'attempt';stage_dir.mkdir(parents=True)
+            files={}
+            for filename,obj in (('PROCESS_RETURN.json',process),('OUTCOME.json',outcome),
+                                 ('PREPARATION_RECEIPT.json',receipt)):
+                raw=json.dumps(obj).encode();(stage_dir/filename).write_bytes(raw)
+                files[filename]=base64.b64encode(raw).decode()
+            if retired_diagnostic:
+                published=prior/'jobs'/('PREPARATION:'+stage)/job;published.mkdir(parents=True)
+                raw=b'fixed archived timing\n';(published/'TRANSPORT_TIMING.jsonl').write_bytes(raw)
+                files['TRANSPORT_TIMING.jsonl']=base64.b64encode(raw).decode()
+            con.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?)',(job,'attempt','synthetic',
+                        json.dumps(request),json.dumps(contract),req_sha,digest(files),json.dumps(eligibility),
+                        'ACCEPTED',1,'PREPARATION:'+stage))
     executor=SimpleNamespace(prior_run_dirs=[prior],artifact_cache=cache)
+    name = 'signals/leaf.json' if stage == 'signal' else 'prices/leaf-0.json'
     return executor,plan,settings,run,prior,name,manifest,old,db
 
 
@@ -89,11 +107,106 @@ def test_exact_leaf_reuse_without_new_owner(tmp_path,stage):
     assert reuse_prior_leaves(executor,plan,settings,{stage:1},run)==0
     for path,sha in manifest.items():
         assert (run/path).samefile(old.path(sha))
+        assert not executor.artifact_cache.path(sha).exists()
 
 
-@pytest.mark.parametrize('change',['owner','plan','core','unpinned','unaccepted','unadopted','digest','active','missing','candidate'])
+@pytest.mark.parametrize('link_error', [errno.EXDEV, errno.EROFS])
+def test_reuse_copies_directly_when_the_source_cannot_be_linked(tmp_path, monkeypatch, link_error):
+    executor, plan, settings, run, _, _, manifest, old, _ = fixture(tmp_path, stage='compile')
+    link = os.link
+
+    def link_or_fail(source, target):
+        if Path(source).is_relative_to(old.root):
+            raise OSError(link_error, 'Synthetic link failure')
+        return link(source, target)
+
+    monkeypatch.setattr(os, 'link', link_or_fail)
+    assert reuse_prior_leaves(executor, plan, settings, {'compile':1}, run) == 1
+    for name, sha in manifest.items():
+        assert (run/name).read_bytes() == old.path(sha).read_bytes()
+        assert not executor.artifact_cache.path(sha).exists()
+
+
+def test_reuse_skips_artifacts_for_batches_outside_requested_cells(tmp_path, monkeypatch):
+    executor, plan, settings, run, _, name, _, _, _ = fixture(tmp_path, stage='compile')
+    plan['designs'][0]['anchors'] = [plan['designs'][0]['anchors'][1]]
+    events = []
+    executor.log = lambda **event: events.append(event)
+
+    def unexpected_artifact_lookup(*args):
+        pytest.fail('Looked up a plan or artifact for an unrelated batch')
+
+    monkeypatch.setattr(ArtifactCache, 'missing', unexpected_artifact_lookup)
+    monkeypatch.setattr(ArtifactCache, 'read_verified_bytes', unexpected_artifact_lookup)
+    assert reuse_prior_leaves(executor, plan, settings, {'compile':1}, run) == 0
+    assert not (run/name).exists()
+    assert events == [dict(event='PREPARATION_LEAF_REUSE_SUMMARY', reused=0, rejected={},
+                           skipped_unneeded_batches=1)]
+
+
+def test_reuse_reads_only_requested_leaves_of_an_accepted_batch(tmp_path, monkeypatch):
+    executor, plan, settings, run, _, name, manifest, old, _ = fixture(tmp_path, stage='compile', extra_leaf=True)
+    plan['designs'][0]['anchors'] = plan['designs'][0]['anchors'][:1]
+    unneeded = {sha for path, sha in manifest.items() if path.startswith('prices/other-')}
+    find_missing = ArtifactCache.missing
+    read_verified = ArtifactCache.read_verified_bytes
+    read_blobs = []
+
+    def check_needed_only(cache, hashes):
+        hashes = tuple(hashes)
+        assert unneeded.isdisjoint(hashes)
+        return find_missing(cache, hashes)
+
+    def read_needed_only(cache, sha):
+        assert sha not in unneeded
+        read_blobs.append(sha)
+        return read_verified(cache, sha)
+
+    monkeypatch.setattr(ArtifactCache, 'missing', check_needed_only)
+    monkeypatch.setattr(ArtifactCache, 'read_verified_bytes', read_needed_only)
+    assert reuse_prior_leaves(executor, plan, settings, {'compile':1}, run) == 1
+    assert (run/name).samefile(old.path(manifest[name]))
+    assert read_blobs.count(manifest[name]) == 1
+    for path in ('prices/other-0.json', 'prices/other-0.events.json.xz'):
+        assert not (run/path).exists()
+        assert not executor.artifact_cache.path(manifest[path]).exists()
+
+
+@pytest.mark.parametrize('fail_sync', [False, True])
+def test_reuse_syncs_provenance_once_before_publishing_two_original_batches(tmp_path, monkeypatch, fail_sync):
+    executor, plan, settings, run, _, _, manifest, _, _ = fixture(
+        tmp_path, stage='compile', extra_leaf=True, split_batches=True)
+    provenance = run/'distributed/HCHAIN_PREPARATION_REUSE.jsonl'
+    original_sync = os.fsync
+    commits = []
+    read_verified = ArtifactCache.read_verified_bytes
+    reads = []
+
+    def read_once(cache, sha):
+        reads.append(sha)
+        return read_verified(cache, sha)
+
+    def sync(fd):
+        if provenance.is_file() and os.path.samestat(os.fstat(fd), provenance.stat()):
+            assert all(not (run/path).exists() for path in manifest)
+            commits.append([json.loads(line)['job_id'] for line in provenance.read_text().splitlines()])
+            if fail_sync:
+                raise OSError('Synthetic provenance sync failure')
+        original_sync(fd)
+
+    monkeypatch.setattr(os, 'fsync', sync)
+    monkeypatch.setattr(ArtifactCache, 'read_verified_bytes', read_once)
+    assert reuse_prior_leaves(executor, plan, settings, {'compile':1}, run) == (0 if fail_sync else 2)
+    assert commits == [['job', 'job-1']]
+    assert len(reads) == len(set(reads)) == 3  # one shared plan and two price receipts
+    assert {(run/path).is_file() for path in manifest} == {not fail_sync}
+
+
+@pytest.mark.parametrize('change',['owner','plan','core','unpinned','unaccepted','unadopted','digest','active',
+                                  'missing','candidate','profile'])
 def test_changed_or_unresolved_predecessor_is_not_reused(tmp_path,change):
-    executor,plan,settings,run,prior,name,manifest,old,db=fixture(tmp_path,stage='compile',changed_candidate=change=='candidate')
+    executor,plan,settings,run,prior,name,manifest,old,db=fixture(
+        tmp_path,stage='compile',changed_candidate=change=='candidate',mismatched_profile=change=='profile')
     if change=='owner':plan['owner']='different'
     elif change=='plan':settings['plan']['sha256']='e'*64
     elif change=='core':settings['openblas_coretype']='NEHALEM'

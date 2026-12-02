@@ -30,6 +30,29 @@ from trottertracks import rpe_preparation_worker as W
 from trottertracks.rpe_q3_store import JobStore
 
 
+def test_artifact_transfer_checks_and_encodes_the_bytes_from_one_read(tmp_path, monkeypatch):
+    cache = ArtifactCache(tmp_path/'cache')
+    raw = b'fixed artificial receipt'
+    sha = hashlib.sha256(raw).hexdigest()
+    cache.put({sha: base64.b64encode(raw).decode('ascii')})
+    blob = cache.path(sha)
+    open_path = Path.open
+    reads = []
+
+    def count_reads(path, mode='r', *args, **kwargs):
+        if path == blob and mode == 'rb':
+            reads.append(path)
+        return open_path(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', count_reads)
+    assert cache.get(iter((sha, sha))) == {sha: base64.b64encode(raw).decode('ascii')}
+    assert reads == [blob]
+    blob.write_bytes(b'corrupt receipt')
+    with pytest.raises(ValueError, match='Corrupt cached artifact'):
+        cache.get([sha])
+    assert reads == [blob, blob]
+
+
 def test_import_paired_df_events_replays_one_immutable_artifact(tmp_path):
     cache = ArtifactCache(tmp_path/'cache')
     workspace = tmp_path/'controller'

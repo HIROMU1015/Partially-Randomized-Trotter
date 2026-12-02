@@ -31,10 +31,17 @@ SAMPLE_SECONDS = 5
 STALE_LOW_WATER_SECONDS = 30
 PREPARATION_COPIES = ('inputs', 'workspace', 'workspaces')
 GIT_TEMP_PACK_MIN_AGE = 300
+RECLAIM_WATERMARK_FIELDS = ('reclaim_start_bytes', 'reclaim_target_bytes')
 
 
-def reclaim_watermarks(limit, *, proactive):
-    """Use an earlier high-water mark in the independent storage watcher."""
+def reclaim_watermarks(limit, *, proactive, policy=None):
+    """Use explicit cleanup thresholds, or the existing limit percentages."""
+    if policy is not None and any(key in policy for key in RECLAIM_WATERMARK_FIELDS):
+        start, target = (policy.get(key) for key in RECLAIM_WATERMARK_FIELDS)
+        if (policy.get('filesystem_only') is True or type(limit) is not int
+                or type(start) is not int or type(target) is not int or not 0 <= target < start < limit):
+            raise ValueError('Cleanup requires integer byte thresholds with 0 <= target < start < limit')
+        return start, target
     high, low = (80, 70) if proactive else (95, 90)
     return limit * high // 100, limit * low // 100
 
@@ -51,7 +58,7 @@ def reusable_low_water_sample(policy, observation, age):
         if not roots or not all(root.exists() for root in roots):return None
         free=min(shutil.disk_usage(root).free for root in roots)
     except (OSError,ValueError):return None
-    start,_=reclaim_watermarks(policy['limit_bytes'],proactive=True)
+    start,_=reclaim_watermarks(policy['limit_bytes'],proactive=True,policy=policy)
     minimum=observation.get('filesystem_min_free_bytes',policy['limit_bytes']//10)
     if free<minimum or (not filesystem_only and used+max(0,old_free-free)>=start):return None
     return dict(observation,filesystem_free_bytes=free,measurement_in_progress=True,
@@ -65,7 +72,8 @@ def duplicate_reclaim_target(usage):
     limit, used = usage['limit_bytes'], usage['used_bytes']
     if used is None:
         return 0
-    high, low = reclaim_watermarks(limit, proactive=True)
+    policy = usage if usage.get('reclaim_watermarks_explicit') is True else None
+    high, low = reclaim_watermarks(limit, proactive=True, policy=policy)
     underway = usage.get('reclaim_start_bytes') == high and usage.get('reclaim_pending') is True
     quota = used - low if used >= high or underway else 0
     free, minimum = usage.get('filesystem_free_bytes'), usage.get('filesystem_min_free_bytes', 0)
@@ -295,6 +303,9 @@ def policy_identity(policy):
     A removed config immediately invalidates a prior discounted sample.
     """
     identity = dict(limit_bytes=policy['limit_bytes'], roots=policy['roots'])
+    if any(key in policy for key in RECLAIM_WATERMARK_FIELDS):
+        values = reclaim_watermarks(policy['limit_bytes'], proactive=True, policy=policy)
+        identity.update(zip(RECLAIM_WATERMARK_FIELDS, values))
     if policy.get('filesystem_only') is True:
         return dict(identity, filesystem_only=True)
     if policy.get('incremental_usage') is True:
@@ -302,11 +313,11 @@ def policy_identity(policy):
     if sealed := policy.get('sealed_roots'):
         roots = list(map(Path, policy['roots']))
         if (not isinstance(sealed, list)
-                or any(not isinstance(p, str) or Path(p) not in roots or not Path(p).is_absolute()
-                       or Path(p).as_posix() != p or '..' in Path(p).parts for p in sealed)
-                or any(other != Path(p) and (Path(p).is_relative_to(other) or other.is_relative_to(Path(p)))
-                       for p in sealed for other in roots)):
-            raise ValueError('Sealed storage must use whole, disjoint monitored roots')
+                or any(not isinstance(p, str) or not Path(p).is_absolute() or Path(p).as_posix() != p
+                       or '..' in Path(p).parts or any(c in p for c in '*?[]\\')
+                       or not any(Path(p).is_relative_to(root) for root in roots) for p in sealed)
+                or any(p != other and Path(p).is_relative_to(other) for p in sealed for other in sealed)):
+            raise ValueError('Sealed storage must use disjoint paths within the monitored roots')
         identity['sealed_roots'] = sorted(set(sealed))
     try:
         config = json.loads(storage_exclusion_file(policy).read_bytes())
@@ -487,11 +498,7 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
     totals = dict.fromkeys(distinct, 0)
     shared_inodes = {}
 
-    def record(root, inode, allocated, links):
-        # Single-link files cannot occur in two disjoint traversal paths.
-        if links <= 1:
-            totals[root] += allocated
-            return
+    def record(root, inode, allocated):
         previous = shared_inodes.get(inode)
         if previous is None:
             shared_inodes[inode] = root, allocated
@@ -504,6 +511,10 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
             return
         if time.monotonic() >= deadline or (stop is not None and stop.is_set()):
             raise subprocess.TimeoutExpired('storage walk', timeout)
+        if depth > 7:
+            # find will stat this leaf; the split cannot use its metadata.
+            pieces.append(str(path))
+            return
         try:
             info = path.lstat()
         except FileNotFoundError:
@@ -513,7 +524,7 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
         # Limit pre-enumeration to the shared layout's container directories.
         # Each leaf goes to a single find process, including unknown subtrees.
         molecule_root = path == root and is_molecule_directory(root)
-        if (depth <= 7 and stat.S_ISDIR(info.st_mode) and
+        if (stat.S_ISDIR(info.st_mode) and
                 (molecule_root or path.name in split_names or path.parent.name in split_children
                  or (path == root or run_molecule(path)) and (path/'independent-search').is_dir())):
             try:
@@ -522,7 +533,11 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
                 if path == root:
                     raise
                 return
-            record(root, f'{info.st_dev}:{info.st_ino}'.encode(), info.st_blocks*512, info.st_nlink)
+            allocated = info.st_blocks * 512
+            if info.st_nlink > 1:
+                record(root, f'{info.st_dev}:{info.st_ino}'.encode(), allocated)
+            else:
+                totals[root] += allocated
             with entries:
                 for entry in entries:
                     child = Path(entry.path)
@@ -542,15 +557,19 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
         pieces.append(str(path))
 
     # Round-robin across monitored roots and sibling RUNs in the same pool.
-    grouped_batches = []
+    grouped_paths = []
     for root in distinct:
         paths = []
         run_groups = []
         split(root, root, 0, paths, run_groups)
-        for group in (*run_groups, paths):
-            if group:
-                grouped_batches.append([(root, group[offset:offset+24])
-                                        for offset in range(0, len(group), 24)])
+        grouped_paths.extend((root, group) for group in (*run_groups, paths) if group)
+    # Fill the existing four work lanes even when a single RUN has fewer
+    # than 24 independent leaves. Keep the original upper batch size.
+    workers = 4
+    path_count = sum(len(group) for _, group in grouped_paths)
+    size = min(24, max(1, (path_count + workers - 1) // workers))
+    grouped_batches = [[(root, group[offset:offset+size]) for offset in range(0, len(group), size)]
+                       for root, group in grouped_paths]
     batches = (batch for wave in zip_longest(*grouped_batches) for batch in wave if batch is not None)
 
     prune = []
@@ -566,7 +585,10 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
         root, paths = batch
         set_storage_stop_event(stop)
         remaining = deadline-time.monotonic()
-        command = ['find', *paths, '-ignore_readdir_race', *prune, '-printf', '%D:%i %b %n\\n']
+        # Single-link entries only need their block count. Emit inode
+        # identity for entries that can occur in more than one batch.
+        command = ['find', *paths, '-ignore_readdir_race', *prune,
+                   '(', '-links', '-2', '-printf', '%b\\n', '-o', '-printf', '%D:%i %b\\n', ')']
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, timeout)
         try:
@@ -582,11 +604,14 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
             output = error.output
         return root, output
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         for root, output in pool.map(measure, batches):
             for line in output.splitlines():
-                inode, blocks, links = line.split()
-                record(root, inode, int(blocks)*512, int(links))
+                first, sep, blocks = line.partition(b' ')
+                if sep:
+                    record(root, first, int(blocks) * 512)
+                else:
+                    totals[root] += int(first) * 512
     # Losing a monitored root would leave the walk incomplete even if find
     # reported only missing entries. Also reject a root replaced mid-scan.
     for root, identity in root_identities.items():
@@ -711,9 +736,11 @@ def policy_used_bytes(policy,roots,*,timeout,excluded_paths=(),observations=None
 
 def measure_compute_storage(policy, identity, sample, *, timeout, observations, reclaim_start):
     """Reuse verified, immutable history for the low-water admission decision."""
-    sealed = identity.get('sealed_roots', ())
     roots = policy['roots']
     exclusions = identity.get('excluded_paths', ())
+    sealed = [p for p in identity.get('sealed_roots', ())
+              if not any(Path(p).is_relative_to(excluded) for excluded in exclusions)]
+
     def full(seconds):
         observations.clear()
         if parallel_storage_scan(policy):
@@ -724,7 +751,10 @@ def measure_compute_storage(policy, identity, sample, *, timeout, observations, 
 
     if not sealed:
         return full(timeout)
-    active = [p for p in roots if p not in sealed]
+    active = [p for p in roots if not any(Path(p).is_relative_to(parent) for parent in sealed)]
+    # The walker resolves its roots. Prune sealed paths even when a monitored
+    # ancestor was configured through an alias.
+    active_exclusions = tuple(dict.fromkeys([*exclusions, *sealed]))
 
     def seal_identity():
         resolved = [Path(p).resolve() for p in active]
@@ -734,8 +764,8 @@ def measure_compute_storage(policy, identity, sample, *, timeout, observations, 
             path = Path(name)
             if (path.resolve(strict=True) != path or not os.statvfs(path).f_flag & os.ST_RDONLY
                     or any(mount != path and mount.is_relative_to(path) for mount, _ in mounts)
-                    or any(path.is_relative_to(p) or p.is_relative_to(path) for p in resolved)):
-                raise ValueError('Storage history is not a disjoint read-only root: '+name)
+                    or any(p.is_relative_to(path) for p in resolved)):
+                raise ValueError('Storage history is not an independent read-only subtree: '+name)
             info = path.stat()
             result[name] = [info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns]
         return result
@@ -770,9 +800,12 @@ def measure_compute_storage(policy, identity, sample, *, timeout, observations, 
     remaining = timeout-(time.monotonic()-started)
     if remaining <= 0:
         raise subprocess.TimeoutExpired('storage usage', timeout)
+    if subtotal >= reclaim_start:
+        return full(remaining)
     current = {}
     try:
-        used = _used_bytes(active, timeout=remaining, excluded_paths=exclusions, observations=current)+subtotal
+        live_usage = _parallel_used_bytes if parallel_storage_scan(policy) else _used_bytes
+        used = live_usage(active, timeout=remaining, excluded_paths=active_exclusions, observations=current) + subtotal
     finally:
         observations.update(current)
     if seal_identity() != binding:
@@ -1624,7 +1657,7 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
     if identity.get('filesystem_only'):
         return filesystem_only_report(identity, sample, measurement_only=measurement_only, cache_only=cache_only)
     excluded_paths = identity.get('excluded_paths', ())
-    start, target = reclaim_watermarks(limit, proactive=proactive)
+    start, target = reclaim_watermarks(limit, proactive=proactive, policy=identity)
     caches = list(dict.fromkeys([*([prefix_cache] if prefix_cache else []), *cache_directories]))
     if pbs_runs:
         caches.extend(str(path) for path in Path(pbs_runs).glob('*/independent-search/parts/dp-cache')
@@ -1753,6 +1786,8 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                                 reclaim_start_bytes=start, reclaim_target_bytes=target,
                                 reclaim_checked=cleanup_due or bool(compacted or abandoned),
                                 reclaim_pending=(cleanup_due or bool(compacted or abandoned)) and used > target)
+                if 'reclaim_start_bytes' in identity:
+                    measured['reclaim_watermarks_explicit'] = True
                 if upper_bound:
                     measured['used_bytes_upper_bound'] = True
                 if cleanup_error is not None:
@@ -1779,6 +1814,11 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                 measured['admission_sample'] = True
                 measured['root_subtotals'] = observations
             measured['measurement_seconds'] = time.monotonic()-started
+            stop = getattr(_storage_thread, 'stop', None)
+            if measurement_only and measured.get('measurement_error') == 'TimeoutExpired' and stop is not None and stop.is_set():
+                # A stopped sampler did not complete a new observation.
+                # Keep the previous shared sample and its original expiry.
+                return measured
             try:
                 clock = stamp()
                 receipt = dict(policy=identity, cleanup=cleanup, sampled_epoch=clock['epoch'], report=measured)
@@ -1794,6 +1834,111 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
             return measured
     except OSError:
         return dict(limit_bytes=limit, used_bytes=None, accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE')
+
+
+def _compact_ended_provider_copies(pbs_runs, roots, target):
+    """Recover clean checkout copies stranded before the normal PF cleanup."""
+    try:
+        from .rpe_saved_layout import provider_workspaces
+    except ImportError:  # Old pinned worker packages lack the matching restore path.
+        return 0, 0
+    from .rpe_q3_coordinator import digest
+
+    monitored = [Path(root).resolve() for root in roots]
+    compacted = reclaimed = 0
+    stop = getattr(_storage_thread, 'stop', None)
+
+    def read(path):
+        if path.is_symlink():
+            raise ValueError('Unexpected symlink in saved package: ' + str(path))
+        return json.loads(path.read_bytes())
+
+    def ended(run):
+        sessions = [path for path in (run/'allocations').iterdir() if path.is_dir()]
+        if not sessions:
+            return False
+        for directory in sessions:
+            if directory.resolve() != directory:
+                return False
+            end = read(directory/'SESSION_END.json')
+            if end.get('reason') == 'DETACHED_BEFORE_START':
+                if (directory/'SESSION_START.json').exists():
+                    return False
+                continue
+            start = read(directory/'SESSION_START.json')
+            if (end.get('reason') != 'WORKER_EXIT' or end.get('returncode') != 0
+                    or not start.get('job_id') or start['epoch'] > end['epoch']):
+                return False
+        return True
+
+    def request_paths(value):
+        if isinstance(value, str) and value.startswith('/'):
+            yield Path(value)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                yield from request_paths(key)
+                yield from request_paths(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from request_paths(item)
+
+    for handoff in sorted(Path(pbs_runs).glob('*/independent-search/parts/*/STOP_REQUESTED.json')):
+        part = handoff.parent
+        if part.resolve() != part or not any(part.is_relative_to(root) for root in monitored):
+            continue
+        try:
+            lock = part/'OWNER.lock'
+            if not stat.S_ISREG(lock.lstat().st_mode):
+                continue
+            with lock.open('r+b') as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if (read(handoff).get('reason') != 'PBS_BLOCK_HANDOFF'
+                        or not ended(part.parents[2])
+                        or read(part/'ROUND.json')['executor']['distributed']['preparation'].get('compact_held_pf_source') is not True):
+                    continue
+                workspaces = set(provider_workspaces(part))
+                queue = part/'distributed/QUEUE.sqlite3'
+                if queue.resolve() != queue:
+                    continue
+                journals = [queue.with_name(queue.name+suffix) for suffix in ('-wal', '-journal')]
+                if any(path.is_symlink() or path.exists() and path.stat().st_size for path in journals):
+                    continue  # Do not ignore uncheckpointed ownership records.
+                protected = set()
+                with closing(sqlite3.connect(queue.as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
+                    for state, raw, expected in db.execute(
+                            "SELECT state,request,request_sha256 FROM jobs WHERE state NOT IN ('ACCEPTED','CANCELLED')"):
+                        request = json.loads(raw)
+                        prep = request.get('preparation') or {}
+                        workspace = Path(prep.get('controller_root', '.'))
+                        if (state not in ('QUEUED', 'UNKNOWN') or request.get('route', {}).get('kind') != 'preparation'
+                                or prep.get('workspaces') or digest(request) != expected or workspace not in workspaces):
+                            raise ValueError('Saved package has unresolved ownership outside a single provider workspace')
+                        protected.add(workspace)
+                        protected.update(path.resolve() for path in request_paths(request)
+                                         if path.is_relative_to(part/'pf_auto'))
+                cache_path = part/'pf_auto/cache/pf-metadata'
+                if cache_path.resolve() != cache_path:
+                    continue
+                cache = worker_cache({'artifact_cache_directory': str(cache_path)})
+                for workspace in sorted(workspaces):
+                    if reclaimed >= target or (stop is not None and stop.is_set()):
+                        return compacted, reclaimed
+                    if (any(path.is_relative_to(workspace) or workspace.is_relative_to(path) for path in protected)
+                            or (workspace.parent/'RETAINED_PROVIDER_SOURCE.json').exists()):
+                        continue
+                    try:
+                        source = read(workspace.parent/'PROVIDER_SOURCE.json')['source']
+                        if not re.fullmatch(r'[a-f0-9]{40,64}', source):
+                            continue
+                        freed = compact_provider_source(workspace, source, metadata_cache=cache)
+                    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                        continue
+                    if freed:
+                        compacted += 1
+                        reclaimed += freed
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            continue
+    return compacted, reclaimed
 
 
 def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cache_directories=(), du_timeout=150):
@@ -1849,8 +1994,12 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                 estimated = max(0, estimated-cache.last_evicted_bytes)
             except (OSError, ValueError, subprocess.SubprocessError):
                 continue
-        return dict(status='CHECKED', copied_files=removed, shared_files=shared['files'],
-                    shared_bytes=shared['bytes']+pack_bytes, evicted_prefix_checkpoints=evicted)
+        result = dict(status='CHECKED', copied_files=removed, shared_files=shared['files'],
+                      shared_bytes=shared['bytes']+pack_bytes, evicted_prefix_checkpoints=evicted)
+        if pbs_runs and estimated > goal and policy.get('reclaim_ended_provider_sources') is True:
+            compacted, bytes_freed = _compact_ended_provider_copies(pbs_runs, roots, estimated-goal)
+            result.update(compacted_provider_workspaces=compacted, reclaimed_provider_bytes=bytes_freed)
+        return result
 
 
 

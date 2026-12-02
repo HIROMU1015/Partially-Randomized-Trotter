@@ -456,7 +456,8 @@ def main():
         legacy_sample = configured_sample.with_name('STORAGE_COMPUTE_'+policy_key(initial_identity)+'.json')
         # One lock/receipt per stable set of accounting roots. The full policy
         # (including exclusions) must match before a receipt can be reused.
-        base_identity = {k:v for k,v in initial_identity.items() if k not in ('excluded_paths', 'sealed_roots')}
+        policy_details = ('excluded_paths', 'sealed_roots', *(sampler or storage).RECLAIM_WATERMARK_FIELDS)
+        base_identity = {k:v for k,v in initial_identity.items() if k not in policy_details}
         shared_sample = configured_sample.with_name('STORAGE_COMPUTE_CLOCKED_'+policy_key(base_identity)+'.json')
         shared_policy = dict(policy, sample_path=str(shared_sample))
         shared_active = shared_sample.with_suffix('.active.json')
@@ -609,6 +610,8 @@ def main():
                                     started = time.monotonic()
                                     result = sample_report(shared_policy, refresh=True, proactive=True,
                                                            measurement_only=True, du_timeout=timeout)
+                                    if stop_sampling.is_set():
+                                        break
                                     if result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
                                         local_retry_at = time.monotonic()+storage_retry_delay(result)
                                         if time.monotonic()-started >= timeout or result.get('measurement_error') == 'TimeoutExpired':

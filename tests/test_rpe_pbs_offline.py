@@ -735,6 +735,39 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
         search._start_part(path,unit,1)
 
 
+def test_resume_and_restore_storage_limit_with_explicit_cleanup_thresholds(tmp_path):
+    from copy import deepcopy
+    from trottertracks import rpe_pbs_offline as offline
+
+    plan = independent_fixture(tmp_path/'run')
+    unit = offline.pbs_units(plan)[0]
+    part = tmp_path/'part'
+    part.mkdir()
+    quota = dict(limit_bytes=50*rpe_pbs.GIB, roots=[str(tmp_path)], sample_path=str(tmp_path/'usage.json'))
+    old_profile = dict(host_id='pbs0', slots=12, slot_policy={}, dp_workers=7, root='/fixed', pbs={}, storage_limit=quota)
+    problem, fixed = offline.part_documents(plan, unit, old_profile, part)
+    atomic(part/'PROBLEM.json', problem)
+    atomic(part/'ROUND.json', fixed)
+    profile = deepcopy(old_profile)
+    profile['storage_limit']['limit_bytes'] = 100*rpe_pbs.GIB
+    search = object.__new__(offline.OfflineSearch)
+    search.plan=plan;search.profile=profile;search.independent=True;search.claim=None;search.slots=12
+    search._entry=lambda:tmp_path/'entry.py';search._recover_fixed_input_failure=lambda *_:None
+    search._controller_command=lambda _:['artificial'];search.environment={}
+    search.popen=lambda *a,**k:SimpleNamespace()
+    with pytest.raises(ValueError, match='part inputs changed'):
+        search._start_part(part, unit, 1)
+
+    profile['storage_limit'].update(reclaim_start_bytes=40*rpe_pbs.GIB, reclaim_target_bytes=35*rpe_pbs.GIB,
+                                    reclaim_ended_provider_sources=True)
+    _, expected = offline.part_documents(plan, unit, profile, part)
+    assert search._start_part(part, unit, 1)
+    assert read(part/'ROUND.json') == expected
+    search.profile = old_profile
+    assert search._start_part(part, unit, 1)
+    assert read(part/'ROUND.json') == fixed
+
+
 def test_selected_bundled_offline_module_is_not_shadowed_by_pinned_root(tmp_path, monkeypatch):
     import zipfile
     import trottertracks
