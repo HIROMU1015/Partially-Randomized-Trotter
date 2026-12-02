@@ -4,7 +4,6 @@ from functools import lru_cache
 from statistics import variance
 
 from h2_df_schedule import AXES, FORMULAS, design_key, digest, enc, exact, grouped_rows, price_key, read
-from trottertracks.rpe_hchain_adaptive_price import VALIDATION_Q, VALIDATION_TOLERANCE
 
 
 LOOKS = (8, 16, 32)
@@ -14,6 +13,8 @@ VALIDATED_PF_STEPS = frozenset(map(Fraction, (0.2, 1.6)))
 
 def designs(cases):
     """Freeze the possible probes. Matched models are indexed by the actual R."""
+    from trottertracks.rpe_hchain_adaptive_price import VALIDATION_Q
+
     output = []
     for key, cells in grouped_rows(cases).items():
         mode, formula, prefix, step, K = key
@@ -155,6 +156,8 @@ def grades(models):
 
 def progress(provider, plan, run, *, active_matched, cache, forecasts):
     """Use completed looks in order, scheduling missing paths for the next look only."""
+    from trottertracks.rpe_hchain_adaptive_price import VALIDATION_TOLERANCE
+
     designs, work, validation, observed_paths = [], {}, {}, {}
 
     def have(cell, n, *, independent=False):

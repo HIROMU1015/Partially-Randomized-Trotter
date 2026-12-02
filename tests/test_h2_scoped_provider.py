@@ -470,3 +470,27 @@ def test_h2_probe_queue_yields_for_collection_and_preserves_validation_priority(
     pending.remove('validation')
     assert not runner.submit_price_probes(executor, {}, work, {}, budgets, seen, pending, requests, None, pending_limit=1)
     assert issued == ['validation', 'calibration']
+
+
+def test_h2_price_provider_loads_before_numerical_startup():
+    import subprocess
+
+    script = ('import sys; sys.path.insert(0, sys.argv[1]); import h2_df_worker; '
+              "assert 'trottertracks' not in sys.modules")
+    subprocess.run([sys.executable, '-I', '-B', '-c', script, str(ROOT/'scripts/h2_df')], check=True)
+
+
+def test_h2_price_cutover_retires_only_unstarted_superseded_work():
+    from threading import Condition
+    from run_rpe_hchain_round import retire_superseded_h2_price_readiness
+
+    records = {job: {'request': {'preparation': dict(stage='compile', source={'commit': source})}}
+               for job, source in [('old-unclaimed', 'old'), ('old-owned', 'old'), ('current', 'current'),
+                                   ('fixed', 'fixed')]}
+    row = dict(attempt_id='attempt', state='RUNNING')
+    executor = SimpleNamespace(preparation_pending=records, state=SimpleNamespace(cv=Condition()),
+                               store=SimpleNamespace(row=lambda job: row if job == 'old-owned' else None),
+                               discard_pending_preparation=records.pop)
+    settings = dict(provider_source={'commit': 'current'}, h2_frozen_plan_provider={'provider_source': {'commit': 'fixed'}})
+    retire_superseded_h2_price_readiness(executor, settings)
+    assert set(records) == {'old-owned', 'current', 'fixed'}

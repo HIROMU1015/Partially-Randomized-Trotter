@@ -304,6 +304,29 @@ def rewatch_h2_price_probes(store, seen, pending, requests):
         requests[job] = request
 
 
+def retire_superseded_h2_price_readiness(executor, settings):
+    """Retire untouched reservations from a superseded price worker."""
+    sources = {settings['provider_source']['commit'],
+               settings['h2_frozen_plan_provider']['provider_source']['commit']}
+    with executor.state.cv:
+        for job, record in tuple(executor.preparation_pending.items()):
+            prep = record['request']['preparation']
+            if prep['stage'] not in ('compile', 'audit') or prep['source']['commit'] in sources:
+                continue
+            row = executor.store.row(job)
+            if row and (row['attempt_id'] is not None or row['state'] not in ('QUEUED', 'CANCELLED')
+                        or row['detail'].get('prelaunch_recovery')):
+                continue
+            if row and row['state'] == 'QUEUED':
+                cancellation = dict(reason='H2_PRICE_PREPARATION_SOURCE_SUPERSEDED')
+                task = executor.state.tasks.get(executor.run_dir/'jobs'/row['method']/job)
+                if task is None:
+                    executor.store.cancel(row['method'], job, cancellation=cancellation)
+                else:
+                    executor._cancel(task, cancellation=cancellation)
+            executor.discard_pending_preparation(job)
+
+
 def adaptive_signal_batches(plan, adaptive, worker, size):
     """Replay batches from candidate waves, independent of receipt arrival.
 
@@ -1077,6 +1100,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         if partition is None:
             publish_search_view(result_path, saved_document)
     try:
+        if settings.get('h2_frozen_plan_provider'):
+            retire_superseded_h2_price_readiness(executor, settings)
         budgets = distributed["preparation"]["budgets"]
         graph_path = run / "distributed" / "PREPARATION_GRAPH.json"
         if adaptive is not None and adaptive.waves and not graph_path.is_file() and not inherited_adaptive_only:
