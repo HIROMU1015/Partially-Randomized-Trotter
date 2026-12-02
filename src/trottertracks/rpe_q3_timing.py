@@ -4,7 +4,7 @@ Clock IDs are boot-scoped on Linux (shared by its forked numerical workers),
 process-scoped elsewhere. Legacy controller logs are paired only within their
 recorded invocation. This module makes no scientific result/price decisions.
 """
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
 from fractions import Fraction
 from functools import lru_cache
@@ -27,10 +27,13 @@ def stamp():
 
 
 @lru_cache(maxsize=1024)
+def q3_count_cells(vector):
+    return sum((nx + 1) * (ny + 1) for nx, ny in zip(vector[::2], vector[1::2]))
+
+
 def q3_workload_bucket(vector):
     """Rank approximate Q3 work by the total size of its X/Y count tables."""
-    cells = sum((nx + 1) * (ny + 1) for nx, ny in zip(vector[::2], vector[1::2]))
-    return cells.bit_length()
+    return q3_count_cells(vector).bit_length()
 
 
 def short_q3_order(proposal):
@@ -61,6 +64,32 @@ def q3_grid_level(proposal):
 def progressive_q3_order(proposal):
     level = q3_grid_level(proposal)
     return (level is None, level, *short_q3_order(proposal))
+
+
+def q3_horizon_lane(proposal):
+    origin = proposal.get('origin') or {}
+    horizon = origin.get('M')
+    if (origin.get('kind') == 'RPE_SCALED_SHOTS_V1'
+            and origin.get('balance_horizon_q3') is True and type(horizon) is int):
+        return horizon
+
+
+def balance_q3_horizons(items, proposal):
+    """Keep the k order inside a horizon and compare the work of its next Q3."""
+    lanes = defaultdict(deque)
+    for item in sorted(items, key=lambda item: progressive_q3_order(proposal(item))):
+        lanes[q3_horizon_lane(proposal(item))].append(item)
+
+    def head_work(lane):
+        row = proposal(lane[0])
+        level = q3_grid_level(row)
+        return level is None, q3_count_cells(row['vector']), level
+
+    while lanes:
+        M = min(lanes, key=lambda M: head_work(lanes[M]))
+        yield lanes[M].popleft()
+        if not lanes[M]:
+            del lanes[M]
 
 
 def reorder_measured_q3(queue, grid, rows, estimates):

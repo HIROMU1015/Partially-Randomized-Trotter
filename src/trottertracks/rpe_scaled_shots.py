@@ -19,8 +19,9 @@ def settings(value=None):
     if isinstance(supplied,dict) and 'adaptive_boundaries' in supplied:
         from .rpe_scaled_shots_h4 import settings as historical_settings
         return historical_settings(supplied)
-    if not isinstance(supplied, dict) or set(supplied) - (set(DEFAULT) | {'adaptive_bounds'}):
-        raise ValueError('Expected M, grid, compare_paper and/or adaptive_bounds')
+    options = {'adaptive_bounds', 'balance_horizon_q3'}
+    if not isinstance(supplied, dict) or set(supplied) - (set(DEFAULT) | options):
+        raise ValueError('Expected M, grid, compare_paper, adaptive_bounds or balance_horizon_q3')
     result = dict(DEFAULT, **supplied)
     horizon, grid = result['M'], result['grid']
     if (not isinstance(horizon, list) or not horizon
@@ -33,10 +34,11 @@ def settings(value=None):
     if type(result['compare_paper']) is not bool:
         raise ValueError('compare_paper must be a boolean')
     policy = dict(M=sorted(set(horizon)), grid=dict(grid), compare_paper=result['compare_paper'])
-    if 'adaptive_bounds' in supplied:
-        if type(supplied['adaptive_bounds']) is not bool:
-            raise ValueError('adaptive_bounds must be a boolean')
-        policy['adaptive_bounds'] = supplied['adaptive_bounds']
+    for option in ('adaptive_bounds', 'balance_horizon_q3'):
+        if option in supplied:
+            if type(supplied[option]) is not bool:
+                raise ValueError(f'{option} must be a boolean')
+            policy[option] = supplied[option]
     return policy
 
 
@@ -404,7 +406,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
-    from .rpe_q3_timing import progressive_q3_order, short_q3_order
+    from .rpe_q3_timing import balance_q3_horizons, progressive_q3_order, short_q3_order
     from .rpe_schedule_search import coarse_priority
 
     if threshold != Fraction(EPSILON)**2:
@@ -422,7 +424,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     adaptive = policy.get('adaptive_bounds') is True
     cutoff = MethodCostCutoff(name, search, adaptive)
     exploratory = search.get('exploratory_cost') is True
-    progressive = search.get('progressive_scaled_q3') is True
+    balance_horizons = len(policy['M']) > 1 and search.get(
+        'balance_horizon_q3', policy.get('balance_horizon_q3')) is True
+    progressive = balance_horizons or search.get('progressive_scaled_q3') is True
     feasibility_first = search.get('feasibility_first', False) is True and exploratory
     groups = {}
     registered = {}
@@ -493,6 +497,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                    aliases=aliases, smallest_grid_k=min(grid) if grid else None,
                    cost=O.cost(vector, prices) if known_prices else None,
                    status='PENDING' if ready else 'INPUT_WAITING')
+        if balance_horizons:
+            row['origin']['balance_horizon_q3'] = True
         saved = known.get((cid, vector))
         if saved is not None and (known_prices or exploratory):
             absorb(c, row, saved)
@@ -572,6 +578,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if search.get('prefer_short_q3') is True:
             return (*short_q3_order(row), *order)
         return order
+
+    def reservation_priority(row):
+        return (row['configuration_id'], row['vector']) in yielded, free is None or not free(row)
 
     def expand_grid(group):
         """Extend an evaluated endpoint by one distinct integer allocation.
@@ -819,9 +828,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if not can_continue:
                 requested_stop = 'WORK_SLICE_YIELDED'
                 break
-        proposals.sort(key=lambda r: ((r['configuration_id'], r['vector']) in yielded,
-                                      free is None or not free(r),
-                                      *scaled_reservation_order(r, dispatch_order(r), progressive=progressive)))
+        if balance_horizons:
+            from itertools import groupby
+            from operator import itemgetter
+            ranked = sorted(((reservation_priority(row), row) for row in proposals), key=itemgetter(0))
+            proposals = [row for _, batch in groupby(ranked, key=itemgetter(0))
+                         for row in balance_q3_horizons((row for _, row in batch), lambda row: row)]
+        else:
+            proposals.sort(key=lambda row: (*reservation_priority(row), *scaled_reservation_order(
+                row, dispatch_order(row), progressive=progressive)))
         # A yielded job still owns its allocation and counts against the queue
         # budget. At the cap, keep collecting existing jobs ahead of new work.
         capped = budget is not None and spent + used >= budget
@@ -846,7 +861,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 for layer in zip_longest(*(rows[1:] for rows in series)):
                     standby.extend(sorted((r for r in layer if r is not None),
                                           key=dispatch_order))
-            if progressive:
+            if balance_horizons:
+                standby = list(balance_q3_horizons(standby, lambda row: row))
+            elif progressive:
                 standby.sort(key=dispatch_order)
             submit_standby(choice, standby)
         answer = answer_now(choice) if answer_now is not None else (

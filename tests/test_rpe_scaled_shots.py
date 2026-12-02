@@ -1028,6 +1028,9 @@ class ScaleTests(unittest.TestCase):
             register(registry,'new',new_service,activate=True)
             preview=gateway.handle(dict(req,action='preview'))
             self.assertEqual(preview['applied']['search']['scaled_shots'],S.settings())
+            balanced = dict(small_policy(), balance_horizon_q3=True)
+            prepared = gateway.handle(dict(req, action='preview', scope=dict(req['scope'], scaled_shots=balanced)))
+            self.assertEqual(prepared['applied']['search']['scaled_shots'], balanced)
             selected=dict(req,scope=dict(req['scope'],scaled_shots=small_policy()))
             with patch.object(O,'prepare',return_value=context):
                 result=gateway.handle(selected)
