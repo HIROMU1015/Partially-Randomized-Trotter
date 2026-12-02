@@ -40,7 +40,30 @@ def preparation_job_id(request, *, source_manifest=None, dependencies=()):
     return normalize_preparation_request(request,source_manifest=source_manifest,dependencies=dependencies)['request_id']
 
 
-def ended_technical_preparation(executor, job_id):
+H2_PRICE_BOOTSTRAP_FAILURE = 'H2_PRICE_PROVIDER_PRE_STARTUP_IMPORT_FAILED'
+
+
+def h2_price_bootstrap_failure(row, outcome, recovery):
+    """Match the diagnosed H2 import failure before any numerical startup."""
+    preparation = row['request']['preparation']
+    if (row['host_id'] != 'local' or preparation['provider'] != 'HCHAIN_SCOPED'
+            or preparation['stage'] not in ('compile', 'audit')
+            or preparation['source']['commit'] != recovery['failed_source']
+            or outcome.get('artifacts')
+            or outcome.get('failure_summary') != "ModuleNotFoundError: No module named 'trottertracks'"):
+        return None
+    log = Path(recovery['worker_dir']) / row['job_id'] / row['attempt_id'] / 'PREPARATION_BODY.log'
+    lines = log.read_text().splitlines()
+    if (len(lines) >= 3 and lines[-1] == outcome['failure_summary']
+            and 'h2_df_price_stopping.py"' in lines[-3] and lines[-3].endswith('in <module>')
+            and lines[-2].strip() == 'from trottertracks.rpe_hchain_adaptive_price import VALIDATION_Q, VALIDATION_TOLERANCE'
+            and any('run_rpe_hchain_preparation.py"' in line and line.endswith('in main') for line in lines)
+            and not any(line.endswith(('in startup', 'in price')) for line in lines)):
+        return H2_PRICE_BOOTSTRAP_FAILURE
+    return None
+
+
+def ended_technical_preparation(executor, job_id, *, h2_bootstrap_recovery=None):
     """Return an evidenced operational failure of a completed queue attempt."""
     row = executor.store.row(job_id)
     if (not row or row['state'] != 'ACCEPTED' or not row['attempt_id'] or not row['completion_sha256']
@@ -89,6 +112,8 @@ def ended_technical_preparation(executor, job_id):
         # nonzero exit code. Numerical/implementation gates keep their STOP.
         summary = outcome.get('failure_summary', '')
         reason = technical_exception_reason(summary, preparation=True)
+        if reason is None and h2_bootstrap_recovery is not None:
+            reason = h2_price_bootstrap_failure(row, outcome, h2_bootstrap_recovery)
         if reason is None:
             return None
         return dict(row=row, reason=reason, artifacts=artifacts)

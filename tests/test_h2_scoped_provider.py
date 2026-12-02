@@ -494,3 +494,73 @@ def test_h2_price_cutover_retires_only_unstarted_superseded_work():
     settings = dict(provider_source={'commit': 'current'}, h2_frozen_plan_provider={'provider_source': {'commit': 'fixed'}})
     retire_superseded_h2_price_readiness(executor, settings)
     assert set(records) == {'old-owned', 'current', 'fixed'}
+
+
+def test_h2_price_import_failure_retries_the_same_target_with_corrected_source(tmp_path):
+    import run_rpe_hchain_preparation as preparation
+    from trottertracks.rpe_q3_store import digest
+
+    old, new = {'commit': 'old', 'files': {}}, {'commit': 'new', 'files': {}}
+    job, attempt, key = 'prep-fixture', 'old-attempt', 'plan-hash'
+    cell = dict(id='fixture', method='PR', q=4, R_outer=7)
+    plan = dict(owner='H2', binding={}, scope=dict(system='H2', price_paths=8), h2_price_stopping=True,
+                designs=[dict(anchors=[], holdout=cell)])
+    request = preparation.preparation_request(plan, key, 'audit', [['fixture', 0]], source=old, assets={})
+    request['preparation']['dependencies'] = []
+    request['request_id'] = job
+    sha = digest(request)
+    row = dict(job_id=job, method='PREPARATION:audit', state='ACCEPTED', host_id='local', attempt_id=attempt,
+               request=request, request_sha256=sha, completion_sha256='received')
+    folder = tmp_path/'jobs'/row['method']/job
+    folder.mkdir(parents=True)
+    summary = "ModuleNotFoundError: No module named 'trottertracks'"
+    outcome = dict(status='PREPARATION_FAILED', request_id=job, request_sha256=sha, source_manifest=old,
+                   stage='audit', failure_summary=summary, artifacts={}, failure_diagnostic=dict(
+                       phase='PROVIDER_RETURN', provider='HCHAIN_SCOPED', scientific_body_started=True,
+                       returncode=1, signal=None))
+    ended = dict(returncode=1, signal=None, automatic_retry=False)
+    for name, value in {'LAUNCH': dict(host_id='local', attempt_id=attempt), 'OUTCOME': outcome,
+                        'PROCESS_RETURN': ended, 'PREPARATION_RECEIPT': dict(ended, source=old,
+                                                                         provider_session_drained=True)}.items():
+        worker.write(folder/(name+'.json'), value)
+    work = tmp_path/'worker'/job/attempt
+    work.mkdir(parents=True)
+    log = work/'PREPARATION_BODY.log'
+    log.write_text('  File "/fixed/run_rpe_hchain_preparation.py", line 1, in main\n'
+                   '  File "/fixed/h2_df_price_stopping.py", line 7, in <module>\n'
+                   '    from trottertracks.rpe_hchain_adaptive_price import VALIDATION_Q, VALIDATION_TOLERANCE\n'
+                   + summary + '\n')
+    packet = tmp_path/'plan.json'
+    worker.write(packet, plan)
+    issued = []
+
+    def submit(request, **options):
+        issued.append((request, options))
+        return 'successor'
+
+    executor = SimpleNamespace(run_dir=tmp_path, store=SimpleNamespace(row=lambda _: row),
+                               artifact_cache=SimpleNamespace(missing=lambda _: [], path=lambda _: packet),
+                               _user_stop_requested=lambda: False, state=SimpleNamespace(approved=True),
+                               submit_preparation=submit)
+    recovery = dict(failed_source='old', worker_dir=tmp_path/'worker', replacement_source=new)
+    budgets = {'audit': 'UNLIMITED'}
+    assert preparation.recover_failed_batch(executor, job, tmp_path, budgets) is None
+    stopped = preparation.recover_failed_batch(executor, job, tmp_path, budgets, h2_bootstrap_recovery=recovery)
+    assert stopped['job_id'] == 'successor'
+    replacement, _ = issued[0]
+    assert replacement['original_contract'] == request['original_contract']
+    for name in ('command', 'inputs', 'outputs'):
+        assert replacement['preparation'][name] == request['preparation'][name]
+    assert replacement['preparation']['source'] == new
+    assert replacement['preparation']['supersedes_preparation']['attempt_id'] == attempt
+    assert digest(request) == sha
+    executor.store.completed_preparation_retry = lambda *_: 'successor'
+    for name in replacement['preparation']['outputs']:
+        output = tmp_path / name
+        output.parent.mkdir(exist_ok=True)
+        output.touch()
+    recovered = preparation.recover_failed_batch(executor, job, tmp_path, budgets, h2_bootstrap_recovery=recovery)
+    assert recovered == {'status': 'PREPARATION_COMPLETE', 'job_id': 'successor', 'predecessor': job}
+    log.write_text('  File "/fixed/h2_df_worker.py", line 1, in price\n' + log.read_text())
+    assert preparation.recover_failed_batch(executor, job, tmp_path, budgets, h2_bootstrap_recovery=recovery) is None
+    assert len(issued) == 1

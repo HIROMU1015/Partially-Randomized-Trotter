@@ -591,6 +591,18 @@ class JobStore:
                 LIMIT 1
             """, (provider, job_id)).fetchone() is not None
 
+    def completed_preparation_retry(self, job_id, attempt_id):
+        with self._connection() as db:
+            row = db.execute("""
+                SELECT job_id FROM jobs
+                WHERE method LIKE 'PREPARATION:%' AND state='ACCEPTED' AND adopted_epoch IS NOT NULL
+                  AND json_extract(detail, '$.outcome_status')='PREPARATION_COMPLETE'
+                  AND json_extract(request, '$.preparation.supersedes_preparation.job_id')=?
+                  AND json_extract(request, '$.preparation.supersedes_preparation.attempt_id')=?
+                LIMIT 1
+            """, (job_id, attempt_id)).fetchone()
+        return row[0] if row is not None else None
+
     def events(self):
         with self._connection() as db:
             result = []

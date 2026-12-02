@@ -133,12 +133,12 @@ def preparation_graph(plan, plan_sha, ordered_batches, *, source, assets, budget
     return dict(tasks=tasks)
 
 
-def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
+def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None, h2_bootstrap_recovery=None):
     """Preserve complete leaves and queue the missing targets of one ended failure."""
     from trottertracks.rpe_preparation_queue import (
-        ended_technical_preparation, preparation_job_id, technical_preparation_successor)
+        H2_PRICE_BOOTSTRAP_FAILURE, ended_technical_preparation, preparation_job_id, technical_preparation_successor)
 
-    failure = ended_technical_preparation(executor, job_id)
+    failure = ended_technical_preparation(executor, job_id, h2_bootstrap_recovery=h2_bootstrap_recovery)
     if failure is None:
         return None
     row = failure['row']
@@ -159,6 +159,17 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
         selected = list(leaves(plan, spec['stage'], targets))
     except (OSError, KeyError, IndexError, TypeError, ValueError):
         return None
+    if failure['reason'] == H2_PRICE_BOOTSTRAP_FAILURE:
+        if plan['scope']['system'] != 'H2' or plan.get('h2_price_stopping') is not True:
+            return None
+        present = [(directory / name).is_file() for name in spec['outputs']]
+        if any(present):
+            completed = executor.store.completed_preparation_retry(job_id, row['attempt_id']) if all(present) else None
+            return (dict(status='PREPARATION_COMPLETE', job_id=completed, predecessor=job_id)
+                    if completed else None)
+        spec['source'] = h2_bootstrap_recovery['replacement_source']
+        spec['required_adapter_files'] = transport_module('rpe_hchain_mapper').adapter_capability_files(
+            Path(__file__).resolve().parents[1], price=True, mapper=bool(plan.get('adaptive_cases')))
     saved = failure['artifacts']
     if not set(saved) <= set(spec['outputs']):
         return None

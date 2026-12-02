@@ -866,8 +866,17 @@ class HChainReadySource:
 def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None, pbs_held_methods=()):
     settings = spec["hchain"]
     plan, cases = selected_plan(settings, problem, spec["methods"])
-    if check_h2_price_continuation(settings, plan):
+    h2_price_continuation = check_h2_price_continuation(settings, plan)
+    if h2_price_continuation:
         plan = dict(plan, h2_price_continuation=True)
+    h2_bootstrap_recovery = None
+    if h2_price_continuation and settings.get('h2_price_bootstrap_retry_source'):
+        source = settings['h2_price_bootstrap_retry_source']
+        profile = spec['executor']['distributed']['local_worker']
+        if profile['host_id'] != 'local' or source == settings['provider_source']['commit']:
+            raise ValueError('H2 price startup repair requires a replacement local provider')
+        h2_bootstrap_recovery = dict(failed_source=source, worker_dir=profile['work_dir'],
+                                     replacement_source=settings['provider_source'])
     cost_incumbents = legacy_io.method_cost_incumbents(root, settings, plan, problem, spec["methods"])
     rows = {case["id"]: candidate(plan, case) for case in cases}
     from trottertracks.rpe_pbs_offline import fixed_case_selection
@@ -1188,7 +1197,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if receipt is None:
                         continue
                     if receipt['status'] == 'PREPARATION_FAILED':
-                        receipt = recover_failed_batch(executor, job, run, budgets, skip=skip) or receipt
+                        receipt = recover_failed_batch(executor, job, run, budgets, skip=skip,
+                                                       h2_bootstrap_recovery=h2_bootstrap_recovery) or receipt
                     pending.remove(job)
                     priority_dirty = True
                     refresh = True
