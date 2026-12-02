@@ -1968,6 +1968,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         answer_now=answer_now, await_dispatch=await_dispatch,
                                         on_feasible=on_feasible, price_work_pending=price_work_pending,
                                         retire_allocations=getattr(ex, 'retire_queued_allocations', None) if executor is not None else None,
+                                        external_incumbent=(context.get('method_cost_incumbents') or {}).get(name),
                                         read_completed=read_completed, refresh_completions=refresh_completions,
                                         after_drain=after_drain if scaled_finalizers is not None else None,
                                         held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),

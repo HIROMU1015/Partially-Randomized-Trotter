@@ -167,7 +167,7 @@ def prepared_case(provider, directory, plan, case, models, *, interpreter, view=
     return axes, entry, route
 
 
-def request_inputs(request):
+def request_inputs(request, *, expected_compiler=None):
     route = request["route"]
     if route["kind"] != KIND or route["view_commit"] != RISK_COMMIT:
         raise ValueError("Wrong scoped Q3 route or risk source")
@@ -193,6 +193,8 @@ def request_inputs(request):
     config, signals, registry = (documents[name] for name in ("configuration", "signal_packet", "registered_prices"))
     name = METHOD_LABELS[request["method"]]
     M, h, target = signals["M"], signals["h"], signals["target"]
+    if expected_compiler is not None and signals["compiler"] != expected_compiler:
+        raise ValueError("Scoped Q3 compiler differs from the current price contract")
     binding = config["spec"]["binding"]
     owner = route["scope_owner"]
     if (type(M) is not int or M < 0 or not 0 < h < math.inf or not math.isfinite(target)

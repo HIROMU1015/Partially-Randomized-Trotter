@@ -84,6 +84,9 @@ def select_preparation_profile(base, assignment):
     elif spec.get('artificial') is True:selected=deepcopy(base)
     else:raise ValueError('No verified preparation profile for stage/provider')
     if selected.get('host_id')!=base.get('host_id'):raise ValueError('Preparation profile belongs to another host')
+    if ('required_adapter_commit' in spec
+            and (selected.get('preparation_adapter_manifest') or {}).get('commit') != spec['required_adapter_commit']):
+        raise ValueError('Preparation requires the selected replacement adapter')
     for name in ('work_dir','slots','slot_policy','artifact_cache_directory',
                  'preparation_metadata_cache_directory','pbs'):
         if name in base:selected[name]=deepcopy(base[name])
@@ -575,7 +578,7 @@ def _verify_fixed_git_inputs(root, locators):
 
 
 def hchain_startup_failure(directory, request, summary):
-    """Recognize an exited numerical startup, not a recoverable dry-check."""
+    """Distinguish an import exit from an exited numerical startup."""
     spec = request['preparation']
     if spec.get('provider') != 'HCHAIN_SCOPED':
         return None
@@ -587,11 +590,15 @@ def hchain_startup_failure(directory, request, summary):
             if (row.get('schema') == 'HCHAIN_STARTUP_FAILURE_V1'
                     and row.get('plan_sha256') == spec.get('inputs', {}).get('PLAN.json')
                     and row.get('stage') == spec.get('stage')
-                    and row.get('numerical_startup') is True and row.get('leaf_started') is False
-                    and row.get('automatic_retry') is False
-                    and row.get('budget_disposition') == 'CONSUMED_STARTUP'
-                    and isinstance(row.get('field'), str) and row['field']):
-                field = row['field']
+                    and row.get('leaf_started') is False and row.get('automatic_retry') is False):
+                if (row.get('field') == 'provider_import' and row.get('numerical_startup') is False
+                        and row.get('budget_disposition') == 'NOT_STARTED'):
+                    return dict(phase='HCHAIN_PROVIDER_IMPORT', field='provider_import', scientific_body_started=False,
+                                numerical_startup=False, leaf_started=False, automatic_retry=False,
+                                budget_disposition='NOT_STARTED')
+                if (row.get('numerical_startup') is True and row.get('budget_disposition') == 'CONSUMED_STARTUP'
+                        and isinstance(row.get('field'), str) and row['field']):
+                    field = row['field']
         except (OSError, ValueError, AttributeError):
             pass
     elif 'StartupMismatch: HCHAIN_STARTUP_MISMATCH: ' in summary:
@@ -1153,6 +1160,8 @@ def execute(assignment, base_profile, directory):
         if startup_failure:
             field = startup_failure['field']
             outcome['failure_diagnostic'].update(startup_failure)
+            if startup_failure['phase'] == 'HCHAIN_PROVIDER_IMPORT':
+                outcome['failure_diagnostic']['adapter_commit'] = (profile.get('preparation_adapter_manifest') or {}).get('commit')
             # Only a plan-wide binding mismatch blocks other batches. A single
             # schedule mismatch does not prove that other cells are invalid.
             hold = hchain_startup_hold(profile, request, fingerprint)

@@ -596,12 +596,30 @@ def rewatch_preparations(store, withheld, pending):
     return bool(resumed)
 
 
+def rewatch_preparation_imports(store, owner, pending, requests, seen_audits, seen_signals):
+    """Retain the retry lineage of dynamic batches when an adapter changes."""
+    for job, row in store.rows_for(store.failed_preparation_imports()).items():
+        request = row['request']
+        if request['original_contract']['scope_owner'] != owner:
+            continue
+        prep = request['preparation']
+        command = prep['command']
+        targets = json.loads(command[command.index('--targets') + 1])
+        if prep['stage'] == 'signal':
+            seen_signals.add(tuple(cid for cid, _ in targets))
+        else:
+            seen_audits.update((prep['stage'], cid, index) for cid, index in targets)
+        pending.add(job)
+        requests[job] = request
+
+
 def exhausted_preparation_counts(store, withheld, rows, excluded, execution_hosts):
     """Classify a held single-host block without changing its queue or budget."""
     from trottertracks.rpe_q3_store import proven_prelaunch_exit
     # An ACCEPTED result can race the final watcher poll. Never publish an
     # exhaustion marker from stale hold receipts in that case.
-    if rewatch_preparations(store, dict(withheld), set()):
+    if (any(receipt.get('status') == 'PREPARATION_RETRY_WAITING_FOR_SOURCE' for receipt in withheld.values())
+            or rewatch_preparations(store, dict(withheld), set())):
         return None
     counts = Counter(receipt.get('status', 'UNKNOWN') for receipt in withheld.values())
     counts.update('CANDIDATE_ASSEMBLY_HOLD' for cid,row in rows.items()
@@ -754,6 +772,7 @@ class HChainReadySource:
 def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None, pbs_held_methods=()):
     settings = spec["hchain"]
     plan, cases = selected_plan(settings, problem, spec["methods"])
+    cost_incumbents = legacy_io.method_cost_incumbents(root, settings, plan, problem, spec["methods"])
     rows = {case["id"]: candidate(plan, case) for case in cases}
     from trottertracks.rpe_pbs_offline import fixed_case_selection
     selection = settings.get('partition_case_selection')
@@ -1030,6 +1049,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         seen_audits = {(stage, cid, index) for _, stage, targets in priority_descriptors
                        for cid, index in targets}
         seen_adaptive_signals = set()
+        rewatch_preparation_imports(executor.store, plan['owner'], pending, requests, seen_audits,
+                                    seen_adaptive_signals)
         dynamic_ranks = {}
         if adaptive is not None:
             submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,
@@ -1170,6 +1191,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                            tau=optimizer.tau(problem),
                                            expected=dict(expected), saved=optimizer.SavedBackend([], prices),
                                            catalog={"candidates": []}, generate=None, generation={})
+                            if cost_incumbents:
+                                context['method_cost_incumbents'] = cost_incumbents
                             options = {}
                             if streaming:
                                 live_source = HChainReadySource(executor, rows)

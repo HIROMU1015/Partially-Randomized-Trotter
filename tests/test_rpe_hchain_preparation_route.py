@@ -260,6 +260,96 @@ def test_cli_preserves_startup_failure_even_with_provider_package_shadowing(tmp_
     assert not (output/'signals').exists()
 
 
+def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_replacement(tmp_path, monkeypatch):
+    import subprocess
+    from run_rpe_hchain_round import rewatch_preparation_imports
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+    from trottertracks.rpe_preparation_worker import hchain_startup_failure, select_preparation_profile
+    from trottertracks.rpe_q3_store import JobStore
+
+    provider = tmp_path/'provider'
+    provider.mkdir()
+    (provider/'h6_scope_worker.py').write_text('import unavailable_hchain_fixture_dependency\n')
+    plan = dict(owner='fixture', binding={'system': 'H6'}, scope={'price_paths': 1},
+                designs=[dict(anchors=[dict(id='leaf', method='FULL', R_outer=None)], holdout=None)])
+    plan_path = tmp_path/'plan.json'
+    plan_path.write_text(json.dumps(plan))
+    cache = ArtifactCache(tmp_path/'cas')
+    source = dict(commit='a'*40, files={})
+    request = normalize_preparation_request(hchain.preparation_request(
+        plan, cache.put_file(plan_path), 'compile', [['leaf', 0]], source=source, assets={}))
+    job = request['request_id']
+    method = 'PREPARATION:compile'
+    queue = JobStore(tmp_path/'queue.sqlite3')
+    monkeypatch.setattr(queue, 'eligible', lambda *_: True)
+    assert queue.reserve(method, job, request, 3, True)
+    launch, = queue.claim('original-host', 1)
+    attempt = launch['attempt_id']
+    folder = tmp_path/'jobs'/method/job
+    folder.mkdir(parents=True)
+    command = [sys.executable, '-I', '-B', str(ROOT/'scripts/run_rpe_hchain_preparation.py'),
+               '--provider', str(provider), '--assets', str(tmp_path), '--plan', str(plan_path), '--output', str(folder),
+               '--stage', 'compile', '--targets', '[["leaf",0]]']
+    process = subprocess.run(command, capture_output=True, text=True)
+    assert process.returncode == 1
+    summary = process.stderr.strip().splitlines()[-1]
+    assert summary.startswith('ModuleNotFoundError:')
+    diagnostic = hchain_startup_failure(folder, request, summary)
+    assert diagnostic['phase'] == 'HCHAIN_PROVIDER_IMPORT'
+    assert diagnostic['scientific_body_started'] is False
+    outcome = dict(status='PREPARATION_FAILED', request_id=job, request_sha256=launch['request_sha256'],
+                   source_manifest=source, stage='compile', artifacts={}, failure_summary=summary,
+                   failure_diagnostic=dict(diagnostic, adapter_commit='old', provider='HCHAIN_SCOPED',
+                                           returncode=1, signal=None))
+    ended = dict(returncode=1, signal=None, automatic_retry=False)
+    for name, document in {
+        'LAUNCH': {'host_id': launch['host_id'], 'attempt_id': attempt},
+        'OUTCOME': outcome, 'PROCESS_RETURN': ended,
+        'PREPARATION_RECEIPT': dict(ended, source=source, provider_session_drained=True),
+    }.items():
+        (folder/(name+'.json')).write_text(json.dumps(document))
+    queue.complete_hashed(launch['host_id'], job, attempt, launch['request_sha256'], 'received',
+                          outcome_status='PREPARATION_FAILED', failure_phase=diagnostic['phase'])
+    original = queue.row(job)
+    pending, requests, audits, signals = set(), {}, set(), set()
+    rewatch_preparation_imports(queue, 'fixture', pending, requests, audits, signals)
+    assert pending == {job} and audits == {('compile', 'leaf', 0)} and not signals
+
+    def profile(host, commit):
+        return dict(host_id=host, preparation_provider='HCHAIN_SCOPED', preparation_stage='compile',
+                    preparation_adapter_manifest=dict(commit=commit, files={}))
+
+    issued = []
+
+    def submit(request, *, budget, approved, contract, dependencies):
+        request = normalize_preparation_request(request, dependencies=dependencies)
+        issued.append(request)
+        replacement = request['request_id']
+        assert queue.reserve(method, replacement, request, budget, approved, contract)
+        return replacement
+
+    executor = SimpleNamespace(store=queue, run_dir=tmp_path, artifact_cache=cache,
+        distributed={'preparation_profiles': {'original-host': profile('original-host', 'old')}},
+        state=SimpleNamespace(approved=True), _user_stop_requested=lambda: False, submit_preparation=submit)
+    budgets = {'compile': 3}
+    output = tmp_path/'results'
+    assert hchain.recover_failed_batch(executor, job, output, budgets)['status'] == 'PREPARATION_RETRY_WAITING_FOR_SOURCE'
+    assert not issued
+    executor.distributed['preparation_profiles']['replacement-host'] = profile('replacement-host', 'corrected')
+    retry = hchain.recover_failed_batch(executor, job, output, budgets)
+    assert retry['status'] == 'TECHNICAL_RETRY_PENDING'
+    replacement, = issued
+    assert replacement['original_contract'] == request['original_contract']
+    for field in ('command', 'inputs', 'outputs', 'source'):
+        assert replacement['preparation'][field] == request['preparation'][field]
+    assert replacement['preparation']['supersedes_preparation']['attempt_id'] == attempt
+    assert queue.row(job) == original
+    with pytest.raises(ValueError, match='selected replacement adapter'):
+        select_preparation_profile(profile('original-host', 'old'), replacement)
+    assert hchain.recover_failed_batch(executor, job, output, budgets)['job_id'] == retry['job_id']
+    assert len(issued) == 1
+
+
 def test_startup_hold_is_shared_by_batches_of_the_same_fixed_owner(tmp_path):
     from trottertracks.rpe_preparation_worker import hchain_startup_hold
     profile = dict(work_dir=str(tmp_path), host_id='local', interpreter='fixed-python')

@@ -1,16 +1,86 @@
 """Reuse reconciled H-chain predecessor inputs and Q3 in the common controller."""
 import hashlib
 from collections import Counter
+from contextlib import closing
 from functools import lru_cache
 import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import sqlite3
 import sys
 import time
 
 from rpe_hchain_q3 import METHOD_LABELS, prepared_route, request_inputs
 from trottertracks import rpe_method_optimizer as optimizer
+
+
+def method_cost_incumbents(root, settings, plan, problem, methods):
+    """Use explicitly selected, adopted Q3 PASS results as cost ceilings."""
+    jobs = settings.get('method_cost_incumbent_jobs', [])
+    if not isinstance(jobs, list) or any(not isinstance(job, str) or not job for job in jobs):
+        raise ValueError('method_cost_incumbent_jobs must list Q3 job directories')
+    if not jobs:
+        return {}
+
+    from trottertracks.rpe_accepted_history import accepted_summary
+    from trottertracks.rpe_q3_store import digest
+    from trottertracks.rpe_scaled_shots import settings as shot_settings
+
+    policy = shot_settings(problem['search']['scaled_shots'])
+    if policy.get('adaptive_boundaries'):
+        raise ValueError('Saved method cost ceilings require the common scaled-shot evaluator')
+    threshold = optimizer.tau(problem)
+    incumbents = {}
+    for locator in jobs:
+        job = (Path(root) / locator).resolve()
+        method = job.parent.name
+        try:
+            if job.parent.parent.name != 'jobs' or method not in METHOD_LABELS:
+                raise ValueError('Expected a saved Q3 job directory')
+            if method not in methods:
+                continue
+            parent = job.parents[2]
+            request = json.loads((job / 'REQUEST.json').read_bytes())
+            if (request['method'], request['request_id']) != (method, job.name):
+                raise ValueError('Q3 request identity differs')
+            with closing(sqlite3.connect((parent / 'distributed/QUEUE.sqlite3').as_uri() + '?mode=ro',
+                                         uri=True, timeout=2)) as db:
+                adopted = db.execute(
+                    """SELECT 1 FROM jobs WHERE job_id=? AND method=? AND request_sha256=?
+                       AND state='ACCEPTED' AND adopted_epoch IS NOT NULL AND attempt_id IS NOT NULL
+                       AND completion_sha256 IS NOT NULL AND json_extract(detail,'$.outcome_status')=?""",
+                    (job.name, method, digest(request), optimizer.PASS)).fetchone()
+            if not adopted:
+                raise ValueError('Q3 request has no matching adopted PASS')
+
+            route = request['route']
+            if route['binding'] != plan['binding']:
+                raise ValueError('Hamiltonian or state binding differs')
+            _, _, _, h, target, _, identity = request_inputs(
+                dict(request, hchain_input_cache=str(parent / 'distributed/artifacts')),
+                expected_compiler=plan['compiler'])
+            if h != float(optimizer.frac(plan['scope']['h'])) or target != plan['target'] or identity['M'] not in policy['M']:
+                raise ValueError('Q3 base time, target or requested horizon differs')
+            if (job / 'OUTCOME.json').is_file():
+                result, _ = optimizer.job_outcome(job)
+                if (result.get('request_id'), result.get('route'), result.get('identity')) != (
+                        job.name, route['kind'], identity) or result.get('artificial'):
+                    raise ValueError('Q3 outcome identity differs')
+            else:
+                result = accepted_summary(job, request=request, root=root)
+            if (not result or result['status'] != optimizer.PASS
+                    or not 0 <= optimizer.frac(result['MSE_lower']) <= optimizer.frac(result['MSE_upper']) <= threshold):
+                raise ValueError('Saved MSE bounds do not establish a PASS')
+            cost = optimizer.frac(request['cost'])
+        except (OSError, KeyError, ValueError, TypeError, ArithmeticError, sqlite3.Error) as error:
+            raise ValueError(f'Invalid method cost incumbent {job}: {error}') from error
+        if method not in incumbents or cost < incumbents[method]['cost']:
+            incumbents[method] = dict(job=str(job), M=identity['M'], cost=cost,
+                                      configuration_id=identity['configuration_id'])
+            if method == 'PR_DF' and settings.get('adaptive_kappa') is True:
+                incumbents[method]['retain_adaptive_frontier'] = True
+    return incumbents
 
 
 def summary_continuation(settings):

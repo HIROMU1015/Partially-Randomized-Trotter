@@ -591,6 +591,24 @@ class JobStore:
                 LIMIT 1
             """, (provider, job_id)).fetchone() is not None
 
+    def preparation_retry_successor(self, job_id, attempt_id):
+        with self._connection() as db:
+            return self._decoded(db.execute(f"""
+                SELECT * FROM {self._read_jobs}
+                WHERE method LIKE 'PREPARATION:%' AND (state!='CANCELLED' OR attempt_id IS NOT NULL)
+                  AND json_extract(request, '$.preparation.supersedes_preparation.job_id')=?
+                  AND json_extract(request, '$.preparation.supersedes_preparation.attempt_id')=?
+                LIMIT 1
+            """, (job_id, attempt_id)).fetchone())
+
+    def failed_preparation_imports(self):
+        with self._connection() as db:
+            return [row[0] for row in db.execute("""
+                SELECT job_id FROM jobs WHERE method LIKE 'PREPARATION:%' AND state='ACCEPTED'
+                  AND json_extract(detail,'$.outcome_status')='PREPARATION_FAILED'
+                  AND json_extract(detail,'$.failure_phase')='HCHAIN_PROVIDER_IMPORT'
+            """)]
+
     def events(self):
         with self._connection() as db:
             result = []
@@ -943,7 +961,8 @@ class JobStore:
         """
         return self.complete_hashed(host_id, job_id, attempt_id, request_sha256, digest(files))
 
-    def complete_hashed(self, host_id, job_id, attempt_id, request_sha256, completion_sha, *, outcome_status=None):
+    def complete_hashed(self, host_id, job_id, attempt_id, request_sha256, completion_sha, *, outcome_status=None,
+                        failure_phase=None):
         """Commit a receipt whose bytes the controller already validated and hashed."""
         with self._connection(write=True) as db:
             old = self._owned(db, host_id, job_id, attempt_id)
@@ -959,6 +978,8 @@ class JobStore:
             detail = json.loads(old['detail'])
             if outcome_status is not None:
                 detail['outcome_status'] = outcome_status
+            if failure_phase is not None:
+                detail['failure_phase'] = failure_phase
             db.execute("UPDATE jobs SET state='ACCEPTED',completion_sha256=?,completed_epoch=?,updated_epoch=?,detail=? WHERE job_id=?",
                        (completion_sha, now, now, canonical(detail), job_id))
             self._event(db, job_id, 'ACCEPT', dict(host_id=host_id, attempt_id=attempt_id))

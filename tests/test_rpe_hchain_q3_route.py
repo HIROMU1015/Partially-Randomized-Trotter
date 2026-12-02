@@ -118,6 +118,16 @@ def test_prepared_q3_uses_shared_assignment_and_completion_on_two_workers(tmp_pa
             assert executor.rpc("/v1/complete", completion) == {"ok": True, "duplicate": False}
             assert executor.rpc("/v1/complete", completion) == {"ok": True, "duplicate": True}
             assert method.answer(proposal)["status"] == optimizer.PASS
+        from rpe_hchain_legacy import method_cost_incumbents
+
+        incumbent_job = method.job_dir(proposals[0])
+        scoped_problem = dict(problem, search={'scaled_shots': {'M': [0]}})
+        settings = dict(method_cost_incumbent_jobs=[str(incumbent_job)], adaptive_kappa=True)
+        plan = dict(binding=routes['PR_DF'][0]['binding'], compiler='test', target=-1.0, scope={'h': '0.1'})
+        incumbent = method_cost_incumbents(ROOT, settings, plan, scoped_problem, ['PR_DF'])['PR_DF']
+        assert incumbent['cost'] == 20 and incumbent['retain_adaptive_frontier']
+        with pytest.raises(ValueError, match='compiler'):
+            method_cost_incumbents(ROOT, settings, dict(plan, compiler='another'), scoped_problem, ['PR_DF'])
     finally:
         with executor.state.cv:
             for task in executor.state.tasks.values():

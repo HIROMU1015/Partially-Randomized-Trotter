@@ -6283,8 +6283,11 @@ class DistributedExecutor(ConcurrentExecutor):
                     self._hold_result_transfer(current, task, rejection)
             # complete_hashed checks owner, request and duplicate digest in the
             # write transaction. The per-attempt lock spans staging to publication.
+            diagnostic = outcome.get('failure_diagnostic') if preparation else None
+            failure_phase = diagnostic.get('phase') if isinstance(diagnostic, dict) else None
             accepted, duplicate = self.store.complete_hashed(
-                host, job_id, attempt, row['request_sha256'], completion_sha, outcome_status=outcome['status'])
+                host, job_id, attempt, row['request_sha256'], completion_sha, outcome_status=outcome['status'],
+                failure_phase=failure_phase)
             lock_wait = time.monotonic()-verified
             # Staging is durable and the attempt lock still owns this publication.
             # An unrelated poll or completion need not wait for file copies.

@@ -40,7 +40,10 @@ def preparation_job_id(request, *, source_manifest=None, dependencies=()):
     return normalize_preparation_request(request,source_manifest=source_manifest,dependencies=dependencies)['request_id']
 
 
-def ended_technical_preparation(executor, job_id):
+PROVIDER_IMPORT_FAILURE = 'HCHAIN_PROVIDER_IMPORT'
+
+
+def ended_technical_preparation(executor, job_id, *, allow_provider_import=False):
     """Return an evidenced operational failure of a completed queue attempt."""
     row = executor.store.row(job_id)
     if (not row or row['state'] != 'ACCEPTED' or not row['attempt_id'] or not row['completion_sha256']
@@ -79,11 +82,20 @@ def ended_technical_preparation(executor, job_id):
                 or provider.get('signal') is not None or provider.get('automatic_retry') is not False):
             return None
         diagnostic = outcome.get('failure_diagnostic') or {}
-        if (diagnostic.get('phase') != 'PROVIDER_RETURN' or diagnostic.get('field')
-                or diagnostic.get('provider') != preparation.get('provider')
-                or diagnostic.get('scientific_body_started') is not True):
+        if (diagnostic.get('provider') != preparation.get('provider')
+                or diagnostic.get('returncode') != provider['returncode'] or diagnostic.get('signal') is not None):
             return None
-        if diagnostic.get('returncode') != provider['returncode'] or diagnostic.get('signal') is not None:
+        if (allow_provider_import and preparation['provider'] == 'HCHAIN_SCOPED' and not artifacts
+                and diagnostic.get('phase') == PROVIDER_IMPORT_FAILURE
+                and diagnostic.get('field') == 'provider_import'
+                and diagnostic.get('scientific_body_started') is False and diagnostic.get('numerical_startup') is False
+                and diagnostic.get('leaf_started') is False and diagnostic.get('automatic_retry') is False
+                and diagnostic.get('budget_disposition') == 'NOT_STARTED'
+                and isinstance(diagnostic.get('adapter_commit'), str) and diagnostic['adapter_commit']):
+            return dict(row=row, reason=PROVIDER_IMPORT_FAILURE, artifacts=artifacts,
+                        adapter_commit=diagnostic['adapter_commit'])
+        if (diagnostic.get('phase') != 'PROVIDER_RETURN' or diagnostic.get('field')
+                or diagnostic.get('scientific_body_started') is not True):
             return None
         # Use the terminal exception, never infer OOM from SIGKILL or a
         # nonzero exit code. Numerical/implementation gates keep their STOP.

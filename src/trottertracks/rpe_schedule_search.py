@@ -158,24 +158,44 @@ def adaptive_kappa_points(points):
     """Endpoint expansion and local refinement on the exact 0.1 grid.
 
     Points belong to a single fixed width/formula/split and carry the
-    completed shot search's cheapest feasible cost. Waiting or withheld
-    points cannot establish a new endpoint decision.
+    completed shot search's cheapest feasible cost. Cost-limited points
+    carry a lower bound and may still lead to another κ. Other unresolved
+    points must settle before advancing the frontier.
     """
     by_kappa = {KS._frac(p['kappa']): p for p in points}
     initial = (Fraction(1), Fraction(2), Fraction(4))
     missing = [k for k in initial if k not in by_kappa]
     if missing:
         return [(k, 'ADAPTIVE_INITIAL') for k in missing], 'OPEN'
-    if any(p['status'] not in ('FEASIBLE', 'NO_FEASIBLE_FOUND') for p in points):
+    if any(p['status'] not in ('FEASIBLE', 'NO_FEASIBLE_FOUND', 'COST_LIMITED') for p in points):
         return [], 'WAITING_FOR_POINT'
-    feasible = [p for p in points if p['status'] == 'FEASIBLE' and p.get('best') is not None]
-    if not feasible:
-        return [], 'NO_FEASIBLE_OBSERVED'
-    best = KS._frac(min(feasible, key=lambda p: (KS._frac(p['best']), KS._frac(p['kappa'])))['kappa'])
     ordered = sorted(by_kappa)
-    if best == ordered[-1]:
-        return [(2 * best, 'ADAPTIVE_EXTEND_UP')], 'OPEN'
-    index = ordered.index(best)
+    known = min(((KS._frac(p['best']), k) for k, p in by_kappa.items()
+                 if p['status'] in ('FEASIBLE', 'COST_LIMITED') and p.get('best') is not None), default=None)
+    if not any(p['status'] == 'COST_LIMITED' for p in points):
+        if known is None:
+            return [], 'NO_FEASIBLE_OBSERVED'
+        choices = _adaptive_kappa_steps(ordered.index(known[1]), ordered, by_kappa)
+        return choices, 'OPEN' if choices else 'REFINED_TO_TENTHS'
+    choices = {}
+    seen_schedules = set()
+    for index, k in enumerate(ordered):
+        point = by_kappa[k]
+        lower = point.get('cost_lower', point.get('best'))
+        physical_id = point.get('physical_id', k)
+        if physical_id in seen_schedules or point['status'] == 'NO_FEASIBLE_FOUND' or lower is None:
+            continue
+        seen_schedules.add(physical_id)  # Identical schedules tie in favour of smaller κ.
+        if known is None or (KS._frac(lower), k) <= known:
+            choices.update(_adaptive_kappa_steps(index, ordered, by_kappa))
+    return list(choices.items()), 'OPEN' if choices else 'REFINED_TO_TENTHS'
+
+
+def _adaptive_kappa_steps(index, ordered, by_kappa):
+    """One exact winner's ordinary endpoint or neighbour probes."""
+    best = ordered[index]
+    if index == len(ordered) - 1:
+        return [(2 * best, 'ADAPTIVE_EXTEND_UP')]
     intervals = []
     if index:
         intervals.append((ordered[index - 1], best))
@@ -193,9 +213,7 @@ def adaptive_kappa_points(points):
         cost = neighbour.get('best')
         choices.append((cost is None, Fraction(0) if cost is None else KS._frac(cost),
                         -(hi-lo), Fraction(middle, 10)))
-    if not choices:
-        return [], 'REFINED_TO_TENTHS'
-    return [(item[-1], 'ADAPTIVE_REFINE') for item in sorted(choices)], 'OPEN'
+    return [(item[-1], 'ADAPTIVE_REFINE') for item in sorted(choices)]
 
 
 def plan_adaptive(families, points, s):
