@@ -25,7 +25,7 @@ WORKER_DIR = "scripts/h2_df"
 SOURCE_FILES = [RECORD, f"{ARCHIVED_SRC}/trottertracks/resource_applicability/h6_hash_reuse_v1.py",
                 *(f"{WORKER_DIR}/{name}.py" for name in (
                     "h2_scope_backend", "h2_df_schedule", "h2_df_worker", "h2_df_circuits",
-                    "h2_df_prices", "h2_df_axes")),
+                    "h2_df_prices", "h2_df_axes", "h2_df_price_stopping")),
                 "scripts/h46_b3_fast_fingerprint.py", "scripts/h46_long_time_native.py",
                 "scripts/h46_new2_native.py", "scripts/h46_new2_core.py", "src/trotterlib/h46_m5_plan.py",
                 "src/trottertracks/rpe_hchain_scope.py"]
@@ -195,6 +195,7 @@ def deployment_profile(plan_path, assets, round_path, pbs_settings_path):
                   provider_root=str(ROOT), provider_directory=WORKER_DIR, provider_source=dict(commit=commit, files=source),
                   assets=dict(kind="directory", controller_path=str(assets.resolve()), files={SNAPSHOT: SNAPSHOT_SHA}),
                   adaptive_kappa=True, adaptive_price_calibration=True, adaptive_kappa_planning=True,
+                  h2_price_stopping=plan['scope'].get('price_paths') == 8,
                   pbs_nodes=1, pbs_offline_search=offline, batch_sizes=dict(signal=16, compile=1, audit=1))
     template = read(round_path)
     if template["executor"]["scheduler"] != "concurrent" or not set(plan["scope"]["methods"]) <= template["max_new_q3_per_method"].keys():

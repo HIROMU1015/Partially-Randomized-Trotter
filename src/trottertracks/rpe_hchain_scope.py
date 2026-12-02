@@ -148,9 +148,11 @@ def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods):
     required = {}
     if settings.get('adaptive_kappa') is True and 'PR_DF' in methods and budgets.get('signal'):
         required['signal'] = adapter_capability_files(root, mapper=True)
-    if settings.get('adaptive_price_calibration') is True:
+    if settings.get('adaptive_price_calibration') is True or settings.get('h2_price_stopping') is True:
+        price_mapper = (settings.get('h2_price_stopping') is True and settings.get('adaptive_kappa') is True
+                        and 'PR_DF' in methods)
         for stage in ('compile','audit'):
-            if budgets.get(stage):required[stage] = adapter_capability_files(root, price=True)
+            if budgets.get(stage):required[stage] = adapter_capability_files(root, price=True, mapper=price_mapper)
     if not required:return
     profiles = distributed.get('preparation_profiles') or {}
     hosts = (distributed.get('preparation_provider_hosts') or {}).get('HCHAIN_SCOPED', profiles)

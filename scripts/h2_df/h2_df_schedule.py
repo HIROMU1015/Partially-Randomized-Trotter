@@ -161,12 +161,20 @@ def calibration_design(cases, scope):
 
 def design_key(design):
     first = next(iter(design["anchors"]), design.get("reference"))
-    return group_key(dict(first, actual_step=design["target_step"]))
+    key = group_key(dict(first, actual_step=design["target_step"]))
+    return (*key, design['matched_R']) if 'matched_R' in design else key
+
+
+def price_key(plan, cell):
+    key = group_key(cell)
+    if plan.get('h2_price_stopping') is True and cell['method'] == 'PR' and cell['R_outer'] > 2:
+        return (*key, cell['R_outer'])
+    return key
 
 
 def select_cases(plan, cases):
     """Keep the price dependencies of the selected cases, including shared model probes."""
-    keys = {group_key(cell) for case in cases for cell in case["rounds"]}
+    keys = {price_key(plan, cell) for case in cases for cell in case["rounds"]}
     used = {cell["id"] for case in cases for cell in case["rounds"]}
     designs = []
     for design in plan["designs"]:

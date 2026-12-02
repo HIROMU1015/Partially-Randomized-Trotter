@@ -7,8 +7,9 @@ import math
 import os
 
 import h2_df_axes as pool
+import h2_df_price_stopping as stopping
 import h2_scope_backend as backend
-from h2_df_schedule import calibration_design, design_key, digest, group_key, path_count, price_cells, read, rounds
+from h2_df_schedule import calibration_design, design_key, digest, group_key, path_count, price_cells, price_key, read, rounds
 
 
 def write(path, data):
@@ -166,7 +167,7 @@ def preparation_priority(plan, run, size):
     coarse = plan.get("exploration_priority", {})
     first = [case for case in plan["cases"] if coarse.get(case["id"], 0) == 0]
     first_signals = {cell["id"] for case in first for cell in case["rounds"]}
-    first_groups = {group_key(cell) for case in first for cell in case["rounds"]}
+    first_groups = {price_key(plan, cell) for case in first for cell in case["rounds"]}
     first_prices = {cell["id"] for design in plan["designs"] if design_key(design) in first_groups
                     for cell in (*design["anchors"], design["holdout"]) if cell is not None}
     missing_prices = {}

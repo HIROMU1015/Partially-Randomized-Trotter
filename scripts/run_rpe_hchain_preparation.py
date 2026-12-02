@@ -50,6 +50,9 @@ def leaves(plan, stage, targets):
             raise ValueError("Preparation target is outside the specified plan and stage")
         cell = inputs[physical_id]
         paths = plan["scope"]["price_paths"] if stage != "signal" and cell["method"] == "PR" else 1
+        if (stage == 'audit' and plan.get('h2_price_stopping') is True and cell['method'] == 'PR'
+                and cell['R_outer'] > 2 and cell['q'] in (9, 14)):
+            paths = 32
         if type(index) is not int or not 0 <= index < paths:
             raise ValueError("Preparation path index is outside the fixed plan")
         name = f"signals/{physical_id}.json" if stage == "signal" else f"prices/{physical_id}-{index}.json"
@@ -93,7 +96,7 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
                              "--provider", "@SOURCE@/"+(plan.get("provider_contract") or {}).get("provider_directory","scripts/h6_fixed_run"), "--assets", "@PATH:hchain_assets@",
                              "--plan", "@INPUTS@/PLAN.json", "--output", "@WORK@",
                              "--stage", stage, "--targets", json.dumps(targets, separators=(",", ":"))]))
-    mapper = stage == 'signal' and bool(plan.get('adaptive_cases'))
+    mapper = bool(plan.get('adaptive_cases'))
     price = stage != 'signal' and plan.get('adaptive_price_calibration') is True
     if mapper or price:
         request['preparation']['required_adapter_files'] = transport_module('rpe_hchain_mapper').adapter_capability_files(
@@ -358,17 +361,23 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                     full_plan=True,cases=len(expected_cases),designs=len(plan["designs"]),
                     restored_cases=len(state.cases),restored_designs=len(restored_plan["designs"]),
                     schedules=counts,**exported)
-    if stage == 'signal' and plan.get('adaptive_cases'):
+    if plan.get('adaptive_cases'):
         try:
             restored_plan['cases'] = transport_module('rpe_hchain_mapper').restore_worker_cases(plan,state,provider)
         except (ValueError, KeyError, TypeError) as error:
             raise StartupMismatch('adaptive_case', 'verified fixed family and mapper', str(error)) from error
-    if stage != "signal":
+    if stage == 'signal':
+        restored = planned_inputs(restored_plan, stage)
+    elif plan.get('h2_price_stopping') is True:
+        if plan['scope']['system'] != 'H2' or plan['scope']['price_paths'] != 8:
+            raise ValueError('H2 stopping work requires the fixed eight-path calibration')
+        restored = provider.stopping.worker_cells(restored_plan['cases'], stage, (cell for cell, _, _ in selected))
+    else:
         if plan.get('adaptive_price_calibration') is True:
             restored_plan["designs"] = transport_module('rpe_hchain_adaptive_price').allowed_designs(state.cases, provider)
         else:
             restored_plan["designs"] = provider.calibration_design(state.cases, plan["scope"]).values()
-    restored = planned_inputs(restored_plan, stage)
+        restored = planned_inputs(restored_plan, stage)
     for cell, _, _ in selected:
         mismatch('schedule:'+cell['id'], cell, restored.get(cell['id']))
     if check_startup:

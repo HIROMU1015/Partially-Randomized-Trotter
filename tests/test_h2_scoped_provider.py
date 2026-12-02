@@ -43,13 +43,14 @@ def test_h2_independent_pbs_profile(tmp_path, monkeypatch):
         check_output=lambda *args, **kwargs: "fixture-revision",
         run=lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=source.read_bytes())))
     plan, settings, template = (tmp_path / name for name in ("plan.json", "offline.json", "round.json"))
-    plan.write_text(json.dumps(dict(scope=dict(system="H2", methods=["PR_DF"]), binding=dict(snapshot=sha),
+    plan.write_text(json.dumps(dict(scope=dict(system="H2", methods=["PR_DF"], price_paths=8), binding=dict(snapshot=sha),
                                     provider_files=backend.source_hashes(),
                                     provider_contract=dict(startup_source_files=[source.name]))))
     template.write_text(json.dumps(dict(executor=dict(scheduler="concurrent"), max_new_q3_per_method=dict(PR_DF=1))))
     offline = dict(mode="independent", code_root="/synthetic/compute")
     settings.write_text(json.dumps(offline))
     profile = backend.deployment_profile(plan, tmp_path, template, settings)["hchain_profiles"]["H2"]["hchain"]
+    assert profile['h2_price_stopping'] is True
     assert profile["pbs_nodes"] == 1 and profile["pbs_offline_search"] == offline
     settings.write_text("{}")
     with pytest.raises(ValueError, match="independent"):
@@ -273,3 +274,164 @@ def test_adaptive_prices_require_matching_cohort_and_holdout(tmp_path, monkeypat
         c = case["rounds"][axis["m"]]
         expected = 7.5 + c["q"] + c["q"]*c["R_outer"] + (2 if axis["axis"] == "Y" else 0)
         assert entry.exact(axis["unit_price_RZ"]) == expected
+
+
+@pytest.mark.parametrize('verdict', ['PASS', 'HOLD', 'REFIT'])
+def test_h2_matched_r_stopping_through_preparation_and_q3(tmp_path, monkeypatch, verdict):
+    from base64 import b64decode
+    from h2_df_schedule import physical_id
+    from h2_df_price_stopping import active_matches, progress
+    import run_rpe_hchain_preparation as preparation
+    import run_rpe_hchain_round as runner
+
+    synthetic_input(tmp_path, monkeypatch)
+    scope = backend.read(ROOT / 'scripts/h2_df/scope.json')
+    scope.update(M=1, calibration_max_m=1, price_paths=8)
+    scope['methods'] = {'PR_DF': dict(formulas=['2nd'], prefixes=[1], width_over_h=[1], K=2, kappas=[1])}
+    state = worker.startup(tmp_path, scope)
+    case, = state.cases
+    rounds = [dict(cell, R_outer=19) for cell in case['rounds']]
+    for cell in rounds:
+        cell['id'] = physical_id(cell)
+    case = dict(case, rounds=rounds)
+    state.cases = [case]
+    monkeypatch.setattr(worker, 'startup', lambda *_: state)
+    fixed = backend.fixed_plan(scope, state)
+    plan = runner.h2_stopping_plan(fixed, [case], worker.stopping)
+    design, = plan['designs']
+    assert design['matched_R'] == 19
+    assert {(c['q'], c['R_outer']) for c in design['anchors']} == {(1, 1), (2, 1), (1, 2), (4, 2), (4, 19)}
+    assert [(c['q'], c['R_outer']) for c in design['adaptive_holdouts']] == [(9, 19), (14, 19)]
+    assert active_matches(plan, tmp_path, None, {}) == set()
+    for folder in ('prices', 'signals'):
+        (tmp_path / folder).mkdir()
+    for cell in rounds:
+        worker.write(tmp_path / 'signals' / (cell['id'] + '.json'),
+                     dict(candidate=cell, signal=dict(raw=dict(real=.9, imag=.1)), owner=fixed['owner']))
+    cutoff_scope = dict(scope, scaled_shots=dict(h2_mk_expansion=True, grid={'divisor': 4}))
+    assert active_matches(dict(plan, scope=cutoff_scope), tmp_path, 1, {}) == set()
+    active = active_matches(plan, tmp_path, None, {})
+    assert active == {entry.design_key(design)}
+
+    artifacts, submitted, seen, pending, requests = {}, [], set(), set(), {}
+
+    def submit(request, **_):
+        submitted.append(request)
+        return str(len(submitted))
+
+    executor = SimpleNamespace(artifact_cache=SimpleNamespace(put=artifacts.update),
+                               _user_stop_requested=lambda: False, submit_preparation=submit)
+    settings = dict(provider_source={}, assets={}, plan={'sha256': 'fixed'})
+    budgets = dict(compile='UNLIMITED', audit='UNLIMITED')
+    forecasts = {}
+    marks = []
+
+    def advance():
+        updated, work = progress(entry, plan, tmp_path, active_matched=active, cache={}, forecasts=forecasts)
+        runner.submit_price_probes(executor, updated, work, settings, budgets, seen, pending, requests, {})
+        return updated, work
+
+    def receive(work):
+        for (_, _, index), cell in work.items():
+            q = cell['q']
+            if q < 9:
+                x, y = (100 + 5*q + q*cell['R_outer'] + offset for offset in (0, 2))
+            else:
+                forecast = entry.read(tmp_path / 'price_forecasts' / (cell['id'] + '.json'))
+                assert cell == forecast['candidate']
+                noise = 300 if verdict == 'REFIT' and q == 9 else 110*(-1)**index if verdict == 'HOLD' else 0
+                x, y = (round(entry.exact(forecast['predicted'][axis])) + noise for axis in ('X', 'Y'))
+            receipt = dict(candidate=cell, index=index, owner=fixed['owner'], compiler=fixed['compiler'],
+                           cohort=fixed['price_cohort'], preparation_hash=state.preparation_sources['1'],
+                           axes={'X': {'rz': x}, 'Y': {'rz': y}})
+            worker.write(tmp_path / 'prices' / f"{cell['id']}-{index}.json", receipt)
+
+    result, work = advance()
+    assert set(c['q'] for c in work.values()) == {1, 2, 4}
+    receive(work)
+    while True:
+        result, work = advance()
+        if not work:
+            break
+        marks.append((next(iter(work.values()))['q'], sorted(index for _, _, index in work)))
+        receive(work)
+    assert marks == {
+        'PASS': [(9, list(range(8)))],
+        'HOLD': [(9, list(range(8))), (9, list(range(8, 16))), (9, list(range(16, 32)))],
+        'REFIT': [(9, list(range(8))), (14, list(range(8)))],
+    }[verdict]
+    expected = 'VALIDATION_HELD' if verdict == 'HOLD' else 'VALIDATED'
+    assert result['designs'][0]['adaptive_status'] == expected
+    resumed, missing = progress(entry, plan, tmp_path, active_matched=active, cache={}, forecasts={})
+    assert resumed == result and not missing
+    last = submitted[-1]
+    packet = json.loads(b64decode(artifacts[last['preparation']['inputs']['PLAN.json']]))
+    command = last['preparation']['command']
+    targets = json.loads(command[command.index('--targets') + 1])
+    assert preparation.run(packet, 'audit', targets, tmp_path, tmp_path, worker,
+                           check_startup=True)['status'] == 'HCHAIN_STARTUP_IDENTITY_PASS'
+    with pytest.raises(ValueError, match='path index'):
+        list(preparation.leaves(packet, 'audit', [[targets[0][0], 32]]))
+    rows, routes = {case['id']: runner.candidate(fixed, case)}, {'PR_DF': []}
+    selected = runner.install_ready(entry, result, tmp_path, rows, routes, {},
+                                    dict(methods=['PR_DF'], max_new_q3_per_method={'PR_DF': 'UNLIMITED'}), final=True)
+    assert selected == (set() if verdict == 'HOLD' else {'PR_DF'})
+
+    store = SimpleNamespace(
+        metric_rows=lambda: [dict(method='PREPARATION:audit', job_id='held-receipt', state='ACCEPTED', adopted_epoch=None)],
+        rows_for=lambda jobs: {job: {'request': last} for job in jobs})
+    restored_seen, restored_pending, restored_requests = set(), set(), {}
+    runner.rewatch_h2_price_probes(store, restored_seen, restored_pending, restored_requests)
+    assert restored_pending == {'held-receipt'}
+    assert restored_seen == {('audit', *targets[0])}
+
+    (tmp_path / 'price_forecasts' / (design['holdout']['id'] + '.json')).unlink()
+    missing_forecast, work = progress(entry, plan, tmp_path, active_matched=active, cache={}, forecasts={})
+    assert missing_forecast['designs'][0]['adaptive_status'] == 'CALIBRATION_OR_VALIDATION_UNADMITTED'
+    assert not work
+
+
+@pytest.mark.parametrize('mode', ['FULL', 'B0I'])
+def test_h2_fixed_pf_step_uses_q4_as_its_only_holdout(mode):
+    from h2_df_price_stopping import designs
+
+    cell = dict(id='pf', system='H2', method=mode, formula='4th', prefix=3 if mode == 'FULL' else 1,
+                actual_step=backend.enc(1.6), q=128, R_outer=None, K=None)
+    design, = designs([dict(rounds=[cell])])
+    assert [c['q'] for c in design['anchors']] == [1, 2]
+    assert [c['q'] for c in design['adaptive_holdouts']] == [4]
+
+
+def test_h2_matched_price_worker_reconstructs_an_adaptive_kappa_case(tmp_path, monkeypatch):
+    from base64 import b64decode
+    from trottertracks.rpe_hchain_mapper import mapped_case
+    import run_rpe_hchain_preparation as preparation
+    import run_rpe_hchain_round as runner
+
+    synthetic_input(tmp_path, monkeypatch)
+    scope = backend.read(ROOT / 'scripts/h2_df/scope.json')
+    scope.update(M=1, calibration_max_m=1)
+    scope['methods'] = {'PR_DF': dict(formulas=['2nd'], prefixes=[1], width_over_h=[1], K=2, kappas=[1])}
+    state = worker.startup(tmp_path, scope)
+    monkeypatch.setattr(worker, 'startup', lambda *_: state)
+    fixed = backend.fixed_plan(scope, state)
+    case, = state.cases
+    added = mapped_case(fixed, case, '1000000', worker, fixed['adaptive_kappa_mapper'])
+    target = added['rounds'][-1]
+    plan = runner.h2_stopping_plan(fixed, [case, added], worker.stopping)
+    design = next(d for d in plan['designs'] if d.get('matched_R') == target['R_outer'])
+    holdout = design['holdout']
+    assert plan['price_case_support'][holdout['id']] == added
+    artifacts = {}
+    executor = SimpleNamespace(artifact_cache=SimpleNamespace(put=artifacts.update))
+    task = runner.batch_definition(executor, plan, [('audit', holdout, 0)],
+                                   dict(provider_source={}, assets={}, plan={'sha256': 'fixed'}),
+                                   {'audit': 'UNLIMITED'})
+    digest = task['request']['preparation']['inputs']['PLAN.json']
+    packet = json.loads(b64decode(artifacts[digest]))
+    targets = [[holdout['id'], 0]]
+    assert preparation.run(packet, 'audit', targets, tmp_path, tmp_path, worker,
+                           check_startup=True)['status'] == 'HCHAIN_STARTUP_IDENTITY_PASS'
+    with pytest.raises(preparation.StartupMismatch, match='schedule'):
+        preparation.run(dict(packet, adaptive_cases=[]), 'audit', targets, tmp_path, tmp_path, worker,
+                        check_startup=True)

@@ -148,7 +148,7 @@ def batches(plan, run, worker, sizes, budgets):
     priority = getattr(worker,(plan.get('provider_contract') or {}).get('priority_function','h8_preparation_priority'))(plan,run,circuit_size)
     work = []
     for stage in scope.STAGES:
-        if not budgets.get(stage):
+        if not budgets.get(stage) or (stage != 'signal' and plan.get('h2_price_stopping') is True):
             continue
         kind = "signal" if stage == "signal" else "price"
         for cell in planned_inputs(plan, stage).values():
@@ -185,7 +185,7 @@ def batches(plan, run, worker, sizes, budgets):
 def batch_definition(executor, plan, batch, settings, budgets):
     metadata = {k: plan[k] for k in (
         "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations", "provider_contract",
-        "adaptive_price_calibration") if k in plan}
+        "adaptive_price_calibration", "h2_price_stopping") if k in plan}
     stage = batch[0][0]
     cells = {cell["id"]: cell for _, cell, _ in batch}
     packet = dict(metadata, cases=[], designs=[])
@@ -198,6 +198,11 @@ def batch_definition(executor, plan, batch, settings, budgets):
         packet["designs"] = [dict(anchors=list(cells.values()), holdout=None)]
     else:
         packet["designs"] = [dict(anchors=[], holdout=cell) for cell in cells.values()]
+    if stage != 'signal' and plan.get('price_case_support'):
+        support = plan['price_case_support']
+        cases = {support[cid]['id']: support[cid] for cid in cells if cid in support}
+        if cases:
+            packet['adaptive_cases'] = list(cases.values())
     raw = json.dumps(packet, separators=(",", ":"), sort_keys=True).encode()
     checksum = hashlib.sha256(raw).hexdigest()
     executor.artifact_cache.put({checksum: base64.b64encode(raw).decode()})
@@ -217,25 +222,63 @@ def task_graph(executor, plan, run, worker, settings, budgets):
     return dict(tasks=definitions)
 
 
+def submit_price_probes(executor, plan, work, settings, budgets, seen, pending, requests, dynamic_ranks):
+    if executor._user_stop_requested():
+        return
+    for key, cell in sorted(work.items(), key=lambda item: circuit_size(item[1])):
+        stage, _, index = key
+        if not budgets.get(stage) or key in seen:
+            continue
+        task = batch_definition(executor, plan, [(stage, cell, index)], settings, budgets)
+        request = task['request']
+        job = executor.submit_preparation(request, budget=task['budget'], approved=True, contract=task['contract'])
+        seen.add(key)
+        pending.add(job)
+        requests[job] = request
+        if dynamic_ranks is not None:
+            dynamic_ranks[job] = dispatch_preparation_order('price',cell,(0,1))
+
+
 def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *, dynamic_ranks=None):
     """Submit only the next missing independent validation point of each model."""
-    if not budgets.get('audit') or executor._user_stop_requested():
-        return
-    designs = [d for d in plan['designs'] if d.get('adaptive_status') == 'WAITING_FOR_VALIDATION']
-    for design in sorted(designs, key=lambda d: circuit_size(d['holdout'])):
-        cell = design['holdout']
-        for index in range(provider.path_count(plan, cell)):
-            key = ('audit', cell['id'], index)
-            if key in seen or (run/'prices'/f"{cell['id']}-{index}.json").is_file():
-                continue
-            task = batch_definition(executor, plan, [('audit', cell, index)], settings, budgets)
-            request = task['request']
-            job = executor.submit_preparation(request, budget=task['budget'], approved=True, contract=task['contract'])
-            seen.add(key)
-            pending.add(job)
-            requests[job] = request
-            if dynamic_ranks is not None:
-                dynamic_ranks[job] = dispatch_preparation_order('price',cell,(0,1))
+    cells = [d['holdout'] for d in plan['designs'] if d.get('adaptive_status') == 'WAITING_FOR_VALIDATION']
+    work = {('audit', cell['id'], index): cell for cell in cells for index in range(provider.path_count(plan, cell))
+            if not (run/'prices'/f"{cell['id']}-{index}.json").is_file()}
+    submit_price_probes(executor, plan, work, settings, budgets, seen, pending, requests, dynamic_ranks)
+
+
+def h2_stopping_plan(fixed, cases, stopping):
+    # Keep the proof for each dynamic κ probe stable as further waves arrive.
+    seed_ids = {case['id'] for case in fixed['cases']}
+    extra = [case for case in cases if case['id'] not in seed_ids]
+    fixed_designs = stopping.designs(fixed['cases'])
+
+    def cells(designs):
+        return {cell['id'] for design in designs
+                for cell in (*design['anchors'], *design['adaptive_holdouts'])}
+
+    fixed_cells = cells(fixed_designs)
+    support = {}
+    for case in extra:
+        for cid in cells(stopping.designs([case])) - fixed_cells:
+            support.setdefault(cid, case)
+    return dict(fixed, cases=cases, designs=stopping.designs([*fixed['cases'], *extra]) if extra else fixed_designs,
+                adaptive_price_calibration=True, h2_price_stopping=True, price_case_support=support)
+
+
+def rewatch_h2_price_probes(store, seen, pending, requests):
+    """Collect already owned and unadopted probes, including published receipts."""
+    jobs = [row['job_id'] for row in store.metric_rows()
+            if row['method'] in ('PREPARATION:compile', 'PREPARATION:audit') and row['state'] != 'CANCELLED'
+            and (row['state'] != 'ACCEPTED' or row['adopted_epoch'] is None)]
+    for job, row in store.rows_for(jobs).items():
+        request = row['request']
+        prep = request['preparation']
+        command = prep['command']
+        targets = json.loads(command[command.index('--targets') + 1])
+        seen.update((prep['stage'], cid, index) for cid, index in targets)
+        pending.add(job)
+        requests[job] = request
 
 
 def adaptive_signal_batches(plan, adaptive, worker, size):
@@ -376,8 +419,10 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     changed = set()
     remaining=[case for case in plan['cases'] if case['id'] not in installed]
     try:
-        ready = (provider.select_cases(plan,remaining) if final else
-                 provider.ready_batch(plan, run, methods, installed, require_all=finite))
+        if final and plan.get('h2_price_stopping') is not True:
+            ready = provider.select_cases(plan, remaining)
+        else:
+            ready = provider.ready_batch(plan, run, methods, installed, require_all=[] if final else finite)
     except (OSError,subprocess.CalledProcessError):
         # Preserve a finite method's all-ready contract. Independent unlimited
         # candidate metadata may be recovered separately after a local IO
@@ -413,7 +458,7 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         for key,model in list(models.items()):
             try:
                 if model['estimate'] is not None:
-                    if adaptive_price:
+                    if adaptive_price and subset.get('h2_price_stopping') is not True:
                         declaration = model['estimate']['design_source']
                         declaration.pop('maximum_direct_round', None)
                         declaration['maximum_direct_q'] = 32
@@ -856,7 +901,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             adaptive.save()
         cases = adaptive.physical_cases
         rows = {case['id']: candidate(full_plan, case) for case in cases}
-    if settings.get('adaptive_price_calibration') is True:
+    stopping = None
+    if settings.get('h2_price_stopping') is True:
+        if plan['scope']['system'] != 'H2' or plan['scope']['price_paths'] != 8:
+            raise ValueError('H2 stopping policy requires the fixed eight-path calibration')
+        stopping = worker.stopping
+        plan = h2_stopping_plan(full_plan, cases, stopping)
+    elif settings.get('adaptive_price_calibration') is True:
         from trottertracks.rpe_hchain_adaptive_price import designs
         plan = dict(plan, adaptive_price_calibration=True, designs=designs(plan['cases'], worker))
     seed_plan = provider.select_cases(plan, [c for c in seed_cases if adaptive is None or c['id'] not in adaptive.aliases])
@@ -864,7 +915,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     if adaptive is not None and plan.get('exploration_priority'):
         plan = dict(plan, exploration_priority=dict(plan['exploration_priority'], **{
             c['id']: 1 for c in cases if c['id'] not in plan['exploration_priority']}))
-    initial_price_plan = plan if settings.get('adaptive_price_calibration') is True else None
+    initial_price_plan = plan if plan.get('adaptive_price_calibration') is True else None
     routes = {method: [] for method in spec["methods"]}
     expected, results, withheld = {}, {}, {}
     selected = set(rows)
@@ -967,6 +1018,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     sigint = signal.signal(signal.SIGINT, lambda *_: None) if (run / "CONTROLLER_CONFIG.json").exists() else None
     result_path = run / ("ROUND_RESULT_CENTRAL.json" if partition is not None else "ROUND_RESULT.json")
     adaptive_price_cache = {}
+    price_forecasts = {}
+    terminal_price_bounds = {}
     def report(*,final=False):
         document=dict(methods=results, scope_owner=plan["owner"], fixed_case_selection=selection,
               ready=[cid for cid, row in rows.items() if row["ready"]], held_tasks=withheld, inherited=inherited,
@@ -979,13 +1032,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             document['adaptive_case_ids'] = [c['id'] for wave in adaptive.waves for c in wave]
             document['adaptive_kappa_aliases'] = dict(adaptive.aliases)
         if initial_price_plan is not None:
-            designs = {d['anchors'][0]['id']: d for d in initial_price_plan['designs']}
-            designs.update({d['anchors'][0]['id']: d for d in plan['designs']})
-            designs.update({d['anchors'][0]['id']: d for d in adaptive_price_cache.values()})
+            key = provider.design_key if stopping is not None else lambda d: d['anchors'][0]['id']
+            designs = {key(d): d for d in initial_price_plan['designs']}
+            designs.update({key(d): d for d in plan['designs']})
+            designs.update({key(d): d for d in adaptive_price_cache.values()})
             document['adaptive_price_calibration'] = [
                 dict(anchor_ids=[cell['id'] for cell in d['anchors']],
                      validation_q=None if d['holdout'] is None else d['holdout']['q'],
-                     status=d.get('adaptive_status', 'NOT_STARTED'), reason=d.get('adaptive_reason'))
+                     status=d.get('adaptive_status', 'NOT_STARTED'), reason=d.get('adaptive_reason'),
+                     **({k: d[k] for k in ('matched_R', 'validation_result') if k in d}))
                 for d in designs.values()]
         if not final and settings.get("compact_intermediate_reports") is True:
             from rpe_hchain_reporting import intermediate_report
@@ -1054,6 +1109,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             requests = {mapping[task["name"]]: task["request"] for task in graph["tasks"]}
         seen_audits = {(stage, cid, index) for _, stage, targets in priority_descriptors
                        for cid, index in targets}
+        if stopping is not None:
+            rewatch_h2_price_probes(executor.store, seen_audits, pending, requests)
         seen_adaptive_signals = set()
         dynamic_ranks = {}
         if adaptive is not None:
@@ -1112,7 +1169,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             for c in added:
                                 if c['id'] not in adaptive.aliases:
                                     rows[c['id']] = candidate(full_plan, c)
-                            initial_price_plan = dict(initial_price_plan, cases=cases)
+                            initial_price_plan = (h2_stopping_plan(full_plan, cases, stopping) if stopping is not None
+                                                  else dict(initial_price_plan, cases=cases))
                             if initial_price_plan.get('exploration_priority'):
                                 initial_price_plan = dict(initial_price_plan, exploration_priority=dict(
                                     initial_price_plan['exploration_priority'], **{c['id']: 1 for c in added}))
@@ -1131,13 +1189,23 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     future = None
                     live_source = None
                 if initial_price_plan is not None and refresh:
-                    from trottertracks.rpe_hchain_adaptive_price import progress
                     selected = provider.select_cases(initial_price_plan, [c for c in initial_price_plan['cases']
                                                      if c['id'] not in excluded and not rows[c['id']]['ready']])
-                    plan = progress(provider, selected, run, cache=adaptive_price_cache)
                     prior_ranks = len(dynamic_ranks)
-                    adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen_audits, pending, requests,
-                                          dynamic_ranks=dynamic_ranks)
+                    if stopping is None:
+                        from trottertracks.rpe_hchain_adaptive_price import progress
+                        plan = progress(provider, selected, run, cache=adaptive_price_cache)
+                        adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen_audits, pending, requests,
+                                              dynamic_ranks=dynamic_ranks)
+                    else:
+                        registered = cost_incumbents.get('PR_DF', {})
+                        best = results.get('PR_DF', {}).get('best') or {}
+                        incumbent = min((optimizer.frac(r['cost']) for r in (registered, best)
+                                         if r.get('cost') is not None), default=None)
+                        active = stopping.active_matches(selected, run, incumbent, terminal_price_bounds)
+                        plan, work = stopping.progress(provider, selected, run, active_matched=active,
+                                                       cache=adaptive_price_cache, forecasts=price_forecasts)
+                        submit_price_probes(executor, plan, work, settings, budgets, seen_audits, pending, requests, dynamic_ranks)
                     if len(dynamic_ranks)!=prior_ranks:install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
                 if (future is not None and live_source is not None and refresh
                         and (not pending or time.monotonic()-last_ready_install>=1)):
