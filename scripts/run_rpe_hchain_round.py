@@ -1001,7 +1001,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         if adaptive is not None and adaptive.waves and not graph_path.is_file() and not inherited_adaptive_only:
             raise ValueError('Saved adaptive cases require the original preparation graph on Resume')
         preparation_plan = seed_plan if adaptive is not None else plan
-        if legacy_io.summary_continuation(settings) and not graph_path.exists():
+        reused_mk_inputs = legacy is not None and full_plan["scope"].get("scaled_shots", {}).get("h2_mk_expansion")
+        if (legacy_io.summary_continuation(settings) or reused_mk_inputs) and not graph_path.exists():
             # Prepared candidate packets already carry their fixed prices and
             # signals. Only the leaf closure needed by remaining candidates is
             # demanded again; shared leaves for those candidates are retained.
