@@ -15,6 +15,7 @@ import zipfile
 
 
 COMPUTE_DU_TIMEOUT = 150
+PARALLEL_SCAN_INITIAL_TIMEOUT = 360
 MAX_COMPUTE_DU_TIMEOUT = 600
 MAX_STORAGE_SWEEP_SECONDS = 1800
 
@@ -508,7 +509,10 @@ def main():
                 os.nice(5)
             except OSError:
                 pass
-            timeout = COMPUTE_DU_TIMEOUT
+            timeout = (PARALLEL_SCAN_INITIAL_TIMEOUT
+                       if policy.get('filesystem_only') is not True
+                       and (sampler or storage).parallel_storage_scan(policy)
+                       else COMPUTE_DU_TIMEOUT)
             # Scan duration is useful across clock domains; the old receipt
             # is not trusted merely because it exists.
             for previous_path in (legacy_sample, shared_sample):
@@ -527,7 +531,7 @@ def main():
             local_retry_at = 0
 
             def publish():
-                nonlocal published, timeout
+                nonlocal published, timeout, local_retry_at
                 record = observation.observe(shared_sample)
                 if record is not None and observation.generation != published:
                     storage.atomic_json(sample, record)
@@ -540,6 +544,8 @@ def main():
                         timeout = max(timeout, suggested)
                     else:
                         timeout = suggested
+                        if type(measured.get('used_bytes')) is int:
+                            local_retry_at = 0
                     if measured.get('reclaim_pending'):
                         maintenance_due.set()
                 return record

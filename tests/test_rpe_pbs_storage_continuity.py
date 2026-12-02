@@ -145,6 +145,48 @@ def test_parallel_storage_matches_joint_du_across_batches(tmp_path):
     assert measured['accepting_new_jobs']
 
 
+def test_molecule_storage_splits_sibling_runs_by_default(tmp_path):
+    molecule = tmp_path/'runs/molecules/H4'
+    first, second = [
+        molecule/(digit*20)/'independent-search/parts/package/worker'
+        for digit in 'ab'
+    ]
+    for worker in (first, second):
+        (worker/'job').mkdir(parents=True)
+    shared = first/'job/result'
+    shared.write_bytes(b'x'*16384)
+    (second/'job/copy').hardlink_to(shared)
+    (molecule/'CONTROL.json').write_bytes(b'a'*4096)
+    (molecule/'other-data').mkdir()
+    (molecule/'other-data/file').write_bytes(b'b'*8192)
+    outside = molecule.with_name('H6')
+    outside.mkdir()
+    (outside/'file').write_bytes(b'c'*65536)
+    (molecule/('c'*20)).symlink_to(outside, target_is_directory=True)
+    skipped = first/'ignored'
+    skipped.mkdir()
+    (skipped/'file').write_bytes(b'd'*32768)
+    roots = [str(molecule)]
+    write(tmp_path/'STORAGE_EXCLUSIONS.json', dict(excluded_paths=[str(skipped)]))
+    policy = dict(roots=roots, limit_bytes=50*GIB, sample_path=str(tmp_path/'sample.json'))
+    expected = storage._used_bytes(roots, excluded_paths=[str(skipped)])
+
+    with patch.object(storage, '_du_output', wraps=storage._du_output) as scan:
+        report = storage.report(policy, refresh=True, proactive=True, measurement_only=True)
+    assert report['used_bytes'] == expected and report['accepting_new_jobs']
+    assert report['root_subtotals'] == {str(molecule): {'bytes': expected}}
+    commands = [call.args[0] for call in scan.call_args_list if call.args[0][0] == 'find']
+    assert any(str(first/'job') in cmd and str(second/'job') not in cmd for cmd in commands)
+    assert any(str(second/'job') in cmd and str(first/'job') not in cmd for cmd in commands)
+    assert all(str(molecule) not in cmd for cmd in commands)
+
+    with patch.object(storage, '_parallel_used_bytes') as parallel:
+        report = storage.report(dict(policy, parallel_usage_scan=False), refresh=True,
+                                proactive=True, measurement_only=True)
+    parallel.assert_not_called()
+    assert report['used_bytes'] == expected and report['accepting_new_jobs']
+
+
 def test_read_only_storage_is_reused_and_ambiguous_cleanup_gets_a_joint_total(tmp_path):
     from types import SimpleNamespace
     history, active = tmp_path/'history', tmp_path/'active'

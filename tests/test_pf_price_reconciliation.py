@@ -52,12 +52,22 @@ class PFPriceReconciliationTests(unittest.TestCase):
             git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c',
                 'commit.gpgsign=false', 'commit', '-qm', 'Fixed PF inputs')
             head = git('rev-parse', 'HEAD').decode().strip()
-            pin = dict(root=str(provider), source=head)
+            base_repo = root/'base'
+            subprocess.run(['git', 'clone', '--quiet', '--no-hardlinks', str(provider), str(base_repo)], check=True)
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c',
+                'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'Recheck provider')
+            pin = dict(root=str(provider), source=git('rev-parse', 'HEAD').decode().strip(), base_source=head)
             packet = dict(spec=dict(token='a'*32, resources={'queue':'fixture'}))
-            plan = dict(round=dict(pf_price_recheck_provider=pin))
+            settings = dict(entry=str(base_repo/'scripts/prepare_pf_candidate.py'))
+            spec = dict(pf_price_recheck_provider=pin, pf_completion=settings)
+            plan = dict(round=spec)
             write_delivery(root/'delivery', packet, plan, '/fixed-packets', '/python',
                            '/apply.py', 'fixture', root)
-            payload = json.loads((root/'delivery/ASSIGNMENT.json').read_bytes())['pf_provider_inputs']
+            delivery = json.loads((root/'delivery/ASSIGNMENT.json').read_bytes())
+            payload = delivery['pf_provider_inputs']
+            base_payload = delivery['pf_base_provider_inputs']
+            self.assertEqual(base_payload['source'], head)
+            self.assertEqual(base_payload['blobs'], {recovery.NATIVE_INPUT: payload['blobs'][recovery.NATIVE_INPUT]})
             bindings = recovery.fixed_blobs(provider, head)
             extra_oid, _ = recovery.fixed_blobs(provider, head, [extra_name])[extra_name]
             reference = root/'reference'
@@ -76,13 +86,24 @@ class PFPriceReconciliationTests(unittest.TestCase):
             self.assertEqual(recovery.restore_inputs(pin, payload),
                              {name: oid for name, (oid, _) in bindings.items()})
             self.assertEqual(native.read_bytes(), b'{"fixed": true}\n')
+            base_native = base_repo/recovery.NATIVE_INPUT
+            base_native.unlink()
+            base = recovery.base_provider(pin, settings['entry'])
+            recovery.restore_inputs(base, base_payload)
+            reason = f'FileNotFoundError: [Errno 2] No such file or directory: {str(base_native)!r}'
+            row = dict(status='PRICE_ACTION_UNAVAILABLE', reason=reason)
+            selection.reconsider_prices(root, root/'run', spec, settings, {'original': row})
+            self.assertEqual(row['status'], 'PRICE_RECHECK_AVAILABLE')
+            digest = hashlib.sha256(native.read_bytes()).hexdigest()
+            self.assertEqual(row['price_recheck_provider_input'], f'{head}:{digest}')
+            self.assertEqual(base_native.read_bytes(), native.read_bytes())
             self.assertFalse((provider/recovery.PUBLICATION_INPUTS[1]).exists())
             wrong = recovery.restore_inputs(pin, evidence_repo=reference, reported={(extra_name, '0'*40)})
             self.assertNotIn(extra_name, wrong)
             verified = recovery.restore_inputs(pin, evidence_repo=reference, reported={(extra_name, extra_oid)})
             self.assertEqual(verified[extra_name], extra_oid)
             self.assertFalse(extra.exists())
-            self.assertEqual(git('rev-parse', 'HEAD').decode().strip(), head)
+            self.assertEqual(git('rev-parse', 'HEAD').decode().strip(), pin['source'])
             self.assertEqual(git('diff', '--cached', '--name-only'), b'')
             native.write_bytes(b'local bytes to preserve')
             with self.assertRaisesRegex(ValueError, 'Existing PF native input differs'):

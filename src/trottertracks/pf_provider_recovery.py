@@ -18,6 +18,16 @@ INPUTS = (NATIVE_INPUT, *PUBLICATION_INPUTS)
 PREFLIGHT_PUBLICATION = 'Fix distributed PF input plan and duplicate preflight'
 
 
+def base_provider(provider, entry):
+    """Resolve the original producer pinned by the recheck contract."""
+    if not provider.get('base_source') or not isinstance(entry, str):
+        return None
+    path = Path(entry)
+    if path.is_absolute() and path.parts[-2:] == ('scripts', 'prepare_pf_candidate.py'):
+        return dict(root=str(path.parents[1]), source=provider['base_source'])
+    return None
+
+
 def git(repo, *args, input=None):
     return subprocess.check_output(['git', '-C', str(repo), *args], input=input,
                                    env=dict(os.environ, GIT_NO_LAZY_FETCH='1'),

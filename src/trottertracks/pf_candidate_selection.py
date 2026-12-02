@@ -551,13 +551,20 @@ def reconsider_prices(root, run, spec, settings, records, *, shortlist=(), parti
     restored_inputs = {}
     restored_publications = {}
     if recheck_provider and recheck_provider.get('root'):
-        path = str(Path(recheck_provider['root'])/PF_NATIVE_INPUT)
-        missing_reason = f'FileNotFoundError: [Errno 2] No such file or directory: {path!r}'
-        missing = {cid for cid, row in pending
-                   if row['status'] == 'PRICE_ACTION_UNAVAILABLE' and row.get('reason') == missing_reason
-                   and row.get('price_recheck_provider_source', recheck_provider['source']) == recheck_provider['source']}
-        if missing and (digest := fixed_pf_input_digest(recheck_provider)):
-            restored_inputs = dict.fromkeys(missing, digest)
+        base = provider_recovery.base_provider(recheck_provider, settings.get('entry'))
+        for fixed in (recheck_provider, base):
+            if fixed is None:
+                continue
+            path = str(Path(fixed['root'])/PF_NATIVE_INPUT)
+            missing_reason = f'FileNotFoundError: [Errno 2] No such file or directory: {path!r}'
+            missing = {cid for cid, row in pending
+                       if row['status'] == 'PRICE_ACTION_UNAVAILABLE' and row.get('reason') == missing_reason
+                       and row.get('price_recheck_provider_source', fixed['source']) == fixed['source']}
+            if missing and (digest := fixed_pf_input_digest(fixed)):
+                # Keep the existing recheck revision and distinguish an
+                # original-provider repair even when both share the same blob.
+                revision = digest if fixed is recheck_provider else fixed['source'] + ':' + digest
+                restored_inputs.update(dict.fromkeys(missing, revision))
         if verified_provider_inputs and provider_recovery.NATIVE_INPUT in verified_provider_inputs:
             for cid, row in records.items():
                 if (row.get('status') != 'PREPARATION_INCOMPLETE' or row.get('configurations')

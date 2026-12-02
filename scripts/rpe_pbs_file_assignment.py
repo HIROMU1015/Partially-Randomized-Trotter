@@ -258,18 +258,23 @@ def apply(directory, *, generation=None):
     if (provider and not (root/'independent-search/STOP_REQUESTED.json').exists()
             and (pf_recovery := pf_input_recovery(spec['transport_root']))):
         # The same longest-prefix rule as the child controller's path map.
-        provider_root = provider['root']
-        for before, after in sorted(settings.get('path_map', {}).items(), key=lambda pair: -len(pair[0])):
-            if provider_root == before or provider_root.startswith(before+'/'):
-                provider_root = after + provider_root[len(before):]
-                break
-        try:
-            pf_recovery['restore_inputs'](dict(provider, root=provider_root),
-                                          packet.get('pf_provider_inputs'), evidence_repo=code)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            # A PF dependency shortage is local to that preparation path.
-            # The child repeats the same check before reconsidering any hold.
-            print('Fixed PF provider recovery held: '+str(error), file=sys.stderr, flush=True)
+        paths = sorted(settings.get('path_map', {}).items(), key=lambda pair: -len(pair[0]))
+        def mapped_path(path):
+            for before, after in paths:
+                if path == before or path.startswith(before+'/'):
+                    return after + path[len(before):]
+            return path
+
+        fixed_providers = [(dict(provider, root=mapped_path(provider['root'])), 'pf_provider_inputs')]
+        original_entry = plan['round'].get('pf_completion', {}).get('entry')
+        if isinstance(original_entry, str) and (base := pf_recovery['base_provider'](provider, mapped_path(original_entry))):
+            fixed_providers.append((base, 'pf_base_provider_inputs'))
+        for fixed, payload in fixed_providers:
+            try:
+                pf_recovery['restore_inputs'](fixed, packet.get(payload), evidence_repo=code)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                # A PF dependency shortage is local to that preparation path.
+                print('Fixed PF provider recovery held: '+str(error), file=sys.stderr, flush=True)
     reference = spec['profile']['pbs']['offline_plan']
     exact_file(reference['path'], encode(plan))
     result = pilot.attach_managed(root, spec)
@@ -325,6 +330,11 @@ def write_delivery(local, packet, plan, parent, interpreter, remote_script, alia
             inputs = recovery['delivery_inputs'](provider, ROOT)
             if inputs['blobs']:
                 packet = dict(packet, pf_provider_inputs=inputs)
+            entry = plan['round'].get('pf_completion', {}).get('entry')
+            if base := recovery['base_provider'](provider, entry):
+                inputs = recovery['delivery_inputs'](base, ROOT, (recovery['NATIVE_INPUT'],))
+                if inputs['blobs']:
+                    packet = dict(packet, pf_base_provider_inputs=inputs)
     exact_file(local/'ASSIGNMENT.json', encode(packet))
     exact_file(local/'OFFLINE_PLAN.json', encode(plan))
     destination = str(Path(parent)/token)

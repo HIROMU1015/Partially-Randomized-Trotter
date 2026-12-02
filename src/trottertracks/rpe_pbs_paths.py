@@ -11,9 +11,12 @@ def hydrogen_chain(value):
     return isinstance(value, str) and re.fullmatch(r'H[1-9][0-9]*', value) is not None
 
 
+def is_molecule_directory(root):
+    return root.parent.name == MOLECULES_DIRECTORY and hydrogen_chain(root.name)
+
+
 def run_molecule(root):
-    if (root.parent.parent.name == MOLECULES_DIRECTORY
-            and hydrogen_chain(root.parent.name) and re.fullmatch(r'[0-9a-f]{20}', root.name)):
+    if is_molecule_directory(root.parent) and re.fullmatch(r'[0-9a-f]{20}', root.name):
         return root.parent.name
     return None
 

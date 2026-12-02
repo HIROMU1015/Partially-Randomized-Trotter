@@ -24,6 +24,7 @@ from .rpe_q3_coordinator import atomic_json, _sync_directory
 from .rpe_q3_timing import stamp
 from .rpe_preparation_artifacts import worker_cache
 from .rpe_dp_prefix_reuse import PrefixStore
+from .rpe_pbs_paths import is_molecule_directory, run_molecule
 
 
 SAMPLE_SECONDS = 5
@@ -456,6 +457,12 @@ def _used_bytes(roots, *, timeout=10, excluded_paths=(), observations=None):
         return measure(remaining)
 
 
+def parallel_storage_scan(policy):
+    if 'parallel_usage_scan' in policy:
+        return policy['parallel_usage_scan'] is True
+    return any(is_molecule_directory(Path(path)) for path in policy['roots'])
+
+
 def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
     """Measure one namespace in parallel without charging shared inodes twice."""
     started = time.monotonic()
@@ -489,7 +496,7 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
             owner, size = previous
             shared_inodes[inode] = min(owner, root), max(size, allocated)
 
-    def split(root, path, depth, pieces):
+    def split(root, path, depth, pieces, run_groups):
         if path in excluded:
             return
         if time.monotonic() >= deadline or (stop is not None and stop.is_set()):
@@ -497,28 +504,40 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
         info = path.lstat()
         # Limit pre-enumeration to the shared layout's container directories.
         # Each leaf goes to a single find process, including unknown subtrees.
+        molecule_root = path == root and is_molecule_directory(root)
         if (depth <= 7 and stat.S_ISDIR(info.st_mode) and
-                (path.name in split_names or path.parent.name in split_children
-                 or path == root and (root/'independent-search').is_dir())):
+                (molecule_root or path.name in split_names or path.parent.name in split_children
+                 or (path == root or run_molecule(path)) and (path/'independent-search').is_dir())):
             record(root, f'{info.st_dev}:{info.st_ino}'.encode(), info.st_blocks*512, info.st_nlink)
             with os.scandir(path) as entries:
                 for entry in entries:
                     child = Path(entry.path)
-                    if (child.name in split_names or path.name in split_children) and entry.is_dir(follow_symlinks=False):
-                        split(root, child, depth+1, pieces)
-                    elif child not in excluded:
+                    if child in excluded:
+                        continue
+                    if molecule_root and run_molecule(child) and entry.is_dir(follow_symlinks=False):
+                        # Give each RUN its own batches, even when it has few
+                        # leaves. All RUNs still share one inode inventory.
+                        run_paths = []
+                        split(root, child, 0, run_paths, run_groups)
+                        run_groups.append(run_paths)
+                    elif (child.name in split_names or path.name in split_children) and entry.is_dir(follow_symlinks=False):
+                        split(root, child, depth+1, pieces, run_groups)
+                    else:
                         pieces.append(str(child))
             return
         pieces.append(str(path))
 
-    # Round-robin between the batches of each monitored root. Large active
-    # areas such as worker attempts are split across the same bounded pool.
-    root_batches = []
+    # Round-robin across monitored roots and sibling RUNs in the same pool.
+    grouped_batches = []
     for root in distinct:
         paths = []
-        split(root, root, 0, paths)
-        root_batches.append([(root, paths[offset:offset+24]) for offset in range(0, len(paths), 24)])
-    batches = (batch for wave in zip_longest(*root_batches) for batch in wave if batch is not None)
+        run_groups = []
+        split(root, root, 0, paths, run_groups)
+        for group in (*run_groups, paths):
+            if group:
+                grouped_batches.append([(root, group[offset:offset+24])
+                                        for offset in range(0, len(group), 24)])
+    batches = (batch for wave in zip_longest(*grouped_batches) for batch in wave if batch is not None)
 
     prune = []
     for path in excluded_paths:
@@ -665,7 +684,7 @@ def measure_compute_storage(policy, identity, sample, *, timeout, observations, 
     exclusions = identity.get('excluded_paths', ())
     def full(seconds):
         observations.clear()
-        if policy.get('parallel_usage_scan') is True:
+        if parallel_storage_scan(policy):
             return _parallel_used_bytes(roots, timeout=seconds, excluded_paths=exclusions,
                                         observations=observations), False
         return policy_used_bytes(policy, roots, timeout=seconds, excluded_paths=exclusions,
