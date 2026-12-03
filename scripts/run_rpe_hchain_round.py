@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -204,13 +205,62 @@ def task_graph(executor, plan, run, worker, settings, budgets):
     return dict(tasks=definitions)
 
 
+def ordered_hchain_price_cells(executor, plan, cells, stage, settings):
+    """Rank an eligible price wave by observed duration before queue admission.
+
+    The same workload proxy and forecast index are used regardless of molecule.
+    Unknown shapes fall back to the same-stage measured rate, then circuit size.
+    This is a scheduling estimate, never a scientific pruning condition.
+    """
+    from statistics import median
+    from trottertracks.rpe_q3_resources import PreparationForecastIndex, hchain_price_workload_from_cells
+
+    distributed = getattr(executor, 'distributed', {})
+    observations = distributed.get('preparation_resource_observations') or ()
+    source = (settings.get('provider_source') or {}).get('commit')
+    local = distributed.get('local_worker') or {}
+    host_id = local.get('host_id')
+    timed = [o for o in observations if o.get('completed') is True
+             and (o.get('workload') or {}).get('family') == 'HCHAIN_PRICE_LOAD_V1'
+             and o['workload'].get('source') == source and o['workload'].get('stage') == stage
+             and type(o.get('elapsed_seconds')) in (int, float)
+             and math.isfinite(o['elapsed_seconds']) and o['elapsed_seconds'] > 0
+             and type(o['workload'].get('total_units')) is int and o['workload']['total_units'] > 0
+             and (host_id is None or o.get('host') == host_id)]
+    if not timed:
+        return sorted(cells, key=circuit_size)
+    cached = getattr(executor, '_preparation_forecast_index', None)
+    index = cached[1] if cached is not None and cached[0] is observations else PreparationForecastIndex(observations)
+    hosts = {o.get('host') for o in timed}
+    configured = {}
+    profiles = dict(distributed.get('preparation_profiles') or {})
+    if host_id is not None:
+        profiles.setdefault(host_id, local)
+    for host, profile in profiles.items():
+        selected = [p.get('profile', {}).get('task_cpu_count') for p in profile.get('preparation_profiles', ())
+                    if p.get('stage') == stage and p.get('source_commit') == source
+                    and p.get('provider') == 'HCHAIN_SCOPED']
+        if selected and all(type(n) is int and n > 0 for n in selected):
+            configured[host] = min(selected)
+    rate = median(o['elapsed_seconds']/o['workload']['total_units'] *
+                  max(1, (o.get('cpu_count') or 1)/(configured.get(o.get('host')) or o.get('cpu_count') or 1))
+                  for o in timed)
+
+    def rank(cell):
+        workload = hchain_price_workload_from_cells(plan, stage, source, [cell])
+        forecasts = [x for host in hosts if (x := index.forecast_workload(
+            workload, host=host, cpu_count=configured.get(host)).get('seconds')) is not None]
+        return (median(forecasts) if forecasts else max(1, workload['total_units']*rate), *circuit_size(cell))
+
+    return sorted(cells, key=rank)
+
+
 def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *, dynamic_ranks=None):
     """Submit only the next missing independent validation point of each model."""
     if not budgets.get('audit') or executor._user_stop_requested():
         return
-    designs = [d for d in plan['designs'] if d.get('adaptive_status') == 'WAITING_FOR_VALIDATION']
-    for design in sorted(designs, key=lambda d: circuit_size(d['holdout'])):
-        cell = design['holdout']
+    cells = [d['holdout'] for d in plan['designs'] if d.get('adaptive_status') == 'WAITING_FOR_VALIDATION']
+    for cell in ordered_hchain_price_cells(executor, plan, cells, 'audit', settings):
         for index in range(provider.path_count(plan, cell)):
             key = ('audit', cell['id'], index)
             if key in seen or (run/'prices'/f"{cell['id']}-{index}.json").is_file():
@@ -993,7 +1043,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         saved_document = optimizer.jsonable(document)
         write(result_path, saved_document, compact=True, only_changed=True)
         if partition is None:
-            publish_search_view(result_path, saved_document)
+            publish_search_view(result_path, saved_document, logical_run_id=spec.get("round_id"))
     try:
         budgets = distributed["preparation"]["budgets"]
         graph_path = run / "distributed" / "PREPARATION_GRAPH.json"

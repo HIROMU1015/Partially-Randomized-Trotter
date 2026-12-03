@@ -897,7 +897,7 @@ def test_finite_support_serial_accounting_retains_science_and_memory():
     assert old['task_resource_peaks'][kind]['dp_workers']==2
 
 
-def test_hchain_price_workload_classes_use_exact_cas_and_broad_peak_until_measured(tmp_path):
+def test_hchain_price_workload_classes_use_exact_cas_and_never_borrow_broad_peak(tmp_path):
     import hashlib
     from trottertracks.rpe_preparation_artifacts import ArtifactCache
     cache=ArtifactCache(tmp_path/'cas')
@@ -914,6 +914,13 @@ def test_hchain_price_workload_classes_use_exact_cas_and_broad_peak_until_measur
     a=R.preparation_workload(small,artifact_cache=cache)
     b=R.preparation_workload(large,artifact_cache=cache)
     assert a['peak_units']==14 and b['peak_units']==896
+    # A fixed provider may request a later validation look beyond the base
+    # price_paths. Estimation must not silently lose its memory class.
+    later=json.loads(json.dumps(large))
+    later['preparation']['command'][1]='[["cell",31]]'
+    assert R.preparation_workload(later,artifact_cache=cache)==b
+    later['preparation']['command'][1]='[["cell",-1]]'
+    assert R.preparation_workload(later,artifact_cache=cache) is None
     broken=json.loads(json.dumps(small))
     broken['preparation']['inputs']['PLAN.json']='0'*64
     assert R.preparation_workload(broken,artifact_cache=cache) is None
@@ -927,7 +934,7 @@ def test_hchain_price_workload_classes_use_exact_cas_and_broad_peak_until_measur
     f=feedback(0,1,ready_task_class_order=[light]*80,mixed_task_class_quotas=True)
     facts=resources(cpu=32,memory=60_000_000,free=60_000_000)
     state,offer=R.decide_slots(p,state,facts,[],f,now=1)
-    assert offer['capacity']==10 and light not in state['task_resource_peaks']
+    assert offer['capacity']==1 and offer['isolated_resource_class']==light and light not in state['task_resource_peaks']
     completed=dict(state='TRANSFERRED',terminal_success=True,resource_class=light,dp_workers=1,peak_rss_bytes=1_000_000)
     state,offer=R.decide_slots(p,state,facts,[completed],f,now=2)
     assert offer['capacity']==32 and state['task_resource_peaks'][light]['peak_rss_bytes']==1_000_000
@@ -1048,3 +1055,33 @@ def test_only_queued_cold_trial_retain_reservation_after_claim():
         external_trial_interruption=True)],f,now=3)
     assert new not in state['cold_q3_trial_fallback']
     assert offer['admitted_task_class_slots']=={new:1,known:47}
+
+
+def test_adjacent_price_trial_is_common_and_only_uses_matching_layout():
+    stem='preparation:audit:HCHAIN_SCOPED:fixed:2:::HCHAIN_PRICE_LOAD_V1:shape:False:'
+    small=stem+'10:11:2:10'
+    nearby=stem+'11:12:2:11'
+    distant=stem+'19:20:2:19'
+    other=nearby.replace(':fixed:', ':other:')
+    busy='q3:count_dp:FULL_PF:view:adapter:2:10:8'
+    measured={small:dict(peak_rss_bytes=1_000_000,dp_workers=2),
+              busy:dict(peak_rss_bytes=10_000_000,dp_workers=2)}
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,
+              mixed_cold_preparation_trials=True)
+    jobs=[dict(state='RUNNING',resource_class=busy,dp_workers=2,
+               peak_rss_bytes=10_000_000,current_rss_bytes=10_000_000)]
+    f=feedback(1,10,ready_task_class_order=[nearby]*8,mixed_task_class_quotas=True)
+    facts=resources(cpu=8,memory=40_000_000,free=30_000_000)
+    state,offer=R.decide_slots(p,dict(task_resource_peaks=measured),facts,jobs,f,now=1)
+    assert offer['admitted_task_class_slots']=={nearby:1}
+    assert offer['cold_preparation_trial_classes']==[nearby]
+    assert nearby not in state['task_resource_peaks']
+    assert R._coarse_hchain_reservations(measured,[nearby,distant,other])=={}
+    assert R._adjacent_hchain_price_peak(measured,R._detailed_hchain_price_class(distant)) is None
+    assert R._adjacent_hchain_price_peak(measured,R._detailed_hchain_price_class(other)) is None
+    assert R._coarse_hchain_reservations({nearby:measured[small]},[small])[small]['peak_rss_bytes']==1_000_000
+    # A remaining memory reservation below the estimated trial must not start it.
+    f['ready_task_class_order']=[nearby]
+    _,limited=R.decide_slots(p,dict(task_resource_peaks=measured),
+        resources(cpu=8,memory=17_000_000,free=7_000_000),jobs,f,now=1)
+    assert limited['slots']==0
