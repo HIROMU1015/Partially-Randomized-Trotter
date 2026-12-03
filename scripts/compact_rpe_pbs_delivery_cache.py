@@ -78,7 +78,34 @@ def referenced_hashes(part, *, immutable=False):
     return refs
 
 
-def candidates(part):
+def protected_delivery_hashes(part):
+    """Retain unresolved ownership and output artifacts, not disposable delivery encoding."""
+    db = part/'distributed/QUEUE.sqlite3'
+    refs = set()
+    with closing(sqlite3.connect(db.as_uri()+'?mode=ro&immutable=1',uri=True,timeout=5)) as connection:
+        for job_id, method, state, request in connection.execute('SELECT job_id,method,state,request FROM jobs'):
+            if state not in ('ACCEPTED','CANCELLED','QUEUED'):
+                refs.update(HASH.findall(request))
+            if state == 'ACCEPTED' and method.startswith('PREPARATION:'):
+                outcome = part/'jobs'/method/job_id/'OUTCOME.json'
+                try:
+                    data = read(outcome)
+                    refs.update(data.get('artifacts', {}).values())
+                except (OSError, ValueError, KeyError, TypeError):
+                    refs.update(HASH.findall(request))  # Uncertain receipt; leave its inputs.
+    return refs
+
+
+def worker_duplicate(part, path, info):
+    if info.st_nlink != 2:
+        return None
+    duplicate = part.parent/'artifacts'/path.parent.name/path.name
+    if duplicate.resolve() == duplicate and duplicate.is_file() and path.samefile(duplicate):
+        return duplicate
+    return None
+
+
+def candidates(part, preserve_referenced=False):
     cache = part/'distributed/artifacts'
     index = part/'preparation/BUNDLE_CACHE.jsonl'
     if index.resolve() != index or cache.resolve() != cache:
@@ -94,7 +121,9 @@ def candidates(part):
                     hashes.add(sha)
             except (ValueError, KeyError, TypeError):
                 continue  # The existing cache index tolerates truncated records.
-    refs = referenced_hashes(part, immutable=True)
+    refs = referenced_hashes(part, immutable=True)  # Checkpoint and ownership validation.
+    if preserve_referenced:
+        refs = protected_delivery_hashes(part)
     for database in sorted(part.parents[3].glob('*/independent-search/parts/*/distributed/QUEUE.sqlite3')):
         other = database.parent.parent
         if other != part:
@@ -106,7 +135,8 @@ def candidates(part):
             info = path.lstat()
         except FileNotFoundError:
             continue
-        if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path.resolve() == path
+        removable_links = info.st_nlink == 1 or (preserve_referenced and worker_duplicate(part,path,info))
+        if (stat.S_ISREG(info.st_mode) and removable_links and path.resolve() == path
                 and info.st_size >= 1024**2):
             try:
                 heads = subprocess.check_output(['git','bundle','list-heads',str(path)],
@@ -119,7 +149,7 @@ def candidates(part):
     return results
 
 
-def compact(part, *, max_bundles=24, apply=False):
+def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False):
     part = Path(part).absolute()
     require_ended(part)
     owner = part/'OWNER.lock'
@@ -128,7 +158,7 @@ def compact(part, *, max_bundles=24, apply=False):
     with owner.open('r+b') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require_ended(part)
-        selected = candidates(part)[:max_bundles]
+        selected = candidates(part,preserve_referenced)[:max_bundles]
         if not selected:
             return dict(status='NO_UNREFERENCED_BUNDLES')
         expected = sum(info.st_blocks*512 for _,info in selected)
@@ -167,7 +197,7 @@ def compact(part, *, max_bundles=24, apply=False):
                 for sha in shas:
                     restore_cache_bundle(built,sha)
                 require_ended(part)
-                now = dict(candidates(part))
+                now = dict(candidates(part,preserve_referenced))
                 for sha, original in selected:
                     path = cache/sha[:2]/sha
                     info = now.get(sha)
@@ -181,7 +211,13 @@ def compact(part, *, max_bundles=24, apply=False):
                 for sha, original in selected:
                     path = cache/sha[:2]/sha
                     info=path.lstat()
-                    if info.st_nlink != 1 or info.st_ino != original.st_ino or info.st_dev != original.st_dev:
+                    if info.st_ino != original.st_ino or info.st_dev != original.st_dev:
+                        continue
+                    if preserve_referenced and (duplicate := worker_duplicate(part,path,info)):
+                        duplicate.unlink()
+                        sync_path(duplicate.parent)
+                        info = path.lstat()
+                    if info.st_nlink != 1:
                         continue
                     path.unlink()
                     sync_path(path.parent)
@@ -196,10 +232,13 @@ def main():
     parser.add_argument('--part', type=Path, required=True)
     parser.add_argument('--max-bundles', type=int, default=24)
     parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--preserve-referenced', action='store_true',
+                        help='Cold-archive ended request delivery bytes (requires the new lazy cache reader). Never removes UNKNOWN or raw output data.')
     args = parser.parse_args()
     if args.max_bundles < 2:
         parser.error('Use a batch of at least two bundles')
-    print(json.dumps(compact(args.part,max_bundles=args.max_bundles,apply=args.apply)))
+    print(json.dumps(compact(args.part,max_bundles=args.max_bundles,apply=args.apply,
+                             preserve_referenced=args.preserve_referenced)))
 
 
 if __name__ == '__main__':

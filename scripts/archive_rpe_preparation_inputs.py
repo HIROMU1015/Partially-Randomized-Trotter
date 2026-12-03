@@ -14,7 +14,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from trottertracks.rpe_preparation_retention import (
     ArtifactCache, archive_bundle_ref, assemble_archive_bundle, file_sha256, publish_bundle,
-    restore, verified_bundle,
+    restore, restore_cache_bundle, verified_bundle,
 )
 
 
@@ -180,24 +180,6 @@ def archive_cache_bundles(cache_directory, hashes, output):
         sync_path(output.parent)
     return receipt
 
-
-def restore_cache_bundle(archive, sha, cache_directory=None):
-    """Recover one archived cache file at its original content address."""
-    from trottertracks.rpe_preparation_artifacts import artifact_hash
-
-    sha = artifact_hash(sha)
-    receipt = json.loads((archive/'ARCHIVE.json').read_bytes())
-    if receipt['schema'] != 'RPE_PREPARATION_CACHE_PACK_ARCHIVE_V1' or sha not in receipt['bundles']:
-        raise ValueError('SHA is absent from the delivery-cache archive: '+sha)
-    with gzip.open(archive/(sha+'.recipe.json.gz'), 'rt') as stream:
-        recipe = json.load(stream)
-    if recipe['sha256'] != sha:
-        raise ValueError('Delivery-cache archive recipe SHA differs: '+sha)
-    with verified_bundle(sha, cache_directory) as (packed, target):
-        assemble_archive_bundle(archive, recipe, packed)
-        if packed.stat().st_size != receipt['bundles'][sha]['bytes']:
-            raise ValueError('Delivery-cache bundle size differs: '+sha)
-        return publish_bundle(packed, target, sha)
 
 
 def main():

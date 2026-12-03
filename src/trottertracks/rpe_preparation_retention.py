@@ -118,6 +118,23 @@ def restore(request, sha, repository=None, cache_directory=None, *, archive=None
                     bytes=packed.stat().st_size, input_locators=len(locators))
 
 
+def restore_cache_bundle(archive, sha, cache_directory=None):
+    """Recover one archived cache file at its original content address."""
+    sha = artifact_hash(sha)
+    receipt = json.loads((archive/'ARCHIVE.json').read_bytes())
+    if receipt['schema'] != 'RPE_PREPARATION_CACHE_PACK_ARCHIVE_V1' or sha not in receipt['bundles']:
+        raise ValueError('SHA is absent from the delivery-cache archive: '+sha)
+    with gzip.open(archive/(sha+'.recipe.json.gz'), 'rt') as stream:
+        recipe = json.load(stream)
+    if recipe['sha256'] != sha:
+        raise ValueError('Delivery-cache archive recipe SHA differs: '+sha)
+    with verified_bundle(sha, cache_directory) as (packed, target):
+        assemble_archive_bundle(archive, recipe, packed)
+        if packed.stat().st_size != receipt['bundles'][sha]['bytes']:
+            raise ValueError('Delivery-cache bundle size differs: '+sha)
+        return publish_bundle(packed, target, sha)
+
+
 def archive_directories(cache_root):
     """Locate the existing central archive catalog for a registered run cache."""
     root = Path(cache_root)
@@ -131,8 +148,11 @@ def archive_directories(cache_root):
         if state:
             directories.append(Path(state).resolve().parent/'archives/preparation-inputs')
     # Legacy central releases may have no state_directory binding.
-    directories.extend(parent/'archives/preparation-inputs' for parent in run.parents
-                       if (parent/'archives/preparation-inputs').is_dir())
+    for parent in run.parents:
+        for name in ('preparation-inputs','delivery-cache'):
+            directory = parent/'archives'/name
+            if directory.is_dir():
+                directories.append(directory)
     return tuple(dict.fromkeys(directories))
 
 
@@ -140,6 +160,22 @@ def archive_directories(cache_root):
 def _archive_catalog(directory, revision):
     """One index of existing reclamation receipts, refreshed on atomic publication."""
     catalog = {}
+    if directory.name == 'delivery-cache':
+        for marker in sorted(directory.glob('*/ARCHIVE.json')):
+            archive = marker.parent
+            if archive.name.startswith('.') or archive.is_symlink() or marker.is_symlink():
+                continue  # The original cache still owns any unpublished stage.
+            record = json.loads(marker.read_bytes())
+            if record['schema'] != 'RPE_PREPARATION_CACHE_PACK_ARCHIVE_V1':
+                raise ValueError('Unknown delivery-cache archive schema')
+            root = Path(record['cache_directory'])
+            if not root.is_absolute() or root.name != 'artifacts' or root.parent.name != 'distributed':
+                raise ValueError('Invalid archived delivery cache path')
+            for sha in record['bundles']:
+                artifact_hash(sha)
+                catalog.setdefault((root, sha), (archive, str(archive),
+                    dict(kind='DELIVERY_CACHE', source_path=str(root/sha[:2]/sha))))
+        return catalog
     for marker in sorted(directory.glob('*.reclaimed.json')):
         record = json.loads(marker.read_bytes())
         archive = directory/marker.name.removesuffix('.reclaimed.json')
@@ -175,6 +211,14 @@ def archived_bundle(sources, sha):
 def restore_archived_bundle(item, root, sha, destination):
     """Restore a predecessor's declared bundle directly into the requesting CAS."""
     archive, declared, row = item
+    if row.get('kind') == 'DELIVERY_CACHE':
+        if (archive.is_symlink() or Path(declared).resolve() != archive.resolve()
+                or row['source_path'] != str(root/sha[:2]/sha)):
+            raise ValueError('Delivery-cache archive locator differs: '+sha)
+        receipt = json.loads((archive/'ARCHIVE.json').read_bytes())
+        if receipt['cache_directory'] != str(root):
+            raise ValueError('Delivery-cache archive owner differs: '+sha)
+        return restore_cache_bundle(archive, sha, destination)
     run = root.parent.parent
     request = Path(row['request'])
     if (archive.is_symlink() or Path(declared).resolve() != archive.resolve()

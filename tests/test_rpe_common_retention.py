@@ -785,7 +785,8 @@ def test_predecessor_pbs_part_cas_is_reused(tmp_path):
     assert current.path(sha).samefile(prior.path(sha))
 
 
-def test_ended_pbs_orphan_delivery_compaction(tmp_path):
+@pytest.mark.parametrize("cold",[False,True])
+def test_ended_pbs_orphan_delivery_compaction(tmp_path,cold):
     import random
     import sqlite3
     from compact_rpe_pbs_delivery_cache import compact
@@ -803,7 +804,7 @@ def test_ended_pbs_orphan_delivery_compaction(tmp_path):
     git('add','shared')
     git('commit','-qm','shared')
     hashes = []
-    for i in range(3):
+    for i in range(4):
         (repo/'plan').write_text(str(i))
         git('add','plan');git('commit','-qm',str(i))
         ref = 'refs/rpe-preparation/input-bundles/inputs-'+git('rev-parse','HEAD')
@@ -815,18 +816,36 @@ def test_ended_pbs_orphan_delivery_compaction(tmp_path):
     (root/'OWNER.lock').touch()
     (root/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF'}))
     with sqlite3.connect(root/'distributed/QUEUE.sqlite3') as db:
-        db.execute('CREATE TABLE jobs(request TEXT)')
-        db.execute('INSERT INTO jobs VALUES (?)',(hashes[0],))
+        db.execute('CREATE TABLE jobs(job_id TEXT, method TEXT, state TEXT, request TEXT)')
+        db.execute('INSERT INTO jobs VALUES (?,?,?,?)',('unknown','PREPARATION:signal','UNKNOWN',hashes[0]))
+        if cold:
+            db.execute('INSERT INTO jobs VALUES (?,?,?,?)',('queued','PREPARATION:signal','QUEUED',hashes[1]))
+            db.execute('INSERT INTO jobs VALUES (?,?,?,?)',('accepted','PREPARATION:signal','ACCEPTED',hashes[2]))
+    if cold:
+        leaf = root/'jobs/PREPARATION:signal/accepted'
+        leaf.mkdir(parents=True)
+        (leaf/'OUTCOME.json').write_text(json.dumps({'artifacts':{'raw':hashes[2]}}))
+        duplicate = root.parent/'artifacts'/hashes[1][:2]/hashes[1]
+        duplicate.parent.mkdir(parents=True)
+        __import__('os').link(cache.path(hashes[1]),duplicate)
     allocation = root.parents[2]/'allocations/old'
     allocation.mkdir(parents=True)
     (allocation/'SESSION_END.json').write_text(json.dumps({'reason':'WORKER_EXIT','returncode':0,'epoch':2}))
     (allocation/'SESSION_START.json').write_text(json.dumps({'job_id':'fixture','epoch':1}))
-    before = compact(root)
-    assert before['status']=='CANDIDATES_ONLY' and set(before['hashes']) == set(hashes[1:])
-    result = compact(root,apply=True)
+    selected = [1,3] if cold else [1,2,3]
+    before = compact(root,preserve_referenced=cold)
+    assert before['status']=='CANDIDATES_ONLY' and set(before['hashes']) == {hashes[i] for i in selected}
+    result = compact(root,apply=True,preserve_referenced=cold)
     assert result['status']=='ARCHIVED' and result['net_bytes']>0
     assert cache.path(hashes[0]).is_file()
-    for i,sha in enumerate(hashes[1:],1):
+    if cold:
+        assert cache.path(hashes[2]).is_file() and not duplicate.exists()
+    for i in selected:
+        sha = hashes[i]
         assert not cache.path(sha).exists()
+        fresh = ArtifactCache(root.parents[3]/'new/independent-search/parts/package/distributed/artifacts',
+                              prior_roots=[cache.root])
+        assert not fresh.missing([sha])
+        assert fresh.path(sha).read_bytes() == (tmp_path/f'{i}.bundle').read_bytes()
         restore_cache_bundle(Path(result['archive']),sha,cache.root)
         assert cache.path(sha).read_bytes() == (tmp_path/f'{i}.bundle').read_bytes()
