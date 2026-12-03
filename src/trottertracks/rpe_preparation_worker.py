@@ -36,6 +36,20 @@ def rewrite_bound_argument(argument, bindings):
         return argument
     pattern = re.compile('|'.join(re.escape(old) for old in sorted(bindings,key=len,reverse=True)))
     return pattern.sub(lambda match: bindings[match.group(0)], argument)
+
+
+def pf_snapshot_runtime_bindings(bindings, directory, materialized):
+    """Keep materialized snapshots local when the fixed loader resolves them again."""
+    runtime = dict(bindings)
+    bound_paths = set(bindings.values())
+    for relative in materialized:
+        if relative.startswith('private/df-snapshot/'):
+            path = str(directory / relative)
+            if path in bound_paths:
+                runtime.setdefault(path, path)
+    return runtime
+
+
 PAULI_BINDING_ORIGIN = 'git@github.com:HIROMU1015/Partially-Randomized-Trotter.git'
 
 
@@ -1098,7 +1112,10 @@ def execute(assignment, base_profile, directory):
     input_heads={}
     if spec.get('return_git_delta') is True:
         input_heads={alias:_head(workspace) for alias,(workspace,_) in owned.items()}
-    env=dict(preparation_environment(profile,declared_core=spec.get('runtime_requirements',{}).get('declared_openblas_coretype')),PYTHONDONTWRITEBYTECODE='1',RPE_PREPARATION_PATH_MAP=json.dumps(bindings),
+    runtime_bindings = bindings
+    if spec.get('provider') == 'PF_SIGNALS':
+        runtime_bindings = pf_snapshot_runtime_bindings(bindings, directory, materialized)
+    env=dict(preparation_environment(profile,declared_core=spec.get('runtime_requirements',{}).get('declared_openblas_coretype')),PYTHONDONTWRITEBYTECODE='1',RPE_PREPARATION_PATH_MAP=json.dumps(runtime_bindings),
              RPE_PREPARATION_PYTHON=profile['interpreter'])
     if spec.get('publish_pauli_binding') is True:
         provider, manifest = owned['provider']

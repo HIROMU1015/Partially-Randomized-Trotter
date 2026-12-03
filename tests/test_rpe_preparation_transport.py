@@ -824,6 +824,30 @@ def test_nested_worker_path_is_not_rewritten_twice():
     assert rewrite_bound_argument('--input='+script,bindings)=='--input='+worker+'/private/run_signal.py'
 
 
+def test_pf_snapshot_can_be_resolved_twice_inside_controller_root(tmp_path, monkeypatch):
+    from trottertracks.rpe_preparation_paths import resolve
+    from trottertracks.rpe_preparation_worker import pf_snapshot_runtime_bindings
+
+    controller = tmp_path / 'controller'
+    attempt = controller / 'parts/partition/worker/job/attempt'
+    snapshot = 'private/df-snapshot/tol_only_snapshot.npz'
+    local = attempt / snapshot
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b'fixed synthetic snapshot')
+    original = '/saved/inputs/tol_only_snapshot.npz'
+    adapter = tmp_path / 'fixed-adapter'
+    bindings = {str(controller): str(adapter), original: str(local)}
+
+    runtime = pf_snapshot_runtime_bindings(bindings, attempt, {snapshot: 'digest'})
+    monkeypatch.setenv('RPE_PREPARATION_PATH_MAP', json.dumps(runtime))
+
+    assert resolve(original) == str(local)
+    assert Path(resolve(resolve(original))).read_bytes() == b'fixed synthetic snapshot'
+    assert resolve(str(controller / 'scripts/run_pf_preparation_stage.py')) == str(
+        adapter / 'scripts/run_pf_preparation_stage.py')
+    assert str(local) not in bindings
+
+
 def test_in_progress_stage_hold_revisits_only_its_received_owner(tmp_path):
     from unittest.mock import Mock
     bridge=DistributedPreparationBridge.__new__(DistributedPreparationBridge)
