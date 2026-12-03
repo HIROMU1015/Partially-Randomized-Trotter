@@ -373,6 +373,7 @@ class ControllerFailures(unittest.TestCase):
         got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
         self.assertEqual(got['ready_jobs_now'],1)
         self.assertEqual(got['capacity_ready_jobs'],3)
+        self.assertEqual(got['wait_counts']['WORKER_READINESS_CHECK_WAIT'],2)
         self.assertEqual(got['ready_task_class_order'],['preparation:p','q3:q','q3:r'])
         self.assertNotIn('q3_headroom_class',got)  # H4 need not reserve a mixed-stage head
 
@@ -397,6 +398,7 @@ class ControllerFailures(unittest.TestCase):
         ex._preparation_forecast=lambda host,row:dict(storage_bytes=5) if row['job_id']=='p' else {}
         got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
         self.assertEqual(got['storage_reservation_wait_jobs'],1)
+        self.assertEqual(got['wait_counts']['STORAGE_RESERVATION_WAIT'],1)
         self.assertEqual(got['capacity_ready_jobs'],2)
         self.assertNotIn('preparation:p',got['ready_task_class_order'])
         storage['excluded_paths']=['/fixture/owned/try']
@@ -768,6 +770,51 @@ class ControllerFailures(unittest.TestCase):
         self.assertTrue(first_task.event.is_set())
         next_assignment = self.poll(executor)['assignments']
         self.assertEqual(next_assignment[0]['job_id'], second_task.job.name)
+
+    def test_independent_claim_busy_defers_without_losing_queue_or_owner(self):
+        import sqlite3
+        ex=self.executor(capacity=2)
+        task=self.enqueue(ex,'busy-claim')
+        ex.local_pbs_horizon={'deadline':1}
+        error=sqlite3.OperationalError('database is locked')
+        error.sqlite_errorcode=sqlite3.SQLITE_BUSY
+        with patch.object(ex,'_fits_host_walltime',return_value=True):
+            with patch.object(ex.store,'claim',side_effect=error):
+                reply=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=1,capacity=2))
+            self.assertEqual(reply['assignments'],[])
+            self.assertEqual(ex.store.row(task.job.name)['state'],'QUEUED')
+            self.assertEqual(task.status,'QUEUED')
+            self.assertEqual(ex.state.dispatch_wait_observations['local'][1][task.job.name],
+                             'SQLITE_QUEUE_BUSY_WAIT')
+            assignment,=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=1,capacity=2))['assignments']
+        self.assertEqual(assignment['job_id'], task.job.name)
+
+    def test_deferred_readiness_progress_writes_once_after_releasing_queue_lock(self):
+        ex=self.executor()
+        batches=[]
+        def write(records):
+            self.assertFalse(ex.state.cv._is_owned())
+            batches.append(records)
+        with patch.object(ex,'_write_progress_records',side_effect=write):
+            with ex._defer_progress(), ex.state.cv:
+                ex.log(event='PREPARATION_HOST_READINESS',job='fixture',status='PASS')
+                ex.for_method('PREPARATION:compile').log(event='ENQUEUE',job='fixture')
+                self.assertEqual(batches,[])
+        self.assertEqual(len(batches),1)
+        self.assertEqual([r['event'] for r in batches[0]],['PREPARATION_HOST_READINESS','ENQUEUE'])
+
+    def test_dispatch_wait_observation_distinguishes_class_blocker_and_ignores_old_poll(self):
+        ex=self.executor(capacity=2)
+        task=self.enqueue(ex,'class-blocked')
+        with patch.object(ex,'_fits_host_task_class',return_value=False),patch.object(ex,'_timing_queue'):
+            ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=1,capacity=2))
+        observed, reasons=ex.state.dispatch_wait_observations['local']
+        self.assertEqual(reasons[task.job.name],'RESOURCE_CLASS_OR_FORECAST_WAIT')
+        ex._report_queue_snapshot()
+        self.assertEqual(ex.state.last_queue_reasons[task.job.name],'RESOURCE_CLASS_OR_FORECAST_WAIT')
+        ex.hosts['local']['poll_started']=observed+1
+        ex._report_queue_snapshot()
+        self.assertNotEqual(ex.state.last_queue_reasons[task.job.name],'RESOURCE_CLASS_OR_FORECAST_WAIT')
 
     def test_coordinator_first_leaves_remote_work_and_runs_local_preparation(self):
         from trottertracks.rpe_preparation_queue import normalize_preparation_request

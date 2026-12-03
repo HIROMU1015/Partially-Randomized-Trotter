@@ -83,6 +83,7 @@ class JobStore:
         self._connection_pid = os.getpid() if reuse_connections else None
         self._idle_db = None
         self._idle_lock = threading.Lock()
+        self._busy_timeout = threading.local()
         self.split_eligibility=False
         self._read_jobs='jobs'
         self._owned_lock=threading.Lock()
@@ -155,18 +156,33 @@ class JobStore:
             db.close()
 
     @contextmanager
+    def bounded_busy_timeout(self, milliseconds):
+        # Scoped to this thread's advisory claim phase, never ordinary
+        # receipt/ownership persistence in another RPC.
+        old = getattr(self._busy_timeout, 'milliseconds', None)
+        self._busy_timeout.milliseconds = milliseconds
+        try:
+            yield
+        finally:
+            self._busy_timeout.milliseconds = old
+
+    @contextmanager
     def _connection(self, *, write=False, snapshot=False):
         # Keep one idle connection per active PBS controller. Concurrent and
         # nested transactions always use separate handles and SQLite locking.
         reuse = self._connection_pid == os.getpid()
+        busy = getattr(getattr(self, '_busy_timeout', None), 'milliseconds', None)
         db = None
         if reuse:
             with self._idle_lock:
                 db, self._idle_db = self._idle_db, None
         if db is None:
-            db = sqlite3.connect(self.path, timeout=30, isolation_level=None, check_same_thread=not reuse)
+            db = sqlite3.connect(self.path, timeout=30 if busy is None else busy/1000,
+                                 isolation_level=None, check_same_thread=not reuse)
         clean = False
         try:
+            if busy is not None:
+                db.execute('PRAGMA busy_timeout='+str(int(busy)))
             if db.row_factory is None:
                 db.row_factory = sqlite3.Row
                 db.execute('PRAGMA synchronous=FULL')
@@ -180,6 +196,11 @@ class JobStore:
             clean = not db.in_transaction
         finally:
             # Closing an unsuccessful handle rolls back its transaction.
+            if clean and reuse and busy is not None:
+                try:
+                    db.execute('PRAGMA busy_timeout=30000')
+                except sqlite3.Error:
+                    clean = False
             if clean and reuse:
                 with self._idle_lock:
                     if self._idle_db is None and self._connection_pid == os.getpid():

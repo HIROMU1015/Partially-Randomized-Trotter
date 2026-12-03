@@ -565,3 +565,30 @@ def test_batched_eligibility_refresh_preserves_claimed_owner_and_exact_events(tm
     assert store.row('unchanged')['state']=='QUEUED'
     assert len(store.events())==before+1
     assert store.events()[-1]['event']=='HOST_ELIGIBILITY_HOLD'
+
+
+def test_short_claim_busy_timeout_rolls_back_and_restores_reused_connection(tmp_path):
+    import sqlite3
+    import pytest
+    path=tmp_path/'QUEUE.sqlite3'
+    store=JobStore(path,reuse_connections=True)
+    assert store.reserve('M','job',dict(request_id='job',route={'kind':'artificial'}),1,True)
+    db=sqlite3.connect(path,isolation_level=None)
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        with store.bounded_busy_timeout(10):
+            with pytest.raises(sqlite3.OperationalError) as error:
+                store.claim('local',1)
+            assert error.value.sqlite_errorcode==sqlite3.SQLITE_BUSY
+        db.rollback()
+        assert store.row('job')['state']=='QUEUED'
+        with store._connection() as connection:
+            assert connection.execute('PRAGMA busy_timeout').fetchone()[0]==30000
+        with store.bounded_busy_timeout(10):
+            row,=store.claim('local',1)
+        assert row['state']=='ASSIGNED'
+        with store._connection() as connection:
+            assert connection.execute('PRAGMA busy_timeout').fetchone()[0]==30000
+    finally:
+        db.close()
+        store.close_connections()

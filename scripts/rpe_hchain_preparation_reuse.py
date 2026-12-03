@@ -3,6 +3,7 @@ import base64
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import math
 import os
@@ -11,6 +12,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+import time
 
 from run_rpe_hchain_preparation import leaves, planned_inputs, preparation_request
 from trottertracks.rpe_preparation_artifacts import ArtifactCache
@@ -151,6 +153,30 @@ def _terminal_multi_pbs_session(session, spec):
             and proof.get('job_state') in ('F','X') and proof.get('job_name')=='RPE'+physical[:12])
 
 
+def _plan_file_identity(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+@lru_cache(maxsize=8)
+def _verified_ended_plan(path, sha, identity):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sha or _plan_file_identity(path) != identity:
+        raise ValueError('PBS preparation predecessor PLAN differs')
+    return json.loads(raw)
+
+
+def read_ended_pbs_plan(fixed):
+    """Reuse only an unchanged, hash-checked plan within this invocation."""
+    path = Path(fixed['path']).resolve()
+    identity = _plan_file_identity(path)
+    # In-place writes within one coarse timestamp tick can alias a stat
+    # identity. Recently changed plans get their SHA checked every time.
+    if time.time_ns() - max(identity[2:4]) < 1_000_000_000:
+        return _verified_ended_plan.__wrapped__(path, fixed['sha256'], identity)
+    return _verified_ended_plan(path, fixed['sha256'], identity)
+
+
 def ended_pbs_preparation_part(reference):
     """Resolve the actual ended standalone session and its fixed package."""
     session = Path(reference['session_directory']).resolve()
@@ -161,10 +187,9 @@ def ended_pbs_preparation_part(reference):
     pbs = spec['profile']['pbs']
     root = Path(pbs['independent_root']).resolve()
     fixed = pbs['offline_plan']
-    raw = Path(fixed['path']).read_bytes()
-    if hashlib.sha256(raw).hexdigest() != fixed['sha256'] or root.parent != session.parent.parent:
+    if root.parent != session.parent.parent:
         raise ValueError('PBS preparation predecessor PLAN differs')
-    plan = json.loads(raw)
+    plan = read_ended_pbs_plan(fixed)
     multi = plan.get('settings', {}).get('file_assignment_shared_stop') is True
     if multi or not (session/'SESSION_END.json').is_file():
         if not _terminal_multi_pbs_session(session,spec):

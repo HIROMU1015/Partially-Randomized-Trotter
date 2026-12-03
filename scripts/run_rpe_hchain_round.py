@@ -988,14 +988,19 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     pbs_holds = []
     if pbs_history:
         recovery_started = time.monotonic()
+        transfer_cache = pbs_history_io.TransferValidationCache(run/'PBS_PREDECESSOR_TRANSFER_CACHE.json')
         recovered, pbs_holds, charged = pbs_history_io.recover(
             full_plan, pbs_history, rows, routes, expected, extra,
-            seed_aliases=adaptive.aliases if adaptive is not None else (), input_cache=history_inputs)
+            seed_aliases=adaptive.aliases if adaptive is not None else (), input_cache=history_inputs,
+            transfer_cache=transfer_cache)
+        transfer_cache.save()
         extra = [*extra, *recovered]
         spec = dict(spec,max_new_q3_per_method=legacy_io.remaining(spec["max_new_q3_per_method"], {'spent':charged}))
         inherited.update(pbs_q3_recovered=len(recovered),pbs_q3_held=len(pbs_holds),pbs_q3_spent=charged)
         print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='q3', predecessors=len(pbs_history),
-                              recovered=len(recovered), seconds=round(time.monotonic()-recovery_started, 3))), flush=True)
+                              recovered=len(recovered), transfer_cache_hits=transfer_cache.hits,
+                              transfer_cache_misses=transfer_cache.misses,
+                              seconds=round(time.monotonic()-recovery_started, 3))), flush=True)
     del history_inputs
     distributed = spec["executor"]["distributed"]
     if partition is not None:

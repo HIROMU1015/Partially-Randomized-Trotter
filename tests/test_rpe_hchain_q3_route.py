@@ -461,15 +461,23 @@ def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner)
             history.recover(plan,sources,rows,{'PR_DF':[different]},{},[])
         routes['PR_DF'].append(route)
         rows[cid]['ready'] = True
-    records,holds,spent=history.recover(plan,sources,rows,routes,expected,[])
+    import time
+    time.sleep(1.05)
+    (tmp_path/'ROUND.json').write_text('{}')
+    cached=history.TransferValidationCache(tmp_path/'transfer-cache.json')
+    records,holds,spent=history.recover(plan,sources,rows,routes,expected,[],transfer_cache=cached)
     assert len(records)==1 and not holds and spent=={'PR_DF':2}
+    assert (cached.hits,cached.misses)==(0,1)
+    cached.save()
     assert records[0]['MSE_lower']==0 and rows[cid]['ready']
     assert routes['PR_DF'][0]['configurations']==route['configurations']
-    assert history.recover(plan,sources,rows,routes,expected,records)[0]==[]
+    cached=history.TransferValidationCache(tmp_path/'transfer-cache.json')
+    assert history.recover(plan,sources,rows,routes,expected,records,transfer_cache=cached)==([],[],{'PR_DF':2})
+    assert (cached.hits,cached.misses)==(1,0)
     # The other family does not own this result or spend its budget.
     assert history.recover(plan,sources,{}, {'PR_DF':[]},{},[])==([],[],{})
     # Exact accepted receipt cannot be replaced by an incompatible verdict.
     outcome=json.loads((stage/'OUTCOME.json').read_text());outcome['identity']['configuration_id']='different'
     write(stage/'OUTCOME.json',outcome)
     with pytest.raises(ValueError,match='accepted transfer digest differs'):
-        history.recover(plan,sources,rows,routes,expected,[])
+        history.recover(plan,sources,rows,routes,expected,[],transfer_cache=cached)
