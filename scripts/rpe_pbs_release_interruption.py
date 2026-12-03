@@ -6,16 +6,13 @@ attempt STOP, scientific verdict, or missing exit evidence is never replayed.
 All actions are within the assigned compute reservation.
 """
 import argparse
-from contextlib import closing
 import fcntl
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import sqlite3
 import sys
-import tempfile
 import time
 
 if '__file__' in globals():
@@ -27,11 +24,9 @@ from rpe_pbs_file_assignment import (read, encode, exact_file, on_compute_node,
 from trottertracks import rpe_pbs_attempt_control as attempt_control
 from trottertracks.rpe_q3_recovery import (potential_scientific_evidence, interrupted_signal,
     retry_blocked_by_detail, retry_blocked_by_saved_evidence)
-from trottertracks.rpe_q3_store import JobStore, digest
-from trottertracks.rpe_q3_timing import stamp
-
-RELEASE_RETRY = 'PBS_RELEASE_HANDOFF_RETRY.json'
-
+from trottertracks.rpe_q3_store import JobStore
+from trottertracks.rpe_pbs_release_interruption import (
+    RELEASE_RETRY, locations, owned_attempt, release_q3_grace, request_part_interruptions)
 
 def optional(path):
     try:
@@ -53,125 +48,29 @@ def context(plan_path, sessions, update):
     for token in sessions.values():
         if not re.fullmatch(r'[0-9a-f]{32}',token):
             raise ValueError('Invalid old session')
-        control = read(root/'allocations'/token/'CONTROL.json')
-        if control.get('stop') is not True or control.get('transport_release_update') != update:
-            raise ValueError('Not an explicit current version drain')
+        directory=root/'allocations'/token
+        control=optional(directory/'CONTROL.json') or {}
+        if control.get('stop') is True and control.get('transport_release_update')==update:
+            continue
+        end=optional(directory/'SESSION_END.json') or {}
+        if not control.get('stop') and end.get('reason')=='WORKER_EXIT' and end.get('returncode')==0:
+            continue
+        raise ValueError('Not an explicit current version drain')
     return root, plan
 
 
-def locations(part, row):
-    if not all(isinstance(row.get(key),str) and re.fullmatch(r'[A-Za-z0-9_-]+',row[key])
-               for key in ('job_id','attempt_id','method')) or row['method'].startswith('PREPARATION:'):
-        raise ValueError('Only exact Q3 attempts may be interrupted')
-    jid, attempt = row['job_id'], row['attempt_id']
-    paths = (part/'worker'/jid/attempt, part/'jobs'/row['method']/jid,
-             part/'distributed/transfers'/jid/attempt)
-    if any(path.resolve() != path for path in paths):
-        raise ValueError('Noncanonical attempt path')
-    return paths
-
-
-def owned_attempt(part, row, root, sessions):
-    worker, job, transfer = locations(part,row)
-    owner = read(worker/attempt_control.OWNER)
-    assignment = read(worker/'ASSIGNMENT.json')
-    if (any(owner.get(k) != row[k] or assignment.get(k) != row[k] for k in attempt_control.IDENTITY)
-            or owner.get('token') not in sessions.values()
-            or owner.get('allocation_dir') != str(root/'allocations'/owner['token'])
-            or owner.get('supervisor_pid') != read(worker/'SUPERVISOR_STARTED.json').get('pid')
-            or read(job/'REQUEST.json') != row['request'] or assignment.get('request') != row['request']
-            or digest(row['request']) != row['request_sha256']
-            or row['request'].get('route',{}).get('kind') == 'preparation'):
-        raise ValueError('Attempt ownership differs from the fixed queue')
-    start = read(root/'allocations'/owner['token']/'SESSION_START.json')
-    if owner['pbs_job_id'] != start['job_id']:
-        raise ValueError('Attempt is not owned by the old reservation')
-    return worker, job, transfer, owner
-
-
-def publish_request(worker, owner, update):
-    """Only the creator of a new STOP can identify it as release-only.
-
-    A crash between publication and the marker leaves a permanent STOP,
-    never a guessed permission to replay.
-    """
-    request = worker/attempt_control.REQUEST
-    mark = worker/RELEASE_RETRY
-    value = dict(owner=owner, release_update=update)
-    if request.exists():
-        return optional(mark) == value and read(request) == owner
-    with tempfile.NamedTemporaryFile(dir=worker, delete=False) as stream:
-        temp = Path(stream.name)
-        stream.write(encode(owner))
-        stream.flush()
-        os.fsync(stream.fileno())
-    try:
-        try:
-            os.link(temp,request)
-        except FileExistsError:
-            return False
-        exact_file(mark,encode(value))
-        return True
-    finally:
-        temp.unlink(missing_ok=True)
-
-
-def live_supervisor(worker, owner):
-    pid = owner['supervisor_pid']
-    try:
-        path = Path('/proc')/str(pid)
-        return (owner['pbs_job_id'] == os.environ.get('PBS_JOBID')
-                and owner['clock_id'] == stamp()['clock_id']
-                and path.stat().st_uid == os.getuid() and os.getsid(pid) == pid
-                and str(worker).encode() in (path/'cmdline').read_bytes())
-    except (OSError,ProcessLookupError):
-        return False
-
-
 def request_interruptions(plan_path, sessions, update):
-    """After normal drain, request only remaining owned Q3s on this node."""
+    """The finite compute entry uses the same local request path as the worker."""
     root,plan = context(plan_path,sessions,update)
     requested=[]
     for package in plan['packages']:
         if not re.fullmatch(r'[0-9a-f]{20}',package['id']):
             raise ValueError('Invalid package identity')
-        part = root/'independent-search/parts'/package['id']
-        stop = optional(part/'STOP_REQUESTED.json')
-        if not stop or stop.get('reason') != 'PBS_BLOCK_HANDOFF':
-            continue
-        queue = part/'distributed/QUEUE.sqlite3'
-        if not queue.is_file():
-            continue
-        limits = read(part/'ROUND.json')['max_new_q3_per_method']
-        with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True)) as db:
-            db.row_factory=sqlite3.Row
-            counts={}
-            for raw in db.execute("SELECT * FROM jobs WHERE state='RUNNING' AND method NOT LIKE 'PREPARATION:%'"):
-                row=JobStore._decoded(raw)
-                try:
-                    worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
-                    if not live_supervisor(worker,owner):
-                        continue
-                    limit=limits[row['method']]
-                    if limit != 'UNLIMITED' and (type(limit) is not int or
-                            JobStore._counts(db,row['method'])+counts.get(row['method'],0)+1>limit):
-                        continue
-                    state=read(worker/'WORKER_STATE.json')
-                    if (state['state']!='RUNNING' or (worker/'PROCESS_RETURN.json').exists()
-                            or any(potential_scientific_evidence(p,allow_attempt_stop=p==worker)
-                                   or any((p/name).exists() for name in ('OUTCOME.json','API_RETURN.json'))
-                                   for p in (worker,job,transfer))
-                            or retry_blocked_by_detail(row['detail'],historical=True)):
-                        continue
-                    if ((root/'independent-search/STOP_REQUESTED.json').exists()
-                            or (optional(part/'STOP_REQUESTED.json') or {}).get('reason') != 'PBS_BLOCK_HANDOFF'
-                            or read(root/'allocations'/owner['token']/'CONTROL.json').get('transport_release_update') != update
-                            or not publish_request(worker,owner,update)):
-                        continue
-                    counts[row['method']]=counts.get(row['method'],0)+1
-                    requested.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
-                except (OSError,ValueError,KeyError,TypeError):
-                    continue
+        part=root/'independent-search/parts'/package['id']
+        try:
+            requested.extend(request_part_interruptions(part,root,sessions,update))
+        except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
+            continue  # A later local request can recheck the same exact evidence.
     return requested
 
 
@@ -260,6 +159,10 @@ def reconcile_interruptions(plan_path, sessions, update, inventory):
 
 
 def run(plan_path,sessions,update,*,wait_seconds=600):
+    if release_q3_grace(update) is not None:
+        # The normal entry owns the explicit grace and the reconciliation.
+        return dict(inventory=drain_and_inventory(plan_path,sessions,update,wait_seconds=wait_seconds),
+                    mode='FAST_RELEASE_DRAIN')
     request_release_drain(plan_path,sessions,update)
     # The current child receives the internal STOP asynchronously. Give
     # that normal path a brief opportunity to write it, never interrupt

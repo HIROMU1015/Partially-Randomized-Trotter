@@ -1896,3 +1896,76 @@ def test_release_drain_interrupts_only_owned_quiescent_controller(tmp_path):
     assert values==[signal.SIGINT]
     search._interrupt_idle_release_child(300)
     assert values==[signal.SIGINT]
+
+
+def test_fast_release_worker_requests_own_node_after_grace_and_skips_permanent_stop(tmp_path,monkeypatch):
+    from trottertracks import rpe_pbs_release_interruption as release
+    s=object.__new__(OfflineSearch)
+    s.independent=True
+    s.directory=tmp_path/'independent-search'
+    s.part=s.directory/'parts'/('1'*20)
+    s.part.mkdir(parents=True)
+    allocation=tmp_path/'allocations'/('a'*32)
+    s.profile={'host_id':'pbs-a','pbs':{'allocation_dir':str(allocation)}}
+    update=dict(worker_source='b'*40,worker_root='/fixed/new',q3_drain_grace_seconds=30)
+    calls=[]
+    monkeypatch.setattr(release,'request_part_interruptions',lambda *args:calls.append(args))
+    assert not s._fast_release_interruptions(0,None)
+    assert s._fast_release_interruptions(0,update)
+    assert s._fast_release_interruptions(29,update)
+    assert not calls
+    assert s._fast_release_interruptions(30,update)
+    assert calls==[(s.part,tmp_path,{'pbs-a':allocation.name},update)]
+    assert s._fast_release_interruptions(31,update)
+    assert len(calls)==1
+    assert s._fast_release_interruptions(35,update)
+    assert len(calls)==2
+    (s.directory/'STOP_REQUESTED.json').write_text('{}')
+    assert not s._fast_release_interruptions(40,update)
+    assert len(calls)==2
+
+
+def test_fast_release_idle_controller_uses_short_grace(tmp_path):
+    import signal
+    s=object.__new__(OfflineSearch)
+    s._settled_release_child=lambda:True
+    calls=[]
+    class Child:
+        def poll(self):return None
+        def send_signal(self,number):calls.append(number)
+    s.process=Child()
+    s._interrupt_idle_release_child(0,idle_grace=15)
+    s._interrupt_idle_release_child(10,idle_grace=15)
+    assert not calls
+    s._interrupt_idle_release_child(15,idle_grace=15)
+    assert calls==[signal.SIGINT]
+
+
+def test_fast_release_defers_repeated_export_but_keeps_final_export(tmp_path,monkeypatch):
+    s=object.__new__(OfflineSearch)
+    s.plan={'settings':{}}
+    s.independent=True
+    s.directory=tmp_path/'independent-search'
+    s.part=s.directory/'parts'/('1'*20)
+    s.part.mkdir(parents=True)
+    part=s.part
+    s.claim=None
+    s.retry_after={}
+    s.next_export_at=0
+    calls=[]
+    class Child:
+        code=None
+        def poll(self):return self.code
+    child=s.process=Child()
+    s.request_stop=lambda:None
+    s._fast_release_interruptions=lambda now,update:True
+    s._interrupt_idle_release_child=lambda now,**kw:None
+    s.export=lambda path:calls.append(('export',path)) or 0
+    s.record_coverage=lambda path:calls.append(('coverage',path))
+    update=dict(q3_drain_grace_seconds=30)
+    assert s.advance(disconnected=False,runnable=False,batch=1,stop=True,release_update=update)
+    assert not calls
+    child.code=0
+    assert not s.advance(disconnected=False,runnable=False,batch=1,stop=True,release_update=update)
+    assert calls==[('export',part),('coverage',part)]
+    assert s.process is None and s.part is None

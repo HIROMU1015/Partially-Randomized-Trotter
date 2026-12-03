@@ -1796,3 +1796,42 @@ def test_prepare_and_publish_release_update_cli_uses_existing_operations(tmp_pat
                     {'release_update':update}),('publish',output)]
     assert assignment.json.loads(capsys.readouterr().out)==dict(phase='RELEASE_UPDATE_PREPARED',
         publication=dict(status='ASSIGNMENT_PUBLISHED'))
+
+
+def test_fast_release_drain_one_entry_interrupts_and_reconciles_after_end(tmp_path,monkeypatch):
+    import rpe_pbs_release_interruption as interruption
+    sessions={'pbs-a':'a'*32}
+    root=tmp_path/'run'
+    plan=root/'offline-plans'/'plan.json'
+    directory=root/'allocations'/sessions['pbs-a']
+    update=dict(worker_source='b'*40,worker_root=str(tmp_path/'new'),q3_drain_grace_seconds=30)
+    now=[0]
+    calls=[]
+    def drain(plan_path,selected,selected_update):
+        assert (plan_path,selected,selected_update)==(plan,sessions,update)
+        calls.append(('drain',now[0]))
+        put(directory/'CONTROL.json',dict(stop=True,transport_release_update=update))
+    def interrupt(*args):
+        assert args==(plan,sessions,update)
+        calls.append(('interrupt',now[0]))
+        put(directory/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0))
+        return [{'job_id':'fixture'}]
+    def inventory(*args):
+        calls.append(('inventory',now[0]))
+        return dict(status='PASS' if any(x[0]=='reconcile' for x in calls) else 'HOLD')
+    def reconcile(*args):
+        assert args[:3]==(plan,sessions,update)
+        calls.append(('reconcile',now[0]))
+        return [{'job_id':'fixture'}]
+    monkeypatch.setattr(assignment,'request_release_drain',drain)
+    monkeypatch.setattr(assignment,'ended_inventory',inventory)
+    monkeypatch.setattr(interruption,'request_interruptions',interrupt)
+    monkeypatch.setattr(interruption,'reconcile_interruptions',reconcile)
+    monkeypatch.setattr(assignment.time,'monotonic',lambda:now[0])
+    monkeypatch.setattr(assignment.time,'sleep',lambda seconds:now.__setitem__(0,now[0]+seconds))
+    assert assignment.drain_and_inventory(plan,sessions,update,wait_seconds=120)==dict(status='PASS')
+    assert [x[0] for x in calls]==['drain','interrupt','inventory','reconcile','inventory']
+    assert calls[1][1]==30
+    for invalid in (-1,True,1.5,'30'):
+        with pytest.raises(ValueError,match='grace'):
+            assignment.validate_release_update(dict(update,q3_drain_grace_seconds=invalid))

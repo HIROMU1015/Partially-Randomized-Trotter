@@ -1340,7 +1340,31 @@ class OfflineSearch:
         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error,AttributeError):
             return False
 
-    def _interrupt_idle_release_child(self, now):
+    def _fast_release_interruptions(self, now, update):
+        """Each compute node initiates only its own approved release stops."""
+        if (not isinstance(update,dict) or 'q3_drain_grace_seconds' not in update
+                or not self.independent or self.part is None
+                or (self.directory/'STOP_REQUESTED.json').exists()):
+            return False
+        from .rpe_pbs_release_interruption import release_q3_grace, request_part_interruptions
+        grace=release_q3_grace(update)
+        if grace is None:
+            return False
+        since=getattr(self,'release_q3_since',None)
+        if since is None:
+            self.release_q3_since=since=now
+        if now-since<grace or now<getattr(self,'release_q3_check',0):
+            return True
+        self.release_q3_check=now+5
+        allocation=Path(self.profile['pbs']['allocation_dir'])
+        try:
+            request_part_interruptions(self.part,allocation.parents[1],
+                {self.profile['host_id']:allocation.name},update)
+        except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
+            pass  # Exact evidence is required; a transient failure is retried.
+        return True
+
+    def _interrupt_idle_release_child(self, now, *, idle_grace=60):
         """Use the parent's original Popen, never a guessed PID or group.
 
         Allow ordinary stop/report completion first. If a quiescent old
@@ -1357,7 +1381,7 @@ class OfflineSearch:
         since=getattr(self,'release_idle_since',None)
         if since is None:
             self.release_idle_since=now
-        elif now-since>=60:
+        elif now-since>=idle_grace:
             # Recheck on this iteration, immediately before the signal.
             try:
                 if self.process.poll() is None:
@@ -1469,7 +1493,7 @@ class OfflineSearch:
             reasons=sorted(r for r in reasons if r), input_revision=revision))
         self.input_holds[part.name] = revision
 
-    def advance(self, *, disconnected, runnable, batch, stop=False, contact=None):
+    def advance(self, *, disconnected, runnable, batch, stop=False, contact=None, release_update=None):
         shared_stop = self.independent and self.plan['settings'].get('file_assignment_shared_stop') is True
         stop = stop or (shared_stop and (self.directory/'STOP_REQUESTED.json').exists())
         if self.process is not None:
@@ -1477,9 +1501,19 @@ class OfflineSearch:
                 self.request_stop()
             code = self.process.poll()
             if code is None:
+                fast=False
                 if stop:
-                    self._interrupt_idle_release_child(time.monotonic())
-                if time.monotonic() >= self.next_export_at:
+                    now=time.monotonic()
+                    fast=self._fast_release_interruptions(now,release_update)
+                    if fast:
+                        from .rpe_pbs_release_interruption import FAST_IDLE_GRACE_SECONDS
+                        self._interrupt_idle_release_child(now,idle_grace=FAST_IDLE_GRACE_SECONDS)
+                    else:
+                        self._interrupt_idle_release_child(now)
+                # The independent child saves raw results in its own queue.
+                # During an explicit fast drain, do the normal export once
+                # on exit instead of repeatedly rescanning large histories.
+                if not fast and time.monotonic() >= self.next_export_at:
                     self.export(self.part)
                     if self.independent:
                         self.record_coverage(self.part)
@@ -1905,6 +1939,8 @@ class OfflineSearch:
         self.release_idle_since=None
         self.release_idle_check=0
         self.release_idle_signalled=False
+        self.release_q3_since=None
+        self.release_q3_check=0
         if self.independent:
             marker = path/'BLOCK_STATUS.json'
             previous = read(marker) if marker.is_file() else {}
@@ -2433,6 +2469,8 @@ def advance_independent(worker, control):
     try:
         arguments=dict(disconnected=False,runnable=not active and storage.get('accepting_new_jobs',True),
                        batch=max(1,worker.slots),stop=stopping)
+        if control.get('stop') is True and 'transport_release_update' in control:
+            arguments['release_update']=control['transport_release_update']
         if search.plan['settings'].get('partition_start_requires_contact') is True:
             if search.plan['settings'].get('partition_contact_protocol',1)==2:
                 token=control.get('contact')

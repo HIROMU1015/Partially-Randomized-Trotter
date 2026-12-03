@@ -5,6 +5,7 @@ import pytest
 import rpe_pbs_release_interruption as release
 from rpe_pbs_file_assignment import encode
 from trottertracks.rpe_q3_store import JobStore
+from trottertracks import rpe_pbs_release_interruption as local_release
 
 def put(path,value):
     path.parent.mkdir(parents=True,exist_ok=True)
@@ -12,7 +13,7 @@ def put(path,value):
 
 def fixture(tmp_path,monkeypatch,budget='UNLIMITED'):
     monkeypatch.setattr(release,'on_compute_node',lambda:None)
-    monkeypatch.setattr(release,'live_supervisor',lambda *a:True)
+    monkeypatch.setattr(local_release,'live_supervisor',lambda *a:True)
     root=tmp_path/'run';token='a'*32;host='pbs'
     sessions={host:token}
     update=dict(worker_source='b'*40,worker_root='/release/new')
@@ -106,3 +107,38 @@ def test_release_interruption_never_replays_ambiguous_or_scientific_stop(tmp_pat
         assert not release.reconcile_interruptions(path,sessions,update,inventory)
     assert store.row('job')['state']=='UNKNOWN'
     assert store.technical_retry_charges('PR_DF')==0
+
+
+def test_repeated_interruption_counts_already_stopped_unretired_attempt(tmp_path, monkeypatch):
+    f=fixture(tmp_path,monkeypatch,budget=3)
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    request=dict(request_id='job2',method='PR_DF',route=dict(kind='artificial'))
+    assert store.reserve('PR_DF','job2',request,3,True)
+    row,=store.claim('local',1)
+    store.update('local','job2',row['attempt_id'],'RUNNING')
+    row=store.row('job2')
+    worker2,job2,_=release.locations(part,row)
+    owner2=dict({k:row[k] for k in release.attempt_control.IDENTITY},
+               token=allocation.name,allocation_dir=str(allocation),pbs_job_id='1.fixture',
+               supervisor_pid=456,clock_id='fixture')
+    put(worker2/'PBS_ATTEMPT_OWNER.json',owner2)
+    put(worker2/'ASSIGNMENT.json',dict({k:row[k] for k in release.attempt_control.IDENTITY},request=request))
+    put(worker2/'SUPERVISOR_STARTED.json',dict(pid=456))
+    put(worker2/'WORKER_STATE.json',dict(state='RUNNING',detail={}))
+    put(job2/'REQUEST.json',request)
+    (worker2/'WORKER_PROCESS.lock').touch()
+    requested=release.request_interruptions(path,sessions,update)
+    assert len(requested)==1
+    first=requested[0]['job_id']
+    first_row=store.row(first)
+    first_owner=owner if first=='job' else owner2
+    first_dir=worker if first=='job' else worker2
+    proof=dict(first_owner,session_ended=True,operator_stop=True)
+    detail=dict(reason='OPERATOR_PBS_ATTEMPT_STOP',resource_released=True,pbs_attempt_exit=proof)
+    store.update('local',first,first_row['attempt_id'],'UNKNOWN',detail)
+    put(first_dir/'WORKER_STATE.json',dict(state='UNKNOWN',detail=detail))
+    # Even after the first request changes to UNKNOWN, its future replay
+    # charge occupies the only available extra budget.
+    assert release.request_interruptions(path,sessions,update)==[]
+    remaining=worker2 if first=='job' else worker
+    assert not (remaining/'PBS_ATTEMPT_STOP_REQUEST.json').exists()
