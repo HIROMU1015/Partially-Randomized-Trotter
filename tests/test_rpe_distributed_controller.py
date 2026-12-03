@@ -400,10 +400,11 @@ class ControllerFailures(unittest.TestCase):
         prep={'job_id':'p','request':{'route':{'kind':'preparation'}}}
         with patch.object(ex,'_independent_q3_challenge',return_value=[q3]) as q, \
              patch.object(ex,'_pending_preparation_challenges',return_value=[prep]), \
+             patch.object(ex,'_host_readiness_limit',return_value=2), \
              patch.object(ex,'_recover_technical_q3'), \
              patch.object(ex,'_timing_queue'):
             reply=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=0,capacity=2))
-            q.assert_called_once_with('local',{})
+            q.assert_called_once_with('local',{},limit=2)
         self.assertEqual(reply['assignments'],[])
         self.assertEqual(reply['eligibility_challenges'],[q3,prep])
 
@@ -414,9 +415,10 @@ class ControllerFailures(unittest.TestCase):
         with patch.object(ex,'_independent_q3_challenge',return_value=[challenge]) as check, \
              patch.object(ex,'_host_has_executing_q3',return_value=True), \
              patch.object(ex,'_pending_preparation_challenges',return_value=[]), \
+             patch.object(ex,'_host_readiness_limit',return_value=2), \
              patch.object(ex,'_recover_technical_q3'), patch.object(ex,'_timing_queue'):
             reply=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=0,capacity=2))
-            check.assert_called_once_with('local',{})
+            check.assert_called_once_with('local',{},limit=2)
         self.assertEqual(reply['assignments'],[])
         self.assertEqual(reply['eligibility_challenges'],[challenge])
 
@@ -439,6 +441,28 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(ex._independent_q3_challenge('local',{'q':{'current':True}}),[])
         row['eligibility']['eligible_host_ids']=['other']
         self.assertEqual(ex._independent_q3_challenge('local',{}),[])
+
+    def test_saturated_proof_window_skips_current_head_and_stays_bounded(self):
+        ex=object.__new__(DistributedExecutor)
+        ex.state=SimpleNamespace(cv=threading.Condition(),tasks={})
+        jobs = ('first','second','third','fourth')
+        rows = {}
+        for job in jobs:
+            ex.state.tasks[job]=SimpleNamespace(job=SimpleNamespace(name=job),status='QUEUED',
+                                                rule={'kind':'hchain_scoped_q3'})
+            rows[job]={'job_id':job,'method':'PR_DF','state':'QUEUED',
+                       'request':{'route':{'kind':'hchain_scoped_q3'}},
+                       'request_sha256':'fixture-'+job,'eligibility':{'eligible_host_ids':['local']}}
+        ex._ready_queue=lambda **kw:list(ex.state.tasks.values())
+        ex.pbs_held_methods=set()
+        ex._host_supports_stage=lambda *_:True
+        ex._fits_host_walltime=lambda *_:True
+        ex.store=SimpleNamespace(rows_for=lambda ids:{job:rows[job] for job in ids},
+            eligible=lambda req,el,host,facts,jid,**kw:jid in facts)
+        ex._assignment=lambda row,host_id:dict(job_id=row['job_id'],attempt_id=None,request=row['request'])
+        hints=ex._independent_q3_challenge('local',{'first':{'current':True}},limit=2)
+        self.assertEqual([item['job_id'] for item in hints],['second','third'])
+        self.assertTrue(all('attempt_id' not in item for item in hints))
 
     def test_local_second_slot_only_pairs_sized_price_calibrations(self):
         from types import SimpleNamespace
