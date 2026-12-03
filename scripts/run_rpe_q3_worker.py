@@ -11,9 +11,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 from trottertracks.rpe_q3_worker import Worker, read, supervise, mailbox
 from trottertracks.rpe_worker_storage import report as storage_report
+from trottertracks.rpe_pbs_paths import worker_git_environment
 
 
 def main():
+    os.environ.update(worker_git_environment())
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--controller', help='Coordinator URL reached locally or through existing SSH forwarding')
     parser.add_argument('--profile', type=Path, help='Host-local worker profile JSON')

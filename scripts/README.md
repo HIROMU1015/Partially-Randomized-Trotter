@@ -429,4 +429,4 @@ worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resu
 
 [H2の共通探索入口](h2_df/README.md) は保存DF3を読み、H-chain共通の方式別最適化器に候補・信号・RZ単価を渡す。
 
-`compact_rpe_pbs_delivery_cache.py` は終了済み独立PBS partの未参照配送bundleの圧縮用。既定は対象一覧のみ、`--apply` では所有・終了・QUEUE/readiness・SHAを照合し可逆archiveの復元を確認した分だけ整理する。原REQUEST・結果を変更しない。計算ノードでのみ実行し、元bundleの復元には `archive_rpe_preparation_inputs.py --restore-cache` を使用する。
+`compact_rpe_pbs_delivery_cache.py` は終了済み独立PBS partの未参照配送bundleの圧縮用。既定は対象一覧のみ、`--apply` では所有・終了・QUEUE/readiness・SHAを照合し可逆archiveの復元を確認した分だけ整理する。原REQUEST・結果を変更しない。計算ノードでのみ実行し、元bundleの復元には `archive_rpe_preparation_inputs.py --restore-cache` を使用する。 共通のarchive実装（`rpe_delivery_archive.py`・`rpe_pbs_delivery_retention.py`）はPBS計算ノードの容量保守からも使用する。稼働中の分子共有CASでは未確定・QUEUED・受理済み出力・他packageの参照を保護し、古い終端入力のみに限定する。

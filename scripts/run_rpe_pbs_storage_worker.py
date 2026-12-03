@@ -18,6 +18,7 @@ COMPUTE_DU_TIMEOUT = 150
 PARALLEL_SCAN_INITIAL_TIMEOUT = 360
 MAX_COMPUTE_DU_TIMEOUT = 600
 MAX_STORAGE_SWEEP_SECONDS = 1800
+MAINTENANCE_PASS_SECONDS = 600
 
 
 def scan_timeout(seconds, *, failed=False):
@@ -51,6 +52,16 @@ def next_storage_scan_age(record, *, max_age, sample_seconds, low_water_seconds=
         return max(60,sample_seconds)
     if type(limit) is not int or limit <= 0:
         return sample_seconds
+    if (low_water_seconds and report.get('independent_reserve_lease') is True
+            and report.get('accepting_new_jobs') is True and type(used) is int):
+        from trottertracks.rpe_worker_storage import independent_reserve_boundary
+        if used < independent_reserve_boundary(limit,report):
+            measured = report.get('measurement_seconds', 0)
+            measured = measured if type(measured) in (int,float) and 0 <= measured < float('inf') else 0
+            return max(sample_seconds,min(low_water_seconds//2,low_water_seconds-max(60,2*measured+30)))
+        # Close to the hard quota, do not lease a stale positive sample.
+        # Space pressure remains a hold until the next real observation.
+        return max(sample_seconds,max_age-2*sample_seconds)
     start = report.get('reclaim_start_bytes',limit*80//100)
     if (report.get('accepting_new_jobs') is True and report.get('reason') is None
             and type(used) is int and type(start) is int
@@ -72,7 +83,7 @@ def low_water_reclaim_progress(result):
     return any(type(result.get(key)) is int and result[key] > 0 for key in
                ('copied_files','shared_bytes','evicted_prefix_checkpoints',
                 'reclaimed_provider_bytes','reclaimed_ended_history_bytes','reclaimed_ended_metadata_bytes',
-                'reclaimed_ended_worker_source_bytes'))
+                'reclaimed_ended_worker_source_bytes','reclaimed_shared_metadata_bytes','reclaimed_delivery_bytes'))
 
 
 class GatewayStorage:
@@ -386,7 +397,8 @@ def run_sampled_worker(launcher, script, args, stop_sampling, sampler_threads=()
                         returncode = worker.wait(timeout=2)
                         break
                     except subprocess.TimeoutExpired:
-                        continue
+                        from trottertracks.rpe_pbs_paths import reap_worker_zombies
+                        reap_worker_zombies(exclude={worker.pid})
             maintenance_stop.set()
         drain_adopted_worker_children()
         return returncode
@@ -432,6 +444,8 @@ def main():
         raise ValueError('PBS profile is outside its allocation')
     sys.path.insert(0, str(script.parents[1]/'src'))
     from trottertracks import rpe_worker_storage as storage
+    from trottertracks.rpe_pbs_paths import worker_git_environment
+    os.environ.update(worker_git_environment())
     from trottertracks.rpe_q3_timing import stamp
     sample = directory/'STORAGE_USAGE_GATEWAY.json'
     compute_sampling = profile['pbs'].get('compute_storage_sampling') is True
@@ -510,6 +524,13 @@ def main():
                 if bind is not None:
                     bind(event)
 
+        class MaintenancePass:
+            def __init__(self):
+                self.deadline = time.monotonic()+MAINTENANCE_PASS_SECONDS
+
+            def is_set(self):
+                return stop_maintenance.is_set() or time.monotonic() >= self.deadline
+
         def maintain_storage():
             bind_storage_stop(stop_maintenance)
             try:
@@ -523,6 +544,9 @@ def main():
                 if stop_maintenance.is_set():
                     break
                 try:
+                    pass_started = time.time()
+                    budget = MaintenancePass()
+                    bind_storage_stop(budget)
                     result = None
                     try:
                         data = json.loads(sample.read_bytes())
@@ -530,6 +554,11 @@ def main():
                         data = {}
                     measured = (data.get('report', {})
                                 if data.get('policy') == observer.policy_fingerprint(policy) else {})
+                    if cleanup_on_completion and not measured:
+                        # Do not compete with the first capacity scan and
+                        # restart admission before a real observation exists.
+                        stop_maintenance.wait(10)
+                        continue
                     spools = [profile['work_dir']]
                     if cleanup_on_completion:
                         parts = sorted(p.parent for p in (directory.parents[1]/'independent-search/parts').glob('*/worker'))
@@ -537,29 +566,46 @@ def main():
                     if cleanup_on_completion or measured:
                         result = implementation.reclaim_from_measurement(maintenance_policy, measured,
                             spools=spools, cache_directories=storage.prefix_caches(profile),
-                            pbs_runs=str(directory.parents[2]), du_timeout=COMPUTE_DU_TIMEOUT)
+                            pbs_runs=str(directory.parents[2]), du_timeout=COMPUTE_DU_TIMEOUT,
+                            **({'active_namespace':str(directory.parents[1]),
+                                'progress':lambda row: storage.atomic_json(Path(maintenance_policy['sample_path']),
+                                                                           dict(epoch=time.time(),**row))}
+                               if cleanup_on_completion else {}))
                     if stop_maintenance.is_set():
                         break
-                    if cleanup_on_completion and result is not None and result.get('status') == 'CHECKED':
+                    if (cleanup_on_completion and result is not None and result.get('status') == 'CHECKED'
+                            and result.get('active_reconcile_checked',True)):
                         from trottertracks import pf_distributed_preparation
 
                         reconcile = getattr(pf_distributed_preparation, 'reconcile_published_pf_workspaces', None)
                         if reconcile:
-                            reconcile(parts, maintenance_policy, stop_maintenance.is_set)
+                            reconcile(parts, maintenance_policy, budget.is_set)
                     if result is not None:
                         storage.atomic_json(Path(maintenance_policy['sample_path']), dict(epoch=time.time(), **result))
-                        if cleanup_on_completion and low_water_reclaim_progress(result):
+                        if (cleanup_on_completion and low_water_reclaim_progress(result)
+                                and (measured.get('accepting_new_jobs') is not True
+                                     or measured.get('used_bytes',0) is not None and
+                                     measured.get('used_bytes',0) >= implementation.independent_reserve_boundary(
+                                         policy['limit_bytes'],measured))):
                             rescan_due.set()
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                     if stop_maintenance.is_set():
                         break
                     try:
-                        storage.atomic_json(Path(maintenance_policy['sample_path']),
-                                            dict(epoch=time.time(), status='CLEANUP_DEFERRED', reason=str(error)))
+                        path = Path(maintenance_policy['sample_path'])
+                        try:
+                            partial = json.loads(path.read_bytes())
+                            if partial.get('epoch',0) < pass_started:
+                                partial = {}
+                        except (OSError,ValueError,TypeError):
+                            partial = {}
+                        storage.atomic_json(path,dict(partial,epoch=time.time(),
+                                            status='CLEANUP_DEFERRED',reason=str(error)))
                     except OSError:
                         pass  # a temporary filesystem error must not end maintenance
                 # The common central storage service also reclaims verified
                 # copies; avoid repeated expensive reconciliation at poll rate.
+                bind_storage_stop(stop_maintenance)
                 stop_maintenance.wait(300)
 
         def sample_storage():

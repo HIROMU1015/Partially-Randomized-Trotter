@@ -787,14 +787,14 @@ def test_predecessor_pbs_part_cas_is_reused(tmp_path):
     assert current.path(sha).samefile(prior.path(sha))
 
 
-@pytest.mark.parametrize("cold",[False,True])
-def test_ended_pbs_orphan_delivery_compaction(tmp_path,cold):
+@pytest.mark.parametrize("cold,active",[(False,False),(True,False),(True,True)])
+def test_ended_pbs_orphan_delivery_compaction(tmp_path,cold,active,monkeypatch):
     import random
     import sqlite3
     from compact_rpe_pbs_delivery_cache import compact
     from archive_rpe_preparation_inputs import restore_cache_bundle
 
-    root = tmp_path/'H4/run/independent-search/parts/package'
+    root = tmp_path/'molecules/H4'/('a'*20)/'independent-search/parts/package'
     cache = ArtifactCache(root/'distributed/artifacts')
     repo = tmp_path/'repo'
     repo.mkdir()
@@ -806,7 +806,7 @@ def test_ended_pbs_orphan_delivery_compaction(tmp_path,cold):
     git('add','shared')
     git('commit','-qm','shared')
     hashes = []
-    for i in range(4):
+    for i in range(5):
         (repo/'plan').write_text(str(i))
         git('add','plan');git('commit','-qm',str(i))
         ref = 'refs/rpe-preparation/input-bundles/inputs-'+git('rev-parse','HEAD')
@@ -823,25 +823,61 @@ def test_ended_pbs_orphan_delivery_compaction(tmp_path,cold):
         if cold:
             db.execute('INSERT INTO jobs VALUES (?,?,?,?)',('queued','PREPARATION:signal','QUEUED',hashes[1]))
             db.execute('INSERT INTO jobs VALUES (?,?,?,?)',('accepted','PREPARATION:signal','ACCEPTED',hashes[2]))
+            if active:
+                for i in (3,4):
+                    db.execute('INSERT INTO jobs VALUES (?,?,?,?)',(f'done-{i}','PREPARATION:signal','CANCELLED',hashes[i]))
     if cold:
         leaf = root/'jobs/PREPARATION:signal/accepted'
         leaf.mkdir(parents=True)
         (leaf/'OUTCOME.json').write_text(json.dumps({'artifacts':{'raw':hashes[2]}}))
-        duplicate = root.parent/'artifacts'/hashes[1][:2]/hashes[1]
+        duplicate = root.parents[3]/'cache/artifacts'/hashes[1][:2]/hashes[1]
         duplicate.parent.mkdir(parents=True)
         __import__('os').link(cache.path(hashes[1]),duplicate)
     allocation = root.parents[2]/'allocations/old'
     allocation.mkdir(parents=True)
     (allocation/'SESSION_END.json').write_text(json.dumps({'reason':'WORKER_EXIT','returncode':0,'epoch':2}))
     (allocation/'SESSION_START.json').write_text(json.dumps({'job_id':'fixture','epoch':1}))
-    selected = [1,3] if cold else [1,2,3]
-    before = compact(root,preserve_referenced=cold)
+    selected = [3,4] if cold else [1,2,3,4]
+    if active:
+        from trottertracks import rpe_pbs_delivery_retention as delivery
+        from types import SimpleNamespace
+        import time
+        # Synthetic old files, with no need to wait five real minutes.
+        monkeypatch.setattr(delivery,'time',SimpleNamespace(time=lambda:time.time()+600))
+        (allocation/'SESSION_END.json').unlink()
+        (root/'STOP_REQUESTED.json').unlink()
+        # Also test removal of a truly terminal shared cache hardlink.
+        terminal_duplicate = root.parents[3]/'cache/artifacts'/hashes[3][:2]/hashes[3]
+        terminal_duplicate.parent.mkdir(parents=True,exist_ok=True)
+        __import__('os').link(cache.path(hashes[3]),terminal_duplicate)
+    before = compact(root,preserve_referenced=cold,active=active)
     assert before['status']=='CANDIDATES_ONLY' and set(before['hashes']) == {hashes[i] for i in selected}
-    result = compact(root,apply=True,preserve_referenced=cold)
+    if active:
+        pending=root/'distributed/PREPARATION_PENDING.json'
+        pending.write_text(json.dumps({'artifacts':[hashes[3]]}))
+        assert set(compact(root,active=True)['hashes'])=={hashes[4]}
+        pending.unlink()
+        build=delivery.archive_cache_bundles
+        def new_reference(*args,**kwargs):
+            result=build(*args,**kwargs)
+            with sqlite3.connect(root/'distributed/QUEUE.sqlite3') as db:
+                db.execute('INSERT INTO jobs VALUES (?,?,?,?)',('new-queued','PREPARATION:signal','QUEUED',hashes[3]))
+            return result
+        monkeypatch.setattr(delivery,'archive_cache_bundles',new_reference)
+        with pytest.raises(ValueError,match='Delivery cache changed'):
+            compact(root,apply=True,active=True)
+        assert cache.path(hashes[3]).exists() and terminal_duplicate.exists()
+        with sqlite3.connect(root/'distributed/QUEUE.sqlite3') as db:
+            db.execute("DELETE FROM jobs WHERE job_id='new-queued'")
+        monkeypatch.setattr(delivery,'archive_cache_bundles',build)
+    result = compact(root,apply=True,preserve_referenced=cold,active=active)
     assert result['status']=='ARCHIVED' and result['net_bytes']>0
     assert cache.path(hashes[0]).is_file()
     if cold:
-        assert cache.path(hashes[2]).is_file() and not duplicate.exists()
+        assert cache.path(hashes[2]).is_file() and duplicate.exists()
+        assert cache.path(hashes[1]).is_file()
+    if active:
+        assert not terminal_duplicate.exists()
     for i in selected:
         sha = hashes[i]
         assert not cache.path(sha).exists()
@@ -851,6 +887,13 @@ def test_ended_pbs_orphan_delivery_compaction(tmp_path,cold):
         assert fresh.path(sha).read_bytes() == (tmp_path/f'{i}.bundle').read_bytes()
         restore_cache_bundle(Path(result['archive']),sha,cache.root)
         assert cache.path(sha).read_bytes() == (tmp_path/f'{i}.bundle').read_bytes()
+    if active:
+        catalog = root.parents[3]/'archives/delivery-cache'
+        previous = set(catalog.iterdir())
+        again = compact(root,apply=True,active=True)
+        assert again['status']=='ARCHIVED_REUSE' and again['net_bytes']>0
+        assert set(catalog.iterdir())==previous
+        assert all(not cache.path(hashes[i]).exists() for i in selected)
 
 
 @pytest.mark.parametrize('parent_exists', [False, True])

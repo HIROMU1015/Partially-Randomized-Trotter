@@ -1,5 +1,6 @@
 """Shared path rules for the PBS controller and standalone keeper."""
 from pathlib import Path
+import os
 import re
 
 
@@ -46,3 +47,40 @@ def encode_run_path(root, target):
     relative = str(target.relative_to(runs_base(root)))
     decode_run_path(root, target.name, relative)
     return dict(namespace_path=relative)
+
+def worker_git_environment(env=None):
+    """Scope Git housekeeping to the worker; never change shared Git config."""
+    env = dict(os.environ if env is None else env)
+    count = int(env.get('GIT_CONFIG_COUNT', '0'))
+    for key, value in {'gc.auto': '0', 'gc.autoDetach': 'false', 'maintenance.auto': 'false'}.items():
+        matches = [i for i in range(count) if env.get(f'GIT_CONFIG_KEY_{i}', '').lower() == key.lower()]
+        if matches and env.get(f'GIT_CONFIG_VALUE_{matches[-1]}') == value:
+            continue
+        env[f'GIT_CONFIG_KEY_{count}'] = key
+        env[f'GIT_CONFIG_VALUE_{count}'] = value
+        count += 1
+    env['GIT_CONFIG_COUNT'] = str(count)
+    return env
+
+
+def reap_worker_zombies(*, exclude=()):
+    """Reap only exited children of this supervisor, at its polling boundary."""
+    root = Path(f'/proc/self/task/{os.getpid()}')
+    try:
+        children = (root/'children').read_text().split()
+    except OSError:
+        return 0
+    reaped = 0
+    for name in children:
+        try:
+            pid = int(name)
+            if pid in exclude:
+                continue
+            fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+            if fields[0] != 'Z' or int(fields[1]) != os.getpid():
+                continue
+            observed, _ = os.waitpid(pid, os.WNOHANG)
+            reaped += int(observed == pid)
+        except (OSError, ValueError, IndexError):
+            continue
+    return reaped

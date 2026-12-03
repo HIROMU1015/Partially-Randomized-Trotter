@@ -1,0 +1,356 @@
+"""Lossless PBS delivery-cache reclamation; never removes unresolved inputs."""
+from contextlib import closing
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import tempfile
+import time
+from contextlib import nullcontext
+from functools import lru_cache
+
+from .rpe_delivery_archive import archive_cache_bundles, sync_path
+from .rpe_preparation_retention import archive_bundle_ref, file_sha256
+
+HASH = re.compile(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])')
+# Avoid rebuilding the same incompressible active batch every maintenance pass.
+_NO_SAVINGS_UNTIL = {}
+
+
+def read(path):
+    if path.is_symlink():
+        raise ValueError('Unexpected symlink: '+str(path))
+    return json.loads(path.read_bytes())
+
+
+def require_ended(part):
+    if (part.resolve() != part or part.parent.name != 'parts'
+            or part.parent.parent.name != 'independent-search'
+            or read(part/'STOP_REQUESTED.json').get('reason') != 'PBS_BLOCK_HANDOFF'):
+        raise ValueError('Expected a normally handed-off independent PBS part')
+    sessions = list((part.parents[2]/'allocations').iterdir())
+    if not sessions:
+        raise ValueError('No allocation inventory')
+    for session in sessions:
+        if not session.is_dir() or session.resolve() != session:
+            raise ValueError('Unexpected allocation directory')
+        end = read(session/'SESSION_END.json')
+        if end.get('reason') == 'DETACHED_BEFORE_START' and not (session/'SESSION_START.json').exists():
+            continue
+        start = read(session/'SESSION_START.json')
+        if (end.get('reason') != 'WORKER_EXIT' or end.get('returncode') != 0
+                or not start.get('job_id') or start['epoch'] > end['epoch']):
+            raise ValueError('Allocation not confirmed ended: '+str(session))
+
+
+def _reference_generation(part):
+    paths = [part/'distributed'/name for name in ('QUEUE.sqlite3','QUEUE.sqlite3-wal',
+                                                'QUEUE.sqlite3-journal','PREPARATION_PENDING.json')]
+    rows = []
+    for path in paths:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            rows.append(None)
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('Unexpected reference inventory path: '+str(path))
+        rows.append((info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns))
+    return tuple(rows)
+
+
+@lru_cache(maxsize=64)
+def _cached_references(part, generation):
+    refs = referenced_hashes(part)
+    if _reference_generation(part) != generation:
+        raise ValueError('Reference inventory changed during read')
+    return frozenset(refs)
+
+
+def referenced_hashes(part, *, immutable=False):
+    db = part/'distributed/QUEUE.sqlite3'
+    if db.resolve() != db or not db.is_file():
+        raise ValueError('Missing original queue: '+str(db))
+    if immutable:
+        for suffix in ('-wal', '-journal'):
+            journal = db.with_name(db.name+suffix)
+            if journal.is_symlink() or journal.exists() and journal.stat().st_size:
+                raise ValueError('Uncheckpointed queue: '+str(db))
+    refs = set()
+    with closing(sqlite3.connect(db.as_uri()+'?mode=ro'+('&immutable=1' if immutable else ''),
+                                 uri=True, timeout=5)) as connection:
+        for table in ('jobs','preparation_readiness'):
+            if table == 'preparation_readiness' and not connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                continue
+            # Include outcomes, requests, details and readiness, even for
+            # terminal rows. Only unreferenced disposable cache index entries qualify.
+            for row in connection.execute('SELECT * FROM '+table):
+                for value in row:
+                    if isinstance(value, str):
+                        refs.update(HASH.findall(value))
+    pending = part/'distributed/PREPARATION_PENDING.json'
+    if pending.is_file():
+        refs.update(HASH.findall(json.dumps(read(pending))))
+    return refs
+
+
+def protected_delivery_hashes(part, *, immutable=False, terminal=None):
+    """Retain unresolved ownership and output artifacts, not disposable delivery encoding."""
+    db = part/'distributed/QUEUE.sqlite3'
+    refs = set()
+    with closing(sqlite3.connect(db.as_uri()+'?mode=ro'+('&immutable=1' if immutable else ''),uri=True,timeout=5)) as connection:
+        for job_id, method, state, request in connection.execute('SELECT job_id,method,state,request FROM jobs'):
+            if state not in ('ACCEPTED','CANCELLED'):
+                refs.update(HASH.findall(request))
+            elif terminal is not None:
+                terminal.update(HASH.findall(request))
+            if state == 'ACCEPTED' and method.startswith('PREPARATION:'):
+                outcome = part/'jobs'/method/job_id/'OUTCOME.json'
+                try:
+                    data = read(outcome)
+                    refs.update(data.get('artifacts', {}).values())
+                except (OSError, ValueError, KeyError, TypeError):
+                    refs.update(HASH.findall(request))  # Uncertain receipt; leave its inputs.
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='preparation_readiness'").fetchone():
+            for (raw,) in connection.execute(
+                    "SELECT r.record FROM preparation_readiness r JOIN jobs j ON j.job_id=r.job_id "
+                    "WHERE j.state NOT IN ('ACCEPTED','CANCELLED')"):
+                if isinstance(raw,str):
+                    refs.update(HASH.findall(raw))
+    pending = part/'distributed/PREPARATION_PENDING.json'
+    if pending.is_file():
+        refs.update(HASH.findall(json.dumps(read(pending))))
+    return refs
+
+
+def worker_duplicate(part, path, info):
+    if info.st_nlink != 2:
+        return None
+    for root in (part.parent/'artifacts', part.parents[3]/'cache/artifacts'):
+        duplicate = root/path.parent.name/path.name
+        if duplicate.resolve() == duplicate and duplicate.is_file() and path.samefile(duplicate):
+            return duplicate
+    return None
+
+
+def candidates(part, preserve_referenced=False, *, active=False, max_bundles=None, selected_hashes=None):
+    cache = part/'distributed/artifacts'
+    index = part/'preparation/BUNDLE_CACHE.jsonl'
+    if index.resolve() != index or cache.resolve() != cache:
+        raise ValueError('Unexpected delivery cache path')
+    hashes = set()
+    with index.open() as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                sha = json.loads(line)['sha256']
+                if HASH.fullmatch(sha):
+                    hashes.add(sha)
+            except (ValueError, KeyError, TypeError):
+                continue  # The existing cache index tolerates truncated records.
+    if selected_hashes is not None:
+        hashes.intersection_update(selected_hashes)
+    terminal = set()
+    if active:
+        refs = protected_delivery_hashes(part,terminal=terminal)
+    else:
+        refs = referenced_hashes(part, immutable=True)  # Checkpoint and ownership validation.
+        if preserve_referenced:
+            refs = protected_delivery_hashes(part, immutable=True)
+    for database in sorted(part.parents[3].glob('*/independent-search/parts/*/distributed/QUEUE.sqlite3')):
+        other = database.parent.parent
+        if other != part:
+            if active:
+                refs.update(_cached_references(other,_reference_generation(other)))
+            else:
+                refs.update(referenced_hashes(other))
+    results = []
+    now = time.time()
+    if active:
+        for key, expires in list(_NO_SAVINGS_UNTIL.items()):
+            if expires <= now:
+                _NO_SAVINGS_UNTIL.pop(key,None)
+    from .rpe_worker_storage import storage_stopping, _maintenance_output
+    for sha in sorted(hashes-refs):
+        if storage_stopping():
+            break
+        if active and (str(cache),sha) in _NO_SAVINGS_UNTIL:
+            continue
+        path = cache/sha[:2]/sha
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if active and time.time()-max(info.st_mtime,info.st_ctime) < (300 if sha in terminal else 3600):
+            continue  # Unreferenced generation can precede a durable queue row.
+        removable_links = info.st_nlink == 1 or (preserve_referenced and worker_duplicate(part,path,info))
+        if (stat.S_ISREG(info.st_mode) and removable_links and path.resolve() == path
+                and info.st_size >= 1024**2):
+            try:
+                heads = _maintenance_output(['git','bundle','list-heads',str(path)],
+                                                timeout=30, text=True, stderr=subprocess.PIPE).splitlines()
+                if len(heads) != 1 or not archive_bundle_ref(heads[0].split()[1]):
+                    continue
+                if active and '/base-' in heads[0].split()[1]:
+                    continue  # Shared base generations are likely to be used again.
+            except (subprocess.CalledProcessError, IndexError):
+                continue
+            results.append((sha, info))
+            if max_bundles is not None and len(results) >= max_bundles:
+                break
+    return results
+
+
+def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, active=False):
+    part = Path(part).absolute()
+    from .rpe_worker_storage import storage_stopping
+    if active:
+        if part.resolve() != part or part.parent.name != 'parts' or part.parent.parent.name != 'independent-search':
+            raise ValueError('Expected a PBS independent part')
+        preserve_referenced = True
+    else:
+        require_ended(part)
+    owner = part/'OWNER.lock'
+    if owner.is_symlink() or not owner.is_file():
+        raise ValueError('Missing original ownership lock')
+    with (nullcontext() if active else owner.open('r+b')) as lock:
+        if not active:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require_ended(part)
+        selected = candidates(part,preserve_referenced,active=active,max_bundles=max_bundles)
+        if not selected:
+            return dict(status='NO_UNREFERENCED_BUNDLES')
+        expected = sum(info.st_blocks*512 for _,info in selected)
+        shas = [sha for sha,_ in selected]
+        if not apply:
+            return dict(status='CANDIDATES_ONLY', bundles=len(shas), allocated_bytes=expected, hashes=shas)
+        if active or preserve_referenced:
+            from .rpe_preparation_artifacts import ArtifactCache
+            from .rpe_preparation_retention import restore_cache_bundle
+            reader = ArtifactCache(part/'distributed/artifacts')
+            catalogs = {}
+            previous = {}
+            for sha,info in selected:
+                if storage_stopping():
+                    break
+                item = reader._archived(sha,catalogs=catalogs)
+                if item is not None and item[0] == reader.root and item[1][2].get('kind') == 'DELIVERY_CACHE':
+                    previous.setdefault(item[1][0],[]).append((sha,info))
+            if previous:
+                removed = 0
+                for archive,rows in previous.items():
+                    for sha,_ in rows:
+                        restore_cache_bundle(archive,sha)  # Exact previously archived bytes.
+                    result = _retire_archived(part,rows,archive,preserve_referenced,active)
+                    removed += result['removed_bytes']
+                return dict(status='ARCHIVED_REUSE',removed_bytes=removed,net_bytes=removed)
+        if len(shas) < 2:
+            return dict(status='NO_COMPACTION_BATCH', bundles=len(shas))
+        # Only the compact archive enters the shared quota. Build and verify
+        # on the node's temporary disk, not inside an already full RUN.
+        cache = part/'distributed/artifacts'
+        with tempfile.TemporaryDirectory(prefix='rpe-ended-delivery-') as tmp:
+            stage = Path(tmp)/'archive'
+            if shutil.disk_usage(tmp).free < 2*expected:
+                return dict(status='INSUFFICIENT_TEMPORARY_SPACE', allocated_bytes=expected)
+            archive_cache_bundles(cache, shas, stage)
+            amount = stage.stat().st_blocks*512 + sum(p.stat().st_blocks*512 for p in stage.iterdir())
+            if amount >= expected:
+                if active:
+                    _NO_SAVINGS_UNTIL.update({(str(cache),sha):time.time()+1800 for sha in shas})
+                return dict(status='NO_SAVINGS', bundles=len(shas), input_bytes=expected, archive_bytes=amount)
+            # Preserve the original cache identity in the archive's own
+            # receipt. An old frozen release can rebuild its cache normally;
+            # exact byte restoration also works without any Git checkout.
+            catalog = part.parents[3]/'archives/delivery-cache'
+            if catalog.resolve() != catalog:
+                raise ValueError('Unexpected archive catalog alias: '+str(catalog))
+            catalog.mkdir(parents=True, exist_ok=True)
+            name = part.parents[2].name+'-'+hashlib.sha256(''.join(shas).encode()).hexdigest()[:16]
+            final = catalog/name
+            if final.exists():
+                # An earlier pass may already have archived this batch, then
+                # stopped before retiring its live files. Do not overwrite it.
+                from .rpe_preparation_retention import restore_cache_bundle
+                receipt = read(final/'ARCHIVE.json')
+                if receipt.get('cache_directory') != str(cache) or set(receipt.get('bundles', {})) != set(shas):
+                    raise ValueError('Existing archive has a different identity')
+                for sha in shas:
+                    restore_cache_bundle(final,sha)
+                return _retire_archived(part,selected,final,preserve_referenced,active)
+            with tempfile.TemporaryDirectory(prefix='.publish-',dir=catalog) as staging:
+                built = Path(staging)/name
+                shutil.copytree(stage,built)
+                for path in built.iterdir():
+                    sync_path(path)
+                sync_path(built)
+                # archive_cache_bundles already reconstructed every exact
+                # SHA on the local disk. An exact copy of each shared pack
+                # component and recipe proves the same result without
+                # repeatedly reading the shared pack through NFS.
+                for path in stage.iterdir():
+                    if file_sha256(path) != file_sha256(built/path.name):
+                        raise ValueError('Published delivery archive differs: '+path.name)
+                if storage_stopping():
+                    return dict(status='INTERRUPTED')
+                if not active:
+                    require_ended(part)
+                # A new consumer may have appeared during archive preparation.
+                # Publish the exact archive first, but never retire a newly
+                # protected or changed object.
+                now = dict(candidates(part,preserve_referenced,active=active,selected_hashes=shas))
+                for sha, original in selected:
+                    path = cache/sha[:2]/sha
+                    info = now.get(sha)
+                    if (info is None or (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+                            != (original.st_dev,original.st_ino,original.st_size,original.st_mtime_ns,original.st_ctime_ns)
+                            or not active and file_sha256(path) != sha):
+                        raise ValueError('Delivery cache changed: '+sha)
+                built.rename(final)
+                sync_path(catalog)
+                return _retire_archived(part,selected,final,preserve_referenced,active)
+
+
+
+def _retire_archived(part, selected, final, preserve_referenced, active):
+    from .rpe_worker_storage import storage_stopping
+    cache = part/'distributed/artifacts'
+    # The archive is durable before ANY live CAS link is removed. Re-check
+    # all references and the exact selected inode at the retirement boundary.
+    now = dict(candidates(part,preserve_referenced,active=active,
+                          selected_hashes=[sha for sha,_ in selected]))
+    removed = 0
+    for sha, original in selected:
+        if storage_stopping():
+            break
+        info = now.get(sha)
+        if info is None:
+            continue
+        path = cache/sha[:2]/sha
+        try:
+            current = path.lstat()
+            identity = lambda st: (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,st.st_nlink)
+            if identity(current) != identity(info) or identity(current) != identity(original):
+                continue
+            if preserve_referenced and (duplicate := worker_duplicate(part,path,current)):
+                duplicate.unlink()
+                sync_path(duplicate.parent)
+                current = path.lstat()
+            if current.st_nlink != 1:
+                continue
+            path.unlink()
+            sync_path(path.parent)
+            removed += current.st_blocks*512
+        except FileNotFoundError:
+            continue
+    actual = final.stat().st_blocks*512 + sum(p.stat().st_blocks*512 for p in final.iterdir())
+    return dict(status='ARCHIVED', bundles=len(selected), removed_bytes=removed, archive_bytes=actual,
+                net_bytes=removed-actual, archive=str(final))
