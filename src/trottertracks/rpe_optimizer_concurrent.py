@@ -1614,8 +1614,12 @@ class DistributedExecutor(ConcurrentExecutor):
                                              if (key := max_width_signal_key(row['request'])) is not None}
         self.prior_pbs_failed_job_ids = {row['job_id']: row for row in self.prior_pbs_failed_preparation}
         from .rpe_preparation_artifacts import ArtifactCache, predecessor_artifact_roots
-        self.artifact_cache = ArtifactCache(run/'distributed'/'artifacts',
-            prior_roots=predecessor_artifact_roots(kwargs.get('prior_run_dirs', ())))
+        prior_artifacts = list(predecessor_artifact_roots(kwargs.get('prior_run_dirs', ())))
+        if (self.distributed.get('independent_local_search') is True
+                and self.distributed.get('execution_hosts') == ['local']):
+            # These are CAS sources only, independent of scientific history reuse.
+            prior_artifacts.extend(Path(path) for path in self.distributed.get('local_prior_artifact_caches', ()))
+        self.artifact_cache = ArtifactCache(run/'distributed'/'artifacts', prior_roots=prior_artifacts)
         self.preparation_pending_path = run/'distributed'/'PREPARATION_PENDING.json'
         from .rpe_preparation_artifacts import read_preparation_readiness
         self.preparation_pending = read_preparation_readiness(self.preparation_pending_path.parent)

@@ -1256,6 +1256,36 @@ def _independent_worker_spool(spool):
             and spool.parent.parent.parent.name == 'independent-search')
 
 
+def _local_controller_layout(policy, spool, roots):
+    """Resolve the explicitly configured same-host RUN and worker CAS."""
+    layout = policy.get('local_controller_storage')
+    if layout is None:
+        return None
+    try:
+        run, worker, cache = (Path(layout[key]) for key in ('run', 'worker', 'artifact_cache'))
+    except (KeyError, TypeError):
+        return None
+    if spool != worker:
+        return None
+    central = run/'distributed/artifacts'
+    database = run/'distributed/QUEUE.sqlite3'
+    if (not all(path.is_absolute() and path.resolve() == path
+                and any(path.is_relative_to(root) for root in roots)
+                for path in (run, worker, cache, central, database))
+            or not cache.is_relative_to(worker) or not database.is_file()):
+        return None
+    return run, cache, central
+
+
+def _local_preparation_received(run, assignment):
+    database = run/'distributed/QUEUE.sqlite3'
+    with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+        return db.execute("""SELECT 1 FROM jobs WHERE job_id=? AND attempt_id=?
+            AND request_sha256=? AND host_id='local' AND state='ACCEPTED'
+            AND completion_sha256 IS NOT NULL""",
+            (assignment['job_id'], assignment['attempt_id'], assignment['request_sha256'])).fetchone() is not None
+
+
 def share_cached_copy(duplicate, original, sha):
     """Share verified immutable CAS bytes while keeping both locators readable."""
     if (not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha)
@@ -1302,12 +1332,19 @@ def share_cached_copy(duplicate, original, sha):
                 temporary.unlink(missing_ok=True)
 
 
-def _share_received_cache_copies(attempt, roots, excluded):
+def _share_received_cache_copies(attempt, roots, excluded, *, local_layout=None):
     worker = attempt.parent.parent
     part = worker.parent
-    if not _independent_worker_spool(worker) or attempt.resolve() != attempt:
+    if attempt.resolve() != attempt:
         return 0, 0
-    central_cache = part/'distributed/artifacts'
+    if local_layout is not None:
+        run, configured_cache, central_cache = local_layout
+    elif _independent_worker_spool(worker):
+        run = None
+        central_cache = part/'distributed/artifacts'
+    else:
+        return 0, 0
+
     shared = reclaimed = 0
     try:
         from .rpe_preparation_artifacts import assigned_artifacts, preparation_bundle_hashes
@@ -1322,10 +1359,13 @@ def _share_received_cache_copies(attempt, roots, excluded):
             return 0, 0
         profile = json.loads((attempt/'WORKER_PROFILE.json').read_bytes())
         outcome = json.loads((attempt/'OUTCOME.json').read_bytes())
-        from .rpe_pbs_paths import run_molecule
-        allowed = {part.parent/'artifacts'}
-        if len(part.parents) >= 4 and run_molecule(part.parents[2]):
-            allowed.add(part.parents[3]/'cache/artifacts')
+        if local_layout is not None:
+            allowed = {configured_cache}
+        else:
+            from .rpe_pbs_paths import run_molecule
+            allowed = {part.parent/'artifacts'}
+            if len(part.parents) >= 4 and run_molecule(part.parents[2]):
+                allowed.add(part.parents[3]/'cache/artifacts')
         local_cache = Path(profile['artifact_cache_directory'])
         if (local_cache not in allowed
                 or not all(path.resolve() == path and any(path.is_relative_to(root) for root in roots)
@@ -1335,6 +1375,8 @@ def _share_received_cache_copies(attempt, roots, excluded):
                 or outcome.get('request_id') != assignment['job_id']
                 or outcome.get('request_sha256') != assignment['request_sha256']):
             return 0, 0
+        if run is not None and not _local_preparation_received(run, assignment):
+            return 0, 0
         hashes = set(assigned_artifacts(assignment).values()) | set(preparation_bundle_hashes(assignment))
         hashes.update(outcome.get('artifacts', {}).values())
         for sha in sorted(hashes):
@@ -1342,7 +1384,7 @@ def _share_received_cache_copies(attempt, roots, excluded):
             if amount:
                 shared += 1
                 reclaimed += amount
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError, sqlite3.Error):
         pass
     return shared, reclaimed
 
@@ -1365,10 +1407,12 @@ def reclaim_transferred_attempt(policy, attempt):
             return
     removed = _reclaim_attempt_copies(attempt, trim_failed=at_finish, excluded=excluded)
     if at_finish:
-        _share_received_cache_copies(attempt, roots, excluded)
         spool = attempt.parent.parent
-        if _independent_worker_spool(spool):
-            share_independent_q3_copies([spool], roots, float('inf'), attempt=attempt, excluded=excluded)
+        local = _local_controller_layout(policy, spool, roots)
+        _share_received_cache_copies(attempt, roots, excluded, local_layout=local)
+        if local is not None or _independent_worker_spool(spool):
+            share_independent_q3_copies([spool], roots, float('inf'), attempt=attempt, excluded=excluded,
+                                        controller_run=local[0] if local else None)
     return removed
 
 
@@ -1380,6 +1424,7 @@ def _reconcile_transferred_workspaces(policy, spools):
     for spool in sorted(set(map(Path, spools))):
         if spool.resolve() != spool or not any(spool.is_relative_to(root) for root in roots):
             continue
+        local = _local_controller_layout(policy, spool, roots)
         for marker in spool.glob('*/*/WORKER_STATE.json'):
             if stop is not None and stop.is_set():
                 return dict(status='INTERRUPTED', copied_files=removed, shared_files=shared, shared_bytes=reclaimed)
@@ -1387,11 +1432,12 @@ def _reconcile_transferred_workspaces(policy, spools):
             if any(attempt.is_relative_to(path) for path in excluded):
                 continue
             removed += _reclaim_attempt_copies(attempt, trim_failed=True, excluded=excluded)
-            files, amount = _share_received_cache_copies(attempt, roots, excluded)
+            files, amount = _share_received_cache_copies(attempt, roots, excluded, local_layout=local)
             shared += files
             reclaimed += amount
-        if _independent_worker_spool(spool):
-            q3 = share_independent_q3_copies([spool], roots, float('inf'), excluded=excluded)
+        if local is not None or _independent_worker_spool(spool):
+            q3 = share_independent_q3_copies([spool], roots, float('inf'), excluded=excluded,
+                                            controller_run=local[0] if local else None)
             shared += q3['files']
             reclaimed += q3['bytes']
     return dict(status='CHECKED', copied_files=removed, shared_files=shared, shared_bytes=reclaimed)
@@ -2792,7 +2838,7 @@ def _q3_copy_attempt(spool, job, attempt):
     return directory, assignment['request_sha256']
 
 
-def share_independent_q3_copies(spools, roots, target, *, attempt=None, excluded=()):
+def share_independent_q3_copies(spools, roots, target, *, attempt=None, excluded=(), controller_run=None):
     """Share immutable result bytes with the local independent controller.
 
     A local ACCEPTED+adopted receipt is sufficient to prove a second copy is
@@ -2807,9 +2853,12 @@ def share_independent_q3_copies(spools, roots, target, *, attempt=None, excluded
     for spool in sorted(set(map(Path, spools))):
         if spool.resolve() != spool or not any(spool.is_relative_to(root) for root in monitored):
             continue
-        part = spool.parent
+        part = Path(controller_run) if controller_run is not None else spool.parent
+        if (part.resolve() != part or not any(part.is_relative_to(root) for root in monitored)
+                or _overlaps_exclusion(part/'jobs', excluded)):
+            continue
         database = part/'distributed/QUEUE.sqlite3'
-        if not database.is_file():
+        if not database.is_file() or database.resolve() != database:
             continue
         try:
             with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
@@ -2828,9 +2877,12 @@ def share_independent_q3_copies(spools, roots, target, *, attempt=None, excluded
                         if original is None:
                             continue
                         directory, request_sha = original
-                        row = db.execute("""SELECT method FROM jobs WHERE job_id=? AND attempt_id=?
+                        sql = """SELECT method FROM jobs WHERE job_id=? AND attempt_id=?
                             AND request_sha256=? AND state='ACCEPTED' AND adopted_epoch IS NOT NULL
-                            AND completion_sha256 IS NOT NULL""", (job, attempt_id, request_sha)).fetchone()
+                            AND completion_sha256 IS NOT NULL"""
+                        if controller_run is not None:
+                            sql += " AND host_id='local'"
+                        row = db.execute(sql, (job, attempt_id, request_sha)).fetchone()
                         if not row or not re.fullmatch(r'[a-zA-Z0-9_:-]+', row[0]):
                             continue
                         lock = directory/'WORKER_PROCESS.lock'

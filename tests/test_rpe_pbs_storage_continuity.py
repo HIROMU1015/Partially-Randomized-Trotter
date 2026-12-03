@@ -67,6 +67,79 @@ def test_independent_q3_cleanup_runs_at_receipt_and_after_interrupted_adoption(t
     assert second.samefile(source2)
 
 
+def local_storage_policy(tmp_path, run, spool):
+    return dict(roots=[str(tmp_path)], sample_path=str(tmp_path/'usage.json'),
+                limit_bytes=50*GIB, cleanup_on_completion=True,
+                local_controller_storage=dict(run=str(run), worker=str(spool),
+                                              artifact_cache=str(spool/'artifact-cache')))
+
+
+def test_romutail_cleanup_shares_q3_after_adoption(tmp_path):
+    run = tmp_path/'run'
+    spool, raw, original = independent_attempt(run, adopted=None)
+    # RomuTail's worker is a sibling of the controller RUN.
+    local = tmp_path/'worker'
+    spool.rename(local)
+    raw = local/raw.relative_to(spool)
+    attempt = raw.parent.parent
+    db_path = run/'distributed/QUEUE.sqlite3'
+    with sqlite3.connect(db_path) as db:
+        db.execute("ALTER TABLE jobs ADD COLUMN host_id")
+        db.execute("UPDATE jobs SET host_id='local'")
+    policy = local_storage_policy(tmp_path, run, local)
+    storage.reclaim_transferred_attempt(policy, attempt)
+    assert not raw.samefile(original)
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE jobs SET adopted_epoch=1, host_id='other'")
+    storage.reconcile_transferred_workspaces(policy, [local])
+    assert not raw.samefile(original)
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE jobs SET host_id='local'")
+    result = storage.reconcile_transferred_workspaces(policy, [local])
+    assert result['shared_files'] == 1 and raw.samefile(original)
+    assert storage.reconcile_transferred_workspaces(policy, [local])['shared_files'] == 0
+
+
+def test_romutail_preparation_cas_sharing_requires_matching_receipt(tmp_path):
+    import hashlib
+
+    run = tmp_path/'run'
+    spool = tmp_path/'worker'
+    attempt = spool/'job'/'attempt'
+    attempt.mkdir(parents=True)
+    local, central = spool/'artifact-cache', run/'distributed/artifacts'
+    raw = b'fixed input'
+    sha = hashlib.sha256(raw).hexdigest()
+    copies = [cache/sha[:2]/sha for cache in (local, central)]
+    for path in copies:
+        path.parent.mkdir(parents=True)
+        path.write_bytes(raw)
+    write(attempt/'ASSIGNMENT.json', dict(host_id='local', job_id='job', attempt_id='attempt',
+        request_sha256='fixed', request=dict(route=dict(kind='preparation'),
+            preparation=dict(input_git_bundles=[dict(sha256=sha)]))))
+    write(attempt/'WORKER_PROFILE.json', dict(artifact_cache_directory=str(local)))
+    write(attempt/'OUTCOME.json', dict(status='PREPARATION_FAILED', request_id='job',
+                                      request_sha256='fixed', artifacts={}))
+    write(attempt/'WORKER_STATE.json', dict(state='TRANSFERRED'))
+    (attempt/'WORKER_PROCESS.lock').touch()
+    db_path = run/'distributed/QUEUE.sqlite3'
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE jobs(job_id,attempt_id,request_sha256,host_id,state,completion_sha256)")
+        db.execute("INSERT INTO jobs VALUES ('job','attempt','different','local','ACCEPTED','receipt')")
+    policy = local_storage_policy(tmp_path, run, spool)
+    storage.reclaim_transferred_attempt(policy, attempt)
+    assert not copies[0].samefile(copies[1])
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE jobs SET request_sha256='fixed'")
+    write(attempt/'WORKER_STATE.json', dict(state='UNKNOWN'))
+    storage.reconcile_transferred_workspaces(policy, [spool])
+    assert not copies[0].samefile(copies[1])
+    write(attempt/'WORKER_STATE.json', dict(state='TRANSFERRED'))
+    result = storage.reconcile_transferred_workspaces(policy, [spool])
+    assert result['shared_files'] == 1 and copies[0].samefile(copies[1])
+    assert copies[0].read_bytes() == raw
+
+
 def test_independent_pressure_cleanup_includes_old_runs(tmp_path):
     older = tmp_path/('a'*20)
     active = tmp_path/('b'*20)
