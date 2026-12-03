@@ -331,6 +331,20 @@ class ControllerFailures(unittest.TestCase):
         self.executors.append(result)
         return result
 
+    def test_local_prior_cas_reuse_does_not_import_scientific_history(self):
+        from trottertracks.rpe_preparation_artifacts import ArtifactCache
+        from hashlib import sha256
+
+        old = ArtifactCache(Path(self.tmp.name)/'old/artifacts')
+        data = b'fixed artificial input'
+        sha = sha256(data).hexdigest()
+        old.put_stream(sha, lambda stream: stream.write(data))
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'],
+                           local_prior_artifact_caches=[str(old.root)])
+        self.assertEqual(ex.artifact_cache.missing([sha]), [])
+        self.assertTrue(ex.artifact_cache.path(sha).samefile(old.path(sha)))
+        self.assertEqual(ex.store.counts('PR_PAULI'), 0)
+
     def test_independent_capacity_counts_fresh_and_saved_compatible_classes(self):
         ex=object.__new__(DistributedExecutor)
         ex.distributed={'local_worker':{'host_id':'local','slot_policy':{'separate_task_resources':True}}}

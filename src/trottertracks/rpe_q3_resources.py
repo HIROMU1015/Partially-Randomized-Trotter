@@ -508,16 +508,31 @@ def _hchain_price_workload(path, sha, stage, source, targets):
     if (not isinstance(selected,list) or not selected or
             len({tuple(target) for target in selected})!=len(selected)):
         raise ValueError('Invalid H-chain resource target list')
-    costs=[];shapes=set()
+    selected_cells = []
     for cid,index in selected:
-        cell=cells[cid];q=cell['q'];prefix=cell['prefix'];outer=cell['R_outer'] or 0
-        paths=plan['scope']['price_paths'] if cell['method']=='PR' else 1
-        if (type(index) is not int or not 0<=index<paths or type(q) is not int or q<1
-                or type(prefix) is not int or prefix<0 or type(outer) is not int or outer<0):
+        cell = cells[cid]
+        # The fixed provider/transport enforces the permitted path count.
+        # Resource classification accepts an explicitly requested nonnegative
+        # path even if a later validation look exceeds the scope's base count.
+        # This estimate neither admits a path nor changes its scientific scope.
+        if type(index) is not int or index<0:
+            raise ValueError('Invalid H-chain workload target index')
+        selected_cells.append(cell)
+    return hchain_price_workload_from_cells(plan, stage, source, selected_cells)
+
+
+def hchain_price_workload_from_cells(plan, stage, source, cells):
+    """The common price planner and fixed packet reader use the same load proxy."""
+    costs=[];shapes=set()
+    for cell in cells:
+        q=cell['q'];prefix=cell['prefix'];outer=cell['R_outer'] or 0
+        if (type(q) is not int or q<1 or type(prefix) is not int or prefix<0
+                or type(outer) is not int or outer<0):
             raise ValueError('Invalid H-chain workload metadata')
         # Same non-scientific load proxy as the existing price priority.
         costs.append(q*(prefix+1)+q*outer)
         shapes.add(json.dumps([cell['method'],cell.get('formula')],sort_keys=True,separators=(',',':')))
+    if not costs:raise ValueError('Empty H-chain price workload')
     binding=hashlib.sha256(json.dumps(dict(binding=plan.get('binding'),compiler=plan.get('compiler'),
         system=plan['scope'].get('system')),sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return dict(family='HCHAIN_PRICE_LOAD_V1',shape=[binding,*sorted(shapes)],stage=stage,
@@ -779,7 +794,9 @@ class PreparationForecastIndex:
         return result
 
     def forecast(self, request, *, cpu_count=None, host=None):
-        target=preparation_workload(request)
+        return self.forecast_workload(preparation_workload(request),cpu_count=cpu_count,host=host)
+
+    def forecast_workload(self, target, *, cpu_count=None, host=None):
         if not target:return {}
         cache=self.group_caches.get(_forecast_group(target))
         return dict(cache(json.dumps(target,sort_keys=True,separators=(',',':')),cpu_count,host)) if cache else {}
@@ -1129,10 +1146,21 @@ def _cold_hchain_preparation_trial(measured, known, waiting, occupied, resources
     if candidate is None:
         return {}
     compatible = key(candidate)
-    samples = [s for k, s in measured.items() if key(k) == compatible and s.get('peak_rss_bytes', 0) > 0]
-    if not samples:
-        return {}
-    peak = max(minimum_memory or 0, *(s['peak_rss_bytes'] for s in samples))
+    layout = _detailed_hchain_price_class(candidate)
+    if layout is not None:
+        # Estimate one adjacent workload bucket using only completed samples of
+        # the same source, layout, stage and CPU footprint. The worst ratio
+        # between the two power-of-two buckets is four, not two; retain the
+        # ordinary 1.5 memory margin and the configured trial floor.
+        adjacent = _adjacent_hchain_price_peak(measured, layout)
+        if adjacent is None:
+            return {}
+        peak = max(minimum_memory or 0, adjacent)
+    else:
+        samples = [s for k, s in measured.items() if key(k) == compatible and s.get('peak_rss_bytes', 0) > 0]
+        if not samples:
+            return {}
+        peak = max(minimum_memory or 0, *(s['peak_rss_bytes'] for s in samples))
     memory = resources.get('allowed_memory_bytes')
     cpu = resources.get('allowed_cpu_count')
     if not memory or not cpu or math.ceil(peak * 1.5) > memory or compatible[1] > cpu:
@@ -1140,19 +1168,50 @@ def _cold_hchain_preparation_trial(measured, known, waiting, occupied, resources
     return {candidate: dict(peak_rss_bytes=peak, dp_workers=compatible[1], declared_cpu=compatible[1])}
 
 
+def _detailed_hchain_price_class(kind):
+    fields = kind.split(':') if isinstance(kind, str) else []
+    if (len(fields) >= 14 and fields[0] == 'preparation' and fields[2] == 'HCHAIN_SCOPED'
+            and fields[7] == 'HCHAIN_PRICE_LOAD_V1' and all(f.isdigit() for f in fields[10:14])):
+        return tuple(fields[:10] + fields[14:]), tuple(map(int, fields[10:14]))
+    return None
+
+
+def _adjacent_hchain_price_peak(measured, target):
+    """Provisional peak for one nearby class, never a cross-layout or broad peak."""
+    layout, units = target
+    estimates = []
+    for kind, sample in measured.items():
+        old = _detailed_hchain_price_class(kind)
+        if old is None or old[0] != layout or not sample.get('peak_rss_bytes', 0):
+            continue
+        previous = old[1]
+        # Axis/path parallelism is held fixed. No extrapolation across more
+        # than one workload bin or from an unrelated source/shape.
+        if (previous[2] != units[2] or not all(a <= b + 1 for a, b in zip(units, previous))
+                or not any(a > b for a, b in zip(units, previous))):
+            continue
+        estimates.append(4 * sample['peak_rss_bytes'])
+    return max(estimates, default=None)
+
+
 def _coarse_hchain_reservations(measured, waiting):
-    result={}
+    """Reuse completed no-smaller samples only within the exact price layout.
+
+    The previous broad provider/stage peak does not bound an unseen long
+    price path. An adjacent smaller class is a distinct provisional trial;
+    a larger unknown scale retains isolation.
+    """
+    result = {}
+    samples = [(key, sample) for kind, sample in measured.items()
+               if (key := _detailed_hchain_price_class(kind)) and sample.get('peak_rss_bytes', 0) > 0]
     for kind in waiting:
-        if not isinstance(kind,str) or measured.get(kind,{}).get('peak_rss_bytes'):
+        if measured.get(kind, {}).get('peak_rss_bytes') or not (target := _detailed_hchain_price_class(kind)):
             continue
-        fields=kind.split(':')
-        if len(fields)<8 or fields[0]!='preparation' or fields[2]!='HCHAIN_SCOPED' or fields[7]!='HCHAIN_PRICE_LOAD_V1':
-            continue
-        old=measured.get(':'.join(fields[:7]),{})
-        if old.get('peak_rss_bytes'):
-            # This is the exact previous broad provider/stage/CPU envelope;
-            # don't persist it as an observation for the detailed class.
-            result[kind]={k:old.get(k,0) for k in ('peak_rss_bytes','dp_workers','observed_cpu_cores')}
+        compatible = [sample for (layout, units), sample in samples
+                      if layout == target[0] and all(a >= b for a, b in zip(units, target[1]))]
+        if compatible:
+            result[kind] = {key: max(sample.get(key, 0) for sample in compatible)
+                            for key in ('peak_rss_bytes', 'dp_workers', 'observed_cpu_cores')}
     return result
 
 
@@ -1394,6 +1453,18 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 state.pop('cold_class_wait',None)
             elif not cold_wait or cold_wait.get('kind')!=cold_head or now<cold_wait.get('since',now):
                 cold_wait={'kind':cold_head,'since':now};state['cold_class_wait']=cold_wait
+            if pack_classes:
+                # Rotating worker proofs can interrupt headroom for a class
+                # that is still waiting. Only a current proof may drain work.
+                q3_waits = {kind: since for kind, since in state.get('cold_q3_waits', {}).items()
+                            if kind in waiting and kind not in occupied_classes and now >= since
+                            and not peaks.get(kind, {}).get('peak_rss_bytes')}
+                if headroom is not None and headroom == cold_head:
+                    cold_wait['since'] = q3_waits.setdefault(headroom, cold_wait['since'])
+                if q3_waits:
+                    state['cold_q3_waits'] = q3_waits
+                else:
+                    state.pop('cold_q3_waits', None)
             drain_after=policy.get('cold_class_drain_seconds',30)
             if type(drain_after) not in (int,float) or not math.isfinite(drain_after) or drain_after<0:
                 raise ValueError('Invalid cold class drain interval')

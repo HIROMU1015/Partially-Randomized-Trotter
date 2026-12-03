@@ -5,13 +5,15 @@ process-scoped elsewhere. Legacy controller logs are paired only within their
 recorded invocation. This module makes no scientific result/price decisions.
 """
 from collections import Counter, defaultdict, deque
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from fractions import Fraction
 from functools import lru_cache
 import json
+import math
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import statistics
 import time
 import uuid
@@ -74,10 +76,31 @@ def q3_horizon_lane(proposal):
         return horizon
 
 
-def balance_q3_horizons(items, proposal):
+def balance_q3_horizons(items, proposal, *, estimate=None):
     """Keep the k order inside a horizon and compare the work of its next Q3."""
+    items = list(items)
+    scores = {}
+    if estimate is not None:
+        for item in items:
+            row = proposal(item)
+            cells = q3_count_cells(tuple(row['vector']))
+            seconds = estimate(item)
+            scores[id(item)] = (cells, seconds)
+        rates = [seconds / cells for cells, seconds in scores.values()
+                 if seconds is not None and cells]
+        fallback_rate = statistics.median(rates) if rates else 1.
+        scores = {key: seconds if seconds is not None else cells * fallback_rate
+                  for key, (cells, seconds) in scores.items()}
+
     lanes = defaultdict(deque)
-    for item in sorted(items, key=lambda item: progressive_q3_order(proposal(item))):
+    def within_horizon(item):
+        row = proposal(item)
+        if estimate is None:
+            return progressive_q3_order(row)
+        level = q3_grid_level(row)
+        return level is None, level, scores[id(item)], *short_q3_order(row)
+
+    for item in sorted(items, key=within_horizon):
         lanes[q3_horizon_lane(proposal(item))].append(item)
 
     def head_work(lane):
@@ -86,7 +109,14 @@ def balance_q3_horizons(items, proposal):
         return level is None, q3_count_cells(row['vector']), level
 
     while lanes:
-        M = min(lanes, key=lambda M: head_work(lanes[M]))
+        if estimate is None:
+            M = min(lanes, key=lambda M: head_work(lanes[M]))
+        else:
+            grid_heads = [M for M, lane in lanes.items() if q3_grid_level(proposal(lane[0])) is not None]
+            available = grid_heads or list(lanes)
+            quickest = min(scores[id(lanes[M][0])] for M in available)
+            comparable = [M for M in available if scores[id(lanes[M][0])] <= 1.1 * quickest]
+            M = min(comparable, key=lambda M: (M is None, M, scores[id(lanes[M][0])]))
         yield lanes[M].popleft()
         if not lanes[M]:
             del lanes[M]
@@ -111,6 +141,175 @@ def reorder_measured_q3(queue, grid, rows, estimates):
         ordered = sorted(entries, key=lambda entry: (entry[1], *short_q3_order(entry[2].proposal)))
         for (index, _, _), (_, _, task) in zip(entries, ordered):
             queue[index] = task
+
+
+def _count_table_workload(request):
+    nx, ny = request.get('N_X', ()), request.get('N_Y', ())
+    if not nx or len(nx) != len(ny) or any(type(n) is not int or n < 1 for n in (*nx, *ny)):
+        return None
+    vector = tuple(n for xy in zip(nx, ny) for n in xy)
+    return dict(rounds=len(nx), total_shots=sum(vector), max_axis_shots=max(vector),
+                count_table_cells=q3_count_cells(vector))
+
+
+def _estimate_q3_wall_seconds(cells, references, *, before=None):
+    by_size = defaultdict(list)
+    for size, seconds, completed in references:
+        if before is None or completed <= before:
+            by_size[size].append(seconds)
+    if not by_size:
+        return dict(basis='NO_COMPATIBLE_TIMINGS', seconds=None, sample_count=0)
+    lower = max((size for size in by_size if size <= cells), default=None)
+    upper = min((size for size in by_size if size >= cells), default=None)
+    sizes = sorted({size for size in (lower, upper) if size is not None})
+    values = [seconds * cells / size for size in sizes for seconds in by_size[size]]
+    basis = 'MEASURED_SIZE' if lower == upper else (
+        'CELL_SCALED_EXTRAPOLATION' if None in (lower, upper) else 'CELL_SCALED_NEIGHBORS')
+    return dict(basis=basis, seconds=statistics.median(values), sample_count=len(values),
+                reference_sizes=sizes, observed_size_range=[min(by_size), max(by_size)],
+                scaled_sample_range_seconds=[min(values), max(values)])
+
+
+def _q3_forecast_profile(eligibility, host):
+    profile = (eligibility.get('execution_profiles') or {}).get(host)
+    evaluator = (eligibility.get('host_decisions') or {}).get(host, {}).get('evaluator')
+    return profile if evaluator != 'RPE_FINITE_SUPPORT_MSE_V1' else None
+
+
+def _q3_forecast_observations(db, history, wanted=None):
+    from .rpe_host_profiles import q3_cpu_measurement_key
+
+    samples = defaultdict(list)
+    db.execute('ATTACH DATABASE ? AS timings', (history.resolve().as_uri() + '?mode=ro',))
+    try:
+        if not db.execute("SELECT 1 FROM timings.sqlite_master WHERE name='q3_performance'").fetchone():
+            return samples
+        rows = db.execute("""SELECT j.request,j.eligibility,j.host_id,j.completed_epoch,h.workload,h.cpu,h.seconds
+            FROM timings.q3_performance h JOIN jobs j ON j.job_id=h.job
+            WHERE j.state='ACCEPTED' AND j.completed_epoch IS NOT NULL AND h.serial=0""")
+        for raw, eligibility, host, completed, measured_key, cpus, seconds in rows:
+            profile = _q3_forecast_profile(json.loads(eligibility or '{}'), host)
+            if profile is None or cpus != (profile.get('task_cpu_count') or profile.get('dp_workers')):
+                continue
+            if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+                continue
+            request = json.loads(raw)
+            family = q3_cpu_measurement_key(request, profile, timing_family=True)
+            if (wanted is not None and (family, cpus) not in wanted
+                    or measured_key != q3_cpu_measurement_key(request, profile, timing_class=True)):
+                continue
+            work = _count_table_workload(request)
+            if work:
+                samples[family, cpus].append((work['count_table_cells'], seconds, completed))
+        return samples
+    finally:
+        db.execute('DETACH DATABASE timings')
+
+
+class Q3PriorityTimings:
+    """Shared, periodically refreshed advisory timing index for one local RUN."""
+
+    def __init__(self, run, history):
+        from threading import Lock
+
+        self.queue = Path(run).resolve() / 'distributed' / 'QUEUE.sqlite3'
+        self.history = Path(history)
+        self.lock = Lock()
+        self.refreshed = float('-inf')
+        self.observations = {}
+        self._estimate = lru_cache(maxsize=4096)(self._estimate_uncached)
+
+    def refresh(self):
+        with self.lock:
+            now = time.monotonic()
+            if now - self.refreshed < 30:
+                return
+            try:
+                with closing(sqlite3.connect(self.queue.as_uri() + '?mode=ro', uri=True, timeout=.1)) as db:
+                    samples = _q3_forecast_observations(db, self.history)
+            except (OSError, sqlite3.Error, ValueError):
+                samples = None
+            if samples is not None:
+                self.observations = samples
+                self._estimate.cache_clear()
+            self.refreshed = now
+
+    def _estimate_uncached(self, family, cpu, cells):
+        references = self.observations.get((family, cpu), ())
+        if not references:
+            return None
+        return _estimate_q3_wall_seconds(cells, references)['seconds']
+
+    def estimate(self, request, profile):
+        from .rpe_host_profiles import q3_cpu_measurement_key
+
+        if profile is None:
+            return None
+        work = _count_table_workload(request)
+        family = q3_cpu_measurement_key(request, profile, timing_family=True)
+        cpu = profile.get('task_cpu_count') or profile.get('dp_workers')
+        if work is None or family is None or type(cpu) is not int or cpu <= 0:
+            return None
+        with self.lock:
+            return self._estimate(family, cpu, work['count_table_cells'])
+
+
+def forecast_q3_queue(run, *, job_ids=()):
+    """Read-only Q3 wall-time estimates before or after assignment.
+
+    Scale nearby accepted timings by count-table cells on the same route,
+    worker profile and CPU width. The estimates are advisory for operations.
+    """
+    from .rpe_host_profiles import q3_cpu_measurement_key
+
+    directory = Path(run).resolve() / 'distributed'
+    queue = directory / 'QUEUE.sqlite3'
+    job_ids = tuple(dict.fromkeys(job_ids))
+    sql = """SELECT job_id,method,request,eligibility,state,host_id,assigned_epoch
+             FROM jobs WHERE method NOT LIKE 'PREPARATION:%'"""
+    sql += (" AND job_id IN (" + ','.join('?' for _ in job_ids) + ')' if job_ids else
+            " AND state IN ('QUEUED','ASSIGNED','STARTING','RUNNING','UNKNOWN')")
+    results = []
+    with closing(sqlite3.connect(queue.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
+        targets = []
+        wanted = set()
+        for job, method, raw, evidence, state, host, assigned in db.execute(sql + ' ORDER BY enqueued_epoch,job_id', job_ids):
+            request = json.loads(raw)
+            work = _count_table_workload(request)
+            if work is None:
+                continue
+            origin = request.get('origin') or {}
+            eligibility = json.loads(evidence or '{}')
+            profiles = {}
+            hosts = (host,) if host else (eligibility.get('execution_profiles') or {})
+            for worker in hosts:
+                profile = _q3_forecast_profile(eligibility, worker)
+                if profile is None:
+                    continue
+                cpus = profile.get('task_cpu_count') or profile.get('dp_workers')
+                family = q3_cpu_measurement_key(request, profile, timing_family=True)
+                if family and type(cpus) is int and cpus > 0:
+                    profiles[worker] = (family, cpus)
+            wanted.update(profiles.values())
+            result = dict(job_id=job, method=method, queue_state=state, M=origin.get('M'),
+                          k=[a['k'] for a in origin.get('aliases', ()) if a.get('kind') == 'GRID'],
+                          workload=work, estimates=[])
+            results.append(result)
+            targets.append((result, profiles, assigned))
+        histories = sorted(directory.glob('Q3_CPU.*.sqlite3')) if wanted else ()
+        for history in histories:
+            observations = _q3_forecast_observations(db, history, wanted)
+            for result, profiles, assigned in targets:
+                for worker, key in profiles.items():
+                    if key not in observations:
+                        continue
+                    estimate = _estimate_q3_wall_seconds(result['workload']['count_table_cells'],
+                                                         observations[key], before=assigned)
+                    if estimate['sample_count']:
+                        result['estimates'].append(dict(host=worker, cpu_slots=key[1],
+                                                        timing_history=history.name, **estimate))
+    return dict(time_scope='Q3_EXECUTION_WALL_SECONDS', jobs=results,
+                missing_job_ids=sorted(set(job_ids) - {r['job_id'] for r in results}))
 
 
 def append(path, event, **fields):

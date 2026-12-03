@@ -157,8 +157,8 @@ def q3_measurement_host(profile):
             (os.environ.get('RPE_Q3_MEASUREMENT_HOST_ID') if host=='local' else None) or host)
 
 
-def q3_cpu_measurement_key(request, profile, *, memory_class=False, timing_class=False):
-    """Bind timing to the same fixed execution route and exact shot workload."""
+def q3_cpu_measurement_key(request, profile, *, memory_class=False, timing_class=False, timing_family=False):
+    """Bind timing to the execution route and the requested shot-workload grouping."""
     route = request.get('route') or {}
     if q3_cpu_class(request, Q3_EXECUTION_ROUTE_KINDS) is None:
         return None
@@ -168,12 +168,13 @@ def q3_cpu_measurement_key(request, profile, *, memory_class=False, timing_class
     shots = (dict(rounds=len(request['N_X']), peak_bits=max((*request['N_X'],*request['N_Y'])).bit_length())
              if memory_class else dict(N_X=request['N_X'], N_Y=request['N_Y']))
     scope = dict(scope=route.get('scope_owner'), binding=route.get('binding'))
-    if timing_class:
+    if timing_class or timing_family:
         nx, ny = request['N_X'], request['N_Y']
         if len(nx) != len(ny) or not nx:
             return None
-        shots = dict(rounds=len(nx), work_bits=sum((x+1)*(y+1) for x,y in zip(nx,ny)).bit_length(),
-                     peak_bits=max((*nx,*ny)).bit_length())
+        shots = (dict(timing_family=1) if timing_family else
+                 dict(rounds=len(nx), work_bits=sum((x+1)*(y+1) for x,y in zip(nx,ny)).bit_length(),
+                      peak_bits=max((*nx,*ny)).bit_length()))
         binding = route.get('binding') or {}
         scope = dict(timing_class=1, scope=route.get('scope_owner'),
                      system=binding.get('system') if isinstance(binding, dict) else None,

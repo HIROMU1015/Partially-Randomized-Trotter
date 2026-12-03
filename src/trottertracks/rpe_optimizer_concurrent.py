@@ -27,7 +27,7 @@ import signal
 import sqlite3
 
 from . import rpe_method_optimizer as O
-from .rpe_q3_timing import stamp, compact_queue_reasons
+from .rpe_q3_timing import stamp, compact_queue_reasons, q3_count_cells, q3_horizon_lane
 # This operational module may be selected ahead of an older frozen profile
 # module. Keep its route vocabulary available in that supported resume path.
 try:
@@ -39,6 +39,11 @@ except ImportError:
     ))
 
 LIVE_READINESS_RETRY_SECONDS = 10
+
+
+def q3_dispatch_lane(proposal, method):
+    horizon = q3_horizon_lane(proposal)
+    return (method, horizon) if horizon is not None else None
 
 
 def readiness_hold_signature(decision):
@@ -84,6 +89,7 @@ def readiness_retry_seconds(decision):
     return LIVE_READINESS_RETRY_SECONDS
 
 _CHECK_PENDING = object()
+_PROBE_HOST_PENDING = object()
 _REUSE_HISTORY_LOCK = threading.Lock()
 _REUSE_HISTORY = {}
 
@@ -943,13 +949,19 @@ class ConcurrentExecutor(O.Executor):
         s = self.state
         return s.active + queued_count(s,'q3') < self._standby_capacity() + self._standby_headroom()
 
+    def _standby_probe_ready(self):
+        if getattr(self, '_awaiting_probe_revision', None) != getattr(self.state, 'probe_revision', 0):
+            return True
+        retry_at = getattr(self, '_standby_probe_retry_at', None)
+        return retry_at is not None and time.monotonic() >= retry_at
+
     def _standby_method_turn(self):
         """Shared speculative window: prioritize the least supplied active method."""
         s = self.state
         competing = [method for method,view in getattr(s,'standby_views',{}).items()
                      if method != self.method and getattr(view,'standby',None)
                      and not view._budget_reserved()
-                     and (getattr(view,'_awaiting_probe_revision',None) != getattr(s,'probe_revision',0))]
+                     and view._standby_probe_ready()]
         # Fairness reserves the last shared positions. An idle selector
         # must not hold an otherwise empty window hostage.
         remaining=self._standby_capacity()+self._standby_headroom()-s.active-queued_count(s,'q3')
@@ -1602,8 +1614,12 @@ class DistributedExecutor(ConcurrentExecutor):
                                              if (key := max_width_signal_key(row['request'])) is not None}
         self.prior_pbs_failed_job_ids = {row['job_id']: row for row in self.prior_pbs_failed_preparation}
         from .rpe_preparation_artifacts import ArtifactCache, predecessor_artifact_roots
-        self.artifact_cache = ArtifactCache(run/'distributed'/'artifacts',
-            prior_roots=predecessor_artifact_roots(kwargs.get('prior_run_dirs', ())))
+        prior_artifacts = list(predecessor_artifact_roots(kwargs.get('prior_run_dirs', ())))
+        if (self.distributed.get('independent_local_search') is True
+                and self.distributed.get('execution_hosts') == ['local']):
+            # These are CAS sources only, independent of scientific history reuse.
+            prior_artifacts.extend(Path(path) for path in self.distributed.get('local_prior_artifact_caches', ()))
+        self.artifact_cache = ArtifactCache(run/'distributed'/'artifacts', prior_roots=prior_artifacts)
         self.preparation_pending_path = run/'distributed'/'PREPARATION_PENDING.json'
         from .rpe_preparation_artifacts import read_preparation_readiness
         self.preparation_pending = read_preparation_readiness(self.preparation_pending_path.parent)
@@ -1632,6 +1648,14 @@ class DistributedExecutor(ConcurrentExecutor):
         self.pbs_manager = None
         self.rpc_server = None
         super().__init__(*args, **kwargs)
+        h2_mk = problem.get('search', {}).get('scaled_shots', {}).get('h2_mk_expansion') is True
+        self.q3_time_priority = (self.distributed.get('q3_time_priority', h2_mk) is True
+                                 and self._independent_local_host('local'))
+        self.q3_priority_timings = None
+        if (self.q3_time_priority
+                and (history := os.environ.get('RPE_NODE_Q3_CPU_DB'))):
+            from .rpe_q3_timing import Q3PriorityTimings
+            self.q3_priority_timings = Q3PriorityTimings(self.run_dir, history)
         try:
             self.state.allocation_auto = requested_capacity == 'auto'
             self.state.allocation_capacity = kwargs['max_concurrent']
@@ -2265,6 +2289,37 @@ class DistributedExecutor(ConcurrentExecutor):
             self.hchain_priority_pending = False
             self.state.cv.notify_all()
 
+    def q3_proposal_estimator(self):
+        """Estimate unreserved candidates without pinning a new CPU width."""
+        if not self.q3_time_priority:
+            return None
+        timing = self.q3_priority_timings
+        if timing is None:
+            return lambda proposal: None
+        timing.refresh()
+        from .rpe_host_profiles import select_host_profile
+        local = self.distributed.get('local_worker') or {}
+
+        def estimate(proposal):
+            route = self.route(proposal['configuration_id'])
+            if not route or route['kind'] != 'hchain_scoped_q3':
+                return None
+            nx, ny = O.split(proposal['vector'])
+            execution = {}
+            if self.prefix_cache_directory is not None:
+                execution.update(prefix_cache_directory=self.prefix_cache_directory,
+                                 prefix_checkpoint_rounds=self.prefix_checkpoint_rounds)
+            if self.large_shot_bounds:
+                execution['large_shot_bounds'] = True
+            # Without a request ID the ordinary selector uses the configured
+            # CPU footprint and does not reserve a learned width in SQLite.
+            request = dict(method=self.method, route=route, optimizer_source=self.optimizer_source,
+                           N_X=nx, N_Y=ny, execution_profile=execution)
+            profile = select_host_profile(local, {'request': request})
+            return timing.estimate(request, profile)
+
+        return estimate
+
     def _ready_queue(self, *, rows=None, readiness=None, tasks=None, include_preparation=True):
         manager = getattr(self, 'pbs_manager', None)
         offline_priority = manager.offline_priority() if hasattr(manager, 'offline_priority') else {}
@@ -2299,7 +2354,7 @@ class DistributedExecutor(ConcurrentExecutor):
                             and (readiness.get(task.job.name,False) if readiness is not None else
                                  self._task_ready(task, None if rows is None else rows[task.job.name], verify=False)))), key=priority)
         if self._independent_local_host('local'):
-            from .rpe_q3_timing import (balance_q3_horizons, q3_grid_level, q3_horizon_lane,
+            from .rpe_q3_timing import (balance_q3_horizons, q3_grid_level,
                                         reorder_measured_q3, short_q3_order)
             from .rpe_scaled_shots import RULE
 
@@ -2310,8 +2365,26 @@ class DistributedExecutor(ConcurrentExecutor):
                          and q3_horizon_lane(task.proposal) is None]
             balanced = [index for index, task in enumerate(queue)
                         if q3_horizon_lane(task.proposal) is not None]
+            estimate = None
+            if balanced and getattr(self, 'q3_time_priority', False):
+                timing = self.q3_priority_timings
+                if timing is None:
+                    estimate = lambda task: None
+                else:
+                    timing.refresh()
+                    forecast_rows = (rows if rows is not None else
+                                     self.store.rows_for(queue[index].job.name for index in balanced))
+                    from .rpe_q3_timing import _q3_forecast_profile
+
+                    def estimate(task):
+                        row = forecast_rows.get(task.job.name)
+                        if row is None:
+                            return None
+                        profile = _q3_forecast_profile(row.get('eligibility') or {}, 'local')
+                        return timing.estimate(row['request'], profile)
+
             for index, task in zip(balanced, balance_q3_horizons(
-                    (queue[index] for index in balanced), lambda task: task.proposal), strict=True):
+                    (queue[index] for index in balanced), lambda task: task.proposal, estimate=estimate), strict=True):
                 queue[index] = task
             ordered = sorted((queue[index] for index in positions),
                              key=lambda task: short_q3_order(task.proposal))
@@ -2646,8 +2719,7 @@ class DistributedExecutor(ConcurrentExecutor):
         return min(maximum, max(self.live_readiness_workers, ceil(missing * min(1., seconds / horizon))))
 
     def _standby_can_fill(self):
-        return (getattr(self, '_awaiting_probe_revision', None) !=
-                getattr(self.state, 'probe_revision', 0) and super()._standby_can_fill())
+        return self._standby_probe_ready() and super()._standby_can_fill()
 
     def _host_readiness_limit(self, host):
         window = self._live_readiness_window()
@@ -2739,11 +2811,13 @@ class DistributedExecutor(ConcurrentExecutor):
         # requests are still in dry-check. Leave pending proposals unreserved.
         waiting = []
         added = 0
+        retry_at = None
         with self.state.cv:
             revision = getattr(self.state, 'probe_revision', 0)
+            standby = getattr(self, 'standby', None)
         while True:
             with self.state.cv:
-                if not self._standby_can_fill():
+                if getattr(self, 'standby', None) is not standby or not self._standby_can_fill():
                     break
                 if self._budget_reserved() or self._user_stop_requested():
                     self.standby.clear()
@@ -2751,16 +2825,20 @@ class DistributedExecutor(ConcurrentExecutor):
                     break
                 proposal = self.standby.popleft()
             task = self._enqueue(proposal, defer_readiness=True)
-            if task is _CHECK_PENDING:
+            if task is _CHECK_PENDING or task is _PROBE_HOST_PENDING:
                 waiting.append(proposal)
+                if task is _PROBE_HOST_PENDING:
+                    retry_at = time.monotonic() + LIVE_READINESS_RETRY_SECONDS
                 if len(waiting) >= self._live_readiness_window():
                     break
             elif task:
                 added += 1
         with self.state.cv:
-            if waiting:
-                self.standby.extendleft(reversed(waiting))
+            if waiting and self.standby is standby:
+                standby.extendleft(reversed(waiting))
                 self._awaiting_probe_revision = revision
+                # Admission can return without publishing a dry-check result.
+                self._standby_probe_retry_at = retry_at
         if added:
             self.log(event='Q3_STANDBY_REFILL', added=added, remaining=len(self.standby))
 
@@ -2965,10 +3043,10 @@ class DistributedExecutor(ConcurrentExecutor):
         return self._independent_local_host(host) and getattr(self, 'hchain_preparation_priority', None) is not None
 
     def _upper_grid_backfill(self, host, queue, rows, owned_proposals=()):
-        """Rank the current front and next stride before other eligible grid work."""
+        """Prefer the front and next stride in each balanced method/horizon before surplus work."""
         if not self._independent_local_host(host):
             return set(), set()
-        from .rpe_q3_timing import q3_grid_coordinate, q3_grid_coordinates, q3_horizon_lane
+        from .rpe_q3_timing import q3_grid_coordinate, q3_grid_coordinates
         from .rpe_scaled_shots import PROGRESSIVE_K_STRIDE
 
         waiting = {}
@@ -2981,33 +3059,67 @@ class DistributedExecutor(ConcurrentExecutor):
             if decision is not None and host not in decision['eligible_host_ids']:
                 continue
             if self._fits_host_walltime(host, row['request']):
-                waiting[task.job.name] = q3_horizon_lane(task.proposal), aliases
+                waiting[task.job.name] = q3_dispatch_lane(task.proposal, row['method']), aliases
         if not waiting:
             return set(), set()
         checking = getattr(self, 'live_readiness_grid_coordinates', {}).copy()
         points = defaultdict(list)
-        for M, aliases in waiting.values():
-            points[M].extend(aliases)
-        for level, divisor, *horizon in checking.values():
-            points[horizon[0] if horizon else None].append((level, divisor))
+        for lane, aliases in waiting.values():
+            points[lane].extend(aliases)
+        for level, divisor, *lane in checking.values():
+            points[lane[0] if lane else None].append((level, divisor))
         for proposal in owned_proposals:
             if (point := q3_grid_coordinate(proposal)) is not None:
-                points[q3_horizon_lane(proposal)].append(point)
+                points[q3_dispatch_lane(proposal, proposal.get('method'))].append(point)
         # Anchor to the lowest outstanding allocation, including owned work
         # and initial checks, so repeated polls do not advance the band.
-        fronts = {M: min(lane, key=lambda point: (point[0], -point[1])) for M, lane in points.items()}
-        upper = {job for job, (M, aliases) in waiting.items()
-                 if all(level != fronts[M][0] for level, _ in aliases)}
+        fronts = {lane: min(values, key=lambda point: (point[0], -point[1])) for lane, values in points.items()}
+        upper = {job for job, (lane, aliases) in waiting.items()
+                 if all(level != fronts[lane][0] for level, _ in aliases)}
         # Rounded aliases can give the same exact allocation at both k+1
         # and k+2. Keep its single job eligible at the next allowed band.
         deferred = set()
         for job in upper:
-            M, aliases = waiting[job]
-            front, divisor = fronts[M]
+            lane, aliases = waiting[job]
+            front, divisor = fronts[lane]
             next_level = front + Fraction(PROGRESSIVE_K_STRIDE, divisor)
             if all(level != next_level for level, _ in aliases):
                 deferred.add(job)
         return upper, deferred
+
+    def _cold_q3_predecessors(self, host, queue, rows, upper, deferred, poll):
+        """Keep a larger unmeasured trial behind proven, smaller queue heads."""
+        cold_classes = set((poll.get('resource_report') or {}).get('cold_q3_trial_classes', ()))
+        if host != 'local' or not getattr(self, 'q3_time_priority', False) or not cold_classes:
+            return {}
+        fingerprints = poll.get('host_fingerprints') or {}
+        rejected = poll.get('readiness_errors') or {}
+        ahead = defaultdict(list)
+        blocked_by = {}
+        for task in sorted(queue, key=lambda task: task.job.name in upper):
+            job = task.job.name
+            row = rows.get(job)
+            horizon = q3_horizon_lane(task.proposal)
+            if (horizon is None or job in deferred or row is None or row['state'] != 'QUEUED'
+                    or row['method'] in self.pbs_held_methods):
+                continue
+            eligibility = row['eligibility'] or {}
+            if (not (eligibility.get('host_fingerprints') or {}).get(host)
+                    or host not in eligibility.get('eligible_host_ids', ())
+                    or job in rejected
+                    or not self._host_supports_stage(host, row['request'])
+                    or not self._fits_host_walltime(host, row['request'])):
+                continue
+            if job in fingerprints and not self.store.eligible(row['request'], eligibility, host, fingerprints,
+                                                               job, request_sha256=row['request_sha256']):
+                continue
+            cells = q3_count_cells(tuple(task.proposal['vector']))
+            earlier = ahead[row['method']]
+            if self._task_resource_class(row, host) in cold_classes:
+                blocked_by[job] = {other for other, M, size in earlier
+                                   if M != horizon and size < cells}
+            earlier.append((job, horizon, cells))
+        return blocked_by
 
     @staticmethod
     def _host_has_executing_q3(host, owned):
@@ -3387,7 +3499,8 @@ class DistributedExecutor(ConcurrentExecutor):
         deferred = set()
         if class_admission and self._independent_local_host(host):
             with self.state.cv:
-                running = [task.proposal for task in tasks_with_status(self.state, 'RUNNING')]
+                running = [dict(task.proposal, method=task.view.method)
+                           for task in tasks_with_status(self.state, 'RUNNING')]
             upper, deferred = self._upper_grid_backfill(host, pending, rows, running)
         for task in pending:
             row = rows.get(task.job.name)
@@ -3846,10 +3959,10 @@ class DistributedExecutor(ConcurrentExecutor):
                     future = self.live_readiness_pool.submit(check)
                     self.live_readiness_inflight[key] = future
                     if self._independent_local_host('local'):
-                        from .rpe_q3_timing import q3_grid_coordinate, q3_horizon_lane
+                        from .rpe_q3_timing import q3_grid_coordinate
                         if (point := q3_grid_coordinate(request)) is not None:
-                            M = q3_horizon_lane(request)
-                            self.live_readiness_grid_coordinates[key] = (*point, M) if M is not None else point
+                            lane = q3_dispatch_lane(request, request['method'])
+                            self.live_readiness_grid_coordinates[key] = (*point, lane) if lane is not None else point
                     if self.controller_parallel:
                         self.live_readiness_planning.add(key)
             if not blocking or future is None or eligible['eligible_host_ids']:
@@ -4911,10 +5024,15 @@ class DistributedExecutor(ConcurrentExecutor):
                 return dict(status='HOST_ELIGIBILITY_HOLD',reason='CANDIDATE_PREPARATION_NOT_COMPLETE',preparation=result,host_eligibility=dict(preparation_task=job_id,result=result),job_id=job_id,calls=0,MSE_lower=None,MSE_upper=None,job=None)
         return None
 
-    def _held_answer(self, proposal):
+    def _held_answer(self, proposal, *, wait_for_probe_host=False):
         job = self.job_dir(proposal)
+        hold = self.eligibility_holds.get(job.name)
+        if ((wait_for_probe_host or getattr(self, 'defer_probe_host_wait', False))
+                and hold and hold['reasons'] == ['Q3_NO_ACCEPTING_PROBE_HOST']):
+            return dict(status='DISPATCH_PENDING', reason='Q3_NO_ACCEPTING_PROBE_HOST',
+                        job_id=job.name, calls=0)
         return dict(status='HOST_ELIGIBILITY_HOLD', reason='NO_MATCHING_ELIGIBLE_HOST',
-                    host_eligibility=self.eligibility_holds.get(job.name), source='HOST_READINESS',
+                    host_eligibility=hold, source='HOST_READINESS',
                     calls=0, MSE_lower=None, MSE_upper=None, job=None)
 
     def _restore_task(self, row, proposal=None, demand=False):
@@ -5171,6 +5289,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 self.eligibility_holds[job.name] = eligibility
                 if readiness_hold_signature(previous_hold) != readiness_hold_signature(eligibility):
                     self.log(event='HOST_ELIGIBILITY_HOLD', job=job.name, eligibility=compact_hold_diagnostic(eligibility))
+                if defer_readiness and not demand and eligibility['reasons'] == ['Q3_NO_ACCEPTING_PROBE_HOST']:
+                    return _PROBE_HOST_PENDING
                 return False
             self.eligibility_holds.pop(job.name, None)
             if row and row['state'] == 'QUEUED':
@@ -6148,13 +6268,16 @@ class DistributedExecutor(ConcurrentExecutor):
             planned, details, expected = {}, {}, {}
             class_quotas = (value.get('resource_report') or {}).get('admitted_task_class_slots')
             class_claimed = Counter()
+            cold_predecessors = self._cold_q3_predecessors(host, queue, rows, upper_grid, deferred_grid, value)
             for task in (() if stale or stopping else eligible):
                 if (remaining <= 0 and (not extra or not spare_delivery)) or self._user_stop_requested(): break
                 if task.status != 'QUEUED': continue
                 upper_probe = task.job.name in upper_grid
-                # Beyond the preferred bands, spend only genuinely free slots.
-                # Do not reserve standby work or create extra grid requests.
-                if upper_probe and not remaining:
+                # Preserve the common version's work-conserving surplus
+                # backfill, but do not let a cold trial jump proven short heads.
+                predecessors = cold_predecessors.get(task.job.name)
+                if ((upper_probe and not remaining)
+                        or (predecessors and not predecessors <= planned.keys())):
                     continue
                 row = self.store.row(task.job.name)
                 if row is None or row['state']!='QUEUED':continue
@@ -6671,7 +6794,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         job_id=job.name, probe_revision=revision, calls=0)
         if task is False:
             if job.name in self.eligibility_holds:
-                return self._held_answer(proposal)
+                return self._held_answer(proposal, wait_for_probe_host=True)
             return dict(status='BUDGET_EXHAUSTED', calls=0)
         result = self.answer(proposal, allow_new=False)
         return result if result is not None else dict(status='TECHNICAL_HOLD', reason='Q3_NOT_AVAILABLE', calls=0)
@@ -6707,10 +6830,10 @@ class DistributedExecutor(ConcurrentExecutor):
             revision = getattr(self.state, 'probe_revision', 0)
             if any(revision != row['probe_revision'] for row in q3):
                 return True
-            technical = {row['job_id'] for row in pending if row['reason'] == 'Q3_TECHNICAL_RECOVERY_PENDING'}
-            if technical:
+            if any(row['reason'] in ('Q3_TECHNICAL_RECOVERY_PENDING', 'Q3_NO_ACCEPTING_PROBE_HOST')
+                   for row in pending):
                 self.state.cv.wait(.25)
-                return True  # recheck budget/STOP and the usual retry queue
+                return True  # recheck host admission, budget and STOP
             queue_wait = any(row['reason'] == 'Q3_QUEUE_WINDOW_FULL' for row in pending)
             if queue_wait or (q3 and self.live_readiness_inflight) or any(
                     task.job.name in jobs and task.status in ('QUEUED', 'RUNNING', 'DONE')

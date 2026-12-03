@@ -118,7 +118,7 @@ def summarize_method(entry, scope, *, merged):
                 cost_stage=scaled.get('cost_stage')), details
 
 
-def project_search_view(run, report, stat, document):
+def project_search_view(run, report, stat, document, *, logical_run_id=None):
     applied = read_report(run / 'APPLIED_SCOPE.json')
     scope = applied.get('applied', {}).get('requested', {}).get('hchain_scope')
     if not scope:
@@ -126,7 +126,9 @@ def project_search_view(run, report, stat, document):
     problem = read_report(run / 'PROBLEM.json')
     model = problem.get('problem') or {}
     binding = model.get('binding') or {}
-    if applied['run_id'] != run.name or model.get('system') != scope.get('system'):
+    if (not isinstance(applied['run_id'], str) or not applied['run_id']
+            or applied['run_id'] not in (run.name, logical_run_id)
+            or model.get('system') != scope.get('system')):
         raise ValueError('Run ID or molecule does not match the saved H-chain scope')
     metadata = fields(binding, {'geometry': '配置', 'basis': '基底', 'rank': 'DFランク',
                                 'df_policy': 'DFランク方針', 'rank_policy': 'DFランク方針'})
@@ -146,24 +148,24 @@ def project_search_view(run, report, stat, document):
                                               merged=document.get('partitioned_search') is not None)
         methods.append(dict(name=name, **method))
         details.append(candidates)
-    return dict(run=run.name, system=scope['system'], metadata=metadata, methods=methods, details=details,
+    return dict(run=applied['run_id'], system=scope['system'], metadata=metadata, methods=methods, details=details,
                 revision=report_revision(stat), result_file=report.name,
                 saved_at=datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat())
 
 
 @lru_cache(maxsize=4)
-def _recover_search_view(report, revision):
+def _recover_search_view(report, revision, logical_run_id=None):
     """Cache the small projection while retrying writes of the same saved result."""
     stat = report.stat()
     if report_revision(stat) != revision:
         raise ValueError('Result changed before rebuilding its display summary')
-    summary = project_search_view(report.parent, report, stat, read_report(report))
+    summary = project_search_view(report.parent, report, stat, read_report(report), logical_run_id=logical_run_id)
     if report_revision(report.stat()) != revision:
         raise ValueError('Result changed while rebuilding its display summary')
     return summary
 
 
-def publish_search_view(report, document=None):
+def publish_search_view(report, document=None, *, logical_run_id=None):
     """Optional view of the saved result. A display failure must not stop the search."""
     from .rpe_local0_search import write
 
@@ -176,12 +178,13 @@ def publish_search_view(report, document=None):
         # The ordinary report writer can leave an unchanged report in place.
         with suppress(FileNotFoundError, ValueError):
             previous = read_report(target)
-            if isinstance(previous, dict) and previous.get('revision') == revision:
+            if (isinstance(previous, dict) and previous.get('revision') == revision
+                    and (logical_run_id is None or previous.get('run') in (report.parent.name, logical_run_id))):
                 return
         if document is None:
-            summary = _recover_search_view(report, revision)
+            summary = _recover_search_view(report, revision, logical_run_id)
         else:
-            summary = project_search_view(report.parent, report, stat, document)
+            summary = project_search_view(report.parent, report, stat, document, logical_run_id=logical_run_id)
         if summary is not None:
             write(target, summary, compact=True)
     except (OSError, TypeError, ValueError, KeyError, AttributeError, ArithmeticError):
