@@ -1001,6 +1001,41 @@ def compact_provider_source(workspace, source, *, metadata_cache=None):
     return reclaimed
 
 
+def _restore_shared_provider_files(workspace, record, missing):
+    """Link retained immutable source bytes instead of rematerializing them."""
+    marker=workspace.parent/'SHARED_PROVIDER_SOURCE.json'
+    provider=workspace.parent/'PROVIDER_SOURCE.json'
+    if marker.is_symlink() or provider.is_symlink() or not marker.is_file() or not provider.is_file():
+        return missing
+    try:
+        saved=json.loads(marker.read_bytes())
+        original=json.loads(provider.read_bytes())
+        template=Path(saved['template'])
+        if (saved['source']!=record['source'] or original['source']!=record['source']
+                or not template.is_absolute() or template.resolve()!=template
+                or not template.is_dir()
+                or json.loads((template.parent/'SOURCE.json').read_bytes())!=
+                    dict(root=original['root'],source=record['source'])):
+            return missing
+    except (OSError,ValueError,TypeError,KeyError):
+        return missing
+    remaining=[]
+    for name in missing:
+        src,dst=template/name,workspace/name
+        try:
+            info=src.lstat()
+            # Legacy layouts may record writable modes; their exact restore
+            # remains unchanged. New shared layouts record read-only modes.
+            if (src.resolve()!=src or not stat.S_ISREG(info.st_mode) or info.st_mode&0o222
+                    or record.get('modes',{}).get(name)!=stat.S_IMODE(info.st_mode)):
+                remaining.append(name);continue
+            dst.parent.mkdir(parents=True,exist_ok=True)
+            os.link(src,dst)
+        except OSError:
+            remaining.append(name)
+    return remaining
+
+
 def restore_provider_source(workspace):
     workspace = Path(workspace).resolve()
     layout = workspace.parent/'RETAINED_PROVIDER_SOURCE.json'
@@ -1017,6 +1052,8 @@ def restore_provider_source(workspace):
     if not set(modes)<=set(names) or any(type(mode) is not int or not 0<=mode<=0o7777 for mode in modes.values()):
         raise ValueError('Invalid retained source mode')
     missing = [name for name in names if not (workspace/name).exists()]
+    if missing:
+        missing = _restore_shared_provider_files(workspace,record,missing)
     if missing:
         subprocess.run(['git', '--literal-pathspecs', 'restore', '--source='+record['source'],
                         '--worktree', '--ignore-skip-worktree-bits', '--pathspec-from-file=-',
@@ -1725,10 +1762,13 @@ def _compact_metadata_packs(policy, spools, pbs_runs):
     return 0, 0
 
 
-def _compact_pack_directory(directory, scratch_root):
+def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=False, diagnostics=None):
     entries = list(directory.iterdir())
     if any(path.resolve() != path or not path.is_file() or path.suffix not in ('.pack', '.idx', '.rev')
            for path in entries):
+        return 0
+    if any(not path.with_suffix('.idx' if path.suffix=='.pack' else '.pack').is_file()
+           for path in entries if path.suffix in ('.pack','.idx')):
         return 0
     reverse_indexes = [path for path in entries if path.suffix == '.rev']
     if any(not path.with_suffix('.pack').is_file() or not path.with_suffix('.idx').is_file()
@@ -1739,7 +1779,8 @@ def _compact_pack_directory(directory, scratch_root):
                         str(path.with_suffix('.pack'))], check=True, capture_output=True, timeout=60)
     if directory.stat().st_dev != scratch_root.stat().st_dev:
         return 0
-    before = sum(path.stat().st_blocks * 512 for path in entries)
+    original_stats = {path.name:path.lstat() for path in entries}
+    before = sum(info.st_blocks * 512 for info in original_stats.values())
     if shutil.disk_usage(scratch_root).free < before:
         return 0
     originals = _packed_objects(directory)
@@ -1763,10 +1804,60 @@ def _compact_pack_directory(directory, scratch_root):
             raise ValueError('Compacted metadata pack has a different object set')
         after = sum(path.stat().st_blocks * 512 for path in stage.iterdir())
         if after >= before:
+            if diagnostics is not None:
+                diagnostics['no_savings']=True
             return 0
-        if not _exchange_pack_directories(stage, directory):
+        try:
+            exchanged = _exchange_pack_directories(stage, directory)
+        except OSError as error:
+            if not allow_publish_replace or error.errno not in (errno.EINVAL,errno.ENOTSUP,errno.EOPNOTSUPP,errno.EXDEV,errno.ENOSYS):
+                raise
+            exchanged = False
+        if exchanged:
+            return before-after
+        if not allow_publish_replace:
             return 0
-        return before - after
+        # Some PBS shared filesystems do not support RENAME_EXCHANGE.
+        # With the ended owner and IMPORT lock held, publish the verified
+        # union before retiring ANY old pack. An interrupted publication
+        # leaves the old objects or the verified new union, never a gap.
+        return _publish_compacted_pack_set(stage,directory,original_stats)
+
+
+def _publish_compacted_pack_set(stage,directory,original_stats):
+    def identity(info):
+        return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_mode)
+    existing={p.name:p.lstat() for p in directory.iterdir()}
+    if (set(existing)!=set(original_stats)
+            or any(identity(existing[name])!=identity(info) for name,info in original_stats.items())):
+        return 0
+    new=sorted(stage.iterdir(),key=lambda p:(p.suffix!='.pack',p.name))
+    new_names={p.name for p in new}
+    for path in new:
+        destination=directory/path.name
+        with path.open('rb') as data:
+            os.fsync(data.fileno())
+        try:
+            os.link(path,destination)
+        except FileExistsError:
+            if destination.is_symlink() or not destination.is_file():
+                raise ValueError('Unexpected replacement Git pack')
+            with path.open('rb') as a,destination.open('rb') as b:
+                if hashlib.file_digest(a,'sha256').digest()!=hashlib.file_digest(b,'sha256').digest():
+                    raise ValueError('Existing replacement Git pack differs')
+    _sync_directory(directory)
+    # Detect a changed old pack or import before deleting anything. A new
+    # valid union may stay behind on a failed attempt, which is safe.
+    now={p.name:p.lstat() for p in directory.iterdir()}
+    if (set(now)!=set(original_stats)|new_names
+            or any(identity(now[name])!=identity(info) for name,info in original_stats.items())):
+        return 0
+    for name in sorted(set(original_stats)-new_names,key=lambda name:(name.endswith('.pack'),name)):
+        (directory/name).unlink()
+    _sync_directory(directory)
+    after=sum(p.stat().st_blocks*512 for p in directory.iterdir())
+    before=sum(info.st_blocks*512 for info in original_stats.values())
+    return max(0,before-after)
 
 
 def _exchange_pack_directories(left, right):
@@ -2175,7 +2266,53 @@ def _reclaim_ended_history_cache(part, methods, excluded):
     return reclaimed
 
 
-def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=(), diagnostics=None):
+def _compact_ended_metadata_cache(part, scratch_root, excluded, stop):
+    """The ended RUN's import caches may contain many overlapping full packs."""
+    if scratch_root is None:
+        return 0
+    root=part.parent/'preparation-metadata'
+    if not root.is_dir() or root.resolve()!=root or _overlaps_exclusion(root,excluded):
+        return 0
+    reclaimed=0
+    for repository in sorted(root.glob('*/objects.git')):
+        if stop is not None and stop.is_set():
+            break
+        directory=repository/'objects/pack'
+        lock=repository.parent/'IMPORT.lock'
+        try:
+            if (directory.resolve()!=directory or _overlaps_exclusion(directory,excluded)
+                    or not stat.S_ISREG(lock.lstat().st_mode)):
+                continue
+            packs=list(directory.glob('*.pack'))
+            if len(packs)<8 or sum(p.stat().st_blocks*512 for p in packs)<256*1024**2:
+                continue
+            with lock.open('r+b') as owner:
+                fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                # An unchanged closed pack inventory needs no repeated
+                # expensive compaction when the union had no savings.
+                def inventory():
+                    return [[p.name,v.st_ino,v.st_size,v.st_mtime_ns] for p in sorted(directory.iterdir())
+                            for v in [p.lstat()]]
+                marker=repository.parent/'PACK_COMPACTION_SCAN.json'
+                if marker.is_symlink() or _overlaps_exclusion(marker,excluded):
+                    continue
+                before=inventory()
+                try:
+                    if json.loads(marker.read_bytes()).get('inventory')==before:
+                        continue
+                except FileNotFoundError:
+                    pass
+                details={}
+                amount=_compact_pack_directory(directory,scratch_root,allow_publish_replace=True,diagnostics=details)
+                reclaimed+=amount
+                if amount or details.get('no_savings'):
+                    atomic_json(marker,dict(inventory=inventory()))
+        except (OSError,ValueError,subprocess.SubprocessError):
+            continue
+    return reclaimed
+
+
+def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=(), diagnostics=None, scratch_root=None):
     """Recover clean checkout copies stranded before the normal PF cleanup."""
     try:
         from .rpe_saved_layout import provider_workspaces
@@ -2185,6 +2322,10 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
 
     monitored = [Path(root).resolve() for root in roots]
     excluded = set(map(Path, excluded_paths))
+    if scratch_root is not None:
+        scratch_root=Path(scratch_root).resolve()
+        if not scratch_root.is_dir() or any(scratch_root.is_relative_to(root) for root in monitored):
+            scratch_root=None
     compacted = reclaimed = 0
     stop = getattr(_storage_thread, 'stop', None)
 
@@ -2250,6 +2391,12 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
                 if diagnostics is not None:
                     diagnostics['reclaimed_ended_history_bytes'] = diagnostics.get('reclaimed_ended_history_bytes',0)+history_bytes
                 if reclaimed >= target:
+                    return compacted,reclaimed
+                metadata_bytes=_compact_ended_metadata_cache(part,scratch_root,excluded,stop)
+                reclaimed+=metadata_bytes
+                if diagnostics is not None:
+                    diagnostics['reclaimed_ended_metadata_bytes']=diagnostics.get('reclaimed_ended_metadata_bytes',0)+metadata_bytes
+                if reclaimed >= target or stop is not None and stop.is_set():
                     return compacted,reclaimed
                 if spec.get('executor',{}).get('distributed',{}).get('preparation',{}).get('compact_held_pf_source') is not True:
                     continue
@@ -2369,9 +2516,11 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                       evicted_prefix_checkpoints=evicted)
         if pbs_runs and estimated > goal and policy.get('reclaim_ended_provider_sources') is True:
             compacted, bytes_freed = _compact_ended_provider_copies(
-                pbs_runs, roots, estimated-goal, excluded_paths=exclusions,diagnostics=result)
+                pbs_runs, roots, estimated-goal, excluded_paths=exclusions,diagnostics=result,
+                scratch_root=Path(policy.get('exclusion_file',policy['sample_path'])).parent)
             result.update(compacted_provider_workspaces=compacted,
-                          reclaimed_provider_bytes=bytes_freed-result.get('reclaimed_ended_history_bytes',0))
+                          reclaimed_provider_bytes=bytes_freed-result.get('reclaimed_ended_history_bytes',0)
+                              -result.get('reclaimed_ended_metadata_bytes',0))
         return result
 
 

@@ -1661,3 +1661,86 @@ def test_received_preparation_import_error_waits_for_exact_original_result(tmp_p
         restore.assert_called_once_with(result,request)
     assert receipt['job_id']==job and receipt['automatic_retry'] is False
     executor.adopt_preparation.assert_called_once_with(job)
+
+
+@pytest.mark.parametrize('fixed_pf', [False,True])
+def test_shared_provider_source_keeps_candidate_git_and_evidence_private(tmp_path,monkeypatch,fixed_pf):
+    from trottertracks import pf_candidate_space
+    from trottertracks import pf_distributed_preparation as PF
+    from trottertracks.rpe_worker_storage import compact_provider_source,restore_provider_source
+    root=tmp_path/'original';root.mkdir()
+    def git(where,*args):
+        return subprocess.check_output(['git','-C',str(where),'-c','user.name=fixture',
+            '-c','user.email=fixture@example.invalid',*args],text=True,stderr=subprocess.PIPE).strip()
+    git(root,'init')
+    (root/'src').mkdir();(root/'src/base.py').write_text('fixed python\n')
+    (root/'scripts').mkdir();(root/'scripts/task.sh').write_text('#!/bin/sh\n')
+    (root/'scripts/task.sh').chmod(0o755)
+    (root/'docs/archive').mkdir(parents=True);(root/'docs/archive/old.json').write_text('{}')
+    (root/'requirements.txt').write_text('fixed root')
+    git(root,'add','.');git(root,'commit','-qm','fixed')
+    source=git(root,'rev-parse','HEAD')
+    if fixed_pf:monkeypatch.setattr(pf_candidate_space,'PORT_SOURCE',source)
+    cache=tmp_path/'cache'
+    owners=[tmp_path/f'candidate-{i}' for i in range(2)]
+    for owner in owners:
+        owner.mkdir();PF.create_provider_workspace(root,owner/'provider_workspace',source,shared_cache=cache)
+        PF.put(owner/'PROVIDER_SOURCE.json',dict(root=str(root),source=source))
+    a,b=[p/'provider_workspace' for p in owners]
+    assert (a/'src/base.py').samefile(b/'src/base.py')
+    assert not (a/'src/base.py').samefile(root/'src/base.py')
+    assert not (a/'src/base.py').stat().st_mode&0o222
+    assert (a/'scripts/task.sh').stat().st_mode&0o111
+    assert git(a,'status','--porcelain')==git(b,'status','--porcelain')==''
+    assert not (a/'.git/index').samefile(b/'.git/index')
+    if fixed_pf:
+        first={p.name:p for p in (a/'.git').glob('sharedindex.*')}
+        second={p.name:p for p in (b/'.git').glob('sharedindex.*')}
+        assert first and any(p.samefile(second[name]) for name,p in first.items() if name in second)
+    evidence=a/'docs/research/generated.json';evidence.parent.mkdir(parents=True)
+    evidence.write_text('unique evidence')
+    git(a,'add','--sparse','--','docs/research/generated.json')
+    git(a,'commit','-qm','candidate output')
+    assert git(b,'rev-parse','HEAD')==source
+    assert git(a,'show','HEAD:docs/research/generated.json')=='unique evidence'
+    assert git(a,'show',source+':docs/archive/old.json')=='{}'
+    if fixed_pf:
+        assert any(p.exists() and p.samefile(second[name]) for name,p in first.items() if name in second)
+    compact_provider_source(a,source)
+    assert not (a/'src/base.py').exists() and evidence.read_text()=='unique evidence'
+    restore_provider_source(a)
+    assert (a/'src/base.py').samefile(b/'src/base.py')
+    assert git(a,'status','--porcelain')==''
+
+
+def test_existing_pf_source_adopts_only_byte_identical_files(tmp_path):
+    from trottertracks import pf_distributed_preparation as PF
+    root=tmp_path/'source';root.mkdir()
+    def git(where,*args):
+        return subprocess.check_output(['git','-C',str(where),'-c','user.name=fixture',
+            '-c','user.email=fixture@example.invalid',*args],text=True,stderr=subprocess.PIPE).strip()
+    git(root,'init');(root/'src').mkdir()
+    for name in ('same.py','changed.py'):(root/'src'/name).write_text('fixed')
+    git(root,'add','.');git(root,'commit','-qm','fixed');source=git(root,'rev-parse','HEAD')
+    owner=tmp_path/'owner';owner.mkdir()
+    workspace=owner/'provider_workspace'
+    PF.create_provider_workspace(root,workspace,source)
+    (workspace/'src/changed.py').write_text('unique')
+    assert PF.adopt_provider_source_cache(root,workspace,source,tmp_path/'cache')>0
+    template=Path(PF.read(owner/'SHARED_PROVIDER_SOURCE.json')['template'])
+    assert (workspace/'src/same.py').samefile(template/'src/same.py')
+    assert (workspace/'src/changed.py').read_text()=='unique'
+    assert not (workspace/'src/changed.py').samefile(template/'src/changed.py')
+    assert (root/'src/changed.py').read_text()=='fixed'
+
+
+def test_pf_source_sharing_only_uses_independent_molecule_cache(tmp_path,monkeypatch):
+    from trottertracks.pf_distributed_preparation import provider_source_cache
+    molecule=tmp_path/'molecules/H4';leaf=molecule/('b'*20)/'independent-search/parts/part/pf_auto/candidates/id/pf_auto/pf_completion'
+    leaf.mkdir(parents=True)
+    runtime=SimpleNamespace(settings={'local_shared_git_inputs':True})
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1')
+    assert provider_source_cache(leaf,runtime)==molecule/'cache/pf-provider-source-v1'
+    assert provider_source_cache(tmp_path/'other',runtime) is None
+    runtime.settings['local_shared_git_inputs']=False
+    assert provider_source_cache(leaf,runtime) is None
