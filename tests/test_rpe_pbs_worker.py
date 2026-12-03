@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -29,6 +30,57 @@ def allocation():
 
 
 class AllocationTests(unittest.TestCase):
+    def test_legacy_session_fallback_does_not_limit_independent_untimed_reservation(self):
+        from trottertracks import rpe_pbs
+        p = profile()
+        p['pbs']['offline_common_controller'] = True
+        old = dict(allocation(), allocation_source='PBS_QSTAT_RESOURCE_LIST',
+                   walltime_source='WORKER_SESSION_REQUEST', physical_walltime_seconds=None,
+                   walltime_seconds=86400, remaining_seconds=12589)
+        saved = old.copy()
+        with patch.object(P.time, 'monotonic', return_value=100):
+            self.assertIsNone(P.allocation_deadline(p, old))
+            horizon = dict(deadline=P.allocation_deadline(p, old), host='pbs-artificial',
+                           rules={}, minimum_task_seconds=21600)
+            request = dict(route=dict(kind='artificial'))
+            self.assertTrue(rpe_pbs.fits_local_pbs_request(request, horizon))
+            for finite in (dict(old, physical_walltime_seconds=86400),
+                           dict(old, walltime_source='PBS_QSTAT_RESOURCE_LIST'),
+                           {k:v for k,v in old.items() if k!='physical_walltime_seconds'}):
+                horizon['deadline'] = P.allocation_deadline(p, finite)
+                self.assertEqual(horizon['deadline'], 12689)
+                self.assertFalse(rpe_pbs.fits_local_pbs_request(request, horizon))
+            self.assertEqual(P.allocation_deadline(profile(), old), 12689)
+            self.assertIsNone(P.allocation_deadline(p, dict(allocation(), walltime_seconds=None)))
+        self.assertEqual(old, saved)
+
+    def test_both_worker_entrypoints_use_effective_deadline_without_editing_receipt(self):
+        from trottertracks import _pipeline_pbs_q3_worker as transport
+        with patch.dict(sys.modules, {'trottertracks._collection_q3_worker': transport}):
+            from trottertracks import _pipeline_pbs_worker as pipeline
+        for module in (P, pipeline):
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                p = profile()
+                p['pbs'].update(offline_common_controller=True, allocation_dir=directory)
+                receipt = dict(allocation(), allocation_source='PBS_QSTAT_RESOURCE_LIST',
+                               walltime_source='WORKER_SESSION_REQUEST', physical_walltime_seconds=None,
+                               walltime_seconds=86400, remaining_seconds=86400)
+                P.atomic(folder/'PROFILE.json', p)
+                P.atomic(folder/'ALLOCATION.json', receipt)
+                before = (folder/'ALLOCATION.json').read_bytes()
+                resources = dict(actual=receipt, library_threads=1)
+                with (patch.object(module, 'fixed_worker', return_value={}),
+                      patch.object(module, 'allocation_profile', return_value=(p, resources)) as bind,
+                      patch.object(module, 'check_runtime_profile', return_value={'status':'PASS'}),
+                      patch.object(module, 'AllocationWorker') as worker,
+                      patch.object(module.signal, 'signal'), patch.dict(os.environ, {})):
+                    self.assertEqual(module.run(folder/'PROFILE.json'), 0)
+                self.assertEqual(bind.call_args.args[1], receipt)
+                self.assertIsNone(worker.call_args.kwargs['deadline'])
+                worker.return_value.run_allocation.assert_called_once_with()
+                self.assertEqual((folder/'ALLOCATION.json').read_bytes(), before)
+
     def test_actual_pbs_bound_wins_over_machine_cpu_and_nodefile(self):
         p = profile()
         p['route_profiles'] = [dict(profile=dict(dp_workers=3))]

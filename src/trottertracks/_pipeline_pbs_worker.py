@@ -1048,11 +1048,8 @@ def run(profile_path, *, allocation_dir=None, poll_seconds=1.):
     directory = Path(profile['pbs']['allocation_dir']).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     allocation = read(directory / 'ALLOCATION.json')
-    walltime = allocation['walltime_seconds']
-    deadline = None
-    if walltime is not None:
-        remaining = min(float(allocation.get('remaining_seconds', walltime)), float(walltime))
-        deadline = time.monotonic() + remaining
+    from .rpe_pbs_worker import allocation_deadline
+    deadline = allocation_deadline(profile, allocation)
     resolved, resources = allocation_profile(profile, allocation)
     for variable in THREAD_VARIABLES:
         os.environ[variable] = str(resources['library_threads'])
