@@ -14,7 +14,12 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import tempfile
+import time
+
+if '__file__' in globals():
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 
 from rpe_pbs_file_assignment import (read, encode, exact_file, on_compute_node,
     plan_hosts, request_release_drain, ended_inventory, drain_and_inventory,
@@ -256,9 +261,16 @@ def reconcile_interruptions(plan_path, sessions, update, inventory):
 
 def run(plan_path,sessions,update,*,wait_seconds=600):
     request_release_drain(plan_path,sessions,update)
-    # The current child receives its internal STOP asynchronously. Only
-    # already stopped parts are eligible; callers can repeat the exact request.
-    requested=request_interruptions(plan_path,sessions,update)
+    # The current child receives the internal STOP asynchronously. Give
+    # that normal path a brief opportunity to write it, never interrupt
+    # a package which has not acknowledged handoff.
+    deadline=time.monotonic()+min(15,wait_seconds)
+    requested=[]
+    while True:
+        requested=request_interruptions(plan_path,sessions,update)
+        if requested or time.monotonic()>=deadline:
+            break
+        time.sleep(min(2,max(0,deadline-time.monotonic())))
     inventory=drain_and_inventory(plan_path,sessions,update,wait_seconds=wait_seconds)
     restored=[]
     if inventory['status']=='HOLD':
@@ -274,11 +286,25 @@ def main():
     parser.add_argument('--session',action='append',required=True)
     parser.add_argument('--release-file',type=Path,required=True)
     parser.add_argument('--wait-seconds',type=float,default=600)
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument('--request-only',action='store_true',help='Interrupt Q3 during an already requested version drain')
+    mode.add_argument('--reconcile-only',action='store_true',help='Reconcile only after all old sessions ended')
     args=parser.parse_args()
     sessions=dict(s.split('=',1) for s in args.session)
     if len(sessions)!=len(args.session):
         parser.error('Repeated session host')
-    print(json.dumps(run(args.plan,sessions,read(args.release_file),wait_seconds=args.wait_seconds)))
+    update=read(args.release_file)
+    if args.request_only:
+        result=dict(requested=request_interruptions(args.plan,sessions,update))
+    elif args.reconcile_only:
+        inventory=ended_inventory(args.plan,sessions)
+        restored=reconcile_interruptions(args.plan,sessions,update,inventory) if inventory['status']=='HOLD' else []
+        if restored:
+            inventory=ended_inventory(args.plan,sessions)
+        result=dict(inventory=inventory,restored=restored)
+    else:
+        result=run(args.plan,sessions,update,wait_seconds=args.wait_seconds)
+    print(json.dumps(result))
 
 
 if __name__=='__main__':
