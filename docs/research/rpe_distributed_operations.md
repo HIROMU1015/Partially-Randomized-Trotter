@@ -1572,3 +1572,4 @@ H4の固定PF準備を独立PBSで行う場合、`local_shared_git_inputs` が�
 ### 同一RUN版切替時のH-chainコンパイル再試行
 
 版切替の明示的な `compile_drain_grace_seconds` を指定した場合に限り、HCHAIN_SCOPEDのcompile葉も既存の試行監督者による中断の対象にする（signal・audit・他のproviderは対象外）。Q3の猶予とは独立する。旧固定版からの既に開始された版切替では、元の更新指定を変更せず、対象計算ノード内の `rpe_pbs_release_interruption.py --request-only --include-compile` を使用できる。同じ版切替の印、元REQUEST、所有session、監督者、未回収出力の不存在、準備予算を照合し、旧sessionの通常終了後に既存の準備終了証拠検証を通過した同一要求のみを元のQUEUEDへ戻す。元試行は履歴に保持し `PREPARATION_RELEASE_REQUEUED` で開始済み試行を課金する。有限準備予算が不足する場合、起動済み成果、科学STOP、所有不明がある場合は中断・再試行を行わない。複数PBSノードでは各ノード内の監督者が自分の試行だけを止める。新規科学条件、別RUN、物理予約解放は伴わない。
+ 旧controllerが通常SIGINT後も30秒以上残り、開始・未回収・未確定試行がなく、親の追跡中のcontrollerに生存する子がresource trackerだけ（または子なし）と再確認できる場合に限り、そのPopenへ通常SIGTERMを送る。親の通常export・所有解放・keeperの終了票を引き続き待ち、科学supervisorには送信しない。

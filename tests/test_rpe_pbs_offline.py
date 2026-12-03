@@ -1976,3 +1976,27 @@ def test_fast_release_defers_repeated_export_but_keeps_final_export(tmp_path,mon
     assert not s.advance(disconnected=False,runnable=False,batch=1,stop=True,release_update=update)
     assert calls==[('export',part),('coverage',part)]
     assert s.process is None and s.part is None
+
+def test_fast_release_idle_controller_tracker_only_term_after_grace():
+    import signal
+    s=object.__new__(OfflineSearch)
+    values=[]
+    class Child:
+        def poll(self):return None
+        def send_signal(self,number):values.append(number)
+    s.process=Child()
+    s._settled_release_child=lambda:True
+    s._release_child_only_tracker=lambda:False
+    s._interrupt_idle_release_child(0,idle_grace=15)
+    s._interrupt_idle_release_child(15,idle_grace=15)
+    assert values==[signal.SIGINT]
+    s._interrupt_idle_release_child(45,idle_grace=15)
+    assert values==[signal.SIGINT]  # A poller or other child still exists.
+    s._release_child_only_tracker=lambda:True
+    s._settled_release_child=lambda:False
+    s._interrupt_idle_release_child(50,idle_grace=15)
+    assert values==[signal.SIGINT]  # Never stop unresolved ownership.
+    s._settled_release_child=lambda:True
+    s._interrupt_idle_release_child(55,idle_grace=15)
+    s._interrupt_idle_release_child(80,idle_grace=15)
+    assert values==[signal.SIGINT,signal.SIGTERM]

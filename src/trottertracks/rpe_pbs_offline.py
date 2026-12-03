@@ -1386,6 +1386,31 @@ class OfflineSearch:
             pass  # Exact evidence is required; a transient failure is retried.
         return True
 
+    def _release_child_only_tracker(self):
+        """Inspect only the tracked controller's own remaining children."""
+        try:
+            root=Path('/proc')/str(self.process.pid)
+            if root.stat().st_uid!=os.getuid():
+                return False
+            def children(process):
+                result=set()
+                for thread in (process/'task').iterdir():
+                    result.update((thread/'children').read_text().split())
+                return result
+            for name in children(root):
+                child=Path('/proc')/name
+                fields=(child/'stat').read_text().rsplit(')',1)[1].split()
+                if fields[0]=='Z':
+                    continue
+                if (child.stat().st_uid!=os.getuid()
+                        or int(fields[1])!=self.process.pid
+                        or b'multiprocessing.resource_tracker import main' not in (child/'cmdline').read_bytes()
+                        or children(child)):
+                    return False
+            return True
+        except (OSError,ValueError,TypeError,AttributeError,IndexError):
+            return False
+
     def _interrupt_idle_release_child(self, now, *, idle_grace=60):
         """Use the parent's original Popen, never a guessed PID or group.
 
@@ -1394,11 +1419,24 @@ class OfflineSearch:
         KeyboardInterrupt cleanup. The keeper still must reap every child
         and persist SESSION_END before any successor is attachable.
         """
-        if getattr(self,'release_idle_signalled',False) or now < getattr(self,'release_idle_check',0):
+        if getattr(self,'release_idle_terminated',False) or now < getattr(self,'release_idle_check',0):
             return
         self.release_idle_check=now+5
         if not self._settled_release_child():
             self.release_idle_since=None
+            return
+        if getattr(self,'release_idle_signalled',False):
+            # On old controller paths SIGINT may remove its poller/pool but
+            # leave a quiescent controller waiting on the resource tracker.
+            # Use only the parent's tracked Popen, never a guessed PID.
+            signalled_at=getattr(self,'release_idle_signal_at',now)
+            if now-signalled_at>=30 and self._release_child_only_tracker():
+                try:
+                    if self.process.poll() is None and self._settled_release_child() and self._release_child_only_tracker():
+                        self.process.send_signal(signal.SIGTERM)
+                        self.release_idle_terminated=True
+                except ProcessLookupError:
+                    pass
             return
         since=getattr(self,'release_idle_since',None)
         if since is None:
@@ -1409,6 +1447,7 @@ class OfflineSearch:
                 if self.process.poll() is None:
                     self.process.send_signal(signal.SIGINT)
                     self.release_idle_signalled=True
+                    self.release_idle_signal_at=now
             except ProcessLookupError:
                 pass
 
@@ -1964,6 +2003,8 @@ class OfflineSearch:
         self.release_idle_since=None
         self.release_idle_check=0
         self.release_idle_signalled=False
+        self.release_idle_terminated=False
+        self.release_idle_signal_at=None
         self.release_q3_since=None
         self.release_q3_check=0
         if self.independent:
