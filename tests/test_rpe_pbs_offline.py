@@ -1847,8 +1847,12 @@ def test_explicit_drain_stops_maintenance_before_scientific_worker_exits(monkeyp
 
 
 @pytest.mark.parametrize('shell_status', [False,True])
-def test_release_drain_interrupts_only_owned_quiescent_controller(tmp_path,shell_status):
+def test_release_drain_interrupts_only_owned_quiescent_controller(tmp_path,shell_status,monkeypatch):
     import signal
+    from trottertracks import rpe_q3_recovery
+    # Packaged offline code must work with the old pinned recovery API.
+    # Its one-argument function cannot recognize shell-encoded exits.
+    monkeypatch.setattr(rpe_q3_recovery, 'interrupted_signal', lambda receipt: None)
     from trottertracks.rpe_q3_store import JobStore
     from trottertracks.rpe_pbs_offline import OfflineSearch, atomic
     search=object.__new__(OfflineSearch)

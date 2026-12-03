@@ -1235,3 +1235,78 @@ def test_q3_measured_average_cpu_replaces_high_water_for_same_class_only():
     sample.pop('average_cpu_cores')
     _,legacy=R.decide_slots(p,{},r,[sample],f,now=1)
     assert legacy['capacity']==9
+
+
+def test_inferred_preparation_failure_falls_back_without_losing_another_trial():
+    stem='preparation:audit:HCHAIN_SCOPED:fixed:1:::HCHAIN_PRICE_LOAD_V1:shape:False:'
+    old=stem+'12:12:2:12'
+    a=stem+'11:11:2:11'
+    b=stem+'10:10:2:10'
+    q='q3:count_dp:FULL_PF:view:adapter:2:20:6'
+    measured={old:dict(peak_rss_bytes=1_000_000,dp_workers=1),
+              q:dict(peak_rss_bytes=1_000_000,dp_workers=3)}
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,
+              mixed_cold_preparation_trials=True)
+    f=feedback(0,1,ready_task_class_order=[a,b]+[q]*20,mixed_task_class_quotas=True,
+               declared_task_class_resources={k:dict(cpu=1,memory_bytes=1_500_000,explicit_memory_bytes=0)
+                                              for k in (a,b)})
+    r=resources(cpu=24,memory=100_000_000,free=100_000_000)
+    state,offer=R.decide_slots(p,dict(task_resource_peaks=measured),r,[],f,now=1)
+    assert offer['admitted_task_class_slots'][a]==offer['admitted_task_class_slots'][b]==1
+    jobs=[dict(state='RUNNING',resource_class=k,attempt_id=k,dp_workers=1,peak_rss_bytes=1_000_000)
+          for k in (a,b)]
+    state,offer=R.decide_slots(p,state,r,jobs,f,now=2)
+    assert state['cold_preparation_trials_active']==sorted([a,b])
+    jobs[0].update(state='EXITED',peak_rss_bytes=50_000_000)
+    state,offer=R.decide_slots(p,state,r,jobs,f,now=3)
+    assert state['cold_preparation_trial_fallback']==[a]
+    assert state['cold_preparation_trials_active']==[b]
+    assert a not in offer.get('coarse_preparation_trial_classes',())
+    assert a not in offer.get('admitted_task_class_slots',{})
+    # The other completed class becomes measured, and the failed class
+    # gets its own isolated measurement instead of borrowing the old peak.
+    jobs[1].update(state='TRANSFERRED',terminal_success=True)
+    state,offer=R.decide_slots(p,state,r,jobs,f,now=34)
+    assert offer['isolated_resource_class']==a and offer['slots']==1
+    jobs[0].update(state='TRANSFERRED',terminal_success=True)
+    state,offer=R.decide_slots(p,state,r,jobs,f,now=35)
+    assert a not in state['cold_preparation_trial_fallback']
+    assert state['task_resource_peaks'][a]['peak_rss_bytes']==50_000_000
+
+
+def test_due_unbounded_head_stops_replacing_mixed_trials():
+    a='q3:count_dp:FULL_PF:view:adapter:2:20:6'
+    b=a.replace('FULL_PF','TRUNCATED_PF')
+    aa,bb=a[:-1]+'7',b[:-1]+'7'
+    unbounded='preparation:audit:HCHAIN_SCOPED:fixed:1:::HCHAIN_PRICE_LOAD_V1:unknown:False:30:30:2:30'
+    measured={kind:dict(peak_rss_bytes=1_000_000,dp_workers=3) for kind in (a,b)}
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,
+              mixed_cold_preparation_trials=True,adjacent_q3_trial_memory=True)
+    f=feedback(0,1,ready_task_class_order=[unbounded,aa]+[a]*20,
+               q3_trial_runtime_cpus={aa:3},mixed_task_class_quotas=True)
+    r=resources(cpu=24,memory=100_000_000,free=100_000_000)
+    state,offer=R.decide_slots(p,dict(task_resource_peaks=measured),r,[],f,now=1)
+    assert offer['admitted_task_class_slots'][aa]==1
+    jobs=[dict(state='RUNNING',resource_class=aa,attempt_id='a',dp_workers=3,
+               peak_rss_bytes=1_000_000,current_rss_bytes=1_000_000)]
+    f.update(ready_task_class_order=[unbounded,bb]+[a]*20,q3_trial_runtime_cpus={bb:3})
+    state,offer=R.decide_slots(p,state,r,jobs,f,now=40)
+    assert bb not in offer.get('admitted_task_class_slots',{})
+    assert offer['admitted_task_class_slots'][a]>0
+    jobs[0].update(state='TRANSFERRED',terminal_success=True)
+    state,offer=R.decide_slots(p,state,r,jobs,f,now=41)
+    assert offer['isolated_resource_class']==unbounded and offer['slots']==1
+
+def test_observation_derived_controller_declaration_is_a_single_trial_not_an_explicit_bound():
+    kind='preparation:audit:HCHAIN_SCOPED:fixed:1:::HCHAIN_PRICE_LOAD_V1:shape:False:10:10:2:10'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True)
+    f=feedback(0,1,ready_task_class_order=[kind]*10,mixed_task_class_quotas=True,
+               declared_task_class_resources={kind:dict(cpu=1,memory_bytes=1_000_000,explicit_memory_bytes=0)})
+    r=resources(cpu=8,memory=100_000_000,free=100_000_000)
+    _,offer=R.decide_slots(p,{},r,[],f,now=1)
+    assert offer['admitted_task_class_slots']=={kind:1}
+    # An actual task-bound reservation, not an observation borrowed from
+    # another class, retains the normal multiple-slot behavior.
+    f['declared_task_class_resources'][kind]['explicit_memory_bytes']=1_000_000
+    _,offer=R.decide_slots(p,{},r,[],f,now=1)
+    assert offer['admitted_task_class_slots']=={kind:8}

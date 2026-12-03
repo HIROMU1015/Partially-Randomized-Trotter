@@ -1408,13 +1408,27 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             memory=job.get('declared_memory_bytes'); cpus=job.get('dp_workers');kind=job.get('resource_class')
             if kind and type(memory) is int and memory>0 and type(cpus) is int and cpus>0:
                 old=declarations.get(kind,{})
-                declarations[kind]=dict(memory_bytes=max(memory,old.get('memory_bytes',0)),cpu=max(cpus,old.get('cpu',0)))
+                declarations[kind]=dict(old,memory_bytes=max(memory,old.get('memory_bytes',0)),
+                                        cpu=max(cpus,old.get('cpu',0)))
+                if 'explicit_memory_bytes' in old:
+                    declarations[kind]['explicit_memory_bytes']=max(memory, old['explicit_memory_bytes'])
         _finite_support_cpu_reservations(profile, peaks)
         measured_peaks=peaks
         peaks=deepcopy(measured_peaks)
         if pack_classes:
+            # Both adjacent-shape and no-smaller-layout reservations are
+            # provisional until the exact class has completed successfully.
+            preparation_fallback = {kind for kind in state.get('cold_preparation_trial_fallback', ())
+                                    if not measured_peaks.get(kind, {}).get('peak_rss_bytes')}
+            previous_preparation_trials = set(state.pop('cold_preparation_trials_active', ()))
+            if legacy := state.pop('cold_preparation_trial_active', None):
+                previous_preparation_trials.add(legacy)
+            unmeasured_preparation = {kind for kind in previous_preparation_trials
+                                      if not measured_peaks.get(kind, {}).get('peak_rss_bytes')}
+            preparation_fallback.update(unmeasured_preparation - occupied_classes)
+            state['cold_preparation_trial_fallback'] = sorted(preparation_fallback)
             waiting_all = active | set(feedback.get('ready_task_class_order',())) | occupied_classes
-            coarse = _coarse_hchain_reservations(measured_peaks, waiting_all)
+            coarse = _coarse_hchain_reservations(measured_peaks, waiting_all - preparation_fallback)
             peaks.update(coarse)
             coarse_preparation.update(coarse)
             inferred=comparable_q3_class_reservations(measured_peaks,
@@ -1432,6 +1446,12 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
         for kind,declared in declarations.items():
             memory=declared.get('memory_bytes'); cpus=declared.get('cpu')
             if type(memory) is not int or memory<=0 or type(cpus) is not int or cpus<=0:continue
+            if (pack_classes and kind.startswith('preparation:')
+                    and not measured_peaks.get(kind, {}).get('peak_rss_bytes')
+                    and declared.get('explicit_memory_bytes', memory) < memory):
+                if kind in preparation_fallback:
+                    continue  # inferred controller estimate is not a fresh bound
+                coarse_preparation.add(kind)
             sample=peaks.setdefault(kind,{})
             if memory>sample.get('peak_rss_bytes',0):
                 sample['peak_rss_bytes']=memory
@@ -1487,25 +1507,21 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
         if pack_classes and policy.get('mixed_cold_preparation_trials') is True:
             # The existing per-task estimate provides the floor, even when
             # a preceding signal/compile stage had a smaller observed RSS.
-            fallback = {kind for kind in state.get('cold_preparation_trial_fallback', ())
-                        if not measured_peaks.get(kind, {}).get('peak_rss_bytes')}
-            previous_cold = state.pop('cold_preparation_trial_active', None)
-            if (previous_cold and previous_cold not in occupied_classes
-                    and not measured_peaks.get(previous_cold, {}).get('peak_rss_bytes')):
-                # An actual trial ended without a successful resource sample.
-                # The next eligible attempt measures alone instead of repeating
-                # the same speculative co-run. No scientific retry is created.
-                fallback.add(previous_cold)
-            state['cold_preparation_trial_fallback'] = sorted(fallback)
             provisional = _cold_hchain_preparation_trial(measured_peaks, peaks,
-                [kind for kind in feedback.get('ready_task_class_order', ()) if kind not in fallback], occupied_classes,
+                [kind for kind in feedback.get('ready_task_class_order', ()) if kind not in preparation_fallback], occupied_classes,
                 resources, policy.get('preparation_trial_memory_bytes', 0),
                 compile_shape_trials=policy.get('mixed_hchain_compile_shape_trials') is True)
-            provisional = {kind: sample for kind, sample in provisional.items() if kind not in fallback}
+            provisional = {kind: sample for kind, sample in provisional.items() if kind not in preparation_fallback}
             peaks.update(provisional)
             preparation_trials.update(provisional)
-            if active_trial := preparation_trials & occupied_classes:
-                state['cold_preparation_trial_active'] = next(iter(active_trial))
+        if pack_classes:
+            # Retain all running provisional preparation classes, even if a
+            # later poll no longer has enough headroom to offer another.
+            active_preparation = sorted((unmeasured_preparation | preparation_trials | coarse_preparation)
+                                        & occupied_classes)
+            state['cold_preparation_trials_active'] = active_preparation
+            if active_preparation:
+                state['cold_preparation_trial_active'] = active_preparation[0]
         # Running observations increase an established/provisional
         # reservation, but cannot by themselves establish a measured class.
         for kind, sample in running_lower.items():
@@ -1574,17 +1590,19 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             drain_due=bool(cold_head and cold_wait and now-cold_wait['since']>=drain_after)
             # A failed trial still measures alone. During its existing fairness
             # interval use the idle node for known work, then drain for the Q3.
+            mixed_trials = q3_trials | preparation_trials | coarse_preparation
+            active_mixed_trials = mixed_trials & occupied_classes
             measured_first = (feedback.get('mixed_task_class_quotas') is True
                               and ((cold_head in state.get('cold_q3_trial_fallback', ())
                                     and any(measured_peaks.get(k, {}).get('peak_rss_bytes') for k in set(waiting)))
-                                   or bool((q3_trials | preparation_trials) & set(waiting))))
+                                   or bool(mixed_trials & set(waiting))))
             if (previous_trial is not None and previous_trial in occupied_classes
                     and not measured_peaks.get(previous_trial, {}).get('peak_rss_bytes')
                     and previous_trial not in q3_trials):
                 isolated = previous_trial
             elif cold_running:
                 isolated = min(cold_running)
-            elif cold_head and not ((preparation_trials | q3_trials) & occupied_classes) and (not pack_classes or drain_due or (not occupied and not measured_first)):
+            elif cold_head and not active_mixed_trials and (not pack_classes or drain_due or (not occupied and not measured_first)):
                 # Give the highest-priority cold request a turn after current
                 # work drains. Do not use a measured offer to start it.
                 isolated = cold_head
@@ -1593,7 +1611,14 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 state['isolated_resource_class'] = isolated
             else:
                 state.pop('isolated_resource_class', None)
-                offered_classes = sorted({k for k in waiting if peaks.get(k, {}).get('peak_rss_bytes')})
+                # Once the unbounded lead's grace expires, finish existing
+                # mixed trials without starting replacements. Otherwise a
+                # stream of overlapping provisional classes can postpone its
+                # isolated measurement indefinitely. Known work can continue
+                # until those current trials finish.
+                deferred_trials = (mixed_trials - occupied_classes) if drain_due and active_mixed_trials else set()
+                offered_classes = sorted({k for k in waiting if k not in deferred_trials
+                                          and peaks.get(k, {}).get('peak_rss_bytes')})
                 measured_demand = sum(k in offered_classes for k in waiting)
             active = sorted(set(offered_classes).union(k for k in occupied_classes if k is not None))
         selected = [peaks.get(kind, {}) for kind in active]

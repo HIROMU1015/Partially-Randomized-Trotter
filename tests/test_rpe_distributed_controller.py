@@ -376,6 +376,17 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(got['ready_task_class_order'],['preparation:p','q3:q','q3:r'])
         self.assertNotIn('q3_headroom_class',got)  # H4 need not reserve a mixed-stage head
 
+        # Keep a controller observation distinct from a real task-bound
+        # declaration, so the worker cannot bypass single-trial fallback.
+        rows['p']['request']['preparation']={'provider':'HCHAIN_SCOPED','stage':'compile'}
+        rows['p']['eligibility']['execution_profiles']={'local':dict(task_cpu_count=1,task_memory_bytes=123)}
+        with patch('trottertracks.rpe_q3_resources.comparable_preparation_memory',return_value=456):
+            got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
+        self.assertEqual(got['declared_task_class_resources']['preparation:p'],
+                         dict(cpu=1,memory_bytes=456,explicit_memory_bytes=123))
+        rows['p']['request'].pop('preparation')
+        rows['p']['eligibility'].pop('execution_profiles')
+
         # A preparation fits the physical limit alone, but not beside
         # the still-owned forecast. Do not advertise its class as runnable.
         storage=dict(accepting_new_jobs=True,used_bytes=90,limit_bytes=100)
