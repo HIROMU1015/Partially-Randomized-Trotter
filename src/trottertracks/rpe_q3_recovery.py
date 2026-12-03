@@ -67,11 +67,18 @@ def potential_scientific_evidence(directory, *, allow_attempt_stop=False):
     return bool(errors)
 
 
-def interrupted_signal(receipt):
+def interrupted_signal(receipt, *, confirmed_operator_stop=False):
     # A drained process killed by a signal did not achieve a scientific
     # verdict. Do not mislabel an abrupt SIGKILL as demonstrated OOM.
-    if receipt and receipt.get('returncode') is None and receipt.get('signal') in (2,9,15):
+    if (receipt and receipt.get('returncode') is None
+            and type(receipt.get('signal')) is int and receipt['signal'] in (2,9,15)):
         return 'WORKER_ABNORMAL_SIGNAL_'+str(receipt['signal'])
+    # A shell/adapter may translate a signal to 128+signal. Only accept
+    # this encoding with independently matched supervisor interruption
+    # and ended-owner evidence; a bare exit code is not a retry reason.
+    if (confirmed_operator_stop and receipt and receipt.get('signal') is None
+            and type(receipt.get('returncode')) is int and receipt['returncode'] in (130,137,143)):
+        return 'WORKER_ABNORMAL_SIGNAL_'+str(receipt['returncode']-128)
     return None
 
 
@@ -292,6 +299,13 @@ def retry_proof(row, directory, *, historical=False, versions=None, repaired_val
 def legacy_retryable(hold):
     # Called only after the ordinary prior-scope/request/parent checks.
     return not hold.get('replay_exact') and retryable_reason(hold.get('reason'),historical=True)
+
+
+def recovery_candidate_ids(holds):
+    """Only already validated recoverable allocations, not bare historical IDs."""
+    from .rpe_scaled_shots import indexed_holds
+    return {(hold['method'], cid) for (cid, _), hold in indexed_holds(holds).items()
+            if hold.get('technical_recovery') and not hold.get('replay_exact')}
 
 
 def prior_job_directory(hold):
@@ -600,7 +614,7 @@ def coverage_holds(directory, db):
 PREPARATION_OPERATOR_STOP = 'OPERATOR_PBS_ATTEMPT_STOP'
 
 
-def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stopped_preparation=()):
+def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stopped_preparation=(), held_attempt=None):
     """Classify strictly proved, uncollected H-chain preparation exits.
 
     The old record stays UNKNOWN and its evidence stays intact. Only a
@@ -609,6 +623,7 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
     from .rpe_dry_check_recovery import dry_check_rejection, supervisor_prelaunch_rejection
     from .rpe_q3_store import digest
     import fcntl
+    from contextlib import nullcontext
     part = Path(part)
     root = part.parents[2]
     if (read(part/'STOP_REQUESTED.json') or {}).get('reason') != 'PBS_BLOCK_HANDOFF':
@@ -620,6 +635,8 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
             "SELECT job_id,method,attempt_id,request_sha256,request,detail,completion_sha256 "
             "FROM jobs WHERE state='UNKNOWN' AND method LIKE 'PREPARATION:%'"):
         try:
+            if held_attempt is not None and part/'worker'/str(jid)/str(attempt) != held_attempt:
+                continue
             if not all(isinstance(x,str) and Path(x).name==x and x not in ('','.','..')
                        for x in (jid,attempt,method)) or completion:
                 continue
@@ -677,7 +694,7 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                 reason = PREPARATION_HORIZON_HOLD
             else:
                 proof = detail.get('pbs_attempt_exit') or {}
-                reason = interrupted_signal(receipt)
+                reason = interrupted_signal(receipt, confirmed_operator_stop=proof.get('operator_stop') is True)
                 if (not reason or receipt.get('automatic_retry') is not False
                         or any(proof.get(k) != owner[k] for k in (*IDENTITY,'allocation_dir','token','pbs_job_id',
                                                                  'clock_id','supervisor_pid'))
@@ -715,8 +732,11 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                     or Path(n).is_absolute() or '..' in Path(n).parts or not n
                     or (worker/n).exists() for n in outputs)):
                 continue
-            with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
-                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            # The same-RUN release reconciler already owns this exact
+            # attempt lock throughout its proof and queue transaction.
+            with (nullcontext() if held_attempt==worker else (worker/'WORKER_PROCESS.lock').open('rb')) as lock:
+                if lock is not None:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 yield dict(job_id=jid,method=method,state='UNKNOWN',attempt_id=attempt,
                     request_sha256=sha,reason=reason,session_ended=True,
                     resource_released=True,session=session['session'],pbs_job=owner['pbs_job_id'])

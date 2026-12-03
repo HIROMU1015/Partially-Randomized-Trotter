@@ -781,6 +781,7 @@ def test_resume_and_restore_storage_limit_with_explicit_cleanup_thresholds(tmp_p
 
     profile['storage_limit'].update(reclaim_start_bytes=40*rpe_pbs.GIB, reclaim_target_bytes=35*rpe_pbs.GIB,
                                     reclaim_ended_provider_sources=True)
+    profile['slot_policy']['mixed_hchain_compile_shape_trials'] = True
     _, expected = offline.part_documents(plan, unit, profile, part)
     assert search._start_part(part, unit, 1)
     assert read(part/'ROUND.json') == expected
@@ -1843,3 +1844,159 @@ def test_explicit_drain_stops_maintenance_before_scientific_worker_exits(monkeyp
     assert launcher.run_sampled_worker(Path('worker.pyz'),Path('run_rpe_pbs_worker.py'),[],stop,
         maintenance_stop=maintenance,draining=lambda:True)==0
     assert waits and stop.is_set() and maintenance.is_set()
+
+
+@pytest.mark.parametrize('shell_status', [False,True])
+def test_release_drain_interrupts_only_owned_quiescent_controller(tmp_path,shell_status,monkeypatch):
+    import signal
+    from trottertracks import rpe_q3_recovery
+    # Packaged offline code must work with the old pinned recovery API.
+    # Its one-argument function cannot recognize shell-encoded exits.
+    monkeypatch.setattr(rpe_q3_recovery, 'interrupted_signal', lambda receipt: None)
+    from trottertracks.rpe_q3_store import JobStore
+    from trottertracks.rpe_pbs_offline import OfflineSearch, atomic
+    search=object.__new__(OfflineSearch)
+    search.independent=True
+    search.directory=tmp_path/'independent-search'
+    part=search.directory/'parts'/('1'*20)
+    allocation=tmp_path/'allocations'/('a'*32)
+    search.part=part
+    search.profile={'pbs':{'allocation_dir':str(allocation)}}
+    allocation.mkdir(parents=True)
+    part.mkdir(parents=True)
+    update=dict(worker_source='b'*40,worker_root='/fixed/new')
+    atomic(allocation/'CONTROL.json',dict(stop=True,transport_release_update=update))
+    atomic(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF'))
+    store=JobStore(part/'distributed/QUEUE.sqlite3')
+    request=dict(request_id='q3',method='PR_DF',route={'kind':'artificial'})
+    assert store.reserve('PR_DF','q3',request,'UNLIMITED',True)
+    row,=store.claim('local',1)
+    values=[]
+    class Child:
+        def poll(self):return None
+        def send_signal(self,number):values.append(number)
+    search.process=Child()
+    search._interrupt_idle_release_child(0)
+    search._interrupt_idle_release_child(70)
+    assert not values  # Still owned by a real assignment.
+    proof=dict(job_id='q3',attempt_id=row['attempt_id'],request_sha256=row['request_sha256'],
+               allocation_dir=str(allocation),session_ended=True,operator_stop=True)
+    owner={k:v for k,v in proof.items() if k not in ('session_ended','operator_stop')}
+    detail=dict(reason='OPERATOR_PBS_ATTEMPT_STOP',resource_released=True,
+                automatic_retry=False,pbs_attempt_exit=proof)
+    store.update('local','q3',row['attempt_id'],'UNKNOWN',detail)
+    worker=part/'worker'/'q3'/row['attempt_id']
+    worker.mkdir(parents=True)
+    atomic(worker/'WORKER_STATE.json',dict(state='UNKNOWN',detail=detail))
+    (worker/'WORKER_PROCESS.lock').touch()
+    search._interrupt_idle_release_child(75)
+    search._interrupt_idle_release_child(140)
+    assert not values  # Permanent operator STOP has no release marker.
+    atomic(worker/'PBS_RELEASE_HANDOFF_RETRY.json',dict(owner=owner,release_update=update))
+    atomic(worker/'PBS_ATTEMPT_INTERRUPTED.json',dict(owner,action='SIGNAL_ADAPTER_GROUP'))
+    atomic(worker/'PROCESS_RETURN.json',dict(returncode=143 if shell_status else None,
+                                            signal=None if shell_status else 15,automatic_retry=False))
+    search._interrupt_idle_release_child(145)
+    search._interrupt_idle_release_child(175)
+    assert not values
+    search._interrupt_idle_release_child(205)
+    assert values==[signal.SIGINT]
+    search._interrupt_idle_release_child(300)
+    assert values==[signal.SIGINT]
+
+
+def test_fast_release_worker_requests_own_node_after_grace_and_skips_permanent_stop(tmp_path,monkeypatch):
+    from trottertracks import rpe_pbs_release_interruption as release
+    s=object.__new__(OfflineSearch)
+    s.independent=True
+    s.directory=tmp_path/'independent-search'
+    s.part=s.directory/'parts'/('1'*20)
+    s.part.mkdir(parents=True)
+    allocation=tmp_path/'allocations'/('a'*32)
+    s.profile={'host_id':'pbs-a','pbs':{'allocation_dir':str(allocation)}}
+    update=dict(worker_source='b'*40,worker_root='/fixed/new',q3_drain_grace_seconds=30)
+    calls=[]
+    monkeypatch.setattr(release,'request_part_interruptions',lambda *args:calls.append(args))
+    assert not s._fast_release_interruptions(0,None)
+    assert s._fast_release_interruptions(0,update)
+    assert s._fast_release_interruptions(29,update)
+    assert not calls
+    assert s._fast_release_interruptions(30,update)
+    assert calls==[(s.part,tmp_path,{'pbs-a':allocation.name},update)]
+    assert s._fast_release_interruptions(31,update)
+    assert len(calls)==1
+    assert s._fast_release_interruptions(35,update)
+    assert len(calls)==2
+    (s.directory/'STOP_REQUESTED.json').write_text('{}')
+    assert not s._fast_release_interruptions(40,update)
+    assert len(calls)==2
+
+
+def test_fast_release_idle_controller_uses_short_grace(tmp_path):
+    import signal
+    s=object.__new__(OfflineSearch)
+    s._settled_release_child=lambda:True
+    calls=[]
+    class Child:
+        def poll(self):return None
+        def send_signal(self,number):calls.append(number)
+    s.process=Child()
+    s._interrupt_idle_release_child(0,idle_grace=15)
+    s._interrupt_idle_release_child(10,idle_grace=15)
+    assert not calls
+    s._interrupt_idle_release_child(15,idle_grace=15)
+    assert calls==[signal.SIGINT]
+
+
+def test_fast_release_defers_repeated_export_but_keeps_final_export(tmp_path,monkeypatch):
+    s=object.__new__(OfflineSearch)
+    s.plan={'settings':{}}
+    s.independent=True
+    s.directory=tmp_path/'independent-search'
+    s.part=s.directory/'parts'/('1'*20)
+    s.part.mkdir(parents=True)
+    part=s.part
+    s.claim=None
+    s.retry_after={}
+    s.next_export_at=0
+    calls=[]
+    class Child:
+        code=None
+        def poll(self):return self.code
+    child=s.process=Child()
+    s.request_stop=lambda:None
+    s._fast_release_interruptions=lambda now,update:True
+    s._interrupt_idle_release_child=lambda now,**kw:None
+    s.export=lambda path:calls.append(('export',path)) or 0
+    s.record_coverage=lambda path:calls.append(('coverage',path))
+    update=dict(q3_drain_grace_seconds=30)
+    assert s.advance(disconnected=False,runnable=False,batch=1,stop=True,release_update=update)
+    assert not calls
+    child.code=0
+    assert not s.advance(disconnected=False,runnable=False,batch=1,stop=True,release_update=update)
+    assert calls==[('export',part),('coverage',part)]
+    assert s.process is None and s.part is None
+
+def test_fast_release_idle_controller_tracker_only_term_after_grace():
+    import signal
+    s=object.__new__(OfflineSearch)
+    values=[]
+    class Child:
+        def poll(self):return None
+        def send_signal(self,number):values.append(number)
+    s.process=Child()
+    s._settled_release_child=lambda:True
+    s._release_child_only_tracker=lambda:False
+    s._interrupt_idle_release_child(0,idle_grace=15)
+    s._interrupt_idle_release_child(15,idle_grace=15)
+    assert values==[signal.SIGINT]
+    s._interrupt_idle_release_child(45,idle_grace=15)
+    assert values==[signal.SIGINT]  # A poller or other child still exists.
+    s._release_child_only_tracker=lambda:True
+    s._settled_release_child=lambda:False
+    s._interrupt_idle_release_child(50,idle_grace=15)
+    assert values==[signal.SIGINT]  # Never stop unresolved ownership.
+    s._settled_release_child=lambda:True
+    s._interrupt_idle_release_child(55,idle_grace=15)
+    s._interrupt_idle_release_child(80,idle_grace=15)
+    assert values==[signal.SIGINT,signal.SIGTERM]

@@ -366,12 +366,54 @@ def ordered_hchain_price_cells(executor, plan, cells, stage, settings):
     return sorted(cells, key=rank)
 
 
-def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *, dynamic_ranks=None):
-    """Submit only the next missing independent validation point of each model."""
-    cells = [d['holdout'] for d in plan['designs'] if d.get('adaptive_status') == 'WAITING_FOR_VALIDATION']
-    work = {('audit', cell['id'], index): cell for cell in cells for index in range(provider.path_count(plan, cell))
-            if not (run/'prices'/f"{cell['id']}-{index}.json").is_file()}
-    submit_price_probes(executor, plan, work, settings, budgets, seen, pending, requests, dynamic_ranks)
+def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *,
+                          dynamic_ranks=None, skip_cells=()):
+    """Reconcile missing direct anchors and the next independent validation.
+
+    The initial graph normally owns all direct compiles. On a continuation,
+    an old candidate may become necessary again without an existing leaf in
+    that graph. Only the currently selected (non-pruned, not-ready) plan can
+    request it. Do not create another owner for a graph or adaptive task.
+    """
+    if executor._user_stop_requested():
+        return
+    skip_cells = set(skip_cells)
+    required = {
+        'compile': [c for d in plan['designs'] if d.get('adaptive_status') == 'DIRECT' for c in d['anchors']],
+        'audit': [d['holdout'] for d in plan['designs'] if d.get('adaptive_status') == 'WAITING_FOR_VALIDATION'],
+    }
+    for stage, cells in required.items():
+        if not budgets.get(stage):
+            continue
+        missing = {}
+        for cell in cells:
+            cid = cell['id']
+            if cid in skip_cells or cid in missing:
+                continue
+            indices = []
+            for index in range(provider.path_count(plan, cell)):
+                # Both stages publish the same price leaf. Respect either
+                # existing owner, even before its result is available.
+                if any((other,cid,index) in seen for other in ('compile','audit')):
+                    continue
+                if (run/'prices'/f"{cid}-{index}.json").is_file():
+                    seen.add((stage,cid,index))
+                    continue
+                indices.append(index)
+            if indices:
+                missing[cid] = cell, indices
+        for cell in ordered_hchain_price_cells(executor, plan, [v[0] for v in missing.values()], stage, settings):
+            for index in missing[cell['id']][1]:
+                if executor._user_stop_requested():
+                    return
+                task = batch_definition(executor, plan, [(stage, cell, index)], settings, budgets)
+                request = task['request']
+                job = executor.submit_preparation(request, budget=task['budget'], approved=True, contract=task['contract'])
+                seen.add((stage,cell['id'],index))
+                pending.add(job)
+                requests[job] = request
+                if dynamic_ranks is not None:
+                    dynamic_ranks[job] = dispatch_preparation_order('price',cell,(0,1))
 
 
 def h2_stopping_plan(fixed, cases, stopping):
@@ -1286,14 +1328,19 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     pbs_holds = []
     if pbs_history:
         recovery_started = time.monotonic()
+        transfer_cache = pbs_history_io.TransferValidationCache(run/'PBS_PREDECESSOR_TRANSFER_CACHE.json')
         recovered, pbs_holds, charged = pbs_history_io.recover(
             full_plan, pbs_history, rows, routes, expected, extra,
-            seed_aliases=adaptive.aliases if adaptive is not None else (), input_cache=history_inputs)
+            seed_aliases=adaptive.aliases if adaptive is not None else (), input_cache=history_inputs,
+            transfer_cache=transfer_cache)
+        transfer_cache.save()
         extra = [*extra, *recovered]
         spec = dict(spec,max_new_q3_per_method=legacy_io.remaining(spec["max_new_q3_per_method"], {'spent':charged}))
         inherited.update(pbs_q3_recovered=len(recovered),pbs_q3_held=len(pbs_holds),pbs_q3_spent=charged)
         print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='q3', predecessors=len(pbs_history),
-                              recovered=len(recovered), seconds=round(time.monotonic()-recovery_started, 3))), flush=True)
+                              recovered=len(recovered), transfer_cache_hits=transfer_cache.hits,
+                              transfer_cache_misses=transfer_cache.misses,
+                              seconds=round(time.monotonic()-recovery_started, 3))), flush=True)
     del history_inputs
     distributed = spec["executor"]["distributed"]
     if partition is not None:
@@ -1565,7 +1612,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         from trottertracks.rpe_hchain_adaptive_price import progress
                         plan = progress(provider, selected, run, cache=adaptive_price_cache)
                         adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen_audits, pending, requests,
-                                              dynamic_ranks=dynamic_ranks)
+                                              dynamic_ranks=dynamic_ranks,
+                                              skip_cells=screen.state['skip_price_cells'] if screen is not None else ())
                     else:
                         registered = cost_incumbents.get('PR_DF', {})
                         best = results.get('PR_DF', {}).get('best') or {}

@@ -2004,7 +2004,7 @@ class DistributedPreparationBridge:
         cache=self.executor.artifact_cache
         with self.lock:
             sha=self.bundle_hashes.get(key)
-        if sha and cache.path(sha).is_file():
+        if sha and cache.available([sha]):
             return dict(sha256=sha,ref=ref,checkout_input_head=checkout)
         with self.lock:
             lock=self.bundle_locks.get(key)
@@ -2014,7 +2014,7 @@ class DistributedPreparationBridge:
         with lock:
             with self.lock:
                 sha = self.bundle_hashes.get(key)
-            if not sha or (not cache.path(sha).is_file() and cache.missing([sha])):
+            if not sha or not cache.available([sha]):
                 # The ref is an immutable synthetic tip, but bind its actual
                 # Git identity too. Never reuse a packing recipe for new input.
                 saved_key=None
@@ -2024,8 +2024,7 @@ class DistributedPreparationBridge:
                 sha=self._saved_bundle(saved_key) if saved_key else None
                 if sha and not cache.missing([sha]):
                     try:
-                        heads=subprocess.check_output(['git','bundle','list-heads',str(cache.path(sha)),ref],
-                                                      cwd=root,text=True).splitlines()
+                        heads=self._delivery_bundle_heads(cache,sha,ref,cwd=root)
                         if heads != [tip+' '+ref]:sha=None
                     except (OSError,subprocess.SubprocessError):
                         sha=None
@@ -2046,6 +2045,22 @@ class DistributedPreparationBridge:
                     self.bundle_hashes[key] = sha
         return dict(sha256=sha, ref=ref, checkout_input_head=checkout)
 
+    @staticmethod
+    def _delivery_bundle_heads(cache, sha, ref, *, cwd=None):
+        path = cache.path(sha)
+        for attempt in range(2):
+            if not path.is_file() and cache.missing([sha]):
+                raise ValueError('Missing preparation delivery bundle: '+sha)
+            try:
+                return subprocess.check_output(['git','bundle','list-heads',str(path),ref],
+                    cwd=cwd,text=True).splitlines()
+            except (OSError,subprocess.CalledProcessError):
+                if attempt or path.is_file():
+                    raise
+                # A just-published cold archive retains the exact SHA. Only
+                # retry a vanished live link, not a bad Git object or ref.
+        raise ValueError('Missing preparation delivery bundle: '+sha)
+
     def _workspace_bundle(self, root, view, prefix, outputs, *, extra_directories=(), local_provider=None):
         """Carry the Git objects an owned sparse workspace needs to materialize."""
         from .rpe_preparation_worker import checkout_directories, output_directories
@@ -2057,9 +2072,7 @@ class DistributedPreparationBridge:
         if view.get('checkout_input_head', True):
             for item in view['input_git_bundles']:
                 if item.get('checkout_input_head', True):
-                    checkout = subprocess.check_output(
-                        ['git','bundle','list-heads',str(cache.path(item['sha256'])),item['ref']],
-                        text=True).split()[0]
+                    checkout = self._delivery_bundle_heads(cache,item['sha256'],item['ref'])[0].split()[0]
         directories = checkout_directories(manifest['files']) | output_directories(outputs, prefix, root)
         ancestors = {'.'} | {str(p) for d in directories for p in Path(d).parents}
         objects = set()
@@ -2647,10 +2660,7 @@ class DistributedPreparationBridge:
         chosen = next((row for row in reversed(inputs) if row.get('checkout_input_head', True)), None)
         if not chosen or cache.missing(row['sha256'] for row in inputs):
             raise ValueError('Missing original Git inputs of returned preparation delta')
-        heads = subprocess.check_output(
-            ['git','bundle','list-heads',str(cache.path(chosen['sha256'])),chosen.get('ref','HEAD')],
-            cwd=self.root,text=True,
-        ).splitlines()
+        heads = self._delivery_bundle_heads(cache,chosen['sha256'],chosen.get('ref','HEAD'),cwd=self.root)
         if len(heads)!=1 or heads[0].split()[0]!=result['input_head']:
             raise ValueError('Returned Git delta does not bind the assigned input HEAD')
         return [(cache.path(row['sha256']),row.get('ref','HEAD')) for row in inputs]

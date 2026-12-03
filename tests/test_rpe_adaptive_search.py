@@ -243,3 +243,34 @@ def test_common_hchain_price_order_uses_observed_duration_not_only_size():
         assert R.ordered_hchain_price_cells(executor,plan,[slow,fast],'audit',settings)==[fast,slow]
         executor.distributed['preparation_resource_observations']=[]
         assert R.ordered_hchain_price_cells(executor,plan,[fast,slow],'audit',settings)==[slow,fast]
+
+
+def test_missing_direct_price_anchor_is_recovered_without_duplicate_or_pruned_work(tmp_path):
+    """A continuation's adaptive graph may not contain an older missing direct leaf."""
+    from types import SimpleNamespace
+    import run_rpe_hchain_round as R
+    def cell(cid):
+        return dict(id=cid, method='PF', q=31, R_outer=None, prefix=1)
+    cells=[cell(cid) for cid in ('missing','owned','saved','pruned')]
+    plan=dict(owner='fixture', scope=dict(system='H8',price_paths=1), target=-1., compiler='fixture', binding={'fixed':True},
+              cases=[], designs=[dict(anchors=[c],holdout=None,adaptive_status='DIRECT') for c in cells],
+              adaptive_price_calibration=True)
+    (tmp_path/'prices').mkdir()
+    (tmp_path/'prices/saved-0.json').write_text('{}')
+    queued=[];packets={};seen={('audit','owned',0)};pending=set();requests={}
+    def submit(request, **kwargs):
+        queued.append(request)
+        return 'new'
+    executor=SimpleNamespace(_user_stop_requested=lambda:False,artifact_cache=SimpleNamespace(put=packets.update),
+                             submit_preparation=submit)
+    settings=dict(provider_source={'commit':'fixture'},assets={},plan={'sha256':'fixture-plan'})
+    provider=SimpleNamespace(path_count=lambda *_:1)
+    for _ in range(2):
+        R.adaptive_price_audits(executor,plan,tmp_path,provider,settings,{'compile':3},seen,pending,requests,
+                                skip_cells={'pruned'})
+    assert len(queued)==1 and pending=={'new'}
+    assert queued[0]['preparation']['outputs']==['prices/missing-0.json']
+    assert ('compile','missing',0) in seen and ('compile','saved',0) in seen
+    executor._user_stop_requested=lambda:True
+    R.adaptive_price_audits(executor,plan,tmp_path,provider,settings,{'compile':3},set(),pending,requests)
+    assert len(queued)==1

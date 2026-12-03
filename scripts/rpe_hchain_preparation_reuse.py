@@ -3,6 +3,7 @@ import base64
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import math
 import os
@@ -151,6 +152,41 @@ def _terminal_multi_pbs_session(session, spec):
             and proof.get('job_state') in ('F','X') and proof.get('job_name')=='RPE'+physical[:12])
 
 
+def _plan_file_identity(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+@lru_cache(maxsize=8)
+def _verified_ended_plan(path, sha, identity):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sha or _plan_file_identity(path) != identity:
+        raise ValueError('PBS preparation predecessor PLAN differs')
+    return json.loads(raw)
+
+
+def read_ended_pbs_plan(fixed, *, session):
+    """Reuse unchanged PLAN bytes, independently of the compute node clock."""
+    path = Path(fixed['path']).resolve()
+    identity = _plan_file_identity(path)
+    # The session's own start/end markers were written on the same FS.
+    # A recently touched plan must still be fully hash checked. A node's
+    # advanced wall clock does not establish stability.
+    stable = False
+    for name in ('SESSION_END.json','SESSION_START.json'):
+        try:
+            mark = (Path(session)/name).stat()
+        except OSError:
+            continue
+        if mark.st_dev == identity[0] and mark.st_ctime_ns - max(identity[2:4]) >= 1_000_000_000:
+            stable = True
+            break
+    if not stable:
+        return _verified_ended_plan.__wrapped__(path, fixed['sha256'], identity)
+    # Keep the validated cached document private to the reader.
+    return deepcopy(_verified_ended_plan(path, fixed['sha256'], identity))
+
+
 def ended_pbs_preparation_part(reference):
     """Resolve the actual ended standalone session and its fixed package."""
     session = Path(reference['session_directory']).resolve()
@@ -161,10 +197,9 @@ def ended_pbs_preparation_part(reference):
     pbs = spec['profile']['pbs']
     root = Path(pbs['independent_root']).resolve()
     fixed = pbs['offline_plan']
-    raw = Path(fixed['path']).read_bytes()
-    if hashlib.sha256(raw).hexdigest() != fixed['sha256'] or root.parent != session.parent.parent:
+    if root.parent != session.parent.parent:
         raise ValueError('PBS preparation predecessor PLAN differs')
-    plan = json.loads(raw)
+    plan = read_ended_pbs_plan(fixed, session=session)
     multi = plan.get('settings', {}).get('file_assignment_shared_stop') is True
     if multi or not (session/'SESSION_END.json').is_file():
         if not _terminal_multi_pbs_session(session,spec):

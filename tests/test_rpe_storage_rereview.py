@@ -1,0 +1,178 @@
+"""Synthetic, filesystem-only checks of the PBS storage re-review changes."""
+import json
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import time
+from unittest.mock import patch
+
+import pytest
+from trottertracks import rpe_worker_storage as S
+from trottertracks.rpe_pbs_paths import worker_git_environment, reap_worker_zombies
+import run_rpe_pbs_storage_worker as launcher
+
+GIB = 1024**3
+
+
+def test_active_shared_metadata_compacts_exact_pack_union(tmp_path):
+    root = tmp_path/'molecules/H4/cache/preparation-metadata'
+    repo = root/'fixed/objects.git'
+    repo.parent.mkdir(parents=True)
+    subprocess.run(['git','init','-q','--bare',str(repo)],check=True)
+    def git(*args, **kw):
+        return subprocess.check_output(['git','-C',str(repo),*args],**kw)
+    shared = git('hash-object','-w','--stdin',input=b'fixed payload'*32768).strip()
+    pack = repo/'objects/pack'
+    import hashlib
+    for n in range(16):
+        unique = git('hash-object','-w','--stdin',input=hashlib.sha256(str(n).encode()).digest()).strip()
+        git('-c','pack.writeReverseIndex=false','pack-objects','--compression=0',
+            '--no-reuse-object',str(pack/'pack'), input=shared+b'\n'+unique+b'\n')
+    original = S._packed_objects(pack)
+    lock = repo.parent/'IMPORT.lock'
+    lock.touch()
+    with lock.open('r+b') as owner:
+        fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert S._compact_metadata_root(root,tmp_path,(),None,live=True)==0
+    with patch.object(S,'_exchange_pack_directories',side_effect=AssertionError('live exchange forbidden')):
+        assert S._compact_metadata_root(root,tmp_path,(),None,live=True)>0
+    assert S._packed_objects(pack)==original
+    assert len(list(pack.glob('*.pack')))==1
+    assert git('cat-file','blob',shared.decode())==b'fixed payload'*32768
+
+
+def ends(run):
+    session = run/'allocations/old'
+    session.mkdir(parents=True)
+    (session/'SESSION_START.json').write_text(json.dumps({'job_id':'fixture','epoch':1}))
+    (session/'SESSION_END.json').write_text(json.dumps({'reason':'WORKER_EXIT','returncode':0,'epoch':2}))
+
+
+def test_ended_subtotal_reuse_has_generation_and_time_bounds(tmp_path, monkeypatch):
+    molecule = tmp_path/'molecules/H4'
+    old, active = molecule/('a'*20), molecule/('b'*20)
+    ends(old)
+    active.mkdir()
+    (old/'payload').write_bytes(b'x'*4096)
+    os.link(old/'payload',active/'shared')
+    (active/'new').write_bytes(b'y'*4096)
+    sample = tmp_path/'usage.json'
+    policy = dict(limit_bytes=100*GIB,roots=[str(molecule)],sample_path=str(sample),cleanup_on_completion=True)
+    identity = S.policy_identity(policy)
+    # Real completed baseline; no previous historical estimate.
+    sample.write_text(json.dumps(dict(policy=identity,sampled_epoch=time.time(),
+        report=dict(used_bytes=4096,accepting_new_jobs=True))))
+    scans = []
+    actual = S._parallel_used_bytes
+    def scan(roots, **kw):
+        scans.append((tuple(roots),tuple(kw['excluded_paths'])))
+        return actual(roots,**kw)
+    monkeypatch.setattr(S,'_parallel_used_bytes',scan)
+    def measure():
+        seen = {}
+        result = S._historical_storage_measure(policy,identity,sample,timeout=10,observations=seen)
+        return result,seen
+    first, seen = measure()
+    assert first is not None and not seen[str(old)]['reused']
+    assert len(scans)==2
+    second, seen = measure()
+    assert second is not None and seen[str(old)]['reused']
+    assert len(scans)==3 and scans[-1][1]==(str(old),)
+    assert second[0]>=actual([str(molecule)],timeout=10,excluded_paths=(),observations={})
+    cache = sample.with_suffix('.ended-subtotals.json')
+    record=json.loads(cache.read_bytes())
+    record['epoch']-=S.HISTORICAL_STORAGE_RECHECK+1
+    cache.write_text(json.dumps(record))
+    assert measure()[0] is None
+    assert not cache.exists()
+    assert measure()[0] is not None
+    (old/'allocations/new').mkdir()
+    assert measure()[0] is None  # A new owner invalidates the ended scope.
+
+
+def test_soft_pressure_uses_reserve_not_soft_watermark(tmp_path,monkeypatch):
+    policy = dict(limit_bytes=100*GIB,roots=[str(tmp_path)],reclaim_start_bytes=40*GIB,
+                  reclaim_target_bytes=35*GIB)
+    record = dict(used_bytes=70*GIB,limit_bytes=100*GIB,filesystem_free_bytes=200*GIB,
+        filesystem_min_free_bytes=10*GIB,accepting_new_jobs=True,reason=None,reclaim_pending=True,
+        independent_reserve_lease=True,recent_growth_bytes=GIB,measurement_seconds=100)
+    monkeypatch.setattr(S,'_independent_free_sample',lambda *args:190*GIB)
+    assert S.reusable_low_water_sample(policy,record,60,max_age=600)['used_bytes']==80*GIB
+    assert launcher.next_storage_scan_age(dict(report=record),max_age=30,sample_seconds=5,low_water_seconds=600)>30
+    monkeypatch.setattr(S,'_independent_free_sample',lambda *args:179*GIB)
+    assert S.reusable_low_water_sample(policy,record,60,max_age=600) is None
+    monkeypatch.setattr(S,'_independent_free_sample',lambda *args:200*GIB)
+    assert S.reusable_low_water_sample(policy,dict(record,recent_growth_bytes=16*GIB),60,max_age=600) is None
+
+
+def test_optional_history_cleanup_rotates_without_scanning_other_live_run(tmp_path,monkeypatch):
+    molecule = tmp_path/'molecules/H4'
+    old = [molecule/(x*20) for x in 'ab']
+    active, other = molecule/('c'*20),molecule/('d'*20)
+    for run in old:
+        ends(run)
+    all_spools=[]
+    for run in [*old,active,other]:
+        spool=run/'independent-search/parts/p/worker'
+        spool.mkdir(parents=True)
+        all_spools.append(spool)
+    control=tmp_path/'control'
+    control.mkdir()
+    policy=dict(roots=[str(molecule)],limit_bytes=100*GIB,sample_path=str(control/'usage.json'),
+        cleanup_on_completion=True,reclaim_ended_provider_sources=True)
+    measured=dict(reason=None,used_bytes=90*GIB,limit_bytes=100*GIB,reclaim_pending=True)
+    scans=[]; closed=[]
+    monkeypatch.setattr(S,'_compact_metadata_root',lambda *a,**kw:0)
+    monkeypatch.setattr(S,'_reconcile_transferred_workspaces',lambda *a,**kw:dict(status='CHECKED',copied_files=0,shared_files=0,shared_bytes=0))
+    monkeypatch.setattr(S,'share_independent_q3_copies',lambda *a,**kw:dict(files=0,bytes=0))
+    def reclaim(spools,roots,used,goal,**kw):
+        scans.append(set(spools))
+        return used,0
+    def compact(*a,**kw):
+        closed.append(kw['namespaces'])
+        return 0,0
+    monkeypatch.setattr(S,'_reclaim',reclaim)
+    monkeypatch.setattr(S,'_share_transferred_git_packs',lambda *a,**kw:0)
+    monkeypatch.setattr(S,'_compact_ended_provider_copies',compact)
+    for _ in range(3):
+        S.reclaim_from_measurement(policy,measured,spools=[all_spools[2]],
+            pbs_runs=str(molecule),active_namespace=active)
+    assert closed==[{old[0]},{old[1]}]
+    assert scans==[{all_spools[0],all_spools[2]},{all_spools[1]},set()]
+
+
+def test_git_housekeeping_environment_preserves_other_settings():
+    original=dict(GIT_CONFIG_COUNT='1',GIT_CONFIG_KEY_0='core.abbrev',GIT_CONFIG_VALUE_0='12')
+    env=worker_git_environment(original)
+    assert original['GIT_CONFIG_COUNT']=='1'
+    assert env['GIT_CONFIG_COUNT']=='4'
+    assert worker_git_environment(env)==env
+    assert env['GIT_CONFIG_VALUE_0']=='12'
+    assert env['GIT_CONFIG_VALUE_1']=='0'
+    assert env['GIT_CONFIG_VALUE_2']=='false'
+    assert env['GIT_CONFIG_VALUE_3']=='false'
+
+
+@pytest.mark.skipif(not Path('/proc/self/task').is_dir(),reason='Linux supervisor only')
+def test_zombie_reaper_does_not_take_tracked_child_status():
+    tracked=subprocess.Popen(['sh','-c','exit 7'])
+    zombie=os.fork()
+    if zombie==0:
+        os._exit(0)
+    try:
+        deadline=time.monotonic()+3
+        def state(pid):
+            return Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[0]
+        while time.monotonic()<deadline and (state(zombie)!='Z' or state(tracked.pid)!='Z'):
+            time.sleep(.01)
+        assert reap_worker_zombies(exclude={tracked.pid})>=1
+        assert tracked.wait()==7
+        with pytest.raises(ChildProcessError):
+            os.waitpid(zombie,os.WNOHANG)
+    finally:
+        tracked.wait()
+        try:
+            os.waitpid(zombie,0)
+        except ChildProcessError:
+            pass

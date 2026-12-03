@@ -35,6 +35,7 @@ CHECKPOINT_SEMANTICS_ID = '554460755ab6fcd38ad5b9f1a680b543aed7e26906579b26470d7
 _CACHE_FILE = re.compile(r'[0-9a-f]{64}\.json(?:\.gz)?')
 _STAGING_PREFIX = '.prefix-writing-'
 _ADMISSION_FILE = '.prefix-admissions.json'
+_ADMISSION_CLOCK = 'FILESYSTEM_MTIME_V1'
 _ADMISSION_MAX_KEYS = 4096
 DEFAULT_SELECTIVE_WINDOW_SECONDS = 600
 # Filled from the fixed accelerator method, not from the user's approval.
@@ -78,8 +79,7 @@ class PrefixStore:
         self.memory = {}  # memory mode only
         self._admission_memory = {}
 
-    def _admissions(self, entries, keys, window, observe):
-        now = time.time()
+    def _admissions(self, entries, keys, window, observe, now):
         entries = {k: v for k, v in entries.items() if 0 <= now-v[0] <= window}
         if observe:
             for key in keys:
@@ -99,9 +99,16 @@ class PrefixStore:
         entries = self._selective_admissions((), window, observe=False)
         return key in entries and entries[key][1] >= 2
 
+    @staticmethod
+    def _filesystem_now(lock):
+        # UTIME_NOW on the existing shared lock obtains the filesystem
+        # server's clock (NFS SET_TO_SERVER_TIME), not the client's epoch.
+        os.utime(lock.fileno(), None)
+        return os.fstat(lock.fileno()).st_mtime
+
     def _selective_admissions(self, keys, window, *, observe):
         if self.directory is None:
-            self._admission_memory = self._admissions(self._admission_memory, keys, window, observe)
+            self._admission_memory = self._admissions(self._admission_memory, keys, window, observe, time.monotonic())
             return self._admission_memory
         if observe:
             self.directory.mkdir(parents=True, exist_ok=True)
@@ -111,12 +118,19 @@ class PrefixStore:
         with (self.directory / '.prefix-storage.lock').open('a+b') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                entries = json.loads(path.read_bytes())
-                entries = self._admissions(entries, keys, window, observe)
+                now = self._filesystem_now(lock)
+            except OSError:
+                return {}  # optional admission hint, not scientific evidence
+            try:
+                saved = json.loads(path.read_bytes())
+                # Old hints use unrelated client wall clocks; do not mix the
+                # two representations. Checkpoint data itself is untouched.
+                entries = saved['entries'] if saved.get('clock') == _ADMISSION_CLOCK else {}
+                entries = self._admissions(entries, keys, window, observe, now)
             except (ValueError, TypeError, KeyError, IndexError, AttributeError, FileNotFoundError):
-                entries = self._admissions({}, keys, window, observe)
+                entries = self._admissions({}, keys, window, observe, now)
             if observe:
-                data=json.dumps(entries,separators=(',',':')).encode()
+                data=json.dumps(dict(clock=_ADMISSION_CLOCK, entries=entries),separators=(',',':')).encode()
                 if not self._make_room(len(data)):
                     return {}
                 # Use one atomic file for metadata. Interrupted writes use the

@@ -5,7 +5,7 @@ reserve its budget before any worker can receive it.  A lost connection never
 expires an assignment; recovery must reconcile the same host and attempt.
 This stores execution state, not evidence of user permission.
 """
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -24,6 +24,19 @@ def canonical(value):
 
 def digest(value):
     return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+RESUME_READINESS_REASONS = frozenset(('NO_REQUEST_SPECIFIC_HOST_EVIDENCE',
+    'HOST_ELIGIBILITY_CHANGED_REQUEST_SHA256','Q3_NO_ACCEPTING_PROBE_HOST'))
+
+
+def resume_readiness_pending(decision):
+    """A missing current proof is not a scientific or permanently failed candidate."""
+    return (isinstance(decision,dict) and decision.get('eligible_host_ids') == []
+            and isinstance(decision.get('reasons'),list) and len(decision['reasons']) == 1
+            and isinstance(decision['reasons'][0],str)
+            and decision['reasons'][0] in RESUME_READINESS_REASONS
+            and not decision.get('controller_scope'))
 
 
 _TRANSITIONS = {
@@ -70,6 +83,7 @@ class JobStore:
         self._connection_pid = os.getpid() if reuse_connections else None
         self._idle_db = None
         self._idle_lock = threading.Lock()
+        self._busy_timeout = threading.local()
         self.split_eligibility=False
         self._read_jobs='jobs'
         self._owned_lock=threading.Lock()
@@ -116,6 +130,7 @@ class JobStore:
                     compressed BLOB NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS q3_technical_redispatch ON events(job_id) WHERE event='Q3_TECHNICAL_REQUEUED';
+                CREATE INDEX IF NOT EXISTS preparation_release_retry ON events(job_id) WHERE event='PREPARATION_RELEASE_REQUEUED';
                 CREATE INDEX IF NOT EXISTS pbs_buffer_redispatch ON events(job_id) WHERE event='PBS_READY_BUFFER_REQUEUED';
                 CREATE INDEX IF NOT EXISTS prelaunch_redispatch
                     ON events(job_id) WHERE event='REDISPATCH_AFTER_DRY_CHECK';
@@ -141,18 +156,33 @@ class JobStore:
             db.close()
 
     @contextmanager
+    def bounded_busy_timeout(self, milliseconds):
+        # Scoped to this thread's advisory claim phase, never ordinary
+        # receipt/ownership persistence in another RPC.
+        old = getattr(self._busy_timeout, 'milliseconds', None)
+        self._busy_timeout.milliseconds = milliseconds
+        try:
+            yield
+        finally:
+            self._busy_timeout.milliseconds = old
+
+    @contextmanager
     def _connection(self, *, write=False, snapshot=False):
         # Keep one idle connection per active PBS controller. Concurrent and
         # nested transactions always use separate handles and SQLite locking.
         reuse = self._connection_pid == os.getpid()
+        busy = getattr(getattr(self, '_busy_timeout', None), 'milliseconds', None)
         db = None
         if reuse:
             with self._idle_lock:
                 db, self._idle_db = self._idle_db, None
         if db is None:
-            db = sqlite3.connect(self.path, timeout=30, isolation_level=None, check_same_thread=not reuse)
+            db = sqlite3.connect(self.path, timeout=30 if busy is None else busy/1000,
+                                 isolation_level=None, check_same_thread=not reuse)
         clean = False
         try:
+            if busy is not None:
+                db.execute('PRAGMA busy_timeout='+str(int(busy)))
             if db.row_factory is None:
                 db.row_factory = sqlite3.Row
                 db.execute('PRAGMA synchronous=FULL')
@@ -166,6 +196,11 @@ class JobStore:
             clean = not db.in_transaction
         finally:
             # Closing an unsuccessful handle rolls back its transaction.
+            if clean and reuse and busy is not None:
+                try:
+                    db.execute('PRAGMA busy_timeout=30000')
+                except sqlite3.Error:
+                    clean = False
             if clean and reuse:
                 with self._idle_lock:
                     if self._idle_db is None and self._connection_pid == os.getpid():
@@ -478,6 +513,68 @@ class JobStore:
                 restored.append(job)
         return restored
 
+    def restore_resume_eligibility_holds(self, part, budgets, approved, evaluation, source_sha, *, held_methods=()):
+        """Recover legacy cancelled *unowned* Q3 reservations lacking a current proof.
+
+        The existing budget is reserved again before any proof or claim.
+        Cost/scientific cancellations, assigned attempts and changed requests
+        are excluded. The original decision remains ineligible until rechecked.
+        """
+        from .rpe_q3_coordinator import prefix_key
+        part=Path(part)
+        if not approved or (part/'STOP_REQUESTED.json').exists():return []
+        restored=[]
+        with self._connection(write=True) as db:
+            candidates=[self._decoded(row) for row in db.execute(f"""
+                SELECT * FROM {self._read_jobs} WHERE state='CANCELLED'
+                AND method NOT LIKE 'PREPARATION:%'
+                AND host_id IS NULL AND attempt_id IS NULL AND assigned_epoch IS NULL
+                AND started_epoch IS NULL AND completed_epoch IS NULL
+                AND adopted_epoch IS NULL AND completion_sha256 IS NULL
+                AND json_extract(detail,'$.cancellation') IS NULL
+                AND json_extract(request,'$.route.kind')='hchain_scoped_q3'
+                AND json_array_length(eligibility,'$.reasons')=1
+                ORDER BY enqueued_epoch,job_id""")]
+            candidates=[row for row in candidates if resume_readiness_pending(row['eligibility'])]
+            if not candidates:return []
+            # One event scan, not a full event-table search for every job.
+            latest={job:(event,assigned,reserved) for job,event,assigned,reserved in db.execute("""
+                SELECT e.job_id,e.event,t.assigned,t.reserved FROM events e JOIN
+                (SELECT job_id,max(sequence) AS seq,max(event='ASSIGN') AS assigned,
+                 max(event='RESERVE') AS reserved FROM events WHERE job_id IN
+                 (SELECT value FROM json_each(?)) GROUP BY job_id) t ON e.sequence=t.seq""",
+                (canonical([row['job_id'] for row in candidates]),))}
+            used={}
+            for row in candidates:
+                if (part/'STOP_REQUESTED.json').exists():break
+                job,method,request=row['job_id'],row['method'],row['request']
+                try:
+                    if (latest.get(job)!=('HOST_ELIGIBILITY_HOLD',0,1) or method in held_methods or method not in budgets
+                            or any(Path(v).name!=v or v in ('','.','..') for v in (job,method))
+                            or request.get('request_id')!=job or request.get('method')!=method
+                            or digest(request)!=row['request_sha256']
+                            or row['eligibility'].get('request_sha256')!=row['request_sha256']
+                            or row['eligibility'].get('source_manifest_sha256')!=source_sha
+                            or canonical(row['contract'])!=canonical(dict(evaluation=evaluation,prefix_key=prefix_key(request)))):
+                        continue
+                    result=part/'jobs'/method/job
+                    if (any((result/name).exists() for name in ('LAUNCH.json','STARTING.json','OUTCOME.json','PROCESS_RETURN.json'))
+                            or (part/'worker'/job).exists()
+                            or ((result/'REQUEST.json').is_file() and canonical(json.loads((result/'REQUEST.json').read_bytes()))!=canonical(request))):
+                        continue
+                except (OSError,ValueError,KeyError,TypeError):
+                    continue  # a damaged original remains held; do not reopen it
+                budget=budgets[method]
+                if budget not in (None,'UNLIMITED'):
+                    if type(budget) is not int or budget<0:continue
+                    if method not in used:used[method]=self._counts(db,method)
+                    if used[method]>=budget:continue
+                    used[method]+=1
+                db.execute("UPDATE jobs SET state='QUEUED',updated_epoch=? WHERE job_id=?",(time.time(),job))
+                self._event(db,job,'HOST_ELIGIBILITY_RESERVATION_RESTORED',dict(reason=row['eligibility']['reasons'][0]))
+                restored.append(job)
+        return restored
+
     def resume_rows(self):
         """Restore outstanding requests without parsing historical accepted JSON.
 
@@ -603,6 +700,15 @@ class JobStore:
         return bool(plan and self.commit_technical_q3_retry(plan, budget, directory))
 
     def commit_technical_q3_retry(self, plan, budget, directory):
+        return self._commit_attempt_retry(plan,budget,directory,event='Q3_TECHNICAL_REQUEUED')
+
+    def commit_release_compile_retry(self, plan, budget, directory):
+        from .rpe_pbs_release_interruption import release_compile
+        if not release_compile(plan[0]) or plan[1].get('reason') != 'PBS_RELEASE_COMPILE_INTERRUPTED':
+            return False
+        return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
+
+    def _commit_attempt_retry(self, plan, budget, directory, *, event):
         """Revalidate the exact observed owner and budget before retiring the attempt."""
         from .rpe_q3_recovery import archive_attempt, evidence_version
 
@@ -626,12 +732,13 @@ class JobStore:
             archive_attempt(directory, archive)
             previous_attempt = {k:row[k] for k in ('host_id','attempt_id','request_sha256','assigned_epoch',
                 'started_epoch','completed_epoch','adopted_epoch','completion_sha256','state','detail')}
-            self._event(db, job_id, 'Q3_TECHNICAL_REQUEUED', dict(original=previous_attempt,
+            self._event(db, job_id, event, dict(original=previous_attempt,
                         reason=proof['reason'], retry=proof, charged=charge, retry_number=previous_count+1))
             db.execute("""UPDATE jobs SET state='QUEUED',host_id=NULL,attempt_id=NULL,assigned_epoch=NULL,
                        started_epoch=NULL,completed_epoch=NULL,adopted_epoch=NULL,completion_sha256=NULL,
                        updated_epoch=?,detail=? WHERE job_id=?""",
-                       (time.time(),canonical(dict(technical_q3_recovery=True)),job_id))
+                       (time.time(),canonical(dict(technical_q3_recovery=True) if event=='Q3_TECHNICAL_REQUEUED'
+                                                else dict(release_compile_recovery=True)),job_id))
             return True
 
     def unadopted_results(self, method):
@@ -707,7 +814,7 @@ class JobStore:
             result = []
             for row in db.execute('SELECT * FROM events ORDER BY sequence'):
                 detail = json.loads(row['detail'])
-                if row['event'] in ('HOST_ELIGIBILITY_UPDATED', 'HOST_ELIGIBILITY_HOLD') and 'eligibility_sha256' in detail:
+                if row['event'] in ('HOST_ELIGIBILITY_UPDATED', 'HOST_ELIGIBILITY_HOLD', 'HOST_ELIGIBILITY_RECHECK_PENDING') and 'eligibility_sha256' in detail:
                     key = detail.pop('eligibility_sha256')
                     payload = db.execute('SELECT compressed FROM eligibility_event_payloads WHERE sha256=?', (key,)).fetchone()
                     if payload is None:
@@ -727,8 +834,9 @@ class JobStore:
     def _retry_charges(db, method):
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone() is None:
             return 0  # legacy receipts without a retry event ledger
-        return db.execute("""SELECT COALESCE(sum(json_extract(events.detail,'$.charged')),0)
-            FROM events JOIN jobs USING(job_id) WHERE method=? AND event='Q3_TECHNICAL_REQUEUED'""", (method,)).fetchone()[0]
+        event = 'PREPARATION_RELEASE_REQUEUED' if method.startswith('PREPARATION:') else 'Q3_TECHNICAL_REQUEUED'
+        return db.execute(f"""SELECT COALESCE(sum(json_extract(events.detail,'$.charged')),0)
+            FROM events JOIN jobs USING(job_id) WHERE method=? AND event='{event}'""", (method,)).fetchone()[0]
 
     @staticmethod
     def _counts(db, method, condition=" AND state!='CANCELLED'"):
@@ -776,8 +884,13 @@ class JobStore:
 
     def preparation_reservations(self):
         with self._connection() as db:
-            return dict(db.execute("""SELECT substr(method,13),count(*) FROM jobs
+            reservations = dict(db.execute("""SELECT substr(method,13),count(*) FROM jobs
                 WHERE method LIKE 'PREPARATION:%' AND state!='CANCELLED' AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1 GROUP BY method"""))
+            for stage,charged in db.execute("""SELECT substr(method,13),COALESCE(sum(json_extract(events.detail,'$.charged')),0)
+                    FROM events JOIN jobs USING(job_id) WHERE event='PREPARATION_RELEASE_REQUEUED'
+                    GROUP BY method"""):
+                reservations[stage]=reservations.get(stage,0)+charged
+            return reservations
 
     def reserve(self, method, job_id, request, budget, approved, contract=None, eligibility=None):
         with self._connection(write=True) as db:
@@ -852,8 +965,10 @@ class JobStore:
         self._event(db, job_id, 'RESERVE')
         return True
 
-    def set_eligibility(self, job_id, eligibility):
-        """Refresh only an unassigned decision; never reassign a prior attempt."""
+    def set_eligibility(self, job_id, eligibility, *, retain_queued=False, _db=None):
+        """Refresh an unassigned decision, optionally waiting for a fresh proof."""
+        if retain_queued and not resume_readiness_pending(eligibility):
+            raise ValueError('Only missing current host evidence can retain a resume reservation')
         persistent,transient=self._eligibility_parts(eligibility)
         encoded=canonical(eligibility) if self.split_eligibility else persistent
         columns='state,request,eligibility'
@@ -862,32 +977,43 @@ class JobStore:
         def same(raw):
             return (raw['eligibility']==persistent and
                     (not self.split_eligibility or raw['eligibility_ephemeral']==transient))
-        with self._connection() as db:
+        def apply(db, raw):
+            if raw is None or raw['state']!='QUEUED':return False
+            available=self.eligible(json.loads(raw['request']),eligibility)
+            state='QUEUED' if available or retain_queued else 'CANCELLED'
+            if not same(raw) or raw['state']!=state:
+                if raw['eligibility']!=persistent or raw['state']!=state:
+                    db.execute('UPDATE jobs SET eligibility=?,state=?,updated_epoch=? WHERE job_id=?',(persistent,state,time.time(),job_id))
+                if self.split_eligibility and raw['eligibility_ephemeral']!=transient:
+                    self._write_eligibility_ephemeral(db,job_id,transient)
+                data=encoded.encode();key=hashlib.sha256(data).hexdigest()
+                # Repeated host decisions already have a lossless event
+                # payload; do not compress the same bytes again.
+                if not db.execute('SELECT 1 FROM eligibility_event_payloads WHERE sha256=?',(key,)).fetchone():
+                    db.execute('INSERT INTO eligibility_event_payloads VALUES (?,?)',(key,zlib.compress(data,level=1)))
+                self._event(db,job_id,'HOST_ELIGIBILITY_UPDATED' if available else
+                    'HOST_ELIGIBILITY_RECHECK_PENDING' if retain_queued else 'HOST_ELIGIBILITY_HOLD',dict(eligibility_sha256=key))
+            return available
+
+        with (self._connection() if _db is None else nullcontext(_db)) as db:
             raw=db.execute(query,(job_id,)).fetchone()
             if raw is None or raw['state']!='QUEUED':return False
-            # The stored decision is canonical JSON. No full row decode or
-            # write transaction is needed for the usual unchanged decision.
+            # The usual unchanged decision requires no write transaction.
             if same(raw):return self.eligible(json.loads(raw['request']),eligibility)
-            # Upgrade on the same connection, then re-read under the write
-            # lock: another process may have claimed/cancelled the job.
+            if _db is not None:
+                return apply(db, raw)
+            # Upgrade on the same connection and re-read under the write
+            # lock; another process may have claimed/cancelled the job.
             with db:
                 db.execute('BEGIN IMMEDIATE')
-                raw=db.execute(query,(job_id,)).fetchone()
-                if raw is None or raw['state']!='QUEUED':return False
-                available=self.eligible(json.loads(raw['request']),eligibility)
-                state='QUEUED' if available else 'CANCELLED'
-                if not same(raw) or raw['state']!=state:
-                    if raw['eligibility']!=persistent or raw['state']!=state:
-                        db.execute('UPDATE jobs SET eligibility=?,state=?,updated_epoch=? WHERE job_id=?',(persistent,state,time.time(),job_id))
-                    if self.split_eligibility and raw['eligibility_ephemeral']!=transient:
-                        self._write_eligibility_ephemeral(db,job_id,transient)
-                    data=encoded.encode();key=hashlib.sha256(data).hexdigest()
-                    # Repeated host decisions already have a lossless event
-                    # payload; do not compress the same bytes again.
-                    if not db.execute('SELECT 1 FROM eligibility_event_payloads WHERE sha256=?',(key,)).fetchone():
-                        db.execute('INSERT INTO eligibility_event_payloads VALUES (?,?)',(key,zlib.compress(data,level=1)))
-                    self._event(db,job_id,'HOST_ELIGIBILITY_UPDATED' if available else 'HOST_ELIGIBILITY_HOLD',dict(eligibility_sha256=key))
-                return available
+                return apply(db, db.execute(query,(job_id,)).fetchone())
+
+    def set_eligibility_many(self, decisions):
+        """Refresh a bounded readiness batch in one durable transaction."""
+        if not decisions:
+            return {}
+        with self._connection(write=True) as db:
+            return {job:self.set_eligibility(job,decision,_db=db) for job,decision in decisions.items()}
 
     def cancel(self, method, job_id, *, cancellation=None):
         with self._connection(write=True) as db:

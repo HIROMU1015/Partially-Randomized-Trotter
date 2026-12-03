@@ -60,6 +60,14 @@ def _independent_free_sample(roots, tick):
     return min(shutil.disk_usage(root).free for root in paths)
 
 
+def independent_reserve_boundary(limit, observation):
+    """Leave at least 10 GiB (or 20% of a tiny quota) and recent growth reserve."""
+    growth = observation.get('recent_growth_bytes', 0)
+    if type(growth) is not int or growth < 0:
+        growth = 0
+    return limit-max(min(10*1024**3,limit//5),2*growth)
+
+
 def reusable_low_water_sample(policy, observation, age, *, max_age=STALE_LOW_WATER_SECONDS, initial_scan=False):
     """Estimate delayed low-water usage from the measured bytes and real free space.
 
@@ -70,6 +78,10 @@ def reusable_low_water_sample(policy, observation, age, *, max_age=STALE_LOW_WAT
     changes are an operational estimate, not a certified per-tree bound.
     """
     if not 0 <= age < max_age or observation.get('reason') is not None:
+        return None
+    historical_epoch = observation.get('historical_subtotal_epoch')
+    if historical_epoch is not None and (type(historical_epoch) not in (int,float)
+            or not 0 <= time.time()-historical_epoch < HISTORICAL_STORAGE_RECHECK):
         return None
     used=observation.get('used_bytes');old_free=observation.get('filesystem_free_bytes')
     filesystem_only = policy.get('filesystem_only') is True and observation.get('filesystem_only') is True
@@ -89,8 +101,12 @@ def reusable_low_water_sample(policy, observation, age, *, max_age=STALE_LOW_WAT
     estimate=None if filesystem_only else used+max(0,old_free-free)
     boundary=(policy['limit_bytes']*80//100 if initial_scan else
               min(start,policy['limit_bytes']*80//100) if long else start)
+    reserve_lease = long and observation.get('independent_reserve_lease') is True
+    if reserve_lease:
+        boundary = independent_reserve_boundary(policy['limit_bytes'], observation)
     if (free<minimum or not filesystem_only and
-            (estimate>=boundary or long and not initial_scan and (used>target or observation.get('reclaim_pending')))):
+            (estimate>=boundary or long and not initial_scan and not reserve_lease
+             and (used>target or observation.get('reclaim_pending')))):
         return None
     report=dict(observation,filesystem_free_bytes=free,measurement_in_progress=True,
                 measurement_age_seconds=age)
@@ -709,7 +725,10 @@ class IncrementalStorageLedger:
                 if identity in seen_dirs:raise ValueError('Repeated directory inode; use du')
                 seen_dirs.add(identity)
                 old=self.directories.get(path)
-                if old is not None and old[0]==before:children=old[1]
+                # Multiple directory mutations can share one filesystem
+                # timestamp tick. Never reuse freshly changed membership.
+                stable = time.time_ns()-max(before[-2:]) >= 1_000_000_000
+                if old is not None and old[0]==before and stable:children=old[1]
                 else:
                     with os.scandir(path) as directory:children=tuple(sorted(entry.name for entry in directory))
                 if self.signature(path.lstat())!=before:raise ValueError('Directory changed during inventory')
@@ -787,6 +806,99 @@ def policy_used_bytes(policy,roots,*,timeout,excluded_paths=(),observations=None
     return ledger.measure(roots,timeout=timeout,du=exact)
 
 
+HISTORICAL_STORAGE_RECHECK = 1200
+
+
+def _historical_storage_measure(policy, identity, sample, *, timeout, observations):
+    """Bounded reuse of ended namespaces, never a permanent read-only seal.
+
+    Measure active RUNs plus shared caches/archives each time. Charge the
+    old namespaces separately (cross-scope hardlinks may be overcounted).
+    A changed session inventory, a lease expiry or inadequate hard-quota
+    reserve requires the original joint scan.
+    """
+    roots = policy['roots']
+    if (not _cleanup_on_completion(policy) or len(roots) != 1
+            or not parallel_storage_scan(policy) or identity.get('excluded_paths')
+            or identity.get('sealed_roots')):
+        return None
+    molecule = Path(roots[0]).resolve()
+    if not is_molecule_directory(molecule):
+        return None
+    start = time.monotonic()
+    cache = sample.with_suffix('.ended-subtotals.json')
+
+    def generation():
+        result = {}
+        for run in molecule.iterdir():
+            if not run_molecule(run) or run.is_symlink() or not run.is_dir():
+                continue
+            ended = _ended_namespace_generation(run)
+            if ended is not None:
+                info = run.stat()
+                result[str(run)] = [info.st_dev,info.st_ino,ended]
+        return result
+
+    try:
+        previous = json.loads(sample.read_bytes())
+        report = previous['report']
+        if (previous['policy'] != identity or report.get('accepting_new_jobs') is not True
+                or type(report.get('used_bytes')) is not int
+                or report['used_bytes'] >= independent_reserve_boundary(policy['limit_bytes'],report)):
+            return None
+        binding = generation()
+        if not binding:
+            return None
+        free = shutil.disk_usage(molecule).free
+        try:
+            saved = json.loads(cache.read_bytes())
+        except (OSError,ValueError):
+            saved = {}
+        if not isinstance(saved,dict):
+            saved = {}
+        if saved.get('policy') == identity and saved.get('generation') == binding:
+            age = time.time()-saved['epoch']
+            if not 0 <= age < HISTORICAL_STORAGE_RECHECK:
+                cache.unlink(missing_ok=True)
+                return None  # Periodic exact joint reconciliation.
+            subtotal = saved['bytes']
+            if type(subtotal) is not int or subtotal < 0:
+                return None
+            historical_loss = max(0,saved['free_bytes']-free)
+            reused = True
+        else:
+            # First measurement of this closed generation. No extra scan of
+            # active trees: the two disjoint scans replace one joint walk.
+            old = {}
+            subtotal = _parallel_used_bytes(binding,timeout=timeout,excluded_paths=(),observations=old)
+            if generation() != binding:
+                return None
+            saved = dict(policy=identity,generation=binding,epoch=time.time(),
+                         bytes=subtotal,free_bytes=shutil.disk_usage(molecule).free,subtotals=old)
+            atomic_json(cache,saved)
+            historical_loss = max(0,free-saved['free_bytes'])
+            reused = False
+        remaining = timeout-(time.monotonic()-start)
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired('historical storage measurement',timeout)
+        current = {}
+        active = _parallel_used_bytes(roots,timeout=remaining,excluded_paths=tuple(binding),observations=current)
+        if generation() != binding:
+            cache.unlink(missing_ok=True)
+            return None
+        loss = max(historical_loss,saved['free_bytes']-shutil.disk_usage(molecule).free,0)
+        used = active+subtotal+loss
+        if used >= independent_reserve_boundary(policy['limit_bytes'],report):
+            return None
+        observations.update(current)
+        observations.update({name:dict(row,reused=reused) for name,row in saved['subtotals'].items()})
+        observations[str(molecule)]['historical_subtotal_epoch'] = saved['epoch']
+        observations[str(molecule)]['historical_free_loss_bytes'] = loss
+        return used,False  # Not an immutable or certified upper bound.
+    except (OSError,ValueError,KeyError,TypeError):
+        return None
+
+
 def measure_compute_storage(policy, identity, sample, *, timeout, observations, reclaim_start):
     """Reuse verified, immutable history for the low-water admission decision."""
     roots = policy['roots']
@@ -803,7 +915,14 @@ def measure_compute_storage(policy, identity, sample, *, timeout, observations, 
                                  observations=observations), False
 
     if not sealed:
-        return full(timeout)
+        started = time.monotonic()
+        historical = _historical_storage_measure(policy,identity,sample,timeout=timeout,observations=observations)
+        if historical is not None:
+            return historical
+        remaining = timeout-(time.monotonic()-started)
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired('storage measurement',timeout)
+        return full(remaining)
     active = [p for p in roots if not any(Path(p).is_relative_to(parent) for parent in sealed)]
     # The walker resolves its roots. Prune sealed paths even when a monitored
     # ancestor was configured through an alias.
@@ -1840,7 +1959,7 @@ def _compact_metadata_packs(policy, spools, pbs_runs):
     return 0, 0
 
 
-def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=False, diagnostics=None):
+def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=False, diagnostics=None, live=False):
     entries = list(directory.iterdir())
     if any(path.resolve() != path or not path.is_file() or path.suffix not in ('.pack', '.idx', '.rev')
            for path in entries):
@@ -1881,14 +2000,14 @@ def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=Fa
         if _packed_objects(stage) != originals:
             raise ValueError('Compacted metadata pack has a different object set')
         after = sum(path.stat().st_blocks * 512 for path in stage.iterdir())
-        if after >= before:
+        if after > before or after == before and not live:
             if diagnostics is not None:
                 diagnostics['no_savings']=True
             return 0
         if storage_stopping():
             return 0
         try:
-            exchanged = _exchange_pack_directories(stage, directory)
+            exchanged = False if live else _exchange_pack_directories(stage, directory)
         except OSError as error:
             if not allow_publish_replace or error.errno not in (errno.EINVAL,errno.ENOTSUP,errno.EOPNOTSUPP,errno.EXDEV,errno.ENOSYS):
                 raise
@@ -2031,6 +2150,9 @@ def allocation_storage_report(policy, sample, *, max_age=30, fingerprint=None, s
                         and used <= reclaim_watermarks(policy['limit_bytes'],proactive=True,policy=policy)[1]):
                     return unavailable
         if 0 <= age <= max_age:
+            history_epoch = report.get('historical_subtotal_epoch')
+            if history_epoch is not None and not 0 <= time.time()-history_epoch < HISTORICAL_STORAGE_RECHECK:
+                return unavailable
             return report
         # The first full sweep after switching sessions need not block
         # intake when a same-boot, positive previous sample still has ample
@@ -2052,6 +2174,8 @@ def allocation_storage_report(policy, sample, *, max_age=30, fingerprint=None, s
                 pass
         used = report.get('used_bytes')
         measured = report.get('measurement_seconds')
+        if age > max_age and report.get('independent_reserve_lease') is True and report.get('accepting_new_jobs') is True:
+            return unavailable
         if (0 <= age <= max_age+600 and type(used) is int and 0 <= used <= policy['limit_bytes']*95//100
                 and report.get('accepting_new_jobs') is True and type(measured) in (int,float)
                 and 0 <= measured <= 600):
@@ -2255,6 +2379,23 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
             if measurement_only:
                 measured['admission_sample'] = True
                 measured['root_subtotals'] = observations
+                history_epochs = [row['historical_subtotal_epoch'] for row in observations.values()
+                                  if 'historical_subtotal_epoch' in row]
+                if history_epochs:
+                    measured.update(used_bytes_estimate=True,historical_subtotal_epoch=min(history_epochs))
+                if _cleanup_on_completion(policy) and type(measured.get('used_bytes')) is int:
+                    growth = 0
+                    try:
+                        previous = json.loads(sample.read_bytes())
+                        old = previous['report']['used_bytes']
+                        if previous['policy'] == identity and type(old) is int:
+                            elapsed = max(1,time.time()-previous['sampled_epoch'])
+                            # Scale positive observed growth to one lease.
+                            growth = int(max(0,measured['used_bytes']-old) *
+                                         min(4,INDEPENDENT_LOW_WATER_SECONDS/elapsed))
+                    except (OSError, ValueError, KeyError, TypeError):
+                        pass
+                    measured.update(independent_reserve_lease=True,recent_growth_bytes=growth)
             measured['measurement_seconds'] = time.monotonic()-started
             stop = getattr(_storage_thread, 'stop', None)
             if measurement_only and measured.get('measurement_error') == 'TimeoutExpired' and stop is not None and stop.is_set():
@@ -2512,9 +2653,13 @@ def _share_ended_terminal_pf_sources(part, target, excluded, stop):
 
 def _compact_ended_metadata_cache(part, scratch_root, excluded, stop):
     """The ended RUN's import caches may contain many overlapping full packs."""
+    return _compact_metadata_root(part.parent/'preparation-metadata', scratch_root, excluded, stop)
+
+
+def _compact_metadata_root(root, scratch_root, excluded, stop, *, live=False):
+    """Compact only exact object unions, using the importer's existing lock."""
     if scratch_root is None:
         return 0
-    root=part.parent/'preparation-metadata'
     if not root.is_dir() or root.resolve()!=root or _overlaps_exclusion(root,excluded):
         return 0
     reclaimed=0
@@ -2528,7 +2673,7 @@ def _compact_ended_metadata_cache(part, scratch_root, excluded, stop):
                     or not stat.S_ISREG(lock.lstat().st_mode)):
                 continue
             packs=list(directory.glob('*.pack'))
-            if len(packs)<8 or sum(p.stat().st_blocks*512 for p in packs)<256*1024**2:
+            if len(packs)<16 and (len(packs)<8 or sum(p.stat().st_blocks*512 for p in packs)<256*1024**2):
                 continue
             with lock.open('r+b') as owner:
                 fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -2547,7 +2692,7 @@ def _compact_ended_metadata_cache(part, scratch_root, excluded, stop):
                 except FileNotFoundError:
                     pass
                 details={}
-                amount=_compact_pack_directory(directory,scratch_root,allow_publish_replace=True,diagnostics=details)
+                amount=_compact_pack_directory(directory,scratch_root,allow_publish_replace=True,diagnostics=details,live=live)
                 reclaimed+=amount
                 if amount or details.get('no_savings'):
                     atomic_json(marker,dict(inventory=inventory()))
@@ -2556,7 +2701,40 @@ def _compact_ended_metadata_cache(part, scratch_root, excluded, stop):
     return reclaimed
 
 
-def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=(), diagnostics=None, scratch_root=None):
+def _checked_ended_namespace_generation(run):
+    def read(path):
+        if path.is_symlink():
+            raise ValueError('Unexpected session receipt symlink')
+        return json.loads(path.read_bytes())
+    sessions = sorted((run/'allocations').iterdir())
+    if not sessions:
+        return False
+    for directory in sessions:
+        if not directory.is_dir() or directory.resolve() != directory:
+            return False
+        end = read(directory/'SESSION_END.json')
+        if end.get('reason') == 'DETACHED_BEFORE_START':
+            if (directory/'SESSION_START.json').exists():
+                return False
+            continue
+        start = read(directory/'SESSION_START.json')
+        if (end.get('reason') != 'WORKER_EXIT' or end.get('returncode') != 0
+                or not start.get('job_id') or start['epoch'] > end['epoch']):
+            return False
+    return [[path.name, (path/'SESSION_END.json').stat().st_mtime_ns,
+                 (path/'SESSION_START.json').stat().st_mtime_ns if (path/'SESSION_START.json').exists() else None]
+                for path in sessions]
+
+
+
+def _ended_namespace_generation(run):
+    try:
+        return _checked_ended_namespace_generation(run) or None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=(), diagnostics=None, scratch_root=None, namespaces=None):
     """Recover clean checkout copies stranded before the normal PF cleanup."""
     try:
         from .rpe_saved_layout import provider_workspaces
@@ -2578,24 +2756,6 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
             raise ValueError('Unexpected symlink in saved package: ' + str(path))
         return json.loads(path.read_bytes())
 
-    def ended(run):
-        sessions = [path for path in (run/'allocations').iterdir() if path.is_dir()]
-        if not sessions:
-            return False
-        for directory in sessions:
-            if directory.resolve() != directory:
-                return False
-            end = read(directory/'SESSION_END.json')
-            if end.get('reason') == 'DETACHED_BEFORE_START':
-                if (directory/'SESSION_START.json').exists():
-                    return False
-                continue
-            start = read(directory/'SESSION_START.json')
-            if (end.get('reason') != 'WORKER_EXIT' or end.get('returncode') != 0
-                    or not start.get('job_id') or start['epoch'] > end['epoch']):
-                return False
-        return tuple(sorted(path.name for path in sessions))
-
     def request_paths(value):
         if isinstance(value, str) and value.startswith('/'):
             yield Path(value)
@@ -2607,10 +2767,15 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
             for item in value:
                 yield from request_paths(item)
 
-    for handoff in sorted(Path(pbs_runs).glob('*/independent-search/parts/*/STOP_REQUESTED.json')):
+    handoffs = (Path(pbs_runs).glob('*/independent-search/parts/*/STOP_REQUESTED.json')
+                if namespaces is None else (path for namespace in namespaces
+                  for path in namespace.glob('independent-search/parts/*/STOP_REQUESTED.json')))
+    for handoff in sorted(handoffs):
         if stop is not None and stop.is_set():
             break
         part = handoff.parent
+        if namespaces is not None and part.parents[2] not in namespaces:
+            continue
         if (part.resolve() != part or not any(part.is_relative_to(root) for root in monitored)
                 or any(part.is_relative_to(path) for path in excluded)):
             continue
@@ -2620,7 +2785,7 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
                 continue
             with lock.open('r+b') as owner:
                 fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                generation = ended(part.parents[2])
+                generation = _ended_namespace_generation(part.parents[2])
                 if read(handoff).get('reason') != 'PBS_BLOCK_HANDOFF' or not generation:
                     continue
                 spec = read(part/'ROUND.json')
@@ -2651,7 +2816,7 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
                 if spec.get('executor',{}).get('distributed',{}).get('preparation',{}).get('compact_held_pf_source') is not True:
                     continue
                 workspaces = set(provider_workspaces(part))
-                trees, freed = _compact_ended_fixed_trees(part, workspaces, generation,
+                trees, freed = _compact_ended_fixed_trees(part, workspaces, tuple(row[0] for row in generation),
                                                           excluded,target-reclaimed,stop)
                 compacted += trees
                 reclaimed += freed
@@ -2692,11 +2857,13 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
                         compacted += 1
                         reclaimed += freed
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            if diagnostics is not None:
+                diagnostics['ended_history_deferred'] = True
             continue
     return compacted, reclaimed
 
 
-def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cache_directories=(), du_timeout=150):
+def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cache_directories=(), du_timeout=150, active_namespace=None, progress=None):
     """Clean terminal copies while the independent admission sampler runs.
 
     The returned counts/bytes are cleanup diagnostics only. The next actual
@@ -2704,18 +2871,20 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
     from a live quota measurement.
     """
     completion = _cleanup_on_completion(policy)
-    reconciled = reconcile_transferred_workspaces(policy, spools) if completion else None
+    scoped = (active_namespace is not None and pbs_runs is not None
+              and is_molecule_directory(Path(pbs_runs).resolve()))
+    reconciled = reconcile_transferred_workspaces(policy, spools) if completion and not scoped else None
     if reconciled is not None and reconciled['status'] != 'CHECKED':
         return reconciled
     if storage_stopping():
         return reconciled or dict(status='NO_PRESSURE',copied_files=0,shared_files=0,shared_bytes=0)
     target_bytes = duplicate_reclaim_target(measured) if 'reason' in measured else 0
-    if not target_bytes:
+    if not target_bytes and not scoped:
         return reconciled or dict(status='NO_PRESSURE', copied_files=0, shared_bytes=0)
     roots = policy['roots']
     candidates = list(spools)
     independent = []
-    if pbs_runs:
+    if pbs_runs and not scoped:
         candidates.extend(Path(pbs_runs).glob('*/workers/*'))
         independent = list(Path(pbs_runs).glob('*/independent-search/parts/*/worker'))
         candidates.extend(independent)
@@ -2729,11 +2898,134 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
         except BlockingIOError:
             return dict(status='CLEANUP_ALREADY_RUNNING')
         exclusions = _cleanup_exclusions(policy)
+        extra = {}
+        def publish_progress(stage, **counts):
+            if progress is not None:
+                progress(dict(status='CLEANUP_IN_PROGRESS',stage=stage,**extra,**counts))
+        selected_ended = None
+        active_reconcile_checked = False
+        if scoped:
+            molecule = Path(pbs_runs).resolve()
+            namespace = Path(active_namespace).resolve()
+            if (namespace.parent != molecule or not is_molecule_directory(molecule)
+                    or not any(molecule == Path(root).resolve() for root in roots)):
+                return dict(status='CLEANUP_SCOPE_UNAVAILABLE')
+            scratch = lock.parent
+            if not any(scratch.is_relative_to(Path(root).resolve()) for root in roots):
+                extra['reclaimed_shared_metadata_bytes'] = _compact_metadata_root(
+                    molecule/'cache/preparation-metadata',scratch,exclusions,
+                    getattr(_storage_thread,'stop',None),live=True)
+                publish_progress('SHARED_METADATA')
+            # Prioritize active, terminal legacy delivery bundles before
+            # expensive historical repair. These archives preserve exact bytes.
+            from .rpe_pbs_delivery_retention import compact
+            extra['reclaimed_delivery_bytes'] = 0
+            for part in sorted(namespace.glob('independent-search/parts/*')):
+                if storage_stopping():
+                    break
+                if (not (part/'preparation/BUNDLE_CACHE.jsonl').is_file()
+                        or _overlaps_exclusion(part,exclusions)
+                        or _overlaps_exclusion(molecule/'cache/artifacts',exclusions)
+                        or _overlaps_exclusion(molecule/'archives/delivery-cache',exclusions)):
+                    continue
+                try:
+                    for _ in range(2):
+                        if storage_stopping():
+                            break
+                        archived = compact(part,max_bundles=24,apply=True,active=True,
+                                           reconcile_shared=bool(target_bytes),throttle_shared=True)
+                        net = max(0,archived.get('net_bytes',0))
+                        extra['reclaimed_delivery_bytes'] += net
+                        publish_progress('DELIVERY_CACHE')
+                        if not net:
+                            break
+                except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError):
+                    continue
+            # Rotation exists only for historical repairs. Do not keep
+            # traversing every old RUN when ordinary completion cleanup
+            # already handles the current namespace.
+            history_marker = lock.with_name('STORAGE_ENDED_CLEANUP.json')
+            try:
+                history = json.loads(history_marker.read_bytes())
+                if not isinstance(history,dict):
+                    history = {}
+            except (OSError, ValueError):
+                history = {}
+            if target_bytes > sum(extra.values()) and not storage_stopping():
+                ended = []
+                for run in molecule.iterdir():
+                    if run == namespace or not run_molecule(run) or _overlaps_exclusion(run,exclusions):
+                        continue
+                    generation = _ended_namespace_generation(run)
+                    if generation is None:
+                        continue
+                    previous = history.get(str(run),{})
+                    if not isinstance(previous,dict):
+                        previous = {}
+                    checked = previous.get('epoch',0) if previous.get('generation') == generation else 0
+                    # A complete pass with no more verified savings is cold;
+                    # a partial pass gets another turn after the other RUNs.
+                    delay = 21600 if previous.get('complete') else 1800
+                    if time.time()-checked >= delay:
+                        ended.append((checked,str(run),generation))
+                if ended:
+                    _, name, generation = min(ended)
+                    selected_ended = Path(name)
+                    history[name] = dict(generation=generation,epoch=time.time(),complete=False)
+                    atomic_json(history_marker,history)
+                    old_delivery_progress = False
+                    for part in sorted(selected_ended.glob('independent-search/parts/*')):
+                        if storage_stopping():
+                            break
+                        if (not (part/'preparation/BUNDLE_CACHE.jsonl').is_file()
+                                or _overlaps_exclusion(part,exclusions)
+                                or _overlaps_exclusion(molecule/'cache/artifacts',exclusions)
+                                or _overlaps_exclusion(molecule/'archives/delivery-cache',exclusions)):
+                            continue
+                        try:
+                            archived = compact(part,max_bundles=24,apply=True,preserve_referenced=True)
+                            net = max(0,archived.get('net_bytes',0))
+                            extra['reclaimed_delivery_bytes'] += net
+                            old_delivery_progress |= bool(net)
+                            publish_progress('ENDED_DELIVERY_CACHE')
+                        except (OSError,ValueError,KeyError,TypeError,sqlite3.Error,subprocess.SubprocessError):
+                            # A still-owned or changed original must remain.
+                            old_delivery_progress = True
+            # Completion already removes acknowledged copies immediately.
+            # The broad fallback sweep catches omissions, not every poll.
+            reconcile_marker = Path(policy['sample_path']).with_name('STORAGE_ACTIVE_RECONCILE.json')
+            try:
+                previous_reconcile = json.loads(reconcile_marker.read_bytes())
+            except (OSError,ValueError):
+                previous_reconcile = {}
+            if not isinstance(previous_reconcile,dict):
+                previous_reconcile = {}
+            active_reconcile_checked = (not storage_stopping() and (
+                previous_reconcile.get('namespace') != str(namespace)
+                or time.time()-previous_reconcile.get('epoch',0) >= 1800))
+            if active_reconcile_checked:
+                reconciled = _reconcile_transferred_workspaces(policy,spools)
+                # Continue promptly if the fallback actually found omissions.
+                saved = bool(reconciled.get('copied_files') or reconciled.get('shared_bytes'))
+                atomic_json(reconcile_marker,dict(namespace=str(namespace),epoch=0 if saved else time.time()))
+                publish_progress('ACTIVE_RECONCILE',**{k:v for k,v in reconciled.items() if k!='status'})
+            else:
+                candidates = []
+            selected_namespaces = ([namespace] if active_reconcile_checked else []) + (
+                [selected_ended] if selected_ended else [])
+            independent = [p for run in selected_namespaces
+                           for p in run.glob('independent-search/parts/*/worker')]
+            candidates.extend(independent)
+            if selected_ended:
+                candidates.extend(selected_ended.glob('workers/*'))
+            if not target_bytes or storage_stopping():
+                return dict(reconciled or dict(status='CHECKED',copied_files=0,shared_files=0,shared_bytes=0),
+                            active_reconcile_checked=active_reconcile_checked,**extra)
         shared = share_independent_q3_copies(independent, roots, target_bytes, excluded=exclusions)
         used = measured['used_bytes']
         goal = max(0, used-target_bytes)
         reconciled = reconciled or dict(copied_files=0, shared_files=0, shared_bytes=0)
-        estimated = max(0, used-shared['bytes']-reconciled['shared_bytes'])
+        estimated = max(0, used-shared['bytes']-reconciled['shared_bytes']-sum(extra.values()))
         estimated, removed = _reclaim(candidates, roots, estimated, goal,
             du_timeout=du_timeout, excluded_paths=exclusions, remeasure=False)
         pack_bytes = 0
@@ -2743,11 +3035,11 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
         evicted = 0
         caches = list(cache_directories)
         if pbs_runs:
-            from .rpe_pbs_paths import is_molecule_directory
             if is_molecule_directory(Path(pbs_runs)):
                 caches.append(Path(pbs_runs)/'cache/dp')
             for pattern in ('*/independent-search/parts/dp-cache', '*/independent-search/parts/*/dp-cache'):
-                caches.extend(Path(pbs_runs).glob(pattern))
+                paths = Path(pbs_runs).glob(pattern)
+                caches.extend(path for path in paths if not scoped or any(path.is_relative_to(run) for run in selected_namespaces))
         for path in dict.fromkeys(map(Path,caches)):
             if estimated <= goal or storage_stopping():
                 break
@@ -2765,15 +3057,26 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
         result = dict(status='CHECKED', copied_files=removed+reconciled['copied_files'],
                       shared_files=shared['files']+reconciled['shared_files'],
                       shared_bytes=shared['bytes']+pack_bytes+reconciled['shared_bytes'],
-                      evicted_prefix_checkpoints=evicted)
-        if pbs_runs and estimated > goal and not storage_stopping() and policy.get('reclaim_ended_provider_sources') is True:
+                      evicted_prefix_checkpoints=evicted, **extra)
+        publish_progress('CURRENT_AND_SELECTED_HISTORY',**{k:v for k,v in result.items() if k!='status' and k not in extra})
+        if pbs_runs and (not scoped or selected_ended is not None) and estimated > goal and not storage_stopping() and policy.get('reclaim_ended_provider_sources') is True:
             compacted, bytes_freed = _compact_ended_provider_copies(
                 pbs_runs, roots, estimated-goal, excluded_paths=exclusions,diagnostics=result,
-                scratch_root=Path(policy.get('exclusion_file',policy['sample_path'])).parent)
+                scratch_root=Path(policy.get('exclusion_file',policy['sample_path'])).parent,
+                namespaces={selected_ended} if scoped else None)
             result.update(compacted_provider_workspaces=compacted,
                           reclaimed_provider_bytes=bytes_freed-result.get('reclaimed_ended_history_bytes',0)
                               -result.get('reclaimed_ended_metadata_bytes',0)
                               -result.get('reclaimed_ended_worker_source_bytes',0))
+            if scoped:
+                history[str(selected_ended)].update(epoch=time.time(),
+                    complete=not storage_stopping() and not result.get('ended_history_deferred')
+                    and not old_delivery_progress and bytes_freed < estimated-goal)
+                atomic_json(history_marker,history)
+        if scoped:
+            result['active_reconcile_checked'] = active_reconcile_checked
+        if storage_stopping():
+            result['status'] = 'INTERRUPTED'
         return result
 
 

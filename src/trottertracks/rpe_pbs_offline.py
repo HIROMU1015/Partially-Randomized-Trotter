@@ -11,6 +11,7 @@ import math
 from fractions import Fraction
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import subprocess
 import time
@@ -1162,6 +1163,7 @@ class OfflineSearch:
                 self.profile['slot_policy']['q3_trial_memory_bytes'] = q3_memory
             if plan['round'].get('hchain'):
                 self.profile['slot_policy'].update(mixed_cold_preparation_trials=True,
+                    mixed_hchain_compile_shape_trials=True,
                     preparation_trial_memory_bytes=plan['settings'].get('memory_bytes_per_task') or 0)
         self.directory = Path(directory)/'offline-search'
         if self.independent:
@@ -1289,6 +1291,166 @@ class OfflineSearch:
             atomic(self.part/'STOP_REQUESTED.json', {'reason': 'PBS_BLOCK_HANDOFF' if self.independent else 'PBS_OFFLINE_HANDOFF',
                                                    'requested_epoch':clock['epoch'],'clock_id':clock['clock_id']})
 
+    def _settled_release_child(self):
+        """Only a quiescent, explicitly version-draining independent child."""
+        if not self.independent or self.part is None:
+            return False
+        try:
+            allocation = Path(self.profile['pbs']['allocation_dir'])
+            control = read(allocation/'CONTROL.json')
+            update = control.get('transport_release_update')
+            if (control.get('stop') is not True or not isinstance(update,dict)
+                    or not update.get('worker_source') or not update.get('worker_root')
+                    or (self.directory/'STOP_REQUESTED.json').exists()
+                    or read(self.part/'STOP_REQUESTED.json').get('reason') != 'PBS_BLOCK_HANDOFF'):
+                return False
+            queue = self.part/'distributed/QUEUE.sqlite3'
+            if not queue.is_file():
+                return False
+            with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                rows=db.execute("SELECT job_id,method,state,attempt_id,request_sha256,detail,request FROM jobs "
+                    "WHERE state IN ('ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER','UNKNOWN')").fetchall()
+            from .rpe_pbs_release_interruption import release_compile, compile_outputs_absent
+            for job,method,state,attempt,sha,detail,raw_request in rows:
+                if state != 'UNKNOWN' or not attempt:
+                    return False
+                detail=json.loads(detail)
+                worker=self.part/'worker'/job/attempt
+                if method.startswith('PREPARATION:'):
+                    row=dict(method=method,request=json.loads(raw_request))
+                    if (not release_compile(row) or not compile_outputs_absent(row,worker)
+                            or detail.get('reason')!='OPERATOR_PBS_ATTEMPT_STOP'):
+                        return False
+                marker=read(worker/'PBS_RELEASE_HANDOFF_RETRY.json')
+                owner=marker['owner']
+                proof=detail.get('pbs_attempt_exit') or {}
+                worker_state=read(worker/'WORKER_STATE.json')
+                interruption=read(worker/'PBS_ATTEMPT_INTERRUPTED.json')
+                receipt=read(worker/'PROCESS_RETURN.json')
+                # This module may be bundled alongside an older fixed
+                # checkout whose recovery helper does not know shell exit
+                # statuses. The exact release marker and owner proof below
+                # remain mandatory for either representation.
+                code, sig = receipt.get('returncode'), receipt.get('signal')
+                stopped_receipt = ((code is None and type(sig) is int and sig in (2,9,15))
+                                   or (sig is None and type(code) is int and code in (130,137,143)))
+                if (marker.get('release_update')!=update or detail.get('resource_released') is not True
+                        or detail.get('collection_retry_pending')
+                        or proof.get('session_ended') is not True or proof.get('operator_stop') is not True
+                        or any(proof.get(k)!=v for k,v in owner.items())
+                        or owner.get('job_id')!=job or owner.get('attempt_id')!=attempt
+                        or owner.get('request_sha256')!=sha or owner.get('allocation_dir')!=str(allocation)
+                        or worker_state.get('state')!='UNKNOWN'
+                        or worker_state.get('detail',{}).get('resource_released') is not True
+                        or worker_state.get('detail',{}).get('pbs_attempt_exit')!=proof
+                        or interruption.get('action')!='SIGNAL_ADAPTER_GROUP'
+                        or any(interruption.get(k)!=v for k,v in owner.items())
+                        or not stopped_receipt
+                        or receipt.get('automatic_retry') is not False):
+                    return False
+                with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            return True
+        except (OSError,ValueError,KeyError,TypeError,sqlite3.Error,AttributeError):
+            return False
+
+    def _fast_release_interruptions(self, now, update):
+        """Each compute node initiates only its own approved release stops."""
+        if (not isinstance(update,dict) or not any(k in update for k in ('q3_drain_grace_seconds','compile_drain_grace_seconds'))
+                or not self.independent or self.part is None
+                or (self.directory/'STOP_REQUESTED.json').exists()):
+            return False
+        from .rpe_pbs_release_interruption import release_q3_grace, request_part_interruptions
+        grace=release_q3_grace(update)
+        compile_grace=update.get('compile_drain_grace_seconds')
+        graces=[v for v in (grace,compile_grace) if type(v) is int and v>=0]
+        if not graces:
+            return False
+        since=getattr(self,'release_q3_since',None)
+        if since is None:
+            self.release_q3_since=since=now
+        if now-since<min(graces) or now<getattr(self,'release_q3_check',0):
+            return True
+        self.release_q3_check=now+5
+        allocation=Path(self.profile['pbs']['allocation_dir'])
+        try:
+            if compile_grace is None:
+                request_part_interruptions(self.part,allocation.parents[1],
+                    {self.profile['host_id']:allocation.name},update)
+            else:
+                request_part_interruptions(self.part,allocation.parents[1],
+                    {self.profile['host_id']:allocation.name},update,
+                    include_q3=grace is not None and now-since>=grace,
+                    include_compile=now-since>=compile_grace)
+        except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
+            pass  # Exact evidence is required; a transient failure is retried.
+        return True
+
+    def _release_child_only_tracker(self):
+        """Inspect only the tracked controller's own remaining children."""
+        try:
+            root=Path('/proc')/str(self.process.pid)
+            if root.stat().st_uid!=os.getuid():
+                return False
+            def children(process):
+                result=set()
+                for thread in (process/'task').iterdir():
+                    result.update((thread/'children').read_text().split())
+                return result
+            for name in children(root):
+                child=Path('/proc')/name
+                fields=(child/'stat').read_text().rsplit(')',1)[1].split()
+                if fields[0]=='Z':
+                    continue
+                if (child.stat().st_uid!=os.getuid()
+                        or int(fields[1])!=self.process.pid
+                        or b'multiprocessing.resource_tracker import main' not in (child/'cmdline').read_bytes()
+                        or children(child)):
+                    return False
+            return True
+        except (OSError,ValueError,TypeError,AttributeError,IndexError):
+            return False
+
+    def _interrupt_idle_release_child(self, now, *, idle_grace=60):
+        """Use the parent's original Popen, never a guessed PID or group.
+
+        Allow ordinary stop/report completion first. If a quiescent old
+        controller continues optional history/selector work, request its normal
+        KeyboardInterrupt cleanup. The keeper still must reap every child
+        and persist SESSION_END before any successor is attachable.
+        """
+        if getattr(self,'release_idle_terminated',False) or now < getattr(self,'release_idle_check',0):
+            return
+        self.release_idle_check=now+5
+        if not self._settled_release_child():
+            self.release_idle_since=None
+            return
+        if getattr(self,'release_idle_signalled',False):
+            # On old controller paths SIGINT may remove its poller/pool but
+            # leave a quiescent controller waiting on the resource tracker.
+            # Use only the parent's tracked Popen, never a guessed PID.
+            signalled_at=getattr(self,'release_idle_signal_at',now)
+            if now-signalled_at>=30 and self._release_child_only_tracker():
+                try:
+                    if self.process.poll() is None and self._settled_release_child() and self._release_child_only_tracker():
+                        self.process.send_signal(signal.SIGTERM)
+                        self.release_idle_terminated=True
+                except ProcessLookupError:
+                    pass
+            return
+        since=getattr(self,'release_idle_since',None)
+        if since is None:
+            self.release_idle_since=now
+        elif now-since>=idle_grace:
+            # Recheck on this iteration, immediately before the signal.
+            try:
+                if self.process.poll() is None:
+                    self.process.send_signal(signal.SIGINT)
+                    self.release_idle_signalled=True
+                    self.release_idle_signal_at=now
+            except ProcessLookupError:
+                pass
+
     def reserve_storage(self, storage):
         if self.storage_ready or self.parts_dir is None:
             return
@@ -1392,7 +1554,7 @@ class OfflineSearch:
             reasons=sorted(r for r in reasons if r), input_revision=revision))
         self.input_holds[part.name] = revision
 
-    def advance(self, *, disconnected, runnable, batch, stop=False, contact=None):
+    def advance(self, *, disconnected, runnable, batch, stop=False, contact=None, release_update=None):
         shared_stop = self.independent and self.plan['settings'].get('file_assignment_shared_stop') is True
         stop = stop or (shared_stop and (self.directory/'STOP_REQUESTED.json').exists())
         if self.process is not None:
@@ -1400,11 +1562,24 @@ class OfflineSearch:
                 self.request_stop()
             code = self.process.poll()
             if code is None:
-                if time.monotonic() >= self.next_export_at:
+                fast=False
+                if stop:
+                    now=time.monotonic()
+                    fast=self._fast_release_interruptions(now,release_update)
+                    if fast:
+                        from .rpe_pbs_release_interruption import FAST_IDLE_GRACE_SECONDS
+                        self._interrupt_idle_release_child(now,idle_grace=FAST_IDLE_GRACE_SECONDS)
+                    else:
+                        self._interrupt_idle_release_child(now)
+                # The independent child saves raw results in its own queue.
+                # During an explicit fast drain, do the normal export once
+                # on exit instead of repeatedly rescanning large histories.
+                if not fast and time.monotonic() >= self.next_export_at:
                     self.export(self.part)
                     if self.independent:
                         self.record_coverage(self.part)
-                        self._rotate_waiting_part()
+                        if not stop:
+                            self._rotate_waiting_part()
                     self.next_export_at = time.monotonic()+20
                 return True
             added = self.export(self.part)
@@ -1725,9 +1900,12 @@ class OfflineSearch:
                         if self.plan['settings'].get('file_assignment_shared_stop') is True:
                             old_profile['slot_policy'] = deepcopy(new_profile['slot_policy'])
                         else:
-                            for key in ('initial_slots','max_slots','resource_limits','measured_q3_cpu','adjacent_q3_trial_memory'):
+                            for key in ('initial_slots','max_slots','resource_limits','measured_q3_cpu',
+                                        'adjacent_q3_trial_memory','mixed_hchain_compile_shape_trials'):
                                 if key in new_profile['slot_policy']:
                                     old_profile.setdefault('slot_policy', {})[key] = new_profile['slot_policy'][key]
+                                elif key == 'mixed_hchain_compile_shape_trials':
+                                    old_profile.get('slot_policy', {}).pop(key, None)
                         old_quota = old_profile.get('storage_limit') or {}
                         new_quota = new_profile.get('storage_limit') or {}
                         old_limit, new_limit = old_quota.get('limit_bytes'), new_quota.get('limit_bytes')
@@ -1822,6 +2000,13 @@ class OfflineSearch:
             self.process = self.popen(command, stdin=subprocess.DEVNULL,
                                       stdout=log, stderr=subprocess.STDOUT, env=environment, **kwargs)
         self.part = path
+        self.release_idle_since=None
+        self.release_idle_check=0
+        self.release_idle_signalled=False
+        self.release_idle_terminated=False
+        self.release_idle_signal_at=None
+        self.release_q3_since=None
+        self.release_q3_check=0
         if self.independent:
             marker = path/'BLOCK_STATUS.json'
             previous = read(marker) if marker.is_file() else {}
@@ -2350,6 +2535,8 @@ def advance_independent(worker, control):
     try:
         arguments=dict(disconnected=False,runnable=not active and storage.get('accepting_new_jobs',True),
                        batch=max(1,worker.slots),stop=stopping)
+        if control.get('stop') is True and 'transport_release_update' in control:
+            arguments['release_update']=control['transport_release_update']
         if search.plan['settings'].get('partition_start_requires_contact') is True:
             if search.plan['settings'].get('partition_contact_protocol',1)==2:
                 token=control.get('contact')

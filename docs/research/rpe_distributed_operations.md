@@ -1424,13 +1424,31 @@ python3 -B scripts/rpe_pbs_file_assignment.py \
 
 通常の短縮経路は、工程2・3を計算ノード上の `--drain-and-inventory-for-release-update PLAN --release-file UPDATE --session HOST=TOKEN …` にまとめ、工程4・5をRomuTail側の `--prepare-release-update … --publish-after-prepare` にまとめる。終了待ちは計算ノード側で行い、毎回SSHを再接続しない。`--drain-wait-seconds`（既定600秒）は入口の待機時間だけであり、科学計算や予約の制限ではない。待機が満了した場合は `RELEASE_DRAIN_PENDING` を返し、STOP要求と所有を保持する。旧keeperで直接適用が必要な場合のみ、追加の計算ノード内 `--apply` を行う。配送受理と新版探索開始は区別する。接続障害時は既存の選択packet・終了証拠から照合を再開し、RomuTailの常設監視を新設しない。
 
+複数分子に共通の手元CLI `scripts/rpe_pbs_rollout.py` も使用できる。現在選択されたpacket・新版更新JSON（手元と配置済み同一内容）・配送inbox・実際の物理予約を指定する。
+
+```bash
+python3 -B scripts/rpe_pbs_rollout.py \
+  --prior PREVIOUS_PACKET --output NEW_PACKET \
+  --release-file UPDATE.json --remote-release-file /compute/path/UPDATE.json \
+  --remote-packet HOST=/compute/path/INBOX \
+  --node HOST=JOB_ID@COMPUTE_NODE \
+  --ssh-user USER --known-hosts KNOWN_HOSTS
+```
+
+複数nodeの場合は `--node` と `--remote-packet` を各hostについて指定する（共通inboxなら一つの絶対pathでも可）。保存済みのsession状態票から物理job・nodeを得る場合は `--node` の代わりに `--status-file HOST=STATUS_JSON` を用いる。固定配置前の場合は `--stage-runtime` を指定できる。更新JSONの正確なcommitから手元で必要な運用部分だけのGit packを作り、必要なら既存のlauncher更新入口で作成した固定launcherを `--launcher-file` に指定し、計算ノード内で配置・照合する。原本の科学SOURCEは変えず、配置済み固定版が異なる場合は上書きしない。既定は手元だけの計画表示。`--execute` を明示した場合に限り、元予約内の確認から drain、正常終了inventory、通常prepare、配送、元node内のapply、起動状態の一回の確認まで進む。新規予約投入・物理予約解除・常設監視は行わない。HOLDや待機満了では勝手に再接続せず、次の明示操作で同じ選択・終了証拠から再開する。配送済みでも実際のsession起動・controller活動を確認できなければ `ATTACH_PENDING` を返す。SSH接続上限は60秒、ホスト鍵の厳密照合を維持する。
+
+停止時間の短縮を利用者が許可した高速切替では、更新JSONに `"q3_drain_grace_seconds": 30` を指定して通常の `--drain-and-inventory-for-release-update` を使用する。通常の自然終了を約30秒待ち、その後も生存している再試行可能なQ3について各割当内のsupervisorに版切替専用STOPを要求する。有限予算では、既に中断し未復帰の試行の追加chargeも含めて再試行可能なものに限る。永久STOP、科学STOP、未回収結果、予算不足の試行、準備のcompile/audit/signalは勝手に中断しない。新版workerは各物理nodeでこの処理を自律的に実行する。旧版からの最初の更新では通常入口が自nodeについて同じ処理を補完し、旧版の別nodeは必要に応じて下記の既存入口を各割当内で使用する。旧controllerの活動中・未確定試行が0となったことを確認してから15秒で親が通常SIGINTを要求し、途中の反復exportは最終export一回にまとめる。全旧session正常終了後の中断試行復帰とinventoryも同じ入口で行う。15秒・30秒は科学計算そのものの制限ではない。実際の所有・結果保存が終わらなければ待機し、固定の終了期限を設けない。grace指定がない場合は通常drain（自然終了を待つ）が従来どおり既定。
+
 明示的に長時間Q3の中断・同一RUN再試行を許可された版切替では、計算ノード内の `scripts/rpe_pbs_release_interruption.py PLAN --session HOST=TOKEN … --release-file UPDATE` を使用できる。通常停止の内部handoffが設定済みで、元のattempt supervisor、固定要求、元SESSION、実予算に一致するQ3だけが対象。旧workerの既存attempt停止機構を使用し、今回新設した停止要求だけを版切替専用と記録する。既存のattempt STOP・永久RUN STOP・科学STOP・数値結果・未回収結果・不明な所有は再試行しない。全旧sessionの正常終了と各attemptの実際のsignal終了、所有lock、保存済み結果の不存在が確認された後に旧試行を保存・課金し、同じjob/requestを通常QUEUEへ戻す。実行中のattemptの回路条件やMSE条件は変えない。複数nodeの場合、停止要求は該当所有node内で行う。通常の切替では明示指示なしに長時間Q3を中断しない。
+
+通常の版切替で旧controllerの科学試行・回収がすべて終了していることを60秒間確認した場合、親workerは実際に所有する未回収の `Popen` handleを通じてcontrollerに通常のSIGINT終了を要求する。版切替以外のSTOPや未確定所有を対象にしない。残る科学子を直接signalする経路ではなく、keeperの子孫回収と正常終了記録、従来の所有照合を必ず待つ。旧OSでpidfdが使えない場合も、親が所有する子のhandleに限定する。
 
 通常切替の停止要求を認識したworker launcherは任意の容量整理を中断する（未公開のGit圧縮・検査を中止し、確定した置換は安全に完了させる）。科学試行・保存・子孫回収およびその間の容量観測は継続する。終了inventoryのQ3履歴確認結果は同じ旧session組と固定PLAN、変更されていないQUEUEとROUND/ADAPTIVE_CASESの範囲で適用時に再利用する。適用時は全packageの所有lock、状態・未確定試行・hold・peer候補を再確認し、履歴キャッシュの欠落や相違では通常の全履歴検証に戻る。新版子controllerの履歴検証も維持する。
 
 同じ計算ノード・同じboot内の直前実測は新sessionの受付に引き継ぐ。通常の低水位leaseに加え、初回の実測が実際に進行中で、元の実測から600秒未満、空き容量の減少を加えてもhard limitの80%未満、物理空き容量が十分な場合だけ、軟閾値を超えた実測も一時的に使える。元の実測時刻・整理閾値は変更しない。異なるboot、実測の失敗、実測の期限切れ、硬閾値付近では新しい計測まで受付を保留する。既存の共有FS空き容量による推定であり、新しい全走査結果で上書きする。
 
 更新JSONの `share_peer_costs: true` を指定した複数packageのH-chain固定価格探索では、終了inventoryに記録された同一RUNの別packageの採用済みPASSの最小費用候補を、次のsessionの任意の参考入力にする。既存の `method_cost_incumbent_jobs` と同じ厳密な結果・価格・科学条件の照合に合格したものだけを、同じ方式と単一のMのコスト上限に採用する。欠落・不整合の参考入力は採用せず、既存の明示指定の厳密な照合は変更しない。稼働中の他ノードの履歴を継続ポーリングしない。RUNを作り直さないことで先行RUNの参照履歴を増やさない。既に保存した先行RUNの原本と参照連鎖は保持する。
+peer候補の抽出は通常のQ3判定名 `MODEL_BOUND_MEETS_ADOPTED_THRESHOLD` と保存価格の整数分子・分母JSONを使用し、旧形式も厳密な分数として比較する。浮動小数点への丸め、不正な分母、未採用・不合格の結果は採用しない。
 
 ### PBS単独探索の一時障害と資源割当
 
@@ -1539,17 +1557,48 @@ H-chainの独立RUNを停止・引継ぎする際、HCHAIN_SCOPED準備試行が
 受領済みPREPARATIONのGit取込み・一時I/Oが失敗したときは、その元試行の取込み待ちとして扱う。通常の受理済み結果回復処理で同一job IDを照合して再取込みし、新規科学試行を予約しない。SOURCE/結果の不一致は従来どおりHOLDとする。
 
 同一RUNの通常Resume時は、旧版で `USER_STOP_REQUESTED` により取消された未割当・未開始のQ3予約も既存台帳から再登録する。元job ID・REQUEST・科学契約と現行予算・適格性を保持し、停止中、実行痕跡のある候補、費用/MSE等による他の取消は復帰対象にしない。新しいPBS切替では未割当予約を元からQUEUEに保持する。
+独立H-chainの同一RUN再開でキャッシュ配置等が変わり現在のhost proofが未取得の場合、未割当Q3は予約を `QUEUED` に保持して古い適格性を破棄する。新しいhost proofの確認は空き科学枠が0でも通常のmetadata確認枠・再試行間隔で行い、確認PASSとworkerの現行proofが揃うまで割当しない。旧版が一時的なhost proof不足で取消した未割当予約も、元の要求・科学契約・元SOURCE・未割当の台帳・現行予算を照合できたものに限り通常Resumeで復帰する。費用/MSE、明示STOP、実行痕跡、固定scopeの不適格は復帰させない。
 
 独立探索の分子別RUNでは、容量計測対象の `runs/molecules/Hn/cache` にDP prefix（4 GiB上限）、配送CAS、準備メタデータcacheを共通化する。DP上限は作業用実行profileに適用し、固定REQUESTや保存済み試行profileを変更しない。既存RUNの配送cacheは移行後も必要なSHAだけ照合して参照できる。履歴照合の派生SQLiteはvalidatorの一致する分子・物理計算ノード内で共有し、別ノードのDBを同時に開かない。原本と結果保存先は従来のRUNに残し、cacheへの配置変更を理由に削除しない。
 
 H4の固定PF準備を独立PBSで行う場合、`local_shared_git_inputs` が有効な分子別RUNでは `cache/pf-provider-source-v1` に固定Git SOURCEのmaterializationを一度だけ作り、候補の固定ファイルは読み取り専用の共有inodeを参照する。固定元の科学SOURCEそのものとは別inodeとし、候補固有のGit HEAD/index/refs・生成物・STOPは独立して保存する。PORT固定版の大きなindexはsplit-indexの不変baseも共有する。既存作業領域は固定blobと現行HEAD・実ファイルの一致を確かめてから共有へ移行し、異なるファイルは残す。保存済みレイアウトの復元は一致する読取り専用共有源を優先し、元のモードが異なる旧レイアウトは従来の厳密復元を用いる。H6/H8のHCHAIN_SCOPED経路や科学条件を変更しない。
 
-終了済み独立RUNの準備Git cacheでは、原子的ディレクトリ交換が利用できない共有FSに限り、所有とIMPORTロックを保持した上で、全旧packのGitオブジェクト集合を保持する新packを検証・永続公開してから旧pack/indexを退役させる。旧packの変更や公開失敗を検知した場合は古いpackを維持する。稼働中のメタデータstoreにはこの経路を適用しない。
+終了済み独立RUNの準備Git cacheでは、原子的ディレクトリ交換が利用できない共有FSに限り、所有とIMPORTロックを保持した上で、全旧packのGitオブジェクト集合を保持する新packを検証・永続公開してから旧pack/indexを退役させる。旧packの変更や公開失敗を検知した場合は古いpackを維持する。分子共有 `cache/preparation-metadata/*/objects.git` も、8 pack以上かつ256 MiB以上、または16 pack以上になれば計算ノードの保守レーンで同じ完全オブジェクト集合を圧縮する。IMPORTロックを非待機で取得し、稼働中はディレクトリ交換をせず全新pack/indexを公開してから旧packを退役させる。取込参照・保存済みSOURCEは変更せず、空き不足・競合・未知のpack副ファイル・削減不能時は元を残す。workerのGit自動GC/maintenanceをプロセス環境で無効化し、keeper/launcherは監視対象workerの終了状態を奪わず、自身に引き取られた終了済み子だけを回収する。
+
+分子別PBSの稼働中配送CASでは、旧legacy input bundleに限り、未確定・QUEUED・readiness・保留中の入力・受理結果・他packageからの参照を保護する。共有baseと直近に生成された入力は冷却期間中に保持する。候補作業領域の通常終了時削除は従来の受領条件で行い、配送bundleの任意の再生成・再配送を避けるため、必要になったSHAのみを可逆archiveから復元する。旧件の整理は原本SHAをすべて復元できること、archiveが永続公開されたこと、現在の参照/元inodeが一致することを確認した後にのみ行う。分子共有CASとの既知のhardlinkも対象にする。既存archiveの復元済み複製は同じarchiveを再利用し、重複archiveを作らない。科学結果や未確定の試行を削除しない。
+
+容量計測はsoft整理水位と硬い上限を分離する。前回実測と共有FS空きの正の減少量による見積りが、上限から10 GiB（小容量では20%）および直近増加量の二倍の大きい方を残せる場合のみ600秒の期限を再利用する。測定間隔は直近の所要時間に合わせ、余裕不足・期限切れ・実測hard holdでは新規受付を保留する。正常終了済みnamespaceの小計は、session世代一致かつ十分な上限余裕の間だけ20分以内で再利用する。別scopeのhardlink重複と共有FS空き減少は保守的に加算し、変化・余裕不足・期限切れ時は全体実測に戻す。終了履歴を永続的な不変領域とはみなさない。これは運用上の見積りであり厳密なquota上界ではない。
+
+任意の保守passには10分の中断可能な作業予算を設け、段階ごとの削減実績を既存容量保守票に記録する。通常は現在namespaceと必要な共有cacheを優先し、旧namespaceの重い修復は一回に一つ選ぶ。正常終了を確認した世代ごとに進捗を記録し、未完了の再訪は30分以上、完了した旧世代は6時間以上あける。新sessionの世代は別に扱う。これらは保守のI/O制限であり科学計算のwall-time、資源、受付の上限値を変更しない。
 
 独立PBSの通常handoffは停止pollの前にexecutor.finishへ到達しても未割当の予約台帳を取消さない。旧版が同じhandoff中に未割当予約を取消した場合は、同一計算ノード時計で記録したhandoffの時刻以後のUSER_STOP_REQUESTED/EXECUTOR_CLOSE取消イベントのみを、通常Resumeの所有下で元の要求・契約・順序のまま復帰できる。NFSのmtimeをworkerの時刻として使用しない。停止後に別の予約を作ったmethod、試行痕跡、費用/MSE等による取消、通常の利用者STOPはこの回復の対象外。
 
 終了済みPF workerの転送済み失敗作業領域は、元の診断・Git・結果を保持したまま、固定Gitのblobと一致する入力文書・固定ファイルを同じ分子の読み取り専用blob cacheに共有化できる。元パスのバイト列と実行属性を保ち、UNKNOWNや未回収の試行・異なるファイルには適用しない。既存の終了所有/PROCESSロックで保護し、確認済みの失敗作業領域は繰り返し走査しない。
 
+#### 2026-12-04 独立探索の受付・poll・版切替の改善
+
+- 実測済みの近接count-DP classから保守的なRSS予約を得られる場合、異なる未知Q3 classを各1試行ずつ、実空きRAM・CPU・全既存所有の予約に収まる範囲で並行する。予約と実測上昇・失敗時の単独測定復帰はclassと元attemptごとに引き継ぐ。設定値だけで初回RSSを推定する場合は従来の単独の未知Q3枠を維持する。独立PBSのHCHAIN_SCOPED compileでは、同じ固定SOURCE・stage・実行profile・軸並列・event layoutで近いload binの完了peakがある場合に限り、新shapeの1試行に最大peakの4倍と通常の1.5倍余裕を用いる。Q3の混合試行と同時に収まる場合は継続する。auditの異なるshapeや大きく異なるbinは推定せず、従来の単独測定を維持する。同一layoutの大きな実測を借りた準備classも成功完了までは仮予約であり、失敗したclassは他の駆動中のclassと区別して次回は単独測定へ戻す。controllerの元観測からの推定値と実行profileの明示予約値を区別し、推定値が明示予約を装ってこの制御を回避しないようにする。見積りのない優先classの待機期限を過ぎた場合、実行中の混合試行は止めずに新規混合試行の補充だけを待ち、終了後に単独測定の順番を確保する。準備の成功終了票および照合済みcount-DP実行資源票に全子CPU時間がある場合は、同一classの成功観測の最大平均CPU需要に1.25倍の余裕を加えて枠を算定する。準備の設定CPU下限、Q3の明示された広いCPU予約、RSS peakの余裕は維持する。未計測・旧終了票は従来のCPU見積りを利用する。
+- 割当は取得済みqueue snapshotを用いて、claimのtxで同一REQUEST・適格性・詳細と未割当状態を照合する。準備の変更された適格性は既存の16件単位でまとめてcommitする。容量予約を消費済み・規制対象外とするのは報告の明示excluded pathだけとし、割当時と同じ残容量判定を需要にも適用する。容量予約によって待つ件数を `storage_reservation_wait_jobs` に表示する。共有SQLiteの所有・一意性・同期保存は維持する。
+- 版切替の中断再試行では、元監督者の正確なsignal送信記録・解放済み所有・既存の切替契約と結果不存在を照合できる場合に限ってshellのsignal由来終了コード130/137/143も扱う。終了コードだけでは再試行を許可しない。大きな有理数の表示は整数演算の四捨五入（ties-to-even）に変更し、比較や保存値には影響させない。新しいprefix helperを含む固定adapterでは、共有DP cacheの選択的admissionの時刻窓を同じFSのmtime時計で管理し、旧ノード別wall clockのヒントのみを移行時に無効化する。旧adapterを明示的に固定する場合はcontrollerの版切替だけでこのhelperを差し替えない。checkpoint identity・原本・科学停止条件は変えない。
+
+
+### 同一RUN版切替時のH-chainコンパイル再試行
+
+版切替の明示的な `compile_drain_grace_seconds` を指定した場合に限り、HCHAIN_SCOPEDのcompile葉も既存の試行監督者による中断の対象にする（signal・audit・他のproviderは対象外）。Q3の猶予とは独立する。旧固定版からの既に開始された版切替では、元の更新指定を変更せず、対象計算ノード内の `rpe_pbs_release_interruption.py --request-only --include-compile` を使用できる。同じ版切替の印、元REQUEST、所有session、監督者、未回収出力の不存在、準備予算を照合し、旧sessionの通常終了後に既存の準備終了証拠検証を通過した同一要求のみを元のQUEUEDへ戻す。元試行は履歴に保持し `PREPARATION_RELEASE_REQUEUED` で開始済み試行を課金する。有限準備予算が不足する場合、起動済み成果、科学STOP、所有不明がある場合は中断・再試行を行わない。複数PBSノードでは各ノード内の監督者が自分の試行だけを止める。新規科学条件、別RUN、物理予約解放は伴わない。
+ 旧controllerが通常SIGINT後も30秒以上残り、開始・未回収・未確定試行がなく、親の追跡中のcontrollerに生存する子がresource trackerだけ（または子なし）と再確認できる場合に限り、そのPopenへ通常SIGTERMを送る。親の通常export・所有解放・keeperの終了票を引き続き待ち、科学supervisorには送信しない。
+
+- 独立PBSの最終claim区間では、当該threadのSQLite busy待ちを2秒に制限する。SQLITE_BUSY/LOCKEDでは新しい所有を作らず次のpollに任せ、既存の割当再送と通常のSTOP照合を維持する。受領・owner変更の通常トランザクションは従来の待ち時間・同期保存を維持する。準備のreadiness/ENQUEUE診断は既存の16件単位で排他区間外にまとめて追記する。現在pollで実際に見た候補ごとの待ち理由は背景観測の起動前に公開し、空き枠がない場合も取得するadvisoryの件数と別々に表示する。古いpollや未確認hostの理由を断定しない。
+- 同一RUNのpredecessor Q3復元では、既に照合した転送のcompletion digest・ファイル/ディレクトリのidentity・byte validatorの一致を派生cache `PBS_PREDECESSOR_TRANSFER_CACHE.json` で再利用する。転送全体を再hashするのは未検証・変更・欠落の場合。同一FS上の既存ROUNDのctimeと実際に読んだ保存cacheのmtime/ctimeの小さい方を境界に、粗い時刻分解能の直近変更も再検証する（ノード時計や将来に設定されたmtimeには依存しない）。cache採否のvalidator実装が変わった場合も再照合する。predecessor PLANのSHA照合済み文書も、同一FSの旧session開始・終了markerによる安定時刻とidentityが一致する場合に限り同一invocationで再利用し、呼出側には独立したcopyを返す。元の終了session/queue/要求・結果判定・route/入力・候補所有・課金・STOPの照合は引き続き行い、cacheが欠落・破損・旧validatorの場合は通常の全byte照合に戻る。起動記録にhit/miss件数を出す。元結果・SOURCEは変更しない。
+
+### 旧RUNの候補復帰と適応探索
+
+技術的に再試行可能と照合済みのQ3について、保存PF waveの同一configurationの登録済み信号・Q3入力を通常のregistry検証で先に復帰する。旧PR候補は固定catalogまたは完了済みの準備記録から復帰する。適応κの今周期の選択に含まれなくても、既に選択・試行した同じconfigurationとショット配分の復帰に限り、固定の分子・幅・公式・分割・κ範囲・evaluator domainを再確認して扱う。未選択の別配分、別horizonへの展開やその候補の格子全体の完了判定は行わない。準備済みの復帰対象は初期履歴の非同期cohortが終了するのを待たず、通常の先行結果照合を済ませて初期selectorへ登録する。既存MSE判定、回路費用による枝刈り、未解決所有、科学STOP、予算、結果照合を維持する。
+
+H-chainの適応価格処理では、現在の非除外かつ未準備の候補が要求するDIRECT設計のコンパイル葉も確認する。固定graphまたは動的audit/compileの既存所有、保存済み価格葉、および価格枝刈りがあるものを除き、不足した葉だけを通常の固定入力・準備予算・worker受付経路へ登録する。旧RUNの出力がないことだけを別候補や科学的失敗の再計算許可とはしない。
+
+### 旧配送bundleの分子共有artifact cache整理
+
+候補完了時の既存の即時整理に加え、容量圧迫時の既存保守が旧配送indexを照合する。central CASと分子共有CASに別々の同一ファイルが残る場合、内容SHA・通常ファイル・所有・変更なしを照合して両pathを同じinodeへまとめる。元の配送bundleが既に正確なarchiveに保存済みで共有CASに私有コピーだけが残る場合は、元index/receipt・元archiveからの正確な復元、旧化猶予、未確定所有・他part/RUNの参照、退役直前のinodeを確認してから対象だけを削除する。共有CASにしかないartifactや、保存済み科学成果・原本・不明な参照は対象外。容量圧迫がない場合は旧コピーの追加探索を省き、削減のなかったactive partは30分後に再確認する。実効容量は従来どおり実測で判定し、推定削減で受付を許可しない。
 
 ### 待機中の価格計測の必要性再確認
 

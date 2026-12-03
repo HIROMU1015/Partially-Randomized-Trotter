@@ -4,7 +4,6 @@ No signal, probability, price, allocation or risk evaluation is performed here.
 Supported producer summaries are normalized to one small comparison record.
 """
 from copy import deepcopy
-from decimal import Decimal, localcontext
 from fractions import Fraction
 from functools import cache
 import hashlib
@@ -46,10 +45,22 @@ def saved_bound(value):
 def display(v):
     if v is None:
         return '—'
-    with localcontext() as ctx:
-        ctx.prec = 30
-        v = frac(v)
-        return f'{Decimal(v.numerator) / Decimal(v.denominator):,.2f}'
+    # Formatting only: exact round-to-nearest, ties-to-even, without
+    # converting huge exact rational operands to Decimal or binary floats.
+    if isinstance(v, dict):
+        numerator, denominator = int(v['numerator']), int(v['denominator'])
+    else:
+        value = v if isinstance(v, Fraction) else frac(v)
+        numerator, denominator = value.numerator, value.denominator
+    if denominator == 0:
+        raise ZeroDivisionError('Cost denominator is zero')
+    negative = numerator != 0 and (numerator < 0) != (denominator < 0)
+    denominator = abs(denominator)
+    cents, remainder = divmod(abs(numerator) * 100, denominator)
+    if 2 * remainder > denominator or (2 * remainder == denominator and cents % 2):
+        cents += 1
+    whole, fraction = divmod(cents, 100)
+    return f"{'-' if negative else ''}{whole:,}.{fraction:02d}"
 
 
 def require(value, message):

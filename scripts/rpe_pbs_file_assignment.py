@@ -712,23 +712,36 @@ def status_one(output, delivery, spec, root, *, include_allocation_end=False):
 def adopted_cost_jobs(db, methods):
     """Compact exact-price hints from the already adopted PASS ledger."""
     from fractions import Fraction
+    from trottertracks.rpe_method_optimizer import PASS
     best = {}
     columns = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
     if not {'request','detail','adopted_epoch','completion_sha256'} <= columns:
         return {}  # Older inventories can still be collected without peer hints.
-    for job,method,cost in db.execute("""
-        SELECT job_id,method,json_extract(request,'$.cost') FROM jobs
+    for job,method,cost,kind in db.execute("""
+        SELECT job_id,method,json_extract(request,'$.cost'),json_type(request,'$.cost') FROM jobs
          WHERE state='ACCEPTED' AND adopted_epoch IS NOT NULL
            AND attempt_id IS NOT NULL AND completion_sha256 IS NOT NULL
            AND json_valid(request) AND json_valid(detail)
-           AND json_extract(detail,'$.outcome_status')='PASS'
-        """):
-        if (method not in methods or not re.fullmatch(r'[A-Za-z0-9_-]+',job)
-                or type(cost) not in (int,str)):
+           AND json_extract(detail,'$.outcome_status') IN (?,?)
+        """,(PASS,'PASS')):
+        if method not in methods or not re.fullmatch(r'[A-Za-z0-9_-]+',job):
             continue
         try:
-            value = Fraction(cost)
-        except (ValueError,ZeroDivisionError):
+            if kind == 'object':
+                # The ordinary optimizer writes enc(Fraction), not a decimal
+                # or a slash-separated string. Decode both integers exactly.
+                pair = json.loads(cost)
+                if (set(pair) != {'numerator','denominator'}
+                        or type(pair['numerator']) is not int
+                        or type(pair['denominator']) is not int
+                        or pair['denominator'] <= 0):
+                    continue
+                value = Fraction(pair['numerator'], pair['denominator'])
+            elif kind in ('integer','text') and type(cost) in (int,str):
+                value = Fraction(cost)
+            else:
+                continue
+        except (ValueError,ZeroDivisionError,TypeError,KeyError):
             continue
         if value >= 0 and (method not in best or (value,job) < best[method]):
             best[method] = value,job
@@ -1005,7 +1018,8 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
 def validate_release_update(update):
     """Only transport and node-local queue supply may change at a version handoff."""
     if (not isinstance(update, dict)
-            or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs'}
+            or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
+                              'q3_drain_grace_seconds','compile_drain_grace_seconds'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
@@ -1015,6 +1029,9 @@ def validate_release_update(update):
                 or not Path(launcher['path']).is_absolute()
                 or not re.fullmatch(r'[0-9a-f]{64}', launcher['sha256'])):
             raise ValueError('Invalid fixed release launcher')
+    for field in ('q3_drain_grace_seconds','compile_drain_grace_seconds'):
+        if field in update and (type(update[field]) is not int or update[field] < 0):
+            raise ValueError('Release interruption grace must be a nonnegative integer: '+field)
     if 'share_peer_costs' in update and type(update['share_peer_costs']) is not bool:
         raise ValueError('Peer cost sharing must be explicitly boolean')
     supply = update.get('controller_supply', {})
@@ -1167,7 +1184,18 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
         raise ValueError('Invalid release drain wait')
     request_release_drain(plan_path, sessions, update)
     root = Path(plan_path).resolve().parent.parent
-    deadline = time.monotonic()+wait_seconds
+    started = time.monotonic()
+    deadline = started+wait_seconds
+    grace = update.get('q3_drain_grace_seconds')
+    compile_grace = update.get('compile_drain_grace_seconds')
+    graces = [v for v in (grace,compile_grace) if v is not None]
+    if graces:
+        # The current entry also supports an older pinned worker. New
+        # allocation parents independently make requests on their own node.
+        # The helper serializes exact per-package request publication.
+        sys.path[:0]=[str(Path(update['worker_root'])/'src'),str(Path(update['worker_root'])/'scripts')]
+        from rpe_pbs_release_interruption import request_interruptions, reconcile_interruptions
+        next_interrupt = started+min(graces)
     pending = set(sessions)
     while True:
         if (root/'independent-search/STOP_REQUESTED.json').exists():
@@ -1188,11 +1216,28 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
                 raise ValueError('Release drain encountered an abnormal session end: '+host)
             pending.remove(host)
         if not pending:
-            return ended_inventory(plan_path, sessions)
-        remaining = deadline-time.monotonic()
+            inventory=ended_inventory(plan_path,sessions)
+            if graces and inventory['status']=='HOLD':
+                restored=reconcile_interruptions(plan_path,sessions,update,inventory)
+                if restored:
+                    inventory=ended_inventory(plan_path,sessions)
+            return inventory
+        now=time.monotonic()
+        remaining=deadline-now
         if remaining <= 0:
             return dict(status='RELEASE_DRAIN_PENDING',sessions=sessions,pending=sorted(pending))
-        time.sleep(min(2,remaining))
+        if graces and now>=next_interrupt:
+            # This local fallback also covers the first upgrade from a
+            # worker lacking the fast drain protocol. Never signal remotely;
+            # the exact supervisor on this physical node owns the adapter.
+            if compile_grace is None:
+                request_interruptions(plan_path,sessions,update)
+            else:
+                request_interruptions(plan_path,sessions,update,
+                    include_q3=grace is not None and now-started>=grace,
+                    include_compile=now-started>=compile_grace)
+            next_interrupt=time.monotonic()+5
+        time.sleep(min(2,max(0,deadline-time.monotonic())))
 
 
 def verify_interrupted_attachment(root, spec, plan, resume):

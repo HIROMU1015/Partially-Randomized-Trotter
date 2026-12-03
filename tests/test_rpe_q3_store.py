@@ -10,6 +10,48 @@ sys.path.insert(0, str(ROOT / 'src'))
 from trottertracks.rpe_q3_store import JobStore, digest
 
 
+def test_restore_missing_host_evidence_preserves_exact_unowned_reservations(tmp_path):
+    from trottertracks.rpe_q3_coordinator import prefix_key
+    s=JobStore(tmp_path/'QUEUE.sqlite3'); source=digest({'commit':'fixture'}); evaluation={'fixed':True}
+    facts={'host':'old'}
+    def add(job,method='PR_DF',*,source_sha=source):
+        req=dict(request_id=job,method=method,configuration_id='fixture',expected={},route={'kind':'hchain_scoped_q3'})
+        proof=dict(request_sha256=digest(req),source_manifest_sha256=source_sha,
+                   eligible_host_ids=['local'],host_fingerprints={'local':digest(facts)})
+        assert s.reserve(method,job,req,'UNLIMITED',True,
+                         contract=dict(evaluation=evaluation,prefix_key=prefix_key(req)),eligibility=proof)
+        return dict(proof,eligible_host_ids=[],host_fingerprints={},reasons=['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'])
+    pending=add('pending')
+    assert not s.set_eligibility('pending',pending,retain_queued=True)
+    assert s.row('pending')['state']=='QUEUED' and s.counts('PR_DF')==1
+    assert not s.claim('local',1,host_fingerprints={'pending':facts})
+    legacy=add('legacy'); original=s.row('legacy')
+    assert not s.set_eligibility('legacy',legacy)
+    add('cost');assert s.cancel('PR_DF','cost',cancellation={'reason':'METHOD_INCUMBENT_COST_LIMIT'})
+    for job,method,sha in [('held','FULL_PF',source),('different','PR_DF','wrong-source'),('owned','PR_DF',source)]:
+        check=add(job,method,source_sha=sha);assert not s.set_eligibility(job,check)
+    (tmp_path/'worker'/'owned').mkdir(parents=True)
+    historical=add('historical')
+    with s._connection(write=True) as db:s._event(db,'historical','ASSIGN')
+    assert not s.set_eligibility('historical',historical)
+    # The already queued reservation consumes one of two finite budget slots.
+    assert s.restore_resume_eligibility_holds(tmp_path,{'PR_DF':1,'FULL_PF':'UNLIMITED'},True,evaluation,source,
+                                               held_methods={'FULL_PF'})==[]
+    assert s.restore_resume_eligibility_holds(tmp_path,{'PR_DF':2,'FULL_PF':'UNLIMITED'},True,evaluation,source,
+                                               held_methods={'FULL_PF'})==['legacy']
+    restored=s.row('legacy')
+    assert restored['request']==original['request'] and restored['contract']==original['contract']
+    assert restored['enqueued_epoch']==original['enqueued_epoch'] and restored['attempt_id'] is None
+    assert s.counts('PR_DF')==2 and not s.claim('local',2,host_fingerprints={'legacy':facts,'pending':facts})
+    assert all(s.row(j)['state']=='CANCELLED' for j in ('cost','held','different','owned','historical'))
+    assert not s.restore_resume_eligibility_holds(tmp_path,{'PR_DF':2},True,evaluation,source)
+    current={'host':'new'}
+    proof=dict(legacy,eligible_host_ids=['local'],host_fingerprints={'local':digest(current)},reasons=[])
+    assert s.set_eligibility('legacy',proof)
+    assert not s.claim('local',1,host_fingerprints={'legacy':facts})
+    assert s.claim('local',1,host_fingerprints={'legacy':current})[0]['job_id']=='legacy'
+
+
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -500,3 +542,53 @@ def test_snapshot_reads_return_connection_to_idle_pool(tmp_path):
             assert db is idle
             assert not db.in_transaction
     store.close_connections()
+
+
+def test_batched_eligibility_refresh_preserves_claimed_owner_and_exact_events(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore, digest
+    store=JobStore(tmp_path/'queue.sqlite3')
+    facts=dict(runtime='old')
+    requests={job:dict(request_id=job,route=dict(kind='synthetic_real_route'))
+              for job in ('queued','claimed','unchanged')}
+    policies={job:dict(request_sha256=digest(req),eligible_host_ids=['a'],
+                      host_fingerprints={'a':digest(facts)}) for job,req in requests.items()}
+    for job,req in requests.items():
+        assert store.reserve('METHOD',job,req,3,True,eligibility=policies[job])
+    owner,=store.claim('a',1,allowed_jobs=['claimed'],host_fingerprints={'claimed':facts})
+    empty={job:dict(policies[job],eligible_host_ids=[],host_fingerprints={})
+           for job in ('queued','claimed')}
+    before=len(store.events())
+    assert store.set_eligibility_many(dict(empty,unchanged=policies['unchanged']))=={
+        'queued':False,'claimed':False,'unchanged':True}
+    assert store.row('queued')['state']=='CANCELLED'
+    assert store.row('claimed')['attempt_id']==owner['attempt_id']
+    assert store.row('unchanged')['state']=='QUEUED'
+    assert len(store.events())==before+1
+    assert store.events()[-1]['event']=='HOST_ELIGIBILITY_HOLD'
+
+
+def test_short_claim_busy_timeout_rolls_back_and_restores_reused_connection(tmp_path):
+    import sqlite3
+    import pytest
+    path=tmp_path/'QUEUE.sqlite3'
+    store=JobStore(path,reuse_connections=True)
+    assert store.reserve('M','job',dict(request_id='job',route={'kind':'artificial'}),1,True)
+    db=sqlite3.connect(path,isolation_level=None)
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        with store.bounded_busy_timeout(10):
+            with pytest.raises(sqlite3.OperationalError) as error:
+                store.claim('local',1)
+            assert error.value.sqlite_errorcode==sqlite3.SQLITE_BUSY
+        db.rollback()
+        assert store.row('job')['state']=='QUEUED'
+        with store._connection() as connection:
+            assert connection.execute('PRAGMA busy_timeout').fetchone()[0]==30000
+        with store.bounded_busy_timeout(10):
+            row,=store.claim('local',1)
+        assert row['state']=='ASSIGNED'
+        with store._connection() as connection:
+            assert connection.execute('PRAGMA busy_timeout').fetchone()[0]==30000
+    finally:
+        db.close()
+        store.close_connections()

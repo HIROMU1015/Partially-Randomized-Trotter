@@ -21,10 +21,10 @@ import uuid
 import rpe_pbs_gateway as gateway
 from rpe_pbs_gateway import atomic, read, safe_id
 try:
-    from rpe_pbs_paths import RESERVED_NODES, decode_run_path, encode_run_path, run_molecule, runs_base
+    from rpe_pbs_paths import RESERVED_NODES, decode_run_path, encode_run_path, run_molecule, runs_base, worker_git_environment, reap_worker_zombies
 except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
-    from trottertracks.rpe_pbs_paths import RESERVED_NODES, decode_run_path, encode_run_path, run_molecule, runs_base
+    from trottertracks.rpe_pbs_paths import RESERVED_NODES, decode_run_path, encode_run_path, run_molecule, runs_base, worker_git_environment, reap_worker_zombies
 
 
 TERMINAL = {'F', 'X', 'SUBMIT_REJECTED', 'SUBMIT_LOST','RELEASED_UNSUBMITTED', 'HISTORY_ABSENT_NODE_LOCK_FREE'}
@@ -1366,7 +1366,13 @@ def serve(generation):
                 returncode = 127
                 if time.monotonic() < deadline:
                     try:
-                        returncode = subprocess.run(command, stdout=out, stderr=err).returncode
+                        with subprocess.Popen(command, stdout=out, stderr=err, env=worker_git_environment()) as worker:
+                            while True:
+                                try:
+                                    returncode = worker.wait(timeout=5)
+                                    break
+                                except subprocess.TimeoutExpired:
+                                    reap_worker_zombies(exclude={worker.pid})
                     except OSError as error:
                         print('PBS worker launch failed: '+str(error), file=sys.stderr, flush=True)
             # Whether or not the worker exited cleanly, reap every detached

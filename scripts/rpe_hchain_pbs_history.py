@@ -4,12 +4,14 @@ Raw receipts and CAS bytes stay on PBS shared storage; no gateway or scientific
 evaluation is needed. A successor may repartition whole fixed seed families.
 """
 from collections import Counter
-import hashlib
+import inspect
 import json
+import os
+import stat
 from pathlib import Path
 import sys
 
-from rpe_hchain_preparation_reuse import ended_pbs_preparation_part, read_ended_pbs_queue
+from rpe_hchain_preparation_reuse import ended_pbs_preparation_part, read_ended_pbs_queue, read_ended_pbs_plan
 from rpe_hchain_q3 import METHOD_LABELS, Q3HistoryInputCache, declared_provider_contract, request_inputs
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
@@ -20,6 +22,138 @@ from trottertracks.rpe_q3_store import digest
 
 def read(path):
     return json.loads(Path(path).read_bytes())
+
+
+class TransferValidationCache:
+    """Disposable, current-RUN proof of earlier exact transfer-byte checks.
+
+    A hit skips streaming the entire base64 transfer, not the ended-fleet,
+    queue, request, route, charge or outcome checks. Directory membership,
+    file identity and validator implementation must still agree.
+    """
+    def __init__(self, path):
+        from trottertracks import rpe_q3_coordinator as coordinator
+        from trottertracks.rpe_saved_layout import DIAGNOSTICS
+        self.path = Path(path)
+        self.entries = {}
+        self.hits = self.misses = 0
+        self.dirty = False
+        self.validator = None
+        self.cache_device = self.cache_mtime = None
+        self.reference_device = self.reference_time = None
+        try:
+            # The current package's existing fixed ROUND was published
+            # before this validation. Its filesystem timestamp supplies a
+            # conservative cutoff without trusting the node's wall clock or
+            # writing any timing marker into an ended predecessor.
+            reference = (self.path.parent/'ROUND.json').stat()
+            self.reference_device = reference.st_dev
+            # ctime is assigned by the filesystem, unlike an explicitly
+            # restored or future-dated mtime.
+            self.reference_time = reference.st_ctime_ns
+        except OSError:
+            pass
+        try:
+            self.validator = digest([inspect.getsource(function) for function in
+                (coordinator.verified_staged_result, coordinator.staged_result_digest,
+                 coordinator._local_result_identity, coordinator._same_artifact,
+                 type(self)._signature, type(self)._verify, type(self).verify,
+                 type(self).__init__)] + [sorted(DIAGNOSTICS)])
+            # Bind the freshness cutoff to the file we actually decoded.
+            # Atomic replacement by another process cannot pair old entries
+            # with the new file's timestamp.
+            with self.path.open('rb') as stream:
+                before = os.fstat(stream.fileno())
+                saved = json.load(stream)
+                info = os.fstat(stream.fileno())
+            if ((before.st_size,before.st_mtime_ns,before.st_ctime_ns) ==
+                    (info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+                    and saved.get('validator') == self.validator
+                    and isinstance(saved.get('entries'), dict)):
+                self.entries = saved['entries']
+                self.cache_device, self.cache_mtime = info.st_dev, min(info.st_mtime_ns,info.st_ctime_ns)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass  # no usable cache: run the normal full validation
+
+    @staticmethod
+    def _signature(stage, job):
+        from trottertracks.rpe_saved_layout import DIAGNOSTICS
+        if stage.resolve() != stage or job.resolve() != job:
+            return None
+        newest = 0
+        devices = set()
+        def identity(path):
+            nonlocal newest
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError('No cached verification for symlink')
+            newest = max(newest, info.st_mtime_ns, info.st_ctime_ns)
+            devices.add(info.st_dev)
+            return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                    info.st_mtime_ns, info.st_ctime_ns)
+        # All entries count, including directories and the stage root.
+        # Thus both in-place edits and added/removed names invalidate hits.
+        try:
+            staged = [(path.relative_to(stage).as_posix(), identity(path))
+                      for path in stage.rglob('*')]
+            published = []
+            for name in sorted(DIAGNOSTICS | {'REQUEST.json','PROCESS_RETURN.json','OUTCOME.json'}):
+                try:
+                    value = identity(job/name)
+                except FileNotFoundError:
+                    value = None
+                published.append((name, value))
+            signature = digest([str(job), identity(stage), identity(job), sorted(staged), published])
+            return (signature, newest, next(iter(devices))) if len(devices)==1 else None
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _verify(stage, job, completion):
+        return (all((stage/name).is_file() and _same_artifact(stage/name, job/name)
+                    for name in ('PROCESS_RETURN.json','OUTCOME.json'))
+                and verified_staged_result(stage, job, completion))
+
+    def verify(self, stage, job, completion):
+        key = str(stage)
+        before = self._signature(stage, job) if self.validator is not None else None
+        expected = dict(completion=completion, signature=before[0] if before else None)
+        # Both timestamps come from the same filesystem. Unlike a
+        # worker's wall clock this is safe when PBS nodes disagree.
+        stable = (before is not None and self.cache_device == before[2]
+                  and self.cache_mtime is not None
+                  and self.cache_mtime - before[1] >= 1_000_000_000)
+        if stable and self.entries.get(key) == expected:
+            self.hits += 1
+            return True
+        self.misses += 1
+        if key in self.entries:
+            self.entries.pop(key)
+            self.dirty = True
+        valid = self._verify(stage, job, completion)
+        stable_before_validation = (before is not None and self.reference_device == before[2]
+                                    and self.reference_time is not None
+                                    and self.reference_time - before[1] >= 1_000_000_000)
+        if valid and stable_before_validation and self._signature(stage, job) == before:
+            self.entries[key] = expected
+            self.dirty = True
+        return valid
+
+    def save(self):
+        if not self.dirty or self.validator is None:
+            return
+        from trottertracks.rpe_q3_coordinator import atomic_json
+        try:
+            atomic_json(self.path, dict(validator=self.validator, entries=self.entries))
+        except OSError:
+            pass  # cache loss must not veto original evidence
+        else:
+            self.dirty = False
+            try:
+                info = self.path.stat()
+                self.cache_device, self.cache_mtime = info.st_dev, min(info.st_mtime_ns,info.st_ctime_ns)
+            except OSError:
+                self.cache_device = self.cache_mtime = None
 
 
 def check_predecessor_coverage(settings):
@@ -40,10 +174,7 @@ def check_predecessor_coverage(settings):
         part = ended_pbs_preparation_part(ref)
         profile = read(Path(ref['session_directory'])/'SPEC.json')['profile']['pbs']
         source = profile['offline_plan']
-        raw = Path(source['path']).read_bytes()
-        if hashlib.sha256(raw).hexdigest() != source['sha256']:
-            raise ValueError('Predecessor plan changed during coverage check')
-        plan = json.loads(raw)
+        plan = read_ended_pbs_plan(source, session=ref['session_directory'])
         old = plan.get('round', {}).get('hchain', {})
         # Preparation-only reuse can legitimately point to another study.
         if not old.get('plan') or old['plan'].get('sha256') != settings['plan']['sha256']:
@@ -187,7 +318,7 @@ def restore_adaptive(plan, seeds, worker, path, settings, sources, *, protected_
     return result, all(c['id'] in inherited_ids for wave in result.waves for c in wave)
 
 
-def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=None):
+def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=None, transfer_cache=None):
     """Read the authoritative queue and original published receipts, not exports."""
     cases = adaptive.physical_cases if adaptive else seeds
     by_id = {c['id']: c for c in cases}
@@ -248,9 +379,8 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
                         raise ValueError('Repaired validation request differs: '+jid)
                     if state == 'ACCEPTED':
                         stage = part/'distributed/transfers'/jid/attempt
-                        if (any(not (stage/name).is_file() or not _same_artifact(stage/name, folder/name)
-                                for name in ('PROCESS_RETURN.json','OUTCOME.json'))
-                                or not verified_staged_result(stage, folder, completion)):
+                        verify = TransferValidationCache._verify if transfer_cache is None else transfer_cache.verify
+                        if not verify(stage, folder, completion):
                             raise ValueError('Repaired validation lacks its accepted receipt: '+jid)
                 yield seed_id, request, None, dict(h, parent_directory=str(folder),
                     technical_recovery=not code or repaired is not None, repaired_validation=repaired,
@@ -261,10 +391,14 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
             if read(folder/'REQUEST.json') != request:
                 raise ValueError('Previous PBS Q3 published request differs')
             stage = part/'distributed/transfers'/jid/attempt
-            for name in ('OUTCOME.json','PROCESS_RETURN.json'):
-                if not (stage/name).is_file() or not _same_artifact(stage/name, folder/name):
-                    raise ValueError('Previous PBS Q3 accepted transfer is missing: '+jid)
-            if not verified_staged_result(stage, folder, completion):
+            if transfer_cache is None:
+                for name in ('OUTCOME.json','PROCESS_RETURN.json'):
+                    if not (stage/name).is_file() or not _same_artifact(stage/name, folder/name):
+                        raise ValueError('Previous PBS Q3 accepted transfer is missing: '+jid)
+                valid = verified_staged_result(stage, folder, completion)
+            else:
+                valid = transfer_cache.verify(stage, folder, completion)
+            if not valid:
                 raise ValueError('Previous PBS Q3 accepted transfer digest differs')
             process = read(folder/'PROCESS_RETURN.json')
             outcome, _ = optimizer.job_outcome(folder)
@@ -295,7 +429,7 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
             yield seed_id, exact, record, None, 1+charge
 
 
-def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(), input_cache=None):
+def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(), input_cache=None, transfer_cache=None):
     """Import exact accepted vectors and preserve previous charged attempts."""
     installed = {cid: rule for rules in routes.values() for rule in rules for cid in rule['configuration_ids']}
     def key(r): return r['configuration_id'], tuple(r['N_X']), tuple(r['N_Y'])
@@ -306,7 +440,7 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(),
         charges = Counter()
         for seed_id, request, record, hold, charge in raw_history(
                 part, seeds, adaptive, repaired_attempts=ref.get('repaired_validation_attempts'),
-                input_cache=inputs):
+                input_cache=inputs, **({'transfer_cache':transfer_cache} if transfer_cache is not None else {})):
             charges[seed_id] += charge
             cid, method = request['configuration_id'], request['method']
             if cid in seed_aliases:

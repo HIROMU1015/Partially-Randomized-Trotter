@@ -495,6 +495,9 @@ def test_keeper_runs_two_artificial_workers_in_one_reservation(tmp_path,schedule
         elif (root/'allocations'/'old'/'SESSION_END.json').exists():
             ensure(next_root,b)
         else:raise AssertionError('Unexpected idle interval')
+    # Keeper idle is synthetic, but Popen.wait(timeout) must retain the real
+    # subprocess clock/sleep while its harmless child is actually running.
+    monkeypatch.setattr(P,'time',SimpleNamespace(**vars(P.time)))
     monkeypatch.setattr(P.time,'sleep',idle)
     original_end = P.end
     attempts = []
