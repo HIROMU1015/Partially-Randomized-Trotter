@@ -1,0 +1,108 @@
+"""Artificial attempt-only release interruption; no scientific adapters."""
+import hashlib
+from pathlib import Path
+import pytest
+import rpe_pbs_release_interruption as release
+from rpe_pbs_file_assignment import encode
+from trottertracks.rpe_q3_store import JobStore
+
+def put(path,value):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    path.write_bytes(encode(value))
+
+def fixture(tmp_path,monkeypatch,budget='UNLIMITED'):
+    monkeypatch.setattr(release,'on_compute_node',lambda:None)
+    monkeypatch.setattr(release,'live_supervisor',lambda *a:True)
+    root=tmp_path/'run';token='a'*32;host='pbs'
+    sessions={host:token}
+    update=dict(worker_source='b'*40,worker_root='/release/new')
+    package='1'*20
+    plan=dict(round=dict(executor=dict(distributed=dict(pbs=dict(workers=[dict(host_id=host)])))),
+              packages=[dict(id=package)])
+    path=root/'offline-plans'/(hashlib.sha256(encode(plan)).hexdigest()+'.json')
+    put(path,plan)
+    allocation=root/'allocations'/token
+    put(allocation/'CONTROL.json',dict(stop=True,transport_release_update=update))
+    put(allocation/'SESSION_START.json',dict(job_id='1.fixture'))
+    part=root/'independent-search/parts'/package
+    put(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF'))
+    put(part/'ROUND.json',dict(max_new_q3_per_method=dict(PR_DF=budget)))
+    (part/'OWNER.lock').touch()
+    store=JobStore(part/'distributed/QUEUE.sqlite3')
+    request=dict(request_id='job',method='PR_DF',route=dict(kind='artificial'))
+    assert store.reserve('PR_DF','job',request,budget,True)
+    row,=store.claim('local',1)
+    store.update('local','job',row['attempt_id'],'RUNNING')
+    row=store.row('job')
+    worker,job,_=release.locations(part,row)
+    owner=dict({k:row[k] for k in release.attempt_control.IDENTITY},
+               token=token,allocation_dir=str(allocation),pbs_job_id='1.fixture',
+               supervisor_pid=123,clock_id='fixture')
+    put(worker/'PBS_ATTEMPT_OWNER.json',owner)
+    put(worker/'ASSIGNMENT.json',dict({k:row[k] for k in release.attempt_control.IDENTITY},request=request))
+    put(worker/'SUPERVISOR_STARTED.json',dict(pid=123))
+    put(worker/'WORKER_STATE.json',dict(state='RUNNING',detail={}))
+    put(job/'REQUEST.json',request)
+    (worker/'WORKER_PROCESS.lock').touch()
+    return path,sessions,update,root,allocation,part,store,worker,job,owner
+
+def ended(f):
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    put(worker/'PBS_ATTEMPT_INTERRUPTED.json',dict(owner,action='SIGNAL_ADAPTER_GROUP'))
+    put(worker/'PROCESS_RETURN.json',dict(returncode=None,signal=15,automatic_retry=False))
+    proof=dict(owner,session_ended=True,operator_stop=True)
+    detail=dict(reason='OPERATOR_PBS_ATTEMPT_STOP',resource_released=True,pbs_attempt_exit=proof)
+    put(worker/'WORKER_STATE.json',dict(state='UNKNOWN',detail=detail))
+    store.update('local','job',owner['attempt_id'],'UNKNOWN',detail)
+    put(allocation/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0))
+    row=store.row('job')
+    inventory=dict(status='HOLD',namespace=root.name,plan_sha256=path.stem,
+        sessions={h:dict(session=t,session_end=release.read(allocation/'SESSION_END.json')) for h,t in sessions.items()},
+        packages={part.name:dict(unresolved=[{k:row[k] for k in ('method','state',*release.attempt_control.IDENTITY)}])})
+    return inventory
+
+def test_release_only_stop_requeues_exact_charged_attempt(tmp_path,monkeypatch):
+    f=fixture(tmp_path,monkeypatch)
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    requested=release.request_interruptions(path,sessions,update)
+    assert len(requested)==1
+    assert release.read(worker/'PBS_ATTEMPT_STOP_REQUEST.json')==owner
+    assert release.read(worker/release.RELEASE_RETRY)==dict(owner=owner,release_update=update)
+    inventory=ended(f)
+    assert release.reconcile_interruptions(path,sessions,update,inventory)==requested
+    assert store.row('job')['state']=='QUEUED'
+    assert store.row('job')['attempt_id'] is None
+    assert store.technical_retry_charges('PR_DF')==1
+    assert release.read(worker/'PBS_ATTEMPT_INTERRUPTED.json')['action']=='SIGNAL_ADAPTER_GROUP'
+    assert store.events()[-1]['detail']['original']['attempt_id']==owner['attempt_id']
+    assert not release.reconcile_interruptions(path,sessions,update,inventory)
+
+@pytest.mark.parametrize('fault',['permanent','result','science_stop','bad_exit','live_owner','no_budget','run_stop'])
+def test_release_interruption_never_replays_ambiguous_or_scientific_stop(tmp_path,monkeypatch,fault):
+    f=fixture(tmp_path,monkeypatch,budget=1 if fault=='no_budget' else 'UNLIMITED')
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    if fault=='permanent':
+        put(worker/'PBS_ATTEMPT_STOP_REQUEST.json',owner)
+    requested=release.request_interruptions(path,sessions,update)
+    if fault in ('permanent','no_budget'):
+        assert not requested
+        return
+    assert len(requested)==1
+    inventory=ended(f)
+    if fault=='result':put(worker/'HCHAIN_RESULT.json',dict(result=True))
+    if fault=='science_stop':put(job/'STOP.json',dict(reason='SCIENTIFIC_STOP'))
+    if fault=='bad_exit':put(worker/'PROCESS_RETURN.json',dict(returncode=0,signal=None,automatic_retry=False))
+    if fault=='run_stop':
+        put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP'))
+        with pytest.raises(ValueError,match='permanent STOP'):
+            release.reconcile_interruptions(path,sessions,update,inventory)
+        return
+    if fault=='live_owner':
+        import fcntl
+        with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            assert not release.reconcile_interruptions(path,sessions,update,inventory)
+    else:
+        assert not release.reconcile_interruptions(path,sessions,update,inventory)
+    assert store.row('job')['state']=='UNKNOWN'
+    assert store.technical_retry_charges('PR_DF')==0

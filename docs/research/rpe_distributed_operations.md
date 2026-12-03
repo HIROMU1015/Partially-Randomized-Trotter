@@ -1415,6 +1415,8 @@ python3 -B scripts/rpe_pbs_file_assignment.py \
 
 通常の短縮経路は、工程2・3を計算ノード上の `--drain-and-inventory-for-release-update PLAN --release-file UPDATE --session HOST=TOKEN …` にまとめ、工程4・5をRomuTail側の `--prepare-release-update … --publish-after-prepare` にまとめる。終了待ちは計算ノード側で行い、毎回SSHを再接続しない。`--drain-wait-seconds`（既定600秒）は入口の待機時間だけであり、科学計算や予約の制限ではない。待機が満了した場合は `RELEASE_DRAIN_PENDING` を返し、STOP要求と所有を保持する。旧keeperで直接適用が必要な場合のみ、追加の計算ノード内 `--apply` を行う。配送受理と新版探索開始は区別する。接続障害時は既存の選択packet・終了証拠から照合を再開し、RomuTailの常設監視を新設しない。
 
+明示的に長時間Q3の中断・同一RUN再試行を許可された版切替では、計算ノード内の `scripts/rpe_pbs_release_interruption.py PLAN --session HOST=TOKEN … --release-file UPDATE` を使用できる。通常停止の内部handoffが設定済みで、元のattempt supervisor、固定要求、元SESSION、実予算に一致するQ3だけが対象。旧workerの既存attempt停止機構を使用し、今回新設した停止要求だけを版切替専用と記録する。既存のattempt STOP・永久RUN STOP・科学STOP・数値結果・未回収結果・不明な所有は再試行しない。全旧sessionの正常終了と各attemptの実際のsignal終了、所有lock、保存済み結果の不存在が確認された後に旧試行を保存・課金し、同じjob/requestを通常QUEUEへ戻す。実行中のattemptの回路条件やMSE条件は変えない。複数nodeの場合、停止要求は該当所有node内で行う。通常の切替では明示指示なしに長時間Q3を中断しない。
+
 通常切替の停止要求を認識したworker launcherは任意の容量整理を中断する（未公開のGit圧縮・検査を中止し、確定した置換は安全に完了させる）。科学試行・保存・子孫回収およびその間の容量観測は継続する。終了inventoryのQ3履歴確認結果は同じ旧session組と固定PLAN、変更されていないQUEUEとROUND/ADAPTIVE_CASESの範囲で適用時に再利用する。適用時は全packageの所有lock、状態・未確定試行・hold・peer候補を再確認し、履歴キャッシュの欠落や相違では通常の全履歴検証に戻る。新版子controllerの履歴検証も維持する。
 
 同じ計算ノード・同じboot内の直前実測は新sessionの受付に引き継ぐ。通常の低水位leaseに加え、初回の実測が実際に進行中で、元の実測から600秒未満、空き容量の減少を加えてもhard limitの80%未満、物理空き容量が十分な場合だけ、軟閾値を超えた実測も一時的に使える。元の実測時刻・整理閾値は変更しない。異なるboot、実測の失敗、実測の期限切れ、硬閾値付近では新しい計測まで受付を保留する。既存の共有FS空き容量による推定であり、新しい全走査結果で上書きする。
