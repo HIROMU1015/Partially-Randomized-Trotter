@@ -1707,7 +1707,7 @@ def execution_search_policy(search, executor):
 
 def optimize(root, problem, *, context=None, methods=None, initial='all', extra_results=(), backend=None, max_new=None,
              executor=None, saved_is_free=True, science_approved=True, ready_source=None, scaled_finalizers=None,
-             close_executor=True, on_feasible=None, price_work_pending=None):
+             close_executor=True, on_feasible=None, price_work_pending=None, on_method_cost_limit=None):
     """Run the per-method search.
 
     initial: 'all' saved results, 'none', or {method: [saved labels]} (replay from seeds).
@@ -1991,6 +1991,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         await_ready=await_ready if parallel_history else None,
                                         answer_now=answer_now, await_dispatch=await_dispatch,
                                         on_feasible=on_feasible, price_work_pending=price_work_pending,
+                                        on_method_cost_limit=on_method_cost_limit,
                                         retire_allocations=getattr(ex, 'retire_queued_allocations', None) if executor is not None else None,
                                         external_incumbent=(context.get('method_cost_incumbents') or {}).get(name),
                                         read_completed=read_completed, refresh_completions=refresh_completions,

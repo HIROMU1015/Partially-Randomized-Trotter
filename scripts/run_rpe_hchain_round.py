@@ -562,23 +562,102 @@ def pruned_price_batch(request, skip_cells):
     return bool(prices) and all(cell in skip_cells for cell in prices)
 
 
-def retire_pruned_batches(executor, pending, requests, skip_cells):
+def price_probe_keys(request):
+    """Return the exact preparation target keys used by bounded admission."""
+    preparation = request["preparation"]
+    command = preparation.get("command", ())
+    if "--targets" not in command:
+        return set()
+    try:
+        targets = json.loads(command[command.index("--targets") + 1])
+        keys = {(preparation["stage"], cid, index) for cid, index in targets
+                if isinstance(cid, str) and type(index) is int and index >= 0}
+        if len(keys) != len(targets):
+            return set()
+        outputs = {name for name in preparation["outputs"] if name.endswith(".json")}
+        if outputs != {f"prices/{cid}-{index}.json" for _, cid, index in keys}:
+            return set()
+        return keys
+    except (IndexError, KeyError, TypeError, ValueError):
+        return set()
+
+
+def exclusive_pruned_price_cells(designs, pruned_designs, design_key):
+    """A physical price probe can be retired only if every design using it is pruned."""
+    obsolete, retained = set(), set()
+    for design in designs:
+        cells = {cell["id"] for cell in (
+            *design["anchors"], *design.get("adaptive_holdouts", ()), design.get("holdout"))
+                 if cell is not None}
+        (obsolete if design_key(design) in pruned_designs else retained).update(cells)
+    return obsolete - retained
+
+
+def retire_pruned_batches(executor, pending, requests, skip_cells, *, seen=None,
+                         reason="CONFIGURATION_PRICE_PRUNED", withheld=None, readiness_owner=None):
+    """Release only proven obsolete, never-owned prices and their readiness.
+
+    A batched request is indivisible: retain it if even one cell is needed.
+    A durable claim, recovery reservation or landed result is never cancelled.
+    Retired keys become eligible for the original request again if a later
+    adaptive case needs them; the existing store enforces exact identity.
+    """
+    retired = set()
     with executor.state.cv:
-        for job in list(pending):
-            if not pruned_price_batch(requests[job], skip_cells):
+        # Readiness can outlive the runner's initial pending snapshot, or
+        # temporarily move to withheld while host metadata is unavailable.
+        waiting = dict.fromkeys(pending)
+        if readiness_owner is not None:
+            for job, record in getattr(executor, "preparation_pending", {}).items():
+                request = record["request"]
+                if (request.get("original_contract", {}).get("scope_owner") == readiness_owner
+                        and request.get("request_id") == job):
+                    waiting[job] = request
+        for job, restored in waiting.items():
+            request = requests.get(job, restored)
+            if (request is None or not pruned_price_batch(request, skip_cells)
+                    or request["preparation"].get("supersedes_preparation")
+                    # Adaptive admission rebuilds singleton requests. Keep
+                    # legacy bundles to preserve their exact replay identity.
+                    or seen is not None and len(price_probe_keys(request)) != 1):
                 continue
             row = executor.store.row(job)
-            if row is None:
-                executor.discard_pending_preparation(job)
-            elif row["state"] == "QUEUED":
-                task = executor.state.tasks.get(executor.run_dir / "jobs" / row["method"] / job)
-                if task is None or task.status != "QUEUED" or row["detail"].get("prelaunch_recovery"):
+            if row is not None:
+                if row.get("attempt_id") is not None or (row.get("detail") or {}).get("prelaunch_recovery"):
                     continue
-                executor._cancel(task)
-            elif row["state"] != "CANCELLED":
-                continue
-            pending.remove(job)
-            executor.log(event="HCHAIN_PRICE_PRUNED", job=job)
+                if row["state"] == "QUEUED":
+                    task = executor.state.tasks.get(executor.run_dir / "jobs" / row["method"] / job)
+                    cancellation = dict(reason=reason)
+                    if task is None:
+                        executor.store.cancel(row["method"], job, cancellation=cancellation)
+                    elif task.status == "QUEUED":
+                        executor._cancel(task, cancellation=cancellation)
+                    else:
+                        continue
+                    current = executor.store.row(job)
+                    if (current is None or current["state"] != "CANCELLED"
+                            or current.get("attempt_id") is not None):
+                        continue
+                elif row["state"] != "CANCELLED":
+                    continue
+            executor.discard_pending_preparation(job)
+            pending.discard(job)
+            if withheld is not None:
+                withheld.pop(job, None)
+            requests[job] = request
+            retired.add(job)
+            executor.log(event="HCHAIN_PRICE_PRUNED", job=job, reason=reason)
+        if seen is not None and retired:
+            watched = set().union(*(price_probe_keys(requests[job])
+                                    for job in pending if job in requests))
+            if readiness_owner is not None:
+                for record in getattr(executor, "preparation_pending", {}).values():
+                    request = record["request"]
+                    if request.get("original_contract", {}).get("scope_owner") == readiness_owner:
+                        watched.update(price_probe_keys(request))
+            obsolete = set().union(*(price_probe_keys(requests[job]) for job in retired))
+            seen.difference_update(obsolete - watched)
+    return retired
 
 
 def partition_for_run(run, spec):
@@ -1161,7 +1240,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             requests = {mapping[task["name"]]: task["request"] for task in graph["tasks"]}
             pending = {job for job, request in requests.items() if not skip(request)
                        or (executor.store.row(job) or {}).get("state") not in (None, "CANCELLED")}
-            retire_pruned_batches(executor, pending, requests, screen.state["skip_price_cells"])
+            retire_pruned_batches(executor, pending, requests, screen.state["skip_price_cells"],
+                                  withheld=withheld, readiness_owner=plan["owner"])
         else:
             mapping = executor.configure_preparation_graph(graph, registration_order=registration_order)
             pending = set(mapping.values())
@@ -1299,7 +1379,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                 if (best := value.get('scaled_shots', {}).get('all_M_best')) is None
                                 or best['configuration_id'] in seed_ids}
                         excluded = screen.update(screened_results)
-                        retire_pruned_batches(executor, pending, requests, screen.state["skip_price_cells"])
+                        retire_pruned_batches(executor, pending, requests, screen.state["skip_price_cells"],
+                                              withheld=withheld, readiness_owner=plan["owner"])
                         priority_dirty = True
                     refresh = False
                     last_ready_install=time.monotonic()

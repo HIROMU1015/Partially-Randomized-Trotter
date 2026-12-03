@@ -312,7 +312,7 @@ class MethodCostCutoff:
     native cutoff. An explicit ceiling may be used for adaptive PR when the
     frontier receives the unresolved configuration's cost lower bound.
     """
-    def __init__(self, name, search, adaptive, external_incumbent=None):
+    def __init__(self, name, search, adaptive, external_incumbent=None, on_method_cost_limit=None):
         schedule = (search.get('schedule_wide_by_method') or {}).get(name, {})
         is_pr = name.startswith('PR_')
         adaptive_kappa = is_pr and (search.get('adaptive_kappa') is True or schedule.get('adaptive_kappa') is True
@@ -328,6 +328,7 @@ class MethodCostCutoff:
         self.shared_key = (name, None, None, 'SOURCE_BOUND_HCHAIN_PRICES')
         self.adaptive = adaptive
         self.limits = {}
+        self.on_method_cost_limit = on_method_cost_limit
         self.dirty = True
 
     def invalidate(self):
@@ -366,6 +367,9 @@ class MethodCostCutoff:
         if limits == self.limits:
             return
         previous, self.limits = self.limits, limits
+        if (self.on_method_cost_limit is not None and self.external_incumbent is not None
+                and previous.get(self.shared_key) != limits.get(self.shared_key)):
+            self.on_method_cost_limit(self.shared_key[0], limits.get(self.shared_key))
         for group in groups.values():
             key = self.key(group)
             if previous.get(key) == limits.get(key):
@@ -418,7 +422,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
         refresh_completions=None, answer_now=None, await_dispatch=None,
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
-        proposal_estimator=None):
+        proposal_estimator=None, on_method_cost_limit=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -438,7 +442,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             await_dispatch=await_dispatch,on_feasible=on_feasible,price_work_pending=price_work_pending,
             retire_allocations=retire_allocations, reconcile=reconcile)
     adaptive = policy.get('adaptive_bounds') is True
-    cutoff = MethodCostCutoff(name, search, adaptive, external_incumbent)
+    cutoff = MethodCostCutoff(name, search, adaptive, external_incumbent, on_method_cost_limit)
     exploratory = search.get('exploratory_cost') is True
     balance_horizons = len(policy['M']) > 1 and search.get(
         'balance_horizon_q3', policy.get('balance_horizon_q3')) is True
