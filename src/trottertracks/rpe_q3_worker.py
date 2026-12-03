@@ -310,6 +310,14 @@ def validate_assignment(profile, assignment, *, runtime_cache=None):
                 # monitored prefix caches rather than giving each the quota.
                 execution['prefix_cache_max_bytes']=Storage.implicit_prefix_budget(
                     policy,Storage.prefix_caches(base_profile),target)
+        # The cap is allocation-local, not a new scientific REQUEST. A
+        # recovered attempt retains its original durable WORKER_PROFILE.
+        if 'prefix_cache_budget_bytes' in profile:
+            budget = profile['prefix_cache_budget_bytes']
+            requested = execution.get('prefix_cache_max_bytes',budget)
+            if type(budget) is not int or budget < 1 or type(requested) is not int or requested < 1:
+                raise ValueError('Positive integer independent prefix cache budget required')
+            execution['prefix_cache_max_bytes'] = min(requested,budget)
     else:
         execution.pop('prefix_cache_directory', None)
     return resolved

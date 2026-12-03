@@ -1799,3 +1799,24 @@ def test_independent_fixed_validation_view_is_added_without_plan_change(tmp_path
     plan['round']['executor']['distributed']['preparation']['bundle_validation_sources'] = {'f'*40:'/fixed/view'}
     with pytest.raises(ValueError, match='SOURCE differs'):
         fixed_validation_repositories(plan)
+
+
+def test_independent_molecule_cache_paths_and_transport_only_migration(tmp_path):
+    from trottertracks.rpe_pbs_offline import share_molecule_caches, migrate_shared_cache_fields
+    molecule=tmp_path/'molecules/H4'
+    first=molecule/('a'*20)/'independent-search/parts/one'
+    other=molecule/('b'*20)/'independent-search/parts/two'
+    profile={'storage_limit':{'roots':[str(molecule)]},'prefix_cache_directory':'old',
+             'route_profiles':[{'matches':{'method':'test'},'profile':{'prefix_cache_directory':'old-route','root':'fixed'}}]}
+    previous=deepcopy(profile);second=deepcopy(profile)
+    share_molecule_caches(profile,first);share_molecule_caches(second,other)
+    assert profile['artifact_cache_directory']==second['artifact_cache_directory']==str(molecule/'cache/artifacts')
+    assert profile['prefix_cache_directory']==second['route_profiles'][0]['profile']['prefix_cache_directory']==str(molecule/'cache/dp')
+    assert profile['prefix_cache_budget_bytes']==4*2**30
+    assert profile['prior_artifact_cache_directories']==[str(first.parent/'artifacts')]
+    assert second['prior_artifact_cache_directories']==[str(other.parent/'artifacts')]
+    migrate_shared_cache_fields(previous,profile)
+    assert previous==profile and previous['route_profiles'][0]['profile']['root']=='fixed'
+    before=deepcopy(second)
+    share_molecule_caches(second,tmp_path/'molecules/H6'/('c'*20)/'independent-search/parts/one')
+    assert second==before

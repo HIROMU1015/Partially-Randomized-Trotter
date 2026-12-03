@@ -83,7 +83,8 @@ def bind_df_signal_workers(command, workers):
 
 def preparation_profile_core(profile):
     excluded={'work_dir','slots','slot_policy','route_profiles','preparation_profiles','artifact_cache_directory',
-              'preparation_metadata_cache_directory','pbs','deployment','task_deployments'}
+              'preparation_metadata_cache_directory','prior_artifact_cache_directories','prefix_cache_budget_bytes',
+              'pbs','deployment','task_deployments'}
     return {key:deepcopy(value) for key,value in profile.items() if key not in excluded}
 
 
@@ -102,7 +103,7 @@ def select_preparation_profile(base, assignment):
             and (selected.get('preparation_adapter_manifest') or {}).get('commit') != spec['required_adapter_commit']):
         raise ValueError('Preparation requires the selected replacement adapter')
     for name in ('work_dir','slots','slot_policy','artifact_cache_directory',
-                 'preparation_metadata_cache_directory','pbs'):
+                 'preparation_metadata_cache_directory','prior_artifact_cache_directories','pbs'):
         if name in base:selected[name]=deepcopy(base[name])
     selected.pop('route_profiles',None);selected.pop('preparation_profiles',None)
     selected['preparation_stage']=spec.get('stage');selected['preparation_provider']=spec.get('provider')

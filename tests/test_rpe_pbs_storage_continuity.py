@@ -848,3 +848,104 @@ def test_du_disappearing_file_retry_keeps_total_deadline_and_owned_subprocess(tm
         with pytest.raises(subprocess.TimeoutExpired):
             storage._used_bytes([str(tmp_path)],timeout=20)
     assert du.call_count==1
+
+
+def test_independent_low_water_lease_is_bounded_and_fails_closed(tmp_path):
+    from run_rpe_pbs_storage_worker import GatewayStorage
+    sample=tmp_path/'STORAGE_SAMPLE.json'
+    policy=dict(roots=[str(tmp_path)],limit_bytes=50*GIB,
+                sample_path=str(sample),parent_compute_sample=str(sample))
+    identity=storage.policy_identity(policy)
+    measured=dict(limit_bytes=50*GIB,used_bytes=20*GIB,accepting_new_jobs=True,
+                  reason=None,filesystem_free_bytes=100*GIB,filesystem_min_free_bytes=5*GIB,
+                  reclaim_start_bytes=40*GIB,reclaim_target_bytes=35*GIB,
+                  measurement_seconds=200)
+    good=dict(policy=identity,sampled_epoch=100,report=measured,independent_low_water_seconds=600)
+    write(sample,good)
+    gateway=GatewayStorage(sample,max_age=30,local_clock=True,policy_fingerprint=storage.policy_identity)
+    for reader in (gateway.report,storage.parent_compute_storage_report):
+        with patch.object(storage.time,'time',return_value=200), patch.object(storage,'_independent_free_sample',return_value=99*GIB):
+            report=reader(policy)
+            assert report['accepting_new_jobs'] and report['used_bytes']==21*GIB
+            assert report['last_measured_used_bytes']==20*GIB and report['used_bytes_estimate']
+        for now,free in ((700,99*GIB),(201,79*GIB),(201,4*GIB)):
+            with patch.object(storage.time,'time',return_value=now), patch.object(storage,'_independent_free_sample',return_value=free):
+                assert not reader(policy)['accepting_new_jobs']
+    failure=dict(good,sampled_epoch=190,last_good=good,report=dict(
+        reason='STORAGE_USAGE_UNAVAILABLE',accepting_new_jobs=False,used_bytes=None,measurement_error='TimeoutExpired'))
+    write(sample,failure)
+    with patch.object(storage.time,'time',return_value=220), patch.object(storage,'_independent_free_sample',return_value=98*GIB):
+        assert gateway.report(policy)['used_bytes']==22*GIB
+        assert storage.parent_compute_storage_report(policy)['measurement_age_seconds']==120
+    with patch.object(storage.time,'time',return_value=701), patch.object(storage,'_independent_free_sample',return_value=98*GIB):
+        assert not gateway.report(policy)['accepting_new_jobs']
+    failure['report']['measurement_error']='PermissionError'
+    write(sample,failure)
+    with patch.object(storage.time,'time',return_value=200):
+        assert not gateway.report(policy)['accepting_new_jobs']
+    write(sample,dict(good,policy=dict(identity,limit_bytes=60*GIB)))
+    with patch.object(storage.time,'time',return_value=200):
+        assert not gateway.report(policy)['accepting_new_jobs']
+
+
+def test_ended_fixed_tree_duplicate_is_reclaimed_once_and_remains_readable(tmp_path):
+    import shutil
+    part=tmp_path/'part'
+    workspace=part/'candidate/provider_workspace'
+    fixed=tmp_path/'fixed'
+    fixed.mkdir()
+    def git(where,*args):
+        return subprocess.check_output(['git','-C',str(where),*args],stderr=subprocess.PIPE,text=True).strip()
+    git(fixed,'init')
+    (fixed/'source.py').write_text('immutable SOURCE')
+    git(fixed,'add','source.py')
+    git(fixed,'-c','user.name=test','-c','user.email=test@example.invalid','commit','-m','fixed')
+    source=git(fixed,'rev-parse','HEAD')
+    tree=git(fixed,'rev-parse','HEAD^{tree}')
+    workspace.parent.mkdir(parents=True)
+    git(fixed,'clone','--shared',str(fixed),str(workspace))
+    duplicate=workspace/'.git/objects'/tree[:2]/tree[2:]
+    duplicate.parent.mkdir(exist_ok=True)
+    def repeat():
+        shutil.copy2(fixed/'.git/objects'/tree[:2]/tree[2:],duplicate)
+        duplicate.chmod(0o444)
+    repeat()
+    write(workspace.parent/'PROVIDER_SOURCE.json',dict(source=source,root=str(fixed)))
+    assert storage._compact_ended_fixed_trees(part,[workspace],('ended',),(),GIB,None)[0]==1
+    assert not duplicate.exists()
+    assert git(workspace,'cat-file','-t',tree)=='tree'
+    assert (workspace/'source.py').read_text()=='immutable SOURCE'
+    repeat()
+    assert storage._compact_ended_fixed_trees(part,[workspace],('ended',),(),GIB,None)==(0,0)
+    assert duplicate.exists()
+    assert storage._compact_ended_fixed_trees(part,[workspace],('ended','new-ended'),(),GIB,None)[0]==1
+    assert not duplicate.exists()
+
+
+def test_old_ended_part_reclaims_only_disposable_history_cache(tmp_path):
+    from trottertracks.rpe_plan_history_cache import HistoryCache
+    root=tmp_path/'runs'
+    run=root/'retired'
+    part=run/'independent-search/parts/package'
+    session=run/'allocations/session'
+    write(session/'SESSION_START.json',{'job_id':'12345','epoch':1})
+    write(part/'STOP_REQUESTED.json',{'reason':'PBS_BLOCK_HANDOFF'})
+    write(part/'ROUND.json',{'methods':['PR_DF','FULL_PF']})
+    (part/'OWNER.lock').touch()
+    queue=part/'distributed/QUEUE.sqlite3';queue.parent.mkdir()
+    with sqlite3.connect(queue) as db:
+        db.execute('CREATE TABLE jobs(state,request,request_sha256)')
+    cache=part/'cache/prior-q3/PR_DF.sqlite3'
+    with HistoryCache(cache):
+        pass
+    protected=cache.with_name('FULL_PF.sqlite3')
+    with sqlite3.connect(protected) as db:
+        db.execute('CREATE TABLE scientific_original(value)')
+    assert storage._compact_ended_provider_copies(root,[root],GIB)==(0,0)
+    assert cache.is_file()
+    write(session/'SESSION_END.json',{'reason':'WORKER_EXIT','returncode':0,'epoch':2})
+    assert storage._compact_ended_provider_copies(root,[root],GIB,excluded_paths=[cache])==(0,0)
+    stats={}
+    count,freed=storage._compact_ended_provider_copies(root,[root],GIB,diagnostics=stats)
+    assert count==0 and freed>0 and stats['reclaimed_ended_history_bytes']==freed
+    assert not cache.exists() and protected.exists() and queue.exists()

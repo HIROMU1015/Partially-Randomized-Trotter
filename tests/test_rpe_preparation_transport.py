@@ -1042,3 +1042,22 @@ def test_native_preparation_readiness_batch_reuses_runtime_probe(monkeypatch):
     assert len(calls) == 1
     W.host_fingerprints(profile, challenges, preparation_parallel=3)
     assert len(calls) == 2  # each independent batch observes its current runtime
+
+
+def test_shared_worker_cas_reuses_legacy_run_cache_by_verified_hash(tmp_path):
+    from trottertracks import rpe_preparation_artifacts as artifacts
+    import hashlib
+    payload=b'legacy immutable transport bytes'
+    sha=hashlib.sha256(payload).hexdigest()
+    legacy=tmp_path/'old/artifacts'
+    old=legacy/sha[:2]/sha
+    old.parent.mkdir(parents=True);old.write_bytes(payload)
+    shared=tmp_path/'molecules/H4/cache/artifacts'
+    cache=artifacts.worker_cache(dict(artifact_cache_directory=str(shared),
+                prior_artifact_cache_directories=[str(legacy)]))
+    assert cache.missing([sha])==[]
+    assert cache.path(sha).read_bytes()==payload
+    assert cache.path(sha).samefile(old)
+    bad=hashlib.sha256(b'expected').hexdigest()
+    wrong=legacy/bad[:2]/bad;wrong.parent.mkdir(exist_ok=True);wrong.write_bytes(b'wrong')
+    assert cache.missing([bad])==[bad]

@@ -600,5 +600,6 @@ def _worker_cache(root, prior=()):
 def worker_cache(profile):
     root = Path(profile.get('artifact_cache_directory') or Path(profile['work_dir']) / 'artifacts').resolve()
     shared = profile.get('central_artifact_cache_directory')
-    prior = (Path(shared).resolve(),) if shared else ()
+    prior = tuple(dict.fromkeys(Path(path).resolve() for path in (
+        *((shared,) if shared else ()), *profile.get('prior_artifact_cache_directories', ()))))
     return _worker_cache(root, prior)

@@ -1621,3 +1621,17 @@ def test_native_rpc_burst_shares_connections_across_lanes(tmp_path, monkeypatch)
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_independent_prefix_budget_caps_only_resolved_execution(tmp_path):
+    profile,assignment=fixture(str(tmp_path))
+    profile['prefix_cache_directory']=str(tmp_path/'prefix')
+    profile['storage_limit']={'limit_bytes':50*2**30,'roots':[str(tmp_path)],
+                              'sample_path':str(tmp_path/'storage.json')}
+    profile['prefix_cache_budget_bytes']=4*2**30
+    assignment['request']['execution_profile']={'prefix_cache_max_bytes':40*2**30}
+    assignment['request_sha256']=W.digest(assignment['request'])
+    assert W.validate_assignment(profile,assignment)['execution_profile']['prefix_cache_max_bytes']==4*2**30
+    assert assignment['request']['execution_profile']['prefix_cache_max_bytes']==40*2**30
+    del profile['prefix_cache_budget_bytes']
+    assert W.validate_assignment(profile,assignment)['execution_profile']['prefix_cache_max_bytes']==40*2**30

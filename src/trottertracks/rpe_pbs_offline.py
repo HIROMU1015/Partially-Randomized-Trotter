@@ -889,6 +889,55 @@ def common_controller_root(plan, profile):
     return root
 
 
+SHARED_PREFIX_CACHE_BYTES = 4 * 2**30
+CACHE_TRANSPORT_FIELDS = ('prefix_cache_directory','artifact_cache_directory',
+                          'preparation_metadata_cache_directory','prefix_cache_budget_bytes',
+                          'prior_artifact_cache_directories')
+
+
+def molecule_cache_root(path, profile):
+    """Shared disposable cache only inside the exact monitored molecule."""
+    from .rpe_pbs_paths import run_molecule
+    path = Path(path).absolute()
+    if (path.parent.name != 'parts' or path.parent.parent.name != 'independent-search'
+            or not run_molecule(path.parents[2])):
+        return None
+    root = path.parents[3]
+    if (root.resolve() != root or not any(root == Path(value).resolve()
+            for value in (profile.get('storage_limit') or {}).get('roots', ()))):
+        return None
+    return root/'cache'
+
+
+def share_molecule_caches(selected, path):
+    cache = molecule_cache_root(path,selected)
+    if cache is None:
+        return
+    fields = dict(prefix_cache_directory=str(cache/'dp'),
+                  artifact_cache_directory=str(cache/'artifacts'),
+                  preparation_metadata_cache_directory=str(cache/'preparation-metadata'),
+                  prefix_cache_budget_bytes=SHARED_PREFIX_CACHE_BYTES,
+                  prior_artifact_cache_directories=[str(Path(path).parent/'artifacts')])
+    selected.update(deepcopy(fields))
+    for rule in selected.get('route_profiles', ()):
+        # Explicit legacy route cache locations were outside the monitored
+        # molecule; bind only these disposable transport paths here.
+        rule['profile'].update(deepcopy(fields))
+
+
+def migrate_shared_cache_fields(previous, current):
+    """Allow only the selected cache transport fields during normal handoff."""
+    if 'prefix_cache_budget_bytes' not in current:
+        return
+    for name in CACHE_TRANSPORT_FIELDS:
+        if name in current:
+            previous[name] = deepcopy(current[name])
+    for old, new in zip(previous.get('route_profiles', ()), current.get('route_profiles', ())):
+        for name in CACHE_TRANSPORT_FIELDS:
+            if name in new['profile']:
+                old['profile'][name] = deepcopy(new['profile'][name])
+
+
 def part_documents(plan, part, profile, path):
     settings = plan['settings']
     substitutions = sorted(settings.get('path_map', {}).items(), key=lambda item: -len(item[0]))
@@ -920,6 +969,8 @@ def part_documents(plan, part, profile, path):
                     prefix_cache_directory=str(path.parent/'dp-cache'),
                     artifact_cache_directory=str(path.parent/'artifacts'),
                     preparation_metadata_cache_directory=str(path.parent/'preparation-metadata'))
+    if independent_plan(plan):
+        share_molecule_caches(selected,path)
     distributed = spec['executor'].get('distributed', {})
     placement = {}
     if independent_plan(plan):
@@ -1633,6 +1684,7 @@ class OfflineSearch:
                     for old_profile, new_profile in (
                             (settings['local_worker'], current['local_worker']),
                             (settings['preparation_profiles']['local'], current['preparation_profiles']['local'])):
+                        migrate_shared_cache_fields(old_profile,new_profile)
                         memory = (new_profile.get('slot_policy') or {}).get('q3_trial_memory_bytes')
                         if type(memory) is int and memory>0:
                             old_profile.setdefault('slot_policy', {})['q3_trial_memory_bytes'] = memory
