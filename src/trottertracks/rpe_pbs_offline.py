@@ -1321,7 +1321,13 @@ class OfflineSearch:
                 worker_state=read(worker/'WORKER_STATE.json')
                 interruption=read(worker/'PBS_ATTEMPT_INTERRUPTED.json')
                 receipt=read(worker/'PROCESS_RETURN.json')
-                from .rpe_q3_recovery import interrupted_signal
+                # This module may be bundled alongside an older fixed
+                # checkout whose recovery helper does not know shell exit
+                # statuses. The exact release marker and owner proof below
+                # remain mandatory for either representation.
+                code, sig = receipt.get('returncode'), receipt.get('signal')
+                stopped_receipt = ((code is None and type(sig) is int and sig in (2,9,15))
+                                   or (sig is None and type(code) is int and code in (130,137,143)))
                 if (marker.get('release_update')!=update or detail.get('resource_released') is not True
                         or detail.get('collection_retry_pending')
                         or proof.get('session_ended') is not True or proof.get('operator_stop') is not True
@@ -1333,7 +1339,7 @@ class OfflineSearch:
                         or worker_state.get('detail',{}).get('pbs_attempt_exit')!=proof
                         or interruption.get('action')!='SIGNAL_ADAPTER_GROUP'
                         or any(interruption.get(k)!=v for k,v in owner.items())
-                        or not interrupted_signal(receipt, confirmed_operator_stop=True)
+                        or not stopped_receipt
                         or receipt.get('automatic_retry') is not False):
                     return False
                 with (worker/'WORKER_PROCESS.lock').open('rb') as lock:

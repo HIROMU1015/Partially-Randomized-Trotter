@@ -3481,6 +3481,7 @@ class DistributedExecutor(ConcurrentExecutor):
         def declare(row, kind):
             runtime=(row.get('eligibility') or {}).get('execution_profiles', {}).get(host) or {}
             memory=runtime.get('task_memory_bytes') or 0
+            explicit_memory=memory
             cpus=runtime.get('task_cpu_count') or runtime.get('dp_workers')
             evaluator=((row.get('eligibility') or {}).get('host_decisions') or {}).get(host, {}).get('evaluator')
             if ((row['request'].get('preparation') or {}).get('provider') == 'HCHAIN_SCOPED'
@@ -3499,8 +3500,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 memory=max(memory,estimate or 0)
             if type(memory) is int and memory>0 and type(cpus) is int and cpus>0:
                 old=declared_classes.get(kind,{})
-                declared_classes[kind]=dict(memory_bytes=max(memory,old.get('memory_bytes',0)),
-                                             cpu=max(cpus,old.get('cpu',0)))
+                declaration=dict(memory_bytes=max(memory,old.get('memory_bytes',0)),
+                                 cpu=max(cpus,old.get('cpu',0)))
+                if row['request'].get('preparation'):
+                    # Preserve operational compatibility with older workers
+                    # while letting current workers distinguish a borrowed
+                    # observation from an actual request-bound reservation.
+                    declaration['explicit_memory_bytes']=max(explicit_memory,old.get('explicit_memory_bytes',0))
+                declared_classes[kind]=declaration
 
         if class_admission:
             queue=self._ready_queue(rows=queue_rows,readiness=ready_preparations) if queue_rows is not None else self._ready_queue()
