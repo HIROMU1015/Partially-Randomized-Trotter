@@ -115,6 +115,20 @@ def bundle_heads(path, repo):
     return heads
 
 
+def unbundle_objects(repo, path, *, source=None):
+    """Import into the receiver's object store without traversing its other refs."""
+    objects = git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'objects').strip()
+    env = dict(os.environ, GIT_OBJECT_DIRECTORY=objects)
+    if source is not None:
+        source_objects = git(source, 'rev-parse', '--path-format=absolute', '--git-path', 'objects').strip()
+        inherited = env.get('GIT_ALTERNATE_OBJECT_DIRECTORIES')
+        env['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = source_objects + (os.pathsep + inherited if inherited else '')
+    with tempfile.TemporaryDirectory(prefix='rpe-bundle-verify-') as scratch:
+        subprocess.run(['git', 'init', '--bare', '-q', scratch], check=True)
+        git(scratch, 'bundle', 'verify', Path(path).resolve(), env=env)
+        git(scratch, 'bundle', 'unbundle', Path(path).resolve(), env=env)
+
+
 def metadata_ref_rows(repo):
     rows = git(repo, 'for-each-ref', '--format=%(refname) %(objectname)',
                'refs/rpe-metadata/').splitlines()
@@ -152,14 +166,7 @@ def restore_bundle(repo, path, sha, *, required_ref=None, expected=None):
         raise ValueError('Metadata recovery does not match the recorded refs')
     if any(ref in existing and existing[ref] != oid for ref, oid in desired.items()):
         raise ValueError('Existing metadata ref conflicts with its bundle')
-    # Git's usual verify traverses all refs, so an unrelated missing object
-    # poisons every import. Verify in an empty ref namespace sharing precisely
-    # the original object database (including its alternates).
-    env = dict(os.environ, GIT_OBJECT_DIRECTORY=str(repo/'objects'))
-    with tempfile.TemporaryDirectory(prefix='rpe-metadata-verify-') as scratch:
-        subprocess.run(['git', 'init', '--bare', '-q', scratch], check=True)
-        git(scratch, 'bundle', 'verify', path, env=env)
-        git(scratch, 'bundle', 'unbundle', path, env=env)
+    unbundle_objects(repo, path)
     for ref, oid in desired.items():
         git(repo, 'cat-file', '-t', oid)
         if ref not in existing:

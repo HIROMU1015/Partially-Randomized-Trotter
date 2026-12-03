@@ -6,6 +6,7 @@ from contextlib import nullcontext
 import importlib.util
 import json
 import hashlib
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -28,6 +29,49 @@ from trottertracks.rpe_preparation_artifacts import ArtifactCache
 from trottertracks.rpe_preparation_queue import normalize_preparation_request
 from trottertracks import rpe_preparation_worker as W
 from trottertracks.rpe_q3_store import JobStore
+
+
+def test_preparation_import_ignores_unrelated_broken_history(tmp_path):
+    producer, receiver = tmp_path/'producer', tmp_path/'receiver'
+
+    def git(repo, *args, **kwargs):
+        return subprocess.check_output(
+            ['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', *args],
+            text=True, **kwargs).strip()
+
+    producer.mkdir()
+    git(producer, 'init', '-q')
+    old = dict(os.environ, GIT_AUTHOR_DATE='2000-01-01T00:00:00Z', GIT_COMMITTER_DATE='2000-01-01T00:00:00Z')
+    git(producer, 'commit', '--allow-empty', '-qm', 'base', env=old)
+    base = git(producer, 'rev-parse', 'HEAD')
+    git(tmp_path, 'clone', '--quiet', str(producer), str(receiver))
+    git(producer, 'commit', '--allow-empty', '-qm', 'result')
+    tip = git(producer, 'rev-parse', 'HEAD')
+    bundle = tmp_path/'result.bundle'
+    git(producer, 'bundle', 'create', str(bundle), 'HEAD', '^'+base)
+    tree = git(receiver, 'rev-parse', 'HEAD^{tree}')
+    parent = git(receiver, 'commit-tree', tree, '-m', 'unrelated parent')
+    unrelated = git(receiver, 'commit-tree', tree, '-p', parent, '-m', 'unrelated child')
+    ref = 'refs/rpe-preparation/prior'
+    git(receiver, 'update-ref', ref, unrelated)
+    (receiver/'.git/objects'/parent[:2]/parent[2:]).unlink()
+    with pytest.raises(subprocess.CalledProcessError):
+        git(receiver, 'bundle', 'verify', str(bundle), stderr=subprocess.PIPE)
+
+    bridge = B.DistributedPreparationBridge(SimpleNamespace(run_dir=tmp_path/'run'), receiver)
+    request = dict(preparation=dict(source=dict(commit=base), path_bindings={}))
+    result = dict(artifact_directory=str(tmp_path), git_bundles=[dict(base=base, head=tip, path=bundle.name)],
+                  artifacts={bundle.name: hashlib.sha256(bundle.read_bytes()).hexdigest()})
+    bridge._import_result(result, request)
+    bridge._import_result(result, request)
+    assert git(receiver, 'cat-file', '-t', tip) == 'commit'
+    assert git(receiver, 'rev-parse', 'HEAD', ref).splitlines() == [base, unrelated]
+    empty = tmp_path/'empty'
+    empty.mkdir()
+    git(empty, 'init', '-q')
+    request['preparation']['controller_root'] = str(empty)
+    with pytest.raises(subprocess.CalledProcessError):
+        bridge._import_result(result, request)
 
 
 def test_artifact_transfer_checks_and_encodes_the_bytes_from_one_read(tmp_path, monkeypatch):
