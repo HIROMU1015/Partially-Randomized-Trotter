@@ -725,7 +725,10 @@ class IncrementalStorageLedger:
                 if identity in seen_dirs:raise ValueError('Repeated directory inode; use du')
                 seen_dirs.add(identity)
                 old=self.directories.get(path)
-                if old is not None and old[0]==before:children=old[1]
+                # Multiple directory mutations can share one filesystem
+                # timestamp tick. Never reuse freshly changed membership.
+                stable = time.time_ns()-max(before[-2:]) >= 1_000_000_000
+                if old is not None and old[0]==before and stable:children=old[1]
                 else:
                     with os.scandir(path) as directory:children=tuple(sorted(entry.name for entry in directory))
                 if self.signature(path.lstat())!=before:raise ValueError('Directory changed during inventory')
