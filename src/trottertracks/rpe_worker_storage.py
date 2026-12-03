@@ -2967,9 +2967,13 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     # a partial pass gets another turn after the other RUNs.
                     delay = 21600 if previous.get('complete') else 1800
                     if time.time()-checked >= delay:
-                        ended.append((checked,str(run),generation))
+                        subtotal=(measured.get('root_subtotals') or {}).get(str(run),{})
+                        size=subtotal.get('bytes',0) if isinstance(subtotal,dict) else 0
+                        # Largest previously unscanned namespace first, then
+                        # rotate by last check so small RUNs cannot starve.
+                        ended.append((checked,-size if type(size) is int else 0,str(run),generation))
                 if ended:
-                    _, name, generation = min(ended)
+                    _, _, name, generation = min(ended)
                     selected_ended = Path(name)
                     history[name] = dict(generation=generation,epoch=time.time(),complete=False)
                     atomic_json(history_marker,history)

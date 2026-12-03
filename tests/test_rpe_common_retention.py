@@ -1033,3 +1033,24 @@ def test_shared_delivery_repair_progresses_past_unshareable_first_batch(tmp_path
     assert delivery._reconcile_shared_delivery(root,active=True,max_bundles=2)>0
     assert hashes[-1] in calls
     assert not delivery.shared_repair_pending(root)
+
+
+def test_ended_nonindexed_cas_duplicates_are_shared_not_deleted(tmp_path):
+    import os
+    from trottertracks import rpe_pbs_delivery_retention as delivery
+    part=tmp_path/'molecules/H4'/('a'*20)/'independent-search/parts/package'
+    cache=ArtifactCache(part/'distributed/artifacts')
+    shared=ArtifactCache(part.parents[3]/'cache/artifacts')
+    payload=b'exact fixture'*(100*1024)
+    import hashlib
+    sha=hashlib.sha256(payload).hexdigest()
+    for path in (cache.path(sha),shared.path(sha)):
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_bytes(payload)
+    (part/'preparation').mkdir(parents=True)
+    (part/'preparation/BUNDLE_CACHE.jsonl').touch()
+    another=tmp_path/'linked';os.link(shared.path(sha),another)
+    assert delivery._reconcile_shared_delivery(part,active=True,max_bundles=24)==0
+    assert delivery._reconcile_shared_delivery(part,active=False,max_bundles=24)>0
+    assert cache.path(sha).samefile(shared.path(sha))
+    assert another.read_bytes()==cache.path(sha).read_bytes()==payload

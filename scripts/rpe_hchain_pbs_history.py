@@ -156,6 +156,75 @@ class TransferValidationCache:
                 self.cache_device = self.cache_mtime = None
 
 
+class PredecessorTransferValidationCache:
+    """Borrow exact byte checks from settled ancestor/sibling cache files.
+
+    The validator, completion, file signature, device and freshness cutoff
+    are still independently checked for each hit. Never copy raw entries
+    from another cache into a newly timestamped file without that check.
+    """
+    def __init__(self, path, previous=()):
+        self.primary = TransferValidationCache(path)
+        self.previous = []
+        for candidate in dict.fromkeys(map(Path, previous)):
+            try:
+                if candidate != self.primary.path and candidate.is_file():
+                    cache = TransferValidationCache(candidate)
+                    if cache.entries and cache.validator == self.primary.validator:
+                        self.previous.append(cache)
+            except OSError:
+                continue  # optional prior cache, never a start fence
+
+    @property
+    def hits(self):
+        return self.primary.hits
+
+    @property
+    def misses(self):
+        return self.primary.misses
+
+    def verify(self, stage, job, completion):
+        primary = self.primary
+        key = str(stage)
+        candidates = [cache for cache in self.previous if key in cache.entries]
+        if candidates:
+            signature = primary._signature(stage, job) if primary.validator else None
+            if signature is not None:
+                expected = dict(completion=completion, signature=signature[0])
+                for cache in candidates:
+                    if (cache.entries[key] == expected and
+                            cache.cache_device == signature[2] and cache.cache_mtime is not None
+                            and cache.cache_mtime-signature[1] >= 1_000_000_000):
+                        # Only persist entries older than the receiver's own
+                        # fixed ROUND, with the same stability check as a miss.
+                        if (primary.reference_device == signature[2] and
+                                primary.reference_time is not None and
+                                primary.reference_time-signature[1] >= 1_000_000_000
+                                and primary._signature(stage,job) == signature):
+                            if primary.entries.get(key) != expected:
+                                primary.entries[key] = expected
+                                primary.dirty = True
+                        primary.hits += 1
+                        return True
+        return primary.verify(stage, job, completion)
+
+    def save(self):
+        self.primary.save()
+
+
+def predecessor_transfer_cache(run, sources):
+    run = Path(run)
+    paths = [part/name for _,part,_,_ in sources for name in
+             ('PBS_PREDECESSOR_TRANSFER_CACHE.json','PBS_RELEASE_TRANSFER_CACHE.json')]
+    # Each sibling publishes its cache atomically; the cache is only advisory.
+    try:
+        paths.extend(p/'PBS_PREDECESSOR_TRANSFER_CACHE.json' for p in run.parent.iterdir()
+                     if p != run and p.is_dir())
+    except OSError:
+        pass
+    return PredecessorTransferValidationCache(run/'PBS_PREDECESSOR_TRANSFER_CACHE.json', paths)
+
+
 def check_predecessor_coverage(settings):
     """Verify the declared ended ancestry and started siblings on the PBS filesystem."""
     kinds = ('pbs_preparation_predecessors', 'pbs_q3_predecessors')
@@ -334,7 +403,7 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
             raise ValueError('Previous PBS Q3 jobs have no queue')
         return
     inputs = Q3HistoryInputCache() if input_cache is None else input_cache
-    with read_ended_pbs_queue(queue) as db:
+    with read_ended_pbs_queue(queue,bulk=True) as db:
         retry = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
             retry = dict(db.execute("SELECT job_id,sum(json_extract(detail,'$.charged')) FROM events "

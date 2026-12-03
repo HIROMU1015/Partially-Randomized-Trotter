@@ -12,6 +12,7 @@ from pathlib import PurePosixPath
 import re
 import subprocess
 import sys
+import time
 
 from .baseline_signal_pipeline import blob
 
@@ -78,11 +79,26 @@ class Reader:
         self.root = root
         # Each batch owns its reader. A class-level cache keeps every reader
         # and all its parsed Git documents alive across the entire search.
+        self._missing_commits = {}
         self.commit = cache(self.commit)
         self.document = cache(self.document)
 
     def commit(self, value):
-        return subprocess.check_output(['git', 'rev-parse', value+'^{commit}'], cwd=self.root, text=True).strip()
+        previous = self._missing_commits.get(value)
+        if previous is not None and time.monotonic() < previous[0]:
+            raise subprocess.CalledProcessError(*previous[1])
+        try:
+            resolved = subprocess.check_output(['git', 'rev-parse', '--verify', value+'^{commit}'],
+                                               cwd=self.root, text=True, stderr=subprocess.PIPE).strip()
+        except subprocess.CalledProcessError as error:
+            # A thin fixed package may lack an old evidence commit. Preserve
+            # the caller's candidate HOLD/error, without thousands of repeated
+            # failed Git processes. Retry after a short interval if imported.
+            self._missing_commits[value] = (time.monotonic()+30,
+                (error.returncode,error.cmd,error.output,error.stderr))
+            raise
+        self._missing_commits.pop(value,None)
+        return resolved
 
     def document(self, commit, path):
         return json.loads(blob(self.root, self.commit(commit), path))

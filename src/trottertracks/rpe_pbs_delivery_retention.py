@@ -240,7 +240,11 @@ def _reconcile_shared_delivery(part, *, active, max_bundles):
     archived = {}
     saved = 0
     examined = 0
-    hashes = sorted(delivery_hashes(part))
+    indexed = delivery_hashes(part)
+    # Ended packages may contain CAS objects copied before delivery-index
+    # creation (or retained for other preparation/Q3 inputs). Share their
+    # exact live duplicates too, but never archive/delete unindexed objects.
+    hashes = sorted(indexed if active else indexed | set(reader.hashes()))
     offset = bisect_right(hashes,_SHARED_REPAIR_CURSOR.get(part,''))
     last = None
     complete = True
@@ -252,13 +256,23 @@ def _reconcile_shared_delivery(part, *, active, max_bundles):
         original = central/sha[:2]/sha
         try:
             info = duplicate.lstat()
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            if (not stat.S_ISREG(info.st_mode) or (active and info.st_nlink != 1)
                     or info.st_size < 1024**2 or duplicate.resolve() != duplicate):
                 continue
             if original.is_file():
+                if not active:
+                    other = original.lstat()
+                    if ((other.st_dev,other.st_ino)==(info.st_dev,info.st_ino)
+                            or info.st_nlink>1 and other.st_nlink>1):
+                        continue  # already shared, or no private inode to free
                 examined += 1
                 last = sha
-                saved += share_cached_copy(duplicate,original,sha)
+                amount = share_cached_copy(duplicate,original,sha)
+                if not active and not amount and info.st_nlink > 1:
+                    amount = share_cached_copy(original,duplicate,sha)
+                saved += amount
+                continue
+            if sha not in indexed or info.st_nlink != 1:
                 continue
             item = reader._archived(sha,catalogs=catalogs)
             if item is not None and item[0] == central and item[1][2].get('kind') == 'DELIVERY_CACHE':

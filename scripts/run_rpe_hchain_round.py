@@ -1098,7 +1098,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     pbs_holds = []
     if pbs_history:
         recovery_started = time.monotonic()
-        transfer_cache = pbs_history_io.TransferValidationCache(run/'PBS_PREDECESSOR_TRANSFER_CACHE.json')
+        transfer_cache = pbs_history_io.predecessor_transfer_cache(run, pbs_history)
         recovered, pbs_holds, charged = pbs_history_io.recover(
             full_plan, pbs_history, rows, routes, expected, extra,
             seed_aliases=adaptive.aliases if adaptive is not None else (), input_cache=history_inputs,

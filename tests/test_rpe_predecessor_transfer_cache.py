@@ -128,3 +128,70 @@ def test_same_run_release_reuses_prior_accepted_transfer_checks(tmp_path):
     (stage/'OUTCOME.json').write_bytes(b'changed')
     assert not cache.verify(stage,job,completion)
     assert cache.misses==1
+
+
+def test_successor_reuses_ancestor_transfer_cache_without_mutating_ancestor(tmp_path):
+    stage=tmp_path/'transfer';stage.mkdir();job=tmp_path/'job';job.mkdir()
+    for name in ('OUTCOME.json','PROCESS_RETURN.json'):
+        (stage/name).write_bytes(b'fixture');(job/name).write_bytes(b'fixture')
+    completion=staged_result_digest({p.name:p for p in stage.iterdir()})
+    ancestor=tmp_path/'ancestor';ancestor.mkdir()
+    successor=tmp_path/'successor';successor.mkdir()
+    time.sleep(1.05)
+    for part in (ancestor,successor):
+        (part/'ROUND.json').write_text('{}')
+    first=H.TransferValidationCache(ancestor/'cache.json')
+    assert first.verify(stage,job,completion)
+    first.save()
+    original=first.path.read_bytes()
+    second=H.PredecessorTransferValidationCache(successor/'cache.json',[first.path])
+    with patch.object(H,'verified_staged_result',side_effect=AssertionError('unexpected rehash')):
+        assert second.verify(stage,job,completion)
+    assert (second.hits,second.misses)==(1,0)
+    second.save()
+    assert first.path.read_bytes()==original
+    assert H.TransferValidationCache(second.primary.path).entries
+    # A changed transfer must not be trusted by either cache.
+    (stage/'OUTCOME.json').write_bytes(b'altered')
+    assert not second.verify(stage,job,completion)
+    assert second.misses==1
+    # A stale verifier must never contribute entries to the successor.
+    data=H.read(first.path);data['validator']='obsolete'
+    first.path.write_text(H.json.dumps(data))
+    third=H.PredecessorTransferValidationCache(tmp_path/'fresh.json',[first.path])
+    assert not third.previous
+
+
+def test_large_bulk_ended_queue_uses_temporary_local_snapshot(tmp_path,monkeypatch):
+    import sqlite3
+    from pathlib import Path
+    from types import SimpleNamespace
+    from rpe_hchain_preparation_reuse import read_ended_pbs_queue
+    from trottertracks import rpe_worker_storage as storage
+    queue=tmp_path/'QUEUE.sqlite3';scratch=tmp_path/'scratch';scratch.mkdir()
+    with sqlite3.connect(queue) as db:
+        db.execute('CREATE TABLE fixture(value)')
+        db.execute('INSERT INTO fixture VALUES (42)')
+    original=queue.read_bytes()
+    stat=Path.stat
+    # Model a large remote ledger with a tiny fixture; only the reported
+    # device and size change. Copy and SQLite reads use real local bytes.
+    def remote_stat(path,*args,**kwargs):
+        info=stat(path,*args,**kwargs)
+        if path != queue:
+            return info
+        return SimpleNamespace(st_dev=info.st_dev+1,st_ino=info.st_ino,
+            st_ctime_ns=info.st_ctime_ns,st_mtime_ns=info.st_mtime_ns,
+            st_size=65*1024**2,st_mode=info.st_mode)
+    monkeypatch.setattr(Path,'stat',remote_stat)
+    monkeypatch.setenv('PBS_JOBFS',str(scratch))
+    monkeypatch.setattr(storage,'_local_storage_roots',lambda roots:True)
+    with read_ended_pbs_queue(queue) as db:
+        assert db.execute('SELECT value FROM fixture').fetchone()==(42,)
+        assert not list(scratch.iterdir())  # point queries stay direct
+    with read_ended_pbs_queue(queue,bulk=True) as db:
+        assert db.execute('SELECT value FROM fixture').fetchone()==(42,)
+        copies=list(scratch.glob('rpe-queue-*/QUEUE.sqlite3'))
+        assert len(copies)==1
+    assert not list(scratch.iterdir())
+    assert queue.read_bytes()==original

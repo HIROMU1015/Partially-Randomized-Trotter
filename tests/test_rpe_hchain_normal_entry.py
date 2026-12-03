@@ -1998,3 +1998,96 @@ def test_same_run_legacy_receipt_restore_reuses_unchanged_digest_not_changed_byt
     with pytest.raises(ValueError,match='receipt differs'):
         legacy.restore_receipts(run,(root,history),available_only=True,cache_path=cache)
     assert calls==[src]
+
+
+def test_legacy_link_ctime_race_rechecks_exact_bytes(tmp_path,monkeypatch):
+    import rpe_hchain_legacy as legacy
+    import os,time
+    path=tmp_path/'raw';path.write_bytes(b'fixed')
+    expected=hashlib.sha256(b'fixed').hexdigest()
+    actual=legacy._read_digest
+    calls=[]
+    def link_once(p, identity):
+        calls.append(identity)
+        if len(calls)==1:
+            time.sleep(.01)
+            os.link(p,tmp_path/'new-link')
+        return actual(p,identity)
+    monkeypatch.setattr(legacy,'_read_digest',link_once)
+    assert legacy._checked_legacy_file(path,expected)['sha256']==expected
+    assert len(calls)>=2
+    assert legacy._checked_legacy_file(path,hashlib.sha256(b'wrong').hexdigest()) is None
+    # A true write during the digest, even with restored mtime, cannot pass.
+    def change(p,identity):
+        if p.read_bytes()==b'fixed':
+            p.write_bytes(b'other')
+            os.utime(p,ns=(identity[3],identity[3]))
+        return actual(p,identity)
+    monkeypatch.setattr(legacy,'_read_digest',change)
+    assert legacy._checked_legacy_file(path,expected) is None
+
+
+def test_ended_preparation_telemetry_restores_missing_exact_resource_class(tmp_path):
+    import json,sqlite3
+    from copy import deepcopy
+    from rpe_hchain_preparation_reuse import _recover_completed_preparation_classes
+    from trottertracks.rpe_preparation_worker import digest as profile_digest
+    from trottertracks.rpe_q3_resources import measured_resource_class
+    source='a'*40
+    runtime=dict(host_id='local',task_cpu_count=1,interpreter='/fixed/python')
+    profile=dict(host_id='local',preparation_profiles=[dict(provider='HCHAIN_SCOPED',stage='compile',
+                                                             source_commit=source,profile=runtime)])
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+    from trottertracks.rpe_q3_resources import hchain_price_workload_from_cells
+    from trottertracks.rpe_q3_coordinator import digest
+    cell=dict(id='cell',method='B0I',formula='fixture',q=4,prefix=0,R_outer=0)
+    plan=dict(scope={'system':'fixture'},designs=[{'anchors':[cell]}])
+    raw=json.dumps(plan).encode();packet=hashlib.sha256(raw).hexdigest()
+    cache=ArtifactCache(tmp_path/'distributed/artifacts')
+    cache.path(packet).parent.mkdir(parents=True)
+    cache.path(packet).write_bytes(raw)
+    request=dict(preparation=dict(stage='compile',provider='HCHAIN_SCOPED',source={'commit':source},
+        inputs={'PLAN.json':packet},command=['fixture','--targets',json.dumps([['cell',0]])]))
+    workload=hchain_price_workload_from_cells(plan,'compile',source,[cell])
+    sample=dict(job_id='job',attempt_id='attempt',host='local',cpu_count=1,workload=workload,
+                peak_rss_bytes=2*1024**3,completed=True,request_sha256=digest(request),
+                runtime_profile_sha256=profile_digest(runtime))
+    path=tmp_path/'distributed/PREPARATION_RESOURCE_OBSERVATIONS.json'
+    central.write(path,[sample])
+    queue=path.with_name('QUEUE.sqlite3')
+    with sqlite3.connect(queue) as db:
+        db.execute('CREATE TABLE jobs(job_id,attempt_id,host_id,request_sha256,eligibility,method,request,state,completion_sha256)')
+        db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)',('job','attempt','local',digest(request),
+            json.dumps({'execution_profiles':{'local':runtime}}),'PREPARATION:compile',
+            json.dumps(request),'ACCEPTED','receipt'))
+    kind=measured_resource_class(request,runtime=runtime,preparation_detail=True,workload=workload)
+    assert _recover_completed_preparation_classes(tmp_path,profile,profile,{})=={
+        kind:dict(peak_rss_bytes=sample['peak_rss_bytes'],dp_workers=1,observed_cpu_cores=0)}
+    assert not _recover_completed_preparation_classes(tmp_path,profile,profile,{kind:{'peak_rss_bytes':3*1024**3}})
+    changed=deepcopy(profile);changed['preparation_profiles'][0]['profile']['task_cpu_count']=2
+    assert not _recover_completed_preparation_classes(tmp_path,profile,changed,{})
+    for change in (dict(attempt_id='other'),dict(completed=False),dict(runtime_profile_sha256='wrong')):
+        central.write(path,[dict(sample,**change)])
+        assert not _recover_completed_preparation_classes(tmp_path,profile,profile,{})
+
+
+def test_missing_saved_commit_is_candidate_local_and_retried(monkeypatch,tmp_path):
+    from trottertracks import saved_rpe_cost_catalog as catalog
+    import subprocess
+    clock=[0]
+    calls=[]
+    def git(*args,**kwargs):
+        calls.append(args)
+        if clock[0]<30:
+            raise subprocess.CalledProcessError(128,args[0],stderr='missing historical object')
+        return 'fixed-commit\n'
+    monkeypatch.setattr(catalog.time,'monotonic',lambda:clock[0])
+    monkeypatch.setattr(catalog.subprocess,'check_output',git)
+    reader=catalog.Reader(tmp_path)
+    for _ in range(3):
+        with pytest.raises(subprocess.CalledProcessError,match='returned non-zero'):
+            reader.commit('missing')
+    assert len(calls)==1
+    clock[0]=31
+    assert reader.commit('missing')=='fixed-commit'
+    assert len(calls)==2
