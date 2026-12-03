@@ -1901,7 +1901,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 read_completed = None
                 refresh_completions = None
                 answer_now = None
-                await_dispatch = None
+                await_dispatch = getattr(ex, 'await_dispatch', None) if executor is not None else None
+                if await_dispatch is not None:
+                    ex.defer_probe_host_wait = True
                 if executor is not None and price_work_pending is not None:
                     candidate_ready = getattr(ex, 'ready_pending', lambda: False)
                     ex.ready_pending = lambda: price_work_pending() or candidate_ready()
@@ -1909,7 +1911,6 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     def answer_now(proposal):
                         cached = context['saved'].answer(proposal)
                         return cached if cached is not None else ex.answer_now(proposal)
-                    await_dispatch = ex.await_dispatch
                 if executor is not None and hasattr(ex, 'read_scaled_completions'):
                     if hasattr(ex, 'recover_scaled_completions'):
                         ex.recover_scaled_completions()

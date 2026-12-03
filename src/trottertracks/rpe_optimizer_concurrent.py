@@ -4862,10 +4862,15 @@ class DistributedExecutor(ConcurrentExecutor):
                 return dict(status='HOST_ELIGIBILITY_HOLD',reason='CANDIDATE_PREPARATION_NOT_COMPLETE',preparation=result,host_eligibility=dict(preparation_task=job_id,result=result),job_id=job_id,calls=0,MSE_lower=None,MSE_upper=None,job=None)
         return None
 
-    def _held_answer(self, proposal):
+    def _held_answer(self, proposal, *, wait_for_probe_host=False):
         job = self.job_dir(proposal)
+        hold = self.eligibility_holds.get(job.name)
+        if ((wait_for_probe_host or getattr(self, 'defer_probe_host_wait', False))
+                and hold and hold['reasons'] == ['Q3_NO_ACCEPTING_PROBE_HOST']):
+            return dict(status='DISPATCH_PENDING', reason='Q3_NO_ACCEPTING_PROBE_HOST',
+                        job_id=job.name, calls=0)
         return dict(status='HOST_ELIGIBILITY_HOLD', reason='NO_MATCHING_ELIGIBLE_HOST',
-                    host_eligibility=self.eligibility_holds.get(job.name), source='HOST_READINESS',
+                    host_eligibility=hold, source='HOST_READINESS',
                     calls=0, MSE_lower=None, MSE_upper=None, job=None)
 
     def _restore_task(self, row, proposal=None, demand=False):
@@ -6564,11 +6569,8 @@ class DistributedExecutor(ConcurrentExecutor):
             return dict(status='DISPATCH_PENDING', reason='Q3_PREFLIGHT_OR_RESULT_PENDING',
                         job_id=job.name, probe_revision=revision, calls=0)
         if task is False:
-            hold = self.eligibility_holds.get(job.name)
-            if hold and hold['reasons'] == ['Q3_NO_ACCEPTING_PROBE_HOST']:
-                return dict(status='DISPATCH_PENDING', reason='Q3_NO_ACCEPTING_PROBE_HOST', job_id=job.name, calls=0)
-            if hold is not None:
-                return self._held_answer(proposal)
+            if job.name in self.eligibility_holds:
+                return self._held_answer(proposal, wait_for_probe_host=True)
             return dict(status='BUDGET_EXHAUSTED', calls=0)
         result = self.answer(proposal, allow_new=False)
         return result if result is not None else dict(status='TECHNICAL_HOLD', reason='Q3_NOT_AVAILABLE', calls=0)
