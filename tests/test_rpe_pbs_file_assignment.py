@@ -1849,10 +1849,12 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     args=SimpleNamespace(prior=prior,output=output,release_file=release_file,
         remote_release_file=Path('/fixed/update.json'),remote_packet=['/fixed/inbox'],
         node=[h+'='+j+'@'+n for h,(j,n) in nodes.items()],execute=False,
-        drain_wait_seconds=30)
+        drain_wait_seconds=30,stage_runtime=len(hosts)>1)
     old=rollout.packet_rows(prior)
     calls=[]
     hold=True
+    fail_prepare=True
+    heartbeat_fresh=True
     end=dict(reason='WORKER_EXIT',returncode=0,epoch=2)
     def start(h):
         return dict(job_id=nodes[h][0],epoch=1)
@@ -1862,8 +1864,9 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
             token=cmd[5]
             calls.append(('probe',h))
             if token==old[h][3]['token']:
-                return json.dumps(dict(start=start(h),end=end if not hold else None))
+                return json.dumps(dict(start=start(h),end=end if not hold else None,staged_release_ready=True))
             return json.dumps(dict(start=start(h),end=None,applied=dict(token=token),
+                fresh_heartbeat=heartbeat_fresh,
                 state=dict(source_sha=update['worker_source'],independent_active=True)))
         if '--drain-and-inventory-for-release-update' in cmd:
             calls.append(('drain',h))
@@ -1878,6 +1881,8 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     def prepare_update(prior_,output_,inventory,_,remote_packet,entry,**kw):
         assert inventory['status']=='PASS'
         calls.append(('prepare',None))
+        if fail_prepare:
+            raise RuntimeError('synthetic local interruption after inventory')
         for h,row in old.items():
             _,path,delivery,spec,root=row
             updated=deepcopy(spec)
@@ -1900,13 +1905,25 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     assert rollout.rollout(args)['status']=='HOLD'
     assert not any(c[0] in ('prepare','publish','apply') for c in calls)
     hold=False
+    with pytest.raises(RuntimeError,match='after inventory'):
+        rollout.rollout(args)
+    assert (tmp_path/'new-inventory.json').is_file()
+    assert not any(c[0] in ('publish','apply') for c in calls)
+    fail_prepare=False
+    calls.clear()
+    # Same final inventory is reused rather than draining or staging again.
     # Multi-node calls use the original reservations; no extra submission.
     result=rollout.rollout(args)
+    assert not any(c[0]=='drain' for c in calls)
     assert result['status']=='INDEPENDENT_ACTIVE'
     assert {h for stage,h in calls if stage=='apply'}==set(hosts)
     assert (tmp_path/'new-inventory.json').is_file()
     calls.clear()
     assert rollout.rollout(args)['status']=='INDEPENDENT_ACTIVE'
+    assert not any(c[0] in ('prepare','drain','publish','apply') for c in calls)
+    heartbeat_fresh=False
+    calls.clear()
+    assert rollout.rollout(args)['status']=='ATTACH_PENDING'
     assert not any(c[0] in ('prepare','drain','publish','apply') for c in calls)
     args.node[0]=hosts[0]+'=different.test@node0'
     calls.clear()
@@ -1935,7 +1952,9 @@ def test_rollout_compute_uses_only_attached_node(monkeypatch,tmp_path):
 def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     import os
     import socket
-    from rpe_pbs_rollout_stage import build_payload, STAGE, file_sha
+    import shutil
+    from rpe_pbs_rollout import PROBE
+    from rpe_pbs_rollout_stage import build_payload, STAGE, STAGE_AND_CLEAN, file_sha
     repo=tmp_path/'repo'
     repo.mkdir()
     def git(*cmd):
@@ -1971,11 +1990,21 @@ def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     inode=runtime.stat().st_ino
     assert json.loads(subprocess.check_output(cmd,env=env))['status']=='STAGED'
     assert inode==runtime.stat().st_ino
+    stage=release.parent/('.rollout-stage-'+'a'*32)
+    shutil.copytree(payload,stage)
+    cleaned=list(cmd);cleaned[3]=STAGE_AND_CLEAN;cleaned[4]=str(stage)
+    assert json.loads(subprocess.check_output(cleaned,env=env))['status']=='STAGED'
+    assert not stage.exists() and inode==runtime.stat().st_ino
+    probe=[sys.executable,'-B','-c',PROBE,str(tmp_path/'run'),'b'*32,str(release),
+           assignment.encode(update).decode(),job,node,str(tmp_path/'packet'),'allow-missing-release']
+    assert json.loads(subprocess.check_output(probe,env=env))['staged_release_ready']
     # A changed fixed release must not be overwritten by a repeat build.
     (runtime/'src/固定.py').write_text('# changed')
     with pytest.raises(subprocess.CalledProcessError):
         subprocess.check_output(cmd,env=env,stderr=subprocess.PIPE)
     assert (runtime/'src/固定.py').read_text()=='# changed'
+    with pytest.raises(subprocess.CalledProcessError):
+        subprocess.check_output(probe,env=env,stderr=subprocess.PIPE)
 
 
 def test_rollout_status_file_reuses_actual_node_and_checks_session(tmp_path):
@@ -1992,3 +2021,49 @@ def test_rollout_status_file_reuses_actual_node_and_checks_session(tmp_path):
     put(file,dict(token='b'*32,job='1.test',host='NODE-01.example'))
     with pytest.raises(ValueError,match='selected session'):
         rollout.status_node_values(['pbs-a='+str(file)],rows,tmp_path,False)
+
+
+@pytest.mark.parametrize('age,matching_job,expected',[(1,True,True),(120,True,False),(1,False,False)])
+def test_rollout_probe_checks_actual_heartbeat_freshness(tmp_path,age,matching_job,expected):
+    import os
+    import socket
+    import time
+    import rpe_pbs_rollout as rollout
+    root=tmp_path/'root';token='a'*32
+    session=root/'allocations'/token
+    session.mkdir(parents=True)
+    job='123.fixture';node=socket.gethostname()
+    put(session/'SESSION_START.json',dict(job_id=job,epoch=time.time()-300))
+    # The status is otherwise plausible, but may be stale or from a different reservation.
+    put(session/'STATE.json',dict(state='READY',ready=True,independent_active=True,
+        source_sha='b'*40,epoch=time.time()-age,hostname=node,
+        job_id=job if matching_job else '999.fixture'))
+    nodefile=tmp_path/'nodes';nodefile.write_text(node+'\n')
+    env=dict(os.environ,PBS_JOBID=job,PBS_NODEFILE=str(nodefile))
+    report=json.loads(subprocess.check_output([sys.executable,'-B','-c',rollout.PROBE,
+        str(root),token,'','{}',job,node,str(tmp_path/'packet')],env=env))
+    assert report['fresh_heartbeat'] is expected
+
+
+def test_rollout_stage_cleans_only_its_private_input(tmp_path):
+    import os
+    import socket
+    from rpe_pbs_rollout_stage import STAGE_AND_CLEAN
+    job='123.fixture';node=socket.gethostname()
+    nodefile=tmp_path/'nodes';nodefile.write_text(node+'\n')
+    env=dict(os.environ,PBS_JOBID=job,PBS_NODEFILE=str(nodefile))
+    release=tmp_path/'UPDATE.json';release.write_text('original release')
+    stage=tmp_path/('.rollout-stage-'+'a'*32);stage.mkdir()
+    (stage/'UPDATE.json').write_text('broken input')
+    other=tmp_path/'keep';other.mkdir()
+    cmd=[sys.executable,'-B','-c',STAGE_AND_CLEAN,str(stage),str(release),'{}','{}',job,node]
+    # Placement fails on invalid payload, but the confirmed local stage
+    # process retires its own private input, not the original fixed release.
+    with pytest.raises(subprocess.CalledProcessError):
+        subprocess.check_output(cmd,env=env,stderr=subprocess.PIPE)
+    assert not stage.exists()
+    assert release.read_text()=='original release' and other.is_dir()
+    cmd[4]=str(other)
+    with pytest.raises(subprocess.CalledProcessError):
+        subprocess.check_output(cmd,env=env,stderr=subprocess.PIPE)
+    assert other.is_dir()

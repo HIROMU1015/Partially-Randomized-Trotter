@@ -1,4 +1,5 @@
 """Lossless PBS delivery-cache reclamation; never removes unresolved inputs."""
+from bisect import bisect_right
 from contextlib import closing
 import fcntl
 import hashlib
@@ -22,6 +23,7 @@ HASH = re.compile(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])')
 # Avoid rebuilding the same incompressible active batch every maintenance pass.
 _NO_SAVINGS_UNTIL = {}
 _SHARED_REPAIR_AFTER = {}
+_SHARED_REPAIR_CURSOR = {}
 
 
 def read(path):
@@ -238,8 +240,13 @@ def _reconcile_shared_delivery(part, *, active, max_bundles):
     archived = {}
     saved = 0
     examined = 0
-    for sha in sorted(delivery_hashes(part)):
+    hashes = sorted(delivery_hashes(part))
+    offset = bisect_right(hashes,_SHARED_REPAIR_CURSOR.get(part,''))
+    last = None
+    complete = True
+    for sha in hashes[offset:]:
         if storage_stopping() or examined >= max_bundles:
+            complete = False
             break
         duplicate = shared/sha[:2]/sha
         original = central/sha[:2]/sha
@@ -250,17 +257,26 @@ def _reconcile_shared_delivery(part, *, active, max_bundles):
                 continue
             if original.is_file():
                 examined += 1
+                last = sha
                 saved += share_cached_copy(duplicate,original,sha)
                 continue
             item = reader._archived(sha,catalogs=catalogs)
             if item is not None and item[0] == central and item[1][2].get('kind') == 'DELIVERY_CACHE':
+                examined += 1
+                last = sha
                 archived[sha] = item[1][0]
         except (FileNotFoundError, NotADirectoryError):
             continue
-    if not archived or storage_stopping() or examined >= max_bundles:
+    # A bounded batch with no savings (e.g. incompatible file metadata) must
+    # not starve later hashes on every scheduled maintenance pass.
+    if complete:
+        _SHARED_REPAIR_CURSOR.pop(part,None)
+    elif last is not None:
+        _SHARED_REPAIR_CURSOR[part] = last
+    if not archived or storage_stopping():
         return saved
     selected = candidates(part,True,active=active,selected_hashes=archived,
-                          max_bundles=max_bundles-examined,shared_cache=True)
+                          max_bundles=len(archived),shared_cache=True)
     verified = []
     for sha, info in selected:
         if storage_stopping():
@@ -293,6 +309,11 @@ def _reconcile_shared_delivery(part, *, active, max_bundles):
         except (FileNotFoundError, NotADirectoryError):
             continue
     return saved
+
+
+def shared_repair_pending(part):
+    """A pressure-driven pass reached its batch boundary, not a cold scope."""
+    return Path(part).absolute() in _SHARED_REPAIR_CURSOR
 
 
 def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, active=False,

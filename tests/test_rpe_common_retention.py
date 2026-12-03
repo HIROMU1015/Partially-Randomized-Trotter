@@ -1007,3 +1007,29 @@ def test_running_cache_discovers_new_delivery_catalog_without_rescan_per_hash(tm
     stats.clear()
     assert cache.available(hashes) and not cache.missing(hashes)
     assert not stats
+
+
+def test_shared_delivery_repair_progresses_past_unshareable_first_batch(tmp_path, monkeypatch):
+    from trottertracks import rpe_pbs_delivery_retention as delivery, rpe_worker_storage as storage
+    root = tmp_path/'molecules/H4'/('a'*20)/'independent-search/parts/package'
+    shared=root.parents[3]/'cache/artifacts'
+    central=root/'distributed/artifacts'
+    hashes=[f'{i:064x}' for i in range(3)]
+    (root/'preparation').mkdir(parents=True)
+    (root/'preparation/BUNDLE_CACHE.jsonl').write_text(''.join(json.dumps({'sha256':sha})+'\n' for sha in hashes))
+    for sha in hashes:
+        for cache in (shared,central):
+            path=cache/sha[:2]/sha
+            path.parent.mkdir(parents=True,exist_ok=True)
+            with path.open('wb') as stream:
+                stream.truncate(1024**2)
+    calls=[]
+    def share(duplicate,original,sha):
+        calls.append(sha)
+        return 4096 if sha==hashes[-1] else 0
+    monkeypatch.setattr(storage,'share_cached_copy',share)
+    assert delivery._reconcile_shared_delivery(root,active=True,max_bundles=2)==0
+    assert delivery.shared_repair_pending(root)
+    assert delivery._reconcile_shared_delivery(root,active=True,max_bundles=2)>0
+    assert hashes[-1] in calls
+    assert not delivery.shared_repair_pending(root)

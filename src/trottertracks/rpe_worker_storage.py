@@ -2918,7 +2918,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                 publish_progress('SHARED_METADATA')
             # Prioritize active, terminal legacy delivery bundles before
             # expensive historical repair. These archives preserve exact bytes.
-            from .rpe_pbs_delivery_retention import compact
+            from .rpe_pbs_delivery_retention import compact, shared_repair_pending
             extra['reclaimed_delivery_bytes'] = 0
             for part in sorted(namespace.glob('independent-search/parts/*')):
                 if storage_stopping():
@@ -2986,7 +2986,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                             archived = compact(part,max_bundles=24,apply=True,preserve_referenced=True)
                             net = max(0,archived.get('net_bytes',0))
                             extra['reclaimed_delivery_bytes'] += net
-                            old_delivery_progress |= bool(net)
+                            old_delivery_progress |= bool(net) or shared_repair_pending(part)
                             publish_progress('ENDED_DELIVERY_CACHE')
                         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error,subprocess.SubprocessError):
                             # A still-owned or changed original must remain.

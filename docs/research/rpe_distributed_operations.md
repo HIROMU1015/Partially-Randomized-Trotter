@@ -1435,7 +1435,7 @@ python3 -B scripts/rpe_pbs_rollout.py \
   --ssh-user USER --known-hosts KNOWN_HOSTS
 ```
 
-複数nodeの場合は `--node` と `--remote-packet` を各hostについて指定する（共通inboxなら一つの絶対pathでも可）。保存済みのsession状態票から物理job・nodeを得る場合は `--node` の代わりに `--status-file HOST=STATUS_JSON` を用いる。固定配置前の場合は `--stage-runtime` を指定できる。更新JSONの正確なcommitから手元で必要な運用部分だけのGit packを作り、必要なら既存のlauncher更新入口で作成した固定launcherを `--launcher-file` に指定し、計算ノード内で配置・照合する。原本の科学SOURCEは変えず、配置済み固定版が異なる場合は上書きしない。既定は手元だけの計画表示。`--execute` を明示した場合に限り、元予約内の確認から drain、正常終了inventory、通常prepare、配送、元node内のapply、起動状態の一回の確認まで進む。新規予約投入・物理予約解除・常設監視は行わない。HOLDや待機満了では勝手に再接続せず、次の明示操作で同じ選択・終了証拠から再開する。配送済みでも実際のsession起動・controller活動を確認できなければ `ATTACH_PENDING` を返す。SSH接続上限は60秒、ホスト鍵の厳密照合を維持する。
+複数nodeの場合は `--node` と `--remote-packet` を各hostについて指定する（共通inboxなら一つの絶対pathでも可）。保存済みのsession状態票から物理job・nodeを得る場合は `--node` の代わりに `--status-file HOST=STATUS_JSON` を用いる。固定配置前の場合は `--stage-runtime` を指定できる。更新JSONの正確なcommitから手元で必要な運用部分だけのGit packを作り、必要なら既存のlauncher更新入口で作成した固定launcherを `--launcher-file` に指定し、計算ノード内で配置・照合する。原本の科学SOURCEは変えず、配置済み固定版が異なる場合は上書きしない。既定は手元だけの計画表示。`--execute` を明示した場合に限り、元予約内の確認から drain、正常終了inventory、通常prepare、配送、元node内のapply、起動状態の一回の確認まで進む。新規予約投入・物理予約解除・常設監視は行わない。HOLDや待機満了では勝手に再接続せず、次の明示操作で同じ選択・終了証拠から再開する。配送済みでも実際のsession起動・controller活動を確認できなければ `ATTACH_PENDING` を返す。起動判定は元割当のjob・nodeに一致し、60秒以内のheartbeatであることも確認する（科学計算時間の制限ではない）。途中で手元操作が終わり再実行する場合、既に正確に配置済みのreleaseをGit・launcher照合のうえ再利用し、再pack・転送しない。配置処理の自分専用一時directoryは同じ計算ノード上の処理が終了した際に片付ける。転送や接続が途切れ、配置処理の終了を確認できない場合はその一時pathを伝え、無断再接続・消去を行わない。SSH接続上限は60秒、ホスト鍵の厳密照合を維持する。
 
 停止時間の短縮を利用者が許可した高速切替では、更新JSONに `"q3_drain_grace_seconds": 30` を指定して通常の `--drain-and-inventory-for-release-update` を使用する。通常の自然終了を約30秒待ち、その後も生存している再試行可能なQ3について各割当内のsupervisorに版切替専用STOPを要求する。有限予算では、既に中断し未復帰の試行の追加chargeも含めて再試行可能なものに限る。永久STOP、科学STOP、未回収結果、予算不足の試行、準備のcompile/audit/signalは勝手に中断しない。新版workerは各物理nodeでこの処理を自律的に実行する。旧版からの最初の更新では通常入口が自nodeについて同じ処理を補完し、旧版の別nodeは必要に応じて下記の既存入口を各割当内で使用する。旧controllerの活動中・未確定試行が0となったことを確認してから15秒で親が通常SIGINTを要求し、途中の反復exportは最終export一回にまとめる。全旧session正常終了後の中断試行復帰とinventoryも同じ入口で行う。15秒・30秒は科学計算そのものの制限ではない。実際の所有・結果保存が終わらなければ待機し、固定の終了期限を設けない。grace指定がない場合は通常drain（自然終了を待つ）が従来どおり既定。
 
@@ -1598,7 +1598,7 @@ H-chainの適応価格処理では、現在の非除外かつ未準備の候補�
 
 ### 旧配送bundleの分子共有artifact cache整理
 
-候補完了時の既存の即時整理に加え、容量圧迫時の既存保守が旧配送indexを照合する。central CASと分子共有CASに別々の同一ファイルが残る場合、内容SHA・通常ファイル・所有・変更なしを照合して両pathを同じinodeへまとめる。元の配送bundleが既に正確なarchiveに保存済みで共有CASに私有コピーだけが残る場合は、元index/receipt・元archiveからの正確な復元、旧化猶予、未確定所有・他part/RUNの参照、退役直前のinodeを確認してから対象だけを削除する。共有CASにしかないartifactや、保存済み科学成果・原本・不明な参照は対象外。容量圧迫がない場合は旧コピーの追加探索を省き、削減のなかったactive partは30分後に再確認する。実効容量は従来どおり実測で判定し、推定削減で受付を許可しない。
+候補完了時の既存の即時整理に加え、容量圧迫時の既存保守が旧配送indexを照合する。central CASと分子共有CASに別々の同一ファイルが残る場合、内容SHA・通常ファイル・所有・変更なしを照合して両pathを同じinodeへまとめる。元の配送bundleが既に正確なarchiveに保存済みで共有CASに私有コピーだけが残る場合は、元index/receipt・元archiveからの正確な復元、旧化猶予、未確定所有・他part/RUNの参照、退役直前のinodeを確認してから対象だけを削除する。共有CASにしかないartifactや、保存済み科学成果・原本・不明な参照は対象外。容量圧迫がない場合は旧コピーの追加探索を省き、削減のなかったactive partは30分後に再確認する。1 batchの上限に達した場合は共有候補の巡回位置を進め、次の保守が同じ削減不能な候補だけを繰り返さないようにする。旧namespaceでも未巡回分は完了扱いにしない。実効容量は従来どおり実測で判定し、推定削減で受付を許可しない。
 
 ### 待機中の価格計測の必要性再確認
 

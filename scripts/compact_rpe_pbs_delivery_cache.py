@@ -3,6 +3,8 @@
 
 Run on the allocated compute node. Preserve the original REQUEST/receipts,
 every pending or queued hash, and the exact original bundle bytes.
+The manual preview/apply operates on the central delivery cache; pressure-driven
+shared worker cache repair is handled by ordinary molecule maintenance.
 """
 import argparse
 from pathlib import Path
@@ -23,7 +25,7 @@ def main():
     if args.max_bundles < 2:
         parser.error('Use a batch of at least two bundles')
     print(json.dumps(compact(args.part,max_bundles=args.max_bundles,apply=args.apply,
-                             preserve_referenced=args.preserve_referenced)))
+                             preserve_referenced=args.preserve_referenced,reconcile_shared=False)))
 
 
 if __name__ == '__main__':
