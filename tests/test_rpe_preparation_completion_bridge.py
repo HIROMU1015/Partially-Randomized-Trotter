@@ -1609,3 +1609,19 @@ def test_local_pf_signal_checkout_retains_tip_but_omits_shared_history_bytes(tmp
                          'input_hashes':locators,'input_git_bundles':[new]}}
     restore(req,new['sha256'],cache_directory=fresh.root)
     assert fresh.path(new['sha256']).read_bytes() == cache.path(new['sha256']).read_bytes()
+
+
+def test_new_pf_workspace_waits_for_independent_storage_admission(monkeypatch):
+    from trottertracks.pf_distributed_preparation import require_new_provider_workspace_capacity
+    from trottertracks.pr_candidate_completion import PreparationWait
+
+    storage = {'accepting_new_jobs':False,'reason':'STORAGE_LIMIT_REACHED'}
+    runtime = SimpleNamespace(executor=SimpleNamespace(hosts={'local':{'resource_report':{'storage':storage}}}))
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1')
+    with pytest.raises(PreparationWait,match='PF_NEW_WORKSPACE_STORAGE_HOLD'):
+        require_new_provider_workspace_capacity(runtime)
+    storage['accepting_new_jobs'] = True
+    require_new_provider_workspace_capacity(runtime)
+    storage['accepting_new_jobs'] = False
+    monkeypatch.delenv('RPE_PBS_INDEPENDENT_PREPARATION')
+    require_new_provider_workspace_capacity(runtime)

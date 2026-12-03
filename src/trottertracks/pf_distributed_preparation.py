@@ -49,6 +49,18 @@ def write_metadata_input(path, value, reference, fields, *, fixed):
     return 'plan_ref' in payload
 
 
+def require_new_provider_workspace_capacity(runtime):
+    """An independent planner must not expand the spool while admission is closed."""
+    if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') != '1':
+        return
+    executor = getattr(runtime, 'executor', None)
+    storage = ((getattr(executor, 'hosts', {}).get('local', {}).get('resource_report') or {})
+               .get('storage') or {})
+    if storage.get('accepting_new_jobs') is False:
+        from .pr_candidate_completion import PreparationWait
+        raise PreparationWait('PF_NEW_WORKSPACE_STORAGE_HOLD:'+str(storage.get('reason')))
+
+
 def create_provider_workspace(original, workspace, source):
     """Create a private PF checkout backed by the fixed source's Git objects."""
     from .pf_candidate_space import PORT_SOURCE
@@ -759,6 +771,7 @@ def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_re
         return
     workspace=run/'provider_workspace';marker=run/'PROVIDER_SOURCE.json'
     if not marker.exists():
+        require_new_provider_workspace_capacity(runtime)
         source=git(original,'rev-parse','HEAD')
         create_provider_workspace(original,workspace,source)
         put(marker,dict(root=str(original),source=source))
