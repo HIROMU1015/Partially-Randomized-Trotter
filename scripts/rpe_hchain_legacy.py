@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -82,6 +83,32 @@ def method_cost_incumbents(root, settings, plan, problem, methods):
                 incumbents[method]['retain_adaptive_frontier'] = True
     return incumbents
 
+
+
+def method_cost_incumbents_with_peers(root, settings, plan, problem, methods):
+    """Optional same-RUN peer hints use the existing exact adopted-result gate.
+
+    A missing archived input or stale optional hint does not stop the local
+    package. Explicitly configured incumbents retain their strict behavior.
+    """
+    incumbents = method_cost_incumbents(root, settings, plan, problem, methods)
+    hints = settings.get('offline_peer_cost_incumbent_jobs', [])
+    if not isinstance(hints,list):
+        raise ValueError('Invalid peer cost hint list')
+    if hints:
+        from trottertracks.rpe_scaled_shots import settings as shot_settings
+        if len(shot_settings(problem['search']['scaled_shots'])['M']) != 1:
+            return incumbents  # Never compare prices at different horizons.
+    for hint in hints:
+        try:
+            peer = method_cost_incumbents(root, dict(settings,method_cost_incumbent_jobs=[hint]),
+                                          plan,problem,methods)
+        except (OSError,ValueError,KeyError,TypeError,ArithmeticError,sqlite3.Error,subprocess.SubprocessError):
+            continue
+        for method, row in peer.items():
+            if method not in incumbents or row['cost'] < incumbents[method]['cost']:
+                incumbents[method] = row
+    return incumbents
 
 def summary_continuation(settings):
     """New explicitly selected continuation; old PBS metadata-only stays fixed."""

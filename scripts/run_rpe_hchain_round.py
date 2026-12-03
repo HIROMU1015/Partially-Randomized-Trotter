@@ -773,7 +773,7 @@ class HChainReadySource:
 def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None, pbs_held_methods=()):
     settings = spec["hchain"]
     plan, cases = selected_plan(settings, problem, spec["methods"])
-    cost_incumbents = legacy_io.method_cost_incumbents(root, settings, plan, problem, spec["methods"])
+    cost_incumbents = legacy_io.method_cost_incumbents_with_peers(root, settings, plan, problem, spec["methods"])
     rows = {case["id"]: candidate(plan, case) for case in cases}
     from trottertracks.rpe_pbs_offline import fixed_case_selection
     selection = settings.get('partition_case_selection')

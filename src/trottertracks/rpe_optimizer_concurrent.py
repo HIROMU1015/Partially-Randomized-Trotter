@@ -3012,8 +3012,8 @@ class DistributedExecutor(ConcurrentExecutor):
         return any(row['host_id'] == host and not row['method'].startswith('PREPARATION:')
                    and row['state'] in ('ASSIGNED', 'STARTING', 'RUNNING') for row in owned)
 
-    def _independent_q3_challenge(self, host, fingerprints):
-        """Probe one already queued Q3 even when preparation owns all slots.
+    def _independent_q3_challenge(self, host, fingerprints, *, limit=1):
+        """Preflight a bounded window of already queued Q3, even at saturation.
 
         The proof is metadata only. Actual assignment still needs the live
         fingerprint, the worker's resource offer and its atomic queue claim.
@@ -3023,7 +3023,8 @@ class DistributedExecutor(ConcurrentExecutor):
                           if task.rule['kind'] in Q3_EXECUTION_ROUTE_KINDS)
         queue = self._ready_queue(tasks=tasks, include_preparation=False)
         # Do not read thousands of unrelated preparation rows, or the
-        # entire Q3 queue, just to refresh a single scientific head.
+        # entire Q3 queue, just to refresh the next metadata window.
+        requests = []
         for offset in range(0, len(queue), 32):
             group = queue[offset:offset+32]
             rows = self.store.rows_for(task.job.name for task in group)
@@ -3034,18 +3035,20 @@ class DistributedExecutor(ConcurrentExecutor):
                         or not self._host_supports_stage(host, row['request'])
                         or not self._fits_host_walltime(host, row['request'])):
                     continue
-                # Already have a current proof of this queue head; don't keep
-                # sending alternative probes just because the node is occupied.
+                # Do not spend the next metadata lane rechecking a proof
+                # already in this poll. Fill ahead of it instead.
                 if self.store.eligible(row['request'], row['eligibility'], host, fingerprints,
                                        row['job_id'], request_sha256=row['request_sha256']):
-                    return []
+                    continue
                 try:
                     challenge = self._assignment(row, host_id=host)
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                     continue
                 challenge.pop('attempt_id', None)
-                return [challenge]
-        return []
+                requests.append(challenge)
+                if len(requests) >= limit:
+                    return requests
+        return requests
 
     def _hchain_q3_headroom(self, host, queue, rows, owners, pool, profile, settings):
         """Let one ready Q3 accumulate its existing reservation on a PBS node."""
@@ -5693,7 +5696,10 @@ class DistributedExecutor(ConcurrentExecutor):
                 and not getattr(self, 'hchain_priority_pending', False)
                 and (not new_slots or self._independent_hchain_host(host)
                      and not self._host_has_executing_q3(host, owned))):
-            pending_challenges = self._independent_q3_challenge(host, fingerprints) + pending_challenges
+            # At saturation keep the next bounded metadata wave available;
+            # the worker limits actual concurrent checks by its CPU/RAM.
+            lookahead = max(1,min(self._host_readiness_limit(host), host_capacity or 1)) if not new_slots else 1
+            pending_challenges = self._independent_q3_challenge(host, fingerprints, limit=lookahead) + pending_challenges
         mark("prepare_readiness_challenges")
         observed_only = value.get('observe_only') is True
         if observed_only:

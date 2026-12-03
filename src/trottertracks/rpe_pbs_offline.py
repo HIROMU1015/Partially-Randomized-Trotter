@@ -981,6 +981,39 @@ def part_documents(plan, part, profile, path):
             # the durable block as it changes allocation owner.
             selected['storage_limit']['sample_path'] = str(path/'STORAGE_SAMPLE.json')
     if independent_plan(plan):
+        supply = (profile.get('pbs') or {}).get('offline_controller_supply', {})
+        if supply:
+            flags = {'controller_parallel','controller_queue_first','live_ready_refill'}
+            counts = {'ready_queue_waves','live_readiness_max_workers'}
+            if (common_controller_root(plan, profile) is None or not isinstance(supply, dict)
+                    or set(supply) - flags - counts
+                    or any(type(supply[key]) is not bool for key in flags & supply.keys())
+                    or any(type(supply[key]) is not int or supply[key] < 1 for key in counts & supply.keys())):
+                raise ValueError('Invalid independent controller supply override')
+            # A distinct transport profile can raise the old two-lane
+            # default without editing the fixed scientific ROUND or quota.
+            distributed.update(deepcopy(supply))
+        peers = (profile.get('pbs') or {}).get('offline_peer_cost_jobs')
+        if peers is not None:
+            if common_controller_root(plan,profile) is None or not isinstance(peers,dict):
+                raise ValueError('Invalid peer cost hints for independent controller')
+            packages = {item['id'] for item in plan['packages']}
+            if set(peers) - packages:
+                raise ValueError('Peer cost hints name an unknown package')
+            if spec.get('hchain'):
+                hints = peers.get(part['id'], [])
+                base = Path(profile['pbs']['independent_root'])/'parts'
+                if (not isinstance(hints,list) or any(type(job) is not str for job in hints)):
+                    raise ValueError('Peer cost hints must be job directories')
+                for locator in hints:
+                    job = Path(locator)
+                    if (len(job.parts) < 4 or job.parents[2].parent != base
+                            or job.parents[2].name not in packages-{part['id']}
+                            or job.parent.parent.name != 'jobs'
+                            or job.parent.name not in plan['round']['methods']
+                            or any(x in ('.','..') for x in job.parts)):
+                        raise ValueError('Peer cost hint is not from another package of this RUN')
+                spec['hchain']['offline_peer_cost_incumbent_jobs'] = list(hints)
         # The independent controller and native worker share this exact local
         # spool. Use the existing hash-checked reference transport for Q3;
         # preparation retains its normal CAS/receipt transport.
@@ -1590,6 +1623,9 @@ class OfflineSearch:
                                 'ready_queue_waves', 'live_readiness_max_workers'):
                         if key in current:
                             settings[key] = deepcopy(current[key])
+                    if (spec.get('hchain') and 'offline_peer_cost_jobs' in self.profile.get('pbs',{})):
+                        hints = data['hchain'].get('offline_peer_cost_incumbent_jobs', [])
+                        migrated['hchain']['offline_peer_cost_incumbent_jobs'] = deepcopy(hints)
                     # These two fields select same-node transport and
                     # resource admission, never a scientific request change.
                     if current.get('local_result_manifest') is True and 'local_result_manifest' not in settings:

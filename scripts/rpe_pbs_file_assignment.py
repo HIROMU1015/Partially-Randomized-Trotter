@@ -195,6 +195,36 @@ def pf_input_recovery(root):
     return runpy.run_path(str(path)) if path.is_file() else None
 
 
+def verify_assignment_runtime(spec, plan, launcher=None):
+    """Fixed runtime and launcher import checks; callers run on a compute node."""
+    if launcher is not None:
+        if launcher['path'] != spec['python'] or hashlib.sha256(Path(launcher['path']).read_bytes()).hexdigest() != launcher['sha256']:
+            raise ValueError('Fixed worker launcher differs')
+    settings = plan['settings']
+    code = Path(settings['code_root'])
+    if (not Path(settings['interpreter']).is_file() or not Path(spec['python']).is_file()
+            or not (Path(spec['transport_root'])/'scripts/run_rpe_pbs_worker.py').is_file()
+            or not (code/'scripts/run_rpe_method_optimizer.py').is_file()
+            or subprocess.check_output(['git', '-C', str(code), 'rev-parse', 'HEAD'], text=True).strip() != settings['source']):
+        raise ValueError('Fixed compute-node runtime is unavailable')
+    pbs = spec['profile']['pbs']
+    if pbs.get('offline_common_controller'):
+        common_root = Path(pbs['worker_root'])
+        entry = ('run_rpe_method_optimizer.py' if plan['round'].get('hchain') else 'run_rpe_schedule_search.py')
+        subprocess.run([settings['interpreter'], '-B', str(common_root/'scripts/run_rpe_pbs_controller.py'),
+                        str(code), spec['profile']['pbs']['worker_source'], entry, '--check-imports'],
+                       check=True, timeout=30, stdout=subprocess.DEVNULL)
+    if launcher is not None:
+        # The ordinary gateway's import probe now runs inside the allocation.
+        with tempfile.TemporaryDirectory(prefix='rpe-node-launcher-') as temp:
+            profile = Path(temp)/'PROFILE.json'
+            profile.write_bytes(encode(dict(pbs=dict(allocation_dir=temp, compute_storage_sampling=True))))
+            subprocess.run([launcher['path'], '--check-imports', '-B',
+                            str(Path(spec['transport_root'])/'scripts/run_rpe_pbs_worker.py'),
+                            '--profile', str(profile)], check=True, timeout=12,
+                           stdout=subprocess.DEVNULL)
+
+
 def apply(directory, *, generation=None):
     """No qsub or login-node Python; reuse normal keeper attachment and locks."""
     on_compute_node()
@@ -229,32 +259,12 @@ def apply(directory, *, generation=None):
     if resume := packet.get('interrupted_resume'):
         verify_interrupted_attachment(root, spec, plan, resume)
     launcher = packet.get('launcher')
-    if launcher is not None:
-        if launcher['path'] != spec['python'] or hashlib.sha256(Path(launcher['path']).read_bytes()).hexdigest() != launcher['sha256']:
-            raise ValueError('Fixed worker launcher differs')
+    update = (packet.get('interrupted_resume') or {}).get('release_update')
+    if update is not None and 'launcher' in update and launcher != update['launcher']:
+        raise ValueError('Release update launcher selection differs')
+    verify_assignment_runtime(spec, plan, launcher)
     settings = plan['settings']
     code = Path(settings['code_root'])
-    if (not Path(settings['interpreter']).is_file() or not Path(spec['python']).is_file()
-            or not (Path(spec['transport_root'])/'scripts/run_rpe_pbs_worker.py').is_file()
-            or not (code/'scripts/run_rpe_method_optimizer.py').is_file()
-            or subprocess.check_output(['git', '-C', str(code), 'rev-parse', 'HEAD'], text=True).strip() != settings['source']):
-        raise ValueError('Fixed compute-node runtime is unavailable')
-    pbs = spec['profile']['pbs']
-    if pbs.get('offline_common_controller'):
-        common_root = Path(pbs['worker_root'])
-        entry = ('run_rpe_method_optimizer.py' if plan['round'].get('hchain') else 'run_rpe_schedule_search.py')
-        subprocess.run([settings['interpreter'], '-B', str(common_root/'scripts/run_rpe_pbs_controller.py'),
-                        str(code), spec['profile']['pbs']['worker_source'], entry, '--check-imports'],
-                       check=True, timeout=30, stdout=subprocess.DEVNULL)
-    if launcher is not None:
-        # The ordinary gateway's import probe now runs inside the allocation.
-        with tempfile.TemporaryDirectory(prefix='rpe-node-launcher-') as temp:
-            profile = Path(temp)/'PROFILE.json'
-            profile.write_bytes(encode(dict(pbs=dict(allocation_dir=temp, compute_storage_sampling=True))))
-            subprocess.run([launcher['path'], '--check-imports', '-B',
-                            str(Path(spec['transport_root'])/'scripts/run_rpe_pbs_worker.py'),
-                            '--profile', str(profile)], check=True, timeout=12,
-                           stdout=subprocess.DEVNULL)
     provider = plan['round'].get('pf_price_recheck_provider')
     if (provider and not (root/'independent-search/STOP_REQUESTED.json').exists()
             and (pf_recovery := pf_input_recovery(spec['transport_root']))):
@@ -697,6 +707,54 @@ def status_one(output, delivery, spec, root, *, include_allocation_end=False):
     return dict(zip(lines[::2], (json.loads(value) for value in lines[1::2])))
 
 
+def adopted_cost_jobs(db, methods):
+    """Compact exact-price hints from the already adopted PASS ledger."""
+    from fractions import Fraction
+    best = {}
+    columns = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
+    if not {'request','detail','adopted_epoch','completion_sha256'} <= columns:
+        return {}  # Older inventories can still be collected without peer hints.
+    for job,method,cost in db.execute("""
+        SELECT job_id,method,json_extract(request,'$.cost') FROM jobs
+         WHERE state='ACCEPTED' AND adopted_epoch IS NOT NULL
+           AND attempt_id IS NOT NULL AND completion_sha256 IS NOT NULL
+           AND json_valid(request) AND json_valid(detail)
+           AND json_extract(detail,'$.outcome_status')='PASS'
+        """):
+        if (method not in methods or not re.fullmatch(r'[A-Za-z0-9_-]+',job)
+                or type(cost) not in (int,str)):
+            continue
+        try:
+            value = Fraction(cost)
+        except (ValueError,ZeroDivisionError):
+            continue
+        if value >= 0 and (method not in best or (value,job) < best[method]):
+            best[method] = value,job
+    return {method:row[1] for method,row in sorted(best.items())}
+
+
+def peer_cost_jobs(inventory, plan, root, update):
+    """Use only the same RUN's other settled packages, at the update boundary."""
+    if not update.get('share_peer_costs'):
+        return {}
+    if not plan['round'].get('hchain') or len(plan['packages']) < 2:
+        return {}
+    packages = inventory['packages']
+    methods = set(plan['round']['methods'])
+    result = {}
+    for target in sorted(packages):
+        jobs = []
+        for package,row in sorted(packages.items()):
+            if package == target:
+                continue
+            for method,job in sorted(row.get('adopted_cost_jobs', {}).items()):
+                if method not in methods or not re.fullmatch(r'[A-Za-z0-9_-]+', job):
+                    raise ValueError('Invalid peer incumbent job identity')
+                jobs.append(str(root/'independent-search'/'parts'/package/'jobs'/method/job))
+        result[target] = jobs
+    return result
+
+
 def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=()):
     """Explicit compute-node-only final inventory; never marks results imported.
 
@@ -787,7 +845,8 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=()):
                 or (end['reason']=='WORKER_EXIT') != (end['returncode']==0)
                 or binding.get('managed_host') != host or not binding.get('token')):
             raise ValueError('Session does not have paired worker termination evidence: '+host)
-        records[host] = dict(session=token, session_start=start, session_end=end, pilot=binding)
+        records[host] = dict(session=token, session_start=start, session_end=end, pilot=binding,
+                             control=pilot.read(directory/'CONTROL.json', {}))
     if len(sessions) > 1 and set(specs) == set(sessions):
         validate_fleet(plan, specs)
     pilots = [r['pilot']['token'] for r in records.values() if r['pilot'] is not None]
@@ -821,6 +880,8 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=()):
                     with closing(sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
                         for method, state, count in db.execute('SELECT method,state,count(*) FROM jobs GROUP BY 1,2'):
                             record['counts'].setdefault(method, {})[state] = count
+                        if plan['round'].get('hchain') and len(plan['packages']) > 1:
+                            record['adopted_cost_jobs'] = adopted_cost_jobs(db, set(plan['round']['methods']))
                         if any(state not in unsettled | {'QUEUED','ACCEPTED','CANCELLED'}
                                for states in record['counts'].values() for state in states):
                             raise ValueError('Unknown queue state in package '+package)
@@ -882,6 +943,143 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=()):
                 namespace=root.name, plan_sha256=sha, sessions=records, packages=packages)
 
 
+def validate_release_update(update):
+    """Only transport and node-local queue supply may change at a version handoff."""
+    if (not isinstance(update, dict)
+            or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs'}
+            or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
+            or not Path(update.get('worker_root', '')).is_absolute()):
+        raise ValueError('Use an explicit fixed common transport release')
+    if 'launcher' in update:
+        launcher = update['launcher']
+        if (not isinstance(launcher, dict) or set(launcher) != {'path', 'sha256'}
+                or not Path(launcher['path']).is_absolute()
+                or not re.fullmatch(r'[0-9a-f]{64}', launcher['sha256'])):
+            raise ValueError('Invalid fixed release launcher')
+    if 'share_peer_costs' in update and type(update['share_peer_costs']) is not bool:
+        raise ValueError('Peer cost sharing must be explicitly boolean')
+    supply = update.get('controller_supply', {})
+    flags = {'controller_parallel', 'controller_queue_first', 'live_ready_refill'}
+    counts = {'ready_queue_waves', 'live_readiness_max_workers'}
+    if (not isinstance(supply, dict) or set(supply) - flags - counts
+            or any(type(supply[k]) is not bool for k in flags & supply.keys())
+            or any(type(supply[k]) is not int or supply[k] < 1 for k in counts & supply.keys())):
+        raise ValueError('Invalid execution-only controller supply settings')
+
+
+def release_binding(root, host, binding, start):
+    import rpe_pbs_pilot as pilot
+    if (binding.get('managed_host') != host or not re.fullmatch(r'[0-9a-f]{32}', binding.get('token',''))
+            or not isinstance(start.get('job_id'), str) or not start['job_id']):
+        raise ValueError('Release update requires the original started reservation')
+    pool = pilot.session_pool(root, binding)
+    if not pilot.named_reservation_pool(pool):
+        raise ValueError('Release update requires an existing named reservation')
+    return dict(slot=pool.name, token=binding['token'], job_id=start['job_id'])
+
+
+def release_update_bindings(inventory, plan, root, previous, update):
+    check_interrupted_inventory(inventory, plan, root, previous, release_update=True)
+    for row in inventory['sessions'].values():
+        control = row.get('control')
+        if not isinstance(control,dict) or (control.get('stop') is True and control.get('transport_release_update') != update):
+            raise ValueError('Release update inventory encounters a permanent session STOP')
+    return {host: release_binding(root, host, row['pilot'], row['session_start'])
+            for host, row in inventory['sessions'].items()}
+
+
+def released_worker_spec(before, token, binding, update, *, peers=None):
+    """Derive the exact new transport spec; fixed scientific PLAN stays byte-identical."""
+    validate_release_update(update)
+    result = deepcopy(before)
+    pbs = result['profile']['pbs']
+    if pbs.get('offline_common_controller') is not True:
+        raise ValueError('Release update requires an already selected common controller')
+    pbs.update(worker_source=update['worker_source'], worker_root=update['worker_root'])
+    if 'controller_supply' in update:
+        pbs['offline_controller_supply'] = deepcopy(update['controller_supply'])
+    if 'share_peer_costs' in update and peers is not None:
+        pbs['offline_peer_cost_jobs'] = deepcopy(peers)
+    result.update(token=token, transport_root=update['worker_root'])
+    if 'launcher' in update:
+        result['python'] = update['launcher']['path']
+    result.pop('managed_handoff', None)
+    result['managed_reservation'] = dict(slot=binding['slot'], minimum_remaining_seconds=
+        (before.get('managed_reservation') or {}).get('minimum_remaining_seconds',30))
+    result['reason']['replay_pilot'] = {k:binding[k] for k in ('token','job_id')}
+    return result
+
+
+def request_release_drain(plan_path, sessions, update):
+    """Drain only this fleet on its retained named reservations, on a compute node.
+
+    A version update is not a permanent RUN STOP. Keep all old control and
+    session receipts and never turn an existing user STOP into a drain.
+    """
+    on_compute_node()
+    import rpe_pbs_pilot as pilot
+    validate_release_update(update)
+    plan_path = Path(plan_path).resolve()
+    plan = read(plan_path)
+    root = plan_path.parent.parent
+    if (plan_path != root/'offline-plans'/(hashlib.sha256(encode(plan)).hexdigest()+'.json')
+            or set(sessions) != set(plan_hosts(plan))
+            or len(set(sessions.values())) != len(sessions)):
+        raise ValueError('Release drain must identify the fixed PLAN and every selected host')
+    rows = {}
+    for host, token in sessions.items():
+        if not re.fullmatch(r'[0-9a-f]{32}', token):
+            raise ValueError('Invalid release drain session')
+        directory = root/'allocations'/token
+        spec, start, binding = (read(directory/name) for name in ('SPEC.json','SESSION_START.json','PILOT.json'))
+        validate(root,spec,plan)
+        if spec['token'] != token or spec['profile']['host_id'] != host:
+            raise ValueError('Release drain session identity differs')
+        physical = release_binding(root, host, binding, start)
+        # Validate this release against every fixed profile before stopping
+        # even a single worker.
+        released_worker_spec(spec, token, physical, update)
+        rows[host] = (directory, spec, physical, pilot.session_pool(root,binding))
+    if len({row[3] for row in rows.values()}) != len(rows):
+        raise ValueError('Release drain reservations overlap')
+    checked = set()
+    for directory,spec,physical,pool in rows.values():
+        target = released_worker_spec(spec,spec['token'],physical,update)
+        key = (target['python'], target['transport_root'])
+        if key not in checked:
+            verify_assignment_runtime(target,plan,update.get('launcher'))
+            checked.add(key)
+    with pilot.managed_pool_locks(*(pool for host,row in rows.items()
+                                    for pool in (row[3],pilot.managed_pool(root,host)))):
+        if (root/'independent-search'/'STOP_REQUESTED.json').exists():
+            raise ValueError('Release drain encountered a RUN STOP')
+        writes = []
+        for host,(directory,spec,physical,pool) in rows.items():
+            owner = pilot.managed_owner(pool)
+            generation = pool/'allocations'/physical['token']
+            if (owner.get('namespace') != root.name or owner.get('session') != spec['token']
+                    or owner.get('logical_host',host) != host
+                    or pilot.current_managed_pool(root,host) != pool
+                    or read(pool/'CURRENT.json').get('token') != physical['token']
+                    or (generation/'RELEASE.json').exists()
+                    or any(other != directory and not (other/'SESSION_END.json').is_file()
+                           for other in pilot.sessions(generation))):
+                raise ValueError('Release drain is not the current reservation owner: '+host)
+            control = pilot.read(directory/'CONTROL.json', {})
+            if (control.get('stop') is True and control.get('transport_release_update') != update):
+                raise ValueError('Release drain encountered a permanent session STOP: '+host)
+            if (directory/'SESSION_END.json').exists():
+                end = read(directory/'SESSION_END.json')
+                if end.get('reason') != 'WORKER_EXIT' or end.get('returncode') != 0:
+                    raise ValueError('Release drain encountered an abnormal session end: '+host)
+            else:
+                writes.append((directory/'CONTROL.json',
+                               dict(control,stop=True,release_when_idle=True,transport_release_update=update)))
+        for control, value in writes:
+            pilot.atomic(control,value)
+    return dict(status='RELEASE_DRAIN_REQUESTED', sessions=sessions)
+
+
 def verify_interrupted_attachment(root, spec, plan, resume):
     """Fence a single successor fleet on the compute filesystem before any attachment."""
     import fcntl
@@ -896,22 +1094,36 @@ def verify_interrupted_attachment(root, spec, plan, resume):
     with (marker/'OWNER.lock').open('a+b') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         controls = [root/'allocations'/token/'CONTROL.json' for token in previous.values()]
+        update = resume.get('release_update')
+        if update is not None:
+            validate_release_update(update)
         if ((root/'independent-search/STOP_REQUESTED.json').exists()
-                or any(path.is_file() and read(path).get('stop') is True for path in controls)):
+                or any(path.is_file() and (control := read(path)).get('stop') is True
+                       and (update is None or control.get('transport_release_update') != update) for path in controls)):
             raise ValueError('Interrupted recovery encountered a RUN STOP')
         record = marker/'SESSIONS.json'
         if not record.is_file():
             inventory = ended_inventory(fixed['path'], previous)
-            check_interrupted_inventory(inventory, plan, root, previous)
-        before = read(root/'allocations'/previous[spec['profile']['host_id']]/'SPEC.json')
-        def fixed_fields(value):
-            return {k:v for k,v in value.items() if k not in ('token','managed_reservation','managed_handoff')}
-        if fixed_fields(before) != fixed_fields(spec) or not spec.get('managed_reservation'):
-            raise ValueError('Interrupted recovery changed the fixed worker or resources')
+            if update is None:
+                check_interrupted_inventory(inventory, plan, root, previous)
+            elif (release_update_bindings(inventory, plan, root, previous, update) != resume.get('release_bindings')
+                  or peer_cost_jobs(inventory, plan, root, update) != resume.get('peer_cost_jobs', {})):
+                raise ValueError('Release update reservation or peer result identities differ')
+        host = spec['profile']['host_id']
+        before = read(root/'allocations'/previous[host]/'SPEC.json')
+        if update is not None:
+            if released_worker_spec(before, spec['token'], resume['release_bindings'][host], update,
+                                    peers=resume.get('peer_cost_jobs', {})) != spec:
+                raise ValueError('Release update changed fixed worker or scientific resources')
+        else:
+            def fixed_fields(value):
+                return {k:v for k,v in value.items() if k not in ('token','managed_reservation','managed_handoff')}
+            if fixed_fields(before) != fixed_fields(spec) or not spec.get('managed_reservation'):
+                raise ValueError('Interrupted recovery changed the fixed worker or resources')
         exact_file(record, encode(resume))
 
 
-def check_interrupted_inventory(inventory, plan, root, previous):
+def check_interrupted_inventory(inventory, plan, root, previous, *, release_update=False):
     rows = inventory['sessions']
     if (inventory.get('namespace') != root.name or inventory.get('plan_sha256') != hashlib.sha256(encode(plan)).hexdigest()
             or set(rows) != set(previous) or set(inventory['packages']) != {p['id'] for p in plan['packages']}
@@ -924,6 +1136,8 @@ def check_interrupted_inventory(inventory, plan, root, previous):
             raise ValueError('Interrupted inventory names another session')
         end, proof = row.get('session_end') or {}, row.get('allocation_end') or {}
         if proof:
+            if release_update:
+                raise ValueError('Release update cannot replace an ended physical reservation')
             binding = row.get('pilot') or {}
             physical = binding.get('token')
             if (end or binding.get('managed_host') != host or not physical or proof.get('token') != token
@@ -935,14 +1149,20 @@ def check_interrupted_inventory(inventory, plan, root, previous):
         elif end.get('reason') in ('WORKER_EXIT', 'WORKER_ERROR'):
             if type(end.get('returncode')) is not int or (end['reason']=='WORKER_EXIT') != (end['returncode']==0):
                 raise ValueError('Interrupted worker exit differs')
+            if release_update and end['reason'] != 'WORKER_EXIT':
+                raise ValueError('Release update requires a normally ended worker')
             interrupted |= end['reason'] == 'WORKER_ERROR'
         else:
             raise ValueError('Missing ended worker or allocation')
-    if not interrupted:
+    if release_update:
+        if (inventory['status'] != 'PASS'
+                or any(row.get('unresolved') for row in inventory['packages'].values())):
+            raise ValueError('Release update requires settled ownership and results')
+    elif not interrupted:
         raise ValueError('Use ordinary handoff for a normally ended RUN')
 
 
-def prepare_interrupted_resume(prior, output, inventory, reservations, remote_packet, remote_script):
+def prepare_interrupted_resume(prior, output, inventory, reservations, remote_packet, remote_script, *, release_update=None):
     """Resume the same fixed packages and original ledgers on replacement keepers."""
     from trottertracks.rpe_local0_search import locked, write
     from trottertracks.rpe_pbs_state import read_pbs_state, StateJournal
@@ -950,6 +1170,8 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
     if prior == output or not Path(remote_script).is_absolute():
         raise ValueError('Use a separate recovery packet and fixed compute-site entry')
     run = Path(read(prior/'DELIVERY.json')['run'])
+    if release_update is not None:
+        validate_release_update(release_update)
     with locked(Path(read(run/'CONTROLLER_CONFIG.json')['state_directory'])):
         current = read(run/'LAUNCH.json')
         if any((run/name).exists() for name in ('STOP_REQUESTED.json','EXIT.json','PBS_FILE_ASSIGNMENT_RECOVERY.json')):
@@ -957,6 +1179,10 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
         if current.get('packet') == str(output) and current.get('previous_packet') == str(prior):
             _, _, packets = selected_packets(output)
             hosts = {spec['profile']['host_id'] for _, _, _, spec, _ in packets}
+            if current.get('release_update') != release_update:
+                raise ValueError('Release update selection differs from the prepared packet')
+            if release_update is not None and reservations is None:
+                reservations = {host: row['slot'] for host,row in current['release_bindings'].items()}
             parents = remote_parents(remote_packet, hosts)
             if set(reservations) != hosts:
                 raise ValueError('Interrupted recovery reservation set differs')
@@ -970,11 +1196,22 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
         run, multi, packets = selected_packets(prior)
         plan = read(run/'PBS_PARTITION_PLAN.json')
         previous = {s['profile']['host_id']:s['token'] for _,_,_,s,_ in packets}
+        root = packets[0][4]
+        bindings, peers = {}, {}
+        if release_update is not None:
+            bindings = release_update_bindings(inventory, plan, root, previous, release_update)
+            peers = peer_cost_jobs(inventory, plan, root, release_update)
+            actual = {host: row['slot'] for host,row in bindings.items()}
+            if reservations is not None and reservations != actual:
+                raise ValueError('Release update must retain the same named reservations')
+            reservations = actual
+            for _,_,_,before,_ in packets:
+                released_worker_spec(before,before['token'],bindings[before['profile']['host_id']],release_update)
         if set(reservations) != set(previous) or len(set(reservations.values())) != len(previous) or not all(
                 re.fullmatch(r'[A-Za-z0-9_.-]+',slot) and slot not in ('.','..') for slot in reservations.values()):
             raise ValueError('Select a distinct managed reservation for each previous host')
-        root = packets[0][4]
-        check_interrupted_inventory(inventory, plan, root, previous)
+        if release_update is None:
+            check_interrupted_inventory(inventory, plan, root, previous)
         parents = remote_parents(remote_packet, previous)
         old = run/'invocations'/current['invocation_id']
         exact_file(old/'INTERRUPTED_INVENTORY.json', encode(inventory))
@@ -982,8 +1219,13 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
         invocation = uuid.uuid5(uuid.NAMESPACE_URL, str(run)+':'+current['invocation_id']+':resume').hex
         selected = {h: uuid.uuid5(uuid.UUID(invocation), h).hex for h in previous}
         recovery = dict(previous=previous, selected=selected)
-        exact_file(old/'INTERRUPTED_RESUME.json', encode(dict(output=str(output), reservations=reservations,
-                    parents=parents, entry=remote_script, sessions=selected)))
+        if release_update is not None:
+            recovery.update(release_update=release_update, release_bindings=bindings, peer_cost_jobs=peers)
+        selection = dict(output=str(output), reservations=reservations,
+                         parents=parents, entry=remote_script, sessions=selected)
+        if release_update is not None:
+            selection.update(release_update=release_update, release_bindings=bindings, peer_cost_jobs=peers)
+        exact_file(old/'INTERRUPTED_RESUME.json', encode(selection))
         state_path = run/'distributed/pbs/STATE.json'
         saved = old/'PBS_STATE.before-resume.json'
         if not saved.exists():
@@ -997,7 +1239,11 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
             spec['managed_reservation'] = dict(slot=reservations[host], minimum_remaining_seconds=
                 (before.get('managed_reservation') or {}).get('minimum_remaining_seconds',30))
             spec['token'] = selected[host]
+            if release_update is not None:
+                spec = released_worker_spec(before, selected[host], bindings[host], release_update, peers=peers)
             packet = dict(read(path/'ASSIGNMENT.json'), spec=spec, interrupted_resume=recovery)
+            if release_update is not None and 'launcher' in release_update:
+                packet['launcher'] = deepcopy(release_update['launcher'])
             validate(root, spec, plan)
             write_delivery(output/host if multi else output, packet, plan, parents[host], python, remote_script,
                            delivery['ssh_alias'], run)
@@ -1008,6 +1254,9 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
         marker = dict(mode='PBS_FILE_ASSIGNMENT', phase='INTERRUPTED_RESUME_PREPARED', invocation_id=invocation,
                       pid=None, packet=str(output), previous_packet=str(prior))
         marker.update(dict(sessions=selected) if multi else dict(token=next(iter(selected.values()))))
+        if release_update is not None:
+            marker.update(phase='RELEASE_UPDATE_PREPARED', release_update=release_update, release_bindings=bindings,
+                          peer_cost_jobs=peers)
         exact_file(run/'invocations'/invocation/'LAUNCH.json', encode(marker))
         StateJournal(state_path, write).save(state, checkpoint=True)
         write(run/'LAUNCH.json', marker)
@@ -1101,6 +1350,9 @@ def main():
     mode.add_argument('--prepare', type=Path, metavar='RUN')
     mode.add_argument('--apply', '--apply-assignment', type=Path, metavar='PACKET')
     mode.add_argument('--prepare-interrupted-resume', type=Path, metavar='PREVIOUS_PACKET')
+    mode.add_argument('--prepare-release-update', type=Path, metavar='PREVIOUS_PACKET')
+    mode.add_argument('--drain-for-release-update', type=Path, metavar='REMOTE_PLAN')
+    parser.add_argument('--release-file', type=Path, help='Fixed worker root/SHA and optional launcher/supply settings')
     parser.add_argument('--reservation', action='append', help='HOST=SLOT for interrupted same-RUN recovery')
     mode.add_argument('--publish', type=Path, metavar='LOCAL_PACKET')
     mode.add_argument('--stop', type=Path, metavar='LOCAL_PACKET')
@@ -1119,8 +1371,26 @@ def main():
     args = parser.parse_args()
     if args.retry_stopped_preparation and not args.ended_inventory:
         parser.error('--retry-stopped-preparation applies to --ended-inventory')
+    if args.release_file and not (args.prepare_release_update or args.drain_for_release_update):
+        parser.error('--release-file applies only to release updates')
+    if args.prepare_release_update or args.drain_for_release_update:
+        if not args.release_file:
+            parser.error('Release update requires --release-file')
     if args.apply:
         apply_command(args.apply)
+    elif args.drain_for_release_update:
+        if not args.session:
+            parser.error('Release drain requires every --session HOST=TOKEN')
+        sessions = dict(value.split('=',1) for value in args.session)
+        if len(sessions) != len(args.session):
+            parser.error('Repeated release drain host')
+        print(json.dumps(request_release_drain(args.drain_for_release_update,sessions,read(args.release_file))))
+    elif args.prepare_release_update:
+        if not all((args.output,args.inventory_file,args.remote_packet,args.remote_script)) or args.reservation:
+            parser.error('Release update requires output, inventory and fixed delivery paths; reservations come from the ended inventory')
+        sys.path.insert(0, str(ROOT/'src'))
+        print(json.dumps(prepare_interrupted_resume(args.prepare_release_update,args.output,read(args.inventory_file),
+              None,args.remote_packet,args.remote_script,release_update=read(args.release_file))))
     elif args.prepare_interrupted_resume:
         if not all((args.output, args.inventory_file, args.reservation, args.remote_packet, args.remote_script)):
             parser.error('Interrupted resume needs output, inventory, reservations, remote packet paths and entry')
