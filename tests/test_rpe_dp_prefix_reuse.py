@@ -243,9 +243,9 @@ class PrefixTests(unittest.TestCase):
         key='1'*64
         with tempfile.TemporaryDirectory() as d:
             store=C.PrefixStore(d,max_bytes=500)
-            with patch.object(C.time,'time',return_value=1.):
+            with patch.object(C.PrefixStore,'_filesystem_now',return_value=1.):
                 store.observe([key],5)
-            with patch.object(C.time,'time',return_value=7.):
+            with patch.object(C.PrefixStore,'_filesystem_now',return_value=7.):
                 store.observe([key],5)
                 self.assertFalse(store.admit(key,5))
                 store.observe([key],5)

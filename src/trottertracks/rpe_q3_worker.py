@@ -417,11 +417,14 @@ def _run_adapter(profile, attempt, mode, output):
     PBSAttempt.before_launch(attempt, owner, exclusive)
     timing_append(attempt/'TRANSPORT_TIMING.jsonl','ADAPTER_PROCESS_START',mode=mode)
     measurement_assignment = None
+    preparation_cpu_before = None
     cpu_before = None
     if mode == 'execute':
         try:
             candidate = read(attempt/'ASSIGNMENT.json')
-            if not Preparation.is_preparation(candidate) and candidate['request']['route']['kind'] != 'artificial':
+            if Preparation.is_preparation(candidate):
+                preparation_cpu_before = Resources.child_cpu_seconds()
+            elif candidate['request']['route']['kind'] != 'artificial':
                 measurement_assignment = candidate
                 cpu_before = Resources.child_cpu_seconds()
         except (OSError, ValueError, KeyError, TypeError):
@@ -447,6 +450,12 @@ def _run_adapter(profile, attempt, mode, output):
             process.wait()  # Retain ownership even if monitoring or marker publication fails.
     receipt = dict(returncode=code if code >= 0 else None, signal=-code if code < 0 else None,
                    wall_seconds=time.monotonic() - started, automatic_retry=False)
+    if preparation_cpu_before is not None and code == 0 and not stopped:
+        cpu_after = Resources.child_cpu_seconds()
+        if cpu_after is not None and cpu_after > preparation_cpu_before:
+            # Process-local RUSAGE_CHILDREN covers the reaped adapter and
+            # its integrated children, not a sampled five-second CPU peak.
+            receipt['cpu_seconds'] = cpu_after - preparation_cpu_before
     destination = 'PROCESS_RETURN.json' if mode == 'execute' else 'WORKER_' + mode.upper() + '_RETURN.json'
     atomic(Path(attempt) / destination, receipt, publish_once=True)
     if measurement_assignment is not None and not stopped:
@@ -857,7 +866,8 @@ class Worker:
             saved = read(attempt/'WORKER_PROFILE.json')
             path = attempt/'OWNED_RESOURCES.json'
             previous = read(path) if path.is_file() else {}
-            q3_peak = Resources.terminal_q3_peak(attempt, assignment, saved)
+            q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved)
+            q3_peak = q3_sample.get('peak_rss_bytes', 0)
             job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak)
             job.update(resource_class=Resources.measured_resource_class(assignment['request'],
                 assignment.get('q3_evaluator'), saved, preparation_detail=True,
@@ -865,6 +875,15 @@ class Worker:
                 dp_workers=Resources.runtime_cpu_footprint(saved, request=assignment['request'], evaluator=assignment.get('q3_evaluator')),
                 peak_rss_bytes=max(previous.get('peak_rss_bytes',0), q3_peak),
                 observed_cpu_cores=previous.get('observed_cpu_cores',0))
+            if job['terminal_success'] and (average := Resources.execution_average_cpu(q3_sample)):
+                job['average_cpu_cores'] = average
+            if job['terminal_success'] and Preparation.is_preparation(assignment):
+                try:
+                    average = Resources.preparation_average_cpu(read(attempt/'PROCESS_RETURN.json'))
+                    if average is not None:
+                        job['average_cpu_cores'] = average
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass  # optional telemetry, not ownership or outcome
             observation = Resources.owned_preparation_observation(attempt, assignment, saved, job['peak_rss_bytes'])
             if observation is not None and observation.get('completed') is True:
                 marker=attempt/'PREPARATION_OBSERVATION_ACK.json'
@@ -889,6 +908,8 @@ class Worker:
             summary=classes.setdefault(kind,dict(state='TRANSFERRED',resource_class=kind,terminal_success=True))
             for key in ('peak_rss_bytes','observed_cpu_cores','dp_workers'):
                 summary[key]=max(summary.get(key,0),job.get(key,0))
+            if (average := job.get('average_cpu_cores')) is not None:
+                summary['average_cpu_cores'] = max(summary.get('average_cpu_cores', 0), average)
         if prefix:self._terminal_prefixes.add(prefix)
 
     def _cached_prefixes(self):

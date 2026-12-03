@@ -375,6 +375,27 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(got['capacity_ready_jobs'],3)
         self.assertEqual(got['ready_task_class_order'],['preparation:p','q3:q','q3:r'])
         self.assertNotIn('q3_headroom_class',got)  # H4 need not reserve a mixed-stage head
+
+        # A preparation fits the physical limit alone, but not beside
+        # the still-owned forecast. Do not advertise its class as runnable.
+        storage=dict(accepting_new_jobs=True,used_bytes=90,limit_bytes=100)
+        ex.hosts['local']['resource_report']['storage']=storage
+        owner=dict(host_id='local',state='RUNNING',method='PR_DF',job_id='owned',attempt_id='try')
+        ex._owned_attempts=lambda:[owner]
+        rows['owned']=dict(job_id='owned',detail={'storage_reservation_bytes':8},request={})
+        ex._preparation_forecast=lambda host,row:dict(storage_bytes=5) if row['job_id']=='p' else {}
+        got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
+        self.assertEqual(got['storage_reservation_wait_jobs'],1)
+        self.assertEqual(got['capacity_ready_jobs'],2)
+        self.assertNotIn('preparation:p',got['ready_task_class_order'])
+        storage['excluded_paths']=['/fixture/owned/try']
+        got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
+        self.assertEqual(got['storage_reservation_wait_jobs'],0)
+        self.assertEqual(got['capacity_ready_jobs'],3)
+        ex.hosts['local']['resource_report'].pop('storage')
+        ex._owned_attempts=lambda:[]
+        rows.pop('owned')
+
         ex.hchain_preparation_priority={}
         got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
         self.assertNotIn('q3_headroom_class',got)

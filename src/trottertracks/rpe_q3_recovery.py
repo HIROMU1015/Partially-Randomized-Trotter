@@ -67,11 +67,17 @@ def potential_scientific_evidence(directory, *, allow_attempt_stop=False):
     return bool(errors)
 
 
-def interrupted_signal(receipt):
+def interrupted_signal(receipt, *, confirmed_operator_stop=False):
     # A drained process killed by a signal did not achieve a scientific
     # verdict. Do not mislabel an abrupt SIGKILL as demonstrated OOM.
     if receipt and receipt.get('returncode') is None and receipt.get('signal') in (2,9,15):
         return 'WORKER_ABNORMAL_SIGNAL_'+str(receipt['signal'])
+    # A shell/adapter may translate a signal to 128+signal. Only accept
+    # this encoding with independently matched supervisor interruption
+    # and ended-owner evidence; a bare exit code is not a retry reason.
+    if (confirmed_operator_stop and receipt and receipt.get('signal') is None
+            and receipt.get('returncode') in (130,137,143)):
+        return 'WORKER_ABNORMAL_SIGNAL_'+str(receipt['returncode']-128)
     return None
 
 
@@ -677,7 +683,7 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                 reason = PREPARATION_HORIZON_HOLD
             else:
                 proof = detail.get('pbs_attempt_exit') or {}
-                reason = interrupted_signal(receipt)
+                reason = interrupted_signal(receipt, confirmed_operator_stop=proof.get('operator_stop') is True)
                 if (not reason or receipt.get('automatic_retry') is not False
                         or any(proof.get(k) != owner[k] for k in (*IDENTITY,'allocation_dir','token','pbs_job_id',
                                                                  'clock_id','supervisor_pid'))

@@ -5,7 +5,7 @@ reserve its budget before any worker can receive it.  A lost connection never
 expires an assignment; recovery must reconcile the same host and attempt.
 This stores execution state, not evidence of user permission.
 """
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -915,7 +915,7 @@ class JobStore:
         self._event(db, job_id, 'RESERVE')
         return True
 
-    def set_eligibility(self, job_id, eligibility, *, retain_queued=False):
+    def set_eligibility(self, job_id, eligibility, *, retain_queued=False, _db=None):
         """Refresh an unassigned decision, optionally waiting for a fresh proof."""
         if retain_queued and not resume_readiness_pending(eligibility):
             raise ValueError('Only missing current host evidence can retain a resume reservation')
@@ -927,33 +927,43 @@ class JobStore:
         def same(raw):
             return (raw['eligibility']==persistent and
                     (not self.split_eligibility or raw['eligibility_ephemeral']==transient))
-        with self._connection() as db:
+        def apply(db, raw):
+            if raw is None or raw['state']!='QUEUED':return False
+            available=self.eligible(json.loads(raw['request']),eligibility)
+            state='QUEUED' if available or retain_queued else 'CANCELLED'
+            if not same(raw) or raw['state']!=state:
+                if raw['eligibility']!=persistent or raw['state']!=state:
+                    db.execute('UPDATE jobs SET eligibility=?,state=?,updated_epoch=? WHERE job_id=?',(persistent,state,time.time(),job_id))
+                if self.split_eligibility and raw['eligibility_ephemeral']!=transient:
+                    self._write_eligibility_ephemeral(db,job_id,transient)
+                data=encoded.encode();key=hashlib.sha256(data).hexdigest()
+                # Repeated host decisions already have a lossless event
+                # payload; do not compress the same bytes again.
+                if not db.execute('SELECT 1 FROM eligibility_event_payloads WHERE sha256=?',(key,)).fetchone():
+                    db.execute('INSERT INTO eligibility_event_payloads VALUES (?,?)',(key,zlib.compress(data,level=1)))
+                self._event(db,job_id,'HOST_ELIGIBILITY_UPDATED' if available else
+                    'HOST_ELIGIBILITY_RECHECK_PENDING' if retain_queued else 'HOST_ELIGIBILITY_HOLD',dict(eligibility_sha256=key))
+            return available
+
+        with (self._connection() if _db is None else nullcontext(_db)) as db:
             raw=db.execute(query,(job_id,)).fetchone()
             if raw is None or raw['state']!='QUEUED':return False
-            # The stored decision is canonical JSON. No full row decode or
-            # write transaction is needed for the usual unchanged decision.
+            # The usual unchanged decision requires no write transaction.
             if same(raw):return self.eligible(json.loads(raw['request']),eligibility)
-            # Upgrade on the same connection, then re-read under the write
-            # lock: another process may have claimed/cancelled the job.
+            if _db is not None:
+                return apply(db, raw)
+            # Upgrade on the same connection and re-read under the write
+            # lock; another process may have claimed/cancelled the job.
             with db:
                 db.execute('BEGIN IMMEDIATE')
-                raw=db.execute(query,(job_id,)).fetchone()
-                if raw is None or raw['state']!='QUEUED':return False
-                available=self.eligible(json.loads(raw['request']),eligibility)
-                state='QUEUED' if available or retain_queued else 'CANCELLED'
-                if not same(raw) or raw['state']!=state:
-                    if raw['eligibility']!=persistent or raw['state']!=state:
-                        db.execute('UPDATE jobs SET eligibility=?,state=?,updated_epoch=? WHERE job_id=?',(persistent,state,time.time(),job_id))
-                    if self.split_eligibility and raw['eligibility_ephemeral']!=transient:
-                        self._write_eligibility_ephemeral(db,job_id,transient)
-                    data=encoded.encode();key=hashlib.sha256(data).hexdigest()
-                    # Repeated host decisions already have a lossless event
-                    # payload; do not compress the same bytes again.
-                    if not db.execute('SELECT 1 FROM eligibility_event_payloads WHERE sha256=?',(key,)).fetchone():
-                        db.execute('INSERT INTO eligibility_event_payloads VALUES (?,?)',(key,zlib.compress(data,level=1)))
-                    self._event(db,job_id,'HOST_ELIGIBILITY_UPDATED' if available else
-                        'HOST_ELIGIBILITY_RECHECK_PENDING' if retain_queued else 'HOST_ELIGIBILITY_HOLD',dict(eligibility_sha256=key))
-                return available
+                return apply(db, db.execute(query,(job_id,)).fetchone())
+
+    def set_eligibility_many(self, decisions):
+        """Refresh a bounded readiness batch in one durable transaction."""
+        if not decisions:
+            return {}
+        with self._connection(write=True) as db:
+            return {job:self.set_eligibility(job,decision,_db=db) for job,decision in decisions.items()}
 
     def cancel(self, method, job_id, *, cancellation=None):
         with self._connection(write=True) as db:

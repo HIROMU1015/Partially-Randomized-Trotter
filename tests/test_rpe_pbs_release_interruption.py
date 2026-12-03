@@ -62,7 +62,8 @@ def ended(f):
         packages={part.name:dict(unresolved=[{k:row[k] for k in ('method','state',*release.attempt_control.IDENTITY)}])})
     return inventory
 
-def test_release_only_stop_requeues_exact_charged_attempt(tmp_path,monkeypatch):
+@pytest.mark.parametrize('shell_status', [False, True])
+def test_release_only_stop_requeues_exact_charged_attempt(tmp_path,monkeypatch,shell_status):
     f=fixture(tmp_path,monkeypatch)
     path,sessions,update,root,allocation,part,store,worker,job,owner=f
     requested=release.request_interruptions(path,sessions,update)
@@ -70,6 +71,8 @@ def test_release_only_stop_requeues_exact_charged_attempt(tmp_path,monkeypatch):
     assert release.read(worker/'PBS_ATTEMPT_STOP_REQUEST.json')==owner
     assert release.read(worker/release.RELEASE_RETRY)==dict(owner=owner,release_update=update)
     inventory=ended(f)
+    if shell_status:
+        put(worker/'PROCESS_RETURN.json',dict(returncode=143,signal=None,automatic_retry=False))
     assert release.reconcile_interruptions(path,sessions,update,inventory)==requested
     assert store.row('job')['state']=='QUEUED'
     assert store.row('job')['attempt_id'] is None
@@ -78,7 +81,7 @@ def test_release_only_stop_requeues_exact_charged_attempt(tmp_path,monkeypatch):
     assert store.events()[-1]['detail']['original']['attempt_id']==owner['attempt_id']
     assert not release.reconcile_interruptions(path,sessions,update,inventory)
 
-@pytest.mark.parametrize('fault',['permanent','result','science_stop','bad_exit','live_owner','no_budget','run_stop'])
+@pytest.mark.parametrize('fault',['permanent','result','science_stop','bad_exit','shell_without_marker','live_owner','no_budget','run_stop'])
 def test_release_interruption_never_replays_ambiguous_or_scientific_stop(tmp_path,monkeypatch,fault):
     f=fixture(tmp_path,monkeypatch,budget=1 if fault=='no_budget' else 'UNLIMITED')
     path,sessions,update,root,allocation,part,store,worker,job,owner=f
@@ -93,6 +96,9 @@ def test_release_interruption_never_replays_ambiguous_or_scientific_stop(tmp_pat
     if fault=='result':put(worker/'HCHAIN_RESULT.json',dict(result=True))
     if fault=='science_stop':put(job/'STOP.json',dict(reason='SCIENTIFIC_STOP'))
     if fault=='bad_exit':put(worker/'PROCESS_RETURN.json',dict(returncode=0,signal=None,automatic_retry=False))
+    if fault=='shell_without_marker':
+        put(worker/'PROCESS_RETURN.json',dict(returncode=143,signal=None,automatic_retry=False))
+        (worker/'PBS_ATTEMPT_INTERRUPTED.json').unlink()
     if fault=='run_stop':
         put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP'))
         with pytest.raises(ValueError,match='permanent STOP'):

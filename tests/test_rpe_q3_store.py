@@ -542,3 +542,26 @@ def test_snapshot_reads_return_connection_to_idle_pool(tmp_path):
             assert db is idle
             assert not db.in_transaction
     store.close_connections()
+
+
+def test_batched_eligibility_refresh_preserves_claimed_owner_and_exact_events(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore, digest
+    store=JobStore(tmp_path/'queue.sqlite3')
+    facts=dict(runtime='old')
+    requests={job:dict(request_id=job,route=dict(kind='synthetic_real_route'))
+              for job in ('queued','claimed','unchanged')}
+    policies={job:dict(request_sha256=digest(req),eligible_host_ids=['a'],
+                      host_fingerprints={'a':digest(facts)}) for job,req in requests.items()}
+    for job,req in requests.items():
+        assert store.reserve('METHOD',job,req,3,True,eligibility=policies[job])
+    owner,=store.claim('a',1,allowed_jobs=['claimed'],host_fingerprints={'claimed':facts})
+    empty={job:dict(policies[job],eligible_host_ids=[],host_fingerprints={})
+           for job in ('queued','claimed')}
+    before=len(store.events())
+    assert store.set_eligibility_many(dict(empty,unchanged=policies['unchanged']))=={
+        'queued':False,'claimed':False,'unchanged':True}
+    assert store.row('queued')['state']=='CANCELLED'
+    assert store.row('claimed')['attempt_id']==owner['attempt_id']
+    assert store.row('unchanged')['state']=='QUEUED'
+    assert len(store.events())==before+1
+    assert store.events()[-1]['event']=='HOST_ELIGIBILITY_HOLD'

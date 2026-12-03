@@ -1474,7 +1474,7 @@ def test_inconclusive_resource_receipts_rebuild_old_terminal_indexes(tmp_path):
             policy_host_id=profile['host_id'], host_id=profile['host_id'],
             job_id=assignment['job_id'], attempt_id=assignment['attempt_id'], request_sha256=assignment['request_sha256'],
             method=request['method'], route_kind=request['route']['kind'], dp_workers=2,
-            task_cpu_count=2, wall_seconds=2., samples=4, peak_rss_bytes=95_141_888)
+            task_cpu_count=2, wall_seconds=2., cpu_seconds=3., samples=4, peak_rss_bytes=95_141_888)
         for name, value in [('ASSIGNMENT.json',assignment), ('WORKER_STATE.json',dict(state='TRANSFERRED',detail={})),
                             ('WORKER_PROFILE.json',profile), ('PROCESS_RETURN.json',receipt), ('OUTCOME.json',outcome),
                             ('Q3_EXECUTION_RESOURCES.json',sample)]:
@@ -1488,6 +1488,7 @@ def test_inconclusive_resource_receipts_rebuild_old_terminal_indexes(tmp_path):
         W.atomic(attempt/'PROCESS_RETURN.json',dict(receipt,returncode=1))
         assert R.terminal_q3_peak(attempt,assignment,profile)==0
         W.atomic(attempt/'PROCESS_RETURN.json',receipt)
+        assert R.execution_average_cpu(R.terminal_q3_resources(attempt,assignment,profile))==1.5
         # Model the previous worker's summary, where INCONCLUSIVE was excluded.
         with patch.object(R,'successful_terminal_sample',return_value=False), patch.object(W,'TERMINAL_RESOURCE_VERSION',1):
             old = W.Worker(profile,'http://unused',metadata_fast=True)
@@ -1510,6 +1511,7 @@ def test_inconclusive_resource_receipts_rebuild_old_terminal_indexes(tmp_path):
         try:
             worker._resource_offer()
             assert worker._terminal_class_resources[kind]['peak_rss_bytes']==sample['peak_rss_bytes']
+            assert worker._terminal_class_resources[kind]['average_cpu_cores']==1.5
             assert worker._terminal_class_resources[kind]['terminal_success'] is True
             assert W.read(attempt/'OUTCOME.json')==outcome
         finally:
