@@ -3338,7 +3338,9 @@ class DistributedExecutor(ConcurrentExecutor):
         class_order = []
         pending_class_order = []
         upper_class_order = []
+        pending_upper_class_order = []
         surplus_class_order = []
+        pending_surplus_class_order = []
         observed = self.hosts.get(host, {})
         fingerprints = observed.get('host_fingerprints') or {}
         rejected = observed.get('readiness_errors') or {}
@@ -3415,12 +3417,18 @@ class DistributedExecutor(ConcurrentExecutor):
                     # start due to RAM or storage. Independent classes remain
                     # eligible for a cold trial or a measured free slot.
                     if row['job_id'] in deferred:
-                        surplus_class_order.append(kind)
+                        (surplus_class_order if fresh else pending_surplus_class_order).append(kind)
                     elif row['job_id'] in upper:
-                        upper_class_order.append(kind)
+                        (upper_class_order if fresh else pending_upper_class_order).append(kind)
                     else:
                         (class_order if fresh else pending_class_order).append(kind)
                     declare(row, kind)
+        # Live proof determines dispatchability. Preserve grid priority
+        # among tasks with proof, then advertise pending proof demand to
+        # keep metadata and spare capacity moving. A pending low-band
+        # request must not consume all slots ahead of a ready surplus job.
+        live_order = class_order + upper_class_order + surplus_class_order
+        pending_order = pending_class_order + pending_upper_class_order + pending_surplus_class_order
         headroom_class = None
         if class_admission:
             # Keep estimates for currently owned work even after it is no
@@ -3432,7 +3440,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 # Only a current proof can hold back other work for a Q3.
                 # Pending classes still contribute advisory supply, but an
                 # unchecked/erroring candidate must not make resources idle.
-                headroom_class = next((kind for kind in class_order if kind.startswith('q3:')), None)
+                headroom_class = next((kind for kind in live_order if kind.startswith('q3:')), None)
             for row in self.store.rows_for(active).values():
                 declare(row, self._task_resource_class(row, host))
         ready_now = ready
@@ -3450,7 +3458,7 @@ class DistributedExecutor(ConcurrentExecutor):
             ready = max(observations, default=0)
         # A successful durable check is supply, even while its latest worker
         # proof is being refreshed. Never confuse it with permission to claim.
-        order = (class_order + pending_class_order + upper_class_order + surplus_class_order if self._independent_local_host(host)
+        order = (live_order + pending_order if self._independent_local_host(host)
                  else class_order or pending_class_order)
         return dict(controller_invocation=self.invocation, measurement_seconds=now-self.state.allocation_start,
             controller_clock_id=stamp()['clock_id'],

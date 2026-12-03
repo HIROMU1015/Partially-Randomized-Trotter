@@ -102,6 +102,31 @@ class EligibilityQueue(unittest.TestCase):
                 self.assertEqual([a['job_id'] for a in reply['assignments']],[far_id])
         self.assertEqual(ex.store.row(low_id)['state'],'QUEUED')
 
+    def test_independent_capacity_uses_live_proof_before_unchecked_preferred_band(self):
+        from trottertracks import rpe_scaled_shots as S
+        ex = self.executor(controller_queue_first=True)
+        ex.local_pbs_horizon = dict(deadline=1)
+        ex.distributed['local_worker'] = dict(host_id='local',slot_policy={'separate_task_resources':True})
+        proposals = [self.proposal(name) for name in ('low','near','far')]
+        for proposal, k in zip(proposals,(-12,-10,-2)):
+            proposal['origin'] = dict(kind=S.RULE, aliases=[dict(kind='GRID',k=k,divisor=4)])
+        view=ex.for_method('METHOD')
+        facts=self.policy(ex,[(p,['local']) for p in proposals])
+        for proposal in proposals:
+            view._enqueue(proposal,demand=True)
+        low, near, far = [view.job_dir(p).name for p in proposals]
+        classes = dict(zip((low,near,far),('q3:low','q3:near','q3:far')))
+        ex.hosts['local']={'host_fingerprints':{far:facts[far]['local']},'resource_report':{}}
+        with patch.object(ex,'_task_resource_class',side_effect=lambda row,_:classes[row['job_id']]), \
+                patch.object(ex,'_fits_host_walltime',return_value=True):
+            f=ex._capacity_feedback('local',history=(0,0,0))
+            self.assertEqual(f['capacity_ready_jobs'],3)
+            self.assertEqual(f['ready_jobs_now'],1)
+            self.assertEqual(f['ready_task_class_order'],['q3:far','q3:low','q3:near'])
+            ex.hosts['local']['host_fingerprints'][low]=facts[low]['local']
+            f=ex._capacity_feedback('local',history=(0,0,0))
+            self.assertEqual(f['ready_task_class_order'],['q3:low','q3:far','q3:near'])
+
     def test_prelaunch_failure_redispatches_once_with_same_reservation(self):
         self.check_prelaunch_failure_redispatch(generic=False)
 

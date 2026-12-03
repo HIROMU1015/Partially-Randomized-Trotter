@@ -1012,6 +1012,39 @@ def test_adjacent_q3_trial_memory_uses_only_same_runtime_and_retains_fallback():
     state,offer=R.decide_slots(p,state,r,[active],f,now=2)
     assert state['cold_q3_trial_reservation_bytes']==15_000_000
     # The unsuccessful attempt never becomes a measured peak or a repeated mixed trial.
-    state,offer=R.decide_slots(p,state,r,[dict(active,state='EXITED')],f,now=3)
-    assert new in state['cold_q3_trial_fallback']
+    for interruption in (False,True):
+        ended,offer=R.decide_slots(p,state,r,[dict(active,state='EXITED',
+            external_trial_interruption=interruption)],f,now=3)
+        assert new in ended['cold_q3_trial_fallback']
+        assert new not in ended['task_resource_peaks']
+        assert new not in offer.get('cold_q3_trial_classes', ())
+
+
+def test_only_queued_cold_trial_retain_reservation_after_claim():
+    known='q3:count_dp:FULL_PF:view:adapter:1:26:8'
+    new='q3:count_dp:FULL_PF:view:adapter:1:26:9'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,
+              q3_trial_memory_bytes=60_000_000,adjacent_q3_trial_memory=True)
+    previous=dict(task_resource_peaks={known:dict(peak_rss_bytes=1_000_000,dp_workers=2)})
+    f=feedback(0,1,ready_task_classes=[known,new],ready_task_class_order=[new]+[known]*80,
+               mixed_task_class_quotas=True,q3_trial_runtime_cpus={new:2})
+    r=resources(cpu=96,memory=100_000_000,free=100_000_000)
+    state,offer=R.decide_slots(p,previous,r,[],f,now=1)
+    assert offer['admitted_task_class_slots']=={new:1,known:47}
+    assert state['cold_q3_trial_offer']==new
+    active=dict(state='RUNNING',attempt_id='one',resource_class=new,dp_workers=2,
+                peak_rss_bytes=1_000_000,current_rss_bytes=1_000_000)
+    f.update(ready_task_classes=[known],ready_task_class_order=[known]*80,q3_trial_runtime_cpus={})
+    state,offer=R.decide_slots(p,state,r,[active],f,now=2)
+    assert offer['admitted_task_class_slots']=={known:47}
+    assert state['cold_q3_trial_active']==new
+    assert state['cold_q3_trial_reservation_bytes']==6_000_000
     assert new not in state['task_resource_peaks']
+    # An external shutdown before exceeding the next reservation may still
+    # retry in a mixed lane; no synthetic success was manufactured.
+    f.update(ready_task_classes=[known,new],ready_task_class_order=[new]+[known]*80,
+             q3_trial_runtime_cpus={new:2})
+    state,offer=R.decide_slots(p,state,r,[dict(active,state='EXITED',
+        external_trial_interruption=True)],f,now=3)
+    assert new not in state['cold_q3_trial_fallback']
+    assert offer['admitted_task_class_slots']=={new:1,known:47}

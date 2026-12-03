@@ -1300,13 +1300,20 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                         if not measured_peaks.get(k, {}).get('peak_rss_bytes')}
             previous_cold = state.get('cold_q3_trial_active')
             previous_attempt = state.get('cold_q3_trial_attempt')
+            previous_offer = state.pop('cold_q3_trial_offer', None)
             if (previous_cold and previous_cold not in occupied_classes
                     and not measured_peaks.get(previous_cold, {}).get('peak_rss_bytes')):
+                # A surviving running reservation may have grown well
+                # beyond the estimate for a *new* trial. Only retry mixed
+                # after an external interruption if the next reservation
+                # covers the observed peak. Otherwise measure in isolation.
+                retry_memory = policy['q3_trial_memory_bytes']
+                if policy.get('adjacent_q3_trial_memory') is True:
+                    retry_memory = _adjacent_q3_trial_memory(measured_peaks, previous_cold, retry_memory)
                 interrupted = previous_attempt and any(
                     job.get('attempt_id') == previous_attempt and job.get('resource_class') == previous_cold
                     and job['state'] == 'EXITED' and job.get('external_trial_interruption') is True
-                    and math.ceil(job.get('peak_rss_bytes', 0)*1.5) <= state.get(
-                        'cold_q3_trial_reservation_bytes', policy['q3_trial_memory_bytes'])
+                    and math.ceil(job.get('peak_rss_bytes', 0)*1.5) <= retry_memory
                     for job in jobs)
                 if not interrupted:
                     fallback.add(previous_cold)
@@ -1317,7 +1324,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             state['cold_q3_trial_fallback'] = sorted(fallback)
             provisional = _cold_q3_trial(measured_peaks, peaks,
                 feedback.get('ready_task_class_order', ()), jobs, resources,
-                policy['q3_trial_memory_bytes'], feedback.get('q3_trial_runtime_cpus') or {}, fallback, previous_cold,
+                policy['q3_trial_memory_bytes'], feedback.get('q3_trial_runtime_cpus') or {}, fallback,
+                previous_cold if previous_cold in occupied_classes else previous_offer,
                 adjacent_memory=policy.get('adjacent_q3_trial_memory') is True,
                 active_reservation=state.get('cold_q3_trial_reservation_bytes', 0))
             peaks.update(provisional)
@@ -1517,6 +1525,14 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 state['isolated_resource_class'] = isolated
                 stage = 'ISOLATED_RESOURCE_CLASS_TRIAL'
                 reasons = ['No measured class fits; sample one unmeasured class on the idle host']
+    offered_trial = next((kind for kind in q3_trials if (class_quotas or {}).get(kind, 0) > 0), None)
+    if offered_trial is None:
+        state.pop('cold_q3_trial_offer', None)
+    else:
+        # The controller removes a row from its queued demand immediately
+        # after claim. The next local sample must still recognize the exact
+        # provisional class that this worker actually offered.
+        state['cold_q3_trial_offer'] = offered_trial
     if (declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation) and stage=='MEASURED_TASK_HEADROOM':stage='DECLARED_OR_MEASURED_TASK_HEADROOM'
     reported_peak = max((v.get('peak_rss_bytes',0) for v in measured_peaks.values()),default=0) if (declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation) else peak
     state.update(schema='RPE_Q3_SLOT_STATE_V1', target_slots=target, peak_job_rss_bytes=reported_peak, peak_job_cpu_cores=observed_cpu,
