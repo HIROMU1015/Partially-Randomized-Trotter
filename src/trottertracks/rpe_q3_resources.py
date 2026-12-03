@@ -1030,18 +1030,40 @@ def _measured_count_dp_cpu(kind, sample, measured):
 
 
 def _adjacent_q3_trial_memory(measured, kind, configured):
+    """A single provisional estimate from compatible, nearby Q3 measurements.
+
+    An explicitly configured reservation remains available as a fallback.
+    With no configured value, only measured evidence can enable a mixed
+    trial: the same method and fixed runtime, the same or one larger horizon,
+    and at most one smaller shot-bit bin. Prefer the same DP worker width;
+    a wider measured width can conservatively supply its full peak when no
+    exact-width sample exists. Never extrapolate a larger width or horizon.
+    """
+    baseline = configured if type(configured) is int and configured > 0 else 0
     fields = kind.split(':')
-    if len(fields) != 8 or fields[:2] != ['q3', 'count_dp'] or not fields[-1].isdigit():
-        return configured
-    previous_bits = int(fields[-1]) - 1
-    if previous_bits <= 0:
-        return configured
-    neighbor = measured.get(':'.join(fields[:-1] + [str(previous_bits)]), {})
-    peak = neighbor.get('peak_rss_bytes', 0)
-    # One adjacent bit bin only, with the same method, source, adapter,
-    # width and table shape. Conservative 4x growth plus the existing
-    # 1.5x RSS margin; this is a single provisional trial, not a proof.
-    return min(configured, math.ceil(6 * peak)) if peak > 0 else configured
+    if (len(fields) != 8 or fields[:2] != ['q3', 'count_dp']
+            or not all(x.isdigit() for x in fields[5:])):
+        return baseline
+    workers, rounds, bits = map(int, fields[5:])
+    if workers < 1 or rounds < 2 or bits < 1:
+        return baseline
+    estimates, wider = [], []
+    for previous, sample in measured.items():
+        old = previous.split(':')
+        peak = sample.get('peak_rss_bytes', 0)
+        if (len(old) != 8 or old[:5] != fields[:5]
+                or not all(x.isdigit() for x in old[5:]) or not peak > 0):
+            continue
+        old_workers, old_rounds, old_bits = map(int, old[5:])
+        if old_workers < workers or not rounds <= old_rounds <= rounds + 2 or old_bits < bits - 1:
+            continue
+        # One bit of growth gives up to 4x table growth, including the
+        # existing 1.5x margin. A no-smaller measurement needs only that margin.
+        (estimates if old_workers == workers else wider).append(math.ceil(peak * (6 if old_bits < bits else 1.5)))
+    estimate = max(estimates or wider, default=0)
+    if baseline and estimate:
+        return min(baseline, estimate)  # retain existing configured policy
+    return estimate or baseline
 
 
 def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False, single_trials=(), reserve_trial_headroom=(), q3_headroom=None):
@@ -1223,7 +1245,7 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
     not a discovered peak. Apply the RSS margin to observations and keep
     the larger of the declared reservation and the observed requirement.
     """
-    if type(memory) is not int or memory <= 0:
+    if not adjacent_memory and (type(memory) is not int or memory <= 0):
         return {}
     occupied = [job for job in jobs if job['state'] in OCCUPIED]
     unknown = [job for job in occupied if not known.get(job.get('resource_class'), {}).get('peak_rss_bytes')]
@@ -1245,6 +1267,8 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
         memory = _adjacent_q3_trial_memory(measured, kind, memory)
         if unknown:
             memory = max(memory, active_reservation)
+    if type(memory) is not int or memory <= 0:
+        return {}
     # Do not create a mixed trial if no useful, independently measured work
     # exists, nor guess the capacity from an incomplete allocation snapshot.
     if not any(measured.get(k, {}).get('peak_rss_bytes') for k in
@@ -1354,7 +1378,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             if cpus>sample.get('dp_workers',0):declared_classes.add(kind)
             sample['declared_cpu']=cpus
             sample['dp_workers']=max(cpus,sample.get('dp_workers',0))
-        if pack_classes and policy.get('q3_trial_memory_bytes'):
+        if pack_classes and (policy.get('q3_trial_memory_bytes') or policy.get('adjacent_q3_trial_memory') is True):
             fallback = {k for k in state.get('cold_q3_trial_fallback', ())
                         if not measured_peaks.get(k, {}).get('peak_rss_bytes')}
             previous_cold = state.get('cold_q3_trial_active')
@@ -1366,7 +1390,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 # beyond the estimate for a *new* trial. Only retry mixed
                 # after an external interruption if the next reservation
                 # covers the observed peak. Otherwise measure in isolation.
-                retry_memory = policy['q3_trial_memory_bytes']
+                retry_memory = policy.get('q3_trial_memory_bytes', 0)
                 if policy.get('adjacent_q3_trial_memory') is True:
                     retry_memory = _adjacent_q3_trial_memory(measured_peaks, previous_cold, retry_memory)
                 interrupted = previous_attempt and any(
@@ -1383,7 +1407,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             state['cold_q3_trial_fallback'] = sorted(fallback)
             provisional = _cold_q3_trial(measured_peaks, peaks,
                 feedback.get('ready_task_class_order', ()), jobs, resources,
-                policy['q3_trial_memory_bytes'], feedback.get('q3_trial_runtime_cpus') or {}, fallback,
+                policy.get('q3_trial_memory_bytes', 0), feedback.get('q3_trial_runtime_cpus') or {}, fallback,
                 previous_cold if previous_cold in occupied_classes else previous_offer,
                 adjacent_memory=policy.get('adjacent_q3_trial_memory') is True,
                 active_reservation=state.get('cold_q3_trial_reservation_bytes', 0))

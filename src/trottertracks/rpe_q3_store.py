@@ -382,6 +382,22 @@ class JobStore:
                 return None
             return db.execute('SELECT COALESCE(max(sequence),0) FROM events').fetchone()[0]
 
+    def unsettled_hchain_preparation_ids(self):
+        """Owned/live preparation reservations and received, unpublished successes.
+
+        Failed terminal attempts are handled by their existing technical
+        recovery/STOP policy, not repeatedly re-added by the ordinary watcher.
+        """
+        with self._connection() as db:
+            return [row[0] for row in db.execute("""
+                SELECT job_id FROM jobs
+                WHERE method IN ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
+                  AND (state IN ('QUEUED','ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER')
+                    OR (state='ACCEPTED' AND adopted_epoch IS NULL
+                        AND json_extract(detail,'$.outcome_status')='PREPARATION_COMPLETE'))
+                ORDER BY enqueued_epoch,job_id
+            """)]
+
     def preparation_states(self, job_ids):
         """Read scheduling states without deserializing preparation payloads."""
         with self._connection() as db:
