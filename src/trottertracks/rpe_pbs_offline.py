@@ -11,6 +11,7 @@ import math
 from fractions import Fraction
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import subprocess
 import time
@@ -1289,6 +1290,82 @@ class OfflineSearch:
             atomic(self.part/'STOP_REQUESTED.json', {'reason': 'PBS_BLOCK_HANDOFF' if self.independent else 'PBS_OFFLINE_HANDOFF',
                                                    'requested_epoch':clock['epoch'],'clock_id':clock['clock_id']})
 
+    def _settled_release_child(self):
+        """Only a quiescent, explicitly version-draining independent child."""
+        if not self.independent or self.part is None:
+            return False
+        try:
+            allocation = Path(self.profile['pbs']['allocation_dir'])
+            control = read(allocation/'CONTROL.json')
+            update = control.get('transport_release_update')
+            if (control.get('stop') is not True or not isinstance(update,dict)
+                    or not update.get('worker_source') or not update.get('worker_root')
+                    or (self.directory/'STOP_REQUESTED.json').exists()
+                    or read(self.part/'STOP_REQUESTED.json').get('reason') != 'PBS_BLOCK_HANDOFF'):
+                return False
+            queue = self.part/'distributed/QUEUE.sqlite3'
+            if not queue.is_file():
+                return False
+            with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                rows=db.execute("SELECT job_id,method,state,attempt_id,request_sha256,detail FROM jobs "
+                    "WHERE state IN ('ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER','UNKNOWN')").fetchall()
+            for job,method,state,attempt,sha,detail in rows:
+                if state != 'UNKNOWN' or method.startswith('PREPARATION:') or not attempt:
+                    return False
+                detail=json.loads(detail)
+                worker=self.part/'worker'/job/attempt
+                marker=read(worker/'PBS_RELEASE_HANDOFF_RETRY.json')
+                owner=marker['owner']
+                proof=detail.get('pbs_attempt_exit') or {}
+                worker_state=read(worker/'WORKER_STATE.json')
+                interruption=read(worker/'PBS_ATTEMPT_INTERRUPTED.json')
+                receipt=read(worker/'PROCESS_RETURN.json')
+                if (marker.get('release_update')!=update or detail.get('resource_released') is not True
+                        or detail.get('collection_retry_pending')
+                        or proof.get('session_ended') is not True or proof.get('operator_stop') is not True
+                        or any(proof.get(k)!=v for k,v in owner.items())
+                        or owner.get('job_id')!=job or owner.get('attempt_id')!=attempt
+                        or owner.get('request_sha256')!=sha or owner.get('allocation_dir')!=str(allocation)
+                        or worker_state.get('state')!='UNKNOWN'
+                        or worker_state.get('detail',{}).get('resource_released') is not True
+                        or worker_state.get('detail',{}).get('pbs_attempt_exit')!=proof
+                        or interruption.get('action')!='SIGNAL_ADAPTER_GROUP'
+                        or any(interruption.get(k)!=v for k,v in owner.items())
+                        or receipt.get('returncode') is not None or receipt.get('signal') not in (2,9,15)
+                        or receipt.get('automatic_retry') is not False):
+                    return False
+                with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            return True
+        except (OSError,ValueError,KeyError,TypeError,sqlite3.Error,AttributeError):
+            return False
+
+    def _interrupt_idle_release_child(self, now):
+        """Use the parent's original Popen, never a guessed PID or group.
+
+        Allow ordinary stop/report completion first. If a quiescent old
+        controller continues optional history/selector work, request its normal
+        KeyboardInterrupt cleanup. The keeper still must reap every child
+        and persist SESSION_END before any successor is attachable.
+        """
+        if getattr(self,'release_idle_signalled',False) or now < getattr(self,'release_idle_check',0):
+            return
+        self.release_idle_check=now+5
+        if not self._settled_release_child():
+            self.release_idle_since=None
+            return
+        since=getattr(self,'release_idle_since',None)
+        if since is None:
+            self.release_idle_since=now
+        elif now-since>=60:
+            # Recheck on this iteration, immediately before the signal.
+            try:
+                if self.process.poll() is None:
+                    self.process.send_signal(signal.SIGINT)
+                    self.release_idle_signalled=True
+            except ProcessLookupError:
+                pass
+
     def reserve_storage(self, storage):
         if self.storage_ready or self.parts_dir is None:
             return
@@ -1400,11 +1477,14 @@ class OfflineSearch:
                 self.request_stop()
             code = self.process.poll()
             if code is None:
+                if stop:
+                    self._interrupt_idle_release_child(time.monotonic())
                 if time.monotonic() >= self.next_export_at:
                     self.export(self.part)
                     if self.independent:
                         self.record_coverage(self.part)
-                        self._rotate_waiting_part()
+                        if not stop:
+                            self._rotate_waiting_part()
                     self.next_export_at = time.monotonic()+20
                 return True
             added = self.export(self.part)
@@ -1822,6 +1902,9 @@ class OfflineSearch:
             self.process = self.popen(command, stdin=subprocess.DEVNULL,
                                       stdout=log, stderr=subprocess.STDOUT, env=environment, **kwargs)
         self.part = path
+        self.release_idle_since=None
+        self.release_idle_check=0
+        self.release_idle_signalled=False
         if self.independent:
             marker = path/'BLOCK_STATUS.json'
             previous = read(marker) if marker.is_file() else {}
