@@ -694,23 +694,136 @@ def pruned_price_batch(request, skip_cells):
     return bool(prices) and all(cell in skip_cells for cell in prices)
 
 
-def retire_pruned_batches(executor, pending, requests, skip_cells):
+def price_probe_keys(request):
+    """Return the exact preparation target keys used by bounded admission."""
+    preparation = request["preparation"]
+    command = preparation.get("command", ())
+    if "--targets" not in command:
+        return set()
+    try:
+        targets = json.loads(command[command.index("--targets") + 1])
+        keys = {(preparation["stage"], cid, index) for cid, index in targets
+                if isinstance(cid, str) and type(index) is int and index >= 0}
+        if len(keys) != len(targets):
+            return set()
+        outputs = {name for name in preparation["outputs"] if name.endswith(".json")}
+        if outputs != {f"prices/{cid}-{index}.json" for _, cid, index in keys}:
+            return set()
+        return keys
+    except (IndexError, KeyError, TypeError, ValueError):
+        return set()
+
+
+def exclusive_pruned_price_cells(designs, pruned_designs, design_key):
+    """A physical price probe can be retired only if every design using it is pruned."""
+    obsolete, retained = set(), set()
+    for design in designs:
+        cells = {cell["id"] for cell in (
+            *design["anchors"], *design.get("adaptive_holdouts", ()), design.get("holdout"))
+                 if cell is not None}
+        (obsolete if design_key(design) in pruned_designs else retained).update(cells)
+    return obsolete - retained
+
+
+def retire_pruned_batches(executor, pending, requests, skip_cells, *, seen=None,
+                         reason="CONFIGURATION_PRICE_PRUNED", withheld=None, readiness_owner=None):
+    """Release only proven obsolete, never-owned prices and their readiness.
+
+    A batched request is indivisible: retain it if even one cell is needed.
+    A durable claim, recovery reservation or landed result is never cancelled.
+    Retired keys become eligible for the original request again if a later
+    adaptive case needs them; the existing store enforces exact identity.
+    """
+    retired = set()
     with executor.state.cv:
-        for job in list(pending):
-            if not pruned_price_batch(requests[job], skip_cells):
+        # Readiness can outlive the runner's initial pending snapshot, or
+        # temporarily move to withheld while host metadata is unavailable.
+        waiting = dict.fromkeys(pending)
+        if readiness_owner is not None:
+            for job, record in getattr(executor, "preparation_pending", {}).items():
+                request = record["request"]
+                if (request.get("original_contract", {}).get("scope_owner") == readiness_owner
+                        and request.get("request_id") == job):
+                    waiting[job] = request
+        for job, restored in waiting.items():
+            request = requests.get(job, restored)
+            if (request is None or not pruned_price_batch(request, skip_cells)
+                    or request["preparation"].get("supersedes_preparation")
+                    # Adaptive admission rebuilds singleton requests. Keep
+                    # legacy bundles to preserve their exact replay identity.
+                    or seen is not None and len(price_probe_keys(request)) != 1):
                 continue
             row = executor.store.row(job)
-            if row is None:
-                executor.discard_pending_preparation(job)
-            elif row["state"] == "QUEUED":
-                task = executor.state.tasks.get(executor.run_dir / "jobs" / row["method"] / job)
-                if task is None or task.status != "QUEUED" or row["detail"].get("prelaunch_recovery"):
+            if row is not None:
+                if row.get("attempt_id") is not None or (row.get("detail") or {}).get("prelaunch_recovery"):
                     continue
-                executor._cancel(task)
-            elif row["state"] != "CANCELLED":
-                continue
-            pending.remove(job)
-            executor.log(event="HCHAIN_PRICE_PRUNED", job=job)
+                if row["state"] == "QUEUED":
+                    task = executor.state.tasks.get(executor.run_dir / "jobs" / row["method"] / job)
+                    cancellation = dict(reason=reason)
+                    if task is None:
+                        executor.store.cancel(row["method"], job, cancellation=cancellation)
+                    elif task.status == "QUEUED":
+                        executor._cancel(task, cancellation=cancellation)
+                    else:
+                        continue
+                    current = executor.store.row(job)
+                    if (current is None or current["state"] != "CANCELLED"
+                            or current.get("attempt_id") is not None):
+                        continue
+                elif row["state"] != "CANCELLED":
+                    continue
+            executor.discard_pending_preparation(job)
+            pending.discard(job)
+            if withheld is not None:
+                withheld.pop(job, None)
+            requests[job] = request
+            retired.add(job)
+            executor.log(event="HCHAIN_PRICE_PRUNED", job=job, reason=reason)
+        if seen is not None and retired:
+            watched = set().union(*(price_probe_keys(requests[job])
+                                    for job in pending if job in requests))
+            if readiness_owner is not None:
+                for record in getattr(executor, "preparation_pending", {}).values():
+                    request = record["request"]
+                    if request.get("original_contract", {}).get("scope_owner") == readiness_owner:
+                        watched.update(price_probe_keys(request))
+            obsolete = set().union(*(price_probe_keys(requests[job]) for job in retired))
+            seen.difference_update(obsolete - watched)
+    return retired
+
+
+def h2_cost_pruned_price_cells(stopping, selected, initial_plan, run, incumbent,
+                               terminal_bounds, active_matched):
+    """Use the existing H2 terminal shot/cost floor, not an absence from work.
+
+    Unknown signals, out-of-domain horizons and any surviving consumer retain
+    their price cells. Shared low-R anchors and probes for a possible later
+    look are protected by the full design graph.
+    """
+    policy = selected["scope"].get("scaled_shots", {})
+    if incumbent is None or not policy.get("h2_mk_expansion"):
+        return set()
+    from trottertracks.rpe_hchain_scope import H2_MAX_Q3_HORIZON
+    available = {path.stem for path in (run / "signals").glob("*.json")}
+    pruned, retained = set(), set(active_matched)
+    for case in selected["cases"]:
+        if case["method"] != "PR_DF":
+            continue
+        rounds = case["rounds"]
+        keys = {stopping.price_key(selected, cell) for cell in rounds
+                if cell.get("R_outer", 0) > 2}
+        if not keys:
+            continue
+        M = case.get("M", selected["scope"]["M"])
+        terminal = rounds[-1]["id"]
+        if (not 1 <= M <= H2_MAX_Q3_HORIZON or terminal not in terminal_bounds
+                or any(cell["id"] not in available for cell in rounds)):
+            retained.update(keys)
+        elif stopping.minimum_cost(M, policy["grid"]["divisor"], terminal_bounds[terminal]) >= incumbent:
+            pruned.update(keys)
+        else:
+            retained.update(keys)
+    return exclusive_pruned_price_cells(initial_plan["designs"], pruned - retained, stopping.design_key)
 
 
 def partition_for_run(run, spec):
@@ -1320,7 +1433,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             requests = {mapping[task["name"]]: task["request"] for task in graph["tasks"]}
             pending = {job for job, request in requests.items() if not skip(request)
                        or (executor.store.row(job) or {}).get("state") not in (None, "CANCELLED")}
-            retire_pruned_batches(executor, pending, requests, screen.state["skip_price_cells"])
+            retire_pruned_batches(executor, pending, requests, screen.state["skip_price_cells"],
+                                  withheld=withheld, readiness_owner=plan["owner"])
         else:
             mapping = executor.configure_preparation_graph(graph, registration_order=registration_order)
             pending = set(mapping.values())
@@ -1346,6 +1460,20 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             last_ready_install = float("-inf")
             refresh = True
             price_backlog = False
+            live_cost_limits = {}
+            cost_limit_revision = 0
+            observed_cost_limit_revision = 0
+
+            def note_method_cost_limit(method, limit):
+                nonlocal cost_limit_revision
+                if stopping is None or method != 'PR_DF':
+                    return
+                with executor.state.cv:
+                    if live_cost_limits.get(method) != limit:
+                        live_cost_limits[method] = limit
+                        cost_limit_revision += 1
+                        executor.state.cv.notify_all()
+
             last_owned_watch = float('-inf')
             initial_ready = {row["method"] for row in rows.values() if row["ready"]
                              and spec["max_new_q3_per_method"][row["method"]] == "UNLIMITED"}
@@ -1370,7 +1498,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if receipt['status'] == 'TECHNICAL_RETRY_PENDING':
                         replacement = receipt['job_id']
                         pending.add(replacement)
-                        if screen is not None:
+                        if screen is not None or stopping is not None:
                             requests[replacement] = receipt['request']
                         continue
                     if receipt['status'] == 'PREPARATION_PRUNED':
@@ -1386,6 +1514,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 if future is not None and future.done():
                     observed = future.result()
                     results.update(observed)
+                    if stopping is not None:
+                        # The completed wave's adopted result replaces the
+                        # transient selector ceiling.
+                        with executor.state.cv:
+                            live_cost_limits.clear()
+                        refresh = True
                     if optimizer.shared_stop(observed):
                         report()
                         break
@@ -1417,6 +1551,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         initial_ready.update(method for method in spec['methods'] if live_source.has_new(method))
                     future = None
                     live_source = None
+                with executor.state.cv:
+                    live_incumbent = live_cost_limits.get('PR_DF')
+                    if cost_limit_revision != observed_cost_limit_revision:
+                        observed_cost_limit_revision = cost_limit_revision
+                        refresh = True
                 price_window = (max(1, executor.capacity) * executor.ready_queue_waves if stopping is not None else 0)
                 if initial_price_plan is not None and (refresh or (price_backlog and len(pending) < price_window)):
                     selected = provider.select_cases(initial_price_plan, [c for c in initial_price_plan['cases']
@@ -1430,9 +1569,20 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     else:
                         registered = cost_incumbents.get('PR_DF', {})
                         best = results.get('PR_DF', {}).get('best') or {}
-                        incumbent = min((optimizer.frac(r['cost']) for r in (registered, best)
-                                         if r.get('cost') is not None), default=None)
+                        costs = [optimizer.frac(r['cost']) for r in (registered, best)
+                                 if r.get('cost') is not None]
+                        if live_incumbent is not None:
+                            costs.append(live_incumbent)
+                        incumbent = min(costs, default=None)
                         active = stopping.active_matches(selected, run, incumbent, terminal_price_bounds)
+                        obsolete = h2_cost_pruned_price_cells(stopping, selected, initial_price_plan, run,
+                                                              incumbent, terminal_price_bounds, active)
+                        if obsolete:
+                            retired = retire_pruned_batches(executor, pending, requests, obsolete, seen=seen_audits,
+                                                            reason='H2_MATCHED_PRICE_COST_FLOOR',
+                                                            withheld=withheld, readiness_owner=plan['owner'])
+                            for job in retired:
+                                dynamic_ranks.pop(job, None)
                         plan, work = stopping.progress(provider, selected, run, active_matched=active,
                                                        cache=adaptive_price_cache, forecasts=price_forecasts)
                         price_backlog = submit_price_probes(executor, plan, work, settings, budgets, seen_audits,
@@ -1474,7 +1624,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                 if (best := value.get('scaled_shots', {}).get('all_M_best')) is None
                                 or best['configuration_id'] in seed_ids}
                         excluded = screen.update(screened_results)
-                        retire_pruned_batches(executor, pending, requests, screen.state["skip_price_cells"])
+                        retire_pruned_batches(executor, pending, requests, screen.state["skip_price_cells"],
+                                              withheld=withheld, readiness_owner=plan["owner"])
                         priority_dirty = True
                     refresh = False
                     last_ready_install=time.monotonic()
@@ -1497,6 +1648,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             if cost_incumbents:
                                 context['method_cost_incumbents'] = cost_incumbents
                             options = {}
+                            if stopping is not None:
+                                options['on_method_cost_limit'] = note_method_cost_limit
                             if streaming:
                                 live_source = HChainReadySource(executor, rows)
                                 options['ready_source'] = live_source

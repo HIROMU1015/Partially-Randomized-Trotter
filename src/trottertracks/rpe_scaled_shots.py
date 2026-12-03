@@ -320,7 +320,7 @@ class MethodCostCutoff:
     each local minimum. The H2 opt-in passes a lower bound for cost-limited
     points to the adaptive selector, which retains every possible next probe.
     """
-    def __init__(self, name, search, adaptive, external_incumbent=None):
+    def __init__(self, name, search, adaptive, external_incumbent=None, on_method_cost_limit=None):
         schedule = (search.get('schedule_wide_by_method') or {}).get(name, {})
         is_pr_method = name.startswith('PR_')
         adaptive_kappa = is_pr_method and (
@@ -338,6 +338,7 @@ class MethodCostCutoff:
         self.adaptive = adaptive
         self.mk_expansion = (search.get('scaled_shots') or {}).get('h2_mk_expansion') is True
         self.limits = {}
+        self.on_method_cost_limit = on_method_cost_limit
         self.dirty = True
 
     def invalidate(self):
@@ -380,6 +381,9 @@ class MethodCostCutoff:
         if limits == self.limits:
             return
         previous, self.limits = self.limits, limits
+        if (self.on_method_cost_limit is not None and self.external_incumbent is not None
+                and previous.get(self.shared_key) != limits.get(self.shared_key)):
+            self.on_method_cost_limit(self.shared_key[0], limits.get(self.shared_key))
         for group in groups.values():
             key = self.key(group)
             if previous.get(key) == limits.get(key):
@@ -434,7 +438,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
         refresh_completions=None, answer_now=None, await_dispatch=None,
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
-        proposal_estimator=None):
+        proposal_estimator=None, on_method_cost_limit=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -455,7 +459,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             retire_allocations=retire_allocations, reconcile=reconcile)
     mk_expansion = policy.get('h2_mk_expansion') is True
     adaptive = policy.get('adaptive_bounds') is True
-    cutoff = MethodCostCutoff(name, search, adaptive, external_incumbent)
+    cutoff = MethodCostCutoff(name, search, adaptive, external_incumbent, on_method_cost_limit)
     exploratory = search.get('exploratory_cost') is True
     balance_horizons = search.get('balance_horizon_q3') is True
     progressive = balance_horizons or search.get('progressive_scaled_q3') is True
