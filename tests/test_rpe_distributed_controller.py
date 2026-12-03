@@ -2111,6 +2111,21 @@ def test_only_explicit_local_preparation_placement_can_skip_bundle():
     d['preparation']['stable_input_bundle']=False
     assert not DistributedExecutor.local_only_preparation_providers(d)
 
+def test_independent_single_node_implicit_placement_reuses_local_git_objects():
+    from trottertracks.rpe_preparation_bridge import STAGES
+    settings = dict(local_worker={'host_id':'local'}, execution_hosts=['local'],
+                    preparation_profiles={'local':{}},
+                    preparation={'local_shared_git_inputs':True})
+    assert DistributedExecutor.local_only_preparation_providers(settings) == set(STAGES)
+    settings['preparation_provider_hosts'] = {'PF_SIGNALS': [], 'PF_COMPILE':['remote']}
+    assert DistributedExecutor.local_only_preparation_providers(settings) == set(STAGES)-{'PF_SIGNALS','PF_COMPILE'}
+    settings['execution_hosts'].append('remote')
+    assert not DistributedExecutor.local_only_preparation_providers(settings)
+    settings['execution_hosts'] = ['local']
+    settings['relay'] = {'remote': {}}
+    assert not DistributedExecutor.local_only_preparation_providers(settings)
+
+
 def test_new_completion_format_omits_only_byte_identical_original_request(tmp_path):
     from trottertracks.rpe_q3_worker import result_bundle
     from trottertracks._pipeline_pbs_q3_worker import result_bundle as pipeline_bundle

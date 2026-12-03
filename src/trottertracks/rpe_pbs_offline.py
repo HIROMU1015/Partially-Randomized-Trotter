@@ -816,9 +816,31 @@ def mapped_paths(tree, substitutes):
     return tree
 
 
-def input_environment(repositories):
+def fixed_validation_repositories(plan):
+    """Include the declared provider baselines without modifying the frozen PLAN."""
+    settings = plan['settings']
+    repositories = list(settings.get('input_repositories', ()))
+    preparation = plan['round'].get('executor', {}).get('distributed', {}).get('preparation') or {}
+    substitutions = sorted(settings.get('path_map', {}).items(), key=lambda item: -len(item[0]))
+    for commit, path in (preparation.get('bundle_validation_sources') or {}).items():
+        local = Path(mapped_paths(path, substitutions))
+        if not local.is_dir():
+            # An unused provider for another host need not be staged here.
+            # Existing stage validation still rejects a required missing view.
+            continue
+        observed = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=local,
+                                           text=True, timeout=10).strip()
+        if observed != commit:
+            raise ValueError('Fixed bundle validation view SOURCE differs: '+commit)
+        repositories.append(str(local))
+    return list(dict.fromkeys(repositories))
+
+
+def input_environment(repositories, *, include_inherited=True):
     """Expose already-staged immutable Git objects to this subprocess."""
     environment = dict(os.environ)
+    if not include_inherited:
+        environment.pop('GIT_ALTERNATE_OBJECT_DIRECTORIES', None)
     if repositories:
         object_dirs = []
         for path in repositories:
@@ -1117,11 +1139,15 @@ class OfflineSearch:
             # run retains all block checkpoints and keeps evidence in quota.
             if self.independent and not self.directory.resolve().is_relative_to(root.resolve()):
                 entry = self._durable_entry(root, settings['source'])
-            repositories = [root, entry.parents[1], *settings.get('input_repositories', ())]
+            fixed_repositories = fixed_validation_repositories(self.plan) if self.independent else settings.get('input_repositories', ())
+            repositories = [root, entry.parents[1], *fixed_repositories]
             if common_root := common_controller_root(self.plan, self.profile):
                 if common_root not in repositories:
                     repositories.append(common_root)
             self.environment = input_environment(repositories)
+            if self.independent:
+                fixed = input_environment([root, *fixed_repositories], include_inherited=False)
+                self.environment['RPE_PBS_FIXED_INPUT_GIT_ALTERNATES'] = fixed['GIT_ALTERNATE_OBJECT_DIRECTORIES']
             self.environment['RPE_PBS_FIXED_PATH_MAP'] = json.dumps(settings.get('path_map',{}))
             self.validated_entry = entry
         return self.validated_entry

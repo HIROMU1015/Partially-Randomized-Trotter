@@ -426,3 +426,5 @@ worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resu
 ## H2のDF最適化
 
 [H2の共通探索入口](h2_df/README.md) は保存DF3を読み、H-chain共通の方式別最適化器に候補・信号・RZ単価を渡す。
+
+`compact_rpe_pbs_delivery_cache.py` は終了済み独立PBS partの未参照配送bundleの圧縮用。既定は対象一覧のみ、`--apply` では所有・終了・QUEUE/readiness・SHAを照合し可逆archiveの復元を確認した分だけ整理する。原REQUEST・結果を変更しない。計算ノードでのみ実行し、元bundleの復元には `archive_rpe_preparation_inputs.py --restore-cache` を使用する。

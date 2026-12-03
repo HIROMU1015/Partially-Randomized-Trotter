@@ -771,3 +771,62 @@ def test_archive_compaction_defers_unended_independent_pbs(tmp_path):
     assert archive_writers_active([run],{run.name:receipt})
     (run/'EXIT.json').write_text('{"invocation_id":"remote","returncode":0}')
     assert not archive_writers_active([run])
+
+
+def test_predecessor_pbs_part_cas_is_reused(tmp_path):
+    from trottertracks.rpe_preparation_artifacts import predecessor_artifact_roots
+
+    old = tmp_path/'old/independent-search'
+    prior = ArtifactCache(old/'parts/package/distributed/artifacts')
+    sha = prior.put_file(__import__('pathlib').Path(__file__))
+    current = ArtifactCache(tmp_path/'new/independent-search/parts/package/distributed/artifacts',
+                            prior_roots=predecessor_artifact_roots([old]))
+    assert not current.missing([sha])
+    assert current.path(sha).samefile(prior.path(sha))
+
+
+def test_ended_pbs_orphan_delivery_compaction(tmp_path):
+    import random
+    import sqlite3
+    from compact_rpe_pbs_delivery_cache import compact
+    from archive_rpe_preparation_inputs import restore_cache_bundle
+
+    root = tmp_path/'H4/run/independent-search/parts/package'
+    cache = ArtifactCache(root/'distributed/artifacts')
+    repo = tmp_path/'repo'
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(['git','-C',str(repo),'-c','user.name=fixture',
+            '-c','user.email=fixture@example.invalid',*args],text=True,stderr=subprocess.PIPE).strip()
+    git('init','-q')
+    (repo/'shared').write_bytes(random.Random(0).randbytes(2*1024**2))
+    git('add','shared')
+    git('commit','-qm','shared')
+    hashes = []
+    for i in range(3):
+        (repo/'plan').write_text(str(i))
+        git('add','plan');git('commit','-qm',str(i))
+        ref = 'refs/rpe-preparation/input-bundles/inputs-'+git('rev-parse','HEAD')
+        git('update-ref',ref,'HEAD')
+        path = tmp_path/f'{i}.bundle';git('bundle','create',str(path),ref)
+        hashes.append(cache.put_file(path))
+    (root/'preparation').mkdir(parents=True)
+    (root/'preparation/BUNDLE_CACHE.jsonl').write_text(''.join(json.dumps({'sha256':sha})+'\n' for sha in hashes))
+    (root/'OWNER.lock').touch()
+    (root/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF'}))
+    with sqlite3.connect(root/'distributed/QUEUE.sqlite3') as db:
+        db.execute('CREATE TABLE jobs(request TEXT)')
+        db.execute('INSERT INTO jobs VALUES (?)',(hashes[0],))
+    allocation = root.parents[2]/'allocations/old'
+    allocation.mkdir(parents=True)
+    (allocation/'SESSION_END.json').write_text(json.dumps({'reason':'WORKER_EXIT','returncode':0,'epoch':2}))
+    (allocation/'SESSION_START.json').write_text(json.dumps({'job_id':'fixture','epoch':1}))
+    before = compact(root)
+    assert before['status']=='CANDIDATES_ONLY' and set(before['hashes']) == set(hashes[1:])
+    result = compact(root,apply=True)
+    assert result['status']=='ARCHIVED' and result['net_bytes']>0
+    assert cache.path(hashes[0]).is_file()
+    for i,sha in enumerate(hashes[1:],1):
+        assert not cache.path(sha).exists()
+        restore_cache_bundle(Path(result['archive']),sha,cache.root)
+        assert cache.path(sha).read_bytes() == (tmp_path/f'{i}.bundle').read_bytes()

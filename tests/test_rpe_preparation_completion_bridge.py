@@ -1548,3 +1548,64 @@ def test_bundle_recipe_lock_lives_only_during_build_and_cache_hit(tmp_path):
         with patch.object(B.threading,'Lock',side_effect=AssertionError('warm bundle needs no lock')):
             assert pack()==first
     assert not bridge.bundle_locks
+
+
+def test_local_pf_signal_checkout_retains_tip_but_omits_shared_history_bytes(tmp_path, monkeypatch):
+    import random
+    from trottertracks.rpe_metadata_bundle import restore_bundle
+    from trottertracks.rpe_preparation_worker import _clone, _verify_fixed_git_inputs
+
+    fixed = tmp_path/'fixed'
+    fixed.mkdir()
+
+    def git(root, *args):
+        return subprocess.check_output(['git', '-C', str(root), '-c', 'user.name=fixture',
+            '-c', 'user.email=fixture@example.invalid', *args], text=True).strip()
+
+    git(fixed, 'init', '-q')
+    (fixed/'provider.py').write_text('# fixed scientific source')
+    git(fixed, 'add', '.')
+    git(fixed, 'commit', '-qm', 'fixed')
+    source = git(fixed, 'rev-parse', 'HEAD')
+    (fixed/'history.bin').write_bytes(random.Random(1).randbytes(1024*1024))
+    git(fixed, 'add', '.')
+    git(fixed, 'commit', '-qm', 'historical receipt')
+    producer = git(fixed, 'rev-parse', 'HEAD')
+    git(fixed, 'checkout', '-q', source)
+    workspace = tmp_path/'provider'
+    git(fixed, 'clone', '--shared', '-q', str(fixed), str(workspace))
+    (workspace/'plan.json').write_text('{"candidate": "same"}')
+    git(workspace, 'add', '.')
+    git(workspace, 'commit', '-qm', 'plan')
+    plan = git(workspace, 'rev-parse', 'HEAD')
+    history = subprocess.check_output(['git','-C',str(fixed),'show',producer+':history.bin'])
+    locators = [dict(commit=producer,path='history.bin',sha256=hashlib.sha256(history).hexdigest()),
+                dict(commit=plan,path='plan.json',sha256=hashlib.sha256((workspace/'plan.json').read_bytes()).hexdigest())]
+    shared = str(fixed/'.git/objects')
+    cache = ArtifactCache(tmp_path/'cache')
+    executor = SimpleNamespace(artifact_cache=cache,run_dir=tmp_path/'run',
+        local_shared_git_object_directories=shared,local_shared_preparation_providers={'PF_SIGNALS'})
+    settings = {'stable_input_bundle':True, 'bundle_fixed_source_only':True,
+                'local_shared_git_inputs':True}
+    bridge = B.DistributedPreparationBridge(executor, workspace, settings)
+    monkeypatch.setenv('GIT_ALTERNATE_OBJECT_DIRECTORIES', shared)
+    monkeypatch.setenv('RPE_PBS_FIXED_INPUT_GIT_ALTERNATES', shared)
+    old, = bridge._bundle(workspace, source, locators, tracked_workspace=True, provider='PF_AUDIT')
+    new, = bridge._bundle(workspace, source, locators, tracked_workspace=True, provider='PF_SIGNALS')
+    assert old['ref'] == new['ref'] and new['checkout_input_head']
+    assert cache.path(new['sha256']).stat().st_size < 8192
+    assert cache.path(old['sha256']).stat().st_size > 1024*1024
+    receiver = tmp_path/'metadata.git'
+    subprocess.run(['git','init','--bare','-q',str(receiver)],check=True)
+    restore_bundle(receiver,cache.path(new['sha256']),new['sha256'],required_ref=new['ref'])
+    worker = _clone(fixed,tmp_path/'worker',[new],cache,source_files=['provider.py'])
+    assert git(worker,'rev-parse','HEAD') == git(workspace,'rev-parse',old['ref'])
+    assert (worker/'plan.json').read_text() == (workspace/'plan.json').read_text()
+    _verify_fixed_git_inputs(worker,locators)
+    assert bridge._bundle(workspace,source,locators,tracked_workspace=True, provider='PF_SIGNALS') == [new]
+    from trottertracks.rpe_preparation_retention import restore
+    fresh = ArtifactCache(tmp_path/'restored')
+    req = {'preparation':{'source':{'commit':source},'controller_root':str(workspace),
+                         'input_hashes':locators,'input_git_bundles':[new]}}
+    restore(req,new['sha256'],cache_directory=fresh.root)
+    assert fresh.path(new['sha256']).read_bytes() == cache.path(new['sha256']).read_bytes()

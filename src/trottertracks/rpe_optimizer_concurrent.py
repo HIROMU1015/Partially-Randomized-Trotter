@@ -1601,9 +1601,9 @@ class DistributedExecutor(ConcurrentExecutor):
         self.prior_pbs_failed_signal_keys = {key[1:]: row for row in self.prior_pbs_failed_preparation
                                              if (key := max_width_signal_key(row['request'])) is not None}
         self.prior_pbs_failed_job_ids = {row['job_id']: row for row in self.prior_pbs_failed_preparation}
-        from .rpe_preparation_artifacts import ArtifactCache
+        from .rpe_preparation_artifacts import ArtifactCache, predecessor_artifact_roots
         self.artifact_cache = ArtifactCache(run/'distributed'/'artifacts',
-            prior_roots=[Path(base)/'distributed'/'artifacts' for base in kwargs.get('prior_run_dirs', ())])
+            prior_roots=predecessor_artifact_roots(kwargs.get('prior_run_dirs', ())))
         self.preparation_pending_path = run/'distributed'/'PREPARATION_PENDING.json'
         from .rpe_preparation_artifacts import read_preparation_readiness
         self.preparation_pending = read_preparation_readiness(self.preparation_pending_path.parent)
@@ -1887,8 +1887,18 @@ class DistributedExecutor(ConcurrentExecutor):
         preparation=distributed.get('preparation') or {}
         if local.get('host_id') != 'local' or not (preparation.get('stable_input_bundle') or preparation.get('local_shared_git_inputs')):
             return set()
-        providers={provider for provider,hosts in (distributed.get('preparation_provider_hosts') or {}).items()
-                   if hosts and set(hosts)=={'local'}}
+        placement = distributed.get('preparation_provider_hosts') or {}
+        providers = {provider for provider, hosts in placement.items()
+                     if hosts and set(hosts) == {'local'}}
+        # Independent PBS has only the node-local worker, even for providers
+        # without their own placement override. Do not fall back to delivery
+        # packs just because a single-node plan omitted that redundant entry.
+        if (preparation.get('local_shared_git_inputs') is True
+                and set(distributed.get('execution_hosts') or ()) == {'local'}
+                and not distributed.get('pbs') and not distributed.get('relay')
+                and set(distributed.get('preparation_profiles') or ()) <= {'local'}):
+            from .rpe_preparation_bridge import STAGES
+            providers.update(set(STAGES) - set(placement))
         legacy=distributed.get('pf_legacy_compile_hosts')
         if legacy and set(legacy)!={'local'}:
             providers.difference_update(('PF_COMPILE','PF_HOLDOUT_COMPILE'))

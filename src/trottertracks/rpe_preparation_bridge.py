@@ -458,7 +458,28 @@ def collect_required_paths(documents, controller_paths=None):
     return found
 
 
-def build_preparation_git_bundle(root, ref, prerequisites, locators, path, workspace_objects=(), *, direct_header=False):
+def shared_git_object_ids(expressions, directories):
+    """Find exact Git objects available in a separate, empty receiver database."""
+    expressions = list(expressions)
+    if not directories or not expressions:
+        return set()
+    env = dict(os.environ, GIT_ALTERNATE_OBJECT_DIRECTORIES=directories, GIT_NO_LAZY_FETCH='1')
+    for name in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_WORK_TREE'):
+        env.pop(name, None)
+    with tempfile.TemporaryDirectory(prefix='rpe-shared-git-check-') as temporary:
+        subprocess.run(['git', 'init', '--bare', '--quiet', temporary], check=True, capture_output=True, env=env)
+        result = subprocess.run(['git', '--git-dir='+temporary, 'cat-file', '--batch-check'],
+            input=b'\n'.join(expressions)+b'\n', capture_output=True, check=True, env=env)
+    rows = result.stdout.splitlines()
+    if len(rows) != len(expressions):
+        raise ValueError('Incomplete shared Git object inventory')
+    return {expression for expression, row in zip(expressions, rows)
+            if len(row.split()) == 3 and row.split()[0] == expression
+            and row.split()[1] in (b'commit', b'blob', b'tree')}
+
+
+def build_preparation_git_bundle(root, ref, prerequisites, locators, path, workspace_objects=(), *,
+                                 direct_header=False, shared_object_directories=None):
     """Write the same Git bundle format used by the preparation transport."""
     revisions = [ref, *('^' + commit for commit in prerequisites)]
     # Git's bundle command emits thin packs. Keep the increment, but
@@ -500,6 +521,17 @@ def build_preparation_git_bundle(root, ref, prerequisites, locators, path, works
         objects = subprocess.check_output(['git', 'rev-parse', *expressions], cwd=root).splitlines()
         for oid, name in zip(objects, expressions.values(), strict=True):
             entries.setdefault(oid, name.encode())
+    if shared_object_directories:
+        # The same-node receiver already has these exact immutable objects.
+        # Keep the synthetic checkout commit and its complete parent bindings;
+        # omit only object bytes, not locators, tree entries, or provenance.
+        tip = subprocess.check_output(['git','rev-parse',ref],cwd=root).strip()
+        try:
+            present = shared_git_object_ids(sorted(entries), shared_object_directories)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            present = set()  # Ordinary portable pack if the inventory is unavailable.
+        for oid in present - {tip}:
+            entries.pop(oid)
     data = b''.join(oid + (b' ' + name if name else b'') + b'\n' for oid, name in sorted(entries.items()))
     with path.open('wb') as packed:
         packed.write(header)
@@ -1903,7 +1935,24 @@ class DistributedPreparationBridge:
             subprocess.run(['git','update-ref',ref,tip],cwd=root,check=True)
         if prerequisites is None:
             prerequisites = [source] if fixed_source_only else list(dict.fromkeys([source, head]))
-        bundles.append(self._pack_bundle(root,ref,prerequisites,input_hashes,tracked_workspace,direct_header=segmented))
+        # Legacy PF leaves deliberately check out a synthetic input tip. On
+        # a PBS node the fixed historical objects are already resident: retain
+        # the exact tip and any new candidate objects but don't resend them.
+        # Use only the inherited, fixed input repositories, not a provider's
+        # disposable workspace or the mutable runtime object's imports.
+        shared_directories = None
+        if (tracked_workspace and provider == 'PF_SIGNALS'
+                and self.settings.get('stable_input_bundle') is True
+                and self.settings.get('local_shared_git_inputs') is True
+                and provider in getattr(self.executor, 'local_shared_preparation_providers', ())):
+            shared_directories = os.environ.get('RPE_PBS_FIXED_INPUT_GIT_ALTERNATES')
+        options = dict(direct_header=segmented or bool(shared_directories))
+        if shared_directories:
+            options['shared_object_directories'] = shared_directories
+        bundle = self._pack_bundle(root,ref,prerequisites,input_hashes,tracked_workspace,**options)
+        if shared_directories:
+            bundle['fixed_shared_git_objects'] = shared_directories
+        bundles.append(bundle)
         return bundles
 
     def _saved_bundle(self, key):
@@ -1945,10 +1994,11 @@ class DistributedPreparationBridge:
             except OSError:
                 pass  # the verified CAS object is already durable
 
-    def _pack_bundle(self, root, ref, prerequisites, input_hashes, checkout, workspace_objects=(), *, direct_header=False):
+    def _pack_bundle(self, root, ref, prerequisites, input_hashes, checkout, workspace_objects=(), *, direct_header=False, shared_object_directories=None):
         locators = sorted({(row['commit'], row['path']) for row in input_hashes})
         key = (str(Path(root).resolve()),ref, tuple(prerequisites), tuple(locators), tuple(workspace_objects))
         if direct_header:key=(*key,'direct_header')
+        if shared_object_directories:key=(*key,'local_shared_objects_v1',shared_object_directories)
         cache=self.executor.artifact_cache
         with self.lock:
             sha=self.bundle_hashes.get(key)
@@ -1982,7 +2032,10 @@ class DistributedPreparationBridge:
                 if sha is None:
                     with tempfile.TemporaryDirectory(prefix='rpe-preparation-git-') as temporary:
                         path = Path(temporary) / 'input.bundle'
-                        build_preparation_git_bundle(root, ref, prerequisites, locators, path, workspace_objects,direct_header=direct_header)
+                        options = dict(direct_header=direct_header)
+                        if shared_object_directories:
+                            options['shared_object_directories'] = shared_object_directories
+                        build_preparation_git_bundle(root, ref, prerequisites, locators, path, workspace_objects, **options)
                         from .rpe_preparation_artifacts import file_digest
                         sha = file_digest(path)
                         cache.put_file(path,sha)
@@ -2482,13 +2535,15 @@ class DistributedPreparationBridge:
             # references when adding the provider's declared output paths.
             extra_directories = ('references',) if pf_compile else ()
             bundle = self._workspace_bundle(root, prep, Path('workspace'), declared,
-                extra_directories=extra_directories, local_provider=stage if pf_compile else None)
+                extra_directories=extra_directories, local_provider=stage)
             if bundle is not None:
                 prep['input_git_bundles'].append(bundle)
             for alias, view in workspaces.items():
-                view['input_git_bundles'].append(self._workspace_bundle(
+                bundle = self._workspace_bundle(
                     workspace_roots[alias], view, Path('workspaces')/alias, declared,
-                    extra_directories=extra_directories))
+                    extra_directories=extra_directories, local_provider=stage)
+                if bundle is not None:
+                    view['input_git_bundles'].append(bundle)
         if stage in ('DF_CALIBRATION', 'DF_HOLDOUT') and '--input' in command:
             if any(name.startswith('private/df-price-transport/') for name in inputs):
                 # A new request pins the portable codec as an ordinary input.

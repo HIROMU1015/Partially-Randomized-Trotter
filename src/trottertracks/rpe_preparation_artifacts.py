@@ -59,6 +59,17 @@ def copy_file(source, target):
         os.fsync(writer.fileno())
 
 
+def predecessor_artifact_roots(prior_run_dirs):
+    """Find CAS stores in both ordinary and independent PBS predecessor runs."""
+    for directory in prior_run_dirs:
+        root = Path(directory)
+        yield root/'distributed/artifacts'
+        if root.name == 'independent-search':
+            for part in sorted((root/'parts').glob('*')):
+                if part.is_dir() and (part/'distributed/artifacts').is_dir():
+                    yield part/'distributed/artifacts'
+
+
 class ArtifactCache:
     def __init__(self, root, *, prior_roots=()):
         prior_roots = tuple(prior_roots)

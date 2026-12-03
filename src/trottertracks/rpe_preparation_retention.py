@@ -109,7 +109,10 @@ def restore(request, sha, repository=None, cache_directory=None, *, archive=None
             if actual != tip:
                 raise ValueError('Input ref no longer points to the commit recorded in REQUEST')
             from .rpe_preparation_bridge import build_preparation_git_bundle
-            build_preparation_git_bundle(repository, ref, [source], locators, packed)
+            shared_directories = rows[0].get('fixed_shared_git_objects')
+            options = (dict(direct_header=True, shared_object_directories=shared_directories)
+                       if shared_directories else {})
+            build_preparation_git_bundle(repository, ref, [source], locators, packed, **options)
         status = publish_bundle(packed, target, sha)
         return dict(status=status, source=source, ref=ref, input_head=tip, sha256=sha,
                     bytes=packed.stat().st_size, input_locators=len(locators))

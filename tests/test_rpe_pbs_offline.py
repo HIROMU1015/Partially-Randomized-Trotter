@@ -1771,3 +1771,23 @@ def test_common_controller_handoff_changes_only_operational_worker_script(tmp_pa
     assert read(path/'KAPPA_STATE.json')==preserved
     assert read(next((path/'technical-stop-history').glob('ROUND.before-transport-*.json')))==before
     assert commands[0][2]==str(ROOT/'scripts/run_rpe_pbs_controller.py')
+
+
+def test_independent_fixed_validation_view_is_added_without_plan_change(tmp_path):
+    from trottertracks.rpe_pbs_offline import fixed_validation_repositories, input_environment
+
+    view = tmp_path/'view'
+    subprocess.run(['git','init','-q',str(view)],check=True)
+    subprocess.run(['git','-C',str(view),'-c','user.name=fixture','-c','user.email=fixture@example.invalid',
+                    'commit','--allow-empty','-qm','fixed'],check=True)
+    sha = subprocess.check_output(['git','-C',str(view),'rev-parse','HEAD'],text=True).strip()
+    plan = {'settings':{'path_map':{'/fixed/view':str(view)}},
+            'round':{'executor':{'distributed':{'preparation':{
+                'bundle_validation_sources':{sha:'/fixed/view'}}}}}}
+    old = deepcopy(plan)
+    assert fixed_validation_repositories(plan) == [str(view)] and plan == old
+    environment = input_environment([view], include_inherited=False)
+    assert environment['GIT_ALTERNATE_OBJECT_DIRECTORIES'] == str(view/'.git/objects')
+    plan['round']['executor']['distributed']['preparation']['bundle_validation_sources'] = {'f'*40:'/fixed/view'}
+    with pytest.raises(ValueError, match='SOURCE differs'):
+        fixed_validation_repositories(plan)
