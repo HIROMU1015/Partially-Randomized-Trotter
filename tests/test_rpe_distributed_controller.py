@@ -8,6 +8,7 @@ from copy import deepcopy
 import errno
 from fractions import Fraction
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -54,6 +55,38 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(resumed.store.row(job)['state'],'QUEUED')
         assignment, = self.poll(resumed,1)['assignments']
         self.assertEqual(assignment['job_id'],job)
+        self.assertEqual(resumed.store.counts('PR_PAULI'),1)
+
+    def test_independent_resume_restores_legacy_user_stop_but_not_other_cancellations(self):
+        first = self.executor()
+        interrupted = self.enqueue(first, 'before-legacy-stop')
+        excluded = self.enqueue(first, 'cost-bound')
+        uncertain = self.enqueue(first, 'unconfirmed-owner')
+        changed = self.enqueue(first, 'changed-fixed-contract')
+        with first.state.cv:
+            first._cancel(excluded, cancellation={'reason':'COST_BOUND'})
+        (self.run/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'USER_REQUESTED_STOP'}))
+        self.assertTrue(first._user_stop_requested())
+        original = first.store.row(interrupted.job.name)
+        self.assertEqual(original['state'],'CANCELLED')
+        self.assertIsNone(original['attempt_id'])
+        (uncertain.job/'PROCESS_RETURN.json').write_text('{}')
+        with first.store._connection(write=True) as db:
+            db.execute('UPDATE jobs SET contract=? WHERE job_id=?', ('{}',changed.job.name))
+        self.close_one(first)
+        (self.run/'STOP_REQUESTED.json').unlink()
+        with patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION':'1'}):
+            resumed = self.executor()
+        restored = resumed.store.row(interrupted.job.name)
+        self.assertEqual(restored['state'],'QUEUED')
+        self.assertEqual(restored['request'],original['request'])
+        self.assertEqual(restored['contract'],original['contract'])
+        self.assertIsNone(restored['attempt_id'])
+        self.assertEqual(resumed.store.row(excluded.job.name)['state'],'CANCELLED')
+        self.assertEqual(resumed.store.row(uncertain.job.name)['state'],'CANCELLED')
+        self.assertEqual(resumed.store.row(changed.job.name)['state'],'CANCELLED')
+        assignment, = self.poll(resumed,1)['assignments']
+        self.assertEqual(assignment['job_id'],interrupted.job.name)
         self.assertEqual(resumed.store.counts('PR_PAULI'),1)
 
     def test_technical_q3_recovery_dispatches_fresh_attempt_without_blocking_sibling(self):

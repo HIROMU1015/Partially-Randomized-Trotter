@@ -1487,3 +1487,5 @@ H-chainの独立RUNを停止・引継ぎする際、HCHAIN_SCOPED準備試行が
 配送cacheのreaderはcatalogの候補パスだけを保持し、存在しなかったcatalogを恒久的な不在とはしない。実ファイルがないSHAについて、既知catalogのrevisionを照合し、見つからない場合だけ新規catalogを探す。候補の親dirとcatalogのstatは1回の複数SHA照会につきそれぞれ一度まで共有し、同一revisionのreceipt索引は再利用する。稼働中にmkdirされた `archives/preparation-inputs` / `archives/delivery-cache` も次回の照会で認識し、原SHAを検証して復元する。通常CAS hitではcatalog走査を行わない。
 
 受領済みPREPARATIONのGit取込み・一時I/Oが失敗したときは、その元試行の取込み待ちとして扱う。通常の受理済み結果回復処理で同一job IDを照合して再取込みし、新規科学試行を予約しない。SOURCE/結果の不一致は従来どおりHOLDとする。
+
+同一RUNの通常Resume時は、旧版で `USER_STOP_REQUESTED` により取消された未割当・未開始のQ3予約も既存台帳から再登録する。元job ID・REQUEST・科学契約と現行予算・適格性を保持し、停止中、実行痕跡のある候補、費用/MSE等による他の取消は復帰対象にしない。新しいPBS切替では未割当予約を元からQUEUEに保持する。

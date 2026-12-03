@@ -393,6 +393,18 @@ class JobStore:
         with self._connection() as db:
             return [self._decoded(row) for row in db.execute(f'SELECT * FROM {self._read_jobs} ORDER BY enqueued_epoch,job_id')]
 
+    def unassigned_user_stop_q3(self):
+        """Legacy user-stop cancellations that never acquired scientific ownership."""
+        with self._connection() as db:
+            return [self._decoded(row) for row in db.execute(f"""
+                SELECT * FROM {self._read_jobs}
+                WHERE state='CANCELLED' AND method NOT LIKE 'PREPARATION:%'
+                AND host_id IS NULL AND attempt_id IS NULL AND assigned_epoch IS NULL
+                AND started_epoch IS NULL AND completed_epoch IS NULL
+                AND adopted_epoch IS NULL AND completion_sha256 IS NULL
+                AND json_extract(detail,'$.cancellation.reason')='USER_STOP_REQUESTED'
+                ORDER BY enqueued_epoch,job_id""")]
+
     def resume_rows(self):
         """Restore outstanding requests without parsing historical accepted JSON.
 

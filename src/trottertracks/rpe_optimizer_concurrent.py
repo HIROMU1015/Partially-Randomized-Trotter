@@ -1674,6 +1674,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     if not policy_path.is_absolute():policy_path=self.root/policy_path
                     resume_policy=json.loads(policy_path.read_text())
                 except (OSError,ValueError):resume_policy=None
+            if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
+                self._restore_user_stop_q3(resume_policy)
             active_rows,accepted_rows=self.store.resume_rows()
             with self.state.cv:
                 for row in active_rows:
@@ -3471,6 +3473,47 @@ class DistributedExecutor(ConcurrentExecutor):
                 **({'q3_headroom_class': headroom_class} if headroom_class else {}),
                 'declared_task_class_resources': declared_classes,
                 **({'q3_trial_runtime_cpus': q3_trial_cpus} if q3_trial_memory else {})} if class_admission else {}))
+
+    def _restore_user_stop_q3(self, policy):
+        """Re-arm exact, never-assigned legacy user-stop reservations on Resume.
+
+        Modern PBS_BLOCK_HANDOFF already retains these as QUEUED. Older
+        releases cancelled them and depended on rediscovery by the optimizer.
+        Do not restore any cost/MSE/other cancellation, assigned attempt, or
+        different scientific contract. The ordinary budget and host proof
+        checks still govern reservation and claim.
+        """
+        from .rpe_q3_coordinator import prefix_key
+        from .rpe_q3_store import canonical
+
+        if not self.state.approved or (self.run_dir/'STOP_REQUESTED.json').exists():
+            return
+        for row in self.store.unassigned_user_stop_q3():
+            if (self.run_dir/'STOP_REQUESTED.json').exists():
+                break
+            method, job_id, request = row['method'], row['job_id'], row['request']
+            if method in self.pbs_held_methods or method not in self.routes:
+                continue
+            job = self.run_dir/'jobs'/method/job_id
+            if any((job/name).exists() for name in ('LAUNCH.json','STARTING.json','OUTCOME.json','PROCESS_RETURN.json')):
+                continue  # Never reopen a possible original scientific owner.
+            if (request.get('request_id') != job_id or request.get('method') != method
+                    or canonical(row['contract']) != canonical(dict(evaluation=self.contract, prefix_key=prefix_key(request)))):
+                self.log(event='USER_STOP_RESERVATION_HELD', job=job_id, reason='FIXED_REQUEST_CONTRACT')
+                continue
+            try:
+                decision = self._restore_queued_eligibility(row, policy)
+                if (self.run_dir/'STOP_REQUESTED.json').exists():
+                    break
+                restored = self.store.reserve(method, job_id, request, self.state.budgets.get(method),
+                                              self.state.approved, contract=row['contract'], eligibility=decision)
+            except (ValueError, KeyError, TypeError) as error:
+                self.log(event='USER_STOP_RESERVATION_HELD', job=job_id, reason=str(error)[:800])
+                continue
+            if restored:
+                self.log(event='USER_STOP_RESERVATION_RESTORED', job=job_id)
+            else:
+                self.log(event='USER_STOP_RESERVATION_HELD', job=job_id, reason='BUDGET_OR_ELIGIBILITY')
 
     def _restore_queued_eligibility(self,row,policy):
         """Reuse the fixed durable request's proof, not any stale worker offer."""
