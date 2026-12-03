@@ -104,3 +104,27 @@ def test_future_mtime_of_round_cannot_certify_a_recent_transfer(tmp_path):
     assert not cache.entries
     cache.save()
     assert not cache.path.exists()
+
+
+def test_same_run_release_reuses_prior_accepted_transfer_checks(tmp_path):
+    part=tmp_path/'part';part.mkdir()
+    # The fixed ROUND is older than the same-RUN completed transfer.
+    (part/'ROUND.json').write_text('{}')
+    stage=part/'transfer';stage.mkdir();job=part/'job';job.mkdir()
+    for name in ('OUTCOME.json','PROCESS_RETURN.json'):
+        (stage/name).write_bytes(b'fixture');(job/name).write_bytes(b'fixture')
+    completion=staged_result_digest({p.name:p for p in stage.iterdir()})
+    end=tmp_path/'SESSION_END.json'
+    time.sleep(1.05)
+    end.write_text('{}')
+    cache=H.release_transfer_cache(part,[end])
+    assert cache.verify(stage,job,completion)
+    cache.save()
+    assert cache.entries
+    cache=H.release_transfer_cache(part,[end])
+    with patch.object(H,'verified_staged_result',side_effect=AssertionError('unexpected rehash')):
+        assert cache.verify(stage,job,completion)
+    assert cache.hits==1
+    (stage/'OUTCOME.json').write_bytes(b'changed')
+    assert not cache.verify(stage,job,completion)
+    assert cache.misses==1

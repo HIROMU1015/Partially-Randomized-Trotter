@@ -1194,10 +1194,14 @@ class OfflineSearch:
             pointer = Path(directory)/'offline-search'
             pointer.mkdir(parents=True, exist_ok=True)
             atomic(pointer/'INDEPENDENT.json', dict(root=str(self.directory)))
-        self.revision = export_count(self.directory)
-        coverage = self.directory/'COVERAGE.json'
-        if coverage.exists():
-            self.revision += read(coverage)['changes']
+        self.revision = 0
+        if self.independent:
+            self.revision = self.shared_revision()
+        else:
+            self.revision = export_count(self.directory)
+            coverage = self.directory/'COVERAGE.json'
+            if coverage.exists():
+                self.revision += read(coverage)['changes']
 
     def shared_revision(self):
         if not self.independent:
@@ -1206,12 +1210,21 @@ class OfflineSearch:
         if not manifest.is_file():
             manifest = self.directory/'RESULTS.sqlite3'
         coverage = self.directory/'COVERAGE.json'
-        version = tuple(p.stat().st_mtime_ns if p.is_file() else None for p in (manifest,coverage))
-        if getattr(self, '_revision_version', None) != version:
-            self._shared_revision = export_count(self.directory) + (
-                read(coverage).get('changes', 0) if coverage.is_file() else 0)
-            self._revision_version = version
-        return self._shared_revision
+        def cached_revision(path, field, load):
+            try:
+                info = path.stat()
+                version = (str(path),info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+            except FileNotFoundError:
+                version = None
+            saved = getattr(self,field,None)
+            if saved is None or saved[0] != version:
+                saved = version, load() if version is not None else 0
+                setattr(self,field,saved)
+            return saved[1]
+        # A coverage-only update must not parse a growing RESULTS.json or
+        # wait for its SQLite writer again; both are advisory revisions.
+        return (cached_revision(manifest,'_manifest_revision_cache',lambda:export_count(self.directory))
+                + cached_revision(coverage,'_coverage_revision_cache',lambda:read(coverage).get('changes',0)))
 
     def pending(self):
         return any(not (self.parts_dir/p['id']/'SEARCH_TERMINATION.json').is_file()
@@ -1353,6 +1366,62 @@ class OfflineSearch:
             return True
         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error,AttributeError):
             return False
+
+    def _defer_release_export(self, part, update):
+        """A same-RUN release keeps the authoritative ledger in place.
+
+        Return None for the ordinary final export path, False for a transient
+        lock/queue wait, and True after publishing nonterminal coverage. A
+        completed scientific block still requires the ordinary final export.
+        """
+        if (not self.independent or not isinstance(update,dict)
+                or not update.get('worker_source') or not update.get('worker_root')
+                or (part/'SEARCH_TERMINATION.json').exists()):
+            return None
+        if not self._settled_release_child():
+            return None
+        allocation = Path(self.profile['pbs']['allocation_dir'])
+        try:
+            control = read(allocation/'CONTROL.json')
+            if control.get('stop') is not True or control.get('transport_release_update') != update:
+                return None
+            with (self.directory/'EXPORT.lock').open('a+b') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                control = read(allocation/'CONTROL.json')
+                if ((part/'SEARCH_TERMINATION.json').exists()
+                        or (self.directory/'STOP_REQUESTED.json').exists()
+                        or control.get('stop') is not True or control.get('transport_release_update') != update):
+                    return None
+                queue = part/'distributed/QUEUE.sqlite3'
+                counts = {}
+                with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                    for method,state,total in db.execute('SELECT method,state,count(*) FROM jobs GROUP BY 1,2'):
+                        counts.setdefault(method,{})[state] = total
+                # The ordinary final inventory independently checks ownership
+                # and the raw accepted evidence. This is deliberately NOT
+                # terminal or export-reconciled coverage.
+                path = self.directory/'COVERAGE.json'
+                status = read(path) if path.is_file() else dict(changes=0,parts={})
+                previous = status['parts'].get(part.name,{})
+                observed = dict(counts=counts,termination=None,
+                    export_hold='SAME_RUN_RELEASE_EXPORT_DEFERRED')
+                for name in ('reports','report_revision','block_status'):
+                    if name in previous:
+                        observed[name]=previous[name]
+                if previous != observed:
+                    status['parts'][part.name] = observed
+                    status['changes'] += 1
+                    atomic(path,status)
+                    self.revision += 1
+                return True
+        except BlockingIOError:
+            return False
+        except sqlite3.OperationalError as error:
+            if sqlite_busy(error):
+                return False
+            raise
+        except (OSError, ValueError, KeyError, TypeError):
+            return None  # Fall back to ordinary export, never claim reconciliation.
 
     def _fast_release_interruptions(self, now, update):
         """Each compute node initiates only its own approved release stops."""
@@ -1575,19 +1644,28 @@ class OfflineSearch:
                 # During an explicit fast drain, do the normal export once
                 # on exit instead of repeatedly rescanning large histories.
                 if not fast and time.monotonic() >= self.next_export_at:
-                    self.export(self.part)
+                    added = self.export(self.part, max_seconds=8) if self.independent else self.export(self.part)
+                    if added is None:
+                        # A sibling is exporting; do not block the worker
+                        # control/STOP loop behind an optional export lock.
+                        self.next_export_at = time.monotonic()+3
+                        return True
                     if self.independent:
-                        self.record_coverage(self.part)
+                        self.record_coverage(self.part, nonblocking=True)
                         if not stop:
                             self._rotate_waiting_part()
                     self.next_export_at = time.monotonic()+20
                 return True
-            added = self.export(self.part)
+            deferred = self._defer_release_export(self.part, release_update) if stop and release_update else None
+            if deferred is False:
+                return True  # retry only this ended child's lightweight coverage
+            added = 0 if deferred else self.export(self.part)
             if self.independent and not stop:
                 self._child_exit(self.part, code)
                 if code == 0:
                     self._hold_input_wait(self.part)
-            self.record_coverage(self.part)
+            if not deferred:
+                self.record_coverage(self.part)
             if added and not self.independent and not (self.part/'SEARCH_TERMINATION.json').exists():
                 self.cursor = (self.cursor-1) % len(self.parts)
             if self.claim is not None:
@@ -1943,8 +2021,9 @@ class OfflineSearch:
             if not file.exists():
                 atomic(file, data)
         marker = path/'STOP_REQUESTED.json'
+        resuming_handoff = self.independent and marker.is_file() and read(marker).get('reason') == 'PBS_BLOCK_HANDOFF'
         if marker.exists():
-            if self.independent and read(marker).get('reason') != 'PBS_BLOCK_HANDOFF':
+            if self.independent and not resuming_handoff:
                 self.claim.close()
                 self.claim = None
                 self.recheck_at = time.monotonic()+30
@@ -2012,26 +2091,32 @@ class OfflineSearch:
             previous = read(marker) if marker.is_file() else {}
             atomic(marker, dict(status='RUNNING', host_id=self.profile['host_id'],
                                 **{k:previous[k] for k in ('child_failures','child_exit') if k in previous}))
-        self.next_export_at = time.monotonic()+20
+        # A resumed controller has the original authoritative ledger. Do
+        # not compete with its first ready work by bulk-copying old results
+        # immediately. A final exit always exports (or explicitly defers).
+        self.next_export_at = time.monotonic()+(120 if resuming_handoff else 20)
         return True
 
-    def export(self, part):
+    def export(self, part, *, max_seconds=None):
         """Publish fixed completed results without racing another allocation."""
         if self.independent:
             self.directory.mkdir(parents=True, exist_ok=True)
             with (self.directory/'EXPORT.lock').open('a+b') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                return self._export(part)
-        return self._export(part)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if max_seconds is not None else 0))
+                except BlockingIOError:
+                    return None
+                return self._export(part, max_seconds=max_seconds)
+        return self._export(part, max_seconds=max_seconds)
 
-    def _export(self, part):
+    def _export(self, part, *, max_seconds=None):
         manifest = self.directory/'RESULTS.json'
         # The immutable plan selects the format. Never migrate a live legacy
         # export implicitly, or maintain two competing authoritative indexes.
         if delta_export_enabled(getattr(self, 'plan', {})) and not manifest.exists():
             with closing(open_delta_export(self.directory)) as db:
-                return self._export_records(part, db)
-        return self._export_records(part)
+                return self._export_records(part, db, max_seconds=max_seconds)
+        return self._export_records(part, max_seconds=max_seconds)
 
     def _delta_export_keys(self, db):
         """Follow the append-only index, including commits from sibling allocations."""
@@ -2118,7 +2203,8 @@ class OfflineSearch:
             methods[method] = version, waiting
             yield from waiting
 
-    def _export_records(self, part, delta=None):
+    def _export_records(self, part, delta=None, *, max_seconds=None):
+        deadline = None if max_seconds is None else time.monotonic()+max_seconds
         manifest = self.directory/'RESULTS.json'
         def signature():
             try:
@@ -2144,7 +2230,12 @@ class OfflineSearch:
         known = self._delta_export_keys(delta) if delta is not None else published
         owners = self._accepted_export_jobs(part, known, delta=delta is not None) if getattr(self,'plan',None) else None
         candidates = list(owners) if owners is not None else self._unexported_jobs(part, known)
-        for job in candidates:
+        if deadline is not None and not isinstance(candidates,list):
+            candidates = list(candidates)
+        for index,job in enumerate(candidates):
+            if index and deadline is not None and time.monotonic() >= deadline:
+                incomplete += len(candidates)-index
+                break  # publish completed receipts and retain the remaining owners
             outcome = job/'OUTCOME.json'
             if not outcome.is_file():
                 continue
@@ -2401,10 +2492,13 @@ class OfflineSearch:
             missing += 1
         return missing
 
-    def record_coverage(self, part):
+    def record_coverage(self, part, *, nonblocking=False):
         if self.independent:
             with (self.directory/'EXPORT.lock').open('a+b') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+                except BlockingIOError:
+                    return
                 return self._record_coverage(part)
         return self._record_coverage(part)
 
@@ -2526,7 +2620,7 @@ def advance_independent(worker, control):
     # Renew a blocked storage offer here, otherwise successful asynchronous
     # cleanup/sampling can never become visible to a waiting package.
     now = time.monotonic()
-    if (search.process is None and not active and
+    if (not stopping and search.process is None and not active and
             (report is None or not storage.get('accepting_new_jobs', True)) and
             now >= getattr(search, 'next_resource_refresh', 0.)):
         search.next_resource_refresh = now + 3.
@@ -2565,7 +2659,7 @@ def advance_independent(worker, control):
         return True
     # Until the first usable storage reading, keep the independent backlog
     # primary. If no block is currently claimable, normal pull is assistance.
-    return busy or (search.pending() and not active and not stopping
+    return busy or (not stopping and not active and search.pending()
                     and not storage.get('accepting_new_jobs', True))
 
 

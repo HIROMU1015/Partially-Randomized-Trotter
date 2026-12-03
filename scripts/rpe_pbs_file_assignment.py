@@ -971,7 +971,7 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
                     if plan.get('round',{}).get('hchain') and not record['unresolved']:
                         # Expose compact accounting, not a raw import or a
                         # scientific recalculation. The child checks it again.
-                        from rpe_hchain_pbs_history import charge_inventory
+                        import rpe_hchain_pbs_history as history
                         accepted_q3 = any(not method.startswith('PREPARATION:') and counts.get('ACCEPTED',0)
                                           for method,counts in record['counts'].items())
                         if charged_retries and not (part/'ROUND.json').is_file():
@@ -987,7 +987,17 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
                                 charges, accepted_holds = saved['charges'], saved['accepted_holds']
                             else:
                                 accepted_holds = []
-                                charges = charge_inventory(part, accepted_validation_holds=accepted_holds)
+                                # The existing whole-inventory cache only
+                                # survives one exact settled queue. Across
+                                # successive releases retain individually
+                                # byte-verified immutable transfer signatures.
+                                transfer_cache = (history.release_transfer_cache(part,
+                                    [root/'allocations'/token/'SESSION_END.json' for token in sessions.values()])
+                                    if normal_release and hasattr(history,'release_transfer_cache') else None)
+                                options = {'transfer_cache':transfer_cache} if transfer_cache is not None else {}
+                                charges = history.charge_inventory(part, accepted_validation_holds=accepted_holds, **options)
+                                if transfer_cache is not None:
+                                    transfer_cache.save()
                             if identity is not None and identity == charge_snapshot_identity(part):
                                 charge_snapshots[package] = dict(identity=identity,ownership=ownership,
                                     charges=charges,accepted_holds=accepted_holds)

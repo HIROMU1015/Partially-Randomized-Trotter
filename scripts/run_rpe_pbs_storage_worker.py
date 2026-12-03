@@ -19,6 +19,7 @@ PARALLEL_SCAN_INITIAL_TIMEOUT = 360
 MAX_COMPUTE_DU_TIMEOUT = 600
 MAX_STORAGE_SWEEP_SECONDS = 1800
 MAINTENANCE_PASS_SECONDS = 600
+STARTUP_MAINTENANCE_GRACE_SECONDS = 120
 
 
 def scan_timeout(seconds, *, failed=False):
@@ -77,6 +78,17 @@ def next_storage_scan_age(record, *, max_age, sample_seconds, low_water_seconds=
                         low_water_seconds-max(60,2*measured+30)))
         return max(sample_seconds,max_age-2*sample_seconds)
     return sample_seconds
+
+
+def startup_maintenance_delay(report, *, remaining, limit, reserve_boundary):
+    """Delay only optional maintenance while a current positive sample has reserve."""
+    if remaining <= 0 or type(limit) is not int:
+        return 0
+    used = (report or {}).get('used_bytes')
+    if (type(used) is int and 0 <= used < reserve_boundary(limit, report)
+            and report.get('accepting_new_jobs') is True and report.get('reason') is None):
+        return min(5., remaining)
+    return 0  # hard holds, low reserve and unknown capacity remain actionable
 
 
 def low_water_reclaim_progress(result):
@@ -517,6 +529,7 @@ def main():
         maintenance_policy = dict(policy, sample_path=str(directory/'STORAGE_USAGE_MAINTENANCE.json'))
 
         stop_maintenance = threading.Event()
+        startup_maintenance_until = time.monotonic()+STARTUP_MAINTENANCE_GRACE_SECONDS
 
         def bind_storage_stop(event):
             for module in (storage, sampler):
@@ -559,6 +572,17 @@ def main():
                         # restart admission before a real observation exists.
                         stop_maintenance.wait(10)
                         continue
+                    if cleanup_on_completion and time.monotonic() < startup_maintenance_until:
+                        # Use the existing admission reader, not a stale raw
+                        # sample, for this scheduling decision. Never defer
+                        # reclamation required for the hard quota/free space.
+                        delay = startup_maintenance_delay(observer.report(policy),
+                            remaining=startup_maintenance_until-time.monotonic(),
+                            limit=policy['limit_bytes'],
+                            reserve_boundary=implementation.independent_reserve_boundary)
+                        if delay:
+                            stop_maintenance.wait(delay)
+                            continue
                     spools = [profile['work_dir']]
                     if cleanup_on_completion:
                         parts = sorted(p.parent for p in (directory.parents[1]/'independent-search/parts').glob('*/worker'))

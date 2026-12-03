@@ -1862,7 +1862,7 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
         h=next(h for h,v in nodes.items() if v==binding)
         if '-c' in cmd:
             token=cmd[5]
-            calls.append(('probe',h))
+            calls.append(('apply' if '--apply' in cmd else 'probe',h))
             if token==old[h][3]['token']:
                 return json.dumps(dict(start=start(h),end=end if not hold else None,staged_release_ready=True))
             return json.dumps(dict(start=start(h),end=None,applied=dict(token=token),
@@ -1917,6 +1917,9 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     assert not any(c[0]=='drain' for c in calls)
     assert result['status']=='INDEPENDENT_ACTIVE'
     assert {h for stage,h in calls if stage=='apply'}==set(hosts)
+    assert {'preflight','prepare_successor','publish','attach_and_probe'} <= result['timings_seconds'].keys()
+    assert 'drain_and_inventory' not in result['timings_seconds']
+    assert sum(1 for stage,_ in calls if stage=='apply')==len(hosts)
     assert (tmp_path/'new-inventory.json').is_file()
     calls.clear()
     assert rollout.rollout(args)['status']=='INDEPENDENT_ACTIVE'
@@ -2067,3 +2070,27 @@ def test_rollout_stage_cleans_only_its_private_input(tmp_path):
     with pytest.raises(subprocess.CalledProcessError):
         subprocess.check_output(cmd,env=env,stderr=subprocess.PIPE)
     assert other.is_dir()
+
+
+def test_combined_apply_probe_checks_reservation_before_apply(tmp_path):
+    import os,socket,sys
+    import rpe_pbs_rollout as rollout
+    root=tmp_path/'root';root.mkdir()
+    target=tmp_path/'inbox';target.mkdir()
+    runtime=tmp_path/'runtime';(runtime/'scripts').mkdir(parents=True)
+    update=tmp_path/'update.json';put(update,dict(worker_source='b'*40,worker_root=str(runtime)))
+    marker=target/'APPLIED.json'
+    entry=runtime/'scripts/rpe_pbs_file_assignment.py'
+    token='a'*32
+    entry.write_text("import pathlib,sys,json\n"
+                     "assert sys.argv[1]=='--apply'\n"
+                     "pathlib.Path(sys.argv[2],'APPLIED.json').write_text(json.dumps({'token':"+repr(token)+"}))\n")
+    args=[str(root),token,str(update),update.read_text(),'123.test',socket.gethostname(),str(target),'--apply',str(entry)]
+    nodefile=tmp_path/'nodes';nodefile.write_text(socket.gethostname()+'\n')
+    env=dict(os.environ,PBS_JOBID='different.test',PBS_NODEFILE=str(nodefile))
+    failed=subprocess.run([sys.executable,'-B','-c',rollout.PROBE,*args],env=env,capture_output=True,text=True)
+    assert failed.returncode and not marker.exists()
+    env['PBS_JOBID']='123.test'
+    data=json.loads(subprocess.check_output([sys.executable,'-B','-c',rollout.PROBE,*args],env=env,text=True))
+    assert data['applied']=={'token':token}
+    assert data['start'] is None  # attachment is not a scientific start
