@@ -301,6 +301,13 @@ def legacy_retryable(hold):
     return not hold.get('replay_exact') and retryable_reason(hold.get('reason'),historical=True)
 
 
+def recovery_candidate_ids(holds):
+    """Only already validated recoverable allocations, not bare historical IDs."""
+    from .rpe_scaled_shots import indexed_holds
+    return {(hold['method'], cid) for (cid, _), hold in indexed_holds(holds).items()
+            if hold.get('technical_recovery') and not hold.get('replay_exact')}
+
+
 def prior_job_directory(hold):
     parent = Path(hold['parent_directory'])
     method, jid = hold['method'], hold['job_id']

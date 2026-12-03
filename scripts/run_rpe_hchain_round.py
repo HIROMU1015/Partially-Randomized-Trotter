@@ -255,24 +255,54 @@ def ordered_hchain_price_cells(executor, plan, cells, stage, settings):
     return sorted(cells, key=rank)
 
 
-def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *, dynamic_ranks=None):
-    """Submit only the next missing independent validation point of each model."""
-    if not budgets.get('audit') or executor._user_stop_requested():
+def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *,
+                          dynamic_ranks=None, skip_cells=()):
+    """Reconcile missing direct anchors and the next independent validation.
+
+    The initial graph normally owns all direct compiles. On a continuation,
+    an old candidate may become necessary again without an existing leaf in
+    that graph. Only the currently selected (non-pruned, not-ready) plan can
+    request it. Do not create another owner for a graph or adaptive task.
+    """
+    if executor._user_stop_requested():
         return
-    cells = [d['holdout'] for d in plan['designs'] if d.get('adaptive_status') == 'WAITING_FOR_VALIDATION']
-    for cell in ordered_hchain_price_cells(executor, plan, cells, 'audit', settings):
-        for index in range(provider.path_count(plan, cell)):
-            key = ('audit', cell['id'], index)
-            if key in seen or (run/'prices'/f"{cell['id']}-{index}.json").is_file():
+    skip_cells = set(skip_cells)
+    required = {
+        'compile': [c for d in plan['designs'] if d.get('adaptive_status') == 'DIRECT' for c in d['anchors']],
+        'audit': [d['holdout'] for d in plan['designs'] if d.get('adaptive_status') == 'WAITING_FOR_VALIDATION'],
+    }
+    for stage, cells in required.items():
+        if not budgets.get(stage):
+            continue
+        missing = {}
+        for cell in cells:
+            cid = cell['id']
+            if cid in skip_cells or cid in missing:
                 continue
-            task = batch_definition(executor, plan, [('audit', cell, index)], settings, budgets)
-            request = task['request']
-            job = executor.submit_preparation(request, budget=task['budget'], approved=True, contract=task['contract'])
-            seen.add(key)
-            pending.add(job)
-            requests[job] = request
-            if dynamic_ranks is not None:
-                dynamic_ranks[job] = dispatch_preparation_order('price',cell,(0,1))
+            indices = []
+            for index in range(provider.path_count(plan, cell)):
+                # Both stages publish the same price leaf. Respect either
+                # existing owner, even before its result is available.
+                if any((other,cid,index) in seen for other in ('compile','audit')):
+                    continue
+                if (run/'prices'/f"{cid}-{index}.json").is_file():
+                    seen.add((stage,cid,index))
+                    continue
+                indices.append(index)
+            if indices:
+                missing[cid] = cell, indices
+        for cell in ordered_hchain_price_cells(executor, plan, [v[0] for v in missing.values()], stage, settings):
+            for index in missing[cell['id']][1]:
+                if executor._user_stop_requested():
+                    return
+                task = batch_definition(executor, plan, [(stage, cell, index)], settings, budgets)
+                request = task['request']
+                job = executor.submit_preparation(request, budget=task['budget'], approved=True, contract=task['contract'])
+                seen.add((stage,cell['id'],index))
+                pending.add(job)
+                requests[job] = request
+                if dynamic_ranks is not None:
+                    dynamic_ranks[job] = dispatch_preparation_order('price',cell,(0,1))
 
 
 def adaptive_signal_batches(plan, adaptive, worker, size):
@@ -1230,7 +1260,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     plan = progress(provider, selected, run, cache=adaptive_price_cache)
                     prior_ranks = len(dynamic_ranks)
                     adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen_audits, pending, requests,
-                                          dynamic_ranks=dynamic_ranks)
+                                          dynamic_ranks=dynamic_ranks,
+                                          skip_cells=screen.state['skip_price_cells'] if screen is not None else ())
                     if len(dynamic_ranks)!=prior_ranks:install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
                 if (future is not None and live_source is not None and refresh
                         and (not pending or time.monotonic()-last_ready_install>=1)):

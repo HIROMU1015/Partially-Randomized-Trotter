@@ -135,7 +135,7 @@ def scope_coverage(method_scope, horizons, rows):
 
     seen = set()
     for row in rows:
-        if not row['configuration_id']:
+        if not row['configuration_id'] or row.get('technical_recovery_only'):
             continue
         seen.add(coordinate(axes, row_coordinates(row)))
     values = list(axes.values())
@@ -565,6 +565,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         except (DecimalException, OverflowError, ValueError) as error:
             group['paper_comparison_pending'] = type(error).__name__
             menu = allocation_menu(M, policy)
+        if c.get('technical_recovery_only'):
+            # The adaptive planner did not select this family in the
+            # current cycle. Restore only its already-owned allocations.
+            menu = {v: a for v, a in menu.items() if (cid, v) in held_keys or (cid, v) in known}
         for vector, aliases in menu.items():
             register_allocation(group, vector, aliases)
         # A past interrupted allocation may predate the current k grid.
@@ -608,6 +612,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         c = group['candidate']
         rows = group['rows']
         group.pop('adaptive_wait', None)
+        if c.get('technical_recovery_only'):
+            return None
         prices = c.get('prices')
         if (not c.get('ready') or c.get('execution_needs') or prices is None
                 or len(prices) != 2 * (c['M'] + 1) or any(p < 0 for p in prices) or not any(prices)):
@@ -988,6 +994,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                        allocations=group['rows'], promising=len(blockers), required_rounds=c.get('required_rounds'))
             if limited_kappa:
                 row['adaptive_cost_lower_bound'] = shared_limit
+            if c.get('technical_recovery_only'):
+                row['technical_recovery_only'] = True
+                if best is not None:
+                    row['minimum_status'] = 'PROVISIONAL_EVALUATED_MINIMUM' if exploratory else 'EVALUATED_MINIMUM'
             if exploratory:
                 row.update(mse_feasible=feasible, cost_status='PROVISIONAL' if c.get('prices') else 'UNAVAILABLE',
                            price_source=c.get('price_source'))
@@ -1021,6 +1031,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         def scope_status(best, groups):
             if best is None:
                 return 'NO_CONFIRMED_GRID_POINT'
+            if best['candidate'].get('technical_recovery_only'):
+                return 'PROVISIONAL_EVALUATED_MINIMUM' if exploratory else 'EVALUATED_MINIMUM'
             limit = best['cost']
             can_improve = any(r['smallest_grid_k'] is not None and
                               (r['status'] in unresolved or exploratory and r['status'] == O.PASS and r['cost'] is None)
@@ -1148,6 +1160,8 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
             if unsupported(c['method'], original_M, base_route):
                 c.update(unsupported_horizon=True, ready=False)
             result.append(c)
+        if c.get('technical_recovery_only'):
+            continue  # Do not invent other horizon candidates for a replay.
         for M in policy['M']:
             if M == original_M or (original_id and (c['method'], original_id, M) in sources) or original.get('source_configuration_id'):
                 continue

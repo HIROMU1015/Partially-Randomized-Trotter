@@ -723,3 +723,99 @@ def test_recovery_reporting_preserves_selector_pruning_after_queue_cancellation(
     assert json.loads(event)['cancellation']==decision
     assert store.reserve('FULL_PF','current',proposal,1,True)
     assert 'cancellation' not in store.row('current')['detail']
+
+
+def test_only_exact_recovery_can_reenter_adaptive_selection_within_fixed_domain():
+    from trottertracks.rpe_q3_recovery import recovery_candidate_ids
+    from trottertracks.rpe_schedule_search import width_family_key
+    method = 'PR_DF'
+    def point(cid, ld=1, width='1/2', kappa='2', formula='2nd'):
+        return dict(configuration_id=cid, L_D=ld, delta_pf=width, kappa=kappa, formula=formula, finite_K=2)
+    saved = [point('retry'), point('other'), point('wrong-width', width='1'),
+             point('wrong-ld', ld=2), point('wrong-kappa', kappa='9'), point('wrong-formula', formula='4th'),
+             point('blocked')]
+    holds = [dict(method=method, configuration_id=p['configuration_id'], N_X=[1], N_Y=[1],
+                  job_id=p['configuration_id'], technical_recovery=True) for p in saved if p['configuration_id'] != 'other']
+    holds.append(dict(holds[-1], technical_recovery=False))
+    ctx = dict(catalog={'candidates': saved}, candidates=[dict(method=method, configuration_id=p['configuration_id']) for p in saved])
+    scope = dict(L_D_values=[1], absolute_kappa_bounds=['1','4'], requested_delta_pf_values=['1/2'],
+                 generation={'formulas':['2nd']}, adaptive_kappa_selected={width_family_key(method,1,'2nd','1/2'):['1']})
+    O.scope_absolute_kappa(ctx, {'methods': {method: scope}}, recovery_ids=recovery_candidate_ids(holds))
+    assert [(c['configuration_id'], c.get('technical_recovery_only')) for c in ctx['candidates']] == [('retry', True)]
+    reasons = {r['configuration_id']:r['reason'] for r in ctx['scope_excluded']}
+    assert reasons == {'other':'ADAPTIVE_KAPPA_NOT_SELECTED', 'wrong-width':'OUTSIDE_REQUESTED_PR_WIDTHS',
+                       'wrong-ld':'OUTSIDE_REQUESTED_L_D_VALUES', 'wrong-kappa':'OUTSIDE_INCLUSIVE_ABSOLUTE_KAPPA_BOUNDS',
+                       'wrong-formula':'OUTSIDE_REQUESTED_PR_FORMULAS','blocked':'ADAPTIVE_KAPPA_NOT_SELECTED'}
+
+
+@pytest.mark.parametrize('adaptive', [False, True])
+@pytest.mark.parametrize('vector', [(9,8),(11,11)])
+def test_recovery_only_candidate_does_not_launch_new_grid_or_horizon_work(adaptive, vector):
+    from types import SimpleNamespace
+    method = 'PR_DF'
+    policy = dict(M=[0],grid=dict(min_k=0,max_k=3,divisor=4),compare_paper=False,
+                  **({'adaptive_boundaries':True} if adaptive else {'adaptive_bounds':True}))
+    hold = dict(method=method,job_id='old',configuration_id='cid',N_X=[vector[0]],N_Y=[vector[1]],technical_recovery=True)
+    candidate = dict(method=method,name='c',configuration_id='cid',key={},M=0,prices=[1,1],
+                     ready=True,needs=[],technical_recovery_only=True)
+    calls=[]
+    def answer(row):
+        calls.append(row['vector'])
+        return dict(status=O.PASS,MSE_lower=0,MSE_upper=0,calls=1,source='ARTIFICIAL')
+    result = S.run(method,[candidate],{},SimpleNamespace(answer=answer),
+                   dict(scaled_shots=policy,progressive_scaled_q3=True),Fraction(S.EPSILON)**2,5,held=[hold])
+    assert calls == [vector]
+    assert result['by_configuration'][0]['technical_recovery_only'] is True
+    assert S.recovery_report([hold],result,[])[0]['status'] == O.PASS
+
+
+def test_recovery_catalog_restores_only_exact_saved_candidates(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from run_rpe_schedule_search import restore_recovery_catalog
+    method='PR_DF'
+    points=[dict(method=method,configuration_id=cid,L_D=1,kappa='2',delta_pf='1/2',formula='2nd')
+            for cid in ('retry','other')]
+    context=dict(candidates=[],catalog={'candidates':points},reader=None,
+                 facts={'fragment_count':2},expected={})
+    def enumerate_ready(reader, problem, facts, catalog):
+        assert [p['configuration_id'] for p in catalog['candidates']]==['retry']
+        return [dict(method=method,configuration_id='retry',ready=True,needs=[],prices=[1,1],signal_source='saved')]
+    monkeypatch.setattr(O,'enumerate_candidates',enumerate_ready)
+    def install(snapshot,routes):
+        assert [c['configuration_id'] for c in snapshot['candidates']]==['retry']
+        return {method:['verified-original']}
+    comp=SimpleNamespace(install_saved_routes=install)
+    problem=dict(methods={method:dict(L_D_values=[1],adaptive_kappa_selected={},
+                                      absolute_kappa_bounds=['1','4'],requested_delta_pf_values=['1/2'])},
+                 search={'exploratory_cost':True})
+    updated,routes=restore_recovery_catalog(tmp_path,tmp_path,comp,context,problem,{}, {(method,'retry')},{})
+    assert updated['candidates'][0]['technical_recovery_only'] is True
+    assert routes=={method:['verified-original']} and not context['candidates']
+
+
+def test_recovery_pf_registry_reuses_only_the_held_candidate(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from run_rpe_schedule_search import restore_recovery_catalog
+    from trottertracks import pf_candidate_selection as PF, pf_optimizer_connection as Connection
+    method='TRUNCATED_PF'
+    def entry(cid):
+        return dict(method=method, configuration=cid, signal_packet='fixed-signal', q3_inputs='fixed-template')
+    waves={cid:{'configurations':{cid:entry(cid)}} for cid in ('recover','ordinary','broken')}
+    write(tmp_path/'pf_auto/WAVES.json',waves)
+    context=dict(candidates=[dict(method=method,configuration_id=cid) for cid in waves],
+                 catalog={'candidates':[]},pf_evidence_registry={'configurations':{}})
+    calls=[]
+    def refresh(root, problem, context, methods, registry, artificial):
+        new = set(registry['configurations'])-set(context['pf_evidence_registry']['configurations'])
+        calls.extend(new)
+        if 'broken' in new:
+            raise ValueError('invalid saved packet')
+        return dict(context,pf_evidence_registry=registry)
+    monkeypatch.setattr(PF,'_refresh',refresh)
+    monkeypatch.setattr(Connection,'registry_routes',lambda routes, registry: dict(routes, **registry['configurations']))
+    updated, routes = restore_recovery_catalog(tmp_path,tmp_path,SimpleNamespace(),context,
+        dict(methods={method:{}},search={}),{}, {(method,'recover'),(method,'broken')},{})
+    assert set(calls)=={'recover','broken'}
+    assert set(updated['pf_evidence_registry']['configurations'])=={'recover'}
+    assert set(routes)=={'recover'}
+    assert updated['scope_excluded'][0]['reason'].startswith('RECOVERY_INPUTS_UNAVAILABLE')

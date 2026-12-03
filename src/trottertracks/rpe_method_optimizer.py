@@ -1600,8 +1600,9 @@ def jsonable(value):
     return value
 
 
-def scope_absolute_kappa(context, problem):
-    """Apply the same exact PR design domain to every candidate source."""
+def scope_absolute_kappa(context, problem, *, recovery_ids=()):
+    """Apply the fixed domain; only an already-owned exact retry may bypass adaptive selection."""
+    recovery_ids = set(recovery_ids)
     if not any(v.get('absolute_kappa_bounds') is not None or v.get('absolute_kappa_values') is not None
                or 'adaptive_kappa_selected' in v
                for v in problem['methods'].values()):
@@ -1611,6 +1612,9 @@ def scope_absolute_kappa(context, problem):
     kept, excluded = [], []
     for candidate in context['candidates']:
         setting = problem['methods'][candidate['method']]
+        candidate.pop('technical_recovery_only', None)
+        identity = (candidate['method'], candidate.get('configuration_id'))
+        recovering = identity in recovery_ids
         bounds = setting.get('absolute_kappa_bounds')
         grid = setting.get('absolute_kappa_values')
         selected = setting.get('adaptive_kappa_selected')
@@ -1621,6 +1625,15 @@ def scope_absolute_kappa(context, problem):
         generated = (candidate.get('generated_configuration') or {}).get('spec', {})
         allowed = setting.get('L_D_values')
         ld = candidate.get('L_D', candidate.get('key', {}).get('L_D', generated.get('L_D', meta.get('L_D'))))
+        if recovering and setting.get('configuration_ids') is not None and identity[1] not in setting['configuration_ids']:
+            excluded.append(dict(configuration_id=identity[1], reason='OUTSIDE_REQUESTED_CONFIGURATION_IDS'))
+            continue
+        if recovering and allowed is None and setting.get('L_D_range') is not None:
+            domain = setting['L_D_range']
+            rank = (context.get('facts') or {}).get('fragment_count')
+            if rank is None or ld is None or not domain['min'] <= ld <= rank + domain['max_offset_from_fragment_count']:
+                excluded.append(dict(configuration_id=identity[1], reason='OUTSIDE_REQUESTED_L_D_VALUES'))
+                continue
         if allowed is not None and ld not in allowed:
             excluded.append(dict(configuration_id=candidate['configuration_id'], L_D=ld,
                                  reason='OUTSIDE_REQUESTED_L_D_VALUES'))
@@ -1661,9 +1674,13 @@ def scope_absolute_kappa(context, problem):
             family = None if ld is None or formula is None or width is None else width_family_key(
                 candidate['method'], ld, formula, width, finite_K)
             if kappa not in {_frac(v) for v in selected.get(family, ())}:
-                excluded.append(dict(configuration_id=candidate['configuration_id'], kappa=str(kappa),
-                                     reason='ADAPTIVE_KAPPA_NOT_SELECTED'))
-                continue
+                # A recovery is not a new adaptive proposal. Require the
+                # complete physical family and the fixed bounds/grid below.
+                if not recovering or family is None:
+                    excluded.append(dict(configuration_id=candidate['configuration_id'], kappa=str(kappa),
+                                         reason='ADAPTIVE_KAPPA_NOT_SELECTED'))
+                    continue
+                candidate['technical_recovery_only'] = True
         if inside_bounds and inside_grid:
             candidate['kappa_value'] = str(kappa)
             kept.append(candidate)
@@ -1700,7 +1717,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
     saved_is_free: the backend answers C's saved configuration+allocation without a new call (set False for a
     backend that does not consult the saved results, e.g. a stand-alone artificial fixture).
     """
-    context = scope_absolute_kappa(context or prepare(root, problem), problem)
+    from .rpe_q3_recovery import recovery_candidate_ids
+    context = scope_absolute_kappa(context or prepare(root, problem), problem,
+                                  recovery_ids=recovery_candidate_ids(getattr(executor, 'prior_q3_holds', ())))
     search = execution_search_policy(problem['search'], executor)
     threshold = context['tau']
     max_new = search['max_new_q3_per_method'] if max_new is None else max_new
@@ -1744,11 +1763,15 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
         if stream_initial:
             # Each scaled allocation series has its own minimum. Its history
             # must be complete before it can propose work.
-            initial_ready = [c for c in cands if c['ready'] and c.get('configuration_id')]
-            recoveries = {h['configuration_id'] for h in prior_q3_holds if h.get('technical_recovery')}
-            if recoveries:
-                initial_ready.sort(key=lambda c: c['configuration_id'] not in recoveries)
-            cands = [c for c in cands if not (c['ready'] and c.get('configuration_id'))]
+            # The selector can end its work slice before asynchronous
+            # history cohorts are installed. Admit exact recovery candidates
+            # synchronously, with the ordinary prior-record validation below,
+            # instead of leaving them perpetually SCOPE_WAIT across cycles.
+            recoveries = {cid for _, cid in recovery_candidate_ids(prior_q3_holds)}
+            initial_ready = [c for c in cands if c['ready'] and c.get('configuration_id')
+                             and c['configuration_id'] not in recoveries]
+            streamed = {id(c) for c in initial_ready}
+            cands = [c for c in cands if id(c) not in streamed]
         start = initial if isinstance(initial, str) else initial.get(name, [])
         knowledge = ingest(initial_knowledge(context['saved'], cands, start), cands, extra_results)
         table = context['saved'].table if saved_is_free else {}

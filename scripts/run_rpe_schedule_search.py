@@ -1126,7 +1126,8 @@ def restore_recovery_configurations(completion, context, problem, routes, target
         try:
             proposed, records = completion.install_snapshot(snapshot, dict(problem, execution_routes=routes), {key})
             candidates = [c for c in snapshot['candidates'] if (c['method'],c.get('configuration_id')) == (record['method'],cid)]
-            scoped = O.scope_absolute_kappa(dict(snapshot,candidates=candidates,scope_excluded=[]), problem)
+            scoped = O.scope_absolute_kappa(dict(snapshot,candidates=candidates,scope_excluded=[]), problem,
+                                            recovery_ids=targets)
             if scoped.get('scope_excluded'):
                 context.setdefault('scope_excluded', []).extend(scoped['scope_excluded'])
                 continue
@@ -1140,6 +1141,82 @@ def restore_recovery_configurations(completion, context, problem, routes, target
         context, routes = snapshot, proposed
         restored.add(key)
     return context, routes, restored
+
+
+def restore_recovery_catalog(root, run, completion, context, problem, routes, targets, pf_settings):
+    """Reconnect already prepared exact candidates before any new work is selected.
+
+    No previously failed preparation is promoted: the normal PF registry
+    hydration and saved PR route validation still own input acceptance.
+    """
+    from trottertracks.rpe_preparation_round import snapshot_context
+    from trottertracks import pf_candidate_selection as PF
+    from trottertracks import pf_optimizer_connection as Connection
+    # A separate producer normally restores the PF WAVES registry. Recover
+    # just the exact interrupted configurations now so a selector work slice
+    # does not end before that producer publishes them.
+    pf_ids = {cid for method, cid in targets if method in ('FULL_PF', 'TRUNCATED_PF')}
+    index = Path(run)/'pf_auto/WAVES.json'
+    if pf_ids and (index.is_file() or pf_settings.get('prior_waves_from')):
+        try:
+            waves = O.load_json(index) if index.is_file() else Connection.read_source(
+                root, context['reader'], pf_settings['prior_waves_from'])
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+            waves = {}
+            context.setdefault('scope_excluded', []).extend(dict(configuration_id=cid,
+                reason='RECOVERY_INPUTS_UNAVAILABLE: '+str(error)) for cid in pf_ids)
+        for cid in sorted(pf_ids):
+            entry = (waves.get(cid, {}).get('configurations') or {}).get(cid)
+            if (not entry or (entry.get('method'), cid) not in targets
+                    or not entry.get('signal_packet') or not entry.get('q3_inputs')):
+                continue
+            try:
+                registry = deepcopy(context['pf_evidence_registry'])
+                registry['configurations'][cid] = entry
+                result = PF._refresh(root, problem, context, list(problem['methods']), registry,
+                                     registry.get('artificial', False))
+                proposed = Connection.registry_routes(routes, dict(registry, configurations={cid:entry}))
+            except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+                context.setdefault('scope_excluded', []).append(dict(configuration_id=cid,
+                    reason='RECOVERY_INPUTS_UNAVAILABLE: '+str(error)))
+                continue
+            context, routes = result, proposed
+    # The older fixed saved catalog may own exact PR inputs without a record
+    # in the new producer database. Enumerate only those catalog records
+    # under the current finite scope, never synthesize a configuration.
+    present = {(c['method'],c.get('configuration_id')) for c in context['candidates']}
+    wanted = targets - present
+    points = [p for p in context['catalog']['candidates']
+              if (p['method'],p['configuration_id']) in wanted and p['method'].startswith('PR_')]
+    if points:
+        scoped_methods = {}
+        for method in {p['method'] for p in points}:
+            setting = dict(problem['methods'][method])
+            ids = {p['configuration_id'] for p in points if p['method'] == method}
+            if setting.get('configuration_ids') is not None:
+                ids &= set(setting['configuration_ids'])
+            setting['configuration_ids'] = sorted(ids)
+            scoped_methods[method] = setting
+        scoped_problem = dict(problem, methods=scoped_methods)
+        snapshot = snapshot_context(context)
+        try:
+            declared = O.enumerate_candidates(context['reader'], scoped_problem, context['facts'],
+                                               dict(context['catalog'], candidates=points))
+            scoped = O.scope_absolute_kappa(dict(snapshot, candidates=declared, scope_excluded=[]),
+                                            scoped_problem, recovery_ids=targets)
+            candidates = scoped['candidates']
+            for c in candidates:
+                if (problem['search'].get('exploratory_cost') is True and c.get('signal_source')
+                        and not O.science_needs(c['needs'])):
+                    c['ready'] = True
+            snapshot['candidates'].extend(candidates)
+            snapshot.setdefault('scope_excluded', []).extend(scoped['scope_excluded'])
+            proposed = completion.install_saved_routes(snapshot, deepcopy(routes))
+            context, routes = snapshot, proposed
+        except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+            context.setdefault('scope_excluded', []).extend(dict(configuration_id=p['configuration_id'],
+                reason='RECOVERY_INPUTS_UNAVAILABLE: '+str(error)) for p in points)
+    return context, routes
 
 
 class LivePriceWork:
@@ -2370,7 +2447,9 @@ class WidthDriver:
                     routes = completion.install(scratch, scoped, records)
                 if pf is None:
                     registered = {r.get('installed_configuration_id', r.get('configuration_id')) for r in records}
-                O.scope_absolute_kappa(scratch, problem)
+                from trottertracks.rpe_q3_recovery import recovery_candidate_ids
+                O.scope_absolute_kappa(scratch, problem,
+                    recovery_ids=recovery_candidate_ids(getattr(executor,'prior_q3_holds', ())))
                 O.apply_published(scratch['candidates'], routes, exploratory=exploratory)
                 # The installer resolves aliases. Keep existing routes and
                 # bindings, including those of jobs already running.
@@ -2656,8 +2735,12 @@ class WidthDriver:
                 for method, cids in recovery_prices.items():
                     targets[method] = sorted(set(targets.get(method, ())) | cids)
                 return targets
-            targets = {(h['method'], h['configuration_id']) for h in holds if h.get('technical_recovery')}
+            from trottertracks.rpe_q3_recovery import recovery_candidate_ids
+            targets = recovery_candidate_ids(holds)
             if targets and search.get('rule') == 'RPE_SCALED_SHOTS_V1':
+                context, routes = restore_recovery_catalog(ROOT, self.run, comp, context, problem,
+                                                            routes, targets, pf_settings)
+                executor.routes, executor.expected = routes, context['expected']
                 # A completed PR preparation can outlive the planner point that
                 # first installed it. Reuse its verified packet through the normal
                 # installation path; selection below still enforces the fixed scope.
@@ -2668,7 +2751,8 @@ class WidthDriver:
                     executor.routes, executor.expected = routes, context['expected']
                     O.apply_published(context['candidates'], routes, exploratory=exploratory)
                 candidates = [c for c in context['candidates'] if (c['method'], c.get('configuration_id')) in targets]
-                scoped = O.scope_absolute_kappa(dict(context, candidates=candidates, scope_excluded=[]), problem)
+                scoped = O.scope_absolute_kappa(dict(context, candidates=candidates, scope_excluded=[]), problem,
+                                                recovery_ids=targets)
                 targets = {(c['method'], c['configuration_id']) for c in scoped['candidates']}
                 active_spec['q3_recovery_preparation'] = sorted(cid for _, cid in targets)
                 if exploratory:
