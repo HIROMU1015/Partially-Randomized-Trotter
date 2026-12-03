@@ -101,7 +101,7 @@ def _fingerprint(assignment, profile, runtime, views=None, actual=None, runtime_
     return result
 
 
-def current_host_fingerprint(assignment, profile, *, readiness=None, runtime_cache=None):
+def current_host_fingerprint(assignment, profile, *, readiness=None, runtime_cache=None, readiness_cache=None):
     """Read actual source, input, route and interpreter metadata for a poll.
 
     Reuse the existing readiness fingerprint, including its known nested route
@@ -113,8 +113,9 @@ def current_host_fingerprint(assignment, profile, *, readiness=None, runtime_cac
     assignment, profile = _read(assignment), _read(profile)
     profile = select_host_profile(profile, assignment)
     if readiness is None:
-        adapter_source = validate_adapter_profile(profile)
-        precheck = check_runtime_profile(profile) if profile.get('runtime_checks') else None
+        cache = {'readiness_cache': readiness_cache} if readiness_cache is not None else {}
+        adapter_source = validate_adapter_profile(profile, **cache)
+        precheck = check_runtime_profile(profile, **cache) if profile.get('runtime_checks') else None
     else:
         adapter_source = (readiness.get('adapter_source') or {}).get('manifest')
         precheck = readiness.get('runtime_precheck') if profile.get('runtime_checks') else None

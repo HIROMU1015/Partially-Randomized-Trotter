@@ -248,6 +248,33 @@ class WorkerTests(unittest.TestCase):
         worker.eligibility_challenges[0]=dict(worker.eligibility_challenges[0],changed=True)
         assert not worker._poll_readiness({'slots':2},True)['host_fingerprints']
 
+    def test_independent_native_readiness_shares_one_runtime_probe_per_poll(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        worker = object.__new__(W.Worker)
+        worker.profile = {'parallel_hchain_readiness': True}
+        worker._native_proofs, worker._native_probes = {}, {}
+        worker.eligibility_challenges = [dict(job_id=job, request={'route': {'kind': 'artificial'}})
+                                         for job in ('first', 'second')]
+        submitted = {}
+
+        def submit(fn, item, report, cache):
+            future = Future()
+            submitted[item['job_id']] = (cache, future)
+            return future
+
+        worker._native_readiness = SimpleNamespace(submit=submit)
+        worker._poll_readiness({'slots': 2}, True)
+        first_cache, first = submitted['first']
+        assert first_cache is submitted['second'][0]
+        first.set_result(({'host_fingerprints': {'first': {'verified': True}}}, time.monotonic()))
+        assert not worker._poll_readiness({'slots': 0}, False)['host_fingerprints']
+        worker.eligibility_challenges.append(dict(job_id='next', request={'route': {'kind': 'artificial'}}))
+        assert worker._poll_readiness({'slots': 2}, True)['host_fingerprints'] == {'first': {'verified': True}}
+        assert submitted['next'][0] is not first_cache
+        assert not submitted['second'][1].done()
+
     def test_native_resource_offer_does_not_reread_transferred_history(self):
         with tempfile.TemporaryDirectory() as directory:
             profile,assignment=fixture(directory)
