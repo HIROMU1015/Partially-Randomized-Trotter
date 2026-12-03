@@ -390,6 +390,54 @@ def test_resume_reuses_current_durable_live_eligibility_but_not_changed_policy()
     ex._eligibility_for.assert_called_once()
 
 
+def test_resume_cache_relocation_keeps_reservation_and_refreshes_without_slots(tmp_path):
+    from threading import Condition
+    from types import SimpleNamespace
+    from unittest.mock import patch, Mock
+    from trottertracks import rpe_host_profiles
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    from trottertracks.rpe_q3_store import JobStore, digest
+    ex=object.__new__(DistributedExecutor);ex.source_manifest={'commit':'fixed'}
+    ex.store=JobStore(tmp_path/'QUEUE.sqlite3');ex.run_dir=tmp_path
+    ex.resume_q3_rechecks={};ex.eligibility_holds={}
+    request={'request_id':'q','method':'PR_DF','route':{'kind':'hchain_scoped_q3'}}
+    old_profile={'host_id':'local','prefix_cache_directory':'/old'}
+    new_profile={'host_id':'local','prefix_cache_directory':'/new'}
+    old_facts={'old':True};new_facts={'new':True}
+    prior={'request_sha256':digest(request),'source_manifest_sha256':digest(ex.source_manifest),
+        'input_hashes':[],'eligible_host_ids':['local'],'host_fingerprints':{'local':digest(old_facts)},
+        'execution_profiles':{'local':old_profile},'decision_sha256':'prior'}
+    assert ex.store.reserve('PR_DF','q',request,1,True,eligibility=prior)
+    policy={'schema':'RPE_Q3_HOST_ELIGIBILITY_V1','jobs':{}}
+    ex.distributed={'host_eligibility':policy,'local_worker':new_profile,'live_q3_readiness':True,
+                    'independent_local_search':True,'execution_hosts':['local']}
+    def not_yet_checked(request,job,result,**kwargs):
+        assert kwargs['previous'] is None and kwargs['blocking'] is False
+        return result
+    with patch.object(rpe_host_profiles,'select_host_profile',return_value=new_profile), \
+         patch.object(ex,'_live_eligibility',side_effect=not_yet_checked):
+        row=ex._restore_queued_row(ex.store.row('q'),policy)
+    assert row['state']=='QUEUED' and row['attempt_id'] is None
+    assert ex.store.counts('PR_DF')==1 and list(ex.resume_q3_rechecks)==['q']
+    assert not ex.store.claim('local',1,host_fingerprints={'q':old_facts})
+    task=SimpleNamespace(status='QUEUED',supply_hosts=frozenset())
+    ex.state=SimpleNamespace(cv=Condition(),closed=False,tasks={tmp_path/'jobs/PR_DF/q':task})
+    ex._user_stop_requested=Mock(return_value=False)
+    ex._host_readiness_limit=Mock(return_value=1)
+    ex._live_readiness_has_room=Mock(return_value=True)
+    ex._fits_host_walltime=Mock(return_value=True)
+    ready=dict(prior,execution_profiles={'local':new_profile},host_fingerprints={'local':digest(new_facts)})
+    ex._live_eligibility=Mock(side_effect=[row['eligibility'],ready])
+    # Refresh does not depend on free scientific slots or stale host proof.
+    ex._refresh_resume_q3_rechecks('local')
+    assert ex.store.row('q')['state']=='QUEUED' and 'q' in ex.resume_q3_rechecks
+    ex._refresh_resume_q3_rechecks('local')
+    assert ex._live_eligibility.call_args.kwargs==dict(blocking=False,previous=None,host='local',prefetch=True)
+    assert not ex.resume_q3_rechecks and task.supply_hosts==frozenset({'local'})
+    assert not ex.store.claim('local',1,host_fingerprints={'q':old_facts})
+    assert ex.store.claim('local',1,host_fingerprints={'q':new_facts})[0]['job_id']=='q'
+
+
 def test_fixed_git_locator_reuse_does_not_share_mutable_values(monkeypatch):
     from trottertracks import pr_candidate_completion as P
     from unittest.mock import Mock

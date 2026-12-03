@@ -10,6 +10,48 @@ sys.path.insert(0, str(ROOT / 'src'))
 from trottertracks.rpe_q3_store import JobStore, digest
 
 
+def test_restore_missing_host_evidence_preserves_exact_unowned_reservations(tmp_path):
+    from trottertracks.rpe_q3_coordinator import prefix_key
+    s=JobStore(tmp_path/'QUEUE.sqlite3'); source=digest({'commit':'fixture'}); evaluation={'fixed':True}
+    facts={'host':'old'}
+    def add(job,method='PR_DF',*,source_sha=source):
+        req=dict(request_id=job,method=method,configuration_id='fixture',expected={},route={'kind':'hchain_scoped_q3'})
+        proof=dict(request_sha256=digest(req),source_manifest_sha256=source_sha,
+                   eligible_host_ids=['local'],host_fingerprints={'local':digest(facts)})
+        assert s.reserve(method,job,req,'UNLIMITED',True,
+                         contract=dict(evaluation=evaluation,prefix_key=prefix_key(req)),eligibility=proof)
+        return dict(proof,eligible_host_ids=[],host_fingerprints={},reasons=['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'])
+    pending=add('pending')
+    assert not s.set_eligibility('pending',pending,retain_queued=True)
+    assert s.row('pending')['state']=='QUEUED' and s.counts('PR_DF')==1
+    assert not s.claim('local',1,host_fingerprints={'pending':facts})
+    legacy=add('legacy'); original=s.row('legacy')
+    assert not s.set_eligibility('legacy',legacy)
+    add('cost');assert s.cancel('PR_DF','cost',cancellation={'reason':'METHOD_INCUMBENT_COST_LIMIT'})
+    for job,method,sha in [('held','FULL_PF',source),('different','PR_DF','wrong-source'),('owned','PR_DF',source)]:
+        check=add(job,method,source_sha=sha);assert not s.set_eligibility(job,check)
+    (tmp_path/'worker'/'owned').mkdir(parents=True)
+    historical=add('historical')
+    with s._connection(write=True) as db:s._event(db,'historical','ASSIGN')
+    assert not s.set_eligibility('historical',historical)
+    # The already queued reservation consumes one of two finite budget slots.
+    assert s.restore_resume_eligibility_holds(tmp_path,{'PR_DF':1,'FULL_PF':'UNLIMITED'},True,evaluation,source,
+                                               held_methods={'FULL_PF'})==[]
+    assert s.restore_resume_eligibility_holds(tmp_path,{'PR_DF':2,'FULL_PF':'UNLIMITED'},True,evaluation,source,
+                                               held_methods={'FULL_PF'})==['legacy']
+    restored=s.row('legacy')
+    assert restored['request']==original['request'] and restored['contract']==original['contract']
+    assert restored['enqueued_epoch']==original['enqueued_epoch'] and restored['attempt_id'] is None
+    assert s.counts('PR_DF')==2 and not s.claim('local',2,host_fingerprints={'legacy':facts,'pending':facts})
+    assert all(s.row(j)['state']=='CANCELLED' for j in ('cost','held','different','owned','historical'))
+    assert not s.restore_resume_eligibility_holds(tmp_path,{'PR_DF':2},True,evaluation,source)
+    current={'host':'new'}
+    proof=dict(legacy,eligible_host_ids=['local'],host_fingerprints={'local':digest(current)},reasons=[])
+    assert s.set_eligibility('legacy',proof)
+    assert not s.claim('local',1,host_fingerprints={'legacy':facts})
+    assert s.claim('local',1,host_fingerprints={'legacy':current})[0]['job_id']=='legacy'
+
+
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

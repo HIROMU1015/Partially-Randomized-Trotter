@@ -73,6 +73,13 @@ class EligibilityQueue(unittest.TestCase):
         return ex.rpc('/v1/poll', dict(host_id=host, slots=slots, source_sha=ex.optimizer_source,
                       cached_prefixes=[], host_fingerprints=facts or {}))
 
+    def test_resume_q3_recheck_is_serviced_before_zero_slot_return(self):
+        ex=self.executor(independent_local_search=True,execution_hosts=['local'])
+        with patch.object(ex,'_refresh_resume_q3_rechecks') as refresh:
+            reply=self.poll(ex,'local',slots=0)
+            refresh.assert_called_once_with('local')
+            self.assertEqual(reply['assignments'],[])
+
     def test_independent_probe_window_prioritizes_startable_preferred_grid(self):
         from trottertracks import rpe_scaled_shots as S
         ex = self.executor(controller_queue_first=True)

@@ -26,6 +26,19 @@ def digest(value):
     return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
+RESUME_READINESS_REASONS = frozenset(('NO_REQUEST_SPECIFIC_HOST_EVIDENCE',
+    'HOST_ELIGIBILITY_CHANGED_REQUEST_SHA256','Q3_NO_ACCEPTING_PROBE_HOST'))
+
+
+def resume_readiness_pending(decision):
+    """A missing current proof is not a scientific or permanently failed candidate."""
+    return (isinstance(decision,dict) and decision.get('eligible_host_ids') == []
+            and isinstance(decision.get('reasons'),list) and len(decision['reasons']) == 1
+            and isinstance(decision['reasons'][0],str)
+            and decision['reasons'][0] in RESUME_READINESS_REASONS
+            and not decision.get('controller_scope'))
+
+
 _TRANSITIONS = {
     'ASSIGNED': {'STARTING', 'RUNNING', 'UNKNOWN', 'COMPLETED_PENDING_TRANSFER'},
     'STARTING': {'RUNNING', 'UNKNOWN', 'COMPLETED_PENDING_TRANSFER'},
@@ -478,6 +491,68 @@ class JobStore:
                 restored.append(job)
         return restored
 
+    def restore_resume_eligibility_holds(self, part, budgets, approved, evaluation, source_sha, *, held_methods=()):
+        """Recover legacy cancelled *unowned* Q3 reservations lacking a current proof.
+
+        The existing budget is reserved again before any proof or claim.
+        Cost/scientific cancellations, assigned attempts and changed requests
+        are excluded. The original decision remains ineligible until rechecked.
+        """
+        from .rpe_q3_coordinator import prefix_key
+        part=Path(part)
+        if not approved or (part/'STOP_REQUESTED.json').exists():return []
+        restored=[]
+        with self._connection(write=True) as db:
+            candidates=[self._decoded(row) for row in db.execute(f"""
+                SELECT * FROM {self._read_jobs} WHERE state='CANCELLED'
+                AND method NOT LIKE 'PREPARATION:%'
+                AND host_id IS NULL AND attempt_id IS NULL AND assigned_epoch IS NULL
+                AND started_epoch IS NULL AND completed_epoch IS NULL
+                AND adopted_epoch IS NULL AND completion_sha256 IS NULL
+                AND json_extract(detail,'$.cancellation') IS NULL
+                AND json_extract(request,'$.route.kind')='hchain_scoped_q3'
+                AND json_array_length(eligibility,'$.reasons')=1
+                ORDER BY enqueued_epoch,job_id""")]
+            candidates=[row for row in candidates if resume_readiness_pending(row['eligibility'])]
+            if not candidates:return []
+            # One event scan, not a full event-table search for every job.
+            latest={job:(event,assigned,reserved) for job,event,assigned,reserved in db.execute("""
+                SELECT e.job_id,e.event,t.assigned,t.reserved FROM events e JOIN
+                (SELECT job_id,max(sequence) AS seq,max(event='ASSIGN') AS assigned,
+                 max(event='RESERVE') AS reserved FROM events WHERE job_id IN
+                 (SELECT value FROM json_each(?)) GROUP BY job_id) t ON e.sequence=t.seq""",
+                (canonical([row['job_id'] for row in candidates]),))}
+            used={}
+            for row in candidates:
+                if (part/'STOP_REQUESTED.json').exists():break
+                job,method,request=row['job_id'],row['method'],row['request']
+                try:
+                    if (latest.get(job)!=('HOST_ELIGIBILITY_HOLD',0,1) or method in held_methods or method not in budgets
+                            or any(Path(v).name!=v or v in ('','.','..') for v in (job,method))
+                            or request.get('request_id')!=job or request.get('method')!=method
+                            or digest(request)!=row['request_sha256']
+                            or row['eligibility'].get('request_sha256')!=row['request_sha256']
+                            or row['eligibility'].get('source_manifest_sha256')!=source_sha
+                            or canonical(row['contract'])!=canonical(dict(evaluation=evaluation,prefix_key=prefix_key(request)))):
+                        continue
+                    result=part/'jobs'/method/job
+                    if (any((result/name).exists() for name in ('LAUNCH.json','STARTING.json','OUTCOME.json','PROCESS_RETURN.json'))
+                            or (part/'worker'/job).exists()
+                            or ((result/'REQUEST.json').is_file() and canonical(json.loads((result/'REQUEST.json').read_bytes()))!=canonical(request))):
+                        continue
+                except (OSError,ValueError,KeyError,TypeError):
+                    continue  # a damaged original remains held; do not reopen it
+                budget=budgets[method]
+                if budget not in (None,'UNLIMITED'):
+                    if type(budget) is not int or budget<0:continue
+                    if method not in used:used[method]=self._counts(db,method)
+                    if used[method]>=budget:continue
+                    used[method]+=1
+                db.execute("UPDATE jobs SET state='QUEUED',updated_epoch=? WHERE job_id=?",(time.time(),job))
+                self._event(db,job,'HOST_ELIGIBILITY_RESERVATION_RESTORED',dict(reason=row['eligibility']['reasons'][0]))
+                restored.append(job)
+        return restored
+
     def resume_rows(self):
         """Restore outstanding requests without parsing historical accepted JSON.
 
@@ -695,7 +770,7 @@ class JobStore:
             result = []
             for row in db.execute('SELECT * FROM events ORDER BY sequence'):
                 detail = json.loads(row['detail'])
-                if row['event'] in ('HOST_ELIGIBILITY_UPDATED', 'HOST_ELIGIBILITY_HOLD') and 'eligibility_sha256' in detail:
+                if row['event'] in ('HOST_ELIGIBILITY_UPDATED', 'HOST_ELIGIBILITY_HOLD', 'HOST_ELIGIBILITY_RECHECK_PENDING') and 'eligibility_sha256' in detail:
                     key = detail.pop('eligibility_sha256')
                     payload = db.execute('SELECT compressed FROM eligibility_event_payloads WHERE sha256=?', (key,)).fetchone()
                     if payload is None:
@@ -840,8 +915,10 @@ class JobStore:
         self._event(db, job_id, 'RESERVE')
         return True
 
-    def set_eligibility(self, job_id, eligibility):
-        """Refresh only an unassigned decision; never reassign a prior attempt."""
+    def set_eligibility(self, job_id, eligibility, *, retain_queued=False):
+        """Refresh an unassigned decision, optionally waiting for a fresh proof."""
+        if retain_queued and not resume_readiness_pending(eligibility):
+            raise ValueError('Only missing current host evidence can retain a resume reservation')
         persistent,transient=self._eligibility_parts(eligibility)
         encoded=canonical(eligibility) if self.split_eligibility else persistent
         columns='state,request,eligibility'
@@ -863,7 +940,7 @@ class JobStore:
                 raw=db.execute(query,(job_id,)).fetchone()
                 if raw is None or raw['state']!='QUEUED':return False
                 available=self.eligible(json.loads(raw['request']),eligibility)
-                state='QUEUED' if available else 'CANCELLED'
+                state='QUEUED' if available or retain_queued else 'CANCELLED'
                 if not same(raw) or raw['state']!=state:
                     if raw['eligibility']!=persistent or raw['state']!=state:
                         db.execute('UPDATE jobs SET eligibility=?,state=?,updated_epoch=? WHERE job_id=?',(persistent,state,time.time(),job_id))
@@ -874,7 +951,8 @@ class JobStore:
                     # payload; do not compress the same bytes again.
                     if not db.execute('SELECT 1 FROM eligibility_event_payloads WHERE sha256=?',(key,)).fetchone():
                         db.execute('INSERT INTO eligibility_event_payloads VALUES (?,?)',(key,zlib.compress(data,level=1)))
-                    self._event(db,job_id,'HOST_ELIGIBILITY_UPDATED' if available else 'HOST_ELIGIBILITY_HOLD',dict(eligibility_sha256=key))
+                    self._event(db,job_id,'HOST_ELIGIBILITY_UPDATED' if available else
+                        'HOST_ELIGIBILITY_RECHECK_PENDING' if retain_queued else 'HOST_ELIGIBILITY_HOLD',dict(eligibility_sha256=key))
                 return available
 
     def cancel(self, method, job_id, *, cancellation=None):

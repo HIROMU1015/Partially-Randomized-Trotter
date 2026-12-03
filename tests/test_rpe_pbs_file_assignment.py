@@ -1661,13 +1661,19 @@ def test_clean_release_update_reuses_fixed_run_and_named_reservations(tmp_path, 
 
 
 def test_peer_cost_hints_use_only_adopted_passes_and_other_packages(tmp_path):
+    from fractions import Fraction
+    from trottertracks.rpe_method_optimizer import enc, PASS, FAIL
     with sqlite3.connect(':memory:') as db:
         db.execute('CREATE TABLE jobs(job_id,method,state,request,detail,adopted_epoch,attempt_id,completion_sha256)')
         for job,cost,status,adopted,state in (
-                ('cheap','3/2','PASS',1,'ACCEPTED'),
+                ('cheap',enc(Fraction(3,2)),PASS,1,'ACCEPTED'),
+                ('a_near',enc(Fraction(3*10**100+1,2*10**100)),PASS,1,'ACCEPTED'),
                 ('expensive','7/3','PASS',1,'ACCEPTED'),
                 ('unadopted','1/3','PASS',None,'ACCEPTED'),
-                ('mse_failure','1/4','FAIL',1,'ACCEPTED'),
+                ('mse_failure',enc(Fraction(1,4)),FAIL,1,'ACCEPTED'),
+                ('bad_float',{'numerator':0.1,'denominator':4},'PASS',1,'ACCEPTED'),
+                ('bad_denominator',{'numerator':0,'denominator':0},'PASS',1,'ACCEPTED'),
+                ('bad_bool',{'numerator':False,'denominator':1},'PASS',1,'ACCEPTED'),
                 ('still_running','1/5','PASS',1,'RUNNING')):
             db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?)',
                        (job,'PR_DF',state,json.dumps({'cost':cost}),json.dumps({'outcome_status':status}),

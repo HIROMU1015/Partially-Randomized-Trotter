@@ -1473,6 +1473,7 @@ class DistributedExecutor(ConcurrentExecutor):
         if type(self.ready_queue_waves) is not int or self.ready_queue_waves < 1:
             raise ValueError('ready_queue_waves must be a positive integer')
         self.eligibility_holds = {}
+        self.resume_q3_rechecks = {}
         # Serialize retransmissions of the same attempt without blocking other hosts.
         self.transfer_locks = tuple(threading.Lock() for _ in range(32))
         self.launch_marker_lock = threading.Lock()
@@ -1700,6 +1701,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 except (OSError,ValueError):resume_policy=None
             if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
                 self._restore_user_stop_q3(resume_policy)
+                if self.distributed.get('live_q3_readiness') is True:
+                    restored=self.store.restore_resume_eligibility_holds(run,self.state.budgets,
+                        self.state.approved,self.contract,Q.digest(self.source_manifest),
+                        held_methods=self.pbs_held_methods | (set(self.state.budgets)-self.routes.keys()))
+                    if restored:self.log(event='HOST_ELIGIBILITY_RESERVATIONS_RESTORED',count=len(restored))
             active_rows,accepted_rows=self.store.resume_rows()
             with self.state.cv:
                 for row in active_rows:
@@ -1721,13 +1727,8 @@ class DistributedExecutor(ConcurrentExecutor):
                         self.preparation_pending.pop(row['job_id'],None)
                         continue
                     if row['state'] == 'QUEUED':
-                        decision=self._restore_queued_eligibility(row,resume_policy)
-                        if decision!=row['eligibility'] or not self.store.eligible(
-                                row['request'],decision,request_sha256=row['request_sha256']):
-                            if not self.store.set_eligibility(row['job_id'], decision):
-                                self.eligibility_holds[row['job_id']] = decision
-                                continue
-                            row=self.store.row(row['job_id'])
+                        row=self._restore_queued_row(row,resume_policy)
+                        if row is None:continue
                     if row['state'] not in ('CANCELLED', 'ACCEPTED'):
                         self._restore_task(row)
             # Completed results are immutable and need no scheduler lock. Only
@@ -3650,6 +3651,67 @@ class DistributedExecutor(ConcurrentExecutor):
                     return saved
         return self._eligibility_for(request,job,blocking=False,previous=saved,queued=True)
 
+    def _restore_queued_row(self,row,policy):
+        from .rpe_q3_store import resume_readiness_pending
+        decision=self._restore_queued_eligibility(row,policy)
+        recheck=(self._independent_local_host('local') and row.get('attempt_id') is None
+                 and not row['detail'].get('prelaunch_recovery')
+                 and row['request']['route']['kind']=='hchain_scoped_q3'
+                 and self.distributed.get('live_q3_readiness') is True and resume_readiness_pending(decision))
+        if decision!=row['eligibility'] or not self.store.eligible(
+                row['request'],decision,request_sha256=row['request_sha256']):
+            if not self.store.set_eligibility(row['job_id'],decision,retain_queued=recheck) and not recheck:
+                self.eligibility_holds[row['job_id']]=decision
+                return None
+            row=self.store.row(row['job_id'])
+        if recheck and row is not None and row['state']=='QUEUED':
+            # Empty evidence cannot authorize a claim. The ordinary worker
+            # offer schedules a bounded new proof even with zero free slots.
+            self.resume_q3_rechecks[row['job_id']]=None
+        return row
+
+    def _refresh_resume_q3_rechecks(self, host):
+        """Revalidate retained reservations independently of free worker slots."""
+        pending=getattr(self,'resume_q3_rechecks',None)
+        if not pending or not self._independent_local_host(host) or not self._live_readiness_has_room(host):return
+        from itertools import islice
+        with self.state.cv:
+            jobs=list(islice(pending,self._host_readiness_limit(host)))
+            for job in jobs:pending[job]=pending.pop(job)
+        rows=self.store.rows_for(jobs)
+        for job in jobs:
+            row=rows.get(job)
+            if (row is None or row['state']!='QUEUED' or row['method'] in self.pbs_held_methods
+                    or (row['eligibility'] or {}).get('eligible_host_ids')):
+                with self.state.cv:pending.pop(job,None)
+                continue
+            if not self._live_readiness_has_room(host):break
+            if not self._fits_host_walltime(host,row['request']):continue
+            saved=row['eligibility']
+            # No prior PASS may survive a profile mismatch. The proof pool
+            # applies its normal per-host limit, retry interval and STOP.
+            decision=self._live_eligibility(row['request'],job,saved,blocking=False,
+                                            previous=None,host=host,prefetch=True)
+            with self.state.cv:
+                if decision['eligible_host_ids']:
+                    self._publish_queued_readiness(job,row['request'],decision)
+                elif decision.get('controller_scope') or (decision.get('host_decisions') and all(
+                        cell.get('reasons') in (['COUNT_ONLY_SCOPE_EXCEEDED'],
+                            ['OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN'])
+                        for cell in decision['host_decisions'].values())):
+                    # An actual fixed-scope rejection, unlike missing host
+                    # evidence, follows the existing technical-HOLD policy.
+                    task=self.state.tasks.get(self.run_dir/'jobs'/row['method']/job)
+                    current=self.store.row(job)
+                    if (task is not None and task.status=='QUEUED' and current is not None
+                            and current['state']=='QUEUED' and current['eligibility']==saved
+                            and not self._user_stop_requested()):
+                        self.store.set_eligibility(job,decision)
+                        self.eligibility_holds[job]=decision
+                        task.error='HOST_ELIGIBILITY_HOLD'
+                        ConcurrentExecutor._cancel(self,task)
+                        pending.pop(job,None)
+
     def _relocated_host_profile(self, host, eligibility):
         paths=(self.distributed.get('host_transport_paths') or {}).get(host)
         profile=((eligibility or {}).get('execution_profiles') or {}).get(host)
@@ -3767,6 +3829,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 and row['eligibility'] != decision
                 and self.store.set_eligibility(job_id, decision)):
             set_task_supply_hosts(self.state,task,hosts)
+            getattr(self,'resume_q3_rechecks',{}).pop(job_id,None)
+            getattr(self,'eligibility_holds',{}).pop(job_id,None)
 
     def _plan_pbs_q3_checks(self, job_id, request, decision):
         """Let the allocated worker check shortlisted requests before reservation."""
@@ -5866,6 +5930,8 @@ class DistributedExecutor(ConcurrentExecutor):
                      and (self._offer_fresh(host) or self._inflight_direct_offer(host, poll_started))
                      and ((value.get('resource_report') or {}).get('storage') or {}).get('accepting_new_jobs', True))
         probe_slots = max(new_slots, buffer_slots)
+        if may_probe and not getattr(self,'hchain_priority_pending',False):
+            self._refresh_resume_q3_rechecks(host)
         if may_probe and self._independent_local_host(host):
             pending_challenges = self._pending_preparation_challenges(host, probe_slots, fingerprints=fingerprints)
         else:
@@ -6045,6 +6111,9 @@ class DistributedExecutor(ConcurrentExecutor):
             row = rows.get(task.job.name)
             if row is None or row['state'] != 'QUEUED' or row['method'] in self.pbs_held_methods:
                 continue
+            if row['job_id'] in getattr(self,'resume_q3_rechecks',{}):
+                skipped=True
+                continue  # requires the fresh controller proof, not just an old worker fact
             if not self._host_supports_stage(host, row['request']):
                 skipped = True
                 continue

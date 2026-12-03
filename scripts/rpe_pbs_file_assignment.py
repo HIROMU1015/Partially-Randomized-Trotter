@@ -712,23 +712,36 @@ def status_one(output, delivery, spec, root, *, include_allocation_end=False):
 def adopted_cost_jobs(db, methods):
     """Compact exact-price hints from the already adopted PASS ledger."""
     from fractions import Fraction
+    from trottertracks.rpe_method_optimizer import PASS
     best = {}
     columns = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
     if not {'request','detail','adopted_epoch','completion_sha256'} <= columns:
         return {}  # Older inventories can still be collected without peer hints.
-    for job,method,cost in db.execute("""
-        SELECT job_id,method,json_extract(request,'$.cost') FROM jobs
+    for job,method,cost,kind in db.execute("""
+        SELECT job_id,method,json_extract(request,'$.cost'),json_type(request,'$.cost') FROM jobs
          WHERE state='ACCEPTED' AND adopted_epoch IS NOT NULL
            AND attempt_id IS NOT NULL AND completion_sha256 IS NOT NULL
            AND json_valid(request) AND json_valid(detail)
-           AND json_extract(detail,'$.outcome_status')='PASS'
-        """):
-        if (method not in methods or not re.fullmatch(r'[A-Za-z0-9_-]+',job)
-                or type(cost) not in (int,str)):
+           AND json_extract(detail,'$.outcome_status') IN (?,?)
+        """,(PASS,'PASS')):
+        if method not in methods or not re.fullmatch(r'[A-Za-z0-9_-]+',job):
             continue
         try:
-            value = Fraction(cost)
-        except (ValueError,ZeroDivisionError):
+            if kind == 'object':
+                # The ordinary optimizer writes enc(Fraction), not a decimal
+                # or a slash-separated string. Decode both integers exactly.
+                pair = json.loads(cost)
+                if (set(pair) != {'numerator','denominator'}
+                        or type(pair['numerator']) is not int
+                        or type(pair['denominator']) is not int
+                        or pair['denominator'] <= 0):
+                    continue
+                value = Fraction(pair['numerator'], pair['denominator'])
+            elif kind in ('integer','text') and type(cost) in (int,str):
+                value = Fraction(cost)
+            else:
+                continue
+        except (ValueError,ZeroDivisionError,TypeError,KeyError):
             continue
         if value >= 0 and (method not in best or (value,job) < best[method]):
             best[method] = value,job
