@@ -57,6 +57,29 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(assignment['job_id'],job)
         self.assertEqual(resumed.store.counts('PR_PAULI'),1)
 
+    def test_pbs_handoff_close_before_stop_poll_keeps_durable_reservations(self):
+        first=self.executor()
+        task=self.enqueue(first,'before-close-without-stop-poll')
+        job=task.job.name
+        (self.run/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF'}))
+        self.close_one(first)
+        self.assertEqual(first.store.row(job)['state'],'QUEUED')
+        self.assertIsNone(first.store.row(job)['attempt_id'])
+        (self.run/'STOP_REQUESTED.json').unlink()
+        resumed=self.executor()
+        self.assertEqual(resumed.store.row(job)['state'],'QUEUED')
+
+    def test_independent_unreadable_stop_preserves_unclaimed_reservation(self):
+        first=self.executor()
+        task=self.enqueue(first,'unreadable-stop')
+        job=task.job.name
+        (self.run/'STOP_REQUESTED.json').write_text('{')
+        with patch.dict(os.environ,{'RPE_PBS_INDEPENDENT_PREPARATION':'1'}):
+            self.assertTrue(first._user_stop_requested())
+            self.assertEqual(first.store.row(job)['state'],'QUEUED')
+            self.close_one(first)
+        self.assertEqual(first.store.row(job)['state'],'QUEUED')
+
     def test_independent_resume_restores_legacy_user_stop_but_not_other_cancellations(self):
         first = self.executor()
         interrupted = self.enqueue(first, 'before-legacy-stop')
@@ -2298,3 +2321,49 @@ def test_local_state_rpc_coalesces_concurrent_reports(tmp_path):
         assert pool.submit(ex.rpc,'/v1/state',packets[0]).result(3)=={'ok':True}
     assert [ex.store.row(o['job_id'])['state'] for o in owners]==[
         'RUNNING','ASSIGNED','COMPLETED_PENDING_TRANSFER','ACCEPTED']+['RUNNING']*4
+
+
+def test_resume_restores_only_unowned_jobs_cancelled_during_current_handoff(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore
+    part=tmp_path/'part';part.mkdir()
+    store=JobStore(part/'distributed/QUEUE.sqlite3')
+    def reserve(job,method='PR_DF'):
+        request={'request_id':job,'method':method,'route':{'kind':'artificial'}}
+        assert store.reserve(method,job,request,10,True)
+    for job in ('old','close','stop','prune','owned','other'):reserve(job)
+    assert store.cancel('PR_DF','old',cancellation={'reason':'EXECUTOR_CLOSE'})
+    from trottertracks.rpe_q3_timing import stamp
+    t=stamp()
+    marker=part/'STOP_REQUESTED.json';marker.write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF',
+                                      'requested_epoch':t['epoch'],'clock_id':t['clock_id']}))
+    # The old cancellation predates the actual marker, even when the
+    # filesystem timestamp is on a different clock.
+    os.utime(marker,(1,1))
+    assert store.row('old')['updated_epoch']<=t['epoch']
+    for job,reason in (('close','EXECUTOR_CLOSE'),('stop','USER_STOP_REQUESTED'),('prune','CONFIGURATION_PRICE_PRUNED'),('owned','EXECUTOR_CLOSE')):
+        assert store.cancel('PR_DF',job,cancellation={'reason':reason})
+    (part/'worker/owned/attempt').mkdir(parents=True)
+    assert set(store.restore_handoff_reservations(part))=={'close','stop'}
+    assert all(store.row(job)['state']=='QUEUED' for job in ('close','stop','other'))
+    assert all(store.row(job)['state']=='CANCELLED' for job in ('prune','owned','old'))
+    assert store.restore_handoff_reservations(part)==[]
+
+
+def test_handoff_restoration_uses_explicit_same_clock_legacy_boundary_and_no_new_reserves(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore
+    from trottertracks.rpe_q3_timing import stamp
+    part=tmp_path/'part';part.mkdir()
+    store=JobStore(part/'distributed/QUEUE.sqlite3')
+    def reserve(job,method):
+        assert store.reserve(method,job,{'request_id':job,'method':method,
+                              'route':{'kind':'artificial'}},5,True)
+    reserve('q3','PR_DF');reserve('prep','PREPARATION:signal');reserve('other','FULL_PF')
+    clock=stamp()
+    (part/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF'}))
+    for job,method in [('q3','PR_DF'),('prep','PREPARATION:signal'),('other','FULL_PF')]:
+        assert store.cancel(method,job,cancellation={'reason':'USER_STOP_REQUESTED'})
+    reserve('new','FULL_PF')
+    assert store.restore_handoff_reservations(part)==[]
+    assert set(store.restore_handoff_reservations(part,handoff_epoch=clock['epoch'],
+                                                   handoff_clock=clock['clock_id']))=={'q3','prep'}
+    assert store.row('other')['state']=='CANCELLED'

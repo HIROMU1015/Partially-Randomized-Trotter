@@ -1284,7 +1284,10 @@ class OfflineSearch:
 
     def request_stop(self):
         if self.part is not None and not (self.part/'STOP_REQUESTED.json').exists():
-            atomic(self.part/'STOP_REQUESTED.json', {'reason': 'PBS_BLOCK_HANDOFF' if self.independent else 'PBS_OFFLINE_HANDOFF'})
+            from .rpe_q3_timing import stamp
+            clock=stamp()
+            atomic(self.part/'STOP_REQUESTED.json', {'reason': 'PBS_BLOCK_HANDOFF' if self.independent else 'PBS_OFFLINE_HANDOFF',
+                                                   'requested_epoch':clock['epoch'],'clock_id':clock['clock_id']})
 
     def reserve_storage(self, storage):
         if self.storage_ready or self.parts_dir is None:
@@ -1768,6 +1771,9 @@ class OfflineSearch:
                 self.claim = None
                 self.recheck_at = time.monotonic()+30
                 return False
+            if self.independent and (path/'distributed/QUEUE.sqlite3').is_file():
+                from .rpe_q3_store import JobStore
+                JobStore(path/'distributed/QUEUE.sqlite3').restore_handoff_reservations(path,held_methods=held_methods)
             marker.unlink()
         (path/'HCHAIN_IDLE_WAIT.json').unlink(missing_ok=True)
         command = self._controller_command(entry)+[

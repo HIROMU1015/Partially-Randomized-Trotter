@@ -405,6 +405,63 @@ class JobStore:
                 AND json_extract(detail,'$.cancellation.reason')='USER_STOP_REQUESTED'
                 ORDER BY enqueued_epoch,job_id""")]
 
+    def restore_handoff_reservations(self, part, *, held_methods=(), handoff_epoch=None, handoff_clock=None):
+        """Restore only previously reserved, never-owned work cancelled on this handoff.
+
+        Called by the ordinary owned PBS package Resume before the temporary
+        handoff marker is removed. The original reservation already occupied
+        its science budget; no new request, budget or attempt is issued.
+        """
+        part=Path(part)
+        marker=part/'STOP_REQUESTED.json'
+        if marker.is_symlink() or not marker.is_file():
+            return []
+        handoff=json.loads(marker.read_bytes())
+        if handoff.get('reason')!='PBS_BLOCK_HANDOFF':
+            return []
+        # NFS timestamps need not share the worker clock. Use the recorded
+        # handoff epoch/clock or the observed same-clock legacy boundary.
+        boundary=handoff.get('requested_epoch') if handoff_epoch is None else handoff_epoch
+        clock=handoff.get('clock_id') if handoff_clock is None else handoff_clock
+        if (type(boundary) not in (int,float) or not 0<boundary<float('inf')
+                or not isinstance(clock,str) or not clock):
+            return []
+        restored=[]
+        with self._connection(write=True) as db:
+            rows=[self._decoded(row) for row in db.execute(f"""
+                SELECT j.* FROM {self._read_jobs} j WHERE state='CANCELLED'
+                AND host_id IS NULL AND attempt_id IS NULL AND assigned_epoch IS NULL
+                AND started_epoch IS NULL AND completed_epoch IS NULL
+                AND adopted_epoch IS NULL AND completion_sha256 IS NULL
+                AND updated_epoch>=? AND json_extract(detail,'$.cancellation.reason')
+                    IN ('EXECUTOR_CLOSE','USER_STOP_REQUESTED')
+                AND EXISTS (SELECT 1 FROM events WHERE events.job_id=j.job_id
+                    AND event='CANCEL_QUEUED' AND epoch>=? AND json_extract(events.detail,'$.clock_id')=?
+                    AND json_extract(events.detail,'$.cancellation.reason')=json_extract(j.detail,'$.cancellation.reason'))
+                ORDER BY enqueued_epoch,job_id""",(boundary,boundary,clock))]
+            # A handoff must not double-reserve budget freed by the close.
+            # If any method actually reserved other work since the handoff,
+            # its ordinary controller-side budget checks decide instead.
+            changed={row[0] for row in db.execute("""
+                SELECT DISTINCT jobs.method FROM events JOIN jobs USING(job_id)
+                WHERE events.event='RESERVE' AND events.epoch>=? AND json_extract(events.detail,'$.clock_id')=?""",(boundary,clock))}
+            for row in rows:
+                job,method=row['job_id'],row['method']
+                if method in changed or method in held_methods or any(Path(v).name!=v for v in (job,method)):
+                    continue
+                result=part/'jobs'/method/job
+                if (any((result/name).exists() for name in ('LAUNCH.json','STARTING.json','OUTCOME.json','PROCESS_RETURN.json'))
+                        or (part/'worker'/job).exists()
+                        or digest(row['request'])!=row['request_sha256']):
+                    continue
+                original=row['detail']['cancellation']
+                db.execute("""UPDATE jobs SET state='QUEUED',updated_epoch=?,
+                           detail=json_remove(detail,'$.cancellation') WHERE job_id=?""",(time.time(),job))
+                self._event(db,job,'PBS_HANDOFF_RESERVATION_RESTORED',
+                            dict(cancellation=original,original_updated_epoch=row['updated_epoch']))
+                restored.append(job)
+        return restored
+
     def resume_rows(self):
         """Restore outstanding requests without parsing historical accepted JSON.
 

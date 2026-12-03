@@ -5187,16 +5187,20 @@ class DistributedExecutor(ConcurrentExecutor):
             s.cv.notify_all()
             return task
 
+    def _pbs_handoff_requested(self):
+        marker=self.run_dir/'STOP_REQUESTED.json'
+        try:
+            return json.loads(marker.read_bytes()).get('reason') == 'PBS_BLOCK_HANDOFF'
+        except (OSError, ValueError, AttributeError):
+            # A transient shared-FS read of a stop marker must stop intake
+            # without destructively interpreting it as a permanent user STOP.
+            return os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1' and marker.exists()
+
     def _user_stop_requested(self):
         # A PBS package handoff stops this invocation, not the search. Keep
         # unclaimed reservations for the ordinary Resume instead of making
         # the optimizer rediscover every eligible candidate from scratch.
-        marker = self.run_dir/'STOP_REQUESTED.json'
-        try:
-            handoff = json.loads(marker.read_bytes()).get('reason') == 'PBS_BLOCK_HANDOFF'
-        except (OSError, ValueError, AttributeError):
-            handoff = False
-        if not handoff:
+        if not self._pbs_handoff_requested():
             return super()._user_stop_requested()
         with self.state.cv:
             for task in tasks_with_status(self.state,'QUEUED'):
@@ -5213,6 +5217,15 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _cancel(self, task, *, cancellation=None):
         row = self.store.row(task.job.name)
+        if (row and row['state']=='QUEUED' and row.get('attempt_id') is None
+                and (cancellation or {}).get('reason') in ('EXECUTOR_CLOSE','USER_STOP_REQUESTED')
+                and self._pbs_handoff_requested()):
+            # finish() may run before the next stop poll, for example when
+            # the preparation producer has already set its stop event.
+            # Closing that invocation must not cancel durable reservations.
+            ConcurrentExecutor._cancel(self,task,cancellation=cancellation)
+            task.view.log(event='PBS_HANDOFF_QUEUE_RETAINED',job=task.job.name)
+            return
         if row and row['state'] == 'QUEUED' and row['detail'].get('prelaunch_recovery') is True:
             super()._cancel(task, cancellation=cancellation)  # preserve the original reservation for the next Resume
             return
