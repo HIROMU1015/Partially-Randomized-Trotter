@@ -183,11 +183,16 @@ def test_publish_uses_only_file_transfer_and_short_shell_commands(tmp_path):
         commands = [call.args[0] for call in execute.call_args_list]
         assert [command[0] for command in commands] == ['ssh', 'scp', 'ssh']
         assert all('python' not in ' '.join(command).lower() for command in commands)
+        assert all('ConnectTimeout=60' in command for command in commands)
+        assert execute.call_args_list[0].kwargs['timeout'] == 80
+        assert execute.call_args_list[-1].kwargs['timeout'] == 80
         assert 'mv -T -n' in commands[-1][-1]
     with patch.object(assignment.subprocess, 'run') as execute:
         assignment.request_stop(packet)
         assert (run/'STOP_REQUESTED.json').is_file()
         assert len(execute.call_args_list) == 1
+        assert 'ConnectTimeout=60' in execute.call_args.args[0]
+        assert execute.call_args.kwargs['timeout'] == 80
         assert '"stop":true' in execute.call_args.args[0][-1]
         with pytest.raises(ValueError, match='no longer'):
             assignment.publish(packet)
@@ -281,6 +286,7 @@ def test_status_reads_small_receipts_with_shell_only(tmp_path):
     real = subprocess.check_output
     def read_shell(command, **kwargs):
         assert command[0] == 'ssh' and 'python' not in command[-1]
+        assert 'ConnectTimeout=60' in command and kwargs['timeout'] == 80
         return real(['bash', '-c', command[-1]], **kwargs)
     with patch.object(assignment.subprocess, 'check_output', side_effect=read_shell):
         result = assignment.status(packet)

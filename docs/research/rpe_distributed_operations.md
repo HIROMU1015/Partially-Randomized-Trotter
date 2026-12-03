@@ -1297,6 +1297,7 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 ## PBS単独探索とログインノードの利用制限（2026-11-30）
 
 新規PBS探索は原則1計算ノードにつき1分子・1 RUNとし、最適化器・worker・準備計算・Q3・結果保存・容量計測を計算ノード内で完結する。ログインノードは必要時の短時間のqsub、qstat、qdel、小さな制御ファイル操作とファイル転送に限定する。Python gateway、常設保守、逐次回収、Git展開、容量走査はログインノードに置かない。RomuTailは必要時だけ結果を回収する。接続復旧の明示的な監視は失敗後5分以上待つ。
+PBS独立探索の明示的なSSH接続・ファイル割当CLIでは `ConnectTimeout=60` を使用する。短時間の制御コマンドを待つ側は接続時間に加えて従来のコマンド実行時間を確保する。計算・PBS予約のwalltime、再試行間隔、常設接続の方針は変更しない。
 
 ### ファイルによるRUN割当
 

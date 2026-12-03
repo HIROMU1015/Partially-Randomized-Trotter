@@ -21,6 +21,8 @@ from types import SimpleNamespace
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
+SSH_CONNECT_TIMEOUT = 60
+SSH_CONNECT_OPTION = f'ConnectTimeout={SSH_CONNECT_TIMEOUT}'
 
 
 def read(path):
@@ -556,7 +558,7 @@ def publish_packet_files(ssh, output, destination):
     inspect = ' && '.join(checks)
 
     def remote(command):
-        return subprocess.run([*ssh, command], check=True, timeout=20,
+        return subprocess.run([*ssh, command], check=True, timeout=SSH_CONNECT_TIMEOUT + 20,
                               stdout=subprocess.PIPE, text=True).stdout
 
     def verify(listing):
@@ -573,7 +575,7 @@ def publish_packet_files(ssh, output, destination):
     if result != 'staged\n':
         verify(result)
         return
-    subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+    subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', '-o', SSH_CONNECT_OPTION,
                     '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
                     *[str(output/name) for name in names], ssh[-1]+':'+str(temporary)+'/'], check=True)
     # A racing publisher may already have installed the same token.
@@ -593,7 +595,7 @@ def publish_one(output, delivery, *, legacy_submit, reuse_receipt=False):
         if reuse_receipt and (output/'CONTROL_JOB.json').is_file():
             return dict(status='CONTROL_JOB_SUBMITTED', job_id=read(output/'CONTROL_JOB.json')['job_id'], token=token)
         raise FileExistsError('Control qsub was already attempted; reconcile its job ID')
-    ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', alias]
+    ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', SSH_CONNECT_OPTION, alias]
     published = output/'PUBLISHED.json'
     if not published.exists():
         try:
@@ -613,7 +615,7 @@ def publish_one(output, delivery, *, legacy_submit, reuse_receipt=False):
         with intent.open('x') as stream:
             json.dump({'token': token}, stream)
         accepted = subprocess.check_output([*ssh, shlex.join(['/opt/pbs/bin/qsub', '-f', str(destination/'attach.pbs')])],
-                                           text=True, timeout=30).strip()
+                                           text=True, timeout=SSH_CONNECT_TIMEOUT + 30).strip()
         exact_file(output/'CONTROL_JOB.json', encode({'job_id': accepted}))
         return dict(status='CONTROL_JOB_SUBMITTED', job_id=accepted, token=token)
     return dict(status='ASSIGNMENT_PUBLISHED', token=token)
@@ -654,8 +656,8 @@ def remote_control(alias, target, payload):
     command = ('umask 077; '+shlex.join(['mkdir', '-p', str(directory)])+' && '
                +shlex.join(['printf', '%s\\n', payload])+' > '+shlex.quote(str(temporary))+' && '
                +shlex.join(['mv', '-T', str(temporary), str(target)]))
-    subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-                    alias, command], check=True, timeout=20)
+    subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', SSH_CONNECT_OPTION,
+                    alias, command], check=True, timeout=SSH_CONNECT_TIMEOUT + 20)
 
 
 def status(output):
@@ -698,8 +700,8 @@ def status_one(output, delivery, spec, root, *, include_allocation_end=False):
     command = 'for file in '+' '.join(shlex.quote(str(p)) for p in paths)+('; do '
                 'printf "\\n%s\\n" "${file##*/}"; '
                 'if test -f "$file"; then cat "$file"; else printf "null"; fi; done; printf "\\n"')
-    raw = subprocess.check_output(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-                                   delivery['ssh_alias'], command], text=True, timeout=20)
+    raw = subprocess.check_output(['ssh', '-T', '-o', 'BatchMode=yes', '-o', SSH_CONNECT_OPTION,
+                                   delivery['ssh_alias'], command], text=True, timeout=SSH_CONNECT_TIMEOUT + 20)
     lines = [line for line in raw.splitlines() if line.strip()]
     # Receipts are single-line JSON, as written by the common gateway.
     if len(lines) != 2*len(paths) or lines[::2] != [path.name for path in paths]:
@@ -1423,7 +1425,7 @@ def collect_reports(output, inventory_file):
                 target = staging/package/name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 source = root/'independent-search'/'reports'/package/name
-                subprocess.run(['scp','-q','-o','BatchMode=yes','-o','ConnectTimeout=10',
+                subprocess.run(['scp','-q','-o','BatchMode=yes','-o',SSH_CONNECT_OPTION,
                                 alias+':'+str(source),str(target)],check=True)
                 if target.stat().st_size != size:
                     raise ValueError('Saved package report size differs: '+package+'/'+name)
