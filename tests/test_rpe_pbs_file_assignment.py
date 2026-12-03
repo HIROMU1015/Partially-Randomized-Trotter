@@ -942,6 +942,8 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
         put(directory/'PILOT.json', {'managed_host':host,'token':str(i)*32})
         put(directory/'SESSION_START.json', {'job_id':f'{i}.fixture'})
         put(directory/'SESSION_END.json', {'reason':'WORKER_EXIT','returncode':0})
+        put(directory/'CONTROL.json', dict(stop=True,transport_release_update=
+             dict(worker_source='b'*40,worker_root='/fixture/release')))
     plan_path = Path(spec['profile']['pbs']['offline_plan']['path'])
     put(plan_path, plan)
     unit = plan['packages'][0]
@@ -971,9 +973,27 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
     assert rpe_pbs.settled_package_inventory(held, plan)
     assert not rpe_pbs.settled_package_inventory(dict(held, technical_q3_holds=[]), plan)
     assert not rpe_pbs.settled_package_inventory(dict(held, technical_q3_holds=held['technical_q3_holds']*2), plan)
+    # Both passes inspect the queue and hold the package owner lock; only
+    # the already validated immutable charge history is reused.
+    import rpe_hchain_pbs_history as history
+    calls = []
+    original = history.charge_inventory
+    def counted(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(history,'charge_inventory',counted)
+    assert assignment.ended_inventory(plan_path,prepared_run['sessions'],reuse_release_charges=True)==held_inventory
+    assert calls == []
+    import fcntl
+    with (part/'OWNER.lock').open('rb') as owner:
+        fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            assignment.ended_inventory(plan_path,prepared_run['sessions'],reuse_release_charges=True)
+    assert calls == []
     age(store)
     assert store.requeue_technical_q3('job', row['attempt_id'], cap, job)
-    inventory = assignment.ended_inventory(plan_path, prepared_run['sessions'])
+    inventory = assignment.ended_inventory(plan_path, prepared_run['sessions'], reuse_release_charges=True)
+    assert calls == [part]  # Changed queue must perform full validation.
     saved = inventory['packages'][part.name]
     assert inventory['status'] == 'PASS' and saved['q3_charges'] == {cid:1}
     assert recover(fixed, [(saved,part,seeds,None)], {cid:{}}, {}, {}, []) == ([],[],{'PR_DF':1})
@@ -1560,13 +1580,14 @@ def test_clean_release_update_reuses_fixed_run_and_named_reservations(tmp_path, 
     assert assignment.read(last)=={'stop':True}
     assert all(not control.exists() for host,control in controls.items() if host!=hosts[-1])
     last.unlink()  # Synthetic fixture only.
-    assert assignment.request_release_drain(path,previous,update)['status']=='RELEASE_DRAIN_REQUESTED'
+    pending=assignment.drain_and_inventory(path,previous,update,wait_seconds=0)
+    assert pending==dict(status='RELEASE_DRAIN_PENDING',sessions=previous,pending=sorted(previous))
     assert checks and checks[-1][0]['transport_root']==update['worker_root']
     assert not (root/'independent-search/STOP_REQUESTED.json').exists()
     for control in controls.values():
         assert assignment.read(control)==dict(stop=True,release_when_idle=True,transport_release_update=update)
         put(control.parent/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0,epoch=2))
-    inventory = assignment.ended_inventory(path,previous)
+    inventory = assignment.drain_and_inventory(path,previous,update,wait_seconds=0)
     assert inventory['status']=='PASS'
     args = (old,tmp_path/'new',inventory,None,['/tmp/new-inbox'],'/new/fixed-gateway')
     hold = dict(inventory,status='HOLD')
@@ -1734,3 +1755,32 @@ def test_release_update_preserves_legacy_pf_plan_and_fixed_q3_adapter(tmp_path, 
     assert assignment.interrupted_worker_spec(retained)['reason']['replay_pilot']==original_replay['reason']['replay_pilot']
     recovery=dict(previous=sessions,selected={host:new['token']},release_update=update,release_bindings=bindings,peer_cost_jobs={})
     assignment.verify_interrupted_attachment(root,new,plan,recovery)
+
+
+def test_prepare_and_publish_release_update_cli_uses_existing_operations(tmp_path,monkeypatch,capsys):
+    import sys
+    prior=tmp_path/'prior'
+    output=tmp_path/'new'
+    inventory_file=tmp_path/'inventory.json'
+    release_file=tmp_path/'release.json'
+    inventory=dict(status='PASS')
+    update=dict(worker_source='a'*40,worker_root='/fixed/new')
+    put(inventory_file,inventory)
+    put(release_file,update)
+    calls=[]
+    def prepare_release(*args,**kwargs):
+        calls.append(('prepare',args,kwargs))
+        return dict(phase='RELEASE_UPDATE_PREPARED')
+    def publish_release(path):
+        calls.append(('publish',path))
+        return dict(status='ASSIGNMENT_PUBLISHED')
+    monkeypatch.setattr(assignment,'prepare_interrupted_resume',prepare_release)
+    monkeypatch.setattr(assignment,'publish',publish_release)
+    monkeypatch.setattr(sys,'argv',['rpe_pbs_file_assignment.py','--prepare-release-update',str(prior),
+        '--output',str(output),'--inventory-file',str(inventory_file),'--release-file',str(release_file),
+        '--remote-packet','/fixed/inbox','--remote-script','/fixed/entry','--publish-after-prepare'])
+    assignment.main()
+    assert calls==[('prepare',(prior,output,inventory,None,['/fixed/inbox'],'/fixed/entry'),
+                    {'release_update':update}),('publish',output)]
+    assert assignment.json.loads(capsys.readouterr().out)==dict(phase='RELEASE_UPDATE_PREPARED',
+        publication=dict(status='ASSIGNMENT_PUBLISHED'))

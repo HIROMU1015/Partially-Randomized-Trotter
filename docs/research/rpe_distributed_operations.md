@@ -1412,6 +1412,12 @@ python3 -B scripts/rpe_pbs_file_assignment.py \
 4. RomuTailの手元で `--prepare-release-update PREVIOUS_PACKET --output NEW_PACKET --inventory-file INVENTORY --release-file UPDATE --remote-packet HOST=INBOX … --remote-script COMPUTE_ENTRY` を実行する。元の物理予約名・token・PBSジョブIDはinventoryから得るため、別の予約名や手書きのジョブIDでの差し替えは不要。固定PLANと元のQUEUEを共有したまま新sessionを選択する。
 5. 通常の `--publish` で配送し、keeperが新版対応ならinboxで適用する。旧keeperが新版の切替検証に未対応なら、旧inboxの自動適用に依存せず、配送したpacketを元の計算ノード内で新版入口の `--apply` に渡す。ログインノードではPythonやGit展開を動かさない。適用時に旧sessionの正の終了証拠と全packageのsettled inventoryを再照合し、元の物理予約・job IDが変わっていれば接続しない。
 
+通常の短縮経路は、工程2・3を計算ノード上の `--drain-and-inventory-for-release-update PLAN --release-file UPDATE --session HOST=TOKEN …` にまとめ、工程4・5をRomuTail側の `--prepare-release-update … --publish-after-prepare` にまとめる。終了待ちは計算ノード側で行い、毎回SSHを再接続しない。`--drain-wait-seconds`（既定600秒）は入口の待機時間だけであり、科学計算や予約の制限ではない。待機が満了した場合は `RELEASE_DRAIN_PENDING` を返し、STOP要求と所有を保持する。旧keeperで直接適用が必要な場合のみ、追加の計算ノード内 `--apply` を行う。配送受理と新版探索開始は区別する。接続障害時は既存の選択packet・終了証拠から照合を再開し、RomuTailの常設監視を新設しない。
+
+通常切替の停止要求を認識したworker launcherは任意の容量整理を中断する（未公開のGit圧縮・検査を中止し、確定した置換は安全に完了させる）。科学試行・保存・子孫回収およびその間の容量観測は継続する。終了inventoryのQ3履歴確認結果は同じ旧session組と固定PLAN、変更されていないQUEUEとROUND/ADAPTIVE_CASESの範囲で適用時に再利用する。適用時は全packageの所有lock、状態・未確定試行・hold・peer候補を再確認し、履歴キャッシュの欠落や相違では通常の全履歴検証に戻る。新版子controllerの履歴検証も維持する。
+
+同じ計算ノード・同じboot内の直前実測は新sessionの受付に引き継ぐ。通常の低水位leaseに加え、初回の実測が実際に進行中で、元の実測から600秒未満、空き容量の減少を加えてもhard limitの80%未満、物理空き容量が十分な場合だけ、軟閾値を超えた実測も一時的に使える。元の実測時刻・整理閾値は変更しない。異なるboot、実測の失敗、実測の期限切れ、硬閾値付近では新しい計測まで受付を保留する。既存の共有FS空き容量による推定であり、新しい全走査結果で上書きする。
+
 更新JSONの `share_peer_costs: true` を指定した複数packageのH-chain固定価格探索では、終了inventoryに記録された同一RUNの別packageの採用済みPASSの最小費用候補を、次のsessionの任意の参考入力にする。既存の `method_cost_incumbent_jobs` と同じ厳密な結果・価格・科学条件の照合に合格したものだけを、同じ方式と単一のMのコスト上限に採用する。欠落・不整合の参考入力は採用せず、既存の明示指定の厳密な照合は変更しない。稼働中の他ノードの履歴を継続ポーリングしない。RUNを作り直さないことで先行RUNの参照履歴を増やさない。既に保存した先行RUNの原本と参照連鎖は保持する。
 
 ### PBS単独探索の一時障害と資源割当

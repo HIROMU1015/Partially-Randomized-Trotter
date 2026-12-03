@@ -755,7 +755,22 @@ def peer_cost_jobs(inventory, plan, root, update):
     return result
 
 
-def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=()):
+def charge_snapshot_identity(part):
+    """Cheap identity of the settled queue and its fixed history inputs."""
+    paths = ('distributed/QUEUE.sqlite3', 'distributed/QUEUE.sqlite3-wal',
+             'distributed/QUEUE.sqlite3-journal', 'ROUND.json', 'ADAPTIVE_CASES.json')
+    result = {}
+    for name in paths:
+        try:
+            info = (part/name).stat()
+        except FileNotFoundError:
+            result[name] = None
+        else:
+            result[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return result
+
+
+def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_release_charges=False):
     """Explicit compute-node-only final inventory; never marks results imported.
 
     The parent RUN has no central queue. Inspect every durable package after
@@ -855,6 +870,29 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=()):
     coverage_path = root/'independent-search'/'COVERAGE.json'
     coverage = read(coverage_path).get('parts', {}) if coverage_path.is_file() else {}
     packages = {}
+    # A normal release handoff validates the full history once. At attach
+    # we still reacquire every OWNER lock and inspect actual queue ownership,
+    # holds and peer hints. Only immutable charge-history reads may be reused.
+    # The resumed scientific child independently validates its history.
+    controls = [row.get('control', {}) for row in records.values()]
+    update = controls[0].get('transport_release_update') if controls else None
+    normal_release = (update is not None and not retry_stopped_preparation
+                      and not (root/'independent-search/STOP_REQUESTED.json').exists()
+                      and all((row.get('session_end') or {}).get('reason') == 'WORKER_EXIT'
+                              and control.get('stop') is True
+                              and control.get('transport_release_update') == update
+                              for row,control in zip(records.values(),controls)))
+    cache_path = root/'recovery'/hashlib.sha256(encode(sessions)).hexdigest()/'ENDED_CHARGES.json'
+    cache = {}
+    charge_snapshots = {}
+    if normal_release and reuse_release_charges:
+        try:
+            candidate = read(cache_path)
+            if (candidate.get('plan_sha256') == sha and candidate.get('sessions') == records
+                    and isinstance(candidate.get('packages'),dict)):
+                cache = candidate['packages']
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass  # Missing or unusable cache: validate the full history.
     # A zipapp has no sibling source tree. The package's fixed runtime on
     # this compute node supplies the same history reader used by the child.
     if plan.get('round', {}).get('hchain'):
@@ -924,8 +962,21 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=()):
                         if charged_retries and not (part/'ROUND.json').is_file():
                             raise ValueError('Charged Q3 retries are missing their fixed ROUND: '+package)
                         if (accepted_q3 or charged_retries or record.get('technical_q3_holds')) and (part/'ROUND.json').is_file():
-                            accepted_holds = []
-                            record['q3_charges'] = charge_inventory(part, accepted_validation_holds=accepted_holds)
+                            identity = charge_snapshot_identity(part) if normal_release else None
+                            ownership = deepcopy(record)
+                            saved = cache.get(package, {})
+                            if (identity is not None and isinstance(saved,dict) and saved.get('identity') == identity
+                                    and saved.get('ownership') == ownership
+                                    and isinstance(saved.get('charges'),dict)
+                                    and isinstance(saved.get('accepted_holds'),list)):
+                                charges, accepted_holds = saved['charges'], saved['accepted_holds']
+                            else:
+                                accepted_holds = []
+                                charges = charge_inventory(part, accepted_validation_holds=accepted_holds)
+                            if identity is not None and identity == charge_snapshot_identity(part):
+                                charge_snapshots[package] = dict(identity=identity,ownership=ownership,
+                                    charges=charges,accepted_holds=accepted_holds)
+                            record['q3_charges'] = charges
                             if accepted_holds:
                                 record.setdefault('technical_q3_holds', []).extend(accepted_holds)
                         elif not accepted_q3:
@@ -937,6 +988,12 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=()):
         else:
             record['unstarted'] = True
         packages[package] = record
+    if normal_release and not reuse_release_charges and not any(r['unresolved'] for r in packages.values()):
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            pilot.atomic(cache_path, dict(plan_sha256=sha,sessions=records,packages=charge_snapshots))
+        except OSError:
+            pass  # An optional acceleration cannot prevent the old handoff path.
     # A final inventory is ownership evidence only. Preserve original results
     # and use normal result adoption/collection independently before handoff.
     return dict(status='HOLD' if any(r['unresolved'] for r in packages.values()) else 'PASS',
@@ -1098,6 +1155,44 @@ def request_release_drain(plan_path, sessions, update):
     return dict(status='RELEASE_DRAIN_REQUESTED', sessions=sessions)
 
 
+def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
+    """One finite compute-side operation; ordinary drain, then final inventory.
+
+    A technical wait expiry does not terminate the scientific worker or
+    release its reservation. Repeating the same explicit request is safe.
+    """
+    if type(wait_seconds) not in (int,float) or not 0 <= wait_seconds < float('inf'):
+        raise ValueError('Invalid release drain wait')
+    request_release_drain(plan_path, sessions, update)
+    root = Path(plan_path).resolve().parent.parent
+    deadline = time.monotonic()+wait_seconds
+    pending = set(sessions)
+    while True:
+        if (root/'independent-search/STOP_REQUESTED.json').exists():
+            raise ValueError('Release drain encountered a RUN STOP')
+        for host in list(pending):
+            directory = root/'allocations'/sessions[host]
+            control_path = directory/'CONTROL.json'
+            control = read(control_path) if control_path.is_file() else {}
+            if control.get('stop') is True and control.get('transport_release_update') != update:
+                raise ValueError('Release drain control changed: '+host)
+            end = directory/'SESSION_END.json'
+            if not end.is_file():
+                if control.get('stop') is not True:
+                    raise ValueError('Release drain control disappeared: '+host)
+                continue
+            value = read(end)
+            if value.get('reason') != 'WORKER_EXIT' or value.get('returncode') != 0:
+                raise ValueError('Release drain encountered an abnormal session end: '+host)
+            pending.remove(host)
+        if not pending:
+            return ended_inventory(plan_path, sessions)
+        remaining = deadline-time.monotonic()
+        if remaining <= 0:
+            return dict(status='RELEASE_DRAIN_PENDING',sessions=sessions,pending=sorted(pending))
+        time.sleep(min(2,remaining))
+
+
 def verify_interrupted_attachment(root, spec, plan, resume):
     """Fence a single successor fleet on the compute filesystem before any attachment."""
     import fcntl
@@ -1121,7 +1216,8 @@ def verify_interrupted_attachment(root, spec, plan, resume):
             raise ValueError('Interrupted recovery encountered a RUN STOP')
         record = marker/'SESSIONS.json'
         if not record.is_file():
-            inventory = ended_inventory(fixed['path'], previous)
+            inventory = (ended_inventory(fixed['path'], previous, reuse_release_charges=True)
+                         if update is not None else ended_inventory(fixed['path'], previous))
             if update is None:
                 check_interrupted_inventory(inventory, plan, root, previous)
             elif (release_update_bindings(inventory, plan, root, previous, update) != resume.get('release_bindings')
@@ -1370,6 +1466,11 @@ def main():
     mode.add_argument('--prepare-interrupted-resume', type=Path, metavar='PREVIOUS_PACKET')
     mode.add_argument('--prepare-release-update', type=Path, metavar='PREVIOUS_PACKET')
     mode.add_argument('--drain-for-release-update', type=Path, metavar='REMOTE_PLAN')
+    mode.add_argument('--drain-and-inventory-for-release-update', type=Path, metavar='REMOTE_PLAN')
+    parser.add_argument('--drain-wait-seconds', type=float, default=600,
+                        help='Maximum wait for old sessions in the one-shot compute operation, not a calculation limit')
+    parser.add_argument('--publish-after-prepare', action='store_true',
+                        help='Prepare and publish the selected release packet in one local operation')
     parser.add_argument('--release-file', type=Path, help='Fixed worker root/SHA and optional launcher/supply settings')
     parser.add_argument('--reservation', action='append', help='HOST=SLOT for interrupted same-RUN recovery')
     mode.add_argument('--publish', type=Path, metavar='LOCAL_PACKET')
@@ -1389,26 +1490,39 @@ def main():
     args = parser.parse_args()
     if args.retry_stopped_preparation and not args.ended_inventory:
         parser.error('--retry-stopped-preparation applies to --ended-inventory')
-    if args.release_file and not (args.prepare_release_update or args.drain_for_release_update):
+    release_mode = args.prepare_release_update or args.drain_for_release_update or args.drain_and_inventory_for_release_update
+    if args.publish_after_prepare and not args.prepare_release_update:
+        parser.error('--publish-after-prepare applies only to --prepare-release-update')
+    if args.release_file and not release_mode:
         parser.error('--release-file applies only to release updates')
-    if args.prepare_release_update or args.drain_for_release_update:
+    if release_mode:
         if not args.release_file:
             parser.error('Release update requires --release-file')
     if args.apply:
         apply_command(args.apply)
-    elif args.drain_for_release_update:
+    elif args.drain_for_release_update or args.drain_and_inventory_for_release_update:
         if not args.session:
             parser.error('Release drain requires every --session HOST=TOKEN')
         sessions = dict(value.split('=',1) for value in args.session)
         if len(sessions) != len(args.session):
             parser.error('Repeated release drain host')
-        print(json.dumps(request_release_drain(args.drain_for_release_update,sessions,read(args.release_file))))
+        if args.drain_and_inventory_for_release_update:
+            result = drain_and_inventory(args.drain_and_inventory_for_release_update,sessions,
+                                         read(args.release_file),wait_seconds=args.drain_wait_seconds)
+            if args.output and result['status'] in ('PASS','HOLD'):
+                exact_file(args.output,encode(result))
+        else:
+            result = request_release_drain(args.drain_for_release_update,sessions,read(args.release_file))
+        print(json.dumps(result))
     elif args.prepare_release_update:
         if not all((args.output,args.inventory_file,args.remote_packet,args.remote_script)) or args.reservation:
             parser.error('Release update requires output, inventory and fixed delivery paths; reservations come from the ended inventory')
         sys.path.insert(0, str(ROOT/'src'))
-        print(json.dumps(prepare_interrupted_resume(args.prepare_release_update,args.output,read(args.inventory_file),
-              None,args.remote_packet,args.remote_script,release_update=read(args.release_file))))
+        result = prepare_interrupted_resume(args.prepare_release_update,args.output,read(args.inventory_file),
+              None,args.remote_packet,args.remote_script,release_update=read(args.release_file))
+        if args.publish_after_prepare:
+            result = dict(result,publication=publish(args.output))
+        print(json.dumps(result))
     elif args.prepare_interrupted_resume:
         if not all((args.output, args.inventory_file, args.reservation, args.remote_packet, args.remote_script)):
             parser.error('Interrupted resume needs output, inventory, reservations, remote packet paths and entry')

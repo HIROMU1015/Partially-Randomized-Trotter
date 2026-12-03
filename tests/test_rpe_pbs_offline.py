@@ -1820,3 +1820,26 @@ def test_independent_molecule_cache_paths_and_transport_only_migration(tmp_path)
     before=deepcopy(second)
     share_molecule_caches(second,tmp_path/'molecules/H6'/('c'*20)/'independent-search/parts/one')
     assert second==before
+
+
+def test_explicit_drain_stops_maintenance_before_scientific_worker_exits(monkeypatch):
+    import threading
+    import run_rpe_pbs_storage_worker as launcher
+    stop=threading.Event()
+    maintenance=threading.Event()
+    waits=[]
+    class Worker:
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def wait(self,timeout):
+            waits.append(timeout)
+            assert maintenance.is_set() and not stop.is_set()
+            return 0
+    monkeypatch.setattr(launcher.subprocess,'Popen',lambda command:Worker())
+    monkeypatch.setattr(launcher,'become_worker_subreaper',lambda:None)
+    def adopted():
+        assert maintenance.is_set() and not stop.is_set()
+    monkeypatch.setattr(launcher,'drain_adopted_worker_children',adopted)
+    assert launcher.run_sampled_worker(Path('worker.pyz'),Path('run_rpe_pbs_worker.py'),[],stop,
+        maintenance_stop=maintenance,draining=lambda:True)==0
+    assert waits and stop.is_set() and maintenance.is_set()
