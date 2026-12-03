@@ -18,7 +18,7 @@ import stat
 import subprocess
 import tempfile
 
-from archive_rpe_preparation_inputs import archive_cache_bundles, restore_cache_bundle, sync_path
+from archive_rpe_preparation_inputs import archive_cache_bundles, sync_path
 from trottertracks.rpe_preparation_retention import archive_bundle_ref, file_sha256
 
 HASH = re.compile(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])')
@@ -193,9 +193,13 @@ def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False):
                 for path in built.iterdir():
                     sync_path(path)
                 sync_path(built)
-                # Verify the shared-filesystem archive itself before removal.
-                for sha in shas:
-                    restore_cache_bundle(built,sha)
+                # archive_cache_bundles already reconstructed every exact
+                # SHA on the local disk. An exact copy of each shared pack
+                # component and recipe proves the same result without
+                # repeatedly reading the shared pack through NFS.
+                for path in stage.iterdir():
+                    if file_sha256(path) != file_sha256(built/path.name):
+                        raise ValueError('Published delivery archive differs: '+path.name)
                 require_ended(part)
                 now = dict(candidates(part,preserve_referenced))
                 for sha, original in selected:
