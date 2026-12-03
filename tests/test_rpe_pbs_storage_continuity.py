@@ -67,6 +67,27 @@ def test_independent_q3_cleanup_runs_at_receipt_and_after_interrupted_adoption(t
     assert second.samefile(source2)
 
 
+def test_independent_pressure_cleanup_includes_old_runs(tmp_path):
+    older = tmp_path/('a'*20)
+    active = tmp_path/('b'*20)
+    old_spool, old_raw, old_receipt = independent_attempt(older/'independent-search/parts/package')
+    live_spool, live_raw, live_receipt = independent_attempt(active/'independent-search/parts/package')
+    protected, protected_raw, protected_receipt = independent_attempt(older/'independent-search/parts/protected')
+    write(tmp_path/'STORAGE_EXCLUSIONS.json', {'excluded_paths': [str(protected)]})
+    policy = dict(roots=[str(tmp_path)], limit_bytes=100*GIB, reclaim_start_bytes=40*GIB,
+                  reclaim_target_bytes=35*GIB, sample_path=str(tmp_path/'usage.json'), cleanup_on_completion=True)
+    with (patch.object(storage, '_used_bytes', return_value=86*GIB) as measure,
+          patch.object(storage.shutil, 'disk_usage', return_value=type('Usage', (), {'free': 500*GIB})())):
+        measured = storage.report(policy, refresh=True, proactive=True, measurement_only=True)
+    assert measure.call_count == 1
+    assert measured['accepting_new_jobs'] and measured['reclaim_pending'] and not measured['reclaim_checked']
+    result = storage.reclaim_from_measurement(policy, measured, spools=[live_spool], pbs_runs=tmp_path)
+    assert result['shared_files'] == 2
+    assert old_raw.samefile(old_receipt) and live_raw.samefile(live_receipt)
+    assert not protected_raw.samefile(protected_receipt)
+    assert len(list(old_spool.glob('*/*/WORKER_STATE.json'))) == 1
+
+
 def test_independent_admission_sampling_never_reclaims_or_repeats_scan(tmp_path):
     policy=dict(limit_bytes=50*GIB, roots=[str(tmp_path)], sample_path=str(tmp_path/'STORAGE_USAGE_GATEWAY.json'))
     (tmp_path/'OFFLINE_ACTIVE').touch()
@@ -233,6 +254,25 @@ def test_molecule_storage_splits_sibling_runs_by_default(tmp_path):
                                 proactive=True, measurement_only=True)
     parallel.assert_not_called()
     assert report['used_bytes'] == expected and report['accepting_new_jobs']
+
+
+def test_molecule_storage_spreads_a_small_run_across_existing_walk_lanes(tmp_path):
+    molecule = tmp_path/'runs/molecules/H4'
+    small = molecule/('a'*20)/'independent-search/parts/package/worker'
+    other = molecule/('b'*20)/'independent-search/parts/package/worker'
+    for worker, jobs in ((small, 8), (other, 72)):
+        for number in range(jobs):
+            leaf = worker/str(number)
+            leaf.mkdir(parents=True)
+            (leaf/'result').write_bytes(b'test fixture'*512)
+    (small/'shared').hardlink_to(other/'0/result')
+    roots = [str(molecule)]
+    expected = storage._used_bytes(roots)
+    with patch.object(storage, '_du_output', wraps=storage._du_output) as walk:
+        assert storage._parallel_used_bytes(roots, timeout=10, excluded_paths=[], observations={}) == expected
+    small_batches = [call.args[0] for call in walk.call_args_list
+                     if any(str(path).startswith(str(small)+'/') for path in call.args[0])]
+    assert len(small_batches) >= 3
 
 
 def test_molecule_storage_counts_remaining_files_after_concurrent_removals(tmp_path):

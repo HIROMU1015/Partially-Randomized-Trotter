@@ -502,21 +502,26 @@ def main():
                     break
                 try:
                     result = None
+                    try:
+                        data = json.loads(sample.read_bytes())
+                    except FileNotFoundError:
+                        data = {}
+                    measured = (data.get('report', {})
+                                if data.get('policy') == observer.policy_fingerprint(policy) else {})
+                    spools = [profile['work_dir']]
                     if cleanup_on_completion:
                         parts = sorted(p.parent for p in (directory.parents[1]/'independent-search/parts').glob('*/worker'))
-                        spools = [profile['work_dir'], *(part/'worker' for part in parts)]
-                        result = implementation.reconcile_transferred_workspaces(maintenance_policy, spools)
+                        spools.extend(part/'worker' for part in parts)
+                    if cleanup_on_completion or measured:
+                        result = implementation.reclaim_from_measurement(maintenance_policy, measured,
+                            spools=spools, cache_directories=storage.prefix_caches(profile),
+                            pbs_runs=str(directory.parents[2]), du_timeout=COMPUTE_DU_TIMEOUT)
+                    if cleanup_on_completion and result.get('status') == 'CHECKED':
                         from trottertracks import pf_distributed_preparation
 
                         reconcile = getattr(pf_distributed_preparation, 'reconcile_published_pf_workspaces', None)
-                        if reconcile and result.get('status') == 'CHECKED':
+                        if reconcile:
                             reconcile(parts, maintenance_policy, stop_sampling.is_set)
-                    else:
-                        data = json.loads(sample.read_bytes())
-                        if data['policy'] == observer.policy_fingerprint(policy):
-                            result = implementation.reclaim_from_measurement(maintenance_policy, data['report'],
-                                spools=[profile['work_dir']], cache_directories=storage.prefix_caches(profile),
-                                pbs_runs=str(directory.parents[2]), du_timeout=COMPUTE_DU_TIMEOUT)
                     if result is not None:
                         storage.atomic_json(Path(maintenance_policy['sample_path']), dict(epoch=time.time(), **result))
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
@@ -650,7 +655,7 @@ def main():
                                     if published == prior:
                                         # No new durable capacity measurement.
                                         unavailable()
-                                    if not cleanup_on_completion and result.get('reclaim_pending'):
+                                    if result.get('reclaim_pending'):
                                         maintenance_due.set()
                                 finally:
                                     shared_active.unlink(missing_ok=True)
