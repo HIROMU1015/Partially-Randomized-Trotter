@@ -426,7 +426,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         science_approved=True, refresh_ready=None, submit_standby=None, held=(), flagged_stop=None,
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
         refresh_completions=None, answer_now=None, await_dispatch=None,
-        on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None):
+        on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
+        proposal_estimator=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -888,11 +889,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 requested_stop = 'WORK_SLICE_YIELDED'
                 break
         if balance_horizons:
+            estimate = proposal_estimator() if proposal_estimator is not None else None
             from itertools import groupby
             from operator import itemgetter
             ranked = sorted(((reservation_priority(row), row) for row in proposals), key=itemgetter(0))
             proposals = [row for _, batch in groupby(ranked, key=itemgetter(0))
-                         for row in balance_q3_horizons((row for _, row in batch), lambda row: row)]
+                         for row in balance_q3_horizons((row for _, row in batch), lambda row: row, estimate=estimate)]
         else:
             proposals.sort(key=lambda r: (*reservation_priority(r),
                                           *scaled_reservation_order(r, dispatch_order(r), progressive=progressive)))
@@ -921,7 +923,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     standby.extend(sorted((r for r in layer if r is not None),
                                           key=dispatch_order))
             if balance_horizons:
-                standby = list(balance_q3_horizons(standby, lambda row: row))
+                standby = list(balance_q3_horizons(standby, lambda row: row, estimate=estimate))
             elif progressive:
                 standby.sort(key=dispatch_order)
             submit_standby(choice, standby)

@@ -1972,6 +1972,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         external_incumbent=(context.get('method_cost_incumbents') or {}).get(name),
                                         read_completed=read_completed, refresh_completions=refresh_completions,
                                         after_drain=after_drain if scaled_finalizers is not None else None,
+                                        proposal_estimator=getattr(ex, 'q3_proposal_estimator', None) if executor is not None else None,
                                         held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),
                                         flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None)
                     track_recovery(result)
