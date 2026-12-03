@@ -535,6 +535,8 @@ def test_storage_reservation_is_kept_until_owner_ends(tmp_path):
 
 def test_cleanup_batches_measure_whole_policy_only_once(tmp_path):
     paths=[tmp_path/f'copy-{i:03}' for i in range(65)]
+    for path in paths:
+        path.touch()
     def small_du(command, **kwargs):
         return ''.join(f'4096\t{name}\n' for name in command[command.index('--')+1:])
     with patch.object(storage,'_acknowledged_copies',return_value=[(1,i,path) for i,path in enumerate(paths)]), \
@@ -681,6 +683,27 @@ def test_terminal_copy_ledger_reuses_estimates_and_invalidates_changed_paths(tmp
         assert measure.call_count==3
         ledger.retain([])
         assert not ledger.entries
+
+
+def test_terminal_copy_estimates_survive_concurrent_completion_cleanup(tmp_path):
+    first, second = tmp_path/'first', tmp_path/'second'
+    first.write_bytes(b'first')
+    second.write_bytes(b'second')
+    ledger = storage.TerminalCopyLedger()
+
+    def measure(*args, **kwargs):
+        first.unlink()
+        raise subprocess.CalledProcessError(1, args[0], output=f'4096\t{second}\n',
+                                            stderr=f'du: {first}: No such file or directory')
+
+    with patch.object(storage, '_du_output', side_effect=measure):
+        assert ledger.sizes([str(first), str(second)], 10) == {str(second): 4096}
+    assert ledger.sizes([str(first), str(second)], 10) == {str(second): 4096}
+    second.write_bytes(b'changed')
+    with patch.object(storage, '_du_output', side_effect=subprocess.CalledProcessError(
+            1, ['du'], stderr='du: Permission denied')):
+        with pytest.raises(subprocess.CalledProcessError):
+            ledger.sizes([str(second)], 10)
 
 
 def test_incremental_storage_ledger_matches_du_with_hardlinks_sparse_mutation_and_delete(tmp_path):

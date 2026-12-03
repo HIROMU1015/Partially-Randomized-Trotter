@@ -1435,10 +1435,20 @@ class TerminalCopyLedger:
         with self.lock:
             result={name:self.entries[name][1] for name in paths if signatures[name] is not None
                     and name in self.entries and self.entries[name][0]==signatures[name]}
-        missing=[name for name in paths if name not in result]
+        missing=[name for name in paths if name not in result and signatures[name] is not None]
         if missing:
-            raw=_du_output(['du','--summarize','--block-size=1','--count-links','--',*missing],
-                           text=True,stderr=subprocess.PIPE,timeout=timeout)
+            command = ['du','--summarize','--block-size=1','--count-links','--',*missing]
+            try:
+                raw=_du_output(command, text=True,stderr=subprocess.PIPE,timeout=timeout)
+            except subprocess.CalledProcessError as error:
+                # Normal candidate cleanup may remove a path while this
+                # advisory sizing pass is reading it. Keep only the measured
+                # estimates and allow the other verified copies to be retired.
+                errors = (error.stderr or '').splitlines()
+                if error.returncode != 1 or not errors or not all(
+                        'No such file or directory' in line for line in errors):
+                    raise
+                raw = error.output or ''
             measured={name:int(size) for size,name in (line.split('\t',1) for line in raw.splitlines())}
             result.update(measured)
             with self.lock:
