@@ -607,7 +607,7 @@ def coverage_holds(directory, db):
 PREPARATION_OPERATOR_STOP = 'OPERATOR_PBS_ATTEMPT_STOP'
 
 
-def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stopped_preparation=()):
+def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stopped_preparation=(), held_attempt=None):
     """Classify strictly proved, uncollected H-chain preparation exits.
 
     The old record stays UNKNOWN and its evidence stays intact. Only a
@@ -616,6 +616,7 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
     from .rpe_dry_check_recovery import dry_check_rejection, supervisor_prelaunch_rejection
     from .rpe_q3_store import digest
     import fcntl
+    from contextlib import nullcontext
     part = Path(part)
     root = part.parents[2]
     if (read(part/'STOP_REQUESTED.json') or {}).get('reason') != 'PBS_BLOCK_HANDOFF':
@@ -627,6 +628,8 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
             "SELECT job_id,method,attempt_id,request_sha256,request,detail,completion_sha256 "
             "FROM jobs WHERE state='UNKNOWN' AND method LIKE 'PREPARATION:%'"):
         try:
+            if held_attempt is not None and part/'worker'/str(jid)/str(attempt) != held_attempt:
+                continue
             if not all(isinstance(x,str) and Path(x).name==x and x not in ('','.','..')
                        for x in (jid,attempt,method)) or completion:
                 continue
@@ -722,8 +725,11 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                     or Path(n).is_absolute() or '..' in Path(n).parts or not n
                     or (worker/n).exists() for n in outputs)):
                 continue
-            with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
-                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            # The same-RUN release reconciler already owns this exact
+            # attempt lock throughout its proof and queue transaction.
+            with (nullcontext() if held_attempt==worker else (worker/'WORKER_PROCESS.lock').open('rb')) as lock:
+                if lock is not None:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 yield dict(job_id=jid,method=method,state='UNKNOWN',attempt_id=attempt,
                     request_sha256=sha,reason=reason,session_ended=True,
                     resource_released=True,session=session['session'],pbs_job=owner['pbs_job_id'])

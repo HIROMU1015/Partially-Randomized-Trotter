@@ -129,6 +129,7 @@ class JobStore:
                     compressed BLOB NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS q3_technical_redispatch ON events(job_id) WHERE event='Q3_TECHNICAL_REQUEUED';
+                CREATE INDEX IF NOT EXISTS preparation_release_retry ON events(job_id) WHERE event='PREPARATION_RELEASE_REQUEUED';
                 CREATE INDEX IF NOT EXISTS pbs_buffer_redispatch ON events(job_id) WHERE event='PBS_READY_BUFFER_REQUEUED';
                 CREATE INDEX IF NOT EXISTS prelaunch_redispatch
                     ON events(job_id) WHERE event='REDISPATCH_AFTER_DRY_CHECK';
@@ -678,6 +679,15 @@ class JobStore:
         return bool(plan and self.commit_technical_q3_retry(plan, budget, directory))
 
     def commit_technical_q3_retry(self, plan, budget, directory):
+        return self._commit_attempt_retry(plan,budget,directory,event='Q3_TECHNICAL_REQUEUED')
+
+    def commit_release_compile_retry(self, plan, budget, directory):
+        from .rpe_pbs_release_interruption import release_compile
+        if not release_compile(plan[0]) or plan[1].get('reason') != 'PBS_RELEASE_COMPILE_INTERRUPTED':
+            return False
+        return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
+
+    def _commit_attempt_retry(self, plan, budget, directory, *, event):
         """Revalidate the exact observed owner and budget before retiring the attempt."""
         from .rpe_q3_recovery import archive_attempt, evidence_version
 
@@ -701,12 +711,13 @@ class JobStore:
             archive_attempt(directory, archive)
             previous_attempt = {k:row[k] for k in ('host_id','attempt_id','request_sha256','assigned_epoch',
                 'started_epoch','completed_epoch','adopted_epoch','completion_sha256','state','detail')}
-            self._event(db, job_id, 'Q3_TECHNICAL_REQUEUED', dict(original=previous_attempt,
+            self._event(db, job_id, event, dict(original=previous_attempt,
                         reason=proof['reason'], retry=proof, charged=charge, retry_number=previous_count+1))
             db.execute("""UPDATE jobs SET state='QUEUED',host_id=NULL,attempt_id=NULL,assigned_epoch=NULL,
                        started_epoch=NULL,completed_epoch=NULL,adopted_epoch=NULL,completion_sha256=NULL,
                        updated_epoch=?,detail=? WHERE job_id=?""",
-                       (time.time(),canonical(dict(technical_q3_recovery=True)),job_id))
+                       (time.time(),canonical(dict(technical_q3_recovery=True) if event=='Q3_TECHNICAL_REQUEUED'
+                                                else dict(release_compile_recovery=True)),job_id))
             return True
 
     def unadopted_results(self, method):
@@ -790,8 +801,9 @@ class JobStore:
     def _retry_charges(db, method):
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone() is None:
             return 0  # legacy receipts without a retry event ledger
-        return db.execute("""SELECT COALESCE(sum(json_extract(events.detail,'$.charged')),0)
-            FROM events JOIN jobs USING(job_id) WHERE method=? AND event='Q3_TECHNICAL_REQUEUED'""", (method,)).fetchone()[0]
+        event = 'PREPARATION_RELEASE_REQUEUED' if method.startswith('PREPARATION:') else 'Q3_TECHNICAL_REQUEUED'
+        return db.execute(f"""SELECT COALESCE(sum(json_extract(events.detail,'$.charged')),0)
+            FROM events JOIN jobs USING(job_id) WHERE method=? AND event='{event}'""", (method,)).fetchone()[0]
 
     @staticmethod
     def _counts(db, method, condition=" AND state!='CANCELLED'"):
@@ -839,8 +851,13 @@ class JobStore:
 
     def preparation_reservations(self):
         with self._connection() as db:
-            return dict(db.execute("""SELECT substr(method,13),count(*) FROM jobs
+            reservations = dict(db.execute("""SELECT substr(method,13),count(*) FROM jobs
                 WHERE method LIKE 'PREPARATION:%' AND state!='CANCELLED' AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1 GROUP BY method"""))
+            for stage,charged in db.execute("""SELECT substr(method,13),COALESCE(sum(json_extract(events.detail,'$.charged')),0)
+                    FROM events JOIN jobs USING(job_id) WHERE event='PREPARATION_RELEASE_REQUEUED'
+                    GROUP BY method"""):
+                reservations[stage]=reservations.get(stage,0)+charged
+            return reservations
 
     def reserve(self, method, job_id, request, budget, approved, contract=None, eligibility=None):
         with self._connection(write=True) as db:

@@ -1019,7 +1019,7 @@ def validate_release_update(update):
     """Only transport and node-local queue supply may change at a version handoff."""
     if (not isinstance(update, dict)
             or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
-                              'q3_drain_grace_seconds'}
+                              'q3_drain_grace_seconds','compile_drain_grace_seconds'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
@@ -1029,9 +1029,9 @@ def validate_release_update(update):
                 or not Path(launcher['path']).is_absolute()
                 or not re.fullmatch(r'[0-9a-f]{64}', launcher['sha256'])):
             raise ValueError('Invalid fixed release launcher')
-    if ('q3_drain_grace_seconds' in update and
-            (type(update['q3_drain_grace_seconds']) is not int or update['q3_drain_grace_seconds'] < 0)):
-        raise ValueError('Release Q3 interruption grace must be a nonnegative integer')
+    for field in ('q3_drain_grace_seconds','compile_drain_grace_seconds'):
+        if field in update and (type(update[field]) is not int or update[field] < 0):
+            raise ValueError('Release interruption grace must be a nonnegative integer: '+field)
     if 'share_peer_costs' in update and type(update['share_peer_costs']) is not bool:
         raise ValueError('Peer cost sharing must be explicitly boolean')
     supply = update.get('controller_supply', {})
@@ -1187,13 +1187,15 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
     started = time.monotonic()
     deadline = started+wait_seconds
     grace = update.get('q3_drain_grace_seconds')
-    if grace is not None:
+    compile_grace = update.get('compile_drain_grace_seconds')
+    graces = [v for v in (grace,compile_grace) if v is not None]
+    if graces:
         # The current entry also supports an older pinned worker. New
         # allocation parents independently make requests on their own node.
         # The helper serializes exact per-package request publication.
         sys.path[:0]=[str(Path(update['worker_root'])/'src'),str(Path(update['worker_root'])/'scripts')]
         from rpe_pbs_release_interruption import request_interruptions, reconcile_interruptions
-        next_interrupt = started+grace
+        next_interrupt = started+min(graces)
     pending = set(sessions)
     while True:
         if (root/'independent-search/STOP_REQUESTED.json').exists():
@@ -1215,7 +1217,7 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
             pending.remove(host)
         if not pending:
             inventory=ended_inventory(plan_path,sessions)
-            if grace is not None and inventory['status']=='HOLD':
+            if graces and inventory['status']=='HOLD':
                 restored=reconcile_interruptions(plan_path,sessions,update,inventory)
                 if restored:
                     inventory=ended_inventory(plan_path,sessions)
@@ -1224,11 +1226,16 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
         remaining=deadline-now
         if remaining <= 0:
             return dict(status='RELEASE_DRAIN_PENDING',sessions=sessions,pending=sorted(pending))
-        if grace is not None and now>=next_interrupt:
+        if graces and now>=next_interrupt:
             # This local fallback also covers the first upgrade from a
             # worker lacking the fast drain protocol. Never signal remotely;
             # the exact supervisor on this physical node owns the adapter.
-            request_interruptions(plan_path,sessions,update)
+            if compile_grace is None:
+                request_interruptions(plan_path,sessions,update)
+            else:
+                request_interruptions(plan_path,sessions,update,
+                    include_q3=grace is not None and now-started>=grace,
+                    include_compile=now-started>=compile_grace)
             next_interrupt=time.monotonic()+5
         time.sleep(min(2,max(0,deadline-time.monotonic())))
 

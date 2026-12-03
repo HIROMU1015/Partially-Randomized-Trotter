@@ -1308,13 +1308,19 @@ class OfflineSearch:
             if not queue.is_file():
                 return False
             with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
-                rows=db.execute("SELECT job_id,method,state,attempt_id,request_sha256,detail FROM jobs "
+                rows=db.execute("SELECT job_id,method,state,attempt_id,request_sha256,detail,request FROM jobs "
                     "WHERE state IN ('ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER','UNKNOWN')").fetchall()
-            for job,method,state,attempt,sha,detail in rows:
-                if state != 'UNKNOWN' or method.startswith('PREPARATION:') or not attempt:
+            from .rpe_pbs_release_interruption import release_compile, compile_outputs_absent
+            for job,method,state,attempt,sha,detail,raw_request in rows:
+                if state != 'UNKNOWN' or not attempt:
                     return False
                 detail=json.loads(detail)
                 worker=self.part/'worker'/job/attempt
+                if method.startswith('PREPARATION:'):
+                    row=dict(method=method,request=json.loads(raw_request))
+                    if (not release_compile(row) or not compile_outputs_absent(row,worker)
+                            or detail.get('reason')!='OPERATOR_PBS_ATTEMPT_STOP'):
+                        return False
                 marker=read(worker/'PBS_RELEASE_HANDOFF_RETRY.json')
                 owner=marker['owner']
                 proof=detail.get('pbs_attempt_exit') or {}
@@ -1350,24 +1356,32 @@ class OfflineSearch:
 
     def _fast_release_interruptions(self, now, update):
         """Each compute node initiates only its own approved release stops."""
-        if (not isinstance(update,dict) or 'q3_drain_grace_seconds' not in update
+        if (not isinstance(update,dict) or not any(k in update for k in ('q3_drain_grace_seconds','compile_drain_grace_seconds'))
                 or not self.independent or self.part is None
                 or (self.directory/'STOP_REQUESTED.json').exists()):
             return False
         from .rpe_pbs_release_interruption import release_q3_grace, request_part_interruptions
         grace=release_q3_grace(update)
-        if grace is None:
+        compile_grace=update.get('compile_drain_grace_seconds')
+        graces=[v for v in (grace,compile_grace) if type(v) is int and v>=0]
+        if not graces:
             return False
         since=getattr(self,'release_q3_since',None)
         if since is None:
             self.release_q3_since=since=now
-        if now-since<grace or now<getattr(self,'release_q3_check',0):
+        if now-since<min(graces) or now<getattr(self,'release_q3_check',0):
             return True
         self.release_q3_check=now+5
         allocation=Path(self.profile['pbs']['allocation_dir'])
         try:
-            request_part_interruptions(self.part,allocation.parents[1],
-                {self.profile['host_id']:allocation.name},update)
+            if compile_grace is None:
+                request_part_interruptions(self.part,allocation.parents[1],
+                    {self.profile['host_id']:allocation.name},update)
+            else:
+                request_part_interruptions(self.part,allocation.parents[1],
+                    {self.profile['host_id']:allocation.name},update,
+                    include_q3=grace is not None and now-since>=grace,
+                    include_compile=now-since>=compile_grace)
         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
             pass  # Exact evidence is required; a transient failure is retried.
         return True

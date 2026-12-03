@@ -27,10 +27,33 @@ def optional(path):
         return None
 
 
+def release_compile(row):
+    request = row.get('request') or {}
+    prep = request.get('preparation') or {}
+    return (row.get('method') == 'PREPARATION:compile' and request.get('method') == 'HCHAIN'
+            and request.get('route',{}).get('kind') == 'preparation'
+            and prep.get('provider') == 'HCHAIN_SCOPED' and prep.get('stage') == 'compile')
+
+
+def compile_outputs_absent(row, worker):
+    outputs = row['request']['preparation'].get('outputs')
+    return (isinstance(outputs,list) and bool(outputs) and all(
+        isinstance(name,str) and bool(name) and not Path(name).is_absolute()
+        and '..' not in Path(name).parts and not (worker/name).exists() for name in outputs))
+
+
+def release_budget(round_spec, row):
+    if release_compile(row):
+        return round_spec['executor']['distributed']['preparation']['budgets']['compile']
+    return round_spec['max_new_q3_per_method'][row['method']]
+
+
 def locations(part, row):
-    if not all(isinstance(row.get(key),str) and re.fullmatch(r'[A-Za-z0-9_-]+',row[key])
-               for key in ('job_id','attempt_id','method')) or row['method'].startswith('PREPARATION:'):
-        raise ValueError('Only exact Q3 attempts may be interrupted')
+    if (not all(isinstance(row.get(key),str) and re.fullmatch(r'[A-Za-z0-9_-]+',row[key])
+                for key in ('job_id','attempt_id'))
+            or not (release_compile(row) or (isinstance(row.get('method'),str)
+                and re.fullmatch(r'[A-Za-z0-9_-]+',row['method'])))):
+        raise ValueError('Only exact Q3 or HCHAIN_SCOPED compile attempts may be interrupted')
     jid, attempt = row['job_id'], row['attempt_id']
     paths = (part/'worker'/jid/attempt, part/'jobs'/row['method']/jid,
              part/'distributed/transfers'/jid/attempt)
@@ -49,7 +72,7 @@ def owned_attempt(part, row, root, sessions):
             or owner.get('supervisor_pid') != read(worker/'SUPERVISOR_STARTED.json').get('pid')
             or read(job/'REQUEST.json') != row['request'] or assignment.get('request') != row['request']
             or digest(row['request']) != row['request_sha256']
-            or row['request'].get('route',{}).get('kind') == 'preparation'):
+            or row['request'].get('route',{}).get('kind') == 'preparation' and not release_compile(row)):
         raise ValueError('Attempt ownership differs from the fixed queue')
     start = read(root/'allocations'/owner['token']/'SESSION_START.json')
     if owner['pbs_job_id'] != start['job_id']:
@@ -105,7 +128,7 @@ def _current_drain(root, part, token, update):
             and not (root/'allocations'/token/'SESSION_END.json').exists())
 
 
-def request_part_interruptions(part, root, sessions, update):
+def request_part_interruptions(part, root, sessions, update, *, include_compile=False, include_q3=True):
     """Request only positively owned, retry-budgeted Q3s in the local block.
 
     A finite entry and the allocation parent may overlap. Serialize only
@@ -126,11 +149,14 @@ def request_part_interruptions(part, root, sessions, update):
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             return []
-        limits=read(part/'ROUND.json')['max_new_q3_per_method']
+        round_spec=read(part/'ROUND.json')
         with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
             db.row_factory=sqlite3.Row
             rows=[JobStore._decoded(row) for row in db.execute(
-                "SELECT * FROM jobs WHERE state IN ('RUNNING','UNKNOWN') AND method NOT LIKE 'PREPARATION:%'")]
+                "SELECT * FROM jobs WHERE state IN ('RUNNING','UNKNOWN') AND "
+                "(method NOT LIKE 'PREPARATION:%' OR method='PREPARATION:compile')")]
+            rows=[r for r in rows if (include_compile and release_compile(r)
+                    or include_q3 and not r['method'].startswith('PREPARATION:'))]
             outstanding={}
             already=set()
             uncertain_methods=set()
@@ -162,14 +188,15 @@ def request_part_interruptions(part, root, sessions, update):
                     worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
                     if not live_supervisor(worker,owner):
                         continue
-                    limit=limits[row['method']]
+                    limit=release_budget(round_spec,row)
                     if limit!='UNLIMITED' and (type(limit) is not int or
                             JobStore._counts(db,row['method'])+outstanding.get(row['method'],0)+1>limit):
                         continue
                     state=read(worker/'WORKER_STATE.json')
                     if (state['state']!='RUNNING' or (worker/'PROCESS_RETURN.json').exists()
+                            or release_compile(row) and not compile_outputs_absent(row,worker)
                             or any(potential_scientific_evidence(p,allow_attempt_stop=p==worker)
-                                   or any((p/name).exists() for name in ('OUTCOME.json','API_RETURN.json'))
+                                   or any((p/name).exists() for name in ('OUTCOME.json','API_RETURN.json','PREPARATION_RECEIPT.json','COLLECTED_OUTCOME.json'))
                                    for p in (worker,job,transfer))
                             or retry_blocked_by_detail(row['detail'],historical=True)):
                         continue

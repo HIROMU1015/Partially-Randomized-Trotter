@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicit release-only Q3 interruption and exact same-RUN replay.
+"""Explicit release-only Q3/compile interruption and exact same-RUN replay.
 
 Use the existing attempt supervisor even with an older worker. A permanent
 attempt STOP, scientific verdict, or missing exit evidence is never replayed.
@@ -23,10 +23,11 @@ from rpe_pbs_file_assignment import (read, encode, exact_file, on_compute_node,
     validate_release_update)
 from trottertracks import rpe_pbs_attempt_control as attempt_control
 from trottertracks.rpe_q3_recovery import (potential_scientific_evidence, interrupted_signal,
-    retry_blocked_by_detail, retry_blocked_by_saved_evidence)
+    retry_blocked_by_detail, retry_blocked_by_saved_evidence, ended_preparation_holds)
 from trottertracks.rpe_q3_store import JobStore
 from trottertracks.rpe_pbs_release_interruption import (
-    RELEASE_RETRY, locations, owned_attempt, release_q3_grace, request_part_interruptions)
+    RELEASE_RETRY, locations, owned_attempt, release_q3_grace, request_part_interruptions,
+    release_compile, release_budget)
 
 def optional(path):
     try:
@@ -59,7 +60,7 @@ def context(plan_path, sessions, update):
     return root, plan
 
 
-def request_interruptions(plan_path, sessions, update):
+def request_interruptions(plan_path, sessions, update, *, include_compile=False, include_q3=True):
     """The finite compute entry uses the same local request path as the worker."""
     root,plan = context(plan_path,sessions,update)
     requested=[]
@@ -68,7 +69,8 @@ def request_interruptions(plan_path, sessions, update):
             raise ValueError('Invalid package identity')
         part=root/'independent-search/parts'/package['id']
         try:
-            requested.extend(request_part_interruptions(part,root,sessions,update))
+            requested.extend(request_part_interruptions(part,root,sessions,update,
+                    include_compile=include_compile,include_q3=include_q3))
         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
             continue  # A later local request can recheck the same exact evidence.
     return requested
@@ -113,6 +115,28 @@ def release_retry_plan(store, part, row, root, sessions, update):
     return row,retry,count,versions
 
 
+def release_compile_retry_plan(store, part, row, root, sessions, update, inventory):
+    if not release_compile(row):
+        return None
+    worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
+    if (optional(worker/RELEASE_RETRY)!=dict(owner=owner,release_update=update)
+            or optional(worker/attempt_control.REQUEST)!=owner):
+        return None
+    with store._connection() as db:
+        holds=list(ended_preparation_holds(part,db,inventory['sessions'],
+                    retry_stopped_preparation={(row['job_id'],row['attempt_id'])},held_attempt=worker))
+        if not any(all(hold.get(k)==row[k] for k in attempt_control.IDENTITY) for hold in holds):
+            return None
+        count=db.execute("SELECT count(*) FROM events WHERE job_id=? AND event='PREPARATION_RELEASE_REQUEUED'",
+                         (row['job_id'],)).fetchone()[0]
+    versions={}
+    if retry_blocked_by_saved_evidence((worker,job,transfer),historical=True,versions=versions):
+        return None
+    proof=dict(owner,reason='PBS_RELEASE_COMPILE_INTERRUPTED',scientific_execution_started=True,
+               release_update=update)
+    return row,proof,count,versions
+
+
 def reconcile_interruptions(plan_path, sessions, update, inventory):
     """Only after all old sessions have exited normally; keep the original budget."""
     root,plan=context(plan_path,sessions,update)
@@ -137,21 +161,24 @@ def reconcile_interruptions(plan_path, sessions, update, inventory):
             if (root/'independent-search/STOP_REQUESTED.json').exists():
                 raise ValueError('Permanent RUN STOP')
             store=JobStore(part/'distributed/QUEUE.sqlite3')
-            limits=read(part/'ROUND.json')['max_new_q3_per_method']
+            round_spec=read(part/'ROUND.json')
             for entry in unresolved:
-                if entry['method'].startswith('PREPARATION:'):
-                    continue
                 row=store.row(entry['job_id'])
                 if row is None or any(row[k]!=entry[k] for k in ('method','state',*attempt_control.IDENTITY)):
                     continue
                 try:
+                    if row['method'].startswith('PREPARATION:') and not release_compile(row):
+                        continue
                     worker,job,_=locations(part,row)
                     if not (worker/RELEASE_RETRY).is_file():
                         continue
                     with (worker/'WORKER_PROCESS.lock').open('rb') as owner_lock:
                         fcntl.flock(owner_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                        retry=release_retry_plan(store,part,row,root,sessions,update)
-                        if retry and store.commit_technical_q3_retry(retry,limits[row['method']],job):
+                        compile_retry=release_compile(row)
+                        retry=(release_compile_retry_plan(store,part,row,root,sessions,update,inventory)
+                               if compile_retry else release_retry_plan(store,part,row,root,sessions,update))
+                        commit=store.commit_release_compile_retry if compile_retry else store.commit_technical_q3_retry
+                        if retry and commit(retry,release_budget(round_spec,row),job):
                             restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
                 except (OSError,ValueError,KeyError,TypeError):
                     continue
@@ -159,7 +186,7 @@ def reconcile_interruptions(plan_path, sessions, update, inventory):
 
 
 def run(plan_path,sessions,update,*,wait_seconds=600):
-    if release_q3_grace(update) is not None:
+    if release_q3_grace(update) is not None or update.get('compile_drain_grace_seconds') is not None:
         # The normal entry owns the explicit grace and the reconciliation.
         return dict(inventory=drain_and_inventory(plan_path,sessions,update,wait_seconds=wait_seconds),
                     mode='FAST_RELEASE_DRAIN')
@@ -189,16 +216,19 @@ def main():
     parser.add_argument('--session',action='append',required=True)
     parser.add_argument('--release-file',type=Path,required=True)
     parser.add_argument('--wait-seconds',type=float,default=600)
+    parser.add_argument('--include-compile',action='store_true',help='Explicitly include HCHAIN_SCOPED compile during this same-RUN release drain')
     mode=parser.add_mutually_exclusive_group()
-    mode.add_argument('--request-only',action='store_true',help='Interrupt Q3 during an already requested version drain')
+    mode.add_argument('--request-only',action='store_true',help='Interrupt eligible attempts during an already requested version drain')
     mode.add_argument('--reconcile-only',action='store_true',help='Reconcile only after all old sessions ended')
     args=parser.parse_args()
     sessions=dict(s.split('=',1) for s in args.session)
     if len(sessions)!=len(args.session):
         parser.error('Repeated session host')
+    if args.include_compile and not args.request_only:
+        parser.error('--include-compile applies to an already requested release drain')
     update=read(args.release_file)
     if args.request_only:
-        result=dict(requested=request_interruptions(args.plan,sessions,update))
+        result=dict(requested=request_interruptions(args.plan,sessions,update,include_compile=args.include_compile))
     elif args.reconcile_only:
         inventory=ended_inventory(args.plan,sessions)
         restored=reconcile_interruptions(args.plan,sessions,update,inventory) if inventory['status']=='HOLD' else []
