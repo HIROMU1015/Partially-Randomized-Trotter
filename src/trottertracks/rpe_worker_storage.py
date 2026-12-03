@@ -2932,7 +2932,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     for _ in range(2):
                         if storage_stopping():
                             break
-                        archived = compact(part,max_bundles=24,apply=True,active=True)
+                        archived = compact(part,max_bundles=24,apply=True,active=True,
+                                           reconcile_shared=bool(target_bytes),throttle_shared=True)
                         net = max(0,archived.get('net_bytes',0))
                         extra['reclaimed_delivery_bytes'] += net
                         publish_progress('DELIVERY_CACHE')

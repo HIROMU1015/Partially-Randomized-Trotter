@@ -895,6 +895,48 @@ def test_ended_pbs_orphan_delivery_compaction(tmp_path,cold,active,monkeypatch):
         assert set(catalog.iterdir())==previous
         assert all(not cache.path(hashes[i]).exists() for i in selected)
 
+        # Earlier releases could archive the central bundle while leaving
+        # an independently allocated worker copy. A fresh queue reference
+        # must protect that copy; once settled the verified archive suffices.
+        sha = hashes[3]
+        leftover = root.parents[3]/'cache/artifacts'/sha[:2]/sha
+        leftover.write_bytes((tmp_path/'3.bundle').read_bytes())
+        with sqlite3.connect(root/'distributed/QUEUE.sqlite3') as db:
+            db.execute('INSERT INTO jobs VALUES (?,?,?,?)',('new-queued','PREPARATION:signal','QUEUED',sha))
+        assert compact(root,apply=True,active=True)['status']=='NO_UNREFERENCED_BUNDLES'
+        assert leftover.is_file()
+        with sqlite3.connect(root/'distributed/QUEUE.sqlite3') as db:
+            db.execute("DELETE FROM jobs WHERE job_id='new-queued'")
+        other = root.parent/'other'/'distributed'/'QUEUE.sqlite3'
+        other.parent.mkdir(parents=True)
+        with sqlite3.connect(other) as db:
+            db.execute('CREATE TABLE jobs(job_id TEXT, method TEXT, state TEXT, request TEXT)')
+            db.execute('INSERT INTO jobs VALUES (?,?,?,?)',('other-queued','PREPARATION:signal','QUEUED',sha))
+        assert compact(root,apply=True,active=True)['status']=='NO_UNREFERENCED_BUNDLES'
+        assert leftover.is_file()
+        with sqlite3.connect(other) as db:
+            db.execute("DELETE FROM jobs")
+        original_bytes = leftover.read_bytes()
+        # A valid archive does not authorize a deletion of a mismatched
+        # local file, even when it still has a valid Git bundle header.
+        with leftover.open('ab') as stream:
+            stream.write(b'corrupt')
+        assert compact(root,apply=True,active=True)['status']=='NO_UNREFERENCED_BUNDLES'
+        assert leftover.is_file()
+        leftover.write_bytes(original_bytes)
+        result2 = compact(root,apply=True,active=True)
+        assert result2['status']=='SHARED_CACHE_RECONCILED' and result2['net_bytes']>0
+        assert not leftover.exists()
+        restore_cache_bundle(Path(result['archive']),sha,cache.root)
+        assert cache.path(sha).read_bytes()==(tmp_path/'3.bundle').read_bytes()
+        # With two separately allocated live copies, sharing must preserve
+        # both paths and their exact bytes, even when reused by a queue.
+        leftover.write_bytes(cache.path(sha).read_bytes())
+        with sqlite3.connect(root/'distributed/QUEUE.sqlite3') as db:
+            db.execute('INSERT INTO jobs VALUES (?,?,?,?)',('new-queued','PREPARATION:signal','QUEUED',sha))
+        assert compact(root,apply=True,active=True)['status']=='SHARED_CACHE_RECONCILED'
+        assert leftover.samefile(cache.path(sha))
+
 
 @pytest.mark.parametrize('parent_exists', [False, True])
 def test_running_cache_discovers_new_delivery_catalog_without_rescan_per_hash(tmp_path, monkeypatch, parent_exists):

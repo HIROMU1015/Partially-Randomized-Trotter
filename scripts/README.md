@@ -401,6 +401,7 @@ worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resu
 ### PBSだけで完結するRUNのファイル割当（2026-11-30）
 
 新規PBS単独探索では `rpe_pbs_file_assignment.py` をRomuTail上で使用する。
+既存の同一RUN・同一物理予約を新版へ切り替える場合は、`rpe_pbs_rollout.py` の計画表示と明示的な `--execute` を使用できる。必要なら `--stage-runtime` で固定版を構築・転送・配置し、その後のdrain・inventory・prepare・配送・適用を既存の入口でまとめる。
 通常Prepareで固定したRUNを対象に、明示的な開始指示のもと `--prepare RUN --output PACKET
 --remote-packet REPORT_DIRECTORY --remote-script GATEWAY.pyz --instruction ...` を実行する。
 通常Startのpreflightと所有確認を経て、単一ノードならPBS全候補を1つの独立packageにまとめる。

@@ -1424,6 +1424,19 @@ python3 -B scripts/rpe_pbs_file_assignment.py \
 
 通常の短縮経路は、工程2・3を計算ノード上の `--drain-and-inventory-for-release-update PLAN --release-file UPDATE --session HOST=TOKEN …` にまとめ、工程4・5をRomuTail側の `--prepare-release-update … --publish-after-prepare` にまとめる。終了待ちは計算ノード側で行い、毎回SSHを再接続しない。`--drain-wait-seconds`（既定600秒）は入口の待機時間だけであり、科学計算や予約の制限ではない。待機が満了した場合は `RELEASE_DRAIN_PENDING` を返し、STOP要求と所有を保持する。旧keeperで直接適用が必要な場合のみ、追加の計算ノード内 `--apply` を行う。配送受理と新版探索開始は区別する。接続障害時は既存の選択packet・終了証拠から照合を再開し、RomuTailの常設監視を新設しない。
 
+複数分子に共通の手元CLI `scripts/rpe_pbs_rollout.py` も使用できる。現在選択されたpacket・新版更新JSON（手元と配置済み同一内容）・配送inbox・実際の物理予約を指定する。
+
+```bash
+python3 -B scripts/rpe_pbs_rollout.py \
+  --prior PREVIOUS_PACKET --output NEW_PACKET \
+  --release-file UPDATE.json --remote-release-file /compute/path/UPDATE.json \
+  --remote-packet HOST=/compute/path/INBOX \
+  --node HOST=JOB_ID@COMPUTE_NODE \
+  --ssh-user USER --known-hosts KNOWN_HOSTS
+```
+
+複数nodeの場合は `--node` と `--remote-packet` を各hostについて指定する（共通inboxなら一つの絶対pathでも可）。保存済みのsession状態票から物理job・nodeを得る場合は `--node` の代わりに `--status-file HOST=STATUS_JSON` を用いる。固定配置前の場合は `--stage-runtime` を指定できる。更新JSONの正確なcommitから手元で必要な運用部分だけのGit packを作り、必要なら既存のlauncher更新入口で作成した固定launcherを `--launcher-file` に指定し、計算ノード内で配置・照合する。原本の科学SOURCEは変えず、配置済み固定版が異なる場合は上書きしない。既定は手元だけの計画表示。`--execute` を明示した場合に限り、元予約内の確認から drain、正常終了inventory、通常prepare、配送、元node内のapply、起動状態の一回の確認まで進む。新規予約投入・物理予約解除・常設監視は行わない。HOLDや待機満了では勝手に再接続せず、次の明示操作で同じ選択・終了証拠から再開する。配送済みでも実際のsession起動・controller活動を確認できなければ `ATTACH_PENDING` を返す。SSH接続上限は60秒、ホスト鍵の厳密照合を維持する。
+
 停止時間の短縮を利用者が許可した高速切替では、更新JSONに `"q3_drain_grace_seconds": 30` を指定して通常の `--drain-and-inventory-for-release-update` を使用する。通常の自然終了を約30秒待ち、その後も生存している再試行可能なQ3について各割当内のsupervisorに版切替専用STOPを要求する。有限予算では、既に中断し未復帰の試行の追加chargeも含めて再試行可能なものに限る。永久STOP、科学STOP、未回収結果、予算不足の試行、準備のcompile/audit/signalは勝手に中断しない。新版workerは各物理nodeでこの処理を自律的に実行する。旧版からの最初の更新では通常入口が自nodeについて同じ処理を補完し、旧版の別nodeは必要に応じて下記の既存入口を各割当内で使用する。旧controllerの活動中・未確定試行が0となったことを確認してから15秒で親が通常SIGINTを要求し、途中の反復exportは最終export一回にまとめる。全旧session正常終了後の中断試行復帰とinventoryも同じ入口で行う。15秒・30秒は科学計算そのものの制限ではない。実際の所有・結果保存が終わらなければ待機し、固定の終了期限を設けない。grace指定がない場合は通常drain（自然終了を待つ）が従来どおり既定。
 
 明示的に長時間Q3の中断・同一RUN再試行を許可された版切替では、計算ノード内の `scripts/rpe_pbs_release_interruption.py PLAN --session HOST=TOKEN … --release-file UPDATE` を使用できる。通常停止の内部handoffが設定済みで、元のattempt supervisor、固定要求、元SESSION、実予算に一致するQ3だけが対象。旧workerの既存attempt停止機構を使用し、今回新設した停止要求だけを版切替専用と記録する。既存のattempt STOP・永久RUN STOP・科学STOP・数値結果・未回収結果・不明な所有は再試行しない。全旧sessionの正常終了と各attemptの実際のsignal終了、所有lock、保存済み結果の不存在が確認された後に旧試行を保存・課金し、同じjob/requestを通常QUEUEへ戻す。実行中のattemptの回路条件やMSE条件は変えない。複数nodeの場合、停止要求は該当所有node内で行う。通常の切替では明示指示なしに長時間Q3を中断しない。
@@ -1582,3 +1595,7 @@ H4の固定PF準備を独立PBSで行う場合、`local_shared_git_inputs` が�
 技術的に再試行可能と照合済みのQ3について、保存PF waveの同一configurationの登録済み信号・Q3入力を通常のregistry検証で先に復帰する。旧PR候補は固定catalogまたは完了済みの準備記録から復帰する。適応κの今周期の選択に含まれなくても、既に選択・試行した同じconfigurationとショット配分の復帰に限り、固定の分子・幅・公式・分割・κ範囲・evaluator domainを再確認して扱う。未選択の別配分、別horizonへの展開やその候補の格子全体の完了判定は行わない。準備済みの復帰対象は初期履歴の非同期cohortが終了するのを待たず、通常の先行結果照合を済ませて初期selectorへ登録する。既存MSE判定、回路費用による枝刈り、未解決所有、科学STOP、予算、結果照合を維持する。
 
 H-chainの適応価格処理では、現在の非除外かつ未準備の候補が要求するDIRECT設計のコンパイル葉も確認する。固定graphまたは動的audit/compileの既存所有、保存済み価格葉、および価格枝刈りがあるものを除き、不足した葉だけを通常の固定入力・準備予算・worker受付経路へ登録する。旧RUNの出力がないことだけを別候補や科学的失敗の再計算許可とはしない。
+
+### 旧配送bundleの分子共有artifact cache整理
+
+候補完了時の既存の即時整理に加え、容量圧迫時の既存保守が旧配送indexを照合する。central CASと分子共有CASに別々の同一ファイルが残る場合、内容SHA・通常ファイル・所有・変更なしを照合して両pathを同じinodeへまとめる。元の配送bundleが既に正確なarchiveに保存済みで共有CASに私有コピーだけが残る場合は、元index/receipt・元archiveからの正確な復元、旧化猶予、未確定所有・他part/RUNの参照、退役直前のinodeを確認してから対象だけを削除する。共有CASにしかないartifactや、保存済み科学成果・原本・不明な参照は対象外。容量圧迫がない場合は旧コピーの追加探索を省き、削減のなかったactive partは30分後に再確認する。実効容量は従来どおり実測で判定し、推定削減で受付を許可しない。

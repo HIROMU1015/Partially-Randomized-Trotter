@@ -1835,3 +1835,160 @@ def test_fast_release_drain_one_entry_interrupts_and_reconciles_after_end(tmp_pa
     for invalid in (-1,True,1.5,'30'):
         with pytest.raises(ValueError,match='grace'):
             assignment.validate_release_update(dict(update,q3_drain_grace_seconds=invalid))
+
+
+@pytest.mark.parametrize('hosts',[('pbs-a',),('pbs-a','pbs-b')])
+def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
+    import rpe_pbs_rollout as rollout
+    run,prior,_=prepare(tmp_path,monkeypatch,hosts=hosts)
+    output=tmp_path/'new'
+    release_file=tmp_path/'update.json'
+    update=dict(worker_source='b'*40,worker_root='/fixed/new')
+    put(release_file,update)
+    nodes={h:(f'{i}.test',f'node{i}') for i,h in enumerate(hosts)}
+    args=SimpleNamespace(prior=prior,output=output,release_file=release_file,
+        remote_release_file=Path('/fixed/update.json'),remote_packet=['/fixed/inbox'],
+        node=[h+'='+j+'@'+n for h,(j,n) in nodes.items()],execute=False,
+        drain_wait_seconds=30)
+    old=rollout.packet_rows(prior)
+    calls=[]
+    hold=True
+    end=dict(reason='WORKER_EXIT',returncode=0,epoch=2)
+    def start(h):
+        return dict(job_id=nodes[h][0],epoch=1)
+    def compute(_,alias,binding,*cmd,timeout):
+        h=next(h for h,v in nodes.items() if v==binding)
+        if '-c' in cmd:
+            token=cmd[5]
+            calls.append(('probe',h))
+            if token==old[h][3]['token']:
+                return json.dumps(dict(start=start(h),end=end if not hold else None))
+            return json.dumps(dict(start=start(h),end=None,applied=dict(token=token),
+                state=dict(source_sha=update['worker_source'],independent_active=True)))
+        if '--drain-and-inventory-for-release-update' in cmd:
+            calls.append(('drain',h))
+            assert all(h+'='+old[h][3]['token'] in cmd for h in hosts)
+            return json.dumps(dict(status='HOLD' if hold else 'PASS',
+                sessions={h:dict(session_start=start(h),session_end=end) for h in hosts}))
+        assert '--apply' in cmd
+        calls.append(('apply',h))
+        return '{}'
+    monkeypatch.setattr(rollout,'compute',compute)
+    new={}
+    def prepare_update(prior_,output_,inventory,_,remote_packet,entry,**kw):
+        assert inventory['status']=='PASS'
+        calls.append(('prepare',None))
+        for h,row in old.items():
+            _,path,delivery,spec,root=row
+            updated=deepcopy(spec)
+            updated['token']='f'*31+str(hosts.index(h))
+            delivery=dict(delivery,destination='/fixed/inbox/'+updated['token'],gateway=entry)
+            new[h]=(h,path,delivery,updated,root)
+        put(run/'LAUNCH.json',dict(packet=str(output),previous_packet=str(prior),
+            phase='RELEASE_UPDATE_PREPARED',release_update=update,
+            release_bindings={h:dict(job_id=nodes[h][0]) for h in hosts}))
+    real_rows=rollout.packet_rows
+    monkeypatch.setattr(rollout,'packet_rows',lambda path:new if path==output else real_rows(path))
+    monkeypatch.setattr(assignment,'prepare_interrupted_resume',prepare_update)
+    def publish(path):
+        calls.append(('publish',None))
+        return dict(status='ASSIGNMENT_PUBLISHED')
+    monkeypatch.setattr(assignment,'publish',publish)
+    assert rollout.rollout(args)['status']=='PLAN_ONLY'
+    assert not calls
+    args.execute=True
+    assert rollout.rollout(args)['status']=='HOLD'
+    assert not any(c[0] in ('prepare','publish','apply') for c in calls)
+    hold=False
+    # Multi-node calls use the original reservations; no extra submission.
+    result=rollout.rollout(args)
+    assert result['status']=='INDEPENDENT_ACTIVE'
+    assert {h for stage,h in calls if stage=='apply'}==set(hosts)
+    assert (tmp_path/'new-inventory.json').is_file()
+    calls.clear()
+    assert rollout.rollout(args)['status']=='INDEPENDENT_ACTIVE'
+    assert not any(c[0] in ('prepare','drain','publish','apply') for c in calls)
+    args.node[0]=hosts[0]+'=different.test@node0'
+    calls.clear()
+    with pytest.raises(ValueError,match='inventoried PBS reservations'):
+        rollout.rollout(args)
+    assert not calls
+
+
+def test_rollout_compute_uses_only_attached_node(monkeypatch,tmp_path):
+    import rpe_pbs_rollout as rollout
+    args=SimpleNamespace(identity=None,known_hosts=tmp_path/'known hosts',ssh_user='researcher')
+    def run(cmd,**kw):
+        assert cmd[:4]==['ssh','-T','-J','login']
+        assert 'ConnectTimeout=60' in cmd
+        assert 'StrictHostKeyChecking=yes' in cmd
+        assert cmd[-2]=='researcher@node'
+        import shlex
+        assert shlex.split(cmd[-1])==['/opt/pbs/bin/pbs_attach','-j','123.server','/usr/bin/env',
+            'PBS_JOBID=123.server','PBS_NODEFILE=/var/spool/pbs/aux/123.server','/fixed/python','-B','/fixed/entry','--apply','/fixed/inbox']
+        return '{}'
+    monkeypatch.setattr(subprocess,'check_output',run)
+    assert rollout.compute(args,'login',('123.server','node'),'/fixed/python','-B',
+                           '/fixed/entry','--apply','/fixed/inbox')=='{}'
+
+
+def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
+    import os
+    import socket
+    from rpe_pbs_rollout_stage import build_payload, STAGE, file_sha
+    repo=tmp_path/'repo'
+    repo.mkdir()
+    def git(*cmd):
+        return subprocess.check_output(['git','-C',str(repo),'-c','user.name=fixture',
+            '-c','user.email=fixture@example.invalid',*cmd],text=True,stderr=subprocess.PIPE).strip()
+    git('init','-q')
+    (repo/'scripts').mkdir()
+    (repo/'scripts/rpe_pbs_file_assignment.py').write_text('# fixed entry\n')
+    (repo/'src').mkdir()
+    (repo/'src/固定.py').write_text('# fixed transport\n')
+    (repo/'docs').mkdir()
+    (repo/'docs/raw.data').write_text('not transport')
+    git('add','.');git('commit','-qm','fixture')
+    source=git('rev-parse','HEAD')
+    (repo/'src/固定.py').write_text('# dirty and not authorized\n')
+    payload=tmp_path/'payload';payload.mkdir()
+    launcher=tmp_path/'local.pyz';launcher.write_bytes(b'fixed launcher');launcher.chmod(0o755)
+    runtime=tmp_path/'runtime';release=tmp_path/'release/UPDATE.json'
+    dst=release.parent/'launcher.pyz'
+    update=dict(worker_source=source,worker_root=str(runtime),launcher=dict(path=str(dst),sha256=file_sha(launcher)))
+    manifest=build_payload(payload,repo,update,launcher)
+    assert file_sha(payload/'runtime.pack')==manifest['sha256']
+    job='123.fixture';node=socket.gethostname()
+    nodefile=tmp_path/'nodes';nodefile.write_text(node+'\n')
+    env=dict(os.environ,PBS_JOBID=job,PBS_NODEFILE=str(nodefile))
+    cmd=[sys.executable,'-B','-c',STAGE,str(payload),str(release),
+         assignment.encode(update).decode(),assignment.encode(manifest).decode(),job,node]
+    assert json.loads(subprocess.check_output(cmd,env=env))['status']=='STAGED'
+    assert (runtime/'src/固定.py').read_text()=='# fixed transport\n'
+    assert not (runtime/'docs/raw.data').exists()
+    assert assignment.read(release)==update and dst.read_bytes()==launcher.read_bytes()
+    assert dst.stat().st_mode & 0o100
+    inode=runtime.stat().st_ino
+    assert json.loads(subprocess.check_output(cmd,env=env))['status']=='STAGED'
+    assert inode==runtime.stat().st_ino
+    # A changed fixed release must not be overwritten by a repeat build.
+    (runtime/'src/固定.py').write_text('# changed')
+    with pytest.raises(subprocess.CalledProcessError):
+        subprocess.check_output(cmd,env=env,stderr=subprocess.PIPE)
+    assert (runtime/'src/固定.py').read_text()=='# changed'
+
+
+def test_rollout_status_file_reuses_actual_node_and_checks_session(tmp_path):
+    import rpe_pbs_rollout as rollout
+    spec=dict(token='a'*32)
+    rows={'pbs-a':('pbs-a',None,None,spec,None)}
+    file=tmp_path/'status.json'
+    put(file,dict(token=spec['token'],job='1.test',host='NODE-01.example',
+                  start=dict(job_id='1.test')))
+    assert rollout.status_node_values(['pbs-a='+str(file)],rows,tmp_path,False)==['pbs-a=1.test@node-01']
+    put(file,dict(job='1.test',host='NODE-01.example',
+                  old=dict(token='b'*32),new=dict(token=spec['token'],start=dict(job_id='1.test'))))
+    assert rollout.status_node_values(['pbs-a='+str(file)],rows,tmp_path,False)==['pbs-a=1.test@node-01']
+    put(file,dict(token='b'*32,job='1.test',host='NODE-01.example'))
+    with pytest.raises(ValueError,match='selected session'):
+        rollout.status_node_values(['pbs-a='+str(file)],rows,tmp_path,False)

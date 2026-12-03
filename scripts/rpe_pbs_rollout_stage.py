@@ -1,0 +1,113 @@
+"""Package and place an exact sparse common transport release, not scientific SOURCE."""
+import hashlib
+from pathlib import Path
+import shutil
+import subprocess
+
+from rpe_pbs_file_assignment import encode
+
+PATTERNS = ('/src/','/scripts/','/tools/','/configs/','/schemas/','/pyproject.toml',
+            '/requirements.txt','/requirements-gpu.txt','/AGENTS.md','/PROJECT_MAP.md')
+
+
+def file_sha(path):
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream,'sha256').hexdigest()
+
+
+def build_payload(directory, repository, update, launcher=None):
+    """Build the pack from Git objects, never from a dirty working copy."""
+    directory, repository = Path(directory), Path(repository)
+    source = update['worker_source']
+    selected = {p.strip('/').encode() for p in PATTERNS}
+
+    def git(*args):
+        return subprocess.check_output(['git','-C',str(repository),*args],text=True).strip()
+
+    if git('rev-parse',source+'^{commit}') != source:
+        raise ValueError('Expected the exact transport commit')
+    objects = {source,git('rev-parse',source+'^{tree}')}
+    tree = subprocess.check_output(['git','-C',str(repository),'ls-tree','-r','-t','-z',source])
+    for line in tree.rstrip(b'\0').split(b'\0'):
+        if not line:
+            continue
+        meta,path = line.split(b'\t',1)
+        _,kind,oid = meta.split()
+        if kind == b'tree' or path.split(b'/')[0] in selected:
+            objects.add(oid.decode())
+    pack = directory/'runtime.pack'
+    with pack.open('xb') as stream:
+        subprocess.run(['git','-C',str(repository),'pack-objects','--stdout'],
+                       input=('\n'.join(sorted(objects))+'\n').encode(),stdout=stream,check=True)
+    manifest = dict(head=source,target=update['worker_root'],patterns=PATTERNS,
+                    sha256=file_sha(pack))
+    if binding := update.get('launcher'):
+        if launcher is None or file_sha(launcher) != binding['sha256']:
+            raise ValueError('Supply the exact fixed launcher file')
+        shutil.copy2(launcher,directory/'launcher.pyz')
+        manifest['launcher']=binding
+    elif launcher is not None:
+        raise ValueError('Launcher must be part of the fixed release update')
+    (directory/'RUNTIME.json').write_bytes(encode(manifest))
+    (directory/'UPDATE.json').write_bytes(encode(update))
+    return manifest
+
+
+# This is sent as an inline compute-node command. The login node does not
+# expand Git packs, inspect payload contents or execute this code.
+STAGE = r"""
+import hashlib,json,os,socket,subprocess,sys,tempfile,shutil,fcntl
+from pathlib import Path
+directory,release_file,expected,expected_manifest,job,node=sys.argv[1:]
+if (os.environ.get('PBS_JOBID')!=job or socket.gethostname().split('.')[0].lower()!=node.split('.')[0].lower()
+        or node.split('.')[0].lower() not in {n.split('.')[0].lower() for n in Path(os.environ['PBS_NODEFILE']).read_text().split()}):
+    raise ValueError('Stage must execute inside the selected PBS allocation')
+directory,release_file=Path(directory),Path(release_file)
+update=json.loads((directory/'UPDATE.json').read_bytes())
+manifest=json.loads((directory/'RUNTIME.json').read_bytes())
+if update!=json.loads(expected) or manifest!=json.loads(expected_manifest) or manifest['head']!=update['worker_source'] or manifest['target']!=update['worker_root'] or manifest.get('launcher')!=update.get('launcher'):
+    raise ValueError('Staged transport binding differs')
+def sha(path):
+    with path.open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()
+archive=directory/'runtime.pack'
+if sha(archive)!=manifest['sha256']:raise ValueError('Staged runtime pack differs')
+target=Path(manifest['target'])
+def git(path,*args,**kw):
+    return subprocess.check_output(['git','-c','gc.autoDetach=false','-c','maintenance.auto=false','-C',str(path),*args],stderr=subprocess.PIPE,**kw)
+def verify(path):
+    if (path.resolve()!=path or git(path,'rev-parse','HEAD').decode().strip()!=manifest['head']
+            or git(path,'diff','--name-only',manifest['head'],'--')
+            or not (path/'scripts/rpe_pbs_file_assignment.py').is_file()):
+        raise ValueError('Fixed transport runtime differs')
+target.parent.mkdir(parents=True,exist_ok=True)
+with (target.parent/('.'+target.name+'.stage.lock')).open('a+b') as lock:
+    fcntl.flock(lock,fcntl.LOCK_EX)
+    if not target.exists():
+        with tempfile.TemporaryDirectory(prefix='.runtime-stage-',dir=target.parent) as tmp:
+            view=Path(tmp)/'view';view.mkdir()
+            git(view,'init','-q')
+            with archive.open('rb') as pack:git(view,'index-pack','--stdin',stdin=pack)
+            (view/'.git/shallow').write_text(manifest['head']+'\n')
+            git(view,'sparse-checkout','set','--no-cone',*manifest['patterns'])
+            git(view,'checkout','--detach',manifest['head'])
+            verify(view)
+            view.rename(target)
+    verify(target)
+def publish(source,target,digest):
+    target.parent.mkdir(parents=True,exist_ok=True)
+    if sha(source)!=digest:raise ValueError('Staged fixed file differs')
+    if not target.exists():
+        # Copy to the target filesystem, then publish once via hardlink.
+        with tempfile.TemporaryDirectory(dir=target.parent,prefix='.fixed-stage-') as tmp:
+            file=Path(tmp)/'payload'
+            shutil.copy2(source,file)
+            with file.open('rb') as stream:os.fsync(stream.fileno())
+            try:os.link(file,target)
+            except FileExistsError:pass
+    if target.is_symlink() or sha(target)!=digest:raise ValueError('Existing fixed file differs: '+str(target))
+if update.get('launcher'):
+    binding=update['launcher']
+    publish(directory/'launcher.pyz',Path(binding['path']),binding['sha256'])
+publish(directory/'UPDATE.json',release_file,sha(directory/'UPDATE.json'))
+print(json.dumps(dict(status='STAGED',source=manifest['head'],path=str(target),job=job)))
+"""

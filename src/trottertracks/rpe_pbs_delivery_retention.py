@@ -21,6 +21,7 @@ from .rpe_preparation_retention import archive_bundle_ref, file_sha256
 HASH = re.compile(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])')
 # Avoid rebuilding the same incompressible active batch every maintenance pass.
 _NO_SAVINGS_UNTIL = {}
+_SHARED_REPAIR_AFTER = {}
 
 
 def read(path):
@@ -140,7 +141,7 @@ def worker_duplicate(part, path, info):
     return None
 
 
-def candidates(part, preserve_referenced=False, *, active=False, max_bundles=None, selected_hashes=None):
+def delivery_hashes(part):
     cache = part/'distributed/artifacts'
     index = part/'preparation/BUNDLE_CACHE.jsonl'
     if index.resolve() != index or cache.resolve() != cache:
@@ -156,6 +157,14 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
                     hashes.add(sha)
             except (ValueError, KeyError, TypeError):
                 continue  # The existing cache index tolerates truncated records.
+    return hashes
+
+
+def candidates(part, preserve_referenced=False, *, active=False, max_bundles=None, selected_hashes=None, shared_cache=False):
+    cache = part.parents[3]/'cache/artifacts' if shared_cache else part/'distributed/artifacts'
+    if cache.resolve() != cache:
+        raise ValueError('Unexpected delivery cache path')
+    hashes = delivery_hashes(part)
     if selected_hashes is not None:
         hashes.intersection_update(selected_hashes)
     terminal = set()
@@ -189,9 +198,9 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
             info = path.lstat()
         except FileNotFoundError:
             continue
-        if active and time.time()-max(info.st_mtime,info.st_ctime) < (300 if sha in terminal else 3600):
+        if (active or shared_cache) and time.time()-max(info.st_mtime,info.st_ctime) < (300 if sha in terminal else 3600):
             continue  # Unreferenced generation can precede a durable queue row.
-        removable_links = info.st_nlink == 1 or (preserve_referenced and worker_duplicate(part,path,info))
+        removable_links = info.st_nlink == 1 or (not shared_cache and preserve_referenced and worker_duplicate(part,path,info))
         if (stat.S_ISREG(info.st_mode) and removable_links and path.resolve() == path
                 and info.st_size >= 1024**2):
             try:
@@ -209,7 +218,85 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
     return results
 
 
-def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, active=False):
+def _reconcile_shared_delivery(part, *, active, max_bundles):
+    """Retire legacy duplicate encodings, never a worker-only unique artifact.
+
+    Cheap historical repair: match the original delivery index first. For a
+    live source preserve both locators by sharing a verified inode. For an
+    already archived source, apply the ordinary reference and age checks and
+    verify exact reconstruction before retiring the remaining private copy.
+    """
+    from .rpe_preparation_artifacts import ArtifactCache
+    from .rpe_preparation_retention import restore_cache_bundle
+    from .rpe_worker_storage import share_cached_copy, storage_stopping
+    central = part/'distributed/artifacts'
+    shared = part.parents[3]/'cache/artifacts'
+    if not shared.is_dir() or shared.resolve() != shared or central.resolve() != central:
+        return 0
+    reader = ArtifactCache(central)
+    catalogs = {}
+    archived = {}
+    saved = 0
+    examined = 0
+    for sha in sorted(delivery_hashes(part)):
+        if storage_stopping() or examined >= max_bundles:
+            break
+        duplicate = shared/sha[:2]/sha
+        original = central/sha[:2]/sha
+        try:
+            info = duplicate.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_size < 1024**2 or duplicate.resolve() != duplicate):
+                continue
+            if original.is_file():
+                examined += 1
+                saved += share_cached_copy(duplicate,original,sha)
+                continue
+            item = reader._archived(sha,catalogs=catalogs)
+            if item is not None and item[0] == central and item[1][2].get('kind') == 'DELIVERY_CACHE':
+                archived[sha] = item[1][0]
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    if not archived or storage_stopping() or examined >= max_bundles:
+        return saved
+    selected = candidates(part,True,active=active,selected_hashes=archived,
+                          max_bundles=max_bundles-examined,shared_cache=True)
+    verified = []
+    for sha, info in selected:
+        if storage_stopping():
+            break
+        path = shared/sha[:2]/sha
+        try:
+            restore_cache_bundle(archived[sha],sha)
+            if file_sha256(path) == sha:
+                verified.append((sha,info))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    if not verified or storage_stopping():
+        return saved
+    # Recheck references once per verified batch, after reconstruction, just
+    # as for ordinary central retirement. Reopening every queue per SHA would
+    # otherwise add a large amount of SQLite/NFS work.
+    current = dict(candidates(part,True,active=active,
+                             selected_hashes=[sha for sha,_ in verified],shared_cache=True))
+    identity = lambda st: (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,st.st_nlink)
+    for sha,info in verified:
+        if storage_stopping():
+            break
+        path = shared/sha[:2]/sha
+        try:
+            if sha not in current or identity(current[sha]) != identity(info) or identity(path.lstat()) != identity(info):
+                continue
+            path.unlink()
+            sync_path(path.parent)
+            saved += info.st_blocks*512
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return saved
+
+
+def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, active=False,
+            reconcile_shared=True, throttle_shared=False):
     part = Path(part).absolute()
     from .rpe_worker_storage import storage_stopping
     if active:
@@ -225,6 +312,21 @@ def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, act
         if not active:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             require_ended(part)
+        if apply and preserve_referenced and reconcile_shared:
+            # The usual completion path already shares new copies. Check
+            # legacy leftovers on pressure, but do not repeat a no-op scan
+            # of the shared cache on each active maintenance iteration.
+            now = time.time()
+            if not throttle_shared or _SHARED_REPAIR_AFTER.get(part,0) <= now:
+                saved = _reconcile_shared_delivery(part,active=active,max_bundles=max_bundles)
+                if saved:
+                    _SHARED_REPAIR_AFTER.pop(part,None)
+                    return dict(status='SHARED_CACHE_RECONCILED',net_bytes=saved,removed_bytes=saved)
+                if throttle_shared and not storage_stopping():
+                    _SHARED_REPAIR_AFTER[part] = now+1800
+                    for key,expiry in list(_SHARED_REPAIR_AFTER.items()):
+                        if expiry <= now:
+                            _SHARED_REPAIR_AFTER.pop(key,None)
         selected = candidates(part,preserve_referenced,active=active,max_bundles=max_bundles)
         if not selected:
             return dict(status='NO_UNREFERENCED_BUNDLES')
