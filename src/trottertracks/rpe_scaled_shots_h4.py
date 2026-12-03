@@ -845,6 +845,8 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
             if unsupported(c['method'], original_M, base_route):
                 c.update(unsupported_horizon=True, ready=False)
             result.append(c)
+        if c.get('technical_recovery_only'):
+            continue  # Exact prior allocation, not another horizon.
         for M in policy['M']:
             if M == original_M or (original_id and (c['method'], original_id, M) in sources) or original.get('source_configuration_id'):
                 continue

@@ -122,7 +122,10 @@ def build_scope_map(methods, horizons, *, families=None, points=(), results=None
     methods_map = {}
     for method, spec in methods.items():
         axes = scope_axes(spec, horizons)
-        rows = results.get(method, {}).get('by_configuration', ())
+        # A replay-only allocation is evidence about that exact previous
+        # attempt, not coverage of the currently selected logical grid.
+        rows = [r for r in results.get(method, {}).get('by_configuration', ())
+                if not r.get('technical_recovery_only')]
         indexed = {coordinate(axes, row_coordinates(r)): r for r in rows if r.get('configuration_id')}
         by_id = {(cid, r['M']): r for r in rows for cid in
                  (r.get('configuration_id'), r.get('source_configuration_id')) if cid}

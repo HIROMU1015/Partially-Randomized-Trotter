@@ -819,3 +819,128 @@ def test_recovery_pf_registry_reuses_only_the_held_candidate(tmp_path, monkeypat
     assert set(updated['pf_evidence_registry']['configurations'])=={'recover'}
     assert set(routes)=={'recover'}
     assert updated['scope_excluded'][0]['reason'].startswith('RECOVERY_INPUTS_UNAVAILABLE')
+
+
+def test_recovery_only_candidate_does_not_submit_registered_horizon_preparation(monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks import rpe_preparation_queue as queue
+    candidates = [
+        dict(configuration_id='retry',M=12,technical_recovery_only=True),
+        dict(configuration_id='ordinary',M=12)]
+    bindings = {c['configuration_id']:dict(source_M=12,rounds={'13':{}}) for c in candidates}
+    runtime = SimpleNamespace(settings=dict(horizon_extensions=dict(bindings=bindings)))
+    monkeypatch.setattr(queue,'submit_horizon_preparation',
+                        lambda runtime, requests, **kw:requests)
+    rows = queue.submit_registered_horizons(runtime,candidates,{'M':[12,13]},12)
+    assert [row['source_configuration_id'] for row in rows]==['ordinary']
+
+
+def test_recovery_only_pr_df_candidate_does_not_start_native_horizon(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks import pr_df_horizon_preparation as df, pr_price_rules
+    def forbidden(*args,**kw):
+        raise AssertionError('A recovery-only parent must not open the native horizon preparation path')
+    monkeypatch.setattr(pr_price_rules,'GitReader',forbidden)
+    candidate = dict(method='PR_DF',configuration_id='retry',M=12,configuration_source='saved',
+                     signal_source='saved-signal',technical_recovery_only=True)
+    assert df.prepare(tmp_path,SimpleNamespace(settings={}),None,[candidate],[12,13],(),lambda:False)==[]
+
+
+def test_recovery_catalog_ignores_holds_from_unselected_methods(tmp_path):
+    from types import SimpleNamespace
+    from run_rpe_schedule_search import restore_recovery_catalog
+    context = dict(candidates=[],catalog={'candidates':[dict(method='PR_DF',configuration_id='old')]})
+    problem = dict(methods={'PR_PAULI':{}},search={})
+    result,routes = restore_recovery_catalog(tmp_path,tmp_path,SimpleNamespace(),context,problem,{},
+                                               {('PR_DF','old')},{})
+    assert result is context and not routes
+
+
+def test_recovery_pf_catalog_falls_back_only_when_local_wave_is_absent(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from run_rpe_schedule_search import restore_recovery_catalog
+    from trottertracks import pf_candidate_selection as PF, pf_optimizer_connection as Connection
+    method='TRUNCATED_PF'
+    def entry(cid):
+        return dict(method=method,configuration=cid,signal_packet='fixed-signal',q3_inputs='fixed-template')
+    prior={cid:dict(configurations={cid:entry(cid)}) for cid in ('missing','locally-held')}
+    write(tmp_path/'pf_auto/WAVES.json',{'locally-held':dict(status='PRIOR_OWNER_HOLD',configurations={})})
+    ctx=dict(candidates=[],catalog={'candidates':[]},reader=None,pf_evidence_registry={'configurations':{}})
+    monkeypatch.setattr(Connection,'read_source',lambda *a:prior)
+    monkeypatch.setattr(PF,'_refresh',lambda root,problem,context,methods,registry,artificial:
+                         dict(context,pf_evidence_registry=registry))
+    monkeypatch.setattr(Connection,'registry_routes',lambda routes,registry:dict(routes,**registry['configurations']))
+    updated,routes=restore_recovery_catalog(tmp_path,tmp_path,SimpleNamespace(),ctx,
+        dict(methods={method:{}},search={}),{}, {(method,'missing'),(method,'locally-held')},
+        {'prior_waves_from':'prior'})
+    assert set(updated['pf_evidence_registry']['configurations'])=={'missing'}
+    assert set(routes)=={'missing'}
+
+
+@pytest.mark.parametrize('module',['rpe_scaled_shots','rpe_scaled_shots_h4'])
+def test_recovery_only_candidate_has_no_other_horizon_projection(module):
+    from importlib import import_module
+    scaled=import_module('trottertracks.'+module)
+    candidate=dict(method='PR_DF',name='old',configuration_id='retry',M=1,key={},
+                   prices=[1]*4,ready=True,needs=[],technical_recovery_only=True)
+    rows=scaled.horizon_candidates([candidate],{'rpe':{'M':1},'problem':{'system':'fixture'}},
+                                  {'M':[0,1,2]})
+    assert [(c['configuration_id'],c['M']) for c in rows]==[('retry',1)]
+
+
+def test_recovery_catalog_isolates_one_unavailable_pr_candidate(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from run_rpe_schedule_search import restore_recovery_catalog
+    method='PR_DF'
+    points=[dict(method=method,configuration_id=cid,L_D=1,kappa='2',delta_pf='1/2',formula='2nd')
+            for cid in ('retry','broken')]
+    context=dict(candidates=[],catalog={'candidates':points},reader=None,
+                 facts={'fragment_count':2},expected={})
+    def enumerate_ready(reader, problem, facts, catalog):
+        ids={p['configuration_id'] for p in catalog['candidates']}
+        if 'broken' in ids:
+            raise FileNotFoundError('missing saved price source')
+        return [dict(method=method,configuration_id='retry',ready=True,needs=[],prices=[1,1],signal_source='saved')]
+    monkeypatch.setattr(O,'enumerate_candidates',enumerate_ready)
+    comp=SimpleNamespace(install_saved_routes=lambda snapshot,routes:{method:['verified-original']})
+    problem=dict(methods={method:dict(L_D_values=[1],adaptive_kappa_selected={},
+                absolute_kappa_bounds=['1','4'],requested_delta_pf_values=['1/2'])},
+                search={'exploratory_cost':True})
+    result,routes=restore_recovery_catalog(tmp_path,tmp_path,comp,context,problem,{},
+                    {(method,cid) for cid in ('retry','broken')},{})
+    assert [c['configuration_id'] for c in result['candidates']]==['retry']
+    assert routes=={method:['verified-original']}
+    assert [r['configuration_id'] for r in result['scope_excluded']]==['broken']
+
+
+def test_recovery_only_result_does_not_mark_complete_scope_or_adaptive_point():
+    from types import SimpleNamespace
+    from trottertracks import rpe_scope_map
+    from run_rpe_schedule_search import WidthDriver
+    method='PR_DF'
+    row=dict(configuration_id='retry',M=0,configuration={},technical_recovery_only=True,
+             best=dict(cost=2,vector=(1,1),MSE_upper=0),promising=0,
+             allocations=[dict(status=O.PASS,smallest_grid_k=0)],minimum_status='EVALUATED_MINIMUM')
+    results={method:dict(by_configuration=[row])}
+    mapping=rpe_scope_map.build_scope_map({method:{'configuration_ids':['retry']}},[0],results=results)
+    scope=mapping['methods'][method]
+    assert scope['resolved']==0 and not scope['rows'][0].get('configuration_id')
+    point=dict(method=method,status='REGISTERED',configuration_id='retry',family='old')
+    driver=SimpleNamespace(state={'points':[point]},scaled_shots=True,
+                           wide_for=lambda name:dict(adaptive_absolute_kappa=True))
+    WidthDriver.update_evaluated_points(driver,{'candidates':[]},{},results)
+    assert point['status']=='REGISTERED' and 'adaptive_grid_status' not in point
+
+
+def test_exact_retry_still_respects_fixed_pr_domain_without_kappa_selection():
+    method='PR_DF'
+    rows=[dict(method=method,configuration_id=cid,key={'L_D':ld,'formula':'2nd'})
+          for cid,ld in [('allowed',1),('outside-id',1),('outside-split',5)]]
+    context=dict(candidates=rows,catalog={'candidates':[]},facts={'fragment_count':2})
+    settings=dict(configuration_ids=['allowed','outside-split'],
+                  L_D_range=dict(min=1,max_offset_from_fragment_count=0))
+    scoped=O.scope_absolute_kappa(context,{'methods':{method:settings}},
+                                  recovery_ids={(method,c['configuration_id']) for c in rows})
+    assert [c['configuration_id'] for c in scoped['candidates']]==['allowed']
+    assert {r['reason'] for r in scoped['scope_excluded']}=={
+        'OUTSIDE_REQUESTED_CONFIGURATION_IDS','OUTSIDE_REQUESTED_L_D_VALUES'}

@@ -1603,12 +1603,12 @@ def jsonable(value):
 def scope_absolute_kappa(context, problem, *, recovery_ids=()):
     """Apply the fixed domain; only an already-owned exact retry may bypass adaptive selection."""
     recovery_ids = set(recovery_ids)
-    if not any(v.get('absolute_kappa_bounds') is not None or v.get('absolute_kappa_values') is not None
-               or 'adaptive_kappa_selected' in v
-               for v in problem['methods'].values()):
+    kappa_scoped = any(v.get('absolute_kappa_bounds') is not None or v.get('absolute_kappa_values') is not None
+                        or 'adaptive_kappa_selected' in v for v in problem['methods'].values())
+    if not kappa_scoped and not any(method.startswith('PR_') for method,_ in recovery_ids):
         return context
     from .rpe_kappa_schedule import _frac
-    saved = {p['configuration_id']: p for p in context['catalog']['candidates']}
+    saved = {p['configuration_id']: p for p in context.get('catalog',{}).get('candidates',())}
     kept, excluded = [], []
     for candidate in context['candidates']:
         setting = problem['methods'][candidate['method']]
@@ -1618,7 +1618,8 @@ def scope_absolute_kappa(context, problem, *, recovery_ids=()):
         bounds = setting.get('absolute_kappa_bounds')
         grid = setting.get('absolute_kappa_values')
         selected = setting.get('adaptive_kappa_selected')
-        if bounds is None and grid is None and selected is None:
+        method_kappa_scoped = bounds is not None or grid is not None or selected is not None
+        if not method_kappa_scoped and not (recovering and candidate['method'].startswith('PR_')):
             kept.append(candidate)
             continue
         meta = saved.get(candidate.get('configuration_id'), {})
@@ -1651,7 +1652,9 @@ def scope_absolute_kappa(context, problem, *, recovery_ids=()):
             excluded.append(dict(configuration_id=candidate['configuration_id'],
                                  reason='OUTSIDE_REQUESTED_PR_WIDTHS'))
             continue
-        if candidate.get('configuration_id') is None:
+        # Exact restoration still requires the configured PR design domain
+        # even for a fixed non-adaptive problem without a kappa constraint.
+        if not method_kappa_scoped or candidate.get('configuration_id') is None:
             kept.append(candidate)
             continue
         value = candidate.get('kappa_value')

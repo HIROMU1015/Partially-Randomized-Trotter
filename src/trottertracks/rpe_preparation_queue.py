@@ -126,6 +126,10 @@ def submit_registered_horizons(runtime, candidates, policy, source_M):
     bindings = (runtime.settings.get('horizon_extensions') or {}).get('bindings', {})
     requests = []
     for candidate in candidates:
+        # Reinstatement of a previously attempted allocation does not
+        # authorize preparation of a different horizon for that candidate.
+        if candidate.get('technical_recovery_only'):
+            continue
         cid = candidate.get('configuration_id')
         binding = bindings.get(cid)
         if not binding or candidate.get('M', source_M) != binding['source_M']:

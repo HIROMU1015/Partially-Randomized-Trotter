@@ -99,7 +99,8 @@ def prepare(root, runtime, completion, candidates, horizons, prior_runs, stop_re
     if 13 not in horizons:
         return []
     parents = {c['configuration_id']:c for c in candidates if c['method']=='PR_DF' and
-               c.get('configuration_id') and c.get('configuration_source') and c.get('signal_source') and
+               not c.get('technical_recovery_only') and c.get('configuration_id') and
+               c.get('configuration_source') and c.get('signal_source') and
                c.get('M',12)==12 and not c.get('source_configuration_id')}
     native = {c.get('source_configuration_id') for c in candidates if c.get('M')==13 and c.get('ready')}
     if not parents:
