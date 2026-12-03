@@ -6,6 +6,7 @@ evaluation is needed. A successor may repartition whole fixed seed families.
 from collections import Counter
 import inspect
 import json
+import os
 import stat
 from pathlib import Path
 import sys
@@ -47,19 +48,30 @@ class TransferValidationCache:
             # writing any timing marker into an ended predecessor.
             reference = (self.path.parent/'ROUND.json').stat()
             self.reference_device = reference.st_dev
-            self.reference_time = max(reference.st_mtime_ns, reference.st_ctime_ns)
+            # ctime is assigned by the filesystem, unlike an explicitly
+            # restored or future-dated mtime.
+            self.reference_time = reference.st_ctime_ns
         except OSError:
             pass
         try:
             self.validator = digest([inspect.getsource(function) for function in
                 (coordinator.verified_staged_result, coordinator.staged_result_digest,
                  coordinator._local_result_identity, coordinator._same_artifact,
-                 type(self)._signature, type(self)._verify)] + [sorted(DIAGNOSTICS)])
-            saved = read(self.path)
-            if (saved.get('validator') == self.validator and isinstance(saved.get('entries'), dict)):
+                 type(self)._signature, type(self)._verify, type(self).verify,
+                 type(self).__init__)] + [sorted(DIAGNOSTICS)])
+            # Bind the freshness cutoff to the file we actually decoded.
+            # Atomic replacement by another process cannot pair old entries
+            # with the new file's timestamp.
+            with self.path.open('rb') as stream:
+                before = os.fstat(stream.fileno())
+                saved = json.load(stream)
+                info = os.fstat(stream.fileno())
+            if ((before.st_size,before.st_mtime_ns,before.st_ctime_ns) ==
+                    (info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+                    and saved.get('validator') == self.validator
+                    and isinstance(saved.get('entries'), dict)):
                 self.entries = saved['entries']
-                info = self.path.stat()
-                self.cache_device, self.cache_mtime = info.st_dev, info.st_mtime_ns
+                self.cache_device, self.cache_mtime = info.st_dev, min(info.st_mtime_ns,info.st_ctime_ns)
         except (OSError, ValueError, TypeError, AttributeError):
             pass  # no usable cache: run the normal full validation
 
@@ -139,7 +151,7 @@ class TransferValidationCache:
             self.dirty = False
             try:
                 info = self.path.stat()
-                self.cache_device, self.cache_mtime = info.st_dev, info.st_mtime_ns
+                self.cache_device, self.cache_mtime = info.st_dev, min(info.st_mtime_ns,info.st_ctime_ns)
             except OSError:
                 self.cache_device = self.cache_mtime = None
 
@@ -162,7 +174,7 @@ def check_predecessor_coverage(settings):
         part = ended_pbs_preparation_part(ref)
         profile = read(Path(ref['session_directory'])/'SPEC.json')['profile']['pbs']
         source = profile['offline_plan']
-        plan = read_ended_pbs_plan(source)
+        plan = read_ended_pbs_plan(source, session=ref['session_directory'])
         old = plan.get('round', {}).get('hchain', {})
         # Preparation-only reuse can legitimately point to another study.
         if not old.get('plan') or old['plan'].get('sha256') != settings['plan']['sha256']:

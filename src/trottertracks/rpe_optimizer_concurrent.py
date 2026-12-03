@@ -6230,7 +6230,6 @@ class DistributedExecutor(ConcurrentExecutor):
             return reply(assignments=assignments,stop=False,host_admission=admission,
                          eligibility_challenges=[])
         if not new_slots and not (buffer_slots and may_probe):
-            self._timing_queue()
             return reply(assignments=assignments, stop=False, host_admission=admission,
                         eligibility_challenges=[])
         if queue is None:
@@ -6638,7 +6637,8 @@ class DistributedExecutor(ConcurrentExecutor):
             self.log(event='PBS_READY_BUFFER_ASSIGNED', host_id=host, jobs=standby_claimed,
                      standby_cpu=standby_cpu, standby_memory_bytes=standby_memory)
         assignments.extend(self._assignment(row) for row in claimed)
-        self._timing_queue()
+        # reply() publishes the exact current-poll blockers before starting
+        # the throttled queue observer. An earlier snapshot would miss them.
         # The claim transaction rechecked every current owner. The same
         # immutable request snapshot can be reused for advisory capacity.
         if claimed and not self.distributed.get('work_conserving_search'):

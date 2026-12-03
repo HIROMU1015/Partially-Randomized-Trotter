@@ -79,11 +79,28 @@ def test_ended_plan_reuses_checked_bytes_but_rejects_inplace_change(tmp_path):
     path.write_bytes(b'{"fixture":1}')
     fixed=dict(path=str(path),sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     time.sleep(1.05)
-    assert read_ended_pbs_plan(fixed)=={'fixture':1}
+    (tmp_path/'SESSION_END.json').write_text('{}')
+    recovered=read_ended_pbs_plan(fixed,session=tmp_path)
+    assert recovered=={'fixture':1}
+    recovered['fixture']=9
     with patch.object(Path,'read_bytes',side_effect=AssertionError('unexpected rehash')):
-        assert read_ended_pbs_plan(fixed)=={'fixture':1}
+        assert read_ended_pbs_plan(fixed,session=tmp_path)=={'fixture':1}
     old=path.stat()
     path.write_bytes(b'{"fixture":2}')
     os.utime(path,ns=(old.st_atime_ns,old.st_mtime_ns))
     with pytest.raises(ValueError,match='PLAN differs'):
-        read_ended_pbs_plan(fixed)
+        read_ended_pbs_plan(fixed,session=tmp_path)
+
+def test_future_mtime_of_round_cannot_certify_a_recent_transfer(tmp_path):
+    stage=tmp_path/'transfer';stage.mkdir();job=tmp_path/'job';job.mkdir()
+    for name in ('OUTCOME.json','PROCESS_RETURN.json'):
+        (stage/name).write_bytes(b'fixture');(job/name).write_bytes(b'fixture')
+    completion=staged_result_digest({p.name:p for p in stage.iterdir()})
+    round_path=tmp_path/'ROUND.json';round_path.write_text('{}')
+    now=time.time()+10000
+    os.utime(round_path,(now,now))
+    cache=H.TransferValidationCache(tmp_path/'cache.json')
+    assert cache.verify(stage,job,completion)
+    assert not cache.entries
+    cache.save()
+    assert not cache.path.exists()

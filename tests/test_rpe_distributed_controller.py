@@ -778,9 +778,14 @@ class ControllerFailures(unittest.TestCase):
         ex.local_pbs_horizon={'deadline':1}
         error=sqlite3.OperationalError('database is locked')
         error.sqlite_errorcode=sqlite3.SQLITE_BUSY
+        observed=[]
+        def capture():
+            observed.append(ex.state.dispatch_wait_observations['local'][1].copy()
+                            if hasattr(ex.state,'dispatch_wait_observations') else {})
         with patch.object(ex,'_fits_host_walltime',return_value=True):
-            with patch.object(ex.store,'claim',side_effect=error):
+            with patch.object(ex.store,'claim',side_effect=error),patch.object(ex,'_timing_queue',side_effect=capture):
                 reply=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=1,capacity=2))
+            self.assertEqual(observed,[{task.job.name:'SQLITE_QUEUE_BUSY_WAIT'}])
             self.assertEqual(reply['assignments'],[])
             self.assertEqual(ex.store.row(task.job.name)['state'],'QUEUED')
             self.assertEqual(task.status,'QUEUED')
