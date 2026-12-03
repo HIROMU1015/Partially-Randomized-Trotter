@@ -816,9 +816,31 @@ def mapped_paths(tree, substitutes):
     return tree
 
 
-def input_environment(repositories):
+def fixed_validation_repositories(plan):
+    """Include the declared provider baselines without modifying the frozen PLAN."""
+    settings = plan['settings']
+    repositories = list(settings.get('input_repositories', ()))
+    preparation = plan['round'].get('executor', {}).get('distributed', {}).get('preparation') or {}
+    substitutions = sorted(settings.get('path_map', {}).items(), key=lambda item: -len(item[0]))
+    for commit, path in (preparation.get('bundle_validation_sources') or {}).items():
+        local = Path(mapped_paths(path, substitutions))
+        if not local.is_dir():
+            # An unused provider for another host need not be staged here.
+            # Existing stage validation still rejects a required missing view.
+            continue
+        observed = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=local,
+                                           text=True, timeout=10).strip()
+        if observed != commit:
+            raise ValueError('Fixed bundle validation view SOURCE differs: '+commit)
+        repositories.append(str(local))
+    return list(dict.fromkeys(repositories))
+
+
+def input_environment(repositories, *, include_inherited=True):
     """Expose already-staged immutable Git objects to this subprocess."""
     environment = dict(os.environ)
+    if not include_inherited:
+        environment.pop('GIT_ALTERNATE_OBJECT_DIRECTORIES', None)
     if repositories:
         object_dirs = []
         for path in repositories:
@@ -867,6 +889,55 @@ def common_controller_root(plan, profile):
     return root
 
 
+SHARED_PREFIX_CACHE_BYTES = 4 * 2**30
+CACHE_TRANSPORT_FIELDS = ('prefix_cache_directory','artifact_cache_directory',
+                          'preparation_metadata_cache_directory','prefix_cache_budget_bytes',
+                          'prior_artifact_cache_directories')
+
+
+def molecule_cache_root(path, profile):
+    """Shared disposable cache only inside the exact monitored molecule."""
+    from .rpe_pbs_paths import run_molecule
+    path = Path(path).absolute()
+    if (path.parent.name != 'parts' or path.parent.parent.name != 'independent-search'
+            or not run_molecule(path.parents[2])):
+        return None
+    root = path.parents[3]
+    if (root.resolve() != root or not any(root == Path(value).resolve()
+            for value in (profile.get('storage_limit') or {}).get('roots', ()))):
+        return None
+    return root/'cache'
+
+
+def share_molecule_caches(selected, path):
+    cache = molecule_cache_root(path,selected)
+    if cache is None:
+        return
+    fields = dict(prefix_cache_directory=str(cache/'dp'),
+                  artifact_cache_directory=str(cache/'artifacts'),
+                  preparation_metadata_cache_directory=str(cache/'preparation-metadata'),
+                  prefix_cache_budget_bytes=SHARED_PREFIX_CACHE_BYTES,
+                  prior_artifact_cache_directories=[str(Path(path).parent/'artifacts')])
+    selected.update(deepcopy(fields))
+    for rule in selected.get('route_profiles', ()):
+        # Explicit legacy route cache locations were outside the monitored
+        # molecule; bind only these disposable transport paths here.
+        rule['profile'].update(deepcopy(fields))
+
+
+def migrate_shared_cache_fields(previous, current):
+    """Allow only the selected cache transport fields during normal handoff."""
+    if 'prefix_cache_budget_bytes' not in current:
+        return
+    for name in CACHE_TRANSPORT_FIELDS:
+        if name in current:
+            previous[name] = deepcopy(current[name])
+    for old, new in zip(previous.get('route_profiles', ()), current.get('route_profiles', ())):
+        for name in CACHE_TRANSPORT_FIELDS:
+            if name in new['profile']:
+                old['profile'][name] = deepcopy(new['profile'][name])
+
+
 def part_documents(plan, part, profile, path):
     settings = plan['settings']
     substitutions = sorted(settings.get('path_map', {}).items(), key=lambda item: -len(item[0]))
@@ -898,6 +969,8 @@ def part_documents(plan, part, profile, path):
                     prefix_cache_directory=str(path.parent/'dp-cache'),
                     artifact_cache_directory=str(path.parent/'artifacts'),
                     preparation_metadata_cache_directory=str(path.parent/'preparation-metadata'))
+    if independent_plan(plan):
+        share_molecule_caches(selected,path)
     distributed = spec['executor'].get('distributed', {})
     placement = {}
     if independent_plan(plan):
@@ -946,12 +1019,52 @@ def part_documents(plan, part, profile, path):
         spec['hchain']['pbs_nodes'] = 0
         if independent_plan(plan):
             selected['parallel_hchain_readiness'] = True
+            # Match the proven independent controller's supply policy.
+            # Explicit round settings continue to win, including step limits.
+            distributed.setdefault('controller_parallel', spec.get('search_overrides', {}).get('controller_parallel', True))
+            distributed.setdefault('controller_queue_first', True)
+            distributed.setdefault('live_ready_refill', True)
+            distributed.setdefault('ready_queue_waves', 2)
+            distributed.setdefault('live_readiness_max_workers', 8)
         if selected.get('storage_limit'):
             # Host-specific sampler names cannot freeze a block to one node.
             # Keep the same quota roots and limit; only the cache path follows
             # the durable block as it changes allocation owner.
             selected['storage_limit']['sample_path'] = str(path/'STORAGE_SAMPLE.json')
     if independent_plan(plan):
+        supply = (profile.get('pbs') or {}).get('offline_controller_supply', {})
+        if supply:
+            flags = {'controller_parallel','controller_queue_first','live_ready_refill'}
+            counts = {'ready_queue_waves','live_readiness_max_workers'}
+            if (common_controller_root(plan, profile) is None or not isinstance(supply, dict)
+                    or set(supply) - flags - counts
+                    or any(type(supply[key]) is not bool for key in flags & supply.keys())
+                    or any(type(supply[key]) is not int or supply[key] < 1 for key in counts & supply.keys())):
+                raise ValueError('Invalid independent controller supply override')
+            # A distinct transport profile can raise the old two-lane
+            # default without editing the fixed scientific ROUND or quota.
+            distributed.update(deepcopy(supply))
+        peers = (profile.get('pbs') or {}).get('offline_peer_cost_jobs')
+        if peers is not None:
+            if common_controller_root(plan,profile) is None or not isinstance(peers,dict):
+                raise ValueError('Invalid peer cost hints for independent controller')
+            packages = {item['id'] for item in plan['packages']}
+            if set(peers) - packages:
+                raise ValueError('Peer cost hints name an unknown package')
+            if spec.get('hchain'):
+                hints = peers.get(part['id'], [])
+                base = Path(profile['pbs']['independent_root'])/'parts'
+                if (not isinstance(hints,list) or any(type(job) is not str for job in hints)):
+                    raise ValueError('Peer cost hints must be job directories')
+                for locator in hints:
+                    job = Path(locator)
+                    if (len(job.parts) < 4 or job.parents[2].parent != base
+                            or job.parents[2].name not in packages-{part['id']}
+                            or job.parent.parent.name != 'jobs'
+                            or job.parent.name not in plan['round']['methods']
+                            or any(x in ('.','..') for x in job.parts)):
+                        raise ValueError('Peer cost hint is not from another package of this RUN')
+                spec['hchain']['offline_peer_cost_incumbent_jobs'] = list(hints)
         # The independent controller and native worker share this exact local
         # spool. Use the existing hash-checked reference transport for Q3;
         # preparation retains its normal CAS/receipt transport.
@@ -1041,6 +1154,8 @@ class OfflineSearch:
             self.profile['slots'] = maximum
             self.profile['slot_policy'].update(mode='auto', initial_slots=initial, max_slots=maximum,
                 separate_task_resources=True, pack_measured_task_classes=True)
+            if profile['pbs'].get('library_threads', 1) == 1:
+                self.profile['slot_policy'].update(measured_q3_cpu=True, adjacent_q3_trial_memory=True)
             sizing = (plan['round'].get('executor', {}).get('distributed', {}).get('pbs') or {}).get('allocation_sizing', {})
             q3_memory = sizing.get('q3_startup_memory_bytes_per_task')
             if type(q3_memory) is int and q3_memory > 0:
@@ -1117,11 +1232,15 @@ class OfflineSearch:
             # run retains all block checkpoints and keeps evidence in quota.
             if self.independent and not self.directory.resolve().is_relative_to(root.resolve()):
                 entry = self._durable_entry(root, settings['source'])
-            repositories = [root, entry.parents[1], *settings.get('input_repositories', ())]
+            fixed_repositories = fixed_validation_repositories(self.plan) if self.independent else settings.get('input_repositories', ())
+            repositories = [root, entry.parents[1], *fixed_repositories]
             if common_root := common_controller_root(self.plan, self.profile):
                 if common_root not in repositories:
                     repositories.append(common_root)
             self.environment = input_environment(repositories)
+            if self.independent:
+                fixed = input_environment([root, *fixed_repositories], include_inherited=False)
+                self.environment['RPE_PBS_FIXED_INPUT_GIT_ALTERNATES'] = fixed['GIT_ALTERNATE_OBJECT_DIRECTORIES']
             self.environment['RPE_PBS_FIXED_PATH_MAP'] = json.dumps(settings.get('path_map',{}))
             self.validated_entry = entry
         return self.validated_entry
@@ -1165,7 +1284,10 @@ class OfflineSearch:
 
     def request_stop(self):
         if self.part is not None and not (self.part/'STOP_REQUESTED.json').exists():
-            atomic(self.part/'STOP_REQUESTED.json', {'reason': 'PBS_BLOCK_HANDOFF' if self.independent else 'PBS_OFFLINE_HANDOFF'})
+            from .rpe_q3_timing import stamp
+            clock=stamp()
+            atomic(self.part/'STOP_REQUESTED.json', {'reason': 'PBS_BLOCK_HANDOFF' if self.independent else 'PBS_OFFLINE_HANDOFF',
+                                                   'requested_epoch':clock['epoch'],'clock_id':clock['clock_id']})
 
     def reserve_storage(self, storage):
         if self.storage_ready or self.parts_dir is None:
@@ -1539,11 +1661,25 @@ class OfflineSearch:
                 # Existing blocks may have been created before live local
                 # readiness was connected. This changes no physical inputs.
                 if self.independent and name == 'ROUND.json':
+                    try:
+                        from ._pbs_storage_report import RECLAIM_WATERMARK_FIELDS, reclaim_watermarks
+                    except ImportError:
+                        from .rpe_worker_storage import RECLAIM_WATERMARK_FIELDS, reclaim_watermarks
+
                     migrated = deepcopy(previous)
                     settings = migrated['executor']['distributed']
                     if 'host_eligibility' not in settings:
                         settings['host_eligibility'] = {'schema':'RPE_Q3_HOST_ELIGIBILITY_V1','jobs':{}}
                     current = data['executor']['distributed']
+                    # Same-node queue supply only changes how existing
+                    # eligible work is fed to workers, not its science.
+                    for key in ('controller_parallel', 'controller_queue_first', 'live_ready_refill',
+                                'ready_queue_waves', 'live_readiness_max_workers'):
+                        if key in current:
+                            settings[key] = deepcopy(current[key])
+                    if (spec.get('hchain') and 'offline_peer_cost_jobs' in self.profile.get('pbs',{})):
+                        hints = data['hchain'].get('offline_peer_cost_incumbent_jobs', [])
+                        migrated['hchain']['offline_peer_cost_incumbent_jobs'] = deepcopy(hints)
                     # These two fields select same-node transport and
                     # resource admission, never a scientific request change.
                     if current.get('local_result_manifest') is True and 'local_result_manifest' not in settings:
@@ -1551,6 +1687,7 @@ class OfflineSearch:
                     for old_profile, new_profile in (
                             (settings['local_worker'], current['local_worker']),
                             (settings['preparation_profiles']['local'], current['preparation_profiles']['local'])):
+                        migrate_shared_cache_fields(old_profile,new_profile)
                         memory = (new_profile.get('slot_policy') or {}).get('q3_trial_memory_bytes')
                         if type(memory) is int and memory>0:
                             old_profile.setdefault('slot_policy', {})['q3_trial_memory_bytes'] = memory
@@ -1588,16 +1725,23 @@ class OfflineSearch:
                         if self.plan['settings'].get('file_assignment_shared_stop') is True:
                             old_profile['slot_policy'] = deepcopy(new_profile['slot_policy'])
                         else:
-                            for key in ('initial_slots','max_slots','resource_limits'):
+                            for key in ('initial_slots','max_slots','resource_limits','measured_q3_cpu','adjacent_q3_trial_memory'):
                                 if key in new_profile['slot_policy']:
-                                    old_profile['slot_policy'][key] = new_profile['slot_policy'][key]
+                                    old_profile.setdefault('slot_policy', {})[key] = new_profile['slot_policy'][key]
                         old_quota = old_profile.get('storage_limit') or {}
                         new_quota = new_profile.get('storage_limit') or {}
-                        if (old_quota.get('limit_bytes') == new_quota.get('limit_bytes')
+                        old_limit, new_limit = old_quota.get('limit_bytes'), new_quota.get('limit_bytes')
+                        explicit = any(key in quota for quota in (old_quota, new_quota)
+                                       for key in RECLAIM_WATERMARK_FIELDS)
+                        if ((old_limit == new_limit or explicit and type(new_limit) is int and new_limit > 0)
                                 and 'roots' in old_quota and 'roots' in new_quota
                                 and set(old_quota['roots']) == set(new_quota['roots'])):
+                            if explicit:
+                                reclaim_watermarks(new_limit, proactive=True, policy=new_quota)
+                                old_quota['limit_bytes'] = new_limit
                             old_quota['roots'] = deepcopy(new_quota['roots'])
-                            for key in ('sealed_roots', 'parallel_usage_scan', 'filesystem_only'):
+                            for key in ('sealed_roots', 'parallel_usage_scan', 'filesystem_only',
+                                        'reclaim_ended_provider_sources', *RECLAIM_WATERMARK_FIELDS):
                                 if key in new_quota:
                                     old_quota[key] = deepcopy(new_quota[key])
                                 else:
@@ -1627,6 +1771,9 @@ class OfflineSearch:
                 self.claim = None
                 self.recheck_at = time.monotonic()+30
                 return False
+            if self.independent and (path/'distributed/QUEUE.sqlite3').is_file():
+                from .rpe_q3_store import JobStore
+                JobStore(path/'distributed/QUEUE.sqlite3').restore_handoff_reservations(path,held_methods=held_methods)
             marker.unlink()
         (path/'HCHAIN_IDLE_WAIT.json').unlink(missing_ok=True)
         command = self._controller_command(entry)+[

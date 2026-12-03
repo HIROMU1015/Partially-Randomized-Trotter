@@ -1,5 +1,7 @@
 """Real synthetic Git packs verify reverse-index-aware lossless compaction."""
 from pathlib import Path
+import errno
+from unittest.mock import patch
 import subprocess
 import sys
 import tempfile
@@ -41,6 +43,25 @@ class ReverseIndexCompaction(unittest.TestCase):
         self.assertLess(sum(p.stat().st_blocks*512 for p in self.pack.iterdir()),before)
         for pack in self.pack.glob('*.pack'):
             self.git('index-pack','--verify','--rev-index',str(pack))
+
+    def test_shared_fs_without_exchange_preserves_all_objects_on_publication(self):
+        original=S._packed_objects(self.pack)
+        (self.repo/'objects'/self.object[:2].decode()/self.object[2:].decode()).unlink()
+        with patch.object(S,'_exchange_pack_directories',side_effect=OSError(errno.EINVAL,'unsupported')):
+            reclaimed=S._compact_pack_directory(self.pack,self.root,allow_publish_replace=True)
+        self.assertGreater(reclaimed,0)
+        self.assertEqual(S._packed_objects(self.pack),original)
+        self.assertEqual(self.git('cat-file','blob',self.object.decode()).stdout,self.payload)
+        self.assertEqual(len(list(self.pack.glob('*.pack'))),1)
+
+    def test_new_pack_is_published_before_old_pack_retirement(self):
+        original={p.name:p.read_bytes() for p in self.pack.iterdir()}
+        with patch.object(S,'_exchange_pack_directories',return_value=False), \
+                patch.object(S,'_sync_directory',side_effect=OSError(errno.EIO,'synthetic sync fault')):
+            with self.assertRaises(OSError):
+                S._compact_pack_directory(self.pack,self.root,allow_publish_replace=True)
+        self.assertTrue(all((self.pack/name).read_bytes()==raw for name,raw in original.items()))
+        self.assertEqual(self.git('cat-file','blob',self.object.decode()).stdout,self.payload)
 
     def test_unpaired_sidecar_and_unknown_entries_preserve_original_pack_bytes(self):
         originals={p.name:p.read_bytes()for p in self.pack.iterdir()}

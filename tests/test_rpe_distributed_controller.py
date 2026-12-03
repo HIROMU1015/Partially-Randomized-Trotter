@@ -8,6 +8,7 @@ from copy import deepcopy
 import errno
 from fractions import Fraction
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -54,6 +55,61 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(resumed.store.row(job)['state'],'QUEUED')
         assignment, = self.poll(resumed,1)['assignments']
         self.assertEqual(assignment['job_id'],job)
+        self.assertEqual(resumed.store.counts('PR_PAULI'),1)
+
+    def test_pbs_handoff_close_before_stop_poll_keeps_durable_reservations(self):
+        first=self.executor()
+        task=self.enqueue(first,'before-close-without-stop-poll')
+        job=task.job.name
+        (self.run/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF'}))
+        self.close_one(first)
+        self.assertEqual(first.store.row(job)['state'],'QUEUED')
+        self.assertIsNone(first.store.row(job)['attempt_id'])
+        (self.run/'STOP_REQUESTED.json').unlink()
+        resumed=self.executor()
+        self.assertEqual(resumed.store.row(job)['state'],'QUEUED')
+
+    def test_independent_unreadable_stop_preserves_unclaimed_reservation(self):
+        first=self.executor()
+        task=self.enqueue(first,'unreadable-stop')
+        job=task.job.name
+        (self.run/'STOP_REQUESTED.json').write_text('{')
+        with patch.dict(os.environ,{'RPE_PBS_INDEPENDENT_PREPARATION':'1'}):
+            self.assertTrue(first._user_stop_requested())
+            self.assertEqual(first.store.row(job)['state'],'QUEUED')
+            self.close_one(first)
+        self.assertEqual(first.store.row(job)['state'],'QUEUED')
+
+    def test_independent_resume_restores_legacy_user_stop_but_not_other_cancellations(self):
+        first = self.executor()
+        interrupted = self.enqueue(first, 'before-legacy-stop')
+        excluded = self.enqueue(first, 'cost-bound')
+        uncertain = self.enqueue(first, 'unconfirmed-owner')
+        changed = self.enqueue(first, 'changed-fixed-contract')
+        with first.state.cv:
+            first._cancel(excluded, cancellation={'reason':'COST_BOUND'})
+        (self.run/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'USER_REQUESTED_STOP'}))
+        self.assertTrue(first._user_stop_requested())
+        original = first.store.row(interrupted.job.name)
+        self.assertEqual(original['state'],'CANCELLED')
+        self.assertIsNone(original['attempt_id'])
+        (uncertain.job/'PROCESS_RETURN.json').write_text('{}')
+        with first.store._connection(write=True) as db:
+            db.execute('UPDATE jobs SET contract=? WHERE job_id=?', ('{}',changed.job.name))
+        self.close_one(first)
+        (self.run/'STOP_REQUESTED.json').unlink()
+        with patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION':'1'}):
+            resumed = self.executor()
+        restored = resumed.store.row(interrupted.job.name)
+        self.assertEqual(restored['state'],'QUEUED')
+        self.assertEqual(restored['request'],original['request'])
+        self.assertEqual(restored['contract'],original['contract'])
+        self.assertIsNone(restored['attempt_id'])
+        self.assertEqual(resumed.store.row(excluded.job.name)['state'],'CANCELLED')
+        self.assertEqual(resumed.store.row(uncertain.job.name)['state'],'CANCELLED')
+        self.assertEqual(resumed.store.row(changed.job.name)['state'],'CANCELLED')
+        assignment, = self.poll(resumed,1)['assignments']
+        self.assertEqual(assignment['job_id'],interrupted.job.name)
         self.assertEqual(resumed.store.counts('PR_PAULI'),1)
 
     def test_technical_q3_recovery_dispatches_fresh_attempt_without_blocking_sibling(self):
@@ -275,11 +331,26 @@ class ControllerFailures(unittest.TestCase):
         self.executors.append(result)
         return result
 
+    def test_local_prior_cas_reuse_does_not_import_scientific_history(self):
+        from trottertracks.rpe_preparation_artifacts import ArtifactCache
+        from hashlib import sha256
+
+        old = ArtifactCache(Path(self.tmp.name)/'old/artifacts')
+        data = b'fixed artificial input'
+        sha = sha256(data).hexdigest()
+        old.put_stream(sha, lambda stream: stream.write(data))
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'],
+                           local_prior_artifact_caches=[str(old.root)])
+        self.assertEqual(ex.artifact_cache.missing([sha]), [])
+        self.assertTrue(ex.artifact_cache.path(sha).samefile(old.path(sha)))
+        self.assertEqual(ex.store.counts('PR_PAULI'), 0)
+
     def test_independent_capacity_counts_fresh_and_saved_compatible_classes(self):
         ex=object.__new__(DistributedExecutor)
         ex.distributed={'local_worker':{'host_id':'local','slot_policy':{'separate_task_resources':True}}}
         ex.local_pbs_horizon={'deadline':1}
         ex.invocation='fixture'
+        ex.pbs_held_methods=set()
         ex.hosts={'local':{'host_fingerprints':{'p':{'fresh':True}},'resource_report':{}}}
         ex.state=SimpleNamespace(allocation_start=0,failure=None,closed=False,cv=threading.Condition(),tasks={})
         ex._user_stop_requested=lambda:False
@@ -293,7 +364,7 @@ class ControllerFailures(unittest.TestCase):
         for job,kind in [('p','preparation'),('q','hchain_scoped_q3'),('r','hchain_scoped_q3')]:
             tasks.append(SimpleNamespace(job=SimpleNamespace(name=job),status='QUEUED',rule={'kind':kind},
                                          proposal={}))
-            rows[job]={'job_id':job,'state':'QUEUED','request':{'route':{'kind':kind}},
+            rows[job]={'job_id':job,'state':'QUEUED','method':'METHOD','request':{'route':{'kind':kind}},
                 'request_sha256':'fixture-'+job,'resource_class':'preparation:p' if job=='p' else 'q3:'+job,
                 'eligibility':{'eligible_host_ids':['local'],'host_fingerprints':{'local':'fixture'}}}
         ex.store=SimpleNamespace(eligible=lambda req,el,host,facts,jid,**kw:jid in facts,
@@ -366,12 +437,27 @@ class ControllerFailures(unittest.TestCase):
         prep={'job_id':'p','request':{'route':{'kind':'preparation'}}}
         with patch.object(ex,'_independent_q3_challenge',return_value=[q3]) as q, \
              patch.object(ex,'_pending_preparation_challenges',return_value=[prep]), \
+             patch.object(ex,'_host_readiness_limit',return_value=2), \
              patch.object(ex,'_recover_technical_q3'), \
              patch.object(ex,'_timing_queue'):
             reply=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=0,capacity=2))
-            q.assert_called_once_with('local',{})
+            q.assert_called_once_with('local',{},limit=2)
         self.assertEqual(reply['assignments'],[])
         self.assertEqual(reply['eligibility_challenges'],[q3,prep])
+
+    def test_saturated_independent_q3_refreshes_next_proof_even_with_active_q3(self):
+        ex=self.executor()
+        ex.local_pbs_horizon={'deadline':1}
+        challenge={'job_id':'next','request':{'route':{'kind':'hchain_scoped_q3'}}}
+        with patch.object(ex,'_independent_q3_challenge',return_value=[challenge]) as check, \
+             patch.object(ex,'_host_has_executing_q3',return_value=True), \
+             patch.object(ex,'_pending_preparation_challenges',return_value=[]), \
+             patch.object(ex,'_host_readiness_limit',return_value=2), \
+             patch.object(ex,'_recover_technical_q3'), patch.object(ex,'_timing_queue'):
+            reply=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=0,capacity=2))
+            check.assert_called_once_with('local',{},limit=2)
+        self.assertEqual(reply['assignments'],[])
+        self.assertEqual(reply['eligibility_challenges'],[challenge])
 
     def test_independent_q3_proof_is_metadata_only_and_requires_compatible_saved_owner(self):
         ex=object.__new__(DistributedExecutor)
@@ -392,6 +478,28 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(ex._independent_q3_challenge('local',{'q':{'current':True}}),[])
         row['eligibility']['eligible_host_ids']=['other']
         self.assertEqual(ex._independent_q3_challenge('local',{}),[])
+
+    def test_saturated_proof_window_skips_current_head_and_stays_bounded(self):
+        ex=object.__new__(DistributedExecutor)
+        ex.state=SimpleNamespace(cv=threading.Condition(),tasks={})
+        jobs = ('first','second','third','fourth')
+        rows = {}
+        for job in jobs:
+            ex.state.tasks[job]=SimpleNamespace(job=SimpleNamespace(name=job),status='QUEUED',
+                                                rule={'kind':'hchain_scoped_q3'})
+            rows[job]={'job_id':job,'method':'PR_DF','state':'QUEUED',
+                       'request':{'route':{'kind':'hchain_scoped_q3'}},
+                       'request_sha256':'fixture-'+job,'eligibility':{'eligible_host_ids':['local']}}
+        ex._ready_queue=lambda **kw:list(ex.state.tasks.values())
+        ex.pbs_held_methods=set()
+        ex._host_supports_stage=lambda *_:True
+        ex._fits_host_walltime=lambda *_:True
+        ex.store=SimpleNamespace(rows_for=lambda ids:{job:rows[job] for job in ids},
+            eligible=lambda req,el,host,facts,jid,**kw:jid in facts)
+        ex._assignment=lambda row,host_id:dict(job_id=row['job_id'],attempt_id=None,request=row['request'])
+        hints=ex._independent_q3_challenge('local',{'first':{'current':True}},limit=2)
+        self.assertEqual([item['job_id'] for item in hints],['second','third'])
+        self.assertTrue(all('attempt_id' not in item for item in hints))
 
     def test_local_second_slot_only_pairs_sized_price_calibrations(self):
         from types import SimpleNamespace
@@ -739,25 +847,19 @@ class ControllerFailures(unittest.TestCase):
             first = executor.rpc('/v1/poll', offer)['assignments']
         ids = [a['job_id'] for a in first]
         self.assertEqual(set(ids[:2]), {light, prepare_id})
-        self.assertEqual(ids[2:], upper)
+        self.assertEqual(ids[2:], [*upper, between, farther])
         self.assertEqual(executor.store.row(blocked)['state'], 'QUEUED')
         receipts = [[a[k] for k in ('job_id', 'attempt_id', 'request_sha256')] for a in first]
         second = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
         self.assertEqual([a['job_id'] for a in second], [blocked])
         receipts += [[a[k] for k in ('job_id', 'attempt_id', 'request_sha256')] for a in second]
         self.assertEqual(executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments'], [])
-        self.assertEqual(executor.store.row(between)['state'], 'QUEUED')
-        self.assertEqual(executor.store.row(farther)['state'], 'QUEUED')
-
-        for assignment in [*first, *second]:
-            if assignment['job_id'] in (light, blocked):
-                executor.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
-        third, = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
-        # An intermediate point may later be the lowest pending work.
-        self.assertEqual(third['job_id'], between)
-        executor.rpc('/v1/complete', dict(self.completion(third), host_id='local'))
-        fourth, = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
-        self.assertEqual(fourth['job_id'], farther)
+        self.assertEqual(executor.store.row(between)['state'], 'ASSIGNED')
+        self.assertEqual(executor.store.row(farther)['state'], 'ASSIGNED')
+        # The low, next-stride and surplus bands used only eight actual
+        # slots. No additional candidate, attempt or standby was created.
+        self.assertEqual(len(receipts), 8)
+        self.assertEqual(sum(e['event']=='ASSIGN' for e in executor.store.events()), 8)
 
     def test_independent_grid_stride_uses_the_divisor_of_pending_lower_check(self):
         executor = self.executor(capacity=5, controller_queue_first=True)
@@ -776,13 +878,27 @@ class ControllerFailures(unittest.TestCase):
         executor.live_readiness_grid_coordinates[('checking', 'fixture')] = (Fraction(-2, 8), 8)
         offer = dict(host_id='local', slots=5, source_sha=self.source)
         first = executor.rpc('/v1/poll', offer)['assignments']
-        self.assertEqual({a['job_id'] for a in first}, set(near))
-        self.assertEqual(executor.store.row(between)['state'], 'QUEUED')
-        self.assertEqual(executor.store.row(farther)['state'], 'QUEUED')
-        executor.live_readiness_grid_coordinates.clear()
-        receipts = [[a[k] for k in ('job_id', 'attempt_id', 'request_sha256')] for a in first]
-        second = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
-        self.assertEqual([a['job_id'] for a in second], [between, farther])
+        self.assertEqual({a['job_id'] for a in first[:2]}, set(near))
+        self.assertEqual([a['job_id'] for a in first[2:]], [between, farther])
+        self.assertEqual(executor.store.row(between)['state'], 'ASSIGNED')
+        self.assertEqual(executor.store.row(farther)['state'], 'ASSIGNED')
+
+    def test_independent_grid_surplus_remains_resource_demand(self):
+        executor = self.executor(capacity=8, controller_queue_first=True)
+        executor.local_pbs_horizon = dict(deadline=time.monotonic() + 2400, host='pbs-0',
+                                          rules=dict(task_seconds=dict(q3=1200)), minimum_task_seconds=1)
+        executor.distributed['local_worker'] = dict(host_id='local', slot_policy={'separate_task_resources': True})
+        view = executor.for_method('PR_PAULI')
+        for i in range(6):
+            view._enqueue(dict(self.proposal('upper-' + str(i)),
+                origin=dict(kind=S.RULE, aliases=[dict(kind='GRID', k=i+4, divisor=8)])), demand=True)
+        # A lower, still-checking candidate used to suppress every one of
+        # these independently executable jobs from the worker's demand.
+        executor.live_readiness_grid_coordinates[('checking', 'fixture')] = (Fraction(-12, 8), 8)
+        with patch.object(executor, '_task_resource_class', return_value='synthetic-q3'):
+            feedback = executor._capacity_feedback('local')
+        self.assertEqual(feedback['capacity_ready_jobs'], 6)
+        self.assertEqual(feedback['ready_task_class_order'], ['synthetic-q3']*6)
 
     def test_preparation_binding_mismatch_does_not_block_reconciliation_or_q3(self):
         executor = self.executor()
@@ -2111,6 +2227,21 @@ def test_only_explicit_local_preparation_placement_can_skip_bundle():
     d['preparation']['stable_input_bundle']=False
     assert not DistributedExecutor.local_only_preparation_providers(d)
 
+def test_independent_single_node_implicit_placement_reuses_local_git_objects():
+    from trottertracks.rpe_preparation_bridge import STAGES
+    settings = dict(local_worker={'host_id':'local'}, execution_hosts=['local'],
+                    preparation_profiles={'local':{}},
+                    preparation={'local_shared_git_inputs':True})
+    assert DistributedExecutor.local_only_preparation_providers(settings) == set(STAGES)
+    settings['preparation_provider_hosts'] = {'PF_SIGNALS': [], 'PF_COMPILE':['remote']}
+    assert DistributedExecutor.local_only_preparation_providers(settings) == set(STAGES)-{'PF_SIGNALS','PF_COMPILE'}
+    settings['execution_hosts'].append('remote')
+    assert not DistributedExecutor.local_only_preparation_providers(settings)
+    settings['execution_hosts'] = ['local']
+    settings['relay'] = {'remote': {}}
+    assert not DistributedExecutor.local_only_preparation_providers(settings)
+
+
 def test_new_completion_format_omits_only_byte_identical_original_request(tmp_path):
     from trottertracks.rpe_q3_worker import result_bundle
     from trottertracks._pipeline_pbs_q3_worker import result_bundle as pipeline_bundle
@@ -2204,3 +2335,49 @@ def test_local_state_rpc_coalesces_concurrent_reports(tmp_path):
         assert pool.submit(ex.rpc,'/v1/state',packets[0]).result(3)=={'ok':True}
     assert [ex.store.row(o['job_id'])['state'] for o in owners]==[
         'RUNNING','ASSIGNED','COMPLETED_PENDING_TRANSFER','ACCEPTED']+['RUNNING']*4
+
+
+def test_resume_restores_only_unowned_jobs_cancelled_during_current_handoff(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore
+    part=tmp_path/'part';part.mkdir()
+    store=JobStore(part/'distributed/QUEUE.sqlite3')
+    def reserve(job,method='PR_DF'):
+        request={'request_id':job,'method':method,'route':{'kind':'artificial'}}
+        assert store.reserve(method,job,request,10,True)
+    for job in ('old','close','stop','prune','owned','other'):reserve(job)
+    assert store.cancel('PR_DF','old',cancellation={'reason':'EXECUTOR_CLOSE'})
+    from trottertracks.rpe_q3_timing import stamp
+    t=stamp()
+    marker=part/'STOP_REQUESTED.json';marker.write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF',
+                                      'requested_epoch':t['epoch'],'clock_id':t['clock_id']}))
+    # The old cancellation predates the actual marker, even when the
+    # filesystem timestamp is on a different clock.
+    os.utime(marker,(1,1))
+    assert store.row('old')['updated_epoch']<=t['epoch']
+    for job,reason in (('close','EXECUTOR_CLOSE'),('stop','USER_STOP_REQUESTED'),('prune','CONFIGURATION_PRICE_PRUNED'),('owned','EXECUTOR_CLOSE')):
+        assert store.cancel('PR_DF',job,cancellation={'reason':reason})
+    (part/'worker/owned/attempt').mkdir(parents=True)
+    assert set(store.restore_handoff_reservations(part))=={'close','stop'}
+    assert all(store.row(job)['state']=='QUEUED' for job in ('close','stop','other'))
+    assert all(store.row(job)['state']=='CANCELLED' for job in ('prune','owned','old'))
+    assert store.restore_handoff_reservations(part)==[]
+
+
+def test_handoff_restoration_uses_explicit_same_clock_legacy_boundary_and_no_new_reserves(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore
+    from trottertracks.rpe_q3_timing import stamp
+    part=tmp_path/'part';part.mkdir()
+    store=JobStore(part/'distributed/QUEUE.sqlite3')
+    def reserve(job,method):
+        assert store.reserve(method,job,{'request_id':job,'method':method,
+                              'route':{'kind':'artificial'}},5,True)
+    reserve('q3','PR_DF');reserve('prep','PREPARATION:signal');reserve('other','FULL_PF')
+    clock=stamp()
+    (part/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF'}))
+    for job,method in [('q3','PR_DF'),('prep','PREPARATION:signal'),('other','FULL_PF')]:
+        assert store.cancel(method,job,cancellation={'reason':'USER_STOP_REQUESTED'})
+    reserve('new','FULL_PF')
+    assert store.restore_handoff_reservations(part)==[]
+    assert set(store.restore_handoff_reservations(part,handoff_epoch=clock['epoch'],
+                                                   handoff_clock=clock['clock_id']))=={'q3','prep'}
+    assert store.row('other')['state']=='CANCELLED'

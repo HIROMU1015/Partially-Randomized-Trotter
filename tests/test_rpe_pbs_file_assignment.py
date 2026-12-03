@@ -1,3 +1,4 @@
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -176,6 +177,7 @@ def test_publish_uses_only_file_transfer_and_short_shell_commands(tmp_path):
     (packet/'attach.pbs').write_text('#!/bin/bash\n')
     with patch.object(assignment.subprocess, 'run') as execute, \
             patch.object(assignment.subprocess, 'check_output') as submit:
+        execute.side_effect = [SimpleNamespace(stdout='staged\n'), None, SimpleNamespace(stdout='published\n')]
         assert assignment.publish(packet)['status'] == 'ASSIGNMENT_PUBLISHED'
         submit.assert_not_called()
         commands = [call.args[0] for call in execute.call_args_list]
@@ -191,6 +193,65 @@ def test_publish_uses_only_file_transfer_and_short_shell_commands(tmp_path):
             assignment.publish(packet)
 
 
+@pytest.mark.parametrize('interruption', ['partial_copy', 'lost_rename_reply', 'offline_after_rename'])
+def test_publish_resumes_the_same_token_after_interruption(tmp_path, monkeypatch, interruption):
+    _, _, generation, packet, spec, _, _ = fixture(tmp_path)
+    run = tmp_path/'local-run'
+    destination = generation/'assignments'/spec['token']
+    assignment.exact_file(run/'LAUNCH.json', assignment.encode(dict(mode='PBS_FILE_ASSIGNMENT',
+        token=spec['token'], packet=str(packet))))
+    assignment.exact_file(packet/'DELIVERY.json', assignment.encode(dict(run=str(run),
+        token=spec['token'], destination=str(destination), ssh_alias='prism')))
+    (packet/'attach.pbs').write_text('#!/bin/bash\n')
+    real_run = subprocess.run
+    copies = []
+    interrupted = False
+    reconnect_failed = False
+
+    def execute(command, **options):
+        nonlocal interrupted, reconnect_failed
+        if command[0] == 'scp':
+            staging = Path(command[-1].split(':', 1)[1])
+            copies.append(staging)
+            for source in map(Path, command[-4:-1]):
+                (staging/source.name).write_bytes(source.read_bytes())
+                if interruption == 'partial_copy' and not interrupted:
+                    interrupted = True
+                    raise subprocess.TimeoutExpired(command, 20)
+            return
+        assert command[0] == 'ssh'
+        shell = command[-1]
+        if interruption == 'offline_after_rename' and interrupted and not reconnect_failed:
+            reconnect_failed = True
+            raise subprocess.TimeoutExpired(command, 20)
+        result = real_run(['/bin/sh', '-c', shell], **options)
+        if 'mv -T -n' in shell and interruption != 'partial_copy' and not interrupted:
+            interrupted = True
+            raise subprocess.TimeoutExpired(command, 20)
+        return result
+
+    monkeypatch.setattr(subprocess, 'run', execute)
+    receipt = packet/'PUBLISHED.json'
+    if interruption == 'offline_after_rename':
+        with pytest.raises(subprocess.TimeoutExpired):
+            assignment.publish(packet)
+        assert destination.is_dir() and not receipt.exists()
+    assert assignment.publish(packet)['token'] == spec['token']
+    count = 2 if interruption == 'partial_copy' else 1
+    assert interrupted and len(copies) == count
+    for name in ('ASSIGNMENT.json', 'OFFLINE_PLAN.json', 'attach.pbs'):
+        assert (destination/name).read_bytes() == (packet/name).read_bytes()
+    receipt.unlink()
+    assert assignment.publish(packet)['token'] == spec['token']
+    assert len(copies) == count
+    receipt.unlink()
+    (destination/'attach.pbs').write_text('different packet\n')
+    with pytest.raises(ValueError, match='differs from the selected packet'):
+        assignment.publish(packet)
+    assert not receipt.exists() and len(copies) == count
+    assert (destination/'attach.pbs').read_text() == 'different packet\n'
+
+
 def test_legacy_control_job_is_submitted_once_without_login_python(tmp_path):
     root, _, generation, packet, spec, _, _ = fixture(tmp_path)
     run = tmp_path/'local-run'
@@ -199,7 +260,8 @@ def test_legacy_control_job_is_submitted_once_without_login_python(tmp_path):
     assignment.exact_file(packet/'DELIVERY.json', assignment.encode(dict(run=str(run),
         token=spec['token'], destination=str(tmp_path/'remote'/spec['token']), ssh_alias='prism')))
     (packet/'attach.pbs').write_text('#!/bin/bash\n')
-    with patch.object(assignment.subprocess, 'run'), \
+    with patch.object(assignment.subprocess, 'run',
+                      side_effect=[SimpleNamespace(stdout='staged\n'), None, SimpleNamespace(stdout='published\n')]), \
             patch.object(assignment.subprocess, 'check_output', return_value='456.prism\n') as submit:
         assert assignment.publish(packet, legacy_submit=True)['job_id'] == '456.prism'
         assert '/opt/pbs/bin/qsub -f ' in submit.call_args.args[0][-1]
@@ -420,6 +482,18 @@ def test_prepare_two_nodes_one_fixed_plan_and_budget(tmp_path, monkeypatch, mole
                 assignment.validate(root.parent.with_name('H6')/root.name, spec, plan)
         else:
             assert root.parent == tmp_path/'remote'
+    fleet = {host: spec for host, _, _, spec, _ in packets}
+    for spec in fleet.values():
+        spec['profile']['storage_limit'].update(limit_bytes=100*1024**3,
+            reclaim_start_bytes=40*1024**3, reclaim_target_bytes=35*1024**3)
+    assignment.validate_fleet(plan, fleet)
+    fleet[HOSTS[0]]['profile']['storage_limit']['reclaim_target_bytes'] = 34*1024**3
+    with pytest.raises(ValueError, match='same molecule storage quota, cleanup policy'):
+        assignment.validate_fleet(plan, fleet)
+    fleet[HOSTS[0]]['profile']['storage_limit'].update(reclaim_target_bytes=35*1024**3,
+                                                      reclaim_ended_provider_sources=True)
+    with pytest.raises(ValueError, match='same molecule storage quota, cleanup policy'):
+        assignment.validate_fleet(plan, fleet)
 
 
 def test_single_packet_unchanged_and_undersized_or_different_quota_rejected(tmp_path, monkeypatch):
@@ -446,6 +520,8 @@ def test_publish_partial_failure_stop_all_and_no_repeated_qsub(tmp_path, monkeyp
         assert args[0] in ('ssh','scp')
         if args[0]=='ssh' and first in args[-1]:
             raise subprocess.CalledProcessError(1,args)
+        if args[0] == 'ssh':
+            return SimpleNamespace(stdout='staged\n' if 'mkdir -p' in args[-1] else 'published\n')
     monkeypatch.setattr(subprocess, 'run', remote)
     submitted=[]
     def qsub(args, **kwargs):
@@ -1285,13 +1361,24 @@ def test_new_plan_binds_known_parent_with_empty_predecessor_lists(tmp_path, monk
         assert 'pbs_continuation_parent' not in physical_handoff['round']['hchain']
 
 
-@pytest.mark.parametrize('fault', [None,'output','unreleased','owner','no_signal','stop'])
-@pytest.mark.parametrize('horizon', [False, True])
-def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_path,monkeypatch,fault,horizon):
+@pytest.mark.parametrize('horizon,operator_stop,fault', [
+    (horizon, None, fault)
+    for horizon in (False, True)
+    for fault in (None, 'output', 'unreleased', 'owner', 'no_signal', 'stop')
+] + [
+    (False, 'selected', None),
+    (False, 'unselected', 'selection'),
+    (False, 'selected', 'output'),
+    (False, 'selected', 'stop'),
+])
+def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(
+        tmp_path, monkeypatch, fault, horizon, operator_stop):
     from trottertracks.rpe_q3_store import JobStore
     from trottertracks.rpe_pbs_offline import restrict_round
     from trottertracks import rpe_pbs
-    from trottertracks.rpe_q3_recovery import PREPARATION_HORIZON_HOLD, SUPERVISOR_HORIZON_REASON
+    from trottertracks.rpe_q3_recovery import (
+        PREPARATION_HORIZON_HOLD, PREPARATION_OPERATOR_STOP, SUPERVISOR_HORIZON_REASON,
+    )
     run,output,prepared=prepare(tmp_path,monkeypatch)
     plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
     _,_,packets=assignment.selected_packets(output)
@@ -1321,8 +1408,13 @@ def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_pat
     owner=dict(job_id=jid,attempt_id=attempt,request_sha256=row['request_sha256'],
                allocation_dir=str(allocation),token=spec['token'],pbs_job_id=f'{i}.fixture',
                clock_id='fixture:boot',supervisor_pid=1)
-    proof=dict(owner,session_ended=True,operator_stop=False)
+    proof=dict(owner,session_ended=True,operator_stop=operator_stop is not None)
     detail=dict(resource_released=fault!='unreleased',automatic_retry=False,pbs_attempt_exit=proof)
+    if operator_stop is not None:
+        detail['reason'] = PREPARATION_OPERATOR_STOP
+        put(worker/'SUPERVISOR_STARTED.json', dict(pid=1))
+        put(worker/'PBS_ATTEMPT_STOP_REQUEST.json', owner)
+        put(worker/'PBS_ATTEMPT_INTERRUPTED.json', dict(owner, action='SIGNAL_ADAPTER_GROUP'))
     if horizon:
         receipt = dict(job_id=jid, attempt_id=attempt, request_sha256=row['request_sha256'],
                        supervisor_pid=1, reason=SUPERVISOR_HORIZON_REASON, returncode=2,
@@ -1347,7 +1439,9 @@ def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_pat
     (worker/'WORKER_PROCESS.lock').touch()
     if fault=='output':put(worker/'prices/output.json',dict(result=1))
     if fault=='stop':(worker/'STOP').touch()
-    result=assignment.ended_inventory(plan_path,prepared['sessions'])
+    selected = {(jid, attempt)} if operator_stop == 'selected' else (
+        {(jid, 'another-attempt')} if operator_stop == 'unselected' else set())
+    result=assignment.ended_inventory(plan_path,prepared['sessions'], retry_stopped_preparation=selected)
     saved=result['packages'][part.name]
     assert store.row(jid)['state']=='UNKNOWN'  # original evidence preserved
     if fault:
@@ -1356,7 +1450,11 @@ def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_pat
     else:
         hold,=saved['technical_preparation_holds']
         assert hold['attempt_id']==attempt
-        assert hold['reason']==(PREPARATION_HORIZON_HOLD if horizon else 'WORKER_ABNORMAL_SIGNAL_15')
+        if operator_stop:
+            assert hold['reason'] == PREPARATION_OPERATOR_STOP
+            assert assignment.read(worker/'PBS_ATTEMPT_STOP_REQUEST.json') == owner
+        else:
+            assert hold['reason']==(PREPARATION_HORIZON_HOLD if horizon else 'WORKER_ABNORMAL_SIGNAL_15')
         assert result['status']=='PASS' and not saved['unresolved']
         assert rpe_pbs.settled_package_inventory(saved,plan)
         assert not rpe_pbs.settled_package_inventory(dict(saved,technical_preparation_holds=[]),plan)
@@ -1414,3 +1512,225 @@ def test_ended_pf_signal_handoff_keeps_read_only_cache_failure(tmp_path, fault):
         assert hold['reason'] == PF_CACHE_READ_ONLY_HOLD and hold['attempt_id'] == attempt
         assert rpe_pbs.settled_package_inventory(dict(counts={method:{'UNKNOWN':1}},
             unresolved=[], technical_preparation_holds=holds), {'round':{}})
+
+
+@pytest.mark.parametrize('hosts', [('pbs-a',), HOSTS])
+def test_clean_release_update_reuses_fixed_run_and_named_reservations(tmp_path, monkeypatch, hosts):
+    run, old, _ = prepare(tmp_path, monkeypatch, hosts=hosts)
+    plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _, multi, packets = assignment.selected_packets(old)
+    previous = {}
+    controls = {}
+    physical = {}
+    monkeypatch.setattr(assignment, 'on_compute_node', lambda: None)
+    checks = []
+    monkeypatch.setattr(assignment, 'verify_assignment_runtime', lambda *args: checks.append(args))
+    for i, (_, _, _, spec, root) in enumerate(packets):
+        host, token = spec['profile']['host_id'], spec['token']
+        previous[host] = token
+        directory = root/'allocations'/token
+        start = {'job_id':str(i)+'.test','epoch':1}
+        pilot_token = str(i)*32
+        slot = spec['managed_reservation']['slot']
+        pool = pilot.reserved_node_pool(root,slot)
+        generation = pool/'allocations'/pilot_token
+        put(pool/'CURRENT.json',dict(token=pilot_token))
+        put(generation/'SPEC.json',dict(resources=spec['resources'],run_managed=True))
+        put(pool/'OWNER.json',dict(namespace=root.name,session=token,reservation=slot,logical_host=host))
+        pilot.record_managed_origin(pilot.managed_pool(root,host),pool)
+        put(generation/'sessions'/(token+'.json'),dict(directory=str(directory)))
+        put(directory/'SPEC.json',spec)
+        put(directory/'PILOT.json',pilot.managed_binding(root,host,pool,pilot_token))
+        put(directory/'SESSION_START.json',start)
+        controls[host] = directory/'CONTROL.json'
+        physical[host] = dict(slot=slot,token=pilot_token,job_id=start['job_id'])
+    path = Path(spec['profile']['pbs']['offline_plan']['path'])
+    put(path,plan)
+    update = dict(worker_source='b'*40,worker_root='/new/fixed-release',
+                  launcher=dict(path='/new/launcher',sha256='c'*64),
+                  controller_supply=dict(live_readiness_max_workers=8,ready_queue_waves=2),
+                  share_peer_costs=True)
+
+    # A permanent STOP in any session must not be overwritten, and a
+    # rejected fleet request must not stop the other host.
+    last = controls[hosts[-1]]
+    put(last,dict(stop=True))
+    with pytest.raises(ValueError,match='permanent session STOP'):
+        assignment.request_release_drain(path,previous,update)
+    assert assignment.read(last)=={'stop':True}
+    assert all(not control.exists() for host,control in controls.items() if host!=hosts[-1])
+    last.unlink()  # Synthetic fixture only.
+    assert assignment.request_release_drain(path,previous,update)['status']=='RELEASE_DRAIN_REQUESTED'
+    assert checks and checks[-1][0]['transport_root']==update['worker_root']
+    assert not (root/'independent-search/STOP_REQUESTED.json').exists()
+    for control in controls.values():
+        assert assignment.read(control)==dict(stop=True,release_when_idle=True,transport_release_update=update)
+        put(control.parent/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0,epoch=2))
+    inventory = assignment.ended_inventory(path,previous)
+    assert inventory['status']=='PASS'
+    args = (old,tmp_path/'new',inventory,None,['/tmp/new-inbox'],'/new/fixed-gateway')
+    hold = dict(inventory,status='HOLD')
+    with pytest.raises(ValueError,match='settled ownership'):
+        assignment.prepare_interrupted_resume(old,tmp_path/'new',hold,None,args[4],args[5],release_update=update)
+    result = assignment.prepare_interrupted_resume(*args,release_update=update)
+    assert result['phase']=='RELEASE_UPDATE_PREPARED'
+    assert result['release_bindings']==physical
+    assert assignment.prepare_interrupted_resume(*args,release_update=update)==result
+    assert assignment.read(run/'PBS_PARTITION_PLAN.json')==plan
+    _,_,new = assignment.selected_packets(tmp_path/'new')
+    def live_physical(pool, token, **kw):
+        receipt = next(row for row in physical.values() if row['token']==token)
+        return dict(status='R',job_id=receipt['job_id'],
+                    scheduler=dict(Job_Name='RPE'+token[:12],
+                        Resource_List=new[0][3]['resources'],resources_used=dict(walltime='00:01:00')))
+    monkeypatch.setattr(pilot,'physical',live_physical)
+    monkeypatch.setattr(pilot.gateway,'submit_async',lambda *args:pytest.fail('new physical reservation'))
+    for _, packet, _, spec, root in new:
+        host = spec['profile']['host_id']
+        assert spec['token']!=previous[host]
+        assert spec['managed_reservation']['slot']==physical[host]['slot']
+        assert spec['reason']['replay_pilot']=={k:physical[host][k] for k in ('token','job_id')}
+        assert spec['profile']['pbs']['worker_source']==update['worker_source']
+        assert spec['profile']['pbs']['offline_controller_supply']==update['controller_supply']
+        assert assignment.read(packet/'OFFLINE_PLAN.json')==plan
+        doc=assignment.read(packet/'ASSIGNMENT.json')
+        assert doc['launcher']==update['launcher']
+        recovery=doc['interrupted_resume']
+        changed=deepcopy(spec)
+        changed['resources']['ncpus']+=1
+        with pytest.raises(ValueError,match='changed fixed worker'):
+            assignment.verify_interrupted_attachment(root,changed,plan,recovery)
+        assignment.verify_interrupted_attachment(root,spec,plan,recovery)
+        assignment.verify_interrupted_attachment(root,spec,plan,recovery)
+        assert assignment.apply(packet)['pilot']==physical[host]['token']
+        directory=root/'allocations'/spec['token']
+        assert assignment.read(directory/'SPEC.json')==spec
+        assert assignment.read(directory/'PROFILE.json')['pbs']['offline_plan']==spec['profile']['pbs']['offline_plan']
+        pool=pilot.reserved_node_pool(root,physical[host]['slot'])
+        assert pilot.claim(pool,pool/'allocations'/physical[host]['token'],physical[host]['job_id'])==directory
+    put(controls[hosts[-1]],dict(stop=True))
+    with pytest.raises(ValueError,match='RUN STOP'):
+        assignment.verify_interrupted_attachment(root,spec,plan,recovery)
+
+    # The version-update fence must not make a later authorized recovery
+    # impossible if the *new* session's physical reservation actually ends.
+    active = {}
+    for _,_,_,spec,root in new:
+        host=spec['profile']['host_id']
+        token=active[host]=spec['token']
+        directory=root/'allocations'/token
+        receipt=physical[host]
+        put(directory/'ALLOCATION_END.json',dict(token=token,physical_token=receipt['token'],
+            job_id=receipt['job_id'],job_state='F',job_name='RPE'+receipt['token'][:12]))
+    ended=assignment.ended_inventory(path,active)
+    assert ended['status']=='PASS'
+    target=tmp_path/'after-physical-exit'
+    assignment.prepare_interrupted_resume(tmp_path/'new',target,ended,
+        {host:'replacement-'+host for host in hosts},['/tmp/recovery-inbox'],'/new/fixed-gateway')
+    for _,packet,_,spec,root in assignment.selected_packets(target)[2]:
+        assert 'replay_pilot' not in spec['reason']
+        assert 'release_update_reservation_fence' not in spec['reason']
+        assignment.verify_interrupted_attachment(root,spec,plan,assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume'])
+
+
+def test_peer_cost_hints_use_only_adopted_passes_and_other_packages(tmp_path):
+    with sqlite3.connect(':memory:') as db:
+        db.execute('CREATE TABLE jobs(job_id,method,state,request,detail,adopted_epoch,attempt_id,completion_sha256)')
+        for job,cost,status,adopted,state in (
+                ('cheap','3/2','PASS',1,'ACCEPTED'),
+                ('expensive','7/3','PASS',1,'ACCEPTED'),
+                ('unadopted','1/3','PASS',None,'ACCEPTED'),
+                ('mse_failure','1/4','FAIL',1,'ACCEPTED'),
+                ('still_running','1/5','PASS',1,'RUNNING')):
+            db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?)',
+                       (job,'PR_DF',state,json.dumps({'cost':cost}),json.dumps({'outcome_status':status}),
+                        adopted,'attempt','completion'))
+        assert assignment.adopted_cost_jobs(db,{'PR_DF'})=={'PR_DF':'cheap'}
+        assert assignment.adopted_cost_jobs(db,{'FULL_PF'})=={}
+    root=tmp_path/'H8'/('a'*20)
+    plan=dict(round=dict(hchain={'case_ids':['fixture']},methods=['PR_DF']),
+              packages=[dict(id='a'*20),dict(id='b'*20)])
+    inventory=dict(packages={'a'*20:{'adopted_cost_jobs':{'PR_DF':'cheap'}},
+                              'b'*20:{'adopted_cost_jobs':{'PR_DF':'peer'}}})
+    hints=assignment.peer_cost_jobs(inventory,plan,root,{'share_peer_costs':True})
+    assert hints['a'*20]==[str(root/'independent-search/parts'/('b'*20)/'jobs/PR_DF/peer')]
+    assert hints['b'*20]==[str(root/'independent-search/parts'/('a'*20)/'jobs/PR_DF/cheap')]
+
+
+def test_release_profile_adds_peer_hints_and_readiness_supply_without_changing_science(tmp_path, monkeypatch):
+    from trottertracks.rpe_pbs_offline import part_documents, pbs_units
+    run, output, _ = prepare(tmp_path, monkeypatch)
+    plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _,_,packets=assignment.selected_packets(output)
+    _,_,_,spec,root=packets[0]
+    units=pbs_units(plan)
+    first,other=units
+    path=root/'independent-search/parts'/first['id']
+    path.mkdir(parents=True)
+    profile=deepcopy(spec['profile'])
+    profile['slots']=4
+    plan['round']['executor']['distributed']['live_readiness_max_workers']=2
+    problem,before=part_documents(plan,first,profile,path)
+    assert before['executor']['distributed']['live_readiness_max_workers']==2
+    put(path/'PROBLEM.json',problem);put(path/'ROUND.json',before)
+    profile['pbs']['offline_controller_supply']={'controller_parallel':True,'live_readiness_max_workers':8}
+    peer=str(root/'independent-search/parts'/other['id']/'jobs/PR_DF/saved')
+    profile['pbs']['offline_peer_cost_jobs']={first['id']:[peer],other['id']:[]}
+    _,child=part_documents(plan,first,profile,path)
+    assert child['executor']['distributed']['live_readiness_max_workers']==8
+    assert child['hchain']['offline_peer_cost_incumbent_jobs']==[peer]
+    assert child['hchain']['case_ids']==before['hchain']['case_ids']
+    assert child['max_new_q3_per_method']==before['max_new_q3_per_method']
+    search=object.__new__(OfflineSearch)
+    search.plan=plan;search.profile=profile;search.independent=True;search.claim=None
+    search.directory=root/'independent-search'
+    search._entry=lambda:tmp_path/'entry.py';search._recover_fixed_input_failure=lambda *_:None
+    search._controller_command=lambda _:['artificial'];search.environment={}
+    search.popen=lambda *a,**k:SimpleNamespace()
+    assert search._start_part(path,first,1)
+    assert assignment.read(path/'ROUND.json')==child
+    profile['pbs']['offline_peer_cost_jobs'][first['id']]=[str(path/'jobs/PR_DF/local')]
+    with pytest.raises(ValueError,match='another package'):
+        part_documents(plan,first,profile,path)
+
+
+def test_release_update_preserves_legacy_pf_plan_and_fixed_q3_adapter(tmp_path, monkeypatch):
+    root,pool,generation,packet,spec,plan,observed = fixture(tmp_path)
+    host=spec['profile']['host_id']
+    plan['round']['executor']={'distributed':{'pbs':{'workers':[{'host_id':host}]}}}
+    plan['packages'][0]['id']='f'*20
+    plan['settings']['common_controller']=True
+    fixed=hashlib.sha256(assignment.encode(plan)).hexdigest()
+    spec['profile']['pbs'].update(offline_common_controller=True,worker_root=spec['transport_root'],
+        worker_source='e'*40,offline_plan=dict(sha256=fixed,path=str(root/'offline-plans'/(fixed+'.json'))),
+        offline_controller_overlay={'base_source':'e'*40,'q3_adapter':{'adapter_root':'/fixed-q3',
+            'adapter_manifest':{'commit':'a'*40}}})
+    path=Path(spec['profile']['pbs']['offline_plan']['path'])
+    put(path,plan)
+    directory=root/'allocations'/spec['token']
+    put(directory/'SPEC.json',spec)
+    put(directory/'PILOT.json',pilot.managed_binding(root,host,pool,generation.name))
+    put(directory/'SESSION_START.json',dict(job_id='123.prism',epoch=1))
+    put(pool/'OWNER.json',dict(namespace=root.name,session=spec['token'],reservation=pool.name,logical_host=host))
+    pilot.record_managed_origin(pilot.managed_pool(root,host),pool)
+    put(generation/'sessions'/(spec['token']+'.json'),dict(directory=str(directory)))
+    monkeypatch.setattr(assignment,'on_compute_node',lambda:None)
+    monkeypatch.setattr(assignment,'verify_assignment_runtime',lambda *args:None)
+    update=dict(worker_source='d'*40,worker_root='/new/transport',share_peer_costs=True)
+    sessions={host:spec['token']}
+    assignment.request_release_drain(path,sessions,update)
+    put(directory/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0,epoch=2))
+    inventory=assignment.ended_inventory(path,sessions)
+    bindings=assignment.release_update_bindings(inventory,plan,root,sessions,update)
+    assert assignment.peer_cost_jobs(inventory,plan,root,update)=={}
+    new=assignment.released_worker_spec(spec,'d'*32,bindings[host],update,peers={})
+    assert new['profile']['pbs']['offline_plan']==spec['profile']['pbs']['offline_plan']
+    assert new['profile']['pbs']['offline_controller_overlay']==spec['profile']['pbs']['offline_controller_overlay']
+    assert assignment.read(path)==plan
+    original_replay=deepcopy(spec)
+    original_replay['reason']['replay_pilot']=new['reason']['replay_pilot']
+    retained=assignment.released_worker_spec(original_replay,'d'*32,bindings[host],update,peers={})
+    assert 'release_update_reservation_fence' not in retained['reason']
+    assert assignment.interrupted_worker_spec(retained)['reason']['replay_pilot']==original_replay['reason']['replay_pilot']
+    recovery=dict(previous=sessions,selected={host:new['token']},release_update=update,release_bindings=bindings,peer_cost_jobs={})
+    assignment.verify_interrupted_attachment(root,new,plan,recovery)

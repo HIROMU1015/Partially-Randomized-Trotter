@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from rpe_hchain_q3 import h2_terminal_shot_minimum, prepared_case
+from rpe_hchain_q3 import Q3HistoryInputCache, h2_terminal_shot_minimum, prepared_case
 import rpe_hchain_legacy as legacy_io
 from run_rpe_hchain_preparation import planned_inputs, preparation_request, publish_preparation, recover_failed_batch
 from trottertracks import rpe_hchain_scope as scope
@@ -105,13 +105,14 @@ def preflight_context(problem, spec, *, run=None):
     legacy = legacy_io.checked(spec["hchain"], plan, verify_files=True, metadata_only=metadata_only,
                                cache_path=Path(run)/"LEGACY_HASH_CACHE.json" if run is not None else None)
     if legacy is not None:
-        legacy_io.install(plan, legacy, rows, routes, expected)
+        history_inputs = Q3HistoryInputCache()
+        legacy_io.install(plan, legacy, rows, routes, expected, input_cache=history_inputs)
         if legacy_io.summary_continuation(spec['hchain']):
             legacy=legacy[0],legacy_io.recovered_summary_holds(spec['hchain'],legacy[1],rows)
             history = legacy[1]
             case_charges = legacy_io.charges_by_case(history['records'], history['holds'])
             records, imported_charges, rejected = legacy_io.recovered_summary_records(
-                spec['hchain'], plan, history, rows, routes, expected, by_case=True)
+                spec['hchain'], plan, history, rows, routes, expected, by_case=True, input_cache=history_inputs)
             case_charges.update(imported_charges)
             spent = dict(Counter(history['spent']) + legacy_io.charges_by_method(imported_charges, rows))
             legacy=legacy[0],dict(history,records=[*history['records'],*records],spent=spent, q3_charges_by_case=dict(case_charges),
@@ -228,7 +229,9 @@ def batch_definition(executor, plan, batch, settings, budgets):
     targets = [[cell["id"], index] for _, cell, index in batch]
     request = preparation_request(packet, checksum, stage, targets, source=settings["provider_source"],
                                   assets=settings["assets"], spectral_signals=settings.get("spectral_signals", False),
-                                  openblas_coretype=settings.get("openblas_coretype"),fixed_plan_sha256=settings["plan"]["sha256"])
+                                  openblas_coretype=settings.get("openblas_coretype"),fixed_plan_sha256=settings["plan"]["sha256"],
+                                  adapter_capability_root=(settings['provider_root']
+                                      if settings.get('h2_frozen_plan_provider') else None))
     contract = dict(request["original_contract"], fixed_plan_sha256=settings["plan"]["sha256"])
     return dict(request=request, contract=contract, approved=True, budget=budgets[stage])
 
@@ -274,7 +277,7 @@ def ordered_h2_price_probes(executor, plan, work, settings):
     for order,(key,cell) in enumerate(work.items()):
         stage,cid,path=key
         try:
-            target=hchain_price_workload_from_cells(plan,stage,source,[(cell,path)])
+            target=hchain_price_workload_from_cells(plan,stage,source,[cell])
             estimate=forecast.forecast_workload(target,cpu_count=cpus.get(stage),host='local').get('seconds')
             if estimate is None:
                 rate=by_stage.get(stage,global_rate)
@@ -311,6 +314,56 @@ def submit_price_probes(executor, plan, work, settings, budgets, seen, pending, 
         if dynamic_ranks is not None:
             dynamic_ranks[job] = dispatch_preparation_order('price',cell,(0,1))
     return False
+
+
+def ordered_hchain_price_cells(executor, plan, cells, stage, settings):
+    """Rank an eligible price wave by observed duration before queue admission.
+
+    The same workload proxy and forecast index are used regardless of molecule.
+    Unknown shapes fall back to the same-stage measured rate, then circuit size.
+    This is a scheduling estimate, never a scientific pruning condition.
+    """
+    from statistics import median
+    from trottertracks.rpe_q3_resources import PreparationForecastIndex, hchain_price_workload_from_cells
+
+    distributed = getattr(executor, 'distributed', {})
+    observations = distributed.get('preparation_resource_observations') or ()
+    source = (settings.get('provider_source') or {}).get('commit')
+    local = distributed.get('local_worker') or {}
+    host_id = local.get('host_id')
+    timed = [o for o in observations if o.get('completed') is True
+             and (o.get('workload') or {}).get('family') == 'HCHAIN_PRICE_LOAD_V1'
+             and o['workload'].get('source') == source and o['workload'].get('stage') == stage
+             and type(o.get('elapsed_seconds')) in (int, float)
+             and math.isfinite(o['elapsed_seconds']) and o['elapsed_seconds'] > 0
+             and type(o['workload'].get('total_units')) is int and o['workload']['total_units'] > 0
+             and (host_id is None or o.get('host') == host_id)]
+    if not timed:
+        return sorted(cells, key=circuit_size)
+    cached = getattr(executor, '_preparation_forecast_index', None)
+    index = cached[1] if cached is not None and cached[0] is observations else PreparationForecastIndex(observations)
+    hosts = {o.get('host') for o in timed}
+    configured = {}
+    profiles = dict(distributed.get('preparation_profiles') or {})
+    if host_id is not None:
+        profiles.setdefault(host_id, local)
+    for host, profile in profiles.items():
+        selected = [p.get('profile', {}).get('task_cpu_count') for p in profile.get('preparation_profiles', ())
+                    if p.get('stage') == stage and p.get('source_commit') == source
+                    and p.get('provider') == 'HCHAIN_SCOPED']
+        if selected and all(type(n) is int and n > 0 for n in selected):
+            configured[host] = min(selected)
+    rate = median(o['elapsed_seconds']/o['workload']['total_units'] *
+                  max(1, (o.get('cpu_count') or 1)/(configured.get(o.get('host')) or o.get('cpu_count') or 1))
+                  for o in timed)
+
+    def rank(cell):
+        workload = hchain_price_workload_from_cells(plan, stage, source, [cell])
+        forecasts = [x for host in hosts if (x := index.forecast_workload(
+            workload, host=host, cpu_count=configured.get(host)).get('seconds')) is not None]
+        return (median(forecasts) if forecasts else max(1, workload['total_units']*rate), *circuit_size(cell))
+
+    return sorted(cells, key=rank)
 
 
 def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *, dynamic_ranks=None):
@@ -756,12 +809,30 @@ def rewatch_preparations(store, withheld, pending):
     return bool(resumed)
 
 
+def rewatch_preparation_imports(store, owner, pending, requests, seen_audits, seen_signals):
+    """Retain the retry lineage of dynamic batches when an adapter changes."""
+    for job, row in store.rows_for(store.failed_preparation_imports()).items():
+        request = row['request']
+        if request['original_contract']['scope_owner'] != owner:
+            continue
+        prep = request['preparation']
+        command = prep['command']
+        targets = json.loads(command[command.index('--targets') + 1])
+        if prep['stage'] == 'signal':
+            seen_signals.add(tuple(cid for cid, _ in targets))
+        else:
+            seen_audits.update((prep['stage'], cid, index) for cid, index in targets)
+        pending.add(job)
+        requests[job] = request
+
+
 def exhausted_preparation_counts(store, withheld, rows, excluded, execution_hosts):
     """Classify a held single-host block without changing its queue or budget."""
     from trottertracks.rpe_q3_store import proven_prelaunch_exit
     # An ACCEPTED result can race the final watcher poll. Never publish an
     # exhaustion marker from stale hold receipts in that case.
-    if rewatch_preparations(store, dict(withheld), set()):
+    if (any(receipt.get('status') == 'PREPARATION_RETRY_WAITING_FOR_SOURCE' for receipt in withheld.values())
+            or rewatch_preparations(store, dict(withheld), set())):
         return None
     counts = Counter(receipt.get('status', 'UNKNOWN') for receipt in withheld.values())
     counts.update('CANDIDATE_ASSEMBLY_HOLD' for cid,row in rows.items()
@@ -927,7 +998,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         if profile['host_id'] != 'local' or source == settings['provider_source']['commit']:
             raise ValueError('H2 price startup repair requires a replacement local provider')
         h2_bootstrap_recovery = dict(failed_source=source, worker_dir=profile['work_dir'],
-                                     replacement_source=settings['provider_source'])
+                                     replacement_source=settings['provider_source'], replacement_root=settings['provider_root'])
     cost_incumbents = legacy_io.method_cost_incumbents(root, settings, plan, problem, spec["methods"])
     rows = {case["id"]: candidate(plan, case) for case in cases}
     from trottertracks.rpe_pbs_offline import fixed_case_selection
@@ -1029,6 +1100,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     expected, results, withheld = {}, {}, {}
     selected = set(rows)
     inherited = {}
+    history_inputs = Q3HistoryInputCache()
     legacy_io.verify_summary_predecessors(settings, seed_cases)
     legacy = legacy_io.checked(settings, full_plan, verify_files=True,
                                receipt_plan=seed_plan if "case_ids" in settings else None,
@@ -1039,14 +1111,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             legacy = directory, legacy_io.selected_history(history, rows)
         legacy_io.restore_receipts(run, legacy, plan=seed_plan if "case_ids" in settings else None,
                                    available_only=legacy_io.summary_continuation(settings))
-        legacy_io.install(plan, legacy, rows, routes, expected)
+        legacy_io.install(plan, legacy, rows, routes, expected, input_cache=history_inputs)
         if legacy_io.summary_continuation(settings):
             legacy=legacy[0],legacy_io.recovered_summary_holds(settings,legacy[1],rows)
         history = legacy[1]
         inherited = dict(source_job=history["source_job"], spent=history["spent"],
                          recovered=len(history["records"]), held=len(history["holds"]))
         if legacy_io.summary_continuation(settings):
-            recovered,charges,rejected=legacy_io.recovered_summary_records(settings,plan,history,rows,routes,expected)
+            recovered,charges,rejected=legacy_io.recovered_summary_records(
+                settings,plan,history,rows,routes,expected,input_cache=history_inputs)
             history=dict(history,spent=dict(Counter(history['spent'])+Counter(charges)))
             inherited['spent']=history['spent']
             # Only adopt summary values for candidates whose exact prepared
@@ -1071,12 +1144,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         recovery_started = time.monotonic()
         recovered, pbs_holds, charged = pbs_history_io.recover(
             full_plan, pbs_history, rows, routes, expected, extra,
-            seed_aliases=adaptive.aliases if adaptive is not None else ())
+            seed_aliases=adaptive.aliases if adaptive is not None else (), input_cache=history_inputs)
         extra = [*extra, *recovered]
         spec = dict(spec,max_new_q3_per_method=legacy_io.remaining(spec["max_new_q3_per_method"], {'spent':charged}))
         inherited.update(pbs_q3_recovered=len(recovered),pbs_q3_held=len(pbs_holds),pbs_q3_spent=charged)
         print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='q3', predecessors=len(pbs_history),
                               recovered=len(recovered), seconds=round(time.monotonic()-recovery_started, 3))), flush=True)
+    del history_inputs
     distributed = spec["executor"]["distributed"]
     if partition is not None:
         distributed = dict(distributed, pbs_offline_plan=partition)
@@ -1158,7 +1232,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         saved_document = optimizer.jsonable(document)
         write(result_path, saved_document, compact=True, only_changed=True)
         if partition is None:
-            publish_search_view(result_path, saved_document)
+            publish_search_view(result_path, saved_document, logical_run_id=spec.get("round_id"))
     try:
         if settings.get('h2_frozen_plan_provider'):
             retire_superseded_h2_price_readiness(executor, settings)
@@ -1225,6 +1299,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         if stopping is not None:
             rewatch_h2_price_probes(executor.store, seen_audits, pending, requests)
         seen_adaptive_signals = set()
+        rewatch_preparation_imports(executor.store, plan['owner'], pending, requests, seen_audits,
+                                    seen_adaptive_signals)
         dynamic_ranks = {}
         if adaptive is not None:
             submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,

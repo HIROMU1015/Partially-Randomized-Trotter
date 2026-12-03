@@ -59,6 +59,17 @@ def copy_file(source, target):
         os.fsync(writer.fileno())
 
 
+def predecessor_artifact_roots(prior_run_dirs):
+    """Find CAS stores in both ordinary and independent PBS predecessor runs."""
+    for directory in prior_run_dirs:
+        root = Path(directory)
+        yield root/'distributed/artifacts'
+        if root.name == 'independent-search':
+            for part in sorted((root/'parts').glob('*')):
+                if part.is_dir() and (part/'distributed/artifacts').is_dir():
+                    yield part/'distributed/artifacts'
+
+
 class ArtifactCache:
     def __init__(self, root, *, prior_roots=()):
         prior_roots = tuple(prior_roots)
@@ -71,6 +82,7 @@ class ArtifactCache:
         self._inventory_lock = threading.Lock()
         self._inventory = {}
         self._archive_directories = None
+        self._known_archive_directories = set()
         # Cold storage may replace distributed/artifacts with a symlink.
         # Preserve the original RUN-relative path for reclamation receipts,
         # while ordinary CAS access continues to use the physical location.
@@ -90,7 +102,7 @@ class ArtifactCache:
         sha = artifact_hash(sha)
         return self.root / sha[:2] / sha
 
-    def _archived(self, sha):
+    def _archived(self, sha, *, catalogs=None):
         # The allocation launcher overlays this CAS class on older fixed
         # workers; those workers have no central archive catalog.
         if __name__.endswith('._pipeline_preparation_artifacts'):
@@ -103,10 +115,11 @@ class ArtifactCache:
             self._archive_directories = {
                 root: archive_directories(root) for root in roots
             }
-        return archived_bundle(self._archive_directories, sha)
+        return archived_bundle(self._archive_directories, sha, catalogs=catalogs,
+                               known=self._known_archive_directories)
 
-    def _restore_archived(self, sha):
-        archived = self._archived(sha)
+    def _restore_archived(self, sha, *, catalogs=None):
+        archived = self._archived(sha, catalogs=catalogs)
         if archived is None:
             return False
         from .rpe_preparation_retention import restore_archived_bundle
@@ -120,6 +133,7 @@ class ArtifactCache:
         The dispatch/transfer/materialization paths still hash exact bytes.
         A scheduler predicate must not read a multi-GiB bundle under its lock.
         """
+        catalogs = {}
         for sha in dict.fromkeys(hashes):
             path = self.path(sha)
             candidates = (path, *(root/sha[:2]/sha for root in self.prior_roots))
@@ -130,12 +144,13 @@ class ArtifactCache:
                     continue
                 break
             else:
-                if self._archived(sha) is None:
+                if self._archived(sha, catalogs=catalogs) is None:
                     return False
         return True
 
     def missing(self, hashes):
         result = []
+        catalogs = {}
         for sha in dict.fromkeys(hashes):
             path = self.path(sha)
             # Immutable CAS files may be shared by dozens of queued requests.
@@ -148,7 +163,7 @@ class ArtifactCache:
                     identity=self._identity(path)
                 except FileNotFoundError:
                     self._verified.pop(sha,None)
-                    if not self._link_prior(sha, path) and not self._restore_archived(sha):
+                    if not self._link_prior(sha, path) and not self._restore_archived(sha, catalogs=catalogs):
                         result.append(sha);continue
                     identity=self._identity(path)
                 # Another consumer may materialize a hard link while we read
@@ -251,9 +266,36 @@ class ArtifactCache:
         return dict(files=count, bytes=size)
 
     def get(self, hashes):
-        missing = self.missing(hashes)
+        blobs, missing = {}, []
+        for sha in dict.fromkeys(hashes):
+            try:
+                raw = self.read_verified_bytes(sha)
+            except FileNotFoundError:
+                missing.append(sha)
+                continue
+            blobs[sha] = base64.b64encode(raw).decode('ascii')
         if missing:raise ValueError('Missing cached artifacts: ' + ','.join(missing))
-        return {sha:base64.b64encode(self.path(sha).read_bytes()).decode('ascii') for sha in dict.fromkeys(hashes)}
+        return blobs
+
+    def read_verified_bytes(self, sha):
+        """Read a blob and verify the same bytes the caller will consume."""
+        path = self.path(sha)
+        try:
+            before = self._identity(path)
+        except FileNotFoundError:
+            if self.missing([sha]):
+                raise
+            before = self._identity(path)
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != sha:
+            self._verified.pop(sha, None)
+            raise ValueError('Corrupt cached artifact: '+sha)
+        after = self._identity(path)
+        if before[:4] != after[:4]:
+            raise ValueError('Cached artifact changed during verification: '+sha)
+        if before == after:
+            self._verified[sha] = after
+        return raw
 
     def materialize(self, manifest, destination, *, immutable=False):
         """Publish verified blobs at their named paths. Workspaces get private copies."""
@@ -278,7 +320,10 @@ class ArtifactCache:
                     except FileExistsError:
                         pass  # Another reader materialized the result first.
                     except OSError as error:
-                        if error.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK):
+                        # An immutable archive can be readable while its
+                        # filesystem forbids creating another hardlink.
+                        if error.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK,
+                                               errno.EROFS, errno.EPERM, errno.EACCES):
                             raise
                     else:
                         after=self._identity(source)
@@ -386,7 +431,7 @@ class ArtifactCache:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def capture(self, directory, outputs):
+    def capture(self, directory, outputs, *, manifest_only=False):
         directory = Path(directory).resolve();manifest = {}; files = {}
         for name in outputs:
             relative = artifact_path(name);path = directory.joinpath(*relative.parts)
@@ -401,7 +446,8 @@ class ArtifactCache:
                 inode = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
                 sha = files.get(inode)
                 if sha is None:
-                    sha = self.put_file(item);files[inode] = sha
+                    sha = file_digest(item) if manifest_only else self.put_file(item)
+                    files[inode] = sha
                 manifest[rel] = sha
         return manifest
 
@@ -554,5 +600,6 @@ def _worker_cache(root, prior=()):
 def worker_cache(profile):
     root = Path(profile.get('artifact_cache_directory') or Path(profile['work_dir']) / 'artifacts').resolve()
     shared = profile.get('central_artifact_cache_directory')
-    prior = (Path(shared).resolve(),) if shared else ()
+    prior = tuple(dict.fromkeys(Path(path).resolve() for path in (
+        *((shared,) if shared else ()), *profile.get('prior_artifact_cache_directories', ()))))
     return _worker_cache(root, prior)

@@ -141,7 +141,7 @@ class JobStore:
             db.close()
 
     @contextmanager
-    def _connection(self, *, write=False):
+    def _connection(self, *, write=False, snapshot=False):
         # Keep one idle connection per active PBS controller. Concurrent and
         # nested transactions always use separate handles and SQLite locking.
         reuse = self._connection_pid == os.getpid()
@@ -158,8 +158,10 @@ class JobStore:
                 db.execute('PRAGMA synchronous=FULL')
             if write:
                 db.execute('BEGIN IMMEDIATE')
+            elif snapshot:
+                db.execute('BEGIN')
             yield db
-            if write:
+            if write or snapshot:
                 db.commit()
             clean = not db.in_transaction
         finally:
@@ -247,8 +249,7 @@ class JobStore:
         """One durable snapshot for the whole observer rather than a per-host scan."""
         hosts=list(dict.fromkeys(hosts));result={host:[0,0,None] for host in hosts}
         if not hosts:return {}
-        with self._connection() as db:
-            db.execute('BEGIN')
+        with self._connection(snapshot=True) as db:
             host_json=json.dumps(hosts)
             # Preserve the two selective existing indexes; an OR across
             # completed/adopted epochs scans the wide job rows on real queues.
@@ -288,8 +289,7 @@ class JobStore:
         ids = list(dict.fromkeys(job_ids))
         if not ids:
             return {}
-        with self._connection() as db:
-            db.execute('BEGIN')
+        with self._connection(snapshot=True) as db:
             result = {}
             for start in range(0, len(ids), 500):
                 group = ids[start:start+500]
@@ -325,8 +325,7 @@ class JobStore:
         transaction; unchanged heartbeat timestamps are not part of the
         snapshot. Consumers receive copies, never mutable cache entries.
         """
-        with self._owned_lock, self._connection() as db:
-            db.execute('BEGIN')
+        with self._owned_lock, self._connection(snapshot=True) as db:
             revision=db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
             if self._owned_snapshot is None or self._owned_snapshot[0]!=revision:
                 rows=db.execute(
@@ -343,8 +342,7 @@ class JobStore:
         transaction. Claim still verifies the latest state independently.
         """
         ids = set(job_ids)
-        with self._connection() as db:
-            db.execute('BEGIN')
+        with self._connection(snapshot=True) as db:
             current = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
             changed = (set(known)|ids if revision is None or current < revision else
                        {row[0] for row in db.execute('SELECT DISTINCT job_id FROM events WHERE sequence>?',(revision,))})
@@ -378,8 +376,7 @@ class JobStore:
 
     def idle_revision(self):
         """Positive idle snapshot for a block handoff, not scientific completion."""
-        with self._connection() as db:
-            db.execute('BEGIN')
+        with self._connection(snapshot=True) as db:
             if db.execute("SELECT 1 FROM jobs WHERE state IN ('QUEUED','ASSIGNED','STARTING','RUNNING',"
                           "'COMPLETED_PENDING_TRANSFER','UNKNOWN') LIMIT 1").fetchone():
                 return None
@@ -396,6 +393,75 @@ class JobStore:
         with self._connection() as db:
             return [self._decoded(row) for row in db.execute(f'SELECT * FROM {self._read_jobs} ORDER BY enqueued_epoch,job_id')]
 
+    def unassigned_user_stop_q3(self):
+        """Legacy user-stop cancellations that never acquired scientific ownership."""
+        with self._connection() as db:
+            return [self._decoded(row) for row in db.execute(f"""
+                SELECT * FROM {self._read_jobs}
+                WHERE state='CANCELLED' AND method NOT LIKE 'PREPARATION:%'
+                AND host_id IS NULL AND attempt_id IS NULL AND assigned_epoch IS NULL
+                AND started_epoch IS NULL AND completed_epoch IS NULL
+                AND adopted_epoch IS NULL AND completion_sha256 IS NULL
+                AND json_extract(detail,'$.cancellation.reason')='USER_STOP_REQUESTED'
+                ORDER BY enqueued_epoch,job_id""")]
+
+    def restore_handoff_reservations(self, part, *, held_methods=(), handoff_epoch=None, handoff_clock=None):
+        """Restore only previously reserved, never-owned work cancelled on this handoff.
+
+        Called by the ordinary owned PBS package Resume before the temporary
+        handoff marker is removed. The original reservation already occupied
+        its science budget; no new request, budget or attempt is issued.
+        """
+        part=Path(part)
+        marker=part/'STOP_REQUESTED.json'
+        if marker.is_symlink() or not marker.is_file():
+            return []
+        handoff=json.loads(marker.read_bytes())
+        if handoff.get('reason')!='PBS_BLOCK_HANDOFF':
+            return []
+        # NFS timestamps need not share the worker clock. Use the recorded
+        # handoff epoch/clock or the observed same-clock legacy boundary.
+        boundary=handoff.get('requested_epoch') if handoff_epoch is None else handoff_epoch
+        clock=handoff.get('clock_id') if handoff_clock is None else handoff_clock
+        if (type(boundary) not in (int,float) or not 0<boundary<float('inf')
+                or not isinstance(clock,str) or not clock):
+            return []
+        restored=[]
+        with self._connection(write=True) as db:
+            rows=[self._decoded(row) for row in db.execute(f"""
+                SELECT j.* FROM {self._read_jobs} j WHERE state='CANCELLED'
+                AND host_id IS NULL AND attempt_id IS NULL AND assigned_epoch IS NULL
+                AND started_epoch IS NULL AND completed_epoch IS NULL
+                AND adopted_epoch IS NULL AND completion_sha256 IS NULL
+                AND updated_epoch>=? AND json_extract(detail,'$.cancellation.reason')
+                    IN ('EXECUTOR_CLOSE','USER_STOP_REQUESTED')
+                AND EXISTS (SELECT 1 FROM events WHERE events.job_id=j.job_id
+                    AND event='CANCEL_QUEUED' AND epoch>=? AND json_extract(events.detail,'$.clock_id')=?
+                    AND json_extract(events.detail,'$.cancellation.reason')=json_extract(j.detail,'$.cancellation.reason'))
+                ORDER BY enqueued_epoch,job_id""",(boundary,boundary,clock))]
+            # A handoff must not double-reserve budget freed by the close.
+            # If any method actually reserved other work since the handoff,
+            # its ordinary controller-side budget checks decide instead.
+            changed={row[0] for row in db.execute("""
+                SELECT DISTINCT jobs.method FROM events JOIN jobs USING(job_id)
+                WHERE events.event='RESERVE' AND events.epoch>=? AND json_extract(events.detail,'$.clock_id')=?""",(boundary,clock))}
+            for row in rows:
+                job,method=row['job_id'],row['method']
+                if method in changed or method in held_methods or any(Path(v).name!=v for v in (job,method)):
+                    continue
+                result=part/'jobs'/method/job
+                if (any((result/name).exists() for name in ('LAUNCH.json','STARTING.json','OUTCOME.json','PROCESS_RETURN.json'))
+                        or (part/'worker'/job).exists()
+                        or digest(row['request'])!=row['request_sha256']):
+                    continue
+                original=row['detail']['cancellation']
+                db.execute("""UPDATE jobs SET state='QUEUED',updated_epoch=?,
+                           detail=json_remove(detail,'$.cancellation') WHERE job_id=?""",(time.time(),job))
+                self._event(db,job,'PBS_HANDOFF_RESERVATION_RESTORED',
+                            dict(cancellation=original,original_updated_epoch=row['updated_epoch']))
+                restored.append(job)
+        return restored
+
     def resume_rows(self):
         """Restore outstanding requests without parsing historical accepted JSON.
 
@@ -403,8 +469,7 @@ class JobStore:
         exact full request and host evidence remain in the durable ledger for
         validation, result reuse and science, but need not stay in RAM.
         """
-        with self._connection() as db:
-            db.execute('BEGIN')
+        with self._connection(snapshot=True) as db:
             active=[self._decoded(row) for row in db.execute(
                 f"SELECT * FROM {self._read_jobs} WHERE state IN ('QUEUED','ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER') ORDER BY enqueued_epoch,job_id")]
             accepted=[dict(row) for row in db.execute(
@@ -602,6 +667,24 @@ class JobStore:
                 LIMIT 1
             """, (job_id, attempt_id)).fetchone()
         return row[0] if row is not None else None
+
+    def preparation_retry_successor(self, job_id, attempt_id):
+        with self._connection() as db:
+            return self._decoded(db.execute(f"""
+                SELECT * FROM {self._read_jobs}
+                WHERE method LIKE 'PREPARATION:%' AND (state!='CANCELLED' OR attempt_id IS NOT NULL)
+                  AND json_extract(request, '$.preparation.supersedes_preparation.job_id')=?
+                  AND json_extract(request, '$.preparation.supersedes_preparation.attempt_id')=?
+                LIMIT 1
+            """, (job_id, attempt_id)).fetchone())
+
+    def failed_preparation_imports(self):
+        with self._connection() as db:
+            return [row[0] for row in db.execute("""
+                SELECT job_id FROM jobs WHERE method LIKE 'PREPARATION:%' AND state='ACCEPTED'
+                  AND json_extract(detail,'$.outcome_status')='PREPARATION_FAILED'
+                  AND json_extract(detail,'$.failure_phase')='HCHAIN_PROVIDER_IMPORT'
+            """)]
 
     def events(self):
         with self._connection() as db:
@@ -955,7 +1038,8 @@ class JobStore:
         """
         return self.complete_hashed(host_id, job_id, attempt_id, request_sha256, digest(files))
 
-    def complete_hashed(self, host_id, job_id, attempt_id, request_sha256, completion_sha, *, outcome_status=None):
+    def complete_hashed(self, host_id, job_id, attempt_id, request_sha256, completion_sha, *, outcome_status=None,
+                        failure_phase=None):
         """Commit a receipt whose bytes the controller already validated and hashed."""
         with self._connection(write=True) as db:
             old = self._owned(db, host_id, job_id, attempt_id)
@@ -971,6 +1055,8 @@ class JobStore:
             detail = json.loads(old['detail'])
             if outcome_status is not None:
                 detail['outcome_status'] = outcome_status
+            if failure_phase is not None:
+                detail['failure_phase'] = failure_phase
             db.execute("UPDATE jobs SET state='ACCEPTED',completion_sha256=?,completed_epoch=?,updated_epoch=?,detail=? WHERE job_id=?",
                        (completion_sha, now, now, canonical(detail), job_id))
             self._event(db, job_id, 'ACCEPT', dict(host_id=host_id, attempt_id=attempt_id))

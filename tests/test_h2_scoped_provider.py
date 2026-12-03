@@ -539,7 +539,8 @@ def test_h2_price_import_failure_retries_the_same_target_with_corrected_source(t
         return 'successor'
 
     executor = SimpleNamespace(run_dir=tmp_path, store=SimpleNamespace(row=lambda _: row),
-                               artifact_cache=SimpleNamespace(missing=lambda _: [], path=lambda _: packet),
+                               artifact_cache=SimpleNamespace(missing=lambda _: [], path=lambda _: packet,
+                                                               read_verified_bytes=lambda _: packet.read_bytes()),
                                _user_stop_requested=lambda: False, state=SimpleNamespace(approved=True),
                                submit_preparation=submit)
     recovery = dict(failed_source='old', worker_dir=tmp_path/'worker', replacement_source=new)
@@ -573,11 +574,11 @@ def test_h2_price_admission_ranks_inside_validation_look_before_reserving(monkey
         return dict(id=name, method='PR',formula='2nd',prefix=0,q=q,R_outer=outer)
     slow=cell('slow',9,10000);fast=cell('fast',9,5);anchor=cell('anchor',1,1)
     plan=dict(h2_price_stopping=True,scope={'system':'H2','price_paths':8},designs=[
-        dict(adaptive_status='WAITING_FOR_VALIDATION',holdout=slow),
-        dict(adaptive_status='WAITING_FOR_VALIDATION',holdout=fast)])
+        dict(adaptive_status='WAITING_FOR_VALIDATION',holdout=slow,anchors=[]),
+        dict(adaptive_status='WAITING_FOR_VALIDATION',holdout=fast,anchors=[])])
     source='fixed-worker'; settings={'provider_source':{'commit':source}}
     observations=[dict(host='local',completed=True,cpu_count=2,elapsed_seconds=t,
-        workload=hchain_price_workload_from_cells(plan,'audit',source,[(c,0)]))
+        workload=hchain_price_workload_from_cells(plan,'audit',source,[c]))
         for c,t in ((slow,500.),(fast,2.))]
     work={('audit','slow',0):slow,('audit','fast',31):fast,('compile','anchor',0):anchor}
     issued=[]
@@ -594,5 +595,8 @@ def test_h2_price_admission_ranks_inside_validation_look_before_reserving(monkey
     pending.clear()
     assert not runner.submit_price_probes(executor,plan,work,settings,budgets,seen,pending,requests,None,pending_limit=1)
     assert issued==['fast','slow','anchor']
-    assert hchain_price_workload_from_cells(plan,'audit',source,[(fast,31)])['peak_units']==54
-    with pytest.raises(ValueError):hchain_price_workload_from_cells(plan,'audit',source,[(fast,32)])
+    assert hchain_price_workload_from_cells(plan,'audit',source,[fast])['peak_units']==54
+    from run_rpe_hchain_preparation import leaves
+    assert list(leaves(plan,'audit',[['fast',31]]))[0][1]==31
+    # Scientific path validation remains in the fixed preparation transport.
+    with pytest.raises(ValueError):list(leaves(plan,'audit',[['fast',32]]))

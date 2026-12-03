@@ -17,8 +17,10 @@ import io
 import inspect
 import json
 import os
+import re
 from pathlib import Path
 import pickle
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -254,19 +256,33 @@ def optimizer_history_directory(run, executor):
     run=Path(run).resolve()
     fallback=run/'cache'/'prior-q3'
     try:
-        config=json.loads((run/'CONTROLLER_CONFIG.json').read_text())
-        state=Path(config['state_directory']).resolve(strict=True)
-        registry=json.loads((state/'RUNS.json').read_text())
-        registered=Path(registry[run.name]['run_directory']).resolve(strict=True)
-        if registered!=run or state.stat().st_uid!=os.getuid():
-            return fallback
+        from .rpe_pbs_paths import run_molecule
+        host = socket.gethostname().split('.')[0].lower()
+        independent = (os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+                       and run.parent.name == 'parts' and run.parent.parent.name == 'independent-search'
+                       and run_molecule(run.parents[2]) and re.fullmatch(r'[a-zA-Z0-9_-]+',host))
+        if independent:
+            # SQLite caches stay per physical host to avoid simultaneous
+            # foreign-node SQLite readers/writers on the PBS shared FS.
+            state = run.parents[3]
+            if state.stat().st_uid != os.getuid():
+                return fallback
+            base = state/'cache'/'prior-q3-v1'/host
+        else:
+            config=json.loads((run/'CONTROLLER_CONFIG.json').read_text())
+            state=Path(config['state_directory']).resolve(strict=True)
+            registry=json.loads((state/'RUNS.json').read_text())
+            registered=Path(registry[run.name]['run_directory']).resolve(strict=True)
+            if registered!=run or state.stat().st_uid!=os.getuid():
+                return fallback
+            base = state/'cache'/'prior-q3-v1'
         # Share storage between continuations with the same validator.
         # The exact route/context check still decides whether a cached row
         # can be reused; a different checkout path need not create a DB.
         identity=dict(schema=SCHEMA,python=list(sys.version_info[:2]),
                       validator=_validator_sources(_validator(executor)))
         namespace=hashlib.sha256(_json(identity).encode()).hexdigest()
-        cache=state/'cache'/'prior-q3-v1'/namespace
+        cache=base/namespace
         cache.mkdir(mode=0o700,parents=True,exist_ok=True)
         info=cache.stat()
         # The cache contains locally generated binary exact values; never

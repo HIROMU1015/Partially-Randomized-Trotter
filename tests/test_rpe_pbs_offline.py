@@ -702,14 +702,20 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
     unit = offline.pbs_units(plan)[0]
     fixed = offline.restrict_round(plan, offline.unit_members(plan, unit))
     fixed['hchain'] = {'case_ids':['fixed-case']}
+    fixed['max_steps_per_method'] = 100000
     monkeypatch.setattr(offline, 'restrict_round', lambda *_: deepcopy(fixed))
     plan['round']['hchain'] = {'case_ids':['fixed-case']}
     path = tmp_path/'part';path.mkdir()
     profile = dict(host_id='pbs0', slots=12, dp_workers=7, root='/fixed', pbs={})
     problem, old = offline.part_documents(plan, unit, profile, path)
     old['executor']['distributed'].pop('local_result_manifest')  # pre-upgrade transport
+    supply = ('controller_parallel','controller_queue_first','live_ready_refill',
+              'ready_queue_waves','live_readiness_max_workers')
+    for key in supply:
+        old['executor']['distributed'].pop(key, None)
     atomic(path/'PROBLEM.json', problem);atomic(path/'ROUND.json', old)
-    profile['slot_policy'] = {'q3_trial_memory_bytes': 3*rpe_pbs.GIB}
+    profile['slot_policy'] = {'q3_trial_memory_bytes': 3*rpe_pbs.GIB,
+                              'measured_q3_cpu':True,'adjacent_q3_trial_memory':True}
     adapter = dict(adapter_root='/updated-adapter',adapter_manifest=dict(commit='new',files={'scripts/run_rpe_optimizer_q3_job.py':'hash'}))
     profile['pbs']['offline_controller_overlay'] = dict(base_source=plan['settings']['source'], q3_adapter=adapter)
     _, new = offline.part_documents(plan, unit, profile, path)
@@ -720,6 +726,8 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
         assert target['root']=='/fixed'
         assert target['slot_policy']['q3_trial_memory_bytes']==3*rpe_pbs.GIB
     assert new['executor']['distributed']['local_result_manifest'] is True
+    assert [new['executor']['distributed'][key] for key in supply] == [True,True,True,2,8]
+    assert new['max_steps_per_method'] == old['max_steps_per_method'] == 100000
     search=object.__new__(offline.OfflineSearch)
     search.plan=plan;search.profile=profile;search.independent=True;search.claim=None
     search._entry=lambda:tmp_path/'entry.py';search._recover_fixed_input_failure=lambda *_:None
@@ -733,6 +741,52 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
     atomic(path/'ROUND.json', changed)
     with pytest.raises(ValueError,match='part inputs changed'):
         search._start_part(path,unit,1)
+
+
+@pytest.mark.parametrize('bundled', [False, True])
+def test_resume_and_restore_storage_limit_with_explicit_cleanup_thresholds(tmp_path, monkeypatch, bundled):
+    from copy import deepcopy
+    from types import ModuleType
+    import trottertracks
+    from trottertracks import rpe_pbs_offline as offline
+
+    if bundled:
+        # The launcher updates the offline coordinator and sampler while the
+        # fixed checkout can still supply its older storage module.
+        from trottertracks import rpe_worker_storage as sampler
+        name = 'trottertracks.rpe_worker_storage'
+        legacy = ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, legacy)
+        monkeypatch.setattr(trottertracks, 'rpe_worker_storage', legacy)
+        monkeypatch.setitem(sys.modules, 'trottertracks._pbs_storage_report', sampler)
+
+    plan = independent_fixture(tmp_path/'run')
+    unit = offline.pbs_units(plan)[0]
+    part = tmp_path/'part'
+    part.mkdir()
+    quota = dict(limit_bytes=50*rpe_pbs.GIB, roots=[str(tmp_path)], sample_path=str(tmp_path/'usage.json'))
+    old_profile = dict(host_id='pbs0', slots=12, slot_policy={}, dp_workers=7, root='/fixed', pbs={}, storage_limit=quota)
+    problem, fixed = offline.part_documents(plan, unit, old_profile, part)
+    atomic(part/'PROBLEM.json', problem)
+    atomic(part/'ROUND.json', fixed)
+    profile = deepcopy(old_profile)
+    profile['storage_limit']['limit_bytes'] = 100*rpe_pbs.GIB
+    search = object.__new__(offline.OfflineSearch)
+    search.plan=plan;search.profile=profile;search.independent=True;search.claim=None;search.slots=12
+    search._entry=lambda:tmp_path/'entry.py';search._recover_fixed_input_failure=lambda *_:None
+    search._controller_command=lambda _:['artificial'];search.environment={}
+    search.popen=lambda *a,**k:SimpleNamespace()
+    with pytest.raises(ValueError, match='part inputs changed'):
+        search._start_part(part, unit, 1)
+
+    profile['storage_limit'].update(reclaim_start_bytes=40*rpe_pbs.GIB, reclaim_target_bytes=35*rpe_pbs.GIB,
+                                    reclaim_ended_provider_sources=True)
+    _, expected = offline.part_documents(plan, unit, profile, part)
+    assert search._start_part(part, unit, 1)
+    assert read(part/'ROUND.json') == expected
+    search.profile = old_profile
+    assert search._start_part(part, unit, 1)
+    assert read(part/'ROUND.json') == fixed
 
 
 def test_selected_bundled_offline_module_is_not_shadowed_by_pinned_root(tmp_path, monkeypatch):
@@ -1725,3 +1779,44 @@ def test_common_controller_handoff_changes_only_operational_worker_script(tmp_pa
     assert read(path/'KAPPA_STATE.json')==preserved
     assert read(next((path/'technical-stop-history').glob('ROUND.before-transport-*.json')))==before
     assert commands[0][2]==str(ROOT/'scripts/run_rpe_pbs_controller.py')
+
+
+def test_independent_fixed_validation_view_is_added_without_plan_change(tmp_path):
+    from trottertracks.rpe_pbs_offline import fixed_validation_repositories, input_environment
+
+    view = tmp_path/'view'
+    subprocess.run(['git','init','-q',str(view)],check=True)
+    subprocess.run(['git','-C',str(view),'-c','user.name=fixture','-c','user.email=fixture@example.invalid',
+                    'commit','--allow-empty','-qm','fixed'],check=True)
+    sha = subprocess.check_output(['git','-C',str(view),'rev-parse','HEAD'],text=True).strip()
+    plan = {'settings':{'path_map':{'/fixed/view':str(view)}},
+            'round':{'executor':{'distributed':{'preparation':{
+                'bundle_validation_sources':{sha:'/fixed/view'}}}}}}
+    old = deepcopy(plan)
+    assert fixed_validation_repositories(plan) == [str(view)] and plan == old
+    environment = input_environment([view], include_inherited=False)
+    assert environment['GIT_ALTERNATE_OBJECT_DIRECTORIES'] == str(view/'.git/objects')
+    plan['round']['executor']['distributed']['preparation']['bundle_validation_sources'] = {'f'*40:'/fixed/view'}
+    with pytest.raises(ValueError, match='SOURCE differs'):
+        fixed_validation_repositories(plan)
+
+
+def test_independent_molecule_cache_paths_and_transport_only_migration(tmp_path):
+    from trottertracks.rpe_pbs_offline import share_molecule_caches, migrate_shared_cache_fields
+    molecule=tmp_path/'molecules/H4'
+    first=molecule/('a'*20)/'independent-search/parts/one'
+    other=molecule/('b'*20)/'independent-search/parts/two'
+    profile={'storage_limit':{'roots':[str(molecule)]},'prefix_cache_directory':'old',
+             'route_profiles':[{'matches':{'method':'test'},'profile':{'prefix_cache_directory':'old-route','root':'fixed'}}]}
+    previous=deepcopy(profile);second=deepcopy(profile)
+    share_molecule_caches(profile,first);share_molecule_caches(second,other)
+    assert profile['artifact_cache_directory']==second['artifact_cache_directory']==str(molecule/'cache/artifacts')
+    assert profile['prefix_cache_directory']==second['route_profiles'][0]['profile']['prefix_cache_directory']==str(molecule/'cache/dp')
+    assert profile['prefix_cache_budget_bytes']==4*2**30
+    assert profile['prior_artifact_cache_directories']==[str(first.parent/'artifacts')]
+    assert second['prior_artifact_cache_directories']==[str(other.parent/'artifacts')]
+    migrate_shared_cache_fields(previous,profile)
+    assert previous==profile and previous['route_profiles'][0]['profile']['root']=='fixed'
+    before=deepcopy(second)
+    share_molecule_caches(second,tmp_path/'molecules/H6'/('c'*20)/'independent-search/parts/one')
+    assert second==before

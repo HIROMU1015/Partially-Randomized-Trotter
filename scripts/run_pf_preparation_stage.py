@@ -262,7 +262,12 @@ def compile_receipts(value,out,phase,ms,source,*,axes_by_round=None):
     full=M.read(dict(commit=M.BASELINE,path=M.F.OUTPUT_ROOT+'/holdout/run01/RESULT.json'))['results'][0]
     constant=full['facts']['scalar'];tail=0. if p==10 else E.read(ROOT,E.scalar_source(p))
     from pf_common_run_contract import resources,workers
-    obs=resources();n=workers(obs,len(cells),2*2**30,100*2**20);E.check(n>0,'No available worker slot')
+    obs = resources()
+    reserved = int(os.environ.get('RPE_PF_COMPILE_CPUS', len(cells)))
+    if reserved < 1:
+        raise ValueError('PF compilation requires a positive CPU reservation')
+    n = workers(obs, min(len(cells), reserved), 2*2**30, 100*2**20)
+    E.check(n > 0, 'No available worker slot')
     job=dict(route=route,prefix=p,rounds=ms,cells=cells,cohort='D_PF_SELECTED_'+cfg['id'][:12]+'_'+phase,public=str(folder/'child_public'),private=str(private),workers=n,expected_scalar=constant+tail,tail_scalar=tail,
       preparation_hash=saved['trial']['preparation_hash'] if p in (7,10) else None,execution_SOURCE=source['commit'],driver_source=source,fixed_plan=str(out/'PLAN.json'))
     # Non-p7 preparations get checked against exact prefix order/scalar; the

@@ -248,6 +248,33 @@ class WorkerTests(unittest.TestCase):
         worker.eligibility_challenges[0]=dict(worker.eligibility_challenges[0],changed=True)
         assert not worker._poll_readiness({'slots':2},True)['host_fingerprints']
 
+    def test_independent_native_readiness_shares_one_runtime_probe_per_poll(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        worker = object.__new__(W.Worker)
+        worker.profile = {'parallel_hchain_readiness': True}
+        worker._native_proofs, worker._native_probes = {}, {}
+        worker.eligibility_challenges = [dict(job_id=job, request={'route': {'kind': 'artificial'}})
+                                         for job in ('first', 'second')]
+        submitted = {}
+
+        def submit(fn, item, report, cache):
+            future = Future()
+            submitted[item['job_id']] = (cache, future)
+            return future
+
+        worker._native_readiness = SimpleNamespace(submit=submit)
+        worker._poll_readiness({'slots': 2}, True)
+        first_cache, first = submitted['first']
+        assert first_cache is submitted['second'][0]
+        first.set_result(({'host_fingerprints': {'first': {'verified': True}}}, time.monotonic()))
+        assert not worker._poll_readiness({'slots': 0}, False)['host_fingerprints']
+        worker.eligibility_challenges.append(dict(job_id='next', request={'route': {'kind': 'artificial'}}))
+        assert worker._poll_readiness({'slots': 2}, True)['host_fingerprints'] == {'first': {'verified': True}}
+        assert submitted['next'][0] is not first_cache
+        assert not submitted['second'][1].done()
+
     def test_native_resource_offer_does_not_reread_transferred_history(self):
         with tempfile.TemporaryDirectory() as directory:
             profile,assignment=fixture(directory)
@@ -531,6 +558,101 @@ class WorkerTests(unittest.TestCase):
             W.Storage.reclaim_transferred_attempt(policy, attempt)
             self.assertFalse(dry.exists())
             self.assertTrue((attempt/'OUTCOME.json').is_file())
+
+    def test_terminal_cleanup_check_is_independent_of_capacity_and_preserves_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spool = root/'worker'
+            candidates = {}
+            for state in ('TRANSFERRED', 'COMPLETED_PENDING_TRANSFER', 'UNKNOWN'):
+                attempt = spool/state/'attempt'
+                dry = attempt/'_dry_check'
+                dry.mkdir(parents=True)
+                (dry/'temporary').touch()
+                (attempt/'WORKER_PROCESS.lock').touch()
+                W.atomic(attempt/'ASSIGNMENT.json', dict(job_id=state, attempt_id='attempt',
+                    request=dict(route=dict(kind='artificial'))))
+                W.save_state(attempt, state)
+                candidates[state] = dry
+            policy = dict(roots=[str(root)], sample_path=str(root/'usage.json'),
+                          limit_bytes=100*2**30, cleanup_on_completion=True)
+            with patch.object(W.Storage,'_used_bytes',side_effect=AssertionError('unexpected usage scan')):
+                result = W.Storage.reclaim_from_measurement(
+                    policy, {'used_bytes': 4096}, spools=[spool])
+            self.assertEqual(result, dict(status='CHECKED', copied_files=1, shared_files=0, shared_bytes=0))
+            self.assertFalse(candidates['TRANSFERRED'].exists())
+            self.assertTrue(candidates['COMPLETED_PENDING_TRANSFER'].exists())
+            self.assertTrue(candidates['UNKNOWN'].exists())
+            result = W.Storage.reconcile_transferred_workspaces(policy, [spool])
+            self.assertEqual(result['copied_files'], 0)
+
+    def test_terminal_cleanup_preserves_excluded_descendants_and_skips_a_busy_scan(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spool = root/'worker'
+            attempt = spool/'job'/'attempt'
+            protected = attempt/'_dry_check'/'sealed'/'retained'
+            protected.parent.mkdir(parents=True)
+            protected.write_bytes(b'retained')
+            (attempt/'WORKER_PROCESS.lock').touch()
+            W.atomic(attempt/'ASSIGNMENT.json', dict(job_id='job', attempt_id='attempt',
+                request=dict(route=dict(kind='artificial'))))
+            W.save_state(attempt, 'TRANSFERRED')
+            policy = dict(roots=[str(root)], sample_path=str(root/'usage.json'),
+                          limit_bytes=100*2**30, cleanup_on_completion=True,
+                          filesystem_only=True, sealed_roots=[str(protected.parent)])
+            W.Storage.reclaim_transferred_attempt(policy, attempt)
+            self.assertTrue(protected.is_file())
+            self.assertEqual(W.Storage.reconcile_transferred_workspaces(policy, [spool])['copied_files'], 0)
+            lock = root/'STORAGE_COPY_RECLAIM.lock'
+            with lock.open('ab') as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(W.Storage.reconcile_transferred_workspaces(policy, [spool]),
+                                 dict(status='CLEANUP_ALREADY_RUNNING'))
+
+    def test_received_local_preparation_shares_only_verified_cache_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            part = root/'independent-search/parts/part'
+            attempt = part/'worker/job/attempt'
+            attempt.mkdir(parents=True)
+            local, central = part.parent/'artifacts', part/'distributed/artifacts'
+            hashes = []
+            for contents, matching in ((b'bundle', True), (b'second', False)):
+                sha = hashlib.sha256(contents).hexdigest()
+                for cache in (local, central):
+                    path = cache/sha[:2]/sha
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes(contents if matching or cache == local else b'broken')
+                hashes.append(sha)
+            W.atomic(attempt/'ASSIGNMENT.json', dict(host_id='local',job_id='job',attempt_id='attempt',
+                request_sha256='fixed',request=dict(route=dict(kind='preparation'),
+                    preparation=dict(input_git_bundles=[dict(sha256=sha) for sha in hashes]))))
+            W.atomic(attempt/'WORKER_PROFILE.json', dict(artifact_cache_directory=str(local)))
+            W.atomic(attempt/'OUTCOME.json', dict(status='PREPARATION_FAILED',request_id='job',
+                request_sha256='fixed',artifacts={}))
+            policy = dict(roots=[str(root)],sample_path=str(root/'usage.json'),
+                          limit_bytes=100*2**30,cleanup_on_completion=True)
+            def paths(sha):
+                return local/sha[:2]/sha, central/sha[:2]/sha
+            copy, original = paths(hashes[0])
+            W.save_state(attempt, 'COMPLETED_PENDING_TRANSFER')
+            W.Storage.reclaim_transferred_attempt(policy, attempt)
+            self.assertFalse(copy.samefile(original))
+            W.save_state(attempt, 'TRANSFERRED')
+            W.Storage.reclaim_transferred_attempt(policy, attempt)
+            self.assertTrue(copy.samefile(original))
+            self.assertEqual(copy.read_bytes(), b'bundle')
+            copy, original = paths(hashes[1])
+            self.assertFalse(copy.samefile(original))
+            self.assertEqual(copy.read_bytes(), b'second')
+            original.unlink()
+            original.symlink_to(original.name)
+            W.Storage.reclaim_transferred_attempt(policy, attempt)
+            self.assertTrue(original.is_symlink())
+            self.assertEqual(copy.read_bytes(), b'second')
 
     def test_transferred_preparation_failure_requires_proof_that_body_never_ran(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1499,3 +1621,17 @@ def test_native_rpc_burst_shares_connections_across_lanes(tmp_path, monkeypatch)
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_independent_prefix_budget_caps_only_resolved_execution(tmp_path):
+    profile,assignment=fixture(str(tmp_path))
+    profile['prefix_cache_directory']=str(tmp_path/'prefix')
+    profile['storage_limit']={'limit_bytes':50*2**30,'roots':[str(tmp_path)],
+                              'sample_path':str(tmp_path/'storage.json')}
+    profile['prefix_cache_budget_bytes']=4*2**30
+    assignment['request']['execution_profile']={'prefix_cache_max_bytes':40*2**30}
+    assignment['request_sha256']=W.digest(assignment['request'])
+    assert W.validate_assignment(profile,assignment)['execution_profile']['prefix_cache_max_bytes']==4*2**30
+    assert assignment['request']['execution_profile']['prefix_cache_max_bytes']==40*2**30
+    del profile['prefix_cache_budget_bytes']
+    assert W.validate_assignment(profile,assignment)['execution_profile']['prefix_cache_max_bytes']==40*2**30

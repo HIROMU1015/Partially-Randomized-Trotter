@@ -8,18 +8,24 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from copy import deepcopy
+import fcntl
 import hashlib
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
+import uuid
 from tempfile import TemporaryDirectory
 
 
 def read(path):return json.loads(Path(path).read_text())
-def put(path,value):
+def put(path,value,*,if_changed=False):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
-    path.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n')
+    raw = (json.dumps(value,ensure_ascii=False,indent=2)+'\n').encode('utf-8')
+    if not if_changed or not path.is_file() or path.read_bytes() != raw:
+        path.write_bytes(raw)
 def git(root,*args):return subprocess.check_output(['git',*args],cwd=root,text=True).strip()
 
 
@@ -47,8 +53,22 @@ def write_metadata_input(path, value, reference, fields, *, fixed):
     return 'plan_ref' in payload
 
 
-def create_provider_workspace(original, workspace, source):
-    """A newly owned PF view keeps a sparse index, not a full archive index."""
+def require_new_provider_workspace_capacity(runtime):
+    """An independent planner must not expand the spool while admission is closed."""
+    if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') != '1':
+        return
+    executor = getattr(runtime, 'executor', None)
+    storage = ((getattr(executor, 'hosts', {}).get('local', {}).get('resource_report') or {})
+               .get('storage') or {})
+    if storage.get('accepting_new_jobs') is False:
+        from .pr_candidate_completion import PreparationWait
+        raise PreparationWait('PF_NEW_WORKSPACE_STORAGE_HOLD:'+str(storage.get('reason')))
+
+
+def _create_private_provider_workspace(original, workspace, source):
+    """Create a private PF checkout backed by the fixed source's Git objects."""
+    from .pf_candidate_space import PORT_SOURCE
+
     workspace=Path(workspace)
     if workspace.exists():
         raise ValueError('Unidentified PF producer workspace; preserve it')
@@ -59,12 +79,186 @@ def create_provider_workspace(original, workspace, source):
                    stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     from .rpe_metadata_bundle import flatten_new_clone_alternates
     flatten_new_clone_alternates(workspace)
-    subprocess.run(['git','sparse-checkout','init','--cone','--sparse-index'],cwd=workspace,check=True,
-                   capture_output=True)
-    subprocess.run(['git','sparse-checkout','set','--stdin'],cwd=workspace,check=True,
-                   input='scripts\nsrc\nconfigs\nreferences\n',text=True,capture_output=True)
+    directories = ('scripts', 'src', 'configs', 'references')
+    if source == PORT_SOURCE:
+        # Constructing a sparse index for this tree can rewrite thousands of
+        # objects already in the alternate. A path-compressed full index keeps
+        # the objects shared. Exclude the historical PDF and notebook copies.
+        subprocess.run(['git','config','index.version','4'],cwd=workspace,check=True,capture_output=True)
+        patterns = ['/*', '!/*/', *('/'+name+'/' for name in directories),
+                    '!/*.pdf', '!/abe_trotter_project.ipynb']
+        command = ['git','sparse-checkout','set','--no-cone','--stdin']
+    else:
+        subprocess.run(['git','sparse-checkout','init','--cone','--sparse-index'],cwd=workspace,check=True,
+                       capture_output=True)
+        patterns = directories
+        command = ['git','sparse-checkout','set','--stdin']
+    subprocess.run(command,cwd=workspace,check=True,input='\n'.join(patterns)+'\n',
+                   text=True,capture_output=True)
     subprocess.run(['git','checkout','-b','selected-preparation',source],cwd=workspace,check=True,
                    stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+
+
+
+def provider_source_cache(run, runtime):
+    """Use the monitored molecule's disposable fixed-source cache only on PBS."""
+    if (os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') != '1'
+            or not getattr(runtime, 'settings', {}).get('local_shared_git_inputs')):
+        return None
+    from .rpe_pbs_paths import run_molecule
+    for part in Path(run).resolve().parents:
+        if (part.parent.name == 'parts' and part.parent.parent.name == 'independent-search'
+                and len(part.parents) >= 4 and run_molecule(part.parents[2])):
+            return part.parents[3]/'cache/pf-provider-source-v1'
+    return None
+
+
+def _source_template(original, source, cache):
+    """Materialize a fixed source exactly once; no candidate writes this tree."""
+    original, cache = Path(original).resolve(), Path(cache).absolute()
+    if cache.resolve() != cache:
+        raise ValueError('Shared PF cache is not local to the molecule')
+    key = hashlib.sha256((str(original)+'\0'+source).encode()).hexdigest()[:24]
+    directory = cache/key
+    receipt = dict(root=str(original), source=source)
+    cache.mkdir(mode=0o700,parents=True, exist_ok=True)
+    with (cache/(key+'.lock')).open('a+b') as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        template = directory/'checkout'
+        if directory.exists():
+            if (directory.resolve()!=directory or not template.is_dir()
+                    or read(directory/'SOURCE.json')!=receipt):
+                raise ValueError('Existing fixed PF source cache does not match its source')
+            return template
+        with TemporaryDirectory(prefix='.pf-source-',dir=cache) as temporary:
+            stage = Path(temporary)/'template'
+            stage.mkdir()
+            checkout = stage/'checkout'
+            _create_private_provider_workspace(original,checkout,source)
+            # Source files are never linked directly to the scientific original.
+            # Only this disposable, verified materialization is shared. Provider
+            # output directories and Git mutable state remain candidate-private.
+            for parent, dirs, files in os.walk(checkout):
+                if Path(parent)==checkout and '.git' in dirs:
+                    dirs.remove('.git')
+                for name in files:
+                    path=Path(parent)/name
+                    if path.is_symlink():
+                        continue
+                    mode=path.stat().st_mode
+                    if not stat.S_ISREG(mode):
+                        raise ValueError('Unexpected fixed PF source file')
+                    path.chmod(stat.S_IMODE(mode)&0o500)
+            if git(checkout,'rev-parse','HEAD') != source:
+                raise ValueError('Shared PF checkout differs from the fixed source')
+            subprocess.run(['git','diff','--quiet','HEAD','--'],cwd=checkout,check=True)
+            # The PORT checkout uses a full v4 index. Split-index shares the
+            # large immutable base while keeping generated candidate entries
+            # in the private index; sparse-index providers keep their old form.
+            from .pf_candidate_space import PORT_SOURCE
+            if source == PORT_SOURCE:
+                git(checkout,'config','core.splitIndex','true')
+                git(checkout,'config','splitIndex.maxPercentChange','100')
+                git(checkout,'update-index','--split-index')
+                for name in (checkout/'.git').glob('sharedindex.*'):
+                    name.chmod(stat.S_IMODE(name.stat().st_mode)&~0o222)
+            put(stage/'SOURCE.json',receipt)
+            os.rename(stage,directory)
+        return template
+
+
+def _share_source_marker(workspace, template, source):
+    from .rpe_q3_coordinator import atomic_json
+    atomic_json(workspace.parent/'SHARED_PROVIDER_SOURCE.json',
+                dict(template=str(template),source=source,permissions='owner-readonly'))
+
+
+def create_provider_workspace(original, workspace, source, *, shared_cache=None):
+    """Private Git/evidence state backed by one immutable fixed-source copy."""
+    workspace=Path(workspace)
+    if shared_cache is None:
+        return _create_private_provider_workspace(original,workspace,source)
+    if workspace.exists():
+        raise ValueError('Unidentified PF producer workspace; preserve it')
+    template=_source_template(original,source,shared_cache)
+    def copy_file(src,dst):
+        path=Path(src);rel=path.relative_to(template)
+        # Normal Git state (HEAD, refs, config, private index) must never
+        # share a writable inode. Git objects and split-index bases are
+        # immutable; the ordinary source files are explicitly read-only.
+        if (rel.parts[0]=='.git' and not
+                (len(rel.parts)==2 and rel.name.startswith('sharedindex.'))):
+            return shutil.copy2(src,dst)
+        info=path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_mode&0o222:
+            raise ValueError('Shared PF input is not immutable: '+str(path))
+        os.link(src,dst)
+        return dst
+    with TemporaryDirectory(prefix='.pf-candidate-',dir=workspace.parent) as temporary:
+        stage=Path(temporary)/'checkout'
+        shutil.copytree(template,stage,symlinks=True,copy_function=copy_file)
+        os.rename(stage,workspace)
+    _share_source_marker(workspace,template,source)
+
+
+def adopt_provider_source_cache(original, workspace, source, cache):
+    """Convert existing clean source copies without touching candidate evidence."""
+    from .rpe_worker_storage import provider_source_blobs
+    workspace=Path(workspace)
+    marker=workspace.parent/'SHARED_PROVIDER_SOURCE.json'
+    if marker.is_file() and not marker.is_symlink():
+        saved=read(marker)
+        if saved.get('source')!=source:
+            raise ValueError('Shared PF source marker differs from the fixed source')
+        path=Path(saved.get('template',''))
+        if (saved.get('permissions')=='owner-readonly' and path.is_absolute()
+                and path.resolve()==path and path.is_relative_to(Path(cache).resolve()) and path.is_dir()):
+            return 0
+    template=_source_template(original,source,cache)
+    base=provider_source_blobs(workspace,source)
+    current=provider_source_blobs(workspace,git(workspace,'rev-parse','HEAD'))
+    names=[];identities={}
+    def identity(info):
+        return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,info.st_mode)
+    for name,binding in base.items():
+        path,shared=workspace/name,template/name
+        if (current.get(name)!=binding or '\n' in name or '\r' in name
+                or path.resolve()!=path or shared.resolve()!=shared
+                or not path.is_file() or not shared.is_file()):
+            continue
+        left,right=path.stat(),shared.stat()
+        if (left.st_dev!=right.st_dev or left.st_ino==right.st_ino or right.st_mode&0o222
+                or stat.S_IMODE(left.st_mode)&0o500!=stat.S_IMODE(right.st_mode)):
+            continue
+        names.append(name)
+        identities[name]=(identity(left),identity(right))
+    reclaimed=0
+    if names:
+        rows=subprocess.check_output(['git','hash-object','--no-filters','--stdin-paths'],
+             cwd=workspace,input=os.fsencode('\n'.join(names)+'\n'),stderr=subprocess.PIPE).splitlines()
+        shared_rows=subprocess.check_output(['git','hash-object','--no-filters','--stdin-paths'],
+             cwd=template,input=os.fsencode('\n'.join(names)+'\n'),stderr=subprocess.PIPE).splitlines()
+        if len(rows)!=len(names) or len(shared_rows)!=len(names):
+            raise ValueError('Incomplete fixed PF source comparison')
+        if any(oid!=base[name][0] for name,oid in zip(names,shared_rows)):
+            raise ValueError('Shared PF cache no longer matches its fixed Git source')
+        for name,oid in zip(names,rows):
+            if oid!=base[name][0]:
+                continue
+            path,shared=workspace/name,template/name
+            before=path.stat()
+            if (identity(before),identity(shared.stat()))!=identities[name]:
+                continue
+            temp=path.with_name('.pf-source-link-'+uuid.uuid4().hex)
+            try:
+                os.link(shared,temp)
+                os.replace(temp,path)
+            finally:
+                temp.unlink(missing_ok=True)
+            if before.st_nlink==1:
+                reclaimed+=before.st_blocks*512
+    _share_source_marker(workspace,template,source)
+    return reclaimed
 
 
 def run_preflight(command, **options):
@@ -565,6 +759,69 @@ def _compact_selected_source(workspace, marker, cache_path):
         pass  # Optional maintenance must preserve the original result or hold.
 
 
+def cleanup_published_pf_workspace(run, response, *, storage_policy=None, stop_requested=lambda: False):
+    """Release repeated Git objects once every candidate has published its PF evidence."""
+    import fcntl
+    from .rpe_metadata_bundle import remove_repeated_provider_trees
+
+    if not isinstance(response, dict):
+        return
+    items = response.get('items') or ()
+    finished = ('READY_FOR_SAME_OPTIMIZER', 'REUSED_COMPLETED_REGISTRY',
+                'REUSE_COMPLETE_ORIGINAL_OWNER', 'REUSED_PUBLISHED_COMPLETE_INPUTS')
+    if not isinstance(items, list) or not items or any(
+            not isinstance(item, dict) or item.get('status') not in finished for item in items):
+        return
+    marker = run/'PROVIDER_SOURCE.json'
+    receipt = run/'PROVIDER_TREE_CLEANUP.json'
+    output = run/'RESPONSE.json'
+    if (not marker.is_file() or marker.is_symlink() or output.is_symlink()
+            or run.resolve() != run or receipt.exists()):
+        return
+    try:
+        from .rpe_preparation_artifacts import ArtifactCache
+        from .rpe_worker_storage import _cleanup_exclusions, _overlaps_exclusion, compact_provider_source
+        from .rpe_q3_coordinator import _sync_directory, atomic_json
+
+        workspace = run/'provider_workspace'
+        if storage_policy and _overlaps_exclusion(workspace, _cleanup_exclusions(storage_policy)):
+            return
+        with output.open('rb') as published:
+            fcntl.flock(published, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if receipt.exists() or json.load(published) != response:
+                return
+            os.fsync(published.fileno())
+            _sync_directory(run)
+            fixed = read(marker)
+            retained = run/'RETAINED_PROVIDER_SOURCE.json'
+            if not retained.is_file() or any((workspace/name).exists() for name in read(retained)['files']):
+                wave = next((parent for parent in reversed(run.parents) if parent.name == 'pf_auto'), run)
+                compact_provider_source(workspace, fixed['source'],
+                                        metadata_cache=ArtifactCache(wave/'cache/pf-metadata'))
+            count, reclaimed = remove_repeated_provider_trees(
+                workspace, fixed['root'], fixed['source'], stop_requested=stop_requested)
+            if not stop_requested():
+                atomic_json(receipt, dict(source=fixed['source'], removed_files=count, allocated_bytes=reclaimed))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass  # A later read of the published response can retry optional cleanup.
+
+
+def reconcile_published_pf_workspaces(parts, policy, stop_requested):
+    """Catch interrupted candidate cleanup by checking already published responses."""
+    for part in parts:
+        candidates = part/'pf_auto/candidates'
+        for response in candidates.glob('*/pf_auto/pf_completion/RESPONSE.json'):
+            if stop_requested():
+                return
+            if (response.parent/'PROVIDER_TREE_CLEANUP.json').exists() or response.is_symlink():
+                continue
+            try:
+                cleanup_published_pf_workspace(response.parent, read(response), storage_policy=policy,
+                                               stop_requested=stop_requested)
+            except (OSError, ValueError):
+                continue  # A response file may still be getting published.
+
+
 def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_registry=None,
                        audit_receipts=None):
     """Original finite PF contract; no independent candidate/shot selection."""
@@ -679,14 +936,18 @@ def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_re
         put(registry_output,registry);put(output,dict(schema='D_PF_EVIDENCE_COMPLETION_V1',items=reused,registry_file=registry_output))
         return
     workspace=run/'provider_workspace';marker=run/'PROVIDER_SOURCE.json'
+    shared_cache=provider_source_cache(run,runtime)
     if not marker.exists():
+        require_new_provider_workspace_capacity(runtime)
         source=git(original,'rev-parse','HEAD')
-        create_provider_workspace(original,workspace,source)
+        create_provider_workspace(original,workspace,source,shared_cache=shared_cache)
         put(marker,dict(root=str(original),source=source))
     from .rpe_worker_storage import restore_provider_source
     restore_provider_source(workspace)
     fixed=read(marker)
     if fixed['root']!=str(original):raise ValueError('PF provider changed on resume')
+    if shared_cache is not None:
+        adopt_provider_source_cache(original,workspace,fixed['source'],shared_cache)
     selected=selected_workspace_request(request, workspace)
     inp=workspace/'docs/research/distributed_selected_pf/REQUEST.json'
     plan_output=run/'PLAN_RESPONSE.json'
@@ -767,7 +1028,7 @@ def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_re
                 if read(stage_in) != stage_input:
                     raise Held('INHERITED_PF_STAGE_INPUTS_CHANGED:'+tag)
             else:
-                put(stage_in, stage_input)
+                put(stage_in, stage_input, if_changed=tag == 'PF_SIGNALS')
             cmd=[spec['pf_completion'].get('interpreter',sys.executable),'-B',
                 str(Path(root)/'scripts/run_pf_preparation_stage.py'),'--provider-root',str(workspace),
                 '--input',str(stage_in),'--output',str(stage_out)]

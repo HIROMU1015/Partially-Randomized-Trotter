@@ -6,6 +6,8 @@ import threading
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from trottertracks import rpe_worker_storage as storage
 from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
 
@@ -47,6 +49,118 @@ def test_independent_copies_only_share_adopted_byte_identical_results(tmp_path):
     assert storage.share_independent_q3_copies([good],[tmp_path],GIB)['files']==0
 
 
+def test_independent_q3_cleanup_runs_at_receipt_and_after_interrupted_adoption(tmp_path):
+    parts = tmp_path/'independent-search/parts'
+    immediate, first, source1 = independent_attempt(parts/'one')
+    delayed, second, source2 = independent_attempt(parts/'two', adopted=None)
+    policy = dict(roots=[str(tmp_path)], limit_bytes=GIB,
+                  sample_path=str(tmp_path/'usage.json'), cleanup_on_completion=True)
+    storage.reclaim_transferred_attempt(policy, first.parent.parent)
+    storage.reclaim_transferred_attempt(policy, second.parent.parent)
+    assert first.samefile(source1)
+    assert not second.samefile(source2)
+    database = delayed.parent/'distributed/QUEUE.sqlite3'
+    with sqlite3.connect(database) as connection:
+        connection.execute('UPDATE jobs SET adopted_epoch=1')
+    result = storage.reconcile_transferred_workspaces(policy, [immediate, delayed])
+    assert result['shared_files'] == 1
+    assert second.samefile(source2)
+
+
+def local_storage_policy(tmp_path, run, spool):
+    return dict(roots=[str(tmp_path)], sample_path=str(tmp_path/'usage.json'),
+                limit_bytes=50*GIB, cleanup_on_completion=True,
+                local_controller_storage=dict(run=str(run), worker=str(spool),
+                                              artifact_cache=str(spool/'artifact-cache')))
+
+
+def test_romutail_cleanup_shares_q3_after_adoption(tmp_path):
+    run = tmp_path/'run'
+    spool, raw, original = independent_attempt(run, adopted=None)
+    # RomuTail's worker is a sibling of the controller RUN.
+    local = tmp_path/'worker'
+    spool.rename(local)
+    raw = local/raw.relative_to(spool)
+    attempt = raw.parent.parent
+    db_path = run/'distributed/QUEUE.sqlite3'
+    with sqlite3.connect(db_path) as db:
+        db.execute("ALTER TABLE jobs ADD COLUMN host_id")
+        db.execute("UPDATE jobs SET host_id='local'")
+    policy = local_storage_policy(tmp_path, run, local)
+    storage.reclaim_transferred_attempt(policy, attempt)
+    assert not raw.samefile(original)
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE jobs SET adopted_epoch=1, host_id='other'")
+    storage.reconcile_transferred_workspaces(policy, [local])
+    assert not raw.samefile(original)
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE jobs SET host_id='local'")
+    result = storage.reconcile_transferred_workspaces(policy, [local])
+    assert result['shared_files'] == 1 and raw.samefile(original)
+    assert storage.reconcile_transferred_workspaces(policy, [local])['shared_files'] == 0
+
+
+def test_romutail_preparation_cas_sharing_requires_matching_receipt(tmp_path):
+    import hashlib
+
+    run = tmp_path/'run'
+    spool = tmp_path/'worker'
+    attempt = spool/'job'/'attempt'
+    attempt.mkdir(parents=True)
+    local, central = spool/'artifact-cache', run/'distributed/artifacts'
+    raw = b'fixed input'
+    sha = hashlib.sha256(raw).hexdigest()
+    copies = [cache/sha[:2]/sha for cache in (local, central)]
+    for path in copies:
+        path.parent.mkdir(parents=True)
+        path.write_bytes(raw)
+    write(attempt/'ASSIGNMENT.json', dict(host_id='local', job_id='job', attempt_id='attempt',
+        request_sha256='fixed', request=dict(route=dict(kind='preparation'),
+            preparation=dict(input_git_bundles=[dict(sha256=sha)]))))
+    write(attempt/'WORKER_PROFILE.json', dict(artifact_cache_directory=str(local)))
+    write(attempt/'OUTCOME.json', dict(status='PREPARATION_FAILED', request_id='job',
+                                      request_sha256='fixed', artifacts={}))
+    write(attempt/'WORKER_STATE.json', dict(state='TRANSFERRED'))
+    (attempt/'WORKER_PROCESS.lock').touch()
+    db_path = run/'distributed/QUEUE.sqlite3'
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE jobs(job_id,attempt_id,request_sha256,host_id,state,completion_sha256)")
+        db.execute("INSERT INTO jobs VALUES ('job','attempt','different','local','ACCEPTED','receipt')")
+    policy = local_storage_policy(tmp_path, run, spool)
+    storage.reclaim_transferred_attempt(policy, attempt)
+    assert not copies[0].samefile(copies[1])
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE jobs SET request_sha256='fixed'")
+    write(attempt/'WORKER_STATE.json', dict(state='UNKNOWN'))
+    storage.reconcile_transferred_workspaces(policy, [spool])
+    assert not copies[0].samefile(copies[1])
+    write(attempt/'WORKER_STATE.json', dict(state='TRANSFERRED'))
+    result = storage.reconcile_transferred_workspaces(policy, [spool])
+    assert result['shared_files'] == 1 and copies[0].samefile(copies[1])
+    assert copies[0].read_bytes() == raw
+
+
+def test_independent_pressure_cleanup_includes_old_runs(tmp_path):
+    older = tmp_path/('a'*20)
+    active = tmp_path/('b'*20)
+    old_spool, old_raw, old_receipt = independent_attempt(older/'independent-search/parts/package')
+    live_spool, live_raw, live_receipt = independent_attempt(active/'independent-search/parts/package')
+    protected, protected_raw, protected_receipt = independent_attempt(older/'independent-search/parts/protected')
+    write(tmp_path/'STORAGE_EXCLUSIONS.json', {'excluded_paths': [str(protected)]})
+    policy = dict(roots=[str(tmp_path)], limit_bytes=100*GIB, reclaim_start_bytes=40*GIB,
+                  reclaim_target_bytes=35*GIB, sample_path=str(tmp_path/'usage.json'), cleanup_on_completion=True)
+    with (patch.object(storage, '_used_bytes', return_value=86*GIB) as measure,
+          patch.object(storage.shutil, 'disk_usage', return_value=type('Usage', (), {'free': 500*GIB})())):
+        measured = storage.report(policy, refresh=True, proactive=True, measurement_only=True)
+    assert measure.call_count == 1
+    assert measured['accepting_new_jobs'] and measured['reclaim_pending'] and not measured['reclaim_checked']
+    result = storage.reclaim_from_measurement(policy, measured, spools=[live_spool], pbs_runs=tmp_path)
+    assert result['shared_files'] == 2
+    assert old_raw.samefile(old_receipt) and live_raw.samefile(live_receipt)
+    assert not protected_raw.samefile(protected_receipt)
+    assert len(list(old_spool.glob('*/*/WORKER_STATE.json'))) == 1
+
+
 def test_independent_admission_sampling_never_reclaims_or_repeats_scan(tmp_path):
     policy=dict(limit_bytes=50*GIB, roots=[str(tmp_path)], sample_path=str(tmp_path/'STORAGE_USAGE_GATEWAY.json'))
     (tmp_path/'OFFLINE_ACTIVE').touch()
@@ -60,6 +174,32 @@ def test_independent_admission_sampling_never_reclaims_or_repeats_scan(tmp_path)
     assert storage.compute_storage_observation(policy,[policy['sample_path']])['report']==first
     child=dict(policy,parent_compute_sample=policy['sample_path'])
     assert storage.parent_compute_storage_report(child)==first
+
+
+def test_explicit_cleanup_thresholds_are_independent_of_admission_limit(tmp_path):
+    from types import SimpleNamespace
+
+    sample = tmp_path/'sample.json'
+    policy = dict(limit_bytes=100*GIB, roots=[str(tmp_path)], sample_path=str(sample),
+                  reclaim_start_bytes=40*GIB, reclaim_target_bytes=35*GIB)
+    with (patch.object(storage, '_used_bytes', side_effect=[67*GIB, 100*GIB, 39*GIB]),
+          patch.object(storage.shutil, 'disk_usage', return_value=SimpleNamespace(free=500*GIB))):
+        current = storage.report(policy, refresh=True, proactive=True, measurement_only=True)
+        assert current['accepting_new_jobs'] and current['reclaim_pending']
+        assert current['reclaim_start_bytes'] == 40*GIB and current['reclaim_target_bytes'] == 35*GIB
+        assert storage.duplicate_reclaim_target(current) == 32*GIB
+        child = dict(policy, parent_compute_sample=str(sample))
+        assert storage.parent_compute_storage_report(child) == current
+        old_policy = {k:v for k,v in child.items() if k not in storage.RECLAIM_WATERMARK_FIELDS}
+        assert not storage.parent_compute_storage_report(old_policy)['accepting_new_jobs']
+        full = storage.report(policy, refresh=True, proactive=True, measurement_only=True)
+        assert not full['accepting_new_jobs'] and full['reason'] == 'STORAGE_LIMIT_REACHED'
+        assert storage.duplicate_reclaim_target(full) == 65*GIB
+        low = storage.report(policy, refresh=True, proactive=True, measurement_only=True)
+        assert low['accepting_new_jobs'] and not low['reclaim_pending']
+        assert storage.duplicate_reclaim_target(low) == 0
+    with pytest.raises(ValueError, match='Cleanup requires integer byte thresholds'):
+        storage.policy_identity(dict(policy, reclaim_target_bytes=41*GIB))
 
 
 def test_timed_subtotals_preserve_joint_hardlink_accounting(tmp_path):
@@ -189,6 +329,25 @@ def test_molecule_storage_splits_sibling_runs_by_default(tmp_path):
     assert report['used_bytes'] == expected and report['accepting_new_jobs']
 
 
+def test_molecule_storage_spreads_a_small_run_across_existing_walk_lanes(tmp_path):
+    molecule = tmp_path/'runs/molecules/H4'
+    small = molecule/('a'*20)/'independent-search/parts/package/worker'
+    other = molecule/('b'*20)/'independent-search/parts/package/worker'
+    for worker, jobs in ((small, 8), (other, 72)):
+        for number in range(jobs):
+            leaf = worker/str(number)
+            leaf.mkdir(parents=True)
+            (leaf/'result').write_bytes(b'test fixture'*512)
+    (small/'shared').hardlink_to(other/'0/result')
+    roots = [str(molecule)]
+    expected = storage._used_bytes(roots)
+    with patch.object(storage, '_du_output', wraps=storage._du_output) as walk:
+        assert storage._parallel_used_bytes(roots, timeout=10, excluded_paths=[], observations={}) == expected
+    small_batches = [call.args[0] for call in walk.call_args_list
+                     if any(str(path).startswith(str(small)+'/') for path in call.args[0])]
+    assert len(small_batches) >= 3
+
+
 def test_molecule_storage_counts_remaining_files_after_concurrent_removals(tmp_path):
     molecule = tmp_path/'runs/molecules/H4'
     worker = molecule/('a'*20)/'independent-search/parts/package/worker'
@@ -256,20 +415,30 @@ def test_parallel_storage_rejects_root_removed_during_scan(tmp_path):
     assert result['reason'] == 'STORAGE_USAGE_UNAVAILABLE' and result['used_bytes'] is None
 
 
-def test_read_only_storage_is_reused_and_ambiguous_cleanup_gets_a_joint_total(tmp_path):
+@pytest.mark.parametrize(('nested', 'parallel', 'alias'), [
+    (False, False, False), (True, False, False), (True, True, False), (True, True, True),
+])
+def test_read_only_storage_is_reused_and_ambiguous_cleanup_gets_a_joint_total(tmp_path, nested, parallel, alias):
     from types import SimpleNamespace
-    history, active = tmp_path/'history', tmp_path/'active'
-    history.mkdir()
+    active = tmp_path/'active'
     active.mkdir()
+    history = (active if nested else tmp_path)/'history'
+    history.mkdir()
     shared = history/'shared'
     shared.write_bytes(b'x'*16384)
     (active/'shared').hardlink_to(shared)
-    roots = [str(history), str(active)]
+    active_root = active
+    if alias:
+        active_root = tmp_path/'alias'
+        active_root.symlink_to(active)
+    roots = [str(active_root)] if nested and not alias else [str(history), str(active_root)]
+    active_exclusions = (str(history),)
     actual = storage._used_bytes(roots)
-    conservative = sum(storage._used_bytes([root]) for root in roots)
+    conservative = (storage._used_bytes([str(history)]) +
+                    storage._used_bytes([str(active)], excluded_paths=active_exclusions))
     assert actual < conservative
     policy = dict(limit_bytes=conservative*2, roots=roots, sealed_roots=[str(history)],
-                  sample_path=str(tmp_path/'sample.json'))
+                  sample_path=str(tmp_path/'sample.json'), parallel_usage_scan=parallel)
     original_statvfs = storage.os.statvfs
     def statvfs(path):
         if Path(path) == history:
@@ -279,22 +448,38 @@ def test_read_only_storage_is_reused_and_ambiguous_cleanup_gets_a_joint_total(tm
                                    f_blocks=original.f_blocks, f_bfree=original.f_bfree)
         return original_statvfs(path)
     with patch.object(storage.os,'statvfs',side_effect=statvfs), \
-         patch.object(storage,'_used_bytes',wraps=storage._used_bytes) as measure:
+         patch.object(storage,'_used_bytes',wraps=storage._used_bytes) as measure, \
+         patch.object(storage,'_parallel_used_bytes',wraps=storage._parallel_used_bytes) as parallel_measure:
+        active_measure = parallel_measure if parallel else measure
         first = storage.report(policy,refresh=True,proactive=True,measurement_only=True)
         second = storage.report(policy,refresh=True,proactive=True,measurement_only=True)
         assert first['used_bytes'] == second['used_bytes'] == conservative
         assert second['used_bytes_upper_bound'] is True
         assert second['root_subtotals'][str(history)]['reused'] is True
-        assert [list(call.args[0]) for call in measure.call_args_list] == [[str(history)], [str(active)], [str(active)]]
+        assert list(measure.call_args_list[0].args[0]) == [str(history)]
+        assert [list(call.args[0]) for call in active_measure.call_args_list[-2:]] == [[str(active_root)], [str(active_root)]]
+        assert (measure.call_count, parallel_measure.call_count) == ((1, 2) if parallel else (3, 0))
+        assert active_measure.call_args.kwargs['excluded_paths'] == active_exclusions
+        # The cached history alone reaches the boundary. Read the whole tree
+        # exactly once without separately walking active files first.
+        previous_calls = measure.call_count + parallel_measure.call_count
+        usage, estimate = storage.measure_compute_storage(
+            policy, storage.policy_identity(policy), Path(policy['sample_path']), timeout=10,
+            observations={}, reclaim_start=second['root_subtotals'][str(history)]['bytes'])
+        assert usage == actual and not estimate
+        assert measure.call_count + parallel_measure.call_count == previous_calls + 1
+        assert list(active_measure.call_args.args[0]) == roots
+        assert not active_measure.call_args.kwargs['excluded_paths']
         # The separate-usage estimate is above the cleanup threshold.
         boundary = dict(policy, limit_bytes=conservative*100//80)
         result = storage.report(boundary,refresh=True,proactive=True,measurement_only=True)
         assert result['used_bytes'] == actual and not result['reclaim_pending']
         assert 'used_bytes_upper_bound' not in result
-        assert list(measure.call_args.args[0]) == roots
+        assert list(active_measure.call_args.args[0]) == roots
+        assert not active_measure.call_args.kwargs['excluded_paths']
         (history/'new-entry').touch()
         storage.report(policy,refresh=True,proactive=True,measurement_only=True)
-        assert list(measure.call_args_list[-2].args[0]) == [str(history)]
+        assert list(measure.call_args_list[-1 if parallel else -2].args[0]) == [str(history)]
     result = storage.report(policy,refresh=True,proactive=True,measurement_only=True)
     assert result['used_bytes'] == storage._used_bytes(roots) and 'used_bytes_upper_bound' not in result
 
@@ -310,6 +495,83 @@ def test_maintenance_reclaims_without_using_estimate_for_admission(tmp_path):
         result=storage.reclaim_from_measurement(policy,measured,pbs_runs=str(tmp_path))
     assert result['status']=='CHECKED' and result['shared_files']==1 and raw.samefile(original)
     assert measured['used_bytes']==48*GIB and not Path(policy['sample_path']).exists()
+
+
+def test_maintenance_compacts_only_unprotected_provider_source_in_ended_packages(tmp_path):
+    from trottertracks.rpe_q3_coordinator import digest
+
+    root = tmp_path/'runs'
+    run = root/'retired'
+    part = run/'independent-search/parts/package'
+    session = run/'allocations/session'
+    write(session/'SESSION_START.json', {'job_id': '12345', 'epoch': 1})
+    write(part/'STOP_REQUESTED.json', {'reason': 'PBS_BLOCK_HANDOFF'})
+    write(part/'ROUND.json', {'executor': {'distributed': {'preparation': {'compact_held_pf_source': True}}}})
+    (part/'OWNER.lock').touch()
+
+    def workspace(candidate):
+        return part/f'pf_auto/candidates/{candidate}/pf_auto/pf_completion/provider_workspace'
+
+    clean, owned, referenced = map(workspace, ('clean', 'owned', 'also-referenced'))
+    clean.mkdir(parents=True)
+    def git(*args, cwd=clean):
+        return subprocess.check_output(['git', *args], cwd=cwd, stderr=subprocess.PIPE, text=True).strip()
+
+    git('init')
+    (clean/'src').mkdir()
+    (clean/'src/base.py').write_bytes(b'fixed source')
+    git('add', 'src')
+    git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'artificial')
+    source = git('rev-parse', 'HEAD')
+    for target in (owned, referenced):
+        target.parent.mkdir(parents=True)
+        git('clone', str(clean), str(target))
+    for target in (clean, owned, referenced):
+        write(target.parent/'PROVIDER_SOURCE.json', {'source': source})
+        (target/'raw-evidence.json').write_bytes(b'original evidence')
+
+    request = {'route': {'kind': 'preparation'}, 'preparation': {'controller_root': str(owned),
+               'command': ['adapter', str(referenced/'src/base.py')]}}
+    queue = part/'distributed/QUEUE.sqlite3'
+    queue.parent.mkdir()
+    with sqlite3.connect(queue) as db:
+        db.execute('CREATE TABLE jobs(state,request,request_sha256)')
+        db.execute('INSERT INTO jobs VALUES(?,?,?)', ('UNKNOWN', json.dumps(request), digest(request)))
+    policy = dict(limit_bytes=50*GIB, roots=[str(root)], sample_path=str(tmp_path/'sample.json'))
+    measured = dict(limit_bytes=50*GIB, used_bytes=79*GIB, reason='STORAGE_LIMIT_REACHED')
+
+    def reclaim():
+        return storage.reclaim_from_measurement(policy, measured, pbs_runs=root)
+
+    policy['reclaim_ended_provider_sources'] = True
+    assert reclaim()['compacted_provider_workspaces'] == 0  # session still owns the root
+    del policy['reclaim_ended_provider_sources']
+    write(session/'SESSION_END.json', {'reason': 'WORKER_EXIT', 'returncode': 0, 'epoch': 2})
+    assert 'compacted_provider_workspaces' not in reclaim()
+    assert (clean/'src/base.py').is_file()  # The saved-copy cleanup is opt-in.
+    policy['reclaim_ended_provider_sources'] = True
+    journal = queue.with_name(queue.name+'-wal')
+    journal.write_bytes(b'uncheckpointed ledger')
+    assert reclaim()['compacted_provider_workspaces'] == 0
+    journal.unlink()
+    exclusions = tmp_path/'STORAGE_EXCLUSIONS.json'
+    write(exclusions, {'excluded_paths': [str(clean.parent)]})
+    assert reclaim()['compacted_provider_workspaces'] == 0
+    assert (clean/'src/base.py').is_file()
+    exclusions.unlink()
+    policy['sealed_roots'] = [str(clean.parent)]
+    assert reclaim()['compacted_provider_workspaces'] == 0
+    assert (clean/'src/base.py').is_file()
+    del policy['sealed_roots']
+    result = reclaim()
+    assert result['compacted_provider_workspaces'] == 1 and result['reclaimed_provider_bytes'] > 0
+    assert (owned/'src/base.py').is_file() and (referenced/'src/base.py').is_file()
+    assert not (clean/'src/base.py').exists()
+    assert reclaim()['compacted_provider_workspaces'] == 0
+    assert all((target/'raw-evidence.json').read_bytes() == b'original evidence'
+               for target in (clean, owned, referenced))
+    storage.restore_provider_source(clean)
+    assert (clean/'src/base.py').read_bytes() == b'fixed source'
 
 
 def test_storage_admission_accounts_for_existing_and_new_reservations():
@@ -346,6 +608,8 @@ def test_storage_reservation_is_kept_until_owner_ends(tmp_path):
 
 def test_cleanup_batches_measure_whole_policy_only_once(tmp_path):
     paths=[tmp_path/f'copy-{i:03}' for i in range(65)]
+    for path in paths:
+        path.touch()
     def small_du(command, **kwargs):
         return ''.join(f'4096\t{name}\n' for name in command[command.index('--')+1:])
     with patch.object(storage,'_acknowledged_copies',return_value=[(1,i,path) for i,path in enumerate(paths)]), \
@@ -407,6 +671,24 @@ def test_background_storage_never_blocks_poll_or_offers_unmeasured_capacity(tmp_
             assert lane.poll()['accepting_new_jobs']
         finally:
             ready.set(); lane.close()
+
+
+def test_cancelled_measurement_leaves_the_last_shared_sample(tmp_path):
+    sample = tmp_path/'sample.json'
+    policy = dict(limit_bytes=50*GIB, roots=[str(tmp_path)], sample_path=str(sample))
+    assert storage.report(policy, refresh=True, proactive=True, measurement_only=True)['accepting_new_jobs']
+    original = sample.read_bytes()
+    stop = threading.Event()
+
+    def cancel(*args, **kwargs):
+        stop.set()
+        raise subprocess.TimeoutExpired('capacity scan', 0)
+
+    with patch.object(storage._storage_thread, 'stop', stop, create=True), \
+         patch.object(storage, 'measure_compute_storage', side_effect=cancel):
+        result = storage.report(policy, refresh=True, proactive=True, measurement_only=True)
+    assert result['reason'] == 'STORAGE_USAGE_UNAVAILABLE' and not result['accepting_new_jobs']
+    assert sample.read_bytes() == original
 
 
 def test_owned_sampler_child_is_reaped_when_stopping(tmp_path):
@@ -474,6 +756,27 @@ def test_terminal_copy_ledger_reuses_estimates_and_invalidates_changed_paths(tmp
         assert measure.call_count==3
         ledger.retain([])
         assert not ledger.entries
+
+
+def test_terminal_copy_estimates_survive_concurrent_completion_cleanup(tmp_path):
+    first, second = tmp_path/'first', tmp_path/'second'
+    first.write_bytes(b'first')
+    second.write_bytes(b'second')
+    ledger = storage.TerminalCopyLedger()
+
+    def measure(*args, **kwargs):
+        first.unlink()
+        raise subprocess.CalledProcessError(1, args[0], output=f'4096\t{second}\n',
+                                            stderr=f'du: {first}: No such file or directory')
+
+    with patch.object(storage, '_du_output', side_effect=measure):
+        assert ledger.sizes([str(first), str(second)], 10) == {str(second): 4096}
+    assert ledger.sizes([str(first), str(second)], 10) == {str(second): 4096}
+    second.write_bytes(b'changed')
+    with patch.object(storage, '_du_output', side_effect=subprocess.CalledProcessError(
+            1, ['du'], stderr='du: Permission denied')):
+        with pytest.raises(subprocess.CalledProcessError):
+            ledger.sizes([str(second)], 10)
 
 
 def test_incremental_storage_ledger_matches_du_with_hardlinks_sparse_mutation_and_delete(tmp_path):
@@ -618,3 +921,143 @@ def test_du_disappearing_file_retry_keeps_total_deadline_and_owned_subprocess(tm
         with pytest.raises(subprocess.TimeoutExpired):
             storage._used_bytes([str(tmp_path)],timeout=20)
     assert du.call_count==1
+
+
+def test_independent_low_water_lease_is_bounded_and_fails_closed(tmp_path):
+    from run_rpe_pbs_storage_worker import GatewayStorage
+    sample=tmp_path/'STORAGE_SAMPLE.json'
+    policy=dict(roots=[str(tmp_path)],limit_bytes=50*GIB,
+                sample_path=str(sample),parent_compute_sample=str(sample))
+    identity=storage.policy_identity(policy)
+    measured=dict(limit_bytes=50*GIB,used_bytes=20*GIB,accepting_new_jobs=True,
+                  reason=None,filesystem_free_bytes=100*GIB,filesystem_min_free_bytes=5*GIB,
+                  reclaim_start_bytes=40*GIB,reclaim_target_bytes=35*GIB,
+                  measurement_seconds=200)
+    good=dict(policy=identity,sampled_epoch=100,report=measured,independent_low_water_seconds=600)
+    write(sample,good)
+    gateway=GatewayStorage(sample,max_age=30,local_clock=True,policy_fingerprint=storage.policy_identity)
+    for reader in (gateway.report,storage.parent_compute_storage_report):
+        with patch.object(storage.time,'time',return_value=200), patch.object(storage,'_independent_free_sample',return_value=99*GIB):
+            report=reader(policy)
+            assert report['accepting_new_jobs'] and report['used_bytes']==21*GIB
+            assert report['last_measured_used_bytes']==20*GIB and report['used_bytes_estimate']
+        for now,free in ((700,99*GIB),(201,79*GIB),(201,4*GIB)):
+            with patch.object(storage.time,'time',return_value=now), patch.object(storage,'_independent_free_sample',return_value=free):
+                assert not reader(policy)['accepting_new_jobs']
+    failure=dict(good,sampled_epoch=190,last_good=good,report=dict(
+        reason='STORAGE_USAGE_UNAVAILABLE',accepting_new_jobs=False,used_bytes=None,measurement_error='TimeoutExpired'))
+    write(sample,failure)
+    with patch.object(storage.time,'time',return_value=220), patch.object(storage,'_independent_free_sample',return_value=98*GIB):
+        assert gateway.report(policy)['used_bytes']==22*GIB
+        assert storage.parent_compute_storage_report(policy)['measurement_age_seconds']==120
+    with patch.object(storage.time,'time',return_value=701), patch.object(storage,'_independent_free_sample',return_value=98*GIB):
+        assert not gateway.report(policy)['accepting_new_jobs']
+    failure['report']['measurement_error']='PermissionError'
+    write(sample,failure)
+    with patch.object(storage.time,'time',return_value=200):
+        assert not gateway.report(policy)['accepting_new_jobs']
+    write(sample,dict(good,policy=dict(identity,limit_bytes=60*GIB)))
+    with patch.object(storage.time,'time',return_value=200):
+        assert not gateway.report(policy)['accepting_new_jobs']
+
+
+def test_ended_fixed_tree_duplicate_is_reclaimed_once_and_remains_readable(tmp_path):
+    import shutil
+    part=tmp_path/'part'
+    workspace=part/'candidate/provider_workspace'
+    fixed=tmp_path/'fixed'
+    fixed.mkdir()
+    def git(where,*args):
+        return subprocess.check_output(['git','-C',str(where),*args],stderr=subprocess.PIPE,text=True).strip()
+    git(fixed,'init')
+    (fixed/'source.py').write_text('immutable SOURCE')
+    git(fixed,'add','source.py')
+    git(fixed,'-c','user.name=test','-c','user.email=test@example.invalid','commit','-m','fixed')
+    source=git(fixed,'rev-parse','HEAD')
+    tree=git(fixed,'rev-parse','HEAD^{tree}')
+    workspace.parent.mkdir(parents=True)
+    git(fixed,'clone','--shared',str(fixed),str(workspace))
+    duplicate=workspace/'.git/objects'/tree[:2]/tree[2:]
+    duplicate.parent.mkdir(exist_ok=True)
+    def repeat():
+        shutil.copy2(fixed/'.git/objects'/tree[:2]/tree[2:],duplicate)
+        duplicate.chmod(0o444)
+    repeat()
+    write(workspace.parent/'PROVIDER_SOURCE.json',dict(source=source,root=str(fixed)))
+    assert storage._compact_ended_fixed_trees(part,[workspace],('ended',),(),GIB,None)[0]==1
+    assert not duplicate.exists()
+    assert git(workspace,'cat-file','-t',tree)=='tree'
+    assert (workspace/'source.py').read_text()=='immutable SOURCE'
+    repeat()
+    assert storage._compact_ended_fixed_trees(part,[workspace],('ended',),(),GIB,None)==(0,0)
+    assert duplicate.exists()
+    assert storage._compact_ended_fixed_trees(part,[workspace],('ended','new-ended'),(),GIB,None)[0]==1
+    assert not duplicate.exists()
+
+
+def test_old_ended_part_reclaims_only_disposable_history_cache(tmp_path):
+    from trottertracks.rpe_plan_history_cache import HistoryCache
+    root=tmp_path/'runs'
+    run=root/'retired'
+    part=run/'independent-search/parts/package'
+    session=run/'allocations/session'
+    write(session/'SESSION_START.json',{'job_id':'12345','epoch':1})
+    write(part/'STOP_REQUESTED.json',{'reason':'PBS_BLOCK_HANDOFF'})
+    write(part/'ROUND.json',{'methods':['PR_DF','FULL_PF']})
+    (part/'OWNER.lock').touch()
+    queue=part/'distributed/QUEUE.sqlite3';queue.parent.mkdir()
+    with sqlite3.connect(queue) as db:
+        db.execute('CREATE TABLE jobs(state,request,request_sha256)')
+    cache=part/'cache/prior-q3/PR_DF.sqlite3'
+    with HistoryCache(cache):
+        pass
+    protected=cache.with_name('FULL_PF.sqlite3')
+    with sqlite3.connect(protected) as db:
+        db.execute('CREATE TABLE scientific_original(value)')
+    assert storage._compact_ended_provider_copies(root,[root],GIB)==(0,0)
+    assert cache.is_file()
+    write(session/'SESSION_END.json',{'reason':'WORKER_EXIT','returncode':0,'epoch':2})
+    assert storage._compact_ended_provider_copies(root,[root],GIB,excluded_paths=[cache])==(0,0)
+    stats={}
+    count,freed=storage._compact_ended_provider_copies(root,[root],GIB,diagnostics=stats)
+    assert count==0 and freed>0 and stats['reclaimed_ended_history_bytes']==freed
+    assert not cache.exists() and protected.exists() and queue.exists()
+
+
+def test_terminal_pf_copies_share_fixed_input_docs_without_changing_unique_results(tmp_path):
+    import shutil
+    root=tmp_path/'source';root.mkdir()
+    def git(where,*args):
+        return subprocess.check_output(['git','-C',str(where),'-c','user.name=fixture',
+                    '-c','user.email=fixture@example.invalid',*args],text=True,stderr=subprocess.PIPE).strip()
+    git(root,'init');(root/'docs/research').mkdir(parents=True)
+    (root/'docs/research/fixed.json').write_bytes(b'fixed original'*2048)
+    (root/'docs/research/modified.json').write_text('fixed')
+    git(root,'add','.');git(root,'commit','-qm','fixed');source=git(root,'rev-parse','HEAD')
+    cache=tmp_path/'cache'
+    attempts=[]
+    for job in ('job1','job2'):
+        attempt=tmp_path/'worker'/job/'attempt';attempt.mkdir(parents=True);attempts.append(attempt)
+        workspace=attempt/'workspace';git(root,'clone','--shared',str(root),str(workspace))
+        (workspace/'docs/research/modified.json').write_text('unique scientific diagnostic '+job)
+        write(attempt/'WORKER_STATE.json',{'state':'UNKNOWN'})
+        write(attempt/'ASSIGNMENT.json',dict(job_id=job,attempt_id='attempt',request_sha256='x'*64,
+              request={'preparation':{'provider':'PF_SIGNALS','source_workspace':True,'source':{'commit':source}}}))
+        write(attempt/'OUTCOME.json',dict(status='PREPARATION_FAILED',request_id=job,request_sha256='x'*64))
+        write(attempt/'PROCESS_RETURN.json',dict(returncode=2))
+        write(attempt/'WORKER_PROFILE.json',{'root':str(root)})
+        (attempt/'WORKER_PROCESS.lock').touch()
+        assert storage.share_terminal_pf_fixed_source(attempt,cache)==0
+        assert not (attempt/'SHARED_FIXED_SOURCE.json').exists()
+        write(attempt/'WORKER_STATE.json',{'state':'TRANSFERRED'})
+    a,b=attempts
+    storage.share_terminal_pf_fixed_source(a,cache)
+    amount=storage.share_terminal_pf_fixed_source(b,cache)
+    assert amount>0
+    x,y=(p/'workspace/docs/research/fixed.json' for p in (a,b))
+    assert x.samefile(y) and x.read_bytes()==(root/'docs/research/fixed.json').read_bytes()
+    assert not x.samefile(root/'docs/research/fixed.json')
+    assert not x.stat().st_mode&0o222
+    for p,job in zip((a,b),('job1','job2')):
+        assert (p/'workspace/docs/research/modified.json').read_text()=='unique scientific diagnostic '+job
+        assert storage.share_terminal_pf_fixed_source(p,cache)==0

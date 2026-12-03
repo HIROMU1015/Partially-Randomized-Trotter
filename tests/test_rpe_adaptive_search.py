@@ -224,3 +224,22 @@ def test_bounded_same_step_price_probes_and_independent_refinement(monkeypatch, 
     packet['designs'][0]['holdout'] = dict(active['holdout'], R_outer=999)
     with pytest.raises(StartupMismatch):
         run(packet, 'audit', target, None, None, worker, check_startup=True)
+
+
+def test_common_hchain_price_order_uses_observed_duration_not_only_size():
+    from types import SimpleNamespace
+    import run_rpe_hchain_round as R
+    from trottertracks.rpe_q3_resources import hchain_price_workload_from_cells
+    for system in ('H2','H4','H6','H8'):
+        plan=dict(scope=dict(system=system),binding={'rank':3},compiler='fixture')
+        slow=dict(q=1,prefix=0,R_outer=9,method='PR',formula='slow')
+        fast=dict(slow,R_outer=19,formula='fast')
+        rows=[dict(workload=hchain_price_workload_from_cells(plan,'audit','fixed',[cell]),
+                   completed=True,cpu_count=2,host='local',peak_rss_bytes=100,
+                   elapsed_seconds=elapsed) for cell,elapsed in [(slow,40),(fast,2)]]
+        executor=SimpleNamespace(distributed={'local_worker':{'host_id':'local'},
+                                             'preparation_resource_observations':rows})
+        settings={'provider_source':{'commit':'fixed'}}
+        assert R.ordered_hchain_price_cells(executor,plan,[slow,fast],'audit',settings)==[fast,slow]
+        executor.distributed['preparation_resource_observations']=[]
+        assert R.ordered_hchain_price_cells(executor,plan,[fast,slow],'audit',settings)==[slow,fast]

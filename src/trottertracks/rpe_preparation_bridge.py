@@ -20,7 +20,18 @@ import threading
 from weakref import WeakValueDictionary
 import runpy
 
+from .rpe_metadata_bundle import bundle_heads, git, unbundle_objects
 from .rpe_preparation_artifacts import artifact_path, df_calibration_receipt, file_digest
+
+
+def _set_bundle_ref(repository, ref, tip):
+    existing = subprocess.run(['git', '-C', str(repository), 'rev-parse', '--verify', ref],
+                              capture_output=True, text=True)
+    if existing.returncode == 0:
+        if existing.stdout.strip() != tip:
+            raise ValueError('Existing preparation ref differs from its bundle')
+    else:
+        git(repository, 'update-ref', ref, tip, '0' * len(tip))
 
 
 _DF_SIGNAL_BOOTSTRAP = """
@@ -447,7 +458,28 @@ def collect_required_paths(documents, controller_paths=None):
     return found
 
 
-def build_preparation_git_bundle(root, ref, prerequisites, locators, path, workspace_objects=(), *, direct_header=False):
+def shared_git_object_ids(expressions, directories):
+    """Find exact Git objects available in a separate, empty receiver database."""
+    expressions = list(expressions)
+    if not directories or not expressions:
+        return set()
+    env = dict(os.environ, GIT_ALTERNATE_OBJECT_DIRECTORIES=directories, GIT_NO_LAZY_FETCH='1')
+    for name in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_WORK_TREE'):
+        env.pop(name, None)
+    with tempfile.TemporaryDirectory(prefix='rpe-shared-git-check-') as temporary:
+        subprocess.run(['git', 'init', '--bare', '--quiet', temporary], check=True, capture_output=True, env=env)
+        result = subprocess.run(['git', '--git-dir='+temporary, 'cat-file', '--batch-check'],
+            input=b'\n'.join(expressions)+b'\n', capture_output=True, check=True, env=env)
+    rows = result.stdout.splitlines()
+    if len(rows) != len(expressions):
+        raise ValueError('Incomplete shared Git object inventory')
+    return {expression for expression, row in zip(expressions, rows)
+            if len(row.split()) == 3 and row.split()[0] == expression
+            and row.split()[1] in (b'commit', b'blob', b'tree')}
+
+
+def build_preparation_git_bundle(root, ref, prerequisites, locators, path, workspace_objects=(), *,
+                                 direct_header=False, shared_object_directories=None):
     """Write the same Git bundle format used by the preparation transport."""
     revisions = [ref, *('^' + commit for commit in prerequisites)]
     # Git's bundle command emits thin packs. Keep the increment, but
@@ -489,6 +521,17 @@ def build_preparation_git_bundle(root, ref, prerequisites, locators, path, works
         objects = subprocess.check_output(['git', 'rev-parse', *expressions], cwd=root).splitlines()
         for oid, name in zip(objects, expressions.values(), strict=True):
             entries.setdefault(oid, name.encode())
+    if shared_object_directories:
+        # The same-node receiver already has these exact immutable objects.
+        # Keep the synthetic checkout commit and its complete parent bindings;
+        # omit only object bytes, not locators, tree entries, or provenance.
+        tip = subprocess.check_output(['git','rev-parse',ref],cwd=root).strip()
+        try:
+            present = shared_git_object_ids(sorted(entries), shared_object_directories)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            present = set()  # Ordinary portable pack if the inventory is unavailable.
+        for oid in present - {tip}:
+            entries.pop(oid)
     data = b''.join(oid + (b' ' + name if name else b'') + b'\n' for oid, name in sorted(entries.items()))
     with path.open('wb') as packed:
         packed.write(header)
@@ -1134,9 +1177,12 @@ class DistributedPreparationBridge:
         cache = self.executor.artifact_cache
         input_name = output+'/df_prices/INPUTS.json'
         input_sha = preparation['inputs'][input_name]
-        if cache.missing([input_sha, *(manifest[name] for name in candidates)]):
+        try:
+            raw = cache.read_verified_bytes(input_sha)
+        except FileNotFoundError:
             return None
-        raw = cache.path(input_sha).read_bytes()
+        if cache.missing(manifest[name] for name in candidates):
+            return None
         command = preparation['command']
         fixed_commit = command[command.index('--inputs-commit')+1]
 
@@ -1537,7 +1583,7 @@ class DistributedPreparationBridge:
         stage, _, detail = payload.partition(':')
         if prefix == 'DISTRIBUTED_PREPARATION_IN_PROGRESS' and stage in STAGES:
             return self.recovery_evidence(directory, stage, detail)
-        if prefix == 'PREPARATION_RESULT_ARTIFACTS_MISSING':
+        if prefix in ('PREPARATION_RESULT_ARTIFACTS_MISSING', 'PREPARATION_RESULT_IMPORT_PENDING'):
             return self.recovery_evidence(directory, stage, detail.split(':', 1)[0])
         if prefix == 'STAGE_FAILED':
             _, _, detail = detail.partition(':NO_AUTOMATIC_RETRY:')
@@ -1607,15 +1653,17 @@ class DistributedPreparationBridge:
     def received_after_reservation_stop(self, directory, reason):
         prefix, _, payload = reason.partition(':')
         stage, _, detail = payload.partition(':')
-        if prefix == 'PREPARATION_RESULT_ARTIFACTS_MISSING':
+        if prefix in ('PREPARATION_RESULT_ARTIFACTS_MISSING', 'PREPARATION_RESULT_IMPORT_PENDING'):
             job_id = detail.split(':', 1)[0]
             if not self.received_stage(directory, stage, job_id):
                 return False
             wait = directory/(stage+'.IMPORT_WAIT.json')
             if wait.is_file():
                 evidence = read(wait)
-                if (evidence.get('job_id') != job_id or not evidence.get('missing_path')
-                        or not Path(evidence['missing_path']).exists()):
+                if evidence.get('job_id') != job_id:
+                    return False
+                if prefix == 'PREPARATION_RESULT_ARTIFACTS_MISSING' and (
+                        not evidence.get('missing_path') or not Path(evidence['missing_path']).exists()):
                     return False
             # The missing artifact is recoverable only when the original
             # accepted result and its declared blobs are available again.
@@ -1889,7 +1937,24 @@ class DistributedPreparationBridge:
             subprocess.run(['git','update-ref',ref,tip],cwd=root,check=True)
         if prerequisites is None:
             prerequisites = [source] if fixed_source_only else list(dict.fromkeys([source, head]))
-        bundles.append(self._pack_bundle(root,ref,prerequisites,input_hashes,tracked_workspace,direct_header=segmented))
+        # Legacy PF leaves deliberately check out a synthetic input tip. On
+        # a PBS node the fixed historical objects are already resident: retain
+        # the exact tip and any new candidate objects but don't resend them.
+        # Use only the inherited, fixed input repositories, not a provider's
+        # disposable workspace or the mutable runtime object's imports.
+        shared_directories = None
+        if (tracked_workspace and provider == 'PF_SIGNALS'
+                and self.settings.get('stable_input_bundle') is True
+                and self.settings.get('local_shared_git_inputs') is True
+                and provider in getattr(self.executor, 'local_shared_preparation_providers', ())):
+            shared_directories = os.environ.get('RPE_PBS_FIXED_INPUT_GIT_ALTERNATES')
+        options = dict(direct_header=segmented or bool(shared_directories))
+        if shared_directories:
+            options['shared_object_directories'] = shared_directories
+        bundle = self._pack_bundle(root,ref,prerequisites,input_hashes,tracked_workspace,**options)
+        if shared_directories:
+            bundle['fixed_shared_git_objects'] = shared_directories
+        bundles.append(bundle)
         return bundles
 
     def _saved_bundle(self, key):
@@ -1931,10 +1996,11 @@ class DistributedPreparationBridge:
             except OSError:
                 pass  # the verified CAS object is already durable
 
-    def _pack_bundle(self, root, ref, prerequisites, input_hashes, checkout, workspace_objects=(), *, direct_header=False):
+    def _pack_bundle(self, root, ref, prerequisites, input_hashes, checkout, workspace_objects=(), *, direct_header=False, shared_object_directories=None):
         locators = sorted({(row['commit'], row['path']) for row in input_hashes})
         key = (str(Path(root).resolve()),ref, tuple(prerequisites), tuple(locators), tuple(workspace_objects))
         if direct_header:key=(*key,'direct_header')
+        if shared_object_directories:key=(*key,'local_shared_objects_v1',shared_object_directories)
         cache=self.executor.artifact_cache
         with self.lock:
             sha=self.bundle_hashes.get(key)
@@ -1968,7 +2034,10 @@ class DistributedPreparationBridge:
                 if sha is None:
                     with tempfile.TemporaryDirectory(prefix='rpe-preparation-git-') as temporary:
                         path = Path(temporary) / 'input.bundle'
-                        build_preparation_git_bundle(root, ref, prerequisites, locators, path, workspace_objects,direct_header=direct_header)
+                        options = dict(direct_header=direct_header)
+                        if shared_object_directories:
+                            options['shared_object_directories'] = shared_object_directories
+                        build_preparation_git_bundle(root, ref, prerequisites, locators, path, workspace_objects, **options)
                         from .rpe_preparation_artifacts import file_digest
                         sha = file_digest(path)
                         cache.put_file(path,sha)
@@ -2031,39 +2100,50 @@ class DistributedPreparationBridge:
                 subprocess.run(['git','update-ref',ref,tip],cwd=root,check=True)
         return dict(self._pack_bundle(root,ref,[base],(),False,sorted(objects)), workspace_objects=True)
 
+    def _fixed_bundle_source(self, spec, manifest, *, allow_profile):
+        baseline = (self.settings.get('bundle_validation_sources') or {}).get(manifest['commit'])
+        if not baseline and allow_profile:
+            from .rpe_preparation_worker import select_preparation_profile
+
+            configured = getattr(self.executor, 'distributed', {}).get('preparation_profiles', {}).get('local')
+            if configured:
+                local = configured if isinstance(configured, dict) else read(Path(configured))
+                profile = select_preparation_profile(local, dict(preparation=spec))
+                baseline = profile.get('preparation_sources', {}).get(manifest['commit'])
+                if isinstance(baseline, dict):
+                    baseline = baseline.get('root')
+        if baseline:
+            if git(baseline, 'rev-parse', 'HEAD').strip() != manifest['commit']:
+                raise ValueError('Fixed bundle validation view SOURCE differs: '+manifest['commit'])
+            return Path(baseline).resolve()
+        return None
+
     def _validate_bundle_inputs(self, spec):
         sources = self.settings.get('bundle_validation_sources')
         if not sources or not (spec['input_git_bundles'] or spec['workspaces']):
             return
-        from .rpe_preparation_worker import _clone, _guard_owned_source, _include_declared_outputs
+        from .rpe_preparation_worker import (
+            _clone, _guard_owned_source, _include_declared_outputs, pf_signal_checkout_paths,
+        )
 
         cache = self.executor.artifact_cache
+        signal_paths = pf_signal_checkout_paths(spec)
         with tempfile.TemporaryDirectory(prefix='rpe-owned-preparation-check-') as temporary:
             directory = Path(temporary)
             owned = {}
             views = dict(source=spec, **spec['workspaces'])
             for alias, view in views.items():
                 manifest = view['source']
-                baseline = sources.get(manifest['commit'])
-                if not baseline and alias == 'source':
-                    from .rpe_preparation_worker import select_preparation_profile
-                    configured = getattr(self.executor, 'distributed', {}).get('preparation_profiles', {}).get('local')
-                    if configured:
-                        local = configured if isinstance(configured, dict) else read(Path(configured))
-                        profile = select_preparation_profile(local, dict(preparation=spec))
-                        baseline = profile.get('preparation_sources', {}).get(manifest['commit'])
-                        if isinstance(baseline, dict):
-                            baseline = baseline.get('root')
+                baseline = self._fixed_bundle_source(spec, manifest, allow_profile=alias == 'source')
                 if not baseline:
                     raise ValueError('Fixed bundle validation view missing: '+manifest['commit'])
-                baseline = Path(baseline)
-                if subprocess.check_output(['git','rev-parse','HEAD'],cwd=baseline,text=True).strip() != manifest['commit']:
-                    raise ValueError('Fixed bundle validation view SOURCE differs: '+manifest['commit'])
                 target = directory/('workspace' if alias == 'source' else 'workspaces/'+alias)
                 owned[alias] = (_clone(baseline,target,view.get('input_git_bundles',[]),cache,
                     view.get('checkout_input_head',True),manifest['files']),manifest)
-            _include_declared_outputs(owned,directory,spec['outputs']+spec.get('optional_outputs',[]))
-            _include_declared_outputs(owned,directory,spec['inputs'])
+            _include_declared_outputs(owned,directory,spec['outputs']+spec.get('optional_outputs',[]),
+                                      pf_signal_paths=signal_paths)
+            if not signal_paths:
+                _include_declared_outputs(owned,directory,spec['inputs'])
             cache.materialize(spec['inputs'],directory)
             for workspace, manifest in owned.values():
                 _guard_owned_source(workspace,manifest)
@@ -2457,13 +2537,15 @@ class DistributedPreparationBridge:
             # references when adding the provider's declared output paths.
             extra_directories = ('references',) if pf_compile else ()
             bundle = self._workspace_bundle(root, prep, Path('workspace'), declared,
-                extra_directories=extra_directories, local_provider=stage if pf_compile else None)
+                extra_directories=extra_directories, local_provider=stage)
             if bundle is not None:
                 prep['input_git_bundles'].append(bundle)
             for alias, view in workspaces.items():
-                view['input_git_bundles'].append(self._workspace_bundle(
+                bundle = self._workspace_bundle(
                     workspace_roots[alias], view, Path('workspaces')/alias, declared,
-                    extra_directories=extra_directories))
+                    extra_directories=extra_directories, local_provider=stage)
+                if bundle is not None:
+                    view['input_git_bundles'].append(bundle)
         if stage in ('DF_CALIBRATION', 'DF_HOLDOUT') and '--input' in command:
             if any(name.startswith('private/df-price-transport/') for name in inputs):
                 # A new request pins the portable codec as an ordinary input.
@@ -2618,31 +2700,30 @@ class DistributedPreparationBridge:
             namespace = 'refs/rpe-preparation/' + digest(str(self.executor.run_dir))[:16]
             result_ref = namespace + '/' + key
             source_ref = bundle.get('ref', 'HEAD')
-            if path is not None:
-                heads = subprocess.check_output(['git','bundle','list-heads',str(path),source_ref],text=True).splitlines()
-                if len(heads) != 1 or heads[0].split()[0] != bundle['head']:
-                    raise ValueError('Returned Git bundle HEAD differs')
-
-            def import_tip(repository):
-                command = (['rev-parse','--verify',bundle['input_head']+'^{commit}'] if path is None
-                           else ['fetch','--no-tags','--no-write-fetch-head',str(path),source_ref+':'+result_ref])
-                return subprocess.run(['git',*command],cwd=repository,capture_output=True,text=True)
-
             with self.lock:
                 for repository in dict.fromkeys([destination,self.root]):
-                    fetched = import_tip(repository)
-                    if fetched.returncode and inputs:
+                    if path is not None and [oid for oid, ref in bundle_heads(path, repository)
+                                             if ref == source_ref] != [bundle['head']]:
+                        raise ValueError('Returned Git bundle HEAD differs')
+                    try:
+                        if path is not None:
+                            unbundle_objects(repository, path)
+                        git(repository, 'cat-file', '-e', bundle['head']+'^{commit}')
+                    except subprocess.CalledProcessError:
+                        if not inputs:
+                            raise
+                        fixed = self._fixed_bundle_source(request['preparation'], view['source'],
+                                                          allow_profile=alias == 'workspace')
                         for file, ref in inputs:
-                            subprocess.run(['git','fetch','--no-tags','--no-write-fetch-head',str(file),
-                                            ref+':'+namespace+'/input/'+file.name],
-                                           cwd=repository,check=True,capture_output=True)
-                        fetched = import_tip(repository)
-                    fetched.check_returncode()
-                    if path is None:
-                        tip = fetched.stdout.strip()
-                        if tip != bundle['head']:
-                            raise ValueError('Returned Git bundle HEAD differs')
-                        subprocess.run(['git','update-ref',result_ref,tip],cwd=repository,check=True)
+                            tips = [oid for oid, head in bundle_heads(file, repository) if head == ref]
+                            if len(tips) != 1:
+                                raise ValueError('Assigned Git input bundle HEAD differs')
+                            unbundle_objects(repository, file, source=fixed)
+                            _set_bundle_ref(repository, namespace+'/input/'+file.name, tips[0])
+                        if path is not None:
+                            unbundle_objects(repository, path, source=fixed)
+                        git(repository, 'cat-file', '-e', bundle['head']+'^{commit}')
+                    _set_bundle_ref(repository, result_ref, bundle['head'])
         private = next((old for old,value in request['preparation'].get('path_bindings',{}).items()if value=='@WORK@/private'),None)
         if private:workspaces['private']=Path(private)
         paired_events = (paired_df_event_outputs(request['preparation'], artifacts)
@@ -2831,10 +2912,28 @@ class DistributedPreparationBridge:
             else:
                 self._import_result(result, request, inherited_workspace=inherited_workspace)
         except FileNotFoundError as error:
-            put(directory/(stage+'.IMPORT_WAIT.json'), dict(job_id=job_id, missing_path=error.filename))
+            try:
+                put(directory/(stage+'.IMPORT_WAIT.json'), dict(job_id=job_id, missing_path=error.filename))
+            except OSError:
+                pass
             raise PreparationWait('PREPARATION_RESULT_ARTIFACTS_MISSING:'+stage+':'+job_id+':'+str(error)) from error
         except ValueError as error:
             raise Held('PREPARATION_RESULT_MISMATCH:'+stage+':'+job_id+':'+str(error)) from error
+        except (OSError, subprocess.SubprocessError) as error:
+            # The worker already completed the original scientific attempt.
+            # An interrupted Git import or filesystem operation is an
+            # adoption wait, not authorization to rerun science. Keep the
+            # original owner, allow the accepted-result receiver to retry.
+            detail = getattr(error, 'stderr', None) or str(error)
+            if isinstance(detail, bytes):
+                detail = detail.decode(errors='replace')
+            detail = detail[-800:]
+            try:
+                put(directory/(stage+'.IMPORT_WAIT.json'),
+                    dict(job_id=job_id, error_type=type(error).__name__, detail=detail))
+            except OSError:
+                pass  # The same storage fault may also prevent a diagnostic write.
+            raise PreparationWait('PREPARATION_RESULT_IMPORT_PENDING:'+stage+':'+job_id+':'+detail) from error
         receipt = dict(returncode=0, signal=None, source=request['preparation']['source']['commit'], job_id=job_id,
                        transport='distributed', automatic_retry=False, preparation_calls=result.get('preparation_calls', 0))
         heads = [bundle['head'] for bundle in result.get('git_bundles', [])

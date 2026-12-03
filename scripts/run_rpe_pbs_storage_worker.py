@@ -36,14 +36,19 @@ def storage_retry_delay(report):
     return max(60, min(900, seconds))
 
 
-def next_storage_scan_age(record, *, max_age, sample_seconds):
+def next_storage_scan_age(record, *, max_age, sample_seconds, low_water_seconds=0):
     """Keep low-water samples until safely before their existing expiry.
 
-    Near the reclaim threshold, failed or unfenced observations keep the
-    original cadence. This never extends an admission lease or excludes bytes.
+    Near the reclaim threshold positive samples keep the original cadence.
+    A measured hard hold can wait briefly for reclamation instead of an
+    immediate repeat sweep; this never grants admission on a hard hold.
     """
     report = (record or {}).get('report', {})
     used, limit = report.get('used_bytes'), report.get('limit_bytes')
+    if (low_water_seconds and type(limit) is int and type(used) is int
+            and report.get('accepting_new_jobs') is False
+            and report.get('reason') in ('STORAGE_LIMIT_REACHED','FILESYSTEM_SPACE_LOW')):
+        return max(60,sample_seconds)
     if type(limit) is not int or limit <= 0:
         return sample_seconds
     start = report.get('reclaim_start_bytes',limit*80//100)
@@ -51,16 +56,32 @@ def next_storage_scan_age(record, *, max_age, sample_seconds):
             and type(used) is int and type(start) is int
             and 0 <= used < min(start,limit*80//100)
             and not report.get('reclaim_pending')):
+        target = report.get('reclaim_target_bytes',limit*70//100)
+        if low_water_seconds and type(target) is int and used <= target:
+            measured = report.get('measurement_seconds', 0)
+            measured = measured if type(measured) in (int,float) and 0 <= measured < float('inf') else 0
+            # Normally one full scan per five minutes; start earlier when
+            # the previous sweep was slow enough to consume the lease.
+            return max(sample_seconds, min(low_water_seconds//2,
+                        low_water_seconds-max(60,2*measured+30)))
         return max(sample_seconds,max_age-2*sample_seconds)
     return sample_seconds
 
 
+def low_water_reclaim_progress(result):
+    return any(type(result.get(key)) is int and result[key] > 0 for key in
+               ('copied_files','shared_bytes','evicted_prefix_checkpoints',
+                'reclaimed_provider_bytes','reclaimed_ended_history_bytes','reclaimed_ended_metadata_bytes',
+                'reclaimed_ended_worker_source_bytes'))
+
+
 class GatewayStorage:
-    def __init__(self, sample, *, max_age, local_clock=False, policy_fingerprint=None):
+    def __init__(self, sample, *, max_age, local_clock=False, policy_fingerprint=None, local_report=None):
         self.policy_fingerprint = policy_fingerprint or (lambda policy: {key: policy[key] for key in ('limit_bytes', 'roots')})
         self.sample = sample
         self.max_age = max_age
         self.local_clock = local_clock
+        self.local_report = local_report
         self.in_progress = sample.with_name("STORAGE_SAMPLE_IN_PROGRESS.json")
         self.generation = None
         self.observed = None
@@ -68,6 +89,12 @@ class GatewayStorage:
     def report(self, policy, **_):
         if policy is None:
             return None
+        if self.local_clock:
+            reader = self.local_report
+            if reader is None:
+                from trottertracks.rpe_worker_storage import allocation_storage_report as reader
+            return reader(policy,self.sample,max_age=self.max_age,
+                          fingerprint=self.policy_fingerprint,stale_hold=True)
         limit = None if policy.get('filesystem_only') is True else policy['limit_bytes']
         unavailable = dict(limit_bytes=limit, used_bytes=None,
                            accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE')
@@ -79,43 +106,6 @@ class GatewayStorage:
             if type(generation) not in (int, float):
                 return unavailable
             now = time.monotonic()
-            if self.local_clock:
-                report = data['report']
-                age = self.max_age
-                used = report.get('used_bytes')
-                measured = report.get('measurement_seconds')
-                elapsed = time.time() - generation
-                if 0 <= elapsed <= age:
-                    return report
-                # Retain a positive measurement only while a bounded new scan
-                # of the identical policy is actually in progress. A stalled
-                # sampler, low disk space or a quota near its limit fails closed.
-                if (type(used) is int and 0 <= used <= policy['limit_bytes'] * 95 // 100
-                        and report.get('accepting_new_jobs') is True
-                        and type(measured) in (int, float) and 0 <= measured <= MAX_COMPUTE_DU_TIMEOUT
-                        and 0 <= elapsed <= age + MAX_COMPUTE_DU_TIMEOUT):
-                    active = json.loads(self.in_progress.read_bytes())
-                    started = active['started_epoch']
-                    timeout = active.get('timeout_seconds', COMPUTE_DU_TIMEOUT)
-                    if (type(timeout) is int and 0 < timeout <= MAX_COMPUTE_DU_TIMEOUT
-                            and active['policy'] == data['policy']
-                            and generation <= started <= generation + age
-                            and 0 <= time.time()-started <= timeout):
-                        minimum = report.get('filesystem_min_free_bytes', policy['limit_bytes']//10)
-                        roots = policy['roots']
-                        if isinstance(roots, dict):
-                            roots = roots.values()
-                        existing = [root for root in roots if Path(root).exists()]
-                        if existing and all(shutil.disk_usage(root).free >= minimum for root in existing):
-                            return dict(report, measurement_in_progress=True, measurement_age_seconds=elapsed)
-                # During a slow new sweep an actual observed capacity hold
-                # remains actionable. Never promote a stale positive offer.
-                if (self.max_age < elapsed <= 2 * COMPUTE_DU_TIMEOUT + self.max_age
-                        and report.get('accepting_new_jobs') is False
-                        and report.get('reason') in ('STORAGE_LIMIT_REACHED', 'FILESYSTEM_SPACE_LOW')
-                        and type(used) is int):
-                    return dict(report, measurement_stale=True)
-                return unavailable
             if self.generation is not None and generation != self.generation:
                 self.observed = now
             self.generation = generation
@@ -427,7 +417,8 @@ def main():
         from trottertracks import _pbs_storage_report as sampler
         sample_report = sampler.report
     observer = GatewayStorage(sample, max_age=30 if compute_sampling else 2*storage.SAMPLE_SECONDS, local_clock=compute_sampling,
-                              policy_fingerprint=(sampler or storage).policy_identity if compute_sampling else None)
+                              policy_fingerprint=(sampler or storage).policy_identity if compute_sampling else None,
+                              local_report=getattr(sampler or storage,'allocation_storage_report',None))
     storage.report = observer.report
     os.environ.update(RPE_PBS_OPERATIONAL_LAUNCHER=str(launcher),
                       RPE_PBS_TRANSPORT_ROOT=str(script.parents[1]))
@@ -443,8 +434,21 @@ def main():
         return
     stop_sampling = threading.Event()
     if compute_sampling and profile.get('storage_limit') and not worker_only:
-        policy = dict(profile['storage_limit'], sample_path=str(sample))
-        policy['exclusion_file'] = str((sampler or storage).storage_exclusion_file(profile['storage_limit']))
+        implementation = sampler or storage
+        cleanup_on_completion = False
+        if reference := profile['pbs'].get('offline_plan'):
+            from trottertracks.rpe_pbs_offline import independent_plan
+
+            raw = Path(reference['path']).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != reference['sha256']:
+                raise ValueError('PBS continuation plan digest differs')
+            cleanup_on_completion = (independent_plan(json.loads(raw))
+                                     and hasattr(implementation, 'reconcile_transferred_workspaces'))
+        policy = dict(profile['storage_limit'], sample_path=str(sample),
+                      cleanup_on_completion=cleanup_on_completion)
+        if cleanup_on_completion:
+            policy.setdefault('reclaim_ended_provider_sources',True)
+        policy['exclusion_file'] = str(implementation.storage_exclusion_file(profile['storage_limit']))
 
         # A shared-filesystem policy can have several physical reservations.
         # Reuse the existing report lock/cache for exactly that byte policy;
@@ -456,7 +460,11 @@ def main():
         legacy_sample = configured_sample.with_name('STORAGE_COMPUTE_'+policy_key(initial_identity)+'.json')
         # One lock/receipt per stable set of accounting roots. The full policy
         # (including exclusions) must match before a receipt can be reused.
-        base_identity = {k:v for k,v in initial_identity.items() if k not in ('excluded_paths', 'sealed_roots')}
+        watermarks = ('reclaim_start_bytes', 'reclaim_target_bytes')
+        if any(key in policy and key not in initial_identity for key in watermarks):
+            raise ValueError('Storage sampler does not support explicit cleanup thresholds')
+        policy_details = ('excluded_paths', 'sealed_roots', *watermarks)
+        base_identity = {k:v for k,v in initial_identity.items() if k not in policy_details}
         shared_sample = configured_sample.with_name('STORAGE_COMPUTE_CLOCKED_'+policy_key(base_identity)+'.json')
         shared_policy = dict(policy, sample_path=str(shared_sample))
         shared_active = shared_sample.with_suffix('.active.json')
@@ -465,6 +473,7 @@ def main():
         # sampler mixed multiple full-directory rechecks into that measurement,
         # leaving no current capacity offer for minutes.
         maintenance_due = threading.Event()
+        rescan_due = threading.Event()
         maintenance_policy = dict(policy, sample_path=str(directory/'STORAGE_USAGE_MAINTENANCE.json'))
 
         def bind_storage_stop():
@@ -480,19 +489,37 @@ def main():
             except OSError:
                 pass
             while not stop_sampling.is_set():
-                if not maintenance_due.wait(5):
+                if not maintenance_due.wait(5) and not cleanup_on_completion:
                     continue
                 maintenance_due.clear()
                 if stop_sampling.is_set():
                     break
                 try:
-                    data = json.loads(sample.read_bytes())
-                    if data['policy'] == observer.policy_fingerprint(policy):
-                        implementation = sampler if sampler is not None else storage
-                        result = implementation.reclaim_from_measurement(maintenance_policy, data['report'],
-                            spools=[profile['work_dir']], cache_directories=storage.prefix_caches(profile),
+                    result = None
+                    try:
+                        data = json.loads(sample.read_bytes())
+                    except FileNotFoundError:
+                        data = {}
+                    measured = (data.get('report', {})
+                                if data.get('policy') == observer.policy_fingerprint(policy) else {})
+                    spools = [profile['work_dir']]
+                    if cleanup_on_completion:
+                        parts = sorted(p.parent for p in (directory.parents[1]/'independent-search/parts').glob('*/worker'))
+                        spools.extend(part/'worker' for part in parts)
+                    if cleanup_on_completion or measured:
+                        result = implementation.reclaim_from_measurement(maintenance_policy, measured,
+                            spools=spools, cache_directories=storage.prefix_caches(profile),
                             pbs_runs=str(directory.parents[2]), du_timeout=COMPUTE_DU_TIMEOUT)
+                    if cleanup_on_completion and result.get('status') == 'CHECKED':
+                        from trottertracks import pf_distributed_preparation
+
+                        reconcile = getattr(pf_distributed_preparation, 'reconcile_published_pf_workspaces', None)
+                        if reconcile:
+                            reconcile(parts, maintenance_policy, stop_sampling.is_set)
+                    if result is not None:
                         storage.atomic_json(Path(maintenance_policy['sample_path']), dict(epoch=time.time(), **result))
+                        if cleanup_on_completion and low_water_reclaim_progress(result):
+                            rescan_due.set()
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                     try:
                         storage.atomic_json(Path(maintenance_policy['sample_path']),
@@ -529,12 +556,29 @@ def main():
             published = None
             active_generation = None
             local_retry_at = 0
+            last_good = None
+            low_water_seconds = getattr(implementation, 'INDEPENDENT_LOW_WATER_SECONDS', 0) if cleanup_on_completion else 0
+
+            def local_receipt(record):
+                nonlocal last_good
+                record = dict(record)
+                if low_water_seconds:
+                    record['independent_low_water_seconds'] = low_water_seconds
+                    report = record['report']
+                    if report.get('accepting_new_jobs') is True and report.get('reason') is None:
+                        last_good = dict(policy=record['policy'],sampled_epoch=record['sampled_epoch'],report=report)
+                    elif report.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
+                        if last_good and last_good['policy'] == record['policy']:
+                            record['last_good'] = last_good
+                    else:
+                        last_good = None  # A measured quota/physical-space hold supersedes the old estimate.
+                return record
 
             def publish():
                 nonlocal published, timeout, local_retry_at
                 record = observation.observe(shared_sample)
                 if record is not None and observation.generation != published:
-                    storage.atomic_json(sample, record)
+                    storage.atomic_json(sample, local_receipt(record))
                     published = observation.generation
                     measured = record['report']
                     # Learn another node's actual sweep duration as well.
@@ -552,9 +596,9 @@ def main():
 
             def unavailable():
                 limit = None if policy.get('filesystem_only') is True else policy['limit_bytes']
-                storage.atomic_json(sample, dict(policy=observer.policy_fingerprint(policy),
+                storage.atomic_json(sample, local_receipt(dict(policy=observer.policy_fingerprint(policy),
                     sampled_epoch=time.time(), report=dict(limit_bytes=limit,
-                    used_bytes=None, accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE')))
+                    used_bytes=None, accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE'))))
 
             while not stop_sampling.is_set():
                 try:
@@ -563,6 +607,7 @@ def main():
                         observation = SharedStorageObservation(identity, stamp)
                         published, active_generation = None, None
                         local_retry_at = 0
+                        last_good = None
                         marker.unlink(missing_ok=True)
                     shared_sample.parent.mkdir(parents=True, exist_ok=True)
                     publish()
@@ -592,11 +637,20 @@ def main():
                             record = publish()
                             marker.unlink(missing_ok=True)
                             active_generation = None
-                            due = next_storage_scan_age(record,max_age=observer.max_age,sample_seconds=storage.SAMPLE_SECONDS)
+                            due = next_storage_scan_age(record,max_age=observer.max_age,
+                                sample_seconds=storage.SAMPLE_SECONDS,low_water_seconds=low_water_seconds)
+                            if rescan_due.is_set():
+                                due = min(due,storage.SAMPLE_SECONDS)
+                            if record and due > observer.max_age and record['report'].get('accepting_new_jobs') is True:
+                                age = time.time()-record['sampled_epoch']
+                                if age > observer.max_age and implementation.reusable_low_water_sample(
+                                        policy,record['report'],age,max_age=low_water_seconds) is None:
+                                    due = storage.SAMPLE_SECONDS
                             retry_at = max(local_retry_at, observation.retry_at)
                             if (time.monotonic() >= retry_at
                                     and (record is None or not 0 <= time.time()-record['sampled_epoch'] < due
                                          or storage_retry_delay(record['report']))):
+                                rescan_due.clear()
                                 active = dict(policy=observer.policy_fingerprint(policy),
                                               base_generation=observation.generation,
                                               scan_clock=stamp(), timeout_seconds=timeout)
@@ -609,6 +663,8 @@ def main():
                                     started = time.monotonic()
                                     result = sample_report(shared_policy, refresh=True, proactive=True,
                                                            measurement_only=True, du_timeout=timeout)
+                                    if stop_sampling.is_set():
+                                        break
                                     if result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
                                         local_retry_at = time.monotonic()+storage_retry_delay(result)
                                         if time.monotonic()-started >= timeout or result.get('measurement_error') == 'TimeoutExpired':

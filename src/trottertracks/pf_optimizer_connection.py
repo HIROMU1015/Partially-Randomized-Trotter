@@ -8,6 +8,7 @@ unobserved prices.  A normal optimizer round may explicitly request its finite
 from copy import deepcopy
 from fractions import Fraction
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -491,5 +492,11 @@ def complete_selected(root, spec, run_dir, *, stage_executor=None, audit_receipt
             distributed_complete(root,spec,run,request,entry,out,stage_executor,**options)
         else:subprocess.run(cmd, cwd=root, check=True)
     response = json.loads(out.read_text())
+    if (stage_executor is not None and mode == 'complete' and not inherited
+            and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'):
+        from .pf_distributed_preparation import cleanup_published_pf_workspace
+
+        local = spec.get('executor', {}).get('distributed', {}).get('local_worker') or {}
+        cleanup_published_pf_workspace(run.resolve(), response, storage_policy=local.get('storage_limit'))
     return dict(registry_file=response.get('registry_file', request['registry_file']), response=response,
                 request=str(req), output=str(out),mode=mode)

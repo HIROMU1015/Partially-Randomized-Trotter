@@ -36,6 +36,20 @@ def rewrite_bound_argument(argument, bindings):
         return argument
     pattern = re.compile('|'.join(re.escape(old) for old in sorted(bindings,key=len,reverse=True)))
     return pattern.sub(lambda match: bindings[match.group(0)], argument)
+
+
+def pf_snapshot_runtime_bindings(bindings, directory, materialized):
+    """Keep materialized snapshots local when the fixed loader resolves them again."""
+    runtime = dict(bindings)
+    bound_paths = set(bindings.values())
+    for relative in materialized:
+        if relative.startswith('private/df-snapshot/'):
+            path = str(directory / relative)
+            if path in bound_paths:
+                runtime.setdefault(path, path)
+    return runtime
+
+
 PAULI_BINDING_ORIGIN = 'git@github.com:HIROMU1015/Partially-Randomized-Trotter.git'
 
 
@@ -69,7 +83,8 @@ def bind_df_signal_workers(command, workers):
 
 def preparation_profile_core(profile):
     excluded={'work_dir','slots','slot_policy','route_profiles','preparation_profiles','artifact_cache_directory',
-              'preparation_metadata_cache_directory','pbs','deployment','task_deployments'}
+              'preparation_metadata_cache_directory','prior_artifact_cache_directories','prefix_cache_budget_bytes',
+              'pbs','deployment','task_deployments'}
     return {key:deepcopy(value) for key,value in profile.items() if key not in excluded}
 
 
@@ -84,8 +99,11 @@ def select_preparation_profile(base, assignment):
     elif spec.get('artificial') is True:selected=deepcopy(base)
     else:raise ValueError('No verified preparation profile for stage/provider')
     if selected.get('host_id')!=base.get('host_id'):raise ValueError('Preparation profile belongs to another host')
+    if ('required_adapter_commit' in spec
+            and (selected.get('preparation_adapter_manifest') or {}).get('commit') != spec['required_adapter_commit']):
+        raise ValueError('Preparation requires the selected replacement adapter')
     for name in ('work_dir','slots','slot_policy','artifact_cache_directory',
-                 'preparation_metadata_cache_directory','pbs'):
+                 'preparation_metadata_cache_directory','prior_artifact_cache_directories','pbs'):
         if name in base:selected[name]=deepcopy(base[name])
     selected.pop('route_profiles',None);selected.pop('preparation_profiles',None)
     selected['preparation_stage']=spec.get('stage');selected['preparation_provider']=spec.get('provider')
@@ -575,7 +593,7 @@ def _verify_fixed_git_inputs(root, locators):
 
 
 def hchain_startup_failure(directory, request, summary):
-    """Recognize an exited numerical startup, not a recoverable dry-check."""
+    """Distinguish an import exit from an exited numerical startup."""
     spec = request['preparation']
     if spec.get('provider') != 'HCHAIN_SCOPED':
         return None
@@ -587,11 +605,15 @@ def hchain_startup_failure(directory, request, summary):
             if (row.get('schema') == 'HCHAIN_STARTUP_FAILURE_V1'
                     and row.get('plan_sha256') == spec.get('inputs', {}).get('PLAN.json')
                     and row.get('stage') == spec.get('stage')
-                    and row.get('numerical_startup') is True and row.get('leaf_started') is False
-                    and row.get('automatic_retry') is False
-                    and row.get('budget_disposition') == 'CONSUMED_STARTUP'
-                    and isinstance(row.get('field'), str) and row['field']):
-                field = row['field']
+                    and row.get('leaf_started') is False and row.get('automatic_retry') is False):
+                if (row.get('field') == 'provider_import' and row.get('numerical_startup') is False
+                        and row.get('budget_disposition') == 'NOT_STARTED'):
+                    return dict(phase='HCHAIN_PROVIDER_IMPORT', field='provider_import', scientific_body_started=False,
+                                numerical_startup=False, leaf_started=False, automatic_retry=False,
+                                budget_disposition='NOT_STARTED')
+                if (row.get('numerical_startup') is True and row.get('budget_disposition') == 'CONSUMED_STARTUP'
+                        and isinstance(row.get('field'), str) and row['field']):
+                    field = row['field']
         except (OSError, ValueError, AttributeError):
             pass
     elif 'StartupMismatch: HCHAIN_STARTUP_MISMATCH: ' in summary:
@@ -797,9 +819,46 @@ def _clone(source, destination, bundles, cache, checkout_input_head=True, source
     return destination
 
 
-def _include_declared_outputs(owned, directory, outputs):
-    """Permit the provider's ordinary git add only inside declared output cones."""
+def pf_signal_checkout_paths(spec):
+    """Select the output subtree of the fixed PF provider that publishes with git add --sparse."""
+    if ((spec.get('stage'), spec.get('provider')) != ('signal', 'PF_SIGNALS')
+            or not spec.get('source_workspace') or spec.get('workspaces')
+            or spec.get('optional_outputs') or len(spec['outputs']) != 1):
+        return ()
+    from .pf_candidate_space import PORT_SOURCE
+
+    script = next((Path(arg).name for arg in spec['command'] if arg.endswith('.py')), None)
+    output, = spec['outputs']
+    if (spec['source']['commit'] != PORT_SOURCE or script != 'run_pf_preparation_stage.py'
+            or not re.fullmatch(r'workspace/docs/research/distributed_selected_pf/[0-9a-f]{64}', output)):
+        return ()
+    inputs = spec.get('inputs', {})
+    if output + '/PF_SIGNALS.INPUT.json' not in inputs:
+        return ()
+    for name in (*inputs, *(spec.get('materialize_inputs') or {}).values()):
+        if name.startswith('workspace/') and not name.startswith(output + '/'):
+            return ()
+    relative = Path(output).relative_to('workspace')
+    # Preserve Git's per-directory publication and checkout rules as well.
+    return (relative.as_posix(), *(str(parent / name) for parent in relative.parents if parent != Path('.')
+                                  for name in ('.gitattributes', '.gitignore')))
+
+
+def _include_declared_outputs(owned, directory, outputs, *, pf_signal_paths=()):
+    """Prepare the provider's declared paths for writing and publishing results."""
     for alias,(workspace,source)in owned.items():
+        if alias == 'source' and pf_signal_paths:
+            # Keep tracked inputs and any existing evidence within this candidate.
+            # Other docs remain accessible from Git without widening the checkout.
+            tracked = subprocess.check_output(
+                ['git', '--literal-pathspecs', 'ls-files', '-z', '--', *pf_signal_paths],
+                cwd=workspace, stderr=subprocess.PIPE)
+            if tracked:
+                subprocess.run(['git', '--literal-pathspecs', 'restore', '--source=HEAD', '--worktree',
+                                '--ignore-skip-worktree-bits', '--pathspec-from-file=-',
+                                '--pathspec-file-nul'], cwd=workspace, input=tracked,
+                               check=True, capture_output=True)
+            continue
         directories=output_directories(outputs,workspace.relative_to(directory),workspace)
         if directories:
             subprocess.run(['git','sparse-checkout','add','--stdin'],input='\n'.join(sorted(directories))+'\n',
@@ -830,6 +889,7 @@ def _check_owned_workspaces(spec, profile, views):
     source = Path(views[spec['source']['commit']])
     metadata = _metadata_repository_path(profile, source) if metadata_bundles(spec) else None
     entries = []
+    signal_paths = pf_signal_checkout_paths(spec)
     if spec.get('source_workspace'):
         entries.append((Path('workspace'), source, spec, True))
     for alias, workspace in spec.get('workspaces', {}).items():
@@ -865,7 +925,9 @@ def _check_owned_workspaces(spec, profile, views):
 
             initial_cones = checkout_directories(workspace['source']['files'])
             cones = set(initial_cones)
-            for name in list(spec['outputs']) + list(spec.get('optional_outputs', [])):
+            exact = signal_paths if prefix == Path('workspace') else ()
+            outputs = [] if exact else list(spec['outputs']) + list(spec.get('optional_outputs', []))
+            for name in outputs:
                 try:
                     relative = Path(*artifact_path(name).parts).relative_to(prefix)
                 except ValueError:
@@ -891,8 +953,9 @@ def _check_owned_workspaces(spec, profile, views):
                 rows = tree(commit, '--', parent)
                 if rows and rows[0][1] == 'tree':
                     oids.update(oid for _, kind, oid, _ in tree(commit+':'+parent) if kind == 'blob')
-            if cones:
-                oids.update(oid for _, kind, oid, _ in tree('-r', commit, '--', *sorted(cones)) if kind == 'blob')
+            paths = sorted(cones.union(exact))
+            if paths:
+                oids.update(oid for _, kind, oid, _ in tree('-r', commit, '--', *paths) if kind == 'blob')
             if oids:
                 checked = subprocess.check_output(['git', 'cat-file', '--batch-check'],
                     cwd=repo, env=env, input=''.join(oid+'\n' for oid in sorted(oids)),
@@ -1019,12 +1082,15 @@ def execute(assignment, base_profile, directory):
         command = bind_df_signal_workers(command, profile['task_cpu_count'])
     if command[0]!=profile['interpreter'] and command[0]not in {t['path']for t in fingerprint['tools'].values()}:raise ValueError('Command does not use verified Python/compiler')
     outcome['resolved_path_bindings'] = bindings
+    signal_paths = pf_signal_checkout_paths(spec)
     try:
-        _include_declared_outputs(owned,directory,list(spec['outputs'])+list(spec.get('optional_outputs',[])))
+        _include_declared_outputs(owned,directory,list(spec['outputs'])+list(spec.get('optional_outputs',[])),
+                                  pf_signal_paths=signal_paths)
     except subprocess.CalledProcessError as error:
         # Git has already exited and the provider has not started. Return the
         # failure with the original attempt so recovery need not infer it.
-        return failed_git_workspace(directory, outcome, 'git sparse-checkout add', error)
+        step = 'git owned workspace' if signal_paths else 'git sparse-checkout add'
+        return failed_git_workspace(directory, outcome, step, error)
     # Inputs may contain prior owned workspace outputs. Materialize after clone.
     target_inputs=spec.get('materialize_inputs')
     if target_inputs is None:
@@ -1047,7 +1113,10 @@ def execute(assignment, base_profile, directory):
     input_heads={}
     if spec.get('return_git_delta') is True:
         input_heads={alias:_head(workspace) for alias,(workspace,_) in owned.items()}
-    env=dict(preparation_environment(profile,declared_core=spec.get('runtime_requirements',{}).get('declared_openblas_coretype')),PYTHONDONTWRITEBYTECODE='1',RPE_PREPARATION_PATH_MAP=json.dumps(bindings),
+    runtime_bindings = bindings
+    if spec.get('provider') == 'PF_SIGNALS':
+        runtime_bindings = pf_snapshot_runtime_bindings(bindings, directory, materialized)
+    env=dict(preparation_environment(profile,declared_core=spec.get('runtime_requirements',{}).get('declared_openblas_coretype')),PYTHONDONTWRITEBYTECODE='1',RPE_PREPARATION_PATH_MAP=json.dumps(runtime_bindings),
              RPE_PREPARATION_PYTHON=profile['interpreter'])
     if spec.get('publish_pauli_binding') is True:
         provider, manifest = owned['provider']
@@ -1070,6 +1139,12 @@ def execute(assignment, base_profile, directory):
         if type(cpus) is not int or cpus < 1:
             raise ValueError('H-chain preparation requires a positive CPU reservation')
         env['RPE_HCHAIN_PREPARATION_CPUS'] = str(cpus)
+    if spec.get('provider') in ('PF_COMPILE', 'PF_HOLDOUT_COMPILE'):
+        reservation = assignment.get('pbs_launch_resources') or {}
+        cpus = reservation.get('cpu', profile.get('task_cpu_count') or profile.get('dp_workers') or 1)
+        if type(cpus) is not int or cpus < 1:
+            raise ValueError('PF compilation requires a positive CPU reservation')
+        env['RPE_PF_COMPILE_CPUS'] = str(cpus)
     if spec.get('parallel_df_price_axes') is True:
         env.update(RPE_DF_PRICE_AXIS_WORKERS=str(profile['task_cpu_count']),
                    OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1',
@@ -1125,6 +1200,11 @@ def execute(assignment, base_profile, directory):
         receipt['provider_session_drained'] = calibration_session_drained(directory)
     put(directory/'PREPARATION_RECEIPT.json',receipt)
     outputs=list(spec['outputs']);bundles=[]
+    # The fixed PF wrapper can write to the attempt, while the worker daemon
+    # owns the delivery cache outside that mount namespace.
+    defer_capture = (spec.get('provider') or '').startswith('PF_') and bool(os.environ.get('RPE_PF_LEGACY_RUNTIME'))
+    if defer_capture:
+        outcome['deferred_artifact_capture'] = True
     for name in spec.get('optional_outputs',[]):
         artifact_path(name)
         if directory.joinpath(*Path(name).parts).exists():outputs.append(name)
@@ -1135,9 +1215,9 @@ def execute(assignment, base_profile, directory):
                 bundle['workspace']='workspace'if alias=='source'else'workspaces/'+alias
                 if 'path' in bundle:outputs.append(path.name)
                 bundles.append(bundle)
-        artifacts=cache.capture(directory,outputs)
+        artifacts=cache.capture(directory,outputs,manifest_only=defer_capture)
     else:
-        artifacts = cache.capture(directory, failed_preparation_outputs(directory, spec))
+        artifacts = cache.capture(directory, failed_preparation_outputs(directory, spec),manifest_only=defer_capture)
         # Every provider reports enough information to classify an exited
         # body, even when it produces no stdout or result artifacts. Do not
         # infer numerical failure from a generic process exit code.
@@ -1153,6 +1233,8 @@ def execute(assignment, base_profile, directory):
         if startup_failure:
             field = startup_failure['field']
             outcome['failure_diagnostic'].update(startup_failure)
+            if startup_failure['phase'] == 'HCHAIN_PROVIDER_IMPORT':
+                outcome['failure_diagnostic']['adapter_commit'] = (profile.get('preparation_adapter_manifest') or {}).get('commit')
             # Only a plan-wide binding mismatch blocks other batches. A single
             # schedule mismatch does not prove that other cells are invalid.
             hold = hchain_startup_hold(profile, request, fingerprint)
@@ -1222,11 +1304,34 @@ def collect(assignment, profile, directory):
     if outcome.get('request_id')!=assignment['job_id']or outcome.get('request_sha256')!=assignment['request_sha256']:raise ValueError('Preparation outcome identity differs')
     if outcome.get('status')not in ('PREPARATION_COMPLETE','PREPARATION_FAILED'):raise ValueError('No established preparation outcome')
     cache=worker_cache(profile)
-    if cache.missing(outcome.get('artifacts',{}).values()):raise ValueError('Completed preparation artifact missing')
+    if outcome.get('deferred_artifact_capture') is not True and cache.missing(outcome.get('artifacts',{}).values()):
+        raise ValueError('Completed preparation artifact missing')
     for path,sha in outcome.get('artifacts',{}).items():
         actual=directory.joinpath(*artifact_path(path).parts)
         if not actual.is_file()or hashlib.sha256(actual.read_bytes()).hexdigest()!=sha:raise ValueError('Completed preparation output differs: '+path)
     return outcome
+
+
+def cache_deferred_artifacts(assignment, directory, outcome, cache, missing):
+    if outcome.get('deferred_artifact_capture') is not True or not missing:
+        return
+    spec = assignment['request']['preparation']
+    if (not (spec.get('provider') or '').startswith('PF_')
+            or outcome['request_id'] != assignment['job_id']
+            or outcome['request_sha256'] != assignment['request_sha256']):
+        raise ValueError('Deferred preparation artifacts have a different owner')
+    remaining = set(missing)
+    directory = Path(directory).resolve()
+    for relative, sha in outcome['artifacts'].items():
+        if sha not in remaining:
+            continue
+        path = directory / artifact_path(relative)
+        if path.resolve() != path or not path.is_file():
+            raise ValueError('Deferred artifact is outside its owned workspace or missing: ' + relative)
+        cache.put_file(path, sha)
+        remaining.remove(sha)
+    if remaining:
+        raise ValueError('Deferred preparation manifest is incomplete')
 
 
 def validate_preparation_fingerprint(assignment, base_profile, fingerprint):

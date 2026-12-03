@@ -8,7 +8,8 @@ class MissingPreparationArtifacts(ValueError):
     """The completion can be checked again after the declared blobs arrive."""
 
 
-def validate_preparation_result(row, receipt, outcome, artifact_cache):
+def preparation_result_manifest(row, receipt, outcome):
+    """Validate the terminal record and the declared artifact names and hashes."""
     if outcome.get('request_id', outcome.get('task_id')) != row['job_id'] or outcome.get('request_sha256') != row['request_sha256']:
         raise ValueError('Preparation result identity differs from its request')
     preparation = row['request']['preparation']
@@ -26,12 +27,19 @@ def validate_preparation_result(row, receipt, outcome, artifact_cache):
         raise ValueError('Preparation result without a clean adapter exit')
     artifacts = outcome.get('artifacts', {})
     if not isinstance(artifacts, dict): raise ValueError('Preparation artifact manifest required')
-    if artifact_cache.missing(artifacts.values()):
-        raise MissingPreparationArtifacts('Preparation result artifacts were not durably transferred')
     # Resolve path safety before acceptance. Large payloads remain in CAS,
     # outside the small immutable completion bundle, including on replay.
-    from .rpe_preparation_artifacts import artifact_path
-    for name in artifacts: artifact_path(name)
+    from .rpe_preparation_artifacts import artifact_hash, artifact_path
+    for name, sha in artifacts.items():
+        artifact_path(name)
+        artifact_hash(sha)
+    return artifacts
+
+
+def validate_preparation_result(row, receipt, outcome, artifact_cache):
+    artifacts = preparation_result_manifest(row, receipt, outcome)
+    if artifact_cache.missing(artifacts.values()):
+        raise MissingPreparationArtifacts('Preparation result artifacts were not durably transferred')
 
 
 def preparation_transfer_retry_matches(files, accepted_timing, accepted_digest):

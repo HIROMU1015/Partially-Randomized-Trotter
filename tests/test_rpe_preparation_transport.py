@@ -267,6 +267,24 @@ Path(r'@WORK@/result.json').write_text(json.dumps({k:os.environ.get(k) for k in 
         with self.assertRaises(FileExistsError):P.execute(audit,self.profile('server1'),audit_dir)
         self.assertEqual((audit_dir/'result.json').read_text(),'14')
 
+    def test_pf_compilation_passes_the_reserved_cpus_to_the_child(self):
+        code = """import os
+from pathlib import Path
+Path(r'@WORK@/result.json').write_text(os.environ['RPE_PF_COMPILE_CPUS'])
+"""
+        profile = dict(self.profile('local'), task_cpu_count=4)
+        for provider, reservation, expected in (('PF_COMPILE', {'cpu': 2}, '2'),
+                                                 ('PF_HOLDOUT_COMPILE', None, '4')):
+            with self.subTest(provider=provider):
+                task = self.task('compile', code)
+                task['request']['preparation']['provider'] = provider
+                task['request_sha256'] = P.digest(task['request'])
+                if reservation is not None:
+                    task['pbs_launch_resources'] = reservation
+                attempt = self.root/provider
+                self.assertEqual(P.execute(task, profile, attempt)['status'], 'PREPARATION_COMPLETE')
+                self.assertEqual((attempt/'result.json').read_text(), expected)
+
     def test_imported_bundle_is_reused_without_original_bytes_on_all_worker_profiles(self):
         from trottertracks import _pipeline_pbs_q3_worker as pipeline
         producer = self.root/'producer'
@@ -363,16 +381,17 @@ raise SystemExit(2)
         (attempt/'WORKER_PROCESS.lock').touch()
         work=attempt/'workspace'
         before=(work/'src/large.txt').read_bytes()
+        policy = dict(roots=[profile['work_dir']], limit_bytes=100*2**30,
+                      sample_path=str(self.root/'usage.json'))
         W.save_state(attempt,'UNKNOWN')
-        self.assertEqual(Storage.compact_failed_preparation_workspaces(attempt),0)
+        with patch.dict(os.environ, RPE_PBS_INDEPENDENT_PREPARATION='1'):
+            self.assertEqual(Storage.reclaim_transferred_attempt(policy, attempt),0)
         self.assertTrue((work/'src/large.txt').exists())
         W.save_state(attempt,'TRANSFERRED')
         Storage.reclaim_transferred_attempt(dict(roots=[profile['work_dir']]),attempt)
-        self.assertTrue((work/'src/large.txt').exists())  # ACK remains inexpensive
-        used = Storage._used_bytes([profile['work_dir']])
-        after, removed = Storage._reclaim([profile['work_dir']], [profile['work_dir']], used, 0)
-        self.assertGreater(removed, 0)
-        self.assertLess(after, used)
+        self.assertTrue((work/'src/large.txt').exists())
+        with patch.dict(os.environ, RPE_PBS_INDEPENDENT_PREPARATION='1'):
+            self.assertEqual(Storage.reclaim_transferred_attempt(policy, attempt),1)
         self.assertFalse((work/'src/large.txt').exists())
         self.assertEqual((work/'scripts/partial.tmp').read_text(),'ignored partial')
         self.assertEqual((work/'configs/keep.json').read_text(),'modified input')
@@ -489,6 +508,88 @@ subprocess.run(['git','commit','--only','-qm','new result','--',str(p)],check=Tr
         self.assertFalse((self.root/'sparse-attempt/workspace/docs/archive/unneeded.json').exists())
         self.assertTrue((self.root/'sparse-attempt/workspace/docs/provider-output/result.json').is_file())
         self.assertEqual(archive.read_text(),'{"historical":true}')
+
+    def test_fixed_pf_signal_publishes_without_expanding_historical_docs(self):
+        from trottertracks import pf_candidate_space
+
+        source = self.root/'source'
+        candidate = Path('docs/research/distributed_selected_pf')/('a'*64)
+        historical = Path('docs/research/historical.tsv')
+        rules = historical.parent/'.gitignore'
+        script = Path('scripts/run_pf_preparation_stage.py')
+        for name, contents in ((historical, 'fixed lookup data'), (rules, '*.tmp\n'),
+                               (script, """
+from pathlib import Path
+import subprocess
+import sys
+
+target = Path(sys.argv[1])
+assert (target/'PLAN.json').read_text() == 'input plan'
+assert (target/'PF_SIGNALS.INPUT.json').read_text() == '{}'
+saved = subprocess.check_output(['git', 'show', sys.argv[2]])
+(target/'RESULT.json').write_bytes(saved)
+(target/'ignore.tmp').touch()
+subprocess.run(['git', 'add', '--sparse', '--', str(target)], check=True)
+subprocess.run(['git', 'commit', '-qm', 'signal result'], check=True)
+""")):
+            path = source/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents)
+
+        def git(*args, cwd=source):
+            return subprocess.check_output(
+                ['git','-c','user.name=Test','-c','user.email=test@example.invalid',*args],
+                cwd=cwd, text=True, stderr=subprocess.PIPE).strip()
+
+        git('add', '.')
+        git('commit', '-qm', 'fixed provider')
+        self.source['commit'] = git('rev-parse', 'HEAD')
+        requester = self.root/'requester'
+        git('clone', '--shared', str(source), str(requester))
+        (requester/candidate).mkdir(parents=True)
+        (requester/candidate/'PLAN.json').write_text('input plan')
+        git('add', str(candidate), cwd=requester)
+        git('commit', '-qm', 'candidate plan', cwd=requester)
+        input_head = git('rev-parse', 'HEAD', cwd=requester)
+        original_bundle = self.root/'input.bundle'
+        git('bundle', 'create', str(original_bundle), 'HEAD', '^'+self.source['commit'], cwd=requester)
+        profile = self.profile('server1')
+        cache = P.worker_cache(profile)
+        bundle_sha = P.file_digest(original_bundle)
+        cache.put_file(original_bundle, bundle_sha)
+        request_sha = hashlib.sha256(b'{}').hexdigest()
+        cache.put({request_sha: base64.b64encode(b'{}').decode()})
+        output = 'workspace/'+candidate.as_posix()
+        task = self.task('signal', '', outputs=[output],
+                         inputs={output+'/PF_SIGNALS.INPUT.json': request_sha},
+                         source_workspace=True, workspaces={}, return_git_delta=True, stage_inputs=False,
+                         input_hashes=[dict(commit=self.source['commit'], path=historical.as_posix(),
+                                            sha256=hashlib.sha256((source/historical).read_bytes()).hexdigest())],
+                         input_git_bundles=[dict(sha256=bundle_sha, ref='HEAD', checkout_input_head=True)])
+        spec = task['request']['preparation']
+        spec.update(provider='PF_SIGNALS', command=['@PYTHON@', '@SOURCE@/'+script.as_posix(),
+                                                   candidate.as_posix(), self.source['commit']+':'+historical.as_posix()])
+        task['request_sha256'] = P.digest(task['request'])
+        attempt = self.root/'pf-signal-attempt'
+        receiver = self.root/'receiver'
+        git('clone', '--shared', str(source), str(receiver))
+        bridge = DistributedPreparationBridge(SimpleNamespace(run_dir=self.root/'central', artifact_cache=cache),
+                                              receiver, {'bundle_validation_sources': {self.source['commit']: str(source)}})
+        with patch.object(pf_candidate_space, 'PORT_SOURCE', self.source['commit']):
+            self.assertEqual(P.dry_check(task['request'], profile)['scientific_calls'], 0)
+            bridge._validate_bundle_inputs(spec)
+            result = P.execute(task, profile, attempt)
+        self.assertEqual(result['status'], 'PREPARATION_COMPLETE')
+        self.assertEqual(P.collect(task, profile, attempt), result)
+        self.assertFalse((attempt/'workspace'/historical).exists())
+        self.assertTrue((attempt/'workspace'/rules).is_file())
+        [delta] = result['git_bundles']
+        self.assertEqual(delta['input_head'], input_head)
+        bridge._import_result(dict(result, artifact_directory=str(attempt)), task['request'])
+        self.assertEqual(git('show', delta['head']+':'+str(candidate/'RESULT.json'), cwd=receiver),
+                         'fixed lookup data')
+        self.assertEqual(git('rev-parse', 'HEAD', cwd=receiver), self.source['commit'])
+        self.assertNotIn(str(candidate/'ignore.tmp'), git('ls-tree', '-r', '--name-only', delta['head'], cwd=receiver))
 
     def test_signal_pack_restores_sparse_checkout_and_output_ancestors(self):
         source = self.root/'source'
@@ -723,6 +824,66 @@ def test_nested_worker_path_is_not_rewritten_twice():
     assert rewrite_bound_argument('--input='+script,bindings)=='--input='+worker+'/private/run_signal.py'
 
 
+def test_pf_snapshot_can_be_resolved_twice_inside_controller_root(tmp_path, monkeypatch):
+    from trottertracks.rpe_preparation_paths import resolve
+    from trottertracks.rpe_preparation_worker import pf_snapshot_runtime_bindings
+
+    controller = tmp_path / 'controller'
+    attempt = controller / 'parts/partition/worker/job/attempt'
+    snapshot = 'private/df-snapshot/tol_only_snapshot.npz'
+    local = attempt / snapshot
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b'fixed synthetic snapshot')
+    original = '/saved/inputs/tol_only_snapshot.npz'
+    adapter = tmp_path / 'fixed-adapter'
+    bindings = {str(controller): str(adapter), original: str(local)}
+
+    runtime = pf_snapshot_runtime_bindings(bindings, attempt, {snapshot: 'digest'})
+    monkeypatch.setenv('RPE_PREPARATION_PATH_MAP', json.dumps(runtime))
+
+    assert resolve(original) == str(local)
+    assert Path(resolve(resolve(original))).read_bytes() == b'fixed synthetic snapshot'
+    assert resolve(str(controller / 'scripts/run_pf_preparation_stage.py')) == str(
+        adapter / 'scripts/run_pf_preparation_stage.py')
+    assert str(local) not in bindings
+
+
+def test_fixed_pf_output_is_captured_by_the_worker_after_collection(tmp_path):
+    attempt = tmp_path / 'worker' / 'attempt'
+    attempt.mkdir(parents=True)
+    output = attempt / 'signal.json'
+    output.write_bytes(b'fixed synthetic signal')
+    profile = {'work_dir': str(attempt.parent), 'artifact_cache_directory': str(tmp_path / 'worker-cas')}
+    cache = ArtifactCache(Path(profile['artifact_cache_directory']))
+    manifest = cache.capture(attempt, [output.name], manifest_only=True)
+    sha = hashlib.sha256(output.read_bytes()).hexdigest()
+    assert manifest == {'signal.json': sha}
+    assert cache.missing([sha]) == [sha]
+
+    assignment = {'job_id': 'fixed-job', 'request_sha256': 'request-digest',
+                  'request': {'route': {'kind': 'preparation'}, 'preparation': {'provider': 'PF_SIGNALS'}}}
+    outcome = {'request_id': 'fixed-job', 'request_sha256': 'request-digest',
+               'status': 'PREPARATION_COMPLETE', 'deferred_artifact_capture': True, 'artifacts': manifest}
+    (attempt / 'OUTCOME.json').write_text(json.dumps(outcome))
+    assert P.collect(assignment, profile, attempt) == outcome
+    assert cache.missing([sha]) == [sha]
+
+    transfers = []
+
+    def post(endpoint, payload):
+        transfers.append((endpoint, payload))
+        return {'missing': [sha]} if endpoint.endswith('/missing') else {}
+
+    worker = SimpleNamespace(profile=profile, _post=post)
+    W.Worker._upload_artifacts(worker, attempt, assignment)
+    assert transfers == [
+        ('/v1/artifacts/missing', {'hashes': [sha]}),
+        ('/v1/artifacts/put', {'blobs': {sha: base64.b64encode(output.read_bytes()).decode('ascii')}}),
+    ]
+    assert cache.path(sha).read_bytes() == output.read_bytes()
+    assert not cache.path(sha).samefile(output)
+
+
 def test_in_progress_stage_hold_revisits_only_its_received_owner(tmp_path):
     from unittest.mock import Mock
     bridge=DistributedPreparationBridge.__new__(DistributedPreparationBridge)
@@ -881,3 +1042,22 @@ def test_native_preparation_readiness_batch_reuses_runtime_probe(monkeypatch):
     assert len(calls) == 1
     W.host_fingerprints(profile, challenges, preparation_parallel=3)
     assert len(calls) == 2  # each independent batch observes its current runtime
+
+
+def test_shared_worker_cas_reuses_legacy_run_cache_by_verified_hash(tmp_path):
+    from trottertracks import rpe_preparation_artifacts as artifacts
+    import hashlib
+    payload=b'legacy immutable transport bytes'
+    sha=hashlib.sha256(payload).hexdigest()
+    legacy=tmp_path/'old/artifacts'
+    old=legacy/sha[:2]/sha
+    old.parent.mkdir(parents=True);old.write_bytes(payload)
+    shared=tmp_path/'molecules/H4/cache/artifacts'
+    cache=artifacts.worker_cache(dict(artifact_cache_directory=str(shared),
+                prior_artifact_cache_directories=[str(legacy)]))
+    assert cache.missing([sha])==[]
+    assert cache.path(sha).read_bytes()==payload
+    assert cache.path(sha).samefile(old)
+    bad=hashlib.sha256(b'expected').hexdigest()
+    wrong=legacy/bad[:2]/bad;wrong.parent.mkdir(exist_ok=True);wrong.write_bytes(b'wrong')
+    assert cache.missing([bad])==[bad]

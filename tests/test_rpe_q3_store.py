@@ -481,3 +481,22 @@ def test_controller_reuses_idle_connection_without_sharing_transactions(tmp_path
     store.close_connections()
     with pytest.raises(sqlite3.ProgrammingError):
         last.execute('SELECT 1')
+
+
+def test_snapshot_reads_return_connection_to_idle_pool(tmp_path):
+    store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
+    with store._connection() as db:
+        idle = db
+    for query in (
+        lambda: store.capacity_history_batch(['local'], 0, {}),
+        lambda: store.rows_for(['not-present']),
+        store.owned_rows,
+        lambda: store.queue_rows_delta(['not-present'], None, {}),
+        store.idle_revision,
+        store.resume_rows,
+    ):
+        query()
+        with store._connection() as db:
+            assert db is idle
+            assert not db.in_transaction
+    store.close_connections()

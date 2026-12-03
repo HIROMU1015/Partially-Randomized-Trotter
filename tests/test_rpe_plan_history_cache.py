@@ -112,6 +112,23 @@ class SavedHistoryDeltas(unittest.TestCase):
         unregistered=self.root/'other';unregistered.mkdir()
         self.assertEqual(optimizer_history_directory(unregistered,self.executor),unregistered/'cache/prior-q3')
 
+    def test_independent_history_cache_is_molecule_and_physical_host_local(self):
+        from trottertracks.rpe_plan_history_cache import optimizer_history_directory
+        molecule=self.root/'molecules/H4'
+        first=molecule/('a'*20)/'independent-search/parts/one'
+        second=molecule/('b'*20)/'independent-search/parts/two'
+        other=self.root/'molecules/H6'/('c'*20)/'independent-search/parts/one'
+        for part in (first,second,other):
+            part.mkdir(parents=True)
+        with patch.dict('os.environ',{'RPE_PBS_INDEPENDENT_PREPARATION':'1'}):
+            with patch('socket.gethostname',return_value='node01.example'):
+                cache=optimizer_history_directory(first,self.executor)
+                self.assertEqual(cache,optimizer_history_directory(second,self.executor))
+                self.assertTrue(cache.is_relative_to(molecule/'cache/prior-q3-v1/node01'))
+                self.assertNotEqual(cache,optimizer_history_directory(other,self.executor))
+            with patch('socket.gethostname',return_value='node02.example'):
+                self.assertNotEqual(cache,optimizer_history_directory(second,self.executor))
+
     def test_exact_history_reuse_across_release_roots_preserves_job_path(self):
         job = self.evidence(1)
         known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)

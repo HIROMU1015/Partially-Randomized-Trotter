@@ -53,6 +53,62 @@ def test_provider_retains_unique_source_and_evidence(tmp_path):
     assert not (tmp_path/'RETAINED_PROVIDER_SOURCE.json').exists()
 
 
+@pytest.mark.parametrize('periodic', [False, True])
+def test_published_independent_pf_removes_only_fixed_tree_copies(tmp_path, monkeypatch, periodic):
+    from trottertracks.pf_distributed_preparation import reconcile_published_pf_workspaces
+    from trottertracks.pf_optimizer_connection import complete_selected
+
+    source = tmp_path/'source'
+    source.mkdir()
+    def git(root, *args):
+        return subprocess.check_output(['git', *args], cwd=root, stderr=subprocess.PIPE).decode().strip()
+    git(source, 'init')
+    (source/'src').mkdir()
+    (source/'src/base.py').write_text('fixed')
+    git(source, 'add', 'src')
+    git(source, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'fixed')
+    commit = git(source, 'rev-parse', 'HEAD')
+    tree = git(source, 'rev-parse', 'HEAD:src')
+    part = tmp_path/'part'
+    run = part/'pf_auto/candidates/candidate/pf_auto/pf_completion'
+    run.mkdir(parents=True)
+    workspace = run/'provider_workspace'
+    git(source, 'clone', '--shared', str(source), str(workspace))
+    path = Path(tree[:2])/tree[2:]
+    copy = workspace/'.git/objects'/path
+    copy.parent.mkdir()
+    copy.write_bytes((source/'.git/objects'/path).read_bytes())
+    copy.chmod(0o444)
+    (workspace/'src/unique.py').write_text('candidate data')
+    git(workspace, 'add', 'src')
+    unique = git(workspace, 'write-tree')
+    (run/'PROVIDER_SOURCE.json').write_text(json.dumps({'root': str(source), 'source': commit}))
+    response = run/'RESPONSE.json'
+    spec = dict(science_approved=True, methods=['FULL_PF'], pf_completion=dict(
+        selected=[{'configuration_body': {'id': 'candidate'}}], output_root='out', registry_file='registry'))
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+    def finish(status):
+        response.write_text(json.dumps({'items': [{'status': status}]}))
+        if periodic:
+            policy = dict(limit_bytes=1, roots=[str(part)], sample_path=str(part/'USAGE.json'))
+            reconcile_published_pf_workspaces([part], policy, lambda: False)
+            return json.loads(response.read_bytes())
+        return complete_selected(source, spec, run.parent, stage_executor=object())['response']
+    finish('PRICE_EVIDENCE_REQUIRED')
+    assert copy.is_file()
+    result = finish('READY_FOR_SAME_OPTIMIZER')
+    assert result['items'][0]['status'] == 'READY_FOR_SAME_OPTIMIZER'
+    assert not copy.exists()
+    assert not (workspace/'src/base.py').exists()
+    assert git(workspace, 'cat-file', '-t', tree) == 'tree'
+    assert git(workspace, 'cat-file', '-t', unique) == 'tree'
+    assert (workspace/'src/unique.py').read_text() == 'candidate data'
+    assert json.loads((run/'PROVIDER_TREE_CLEANUP.json').read_text())['removed_files'] == 1
+    finish('READY_FOR_SAME_OPTIMIZER')
+    restore_provider_source(workspace)
+    assert (workspace/'src/base.py').read_text() == 'fixed'
+
+
 def test_pf_indexes_and_restore_layouts_share_only_identical_bytes(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from trottertracks.rpe_worker_storage import write_shared_json
@@ -400,7 +456,8 @@ def test_queue_common_reason_rebase_preserves_exact_old_and_new_rows(tmp_path):
 
 
 @pytest.mark.parametrize('cold_cache', [False, True])
-def test_archived_predecessor_bundle_restores_on_demand(tmp_path, cold_cache):
+@pytest.mark.parametrize('configured', [False, True])
+def test_archived_predecessor_bundle_restores_on_demand(tmp_path, cold_cache, configured):
     import gzip
     from pytest import raises
     from trottertracks.rpe_preparation_retention import file_sha256
@@ -410,7 +467,8 @@ def test_archived_predecessor_bundle_restores_on_demand(tmp_path, cold_cache):
     successor = tmp_path/'new-release/search-new'
     for run in (predecessor, successor):
         run.mkdir(parents=True)
-        (run/'CONTROLLER_CONFIG.json').write_text(json.dumps({'state_directory':str(state)}))
+        if configured:
+            (run/'CONTROLLER_CONFIG.json').write_text(json.dumps({'state_directory':str(state)}))
     original = predecessor/'distributed/artifacts'
     if cold_cache:
         cold = tmp_path/'coldstore/artifacts'
@@ -423,7 +481,7 @@ def test_archived_predecessor_bundle_restores_on_demand(tmp_path, cold_cache):
     sha = hashlib.sha256(raw).hexdigest()
     # The catalog can be published after the cache is constructed.
     assert not current.available([sha])
-    archive = state.parent/'archives/preparation-inputs/retained'
+    archive = (state.parent if configured else predecessor.parent)/'archives/preparation-inputs/retained'
     archive.mkdir(parents=True)
     request = predecessor/'jobs/PREPARATION:signal/job/REQUEST.json'
     request.parent.mkdir(parents=True)
@@ -511,6 +569,16 @@ def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path,part
     assert reconstructed.path(sha).read_bytes()==cache.path(sha).read_bytes()
     with raises(ValueError,match='archived base'):
         restore(request,sha,repository=repo)
+
+    from archive_rpe_preparation_inputs import archive_cache_bundles, restore_cache_bundle
+
+    orphan_archive = tmp_path/'archive-cache'
+    archive_cache_bundles(cache.root, [row['sha256'] for row in bundles], orphan_archive)
+    restored_cache = ArtifactCache(tmp_path/'restored-cache')
+    for row in bundles:
+        key = row['sha256']
+        assert restore_cache_bundle(orphan_archive, key, restored_cache.root) == 'RESTORED'
+        assert restored_cache.path(key).read_bytes() == cache.path(key).read_bytes()
 
     # Exercise the real archive writer, receipt publication, deletion and
     # successor restoration in isolation. Mock only the fixed scientific
@@ -705,3 +773,152 @@ def test_archive_compaction_defers_unended_independent_pbs(tmp_path):
     assert archive_writers_active([run],{run.name:receipt})
     (run/'EXIT.json').write_text('{"invocation_id":"remote","returncode":0}')
     assert not archive_writers_active([run])
+
+
+def test_predecessor_pbs_part_cas_is_reused(tmp_path):
+    from trottertracks.rpe_preparation_artifacts import predecessor_artifact_roots
+
+    old = tmp_path/'old/independent-search'
+    prior = ArtifactCache(old/'parts/package/distributed/artifacts')
+    sha = prior.put_file(__import__('pathlib').Path(__file__))
+    current = ArtifactCache(tmp_path/'new/independent-search/parts/package/distributed/artifacts',
+                            prior_roots=predecessor_artifact_roots([old]))
+    assert not current.missing([sha])
+    assert current.path(sha).samefile(prior.path(sha))
+
+
+@pytest.mark.parametrize("cold",[False,True])
+def test_ended_pbs_orphan_delivery_compaction(tmp_path,cold):
+    import random
+    import sqlite3
+    from compact_rpe_pbs_delivery_cache import compact
+    from archive_rpe_preparation_inputs import restore_cache_bundle
+
+    root = tmp_path/'H4/run/independent-search/parts/package'
+    cache = ArtifactCache(root/'distributed/artifacts')
+    repo = tmp_path/'repo'
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(['git','-C',str(repo),'-c','user.name=fixture',
+            '-c','user.email=fixture@example.invalid',*args],text=True,stderr=subprocess.PIPE).strip()
+    git('init','-q')
+    (repo/'shared').write_bytes(random.Random(0).randbytes(2*1024**2))
+    git('add','shared')
+    git('commit','-qm','shared')
+    hashes = []
+    for i in range(4):
+        (repo/'plan').write_text(str(i))
+        git('add','plan');git('commit','-qm',str(i))
+        ref = 'refs/rpe-preparation/input-bundles/inputs-'+git('rev-parse','HEAD')
+        git('update-ref',ref,'HEAD')
+        path = tmp_path/f'{i}.bundle';git('bundle','create',str(path),ref)
+        hashes.append(cache.put_file(path))
+    (root/'preparation').mkdir(parents=True)
+    (root/'preparation/BUNDLE_CACHE.jsonl').write_text(''.join(json.dumps({'sha256':sha})+'\n' for sha in hashes))
+    (root/'OWNER.lock').touch()
+    (root/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF'}))
+    with sqlite3.connect(root/'distributed/QUEUE.sqlite3') as db:
+        db.execute('CREATE TABLE jobs(job_id TEXT, method TEXT, state TEXT, request TEXT)')
+        db.execute('INSERT INTO jobs VALUES (?,?,?,?)',('unknown','PREPARATION:signal','UNKNOWN',hashes[0]))
+        if cold:
+            db.execute('INSERT INTO jobs VALUES (?,?,?,?)',('queued','PREPARATION:signal','QUEUED',hashes[1]))
+            db.execute('INSERT INTO jobs VALUES (?,?,?,?)',('accepted','PREPARATION:signal','ACCEPTED',hashes[2]))
+    if cold:
+        leaf = root/'jobs/PREPARATION:signal/accepted'
+        leaf.mkdir(parents=True)
+        (leaf/'OUTCOME.json').write_text(json.dumps({'artifacts':{'raw':hashes[2]}}))
+        duplicate = root.parent/'artifacts'/hashes[1][:2]/hashes[1]
+        duplicate.parent.mkdir(parents=True)
+        __import__('os').link(cache.path(hashes[1]),duplicate)
+    allocation = root.parents[2]/'allocations/old'
+    allocation.mkdir(parents=True)
+    (allocation/'SESSION_END.json').write_text(json.dumps({'reason':'WORKER_EXIT','returncode':0,'epoch':2}))
+    (allocation/'SESSION_START.json').write_text(json.dumps({'job_id':'fixture','epoch':1}))
+    selected = [1,3] if cold else [1,2,3]
+    before = compact(root,preserve_referenced=cold)
+    assert before['status']=='CANDIDATES_ONLY' and set(before['hashes']) == {hashes[i] for i in selected}
+    result = compact(root,apply=True,preserve_referenced=cold)
+    assert result['status']=='ARCHIVED' and result['net_bytes']>0
+    assert cache.path(hashes[0]).is_file()
+    if cold:
+        assert cache.path(hashes[2]).is_file() and not duplicate.exists()
+    for i in selected:
+        sha = hashes[i]
+        assert not cache.path(sha).exists()
+        fresh = ArtifactCache(root.parents[3]/'new/independent-search/parts/package/distributed/artifacts',
+                              prior_roots=[cache.root])
+        assert not fresh.missing([sha])
+        assert fresh.path(sha).read_bytes() == (tmp_path/f'{i}.bundle').read_bytes()
+        restore_cache_bundle(Path(result['archive']),sha,cache.root)
+        assert cache.path(sha).read_bytes() == (tmp_path/f'{i}.bundle').read_bytes()
+
+
+@pytest.mark.parametrize('parent_exists', [False, True])
+def test_running_cache_discovers_new_delivery_catalog_without_rescan_per_hash(tmp_path, monkeypatch, parent_exists):
+    import gzip
+    from trottertracks import rpe_preparation_retention as R
+
+    molecule = tmp_path/'H4'
+    prior = [molecule/f'old-{i}/independent-search/parts/package/distributed/artifacts' for i in range(2)]
+    cache = ArtifactCache(molecule/'new/independent-search/parts/package/distributed/artifacts',
+                          prior_roots=prior)
+    direct = ArtifactCache(molecule/'direct/independent-search/parts/package/distributed/artifacts',
+                           prior_roots=prior)
+    catalog = molecule/'archives/delivery-cache'
+    if parent_exists:
+        (catalog.parent/'preparation-inputs').mkdir(parents=True)
+    payloads = [b'original delivery one', b'original delivery two', b'original delivery three']
+    hashes = [hashlib.sha256(raw).hexdigest() for raw in payloads]
+    # Force directory discovery and a negative catalog lookup before publication.
+    assert not cache.available(hashes)
+    assert cache.missing(hashes) == hashes
+    assert direct.missing(hashes) == hashes
+    assert not catalog.exists()
+
+    directory = catalog/'committed'
+    directory.mkdir(parents=True)
+    bundles, offset = {}, 0
+    with (directory/'pack-entries.bin').open('wb') as out:
+        for sha,raw in zip(hashes,payloads):
+            bundles[sha] = {'bytes':len(raw)}
+            with gzip.open(directory/(sha+'.recipe.json.gz'),'wt') as stream:
+                json.dump({'sha256':sha,'header':'','trailer':'','entries':[[offset,len(raw)]]},stream)
+            out.write(raw)
+            offset += len(raw)
+    (directory/'ARCHIVE.json').write_text(json.dumps(
+        {'schema':'RPE_PREPARATION_CACHE_PACK_ARCHIVE_V1','cache_directory':str(prior[1]),'bundles':bundles}))
+
+    # Restoration can be the very first lookup after publishing.
+    assert not direct.missing(hashes)
+    assert [direct.path(sha).read_bytes() for sha in hashes] == payloads
+
+    # Count only catalog metadata operations, not actual blob verification.
+    original_stat = Path.stat
+    stats = Counter()
+    def counted(path, *args, **kwargs):
+        if path.name in ('archives','delivery-cache','preparation-inputs'):
+            stats[path] += 1
+        return original_stat(path,*args,**kwargs)
+    monkeypatch.setattr(Path,'stat',counted)
+    R._archive_catalog.cache_clear()
+    assert cache.available(hashes)
+    # The initial pathlib.glob may itself stat the directory once while
+    # building the new catalog. It must not do so for every hash.
+    assert stats[catalog] <= 2 and stats[catalog.parent] == 1 and max(stats.values()) <= 2
+    before = R._archive_catalog.cache_info()
+    stats.clear()
+    # The next call notices any directory revision change, but identical
+    # catalogs do not reread manifest files or scan per hash/prior run.
+    assert cache.available(hashes)
+    after = R._archive_catalog.cache_info()
+    assert stats[catalog] == 1 and max(stats.values()) == 1
+    assert not any(p.name == 'archives' for p in stats)
+    assert set(stats) <= {catalog,catalog.parent/'preparation-inputs'}
+    assert after.misses == before.misses and after.hits > before.hits
+    assert not cache.missing(hashes)
+    assert [cache.path(sha).read_bytes() for sha in hashes] == payloads
+    assert not any((root/sha[:2]/sha).exists() for root in prior for sha in hashes)
+    # Ordinary hits do not revisit the archive hierarchy.
+    stats.clear()
+    assert cache.available(hashes) and not cache.missing(hashes)
+    assert not stats

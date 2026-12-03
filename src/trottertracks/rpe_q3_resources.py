@@ -508,25 +508,31 @@ def _hchain_price_workload(path, sha, stage, source, targets):
     if (not isinstance(selected,list) or not selected or
             len({tuple(target) for target in selected})!=len(selected)):
         raise ValueError('Invalid H-chain resource target list')
-    return hchain_price_workload_from_cells(plan, stage, source, [(cells[cid], index) for cid,index in selected])
+    selected_cells = []
+    for cid,index in selected:
+        cell = cells[cid]
+        # The fixed provider/transport enforces the permitted path count.
+        # Resource classification accepts an explicitly requested nonnegative
+        # path even if a later validation look exceeds the scope's base count.
+        # This estimate neither admits a path nor changes its scientific scope.
+        if type(index) is not int or index<0:
+            raise ValueError('Invalid H-chain workload target index')
+        selected_cells.append(cell)
+    return hchain_price_workload_from_cells(plan, stage, source, selected_cells)
 
 
-def hchain_price_workload_from_cells(plan, stage, source, selected):
-    """The price admission planner and fixed packet reader share this load proxy."""
+def hchain_price_workload_from_cells(plan, stage, source, cells):
+    """The common price planner and fixed packet reader use the same load proxy."""
     costs=[];shapes=set()
-    for cell,index in selected:
+    for cell in cells:
         q=cell['q'];prefix=cell['prefix'];outer=cell['R_outer'] or 0
-        paths=plan['scope']['price_paths'] if cell['method']=='PR' else 1
-        # Match the H2 provider's already fixed independent validation looks.
-        if (stage=='audit' and plan.get('h2_price_stopping') is True and cell['method']=='PR'
-                and outer>2 and q in (9,14)):
-            paths=32
-        if (type(index) is not int or not 0<=index<paths or type(q) is not int or q<1
-                or type(prefix) is not int or prefix<0 or type(outer) is not int or outer<0):
+        if (type(q) is not int or q<1 or type(prefix) is not int or prefix<0
+                or type(outer) is not int or outer<0):
             raise ValueError('Invalid H-chain workload metadata')
+        # Same non-scientific load proxy as the existing price priority.
         costs.append(q*(prefix+1)+q*outer)
         shapes.add(json.dumps([cell['method'],cell.get('formula')],sort_keys=True,separators=(',',':')))
-    if not costs:raise ValueError('Empty H-chain workload')
+    if not costs:raise ValueError('Empty H-chain price workload')
     binding=hashlib.sha256(json.dumps(dict(binding=plan.get('binding'),compiler=plan.get('compiler'),
         system=plan['scope'].get('system')),sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return dict(family='HCHAIN_PRICE_LOAD_V1',shape=[binding,*sorted(shapes)],stage=stage,
@@ -1001,8 +1007,41 @@ def cross_release_trial_reservations(measured, waiting):
 
 
 def _class_cpu_charge(sample, cpu):
+    if sample.get('measured_q3_cpu') is True:
+        # CPU time / elapsed time is a fractional core demand. Sum the
+        # estimates with headroom instead of rounding every job separately.
+        return min(cpu, max(1., 1.25 * sample['observed_cpu_cores']))
     return max(sample.get('declared_cpu', 0),
                min(cpu, max(1, sample.get('dp_workers', 0), sample.get('observed_cpu_cores', 0))))
+
+
+def _measured_count_dp_cpu(kind, sample, measured):
+    fields = kind.split(':')
+    if len(fields) != 8 or fields[:2] != ['q3', 'count_dp'] or not fields[5].isdigit():
+        return False
+    # Only the same exact class's completed observations may lower ordinary
+    # DP+controller reservations. Do not lower explicit wider reservations,
+    # preparation footprints, or provisional/cross-source samples.
+    workers = int(fields[5])
+    observed = measured.get('observed_cpu_cores', 0)
+    return (workers > 0 and measured.get('peak_rss_bytes', 0) > 0
+            and 0 < observed < float('inf')
+            and max(sample.get('declared_cpu', 0), sample.get('dp_workers', 0)) <= workers + 1)
+
+
+def _adjacent_q3_trial_memory(measured, kind, configured):
+    fields = kind.split(':')
+    if len(fields) != 8 or fields[:2] != ['q3', 'count_dp'] or not fields[-1].isdigit():
+        return configured
+    previous_bits = int(fields[-1]) - 1
+    if previous_bits <= 0:
+        return configured
+    neighbor = measured.get(':'.join(fields[:-1] + [str(previous_bits)]), {})
+    peak = neighbor.get('peak_rss_bytes', 0)
+    # One adjacent bit bin only, with the same method, source, adapter,
+    # width and table shape. Conservative 4x growth plus the existing
+    # 1.5x RSS margin; this is a single provisional trial, not a proof.
+    return min(configured, math.ceil(6 * peak)) if peak > 0 else configured
 
 
 def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False, single_trials=(), reserve_trial_headroom=(), q3_headroom=None):
@@ -1107,10 +1146,21 @@ def _cold_hchain_preparation_trial(measured, known, waiting, occupied, resources
     if candidate is None:
         return {}
     compatible = key(candidate)
-    samples = [s for k, s in measured.items() if key(k) == compatible and s.get('peak_rss_bytes', 0) > 0]
-    if not samples:
-        return {}
-    peak = max(minimum_memory or 0, *(s['peak_rss_bytes'] for s in samples))
+    layout = _detailed_hchain_price_class(candidate)
+    if layout is not None:
+        # Estimate one adjacent workload bucket using only completed samples of
+        # the same source, layout, stage and CPU footprint. The worst ratio
+        # between the two power-of-two buckets is four, not two; retain the
+        # ordinary 1.5 memory margin and the configured trial floor.
+        adjacent = _adjacent_hchain_price_peak(measured, layout)
+        if adjacent is None:
+            return {}
+        peak = max(minimum_memory or 0, adjacent)
+    else:
+        samples = [s for k, s in measured.items() if key(k) == compatible and s.get('peak_rss_bytes', 0) > 0]
+        if not samples:
+            return {}
+        peak = max(minimum_memory or 0, *(s['peak_rss_bytes'] for s in samples))
     memory = resources.get('allowed_memory_bytes')
     cpu = resources.get('allowed_cpu_count')
     if not memory or not cpu or math.ceil(peak * 1.5) > memory or compatible[1] > cpu:
@@ -1118,23 +1168,55 @@ def _cold_hchain_preparation_trial(measured, known, waiting, occupied, resources
     return {candidate: dict(peak_rss_bytes=peak, dp_workers=compatible[1], declared_cpu=compatible[1])}
 
 
+def _detailed_hchain_price_class(kind):
+    fields = kind.split(':') if isinstance(kind, str) else []
+    if (len(fields) >= 14 and fields[0] == 'preparation' and fields[2] == 'HCHAIN_SCOPED'
+            and fields[7] == 'HCHAIN_PRICE_LOAD_V1' and all(f.isdigit() for f in fields[10:14])):
+        return tuple(fields[:10] + fields[14:]), tuple(map(int, fields[10:14]))
+    return None
+
+
+def _adjacent_hchain_price_peak(measured, target):
+    """Provisional peak for one nearby class, never a cross-layout or broad peak."""
+    layout, units = target
+    estimates = []
+    for kind, sample in measured.items():
+        old = _detailed_hchain_price_class(kind)
+        if old is None or old[0] != layout or not sample.get('peak_rss_bytes', 0):
+            continue
+        previous = old[1]
+        # Axis/path parallelism is held fixed. No extrapolation across more
+        # than one workload bin or from an unrelated source/shape.
+        if (previous[2] != units[2] or not all(a <= b + 1 for a, b in zip(units, previous))
+                or not any(a > b for a, b in zip(units, previous))):
+            continue
+        estimates.append(4 * sample['peak_rss_bytes'])
+    return max(estimates, default=None)
+
+
 def _coarse_hchain_reservations(measured, waiting):
-    result={}
+    """Reuse completed no-smaller samples only within the exact price layout.
+
+    The previous broad provider/stage peak does not bound an unseen long
+    price path. An adjacent smaller class is a distinct provisional trial;
+    a larger unknown scale retains isolation.
+    """
+    result = {}
+    samples = [(key, sample) for kind, sample in measured.items()
+               if (key := _detailed_hchain_price_class(kind)) and sample.get('peak_rss_bytes', 0) > 0]
     for kind in waiting:
-        if not isinstance(kind,str) or measured.get(kind,{}).get('peak_rss_bytes'):
+        if measured.get(kind, {}).get('peak_rss_bytes') or not (target := _detailed_hchain_price_class(kind)):
             continue
-        fields=kind.split(':')
-        if len(fields)<8 or fields[0]!='preparation' or fields[2]!='HCHAIN_SCOPED' or fields[7]!='HCHAIN_PRICE_LOAD_V1':
-            continue
-        old=measured.get(':'.join(fields[:7]),{})
-        if old.get('peak_rss_bytes'):
-            # This is the exact previous broad provider/stage/CPU envelope;
-            # don't persist it as an observation for the detailed class.
-            result[kind]={k:old.get(k,0) for k in ('peak_rss_bytes','dp_workers','observed_cpu_cores')}
+        compatible = [sample for (layout, units), sample in samples
+                      if layout == target[0] and all(a >= b for a, b in zip(units, target[1]))]
+        if compatible:
+            result[kind] = {key: max(sample.get(key, 0) for sample in compatible)
+                            for key in ('peak_rss_bytes', 'dp_workers', 'observed_cpu_cores')}
     return result
 
 
-def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cpus, fallback, active_trial=None):
+def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cpus, fallback, active_trial=None,
+                   *, adjacent_memory=False, active_reservation=0):
     """Reserve a single unknown Q3 beside already measured independent work.
 
     The explicitly configured startup estimate is a conservative reservation,
@@ -1159,6 +1241,10 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
     if (not kind or not kind.startswith('q3:') or kind in fallback
             or type(cpus) is not int or cpus <= 0):
         return {}
+    if adjacent_memory:
+        memory = _adjacent_q3_trial_memory(measured, kind, memory)
+        if unknown:
+            memory = max(memory, active_reservation)
     # Do not create a mixed trial if no useful, independently measured work
     # exists, nor guess the capacity from an incomplete allocation snapshot.
     if not any(measured.get(k, {}).get('peak_rss_bytes') for k in
@@ -1273,22 +1359,34 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                         if not measured_peaks.get(k, {}).get('peak_rss_bytes')}
             previous_cold = state.get('cold_q3_trial_active')
             previous_attempt = state.get('cold_q3_trial_attempt')
+            previous_offer = state.pop('cold_q3_trial_offer', None)
             if (previous_cold and previous_cold not in occupied_classes
                     and not measured_peaks.get(previous_cold, {}).get('peak_rss_bytes')):
+                # A surviving running reservation may have grown well
+                # beyond the estimate for a *new* trial. Only retry mixed
+                # after an external interruption if the next reservation
+                # covers the observed peak. Otherwise measure in isolation.
+                retry_memory = policy['q3_trial_memory_bytes']
+                if policy.get('adjacent_q3_trial_memory') is True:
+                    retry_memory = _adjacent_q3_trial_memory(measured_peaks, previous_cold, retry_memory)
                 interrupted = previous_attempt and any(
                     job.get('attempt_id') == previous_attempt and job.get('resource_class') == previous_cold
                     and job['state'] == 'EXITED' and job.get('external_trial_interruption') is True
-                    and math.ceil(job.get('peak_rss_bytes', 0)*1.5) <= policy['q3_trial_memory_bytes']
+                    and math.ceil(job.get('peak_rss_bytes', 0)*1.5) <= retry_memory
                     for job in jobs)
                 if not interrupted:
                     fallback.add(previous_cold)
             if previous_cold not in occupied_classes or measured_peaks.get(previous_cold, {}).get('peak_rss_bytes'):
                 state.pop('cold_q3_trial_active', None)
                 state.pop('cold_q3_trial_attempt', None)
+                state.pop('cold_q3_trial_reservation_bytes', None)
             state['cold_q3_trial_fallback'] = sorted(fallback)
             provisional = _cold_q3_trial(measured_peaks, peaks,
                 feedback.get('ready_task_class_order', ()), jobs, resources,
-                policy['q3_trial_memory_bytes'], feedback.get('q3_trial_runtime_cpus') or {}, fallback, previous_cold)
+                policy['q3_trial_memory_bytes'], feedback.get('q3_trial_runtime_cpus') or {}, fallback,
+                previous_cold if previous_cold in occupied_classes else previous_offer,
+                adjacent_memory=policy.get('adjacent_q3_trial_memory') is True,
+                active_reservation=state.get('cold_q3_trial_reservation_bytes', 0))
             peaks.update(provisional)
             q3_trials.update(provisional)
             if active_trial := q3_trials & occupied_classes:
@@ -1296,6 +1394,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 state['cold_q3_trial_active'] = kind
                 state['cold_q3_trial_attempt'] = next(job.get('attempt_id') for job in jobs
                     if job['state'] in OCCUPIED and job.get('resource_class') == kind)
+                state['cold_q3_trial_reservation_bytes'] = provisional[kind]['trial_reservation_bytes']
         if pack_classes and policy.get('mixed_cold_preparation_trials') is True and not q3_trials:
             # The existing per-task estimate provides the floor, even when
             # a preceding signal/compile stage had a smaller observed RSS.
@@ -1326,6 +1425,14 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                         math.ceil(sample.get('peak_rss_bytes', 0)*1.5))
                 for metric, value in sample.items():
                     peaks[kind][metric] = max(peaks[kind].get(metric,0),value)
+                if state.get('cold_q3_trial_active') == kind and 'trial_reservation_bytes' in peaks[kind]:
+                    state['cold_q3_trial_reservation_bytes'] = peaks[kind]['trial_reservation_bytes']
+        measured_cpu_classes = set()
+        if policy.get('measured_q3_cpu') is True:
+            for kind, sample in peaks.items():
+                if _measured_count_dp_cpu(kind, sample, measured_peaks.get(kind, {})):
+                    sample['measured_q3_cpu'] = True
+                    measured_cpu_classes.add(kind)
         active = sorted(active) or state.get('task_resource_classes', [])
         state['task_resource_classes'] = active
         if 'ready_task_class_order' in feedback:
@@ -1346,6 +1453,18 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 state.pop('cold_class_wait',None)
             elif not cold_wait or cold_wait.get('kind')!=cold_head or now<cold_wait.get('since',now):
                 cold_wait={'kind':cold_head,'since':now};state['cold_class_wait']=cold_wait
+            if pack_classes:
+                # Rotating worker proofs can interrupt headroom for a class
+                # that is still waiting. Only a current proof may drain work.
+                q3_waits = {kind: since for kind, since in state.get('cold_q3_waits', {}).items()
+                            if kind in waiting and kind not in occupied_classes and now >= since
+                            and not peaks.get(kind, {}).get('peak_rss_bytes')}
+                if headroom is not None and headroom == cold_head:
+                    cold_wait['since'] = q3_waits.setdefault(headroom, cold_wait['since'])
+                if q3_waits:
+                    state['cold_q3_waits'] = q3_waits
+                else:
+                    state.pop('cold_q3_waits', None)
             drain_after=policy.get('cold_class_drain_seconds',30)
             if type(drain_after) not in (int,float) or not math.isfinite(drain_after) or drain_after<0:
                 raise ValueError('Invalid cold class drain interval')
@@ -1477,6 +1596,14 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 state['isolated_resource_class'] = isolated
                 stage = 'ISOLATED_RESOURCE_CLASS_TRIAL'
                 reasons = ['No measured class fits; sample one unmeasured class on the idle host']
+    offered_trial = next((kind for kind in q3_trials if (class_quotas or {}).get(kind, 0) > 0), None)
+    if offered_trial is None:
+        state.pop('cold_q3_trial_offer', None)
+    else:
+        # The controller removes a row from its queued demand immediately
+        # after claim. The next local sample must still recognize the exact
+        # provisional class that this worker actually offered.
+        state['cold_q3_trial_offer'] = offered_trial
     if (declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation) and stage=='MEASURED_TASK_HEADROOM':stage='DECLARED_OR_MEASURED_TASK_HEADROOM'
     reported_peak = max((v.get('peak_rss_bytes',0) for v in measured_peaks.values()),default=0) if (declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation) else peak
     state.update(schema='RPE_Q3_SLOT_STATE_V1', target_slots=target, peak_job_rss_bytes=reported_peak, peak_job_cpu_cores=observed_cpu,
@@ -1489,12 +1616,16 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 memory_estimate_scope='SAMPLED_OWNED_RSS_HEURISTIC_NOT_A_PEAK_MEMORY_GUARANTEE',
                 trial=state.get('trial'), running_jobs_may_exceed_reduced_capacity=occupied>target)
     if cpu and policy.get('separate_task_resources'):
+        if measured_cpu_classes:
+            report['measured_q3_cpu_classes'] = sorted(measured_cpu_classes)
         owners = [job for job in jobs if job['state'] in OCCUPIED]
         if all(_positive(job.get('dp_workers')) for job in owners):
             # Each owner's fixed runtime and its own class high-water mark
             # constrain metadata lookahead even before an RSS trial finishes.
             report['occupied_cpu_cores'] = sum(
-                max(_class_cpu_charge(job, cpu), _class_cpu_charge(peaks.get(job.get('resource_class'), {}), cpu))
+                _class_cpu_charge(peaks[job['resource_class']], cpu)
+                if job.get('resource_class') in measured_cpu_classes
+                else max(_class_cpu_charge(job, cpu), _class_cpu_charge(peaks.get(job.get('resource_class'), {}), cpu))
                 for job in owners)
     if declared_classes:
         report['declared_trial_classes']=sorted(declared_classes)

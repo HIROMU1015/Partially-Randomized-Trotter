@@ -19,8 +19,9 @@ def settings(value=None):
     if isinstance(supplied,dict) and 'adaptive_boundaries' in supplied:
         from .rpe_scaled_shots_h4 import settings as historical_settings
         return historical_settings(supplied)
-    if not isinstance(supplied, dict) or set(supplied) - (set(DEFAULT) | {'adaptive_bounds', 'h2_mk_expansion'}):
-        raise ValueError('Invalid scaled-shot settings')
+    options = {'adaptive_bounds', 'balance_horizon_q3', 'h2_mk_expansion'}
+    if not isinstance(supplied, dict) or set(supplied) - (set(DEFAULT) | options):
+        raise ValueError('Expected M, grid, compare_paper, adaptive_bounds or balance_horizon_q3')
     result = dict(DEFAULT, **supplied)
     horizon, grid = result['M'], result['grid']
     if (not isinstance(horizon, list) or not horizon
@@ -43,6 +44,10 @@ def settings(value=None):
         if supplied['h2_mk_expansion'] and (policy['compare_paper'] or policy.get('adaptive_bounds')):
             raise ValueError('H2 M/k expansion uses its own complete cost-bounded allocation window')
         policy['h2_mk_expansion'] = supplied['h2_mk_expansion']
+    if 'balance_horizon_q3' in supplied:
+        if type(supplied['balance_horizon_q3']) is not bool:
+            raise ValueError('balance_horizon_q3 must be a boolean')
+        policy['balance_horizon_q3'] = supplied['balance_horizon_q3']
     return policy
 
 
@@ -331,6 +336,7 @@ class MethodCostCutoff:
         self.enabled = self.native_enabled or self.external_incumbent is not None
         self.shared_key = (name, None, None, 'SOURCE_BOUND_HCHAIN_PRICES')
         self.adaptive = adaptive
+        self.mk_expansion = (search.get('scaled_shots') or {}).get('h2_mk_expansion') is True
         self.limits = {}
         self.dirty = True
 
@@ -391,10 +397,11 @@ class MethodCostCutoff:
     def dominates(self, group, row):
         if not self.enabled or row['cost'] is None:
             return False
-        if row['smallest_grid_k'] is None and not (self.retain_adaptive_frontier
+        key = self.key(group)
+        unit_reference = self.retain_adaptive_frontier if self.mk_expansion else key == self.shared_key
+        if row['smallest_grid_k'] is None and not (unit_reference
                 and {a['kind'] for a in row.get('aliases', ())} == {'UNIT_REFERENCE'}):
             return False
-        key = self.key(group)
         limit = self.limits.get(key)
         if limit is None or row['cost'] < limit:
             return False
@@ -638,6 +645,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if (not c.get('ready') or c.get('execution_needs') or prices is None
                 or len(prices) != 2 * (c['M'] + 1) or any(p < 0 for p in prices) or not any(prices)):
             return None
+        divisor = policy['grid']['divisor']
+        bases = base_shots(c['M'])
         while True:
             points = sorted((r for r in rows if r['smallest_grid_k'] is not None),
                             key=lambda r: r['smallest_grid_k'])
@@ -651,21 +660,21 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 incumbent = min((r['cost'] for g in groups.values() if g is not group
                                  and (not balance_horizons or g['candidate']['M'] == c['M'])
                                  if (r := best_for(g, True)) is not None), default=None)
-            open_cheaper_tail = (shared_limit is not None
-                                 and sum(prices) < shared_limit <= points[0]['cost'])
-            # A registered grid entirely above the limit can still have a
-            # cheaper lower extension. Reach it without evaluating the edge.
-            if open_cheaper_tail or (best is not None and best is points[0] and max(best['vector']) > 1):
+            open_cheaper_tail = False
+            if shared_limit is not None and sum(prices) < shared_limit:
+                first_k = policy['grid']['min_k']
+                first_vector = [dyadic_count(base, first_k, divisor) for base in bases]
+                open_cheaper_tail = O.cost(O.interleave(first_vector, first_vector), prices) >= shared_limit
+            if (open_cheaper_tail or best is points[0]) and max(points[0]['vector']) > 1:
                 direction, edge = -1, points[0]
             elif best is None and all(r['status'] == O.FAIL for r in points):
                 direction, edge = 1, points[-1]
             else:
                 return None
-            divisor = policy['grid']['divisor']
             ks = [alias['k'] for alias in edge['aliases'] if alias['kind'] == 'GRID']
             k = (min(ks) if direction < 0 else max(ks)) + direction
             while True:
-                n = [dyadic_count(b, k, divisor) for b in base_shots(c['M'])]
+                n = [dyadic_count(b, k, divisor) for b in bases]
                 vector = O.interleave(n, n)
                 if vector != tuple(edge['vector']):
                     cost = O.cost(vector, prices)

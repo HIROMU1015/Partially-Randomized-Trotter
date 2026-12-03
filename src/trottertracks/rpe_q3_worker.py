@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -304,28 +305,42 @@ def validate_assignment(profile, assignment, *, runtime_cache=None):
                                                        for root in policy.get('roots',()))):
             identity=Storage.policy_identity(policy)
             if not any(cache.is_relative_to(Path(root)) for root in identity.get('excluded_paths',())):
-                _,target=Storage.reclaim_watermarks(limit,proactive=True)
+                _,target=Storage.reclaim_watermarks(limit,proactive=True,policy=identity)
                 # Split the disposable allowance among the distinct
                 # monitored prefix caches rather than giving each the quota.
                 execution['prefix_cache_max_bytes']=Storage.implicit_prefix_budget(
                     policy,Storage.prefix_caches(base_profile),target)
+        # The cap is allocation-local, not a new scientific REQUEST. A
+        # recovered attempt retains its original durable WORKER_PROFILE.
+        if 'prefix_cache_budget_bytes' in profile:
+            budget = profile['prefix_cache_budget_bytes']
+            requested = execution.get('prefix_cache_max_bytes',budget)
+            if type(budget) is not int or budget < 1 or type(requested) is not int or requested < 1:
+                raise ValueError('Positive integer independent prefix cache budget required')
+            execution['prefix_cache_max_bytes'] = min(requested,budget)
     else:
         execution.pop('prefix_cache_directory', None)
     return resolved
 
 
-def host_fingerprints(profile, challenges, *, q3_parallel=1, preparation_parallel=1, deployment=None, view_cache=None):
+def host_fingerprints(profile, challenges, *, q3_parallel=1, preparation_parallel=1, deployment=None,
+                      view_cache=None, runtime_cache=None, readiness_cache=None):
     """Read current execution identities; never acquire or launch a job."""
     from .rpe_host_eligibility import current_host_fingerprint
     # Operational overlays can run against an older pinned host module.
     import inspect
-    runtime_cache=None
-    if (len(challenges)>1 or view_cache is not None) and 'runtime_cache' in inspect.signature(current_host_fingerprint).parameters:
+    fingerprint_parameters = inspect.signature(current_host_fingerprint).parameters
+    if 'runtime_cache' not in fingerprint_parameters:
+        runtime_cache = None
+    elif runtime_cache is None and (len(challenges)>1 or view_cache is not None):
         from .rpe_plan_readiness import RuntimeProbeBatch
         try:runtime_cache=RuntimeProbeBatch(shared_view=view_cache) if view_cache is not None else RuntimeProbeBatch()
         except TypeError:runtime_cache=RuntimeProbeBatch()  # legacy pinned readiness constructor
     preparation_cache = (runtime_cache if runtime_cache is not None and
                          'runtime_cache' in inspect.signature(Preparation.current_preparation_fingerprint).parameters else None)
+    fingerprint_options = {'runtime_cache': runtime_cache} if runtime_cache is not None else {}
+    if readiness_cache is not None and 'readiness_cache' in fingerprint_parameters:
+        fingerprint_options['readiness_cache'] = readiness_cache
     fingerprints, errors = {}, {}
     deployment = deployment or profile.get('pbs') or profile
     def check(assignment):
@@ -336,8 +351,8 @@ def host_fingerprints(profile, challenges, *, q3_parallel=1, preparation_paralle
                 prepare_worker_assignment(profile, assignment, deployment)
             fact = (Preparation.current_preparation_fingerprint(assignment, profile, check_workspace=True,
                         **({'runtime_cache': preparation_cache} if preparation_cache is not None else {}))
-                    if Preparation.is_preparation(assignment) else current_host_fingerprint(assignment, profile,
-                         **({'runtime_cache':runtime_cache} if runtime_cache is not None else {})))
+                    if Preparation.is_preparation(assignment) else
+                    current_host_fingerprint(assignment, profile, **fingerprint_options))
             return job, fact, None
         except Exception as error:
             return job, None, type(error).__name__ + ': ' + str(error)
@@ -1181,10 +1196,12 @@ class Worker:
 
     def _upload_artifacts(self, attempt, assignment):
         if not Preparation.is_preparation(assignment):return
-        manifest = read(attempt/'OUTCOME.json').get('artifacts', {})
+        outcome = read(attempt/'OUTCOME.json')
+        manifest = outcome.get('artifacts', {})
         hashes = list(dict.fromkeys(manifest.values()))
         missing = self._post('/v1/artifacts/missing', dict(hashes=hashes))['missing']
         cache = worker_cache(self.profile)
+        Preparation.cache_deferred_artifacts(assignment, attempt, outcome, cache, missing)
         # The controller explicitly supplies this path to its local worker.
         # Only immutable worker-CAS objects are linked; remote workers use RPC.
         shared = self.profile.get('central_artifact_cache_directory')
@@ -1202,8 +1219,11 @@ class Worker:
         for sha in missing:
             self._post('/v1/artifacts/put', dict(blobs=cache.get([sha])))
 
-    def _check_challenges(self, challenges, report):
+    def _check_challenges(self, challenges, report, *, runtime_cache=None):
         parallel = max(1, min(len(challenges), int(report.get('slots') or 1)))
+        if runtime_cache is not None:
+            return host_fingerprints(self.profile, challenges, q3_parallel=parallel, runtime_cache=runtime_cache,
+                                     readiness_cache=getattr(self, '_native_readiness_cache', None))
         # Share only the stat-bound view facts. Runtime package probes are
         # never cached across independent calls (interpreter stat alone does
         # not establish the installed package state).
@@ -1222,7 +1242,7 @@ class Worker:
             self._last_readiness_view=key
         return host_fingerprints(self.profile,challenges,q3_parallel=parallel,**({'view_cache':cache} if cache is not None else {}))
 
-    def _check_readiness_batch(self, challenges, report):
+    def _check_readiness_batch(self, challenges, report, *, runtime_cache=None):
         ready, failed = [], {}
         for assignment in challenges:
             try:
@@ -1231,14 +1251,16 @@ class Worker:
                 failed[assignment['job_id']] = str(error)
             else:
                 ready.append(assignment)
-        result = self._check_challenges(ready, report)
+        result = (self._check_challenges(ready, report, runtime_cache=runtime_cache)
+                  if runtime_cache is not None else self._check_challenges(ready, report))
         result.setdefault('readiness_errors', {}).update(failed)
         return result
 
     inline_readiness_retry = True
 
-    def _timed_readiness(self, item, report):
-        result = self._check_readiness_batch([item], report)
+    def _timed_readiness(self, item, report, runtime_cache=None):
+        result = (self._check_readiness_batch([item], report, runtime_cache=runtime_cache)
+                  if runtime_cache is not None else self._check_readiness_batch([item], report))
         return result, time.monotonic()
 
     def _poll_readiness(self, report, accepting):
@@ -1257,20 +1279,19 @@ class Worker:
                 del pending[job]
                 try:
                     observations, checked_at = future.result()
-                    if not accepting or current.get(job, item) != item or checked_at+30. <= now:
+                    if current.get(job, item) != item or checked_at+30. <= now:
                         continue
                     fact = observations.get('host_fingerprints', {}).get(job)
                     if fact is not None:
                         cache[job] = (item, fact, checked_at+30.)
-                    if job in observations.get('readiness_errors', {}):
+                    if accepting and job in observations.get('readiness_errors', {}):
                         result['readiness_errors'][job] = observations['readiness_errors'][job]
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                     event(self.profile, 'READINESS_OFFLINE', reason=str(error))
             if not accepting:
-                # Admission is still closed. A delayed capacity sample does
-                # not invalidate a request-bound proof within its own TTL.
-                if report.get('storage',{}).get('reason')!='STORAGE_MEASUREMENT_PENDING':
-                    cache.clear()
+                # Do not send or request proofs while admission is closed.
+                # A capacity hold cannot invalidate the fixed request proof;
+                # the original TTL and request-change checks still apply.
                 return result
             result['host_fingerprints'] = {job: fact for job, (_,fact,_) in cache.items()}
             # One metadata check per free slot; keep a replacement check in
@@ -1283,6 +1304,7 @@ class Worker:
             preparation_pending = sum(Preparation.is_preparation(item) for item,_ in pending.values())
             mixed_readiness = self.profile.get('parallel_hchain_readiness') is True
             q3_pending = len(pending) - preparation_pending
+            runtime_cache = None
             if mixed_readiness:
                 # Preparations may fill their entire metadata window while
                 # every execution slot is busy. A Q3 gets one independent
@@ -1304,7 +1326,20 @@ class Worker:
                     continue
                 if preparation and preparation_pending >= preparation_limit:
                     continue
-                pending[job] = (item, self._native_readiness.submit(self._timed_readiness,item,report))
+                if mixed_readiness and runtime_cache is None:
+                    from .rpe_plan_readiness import RuntimeProbeBatch
+
+                    # Reuse interpreter and fixed-view observations only for
+                    # checks launched by this poll. Each publishes on its own.
+                    view_cache = getattr(self, '_readiness_view_cache', None)
+                    try:
+                        if view_cache is None:
+                            view_cache = self._readiness_view_cache = RuntimeProbeBatch(view_ttl=30.)
+                        runtime_cache = RuntimeProbeBatch(shared_view=view_cache)
+                    except TypeError:  # legacy fixed metadata overlay
+                        runtime_cache = RuntimeProbeBatch()
+                args = (item, report, runtime_cache) if runtime_cache is not None else (item, report)
+                pending[job] = (item, self._native_readiness.submit(self._timed_readiness, *args))
                 preparation_pending += int(preparation)
                 q3_pending += int(not preparation)
             return result
@@ -1605,6 +1640,15 @@ class Worker:
         self._native_readiness = ThreadPoolExecutor(max_workers=bound, thread_name_prefix='rpe-local-readiness')
         self._native_receipts, self._native_launches, self._native_retired = {}, {}, set()
         self._native_proofs, self._native_probes = {}, {}
+        if self.profile.get('parallel_hchain_readiness') is True:
+            from .rpe_readiness_io import ReadinessObservationCache
+
+            try:
+                self._native_readiness_cache_directory = tempfile.TemporaryDirectory(prefix='rpe-worker-readiness-')
+            except OSError:
+                pass  # The existing uncached readiness checks still apply.
+            else:
+                self._native_readiness_cache = ReadinessObservationCache(self._native_readiness_cache_directory.name)
         policy = self.profile.get('storage_limit')
         if policy and not policy.get('parent_compute_sample'):
             self._background_storage = Storage.BackgroundStorage(policy, spools=(str(self.work),),
@@ -1643,6 +1687,9 @@ class Worker:
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
                 setattr(self, name, None)
+        if cache := getattr(self, '_native_readiness_cache_directory', None):
+            cache.cleanup()
+            self._native_readiness_cache_directory = None
         try:
             self._reap_supervisors()
         finally:

@@ -43,6 +43,27 @@ def _positive(value, name):
     return value
 
 
+def allocation_deadline(profile, allocation):
+    """Keep real PBS limits, not an old keeper's finite session fallback.
+
+    Older named keepers used the requested worker session duration for their
+    child receipt even when the scheduler supplied no physical walltime.
+    Only the explicit legacy receipt and independent common controller select
+    the unbounded path. Leave the original allocation receipt untouched.
+    """
+    if (profile['pbs'].get('offline_common_controller') is True
+            and allocation.get('allocation_source') == 'PBS_QSTAT_RESOURCE_LIST'
+            and allocation.get('walltime_source') == 'WORKER_SESSION_REQUEST'
+            and 'physical_walltime_seconds' in allocation
+            and allocation['physical_walltime_seconds'] is None):
+        return None
+    walltime = allocation['walltime_seconds']
+    if walltime is None:
+        return None
+    remaining = min(float(allocation.get('remaining_seconds', walltime)), float(walltime))
+    return time.monotonic() + remaining
+
+
 def fixed_worker(profile):
     """Check only the pinned transport bytes; task SOURCE checks remain unchanged."""
     pbs = profile['pbs']
@@ -727,11 +748,7 @@ def run(profile_path, *, allocation_dir=None, poll_seconds=1.):
     directory = Path(profile['pbs']['allocation_dir']).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     allocation = read(directory / 'ALLOCATION.json')
-    walltime = allocation['walltime_seconds']
-    deadline = None
-    if walltime is not None:
-        remaining = min(float(allocation.get('remaining_seconds', walltime)), float(walltime))
-        deadline = time.monotonic() + remaining
+    deadline = allocation_deadline(profile, allocation)
     resolved, resources = allocation_profile(profile, allocation)
     for variable in THREAD_VARIABLES:
         os.environ[variable] = str(resources['library_threads'])

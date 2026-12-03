@@ -70,7 +70,10 @@ def progressive_q3_order(proposal):
 
 def q3_horizon_lane(proposal):
     origin = proposal.get('origin') or {}
-    return origin['M'] if origin.get('balance_horizon_q3') is True else None
+    horizon = origin.get('M')
+    if (origin.get('kind') == 'RPE_SCALED_SHOTS_V1'
+            and origin.get('balance_horizon_q3') is True and type(horizon) is int):
+        return horizon
 
 
 def balance_q3_horizons(items, proposal, *, estimate=None):

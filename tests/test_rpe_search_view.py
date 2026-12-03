@@ -141,3 +141,24 @@ def test_display_write_failure_does_not_propagate(tmp_path, monkeypatch, caplog)
     publish_search_view(result, data)
     assert 'could not be saved' in caplog.text
     assert json.loads(result.read_bytes()) == data
+
+
+@pytest.mark.parametrize('system', ['H2','H4','H6','H8'])
+def test_logical_run_id_supports_nested_directory_not_unrelated_scope(tmp_path,system):
+    result=saved_run(tmp_path,system)
+    logical=result.parent.name
+    nested=tmp_path/'run'
+    result.parent.rename(nested)
+    result=nested/result.name
+    data=report();write(result,data)
+    publish_search_view(result,data,logical_run_id='unrelated')
+    assert not result.with_name(SUMMARY).exists()
+    publish_search_view(result,data,logical_run_id=logical)
+    from serve_rpe_search_map import load_view
+    view,stale=load_view(result.with_name(SUMMARY),nested)
+    assert view['run']==logical and not stale
+    applied=json.loads((nested/'APPLIED_SCOPE.json').read_text())
+    applied['run_id']='unrelated'
+    write(nested/'APPLIED_SCOPE.json',applied)
+    with pytest.raises(ValueError):
+        load_view(result.with_name(SUMMARY),nested)

@@ -461,6 +461,47 @@ class ScaleTests(unittest.TestCase):
             self.assertEqual(result['scaled_shots']['all_M_best']['cost'],12*price)
             self.assertEqual(result['incumbent_scope'],'METHOD_AND_HORIZON')
 
+    def test_adopted_method_cutoff_preserves_cheaper_lower_grid_extension(self):
+        policy = dict(M=[0], grid=dict(min_k=1, max_k=2, divisor=1), compare_paper=False, adaptive_bounds=True)
+        candidates = [dict(self.candidate(cid, prices), method='FULL_PF', price_status='SOURCE_BOUND_HCHAIN_PRICES')
+                      for cid, prices in [('cheaper-tail', [1, 1]), ('dominated-floor', [100, 100])]]
+        calls = []
+
+        def evaluate(cid, vector):
+            calls.append((cid, 2 * vector[0]))
+            return self.bounds(vector[0] == 1)
+
+        result = S.run('FULL_PF', candidates, {}, O.FixtureBackend(evaluate, TAU),
+                       dict(scaled_shots=policy, adaptive_kappa=True), TAU, None,
+                       external_incumbent=dict(cost=10, job='adopted'))
+        self.assertTrue(calls)
+        self.assertTrue(all(cid == 'cheaper-tail' and cost < 10 for cid, cost in calls))
+        self.assertEqual(result['scaled_shots']['method_cost_incumbent']['job'], 'adopted')
+        self.assertEqual(result['scaled_shots']['all_M_best']['cost'], 2)
+
+    def test_pr_cost_limited_endpoint_can_still_propose_next_kappa(self):
+        from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
+
+        policy = dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False)
+        kappas = (1, 2, 4)
+        candidates = [dict(self.candidate(str(k), [price, price]), method='PR_DF',
+                           price_status='SOURCE_BOUND_HCHAIN_PRICES')
+                      for k, price in zip(kappas, (10, 11, 100))]
+        calls = []
+
+        def evaluate(cid, vector):
+            calls.append(cid)
+            return self.bounds(True)
+
+        result = S.run('PR_DF', candidates, {}, O.FixtureBackend(evaluate, TAU),
+                       dict(scaled_shots=policy, adaptive_kappa=True), TAU, None,
+                       external_incumbent=dict(cost=50, retain_adaptive_frontier=True))
+        self.assertNotIn('4', calls)
+        cases = [dict(id=str(k), method='PR_DF', formula='2nd', prefix=1, width_over_h=1, K=2, kappa=k)
+                 for k in kappas]
+        family, = kappa_frontier(cases, {'PR_DF': result})
+        self.assertIn(dict(kappa='8', reason='ADAPTIVE_EXTEND_UP'), family['next'])
+
     def test_method_cutoff_keeps_unpriced_exploration_and_adaptive_PR(self):
         policy = dict(M=[0], grid=dict(min_k=-2,max_k=0,divisor=2),compare_paper=False)
         for exploratory, adaptive in ((True,False),(False,True)):
@@ -1063,6 +1104,9 @@ class ScaleTests(unittest.TestCase):
             register(registry,'new',new_service,activate=True)
             preview=gateway.handle(dict(req,action='preview'))
             self.assertEqual(preview['applied']['search']['scaled_shots'],S.settings())
+            balanced = dict(small_policy(), balance_horizon_q3=True)
+            prepared = gateway.handle(dict(req, action='preview', scope=dict(req['scope'], scaled_shots=balanced)))
+            self.assertEqual(prepared['applied']['search']['scaled_shots'], balanced)
             selected=dict(req,scope=dict(req['scope'],scaled_shots=small_policy()))
             with patch.object(O,'prepare',return_value=context):
                 result=gateway.handle(selected)

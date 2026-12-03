@@ -191,7 +191,8 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     executor = SimpleNamespace(
         _user_stop_requested=lambda: False, state=SimpleNamespace(cv=Condition(), failure=None),
         artifact_cache=ArtifactCache(run/"cas"), source_manifest={"commit":"fixture","files":{}},
-        store=SimpleNamespace(), finish=lambda: None)
+        store=SimpleNamespace(failed_preparation_imports=lambda: [], rows_for=lambda jobs: {}),
+        finish=lambda: None)
     provider = SimpleNamespace(
         select_cases=lambda plan, cases: dict(plan, cases=cases), price_models=lambda *args, **kwargs: ({}, []),
         ready_batch=lambda plan, run, methods, installed, **kwargs: dict(cases=[

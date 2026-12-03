@@ -35,7 +35,14 @@ def load_view(path, live_run):
     view = read_report(path)
     if live_run:
         changed = report_revision((live_run / RESULT).stat()) != view['revision']
-        if view['run'] != live_run.name or view['result_file'] != RESULT:
+        matches = view['run'] == live_run.name
+        if not matches:
+            # A normal RUN may have a logical identity different from its
+            # storage directory. Check its small saved scope, not the result.
+            applied = read_report(live_run/'APPLIED_SCOPE.json')
+            scope = applied.get('applied', {}).get('requested', {}).get('hchain_scope') or {}
+            matches = (view['run'] == applied.get('run_id') and view['system'] == scope.get('system'))
+        if not matches or view['result_file'] != RESULT:
             raise ValueError('View does not match the selected run')
     else:
         changed = False

@@ -219,3 +219,19 @@ def test_recent_same_stat_file_is_not_reused(tmp_path):
         assert cache.file_sha(p)==hashlib.sha256(b'old').hexdigest()
         p.write_bytes(b'new')
         assert cache.file_sha(p)==hashlib.sha256(b'new').hexdigest()
+
+
+def test_independent_storage_scan_low_water_cadence():
+    healthy=dict(report=dict(limit_bytes=100,used_bytes=20,accepting_new_jobs=True,
+                             reason=None,reclaim_start_bytes=80,reclaim_target_bytes=70,
+                             reclaim_pending=False,measurement_seconds=60))
+    interval=lambda r:storage.next_storage_scan_age(r,max_age=30,sample_seconds=5,low_water_seconds=600)
+    assert interval(healthy)==300
+    assert interval(dict(report=dict(healthy['report'],measurement_seconds=220)))==130
+    assert interval(dict(report=dict(healthy['report'],used_bytes=80)))==5
+    assert interval(dict(report=dict(healthy['report'],reclaim_pending=True)))==5
+
+    hold=dict(report=dict(healthy['report'],used_bytes=101,accepting_new_jobs=False,reason='STORAGE_LIMIT_REACHED'))
+    assert interval(hold)==60
+    assert storage.low_water_reclaim_progress({'reclaimed_ended_history_bytes':1})
+    assert not storage.low_water_reclaim_progress({'status':'CHECKED','shared_bytes':0})

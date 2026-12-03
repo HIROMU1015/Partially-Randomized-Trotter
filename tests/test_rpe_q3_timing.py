@@ -1,6 +1,7 @@
 """Operational clocks and joins only; no molecular data, circuits or real Q3."""
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -12,6 +13,84 @@ from trottertracks import rpe_q3_timing as T
 
 
 class TimingTests(unittest.TestCase):
+    def test_balanced_horizons_keep_k_order_and_prefer_smaller_M_for_close_times(self):
+        def candidate(M, k, shots, seconds):
+            return dict(cost=shots, vector=(shots, shots) * (M + 1), seconds=seconds,
+                        origin=dict(kind='RPE_SCALED_SHOTS_V1', balance_horizon_q3=True, M=M,
+                                    aliases=[dict(kind='GRID', k=k, divisor=4)]))
+
+        heavy = candidate(8, 19, 100, 9000)
+        short = candidate(9, 11, 20, 480)
+        shorter_k = candidate(9, 10, 18, 520)
+        similar_smaller_M = candidate(7, 16, 21, 550)
+        candidates = [heavy, short, shorter_k, similar_smaller_M]
+        order = list(T.balance_q3_horizons(candidates, lambda row: row, estimate=lambda row: row['seconds']))
+        self.assertEqual(order, [similar_smaller_M, shorter_k, short, heavy])
+
+        unseen = candidate(6, 3, 10, None)
+        order = list(T.balance_q3_horizons([heavy, unseen], lambda row: row,
+                                           estimate=lambda row: row['seconds']))
+        self.assertEqual(order, [unseen, heavy])
+
+    def test_forecast_uses_compatible_timing_before_assignment_across_horizons(self):
+        from contextlib import closing
+        from trottertracks.rpe_host_profiles import (
+            initialize_q3_cpu_history, q3_cpu_measurement_key, record_q3_cpu_samples,
+        )
+
+        profile = dict(host_id='local', root='/worker', interpreter='/python', dp_workers=3, task_cpu_count=4)
+        route = dict(kind='hchain_scoped_q3', view_commit='view', binding=dict(system='H2'))
+
+        def request(rounds):
+            return dict(method='FULL_PF', route=route, optimizer_source='source',
+                        N_X=[2]*rounds, N_Y=[2]*rounds, origin=dict(M=rounds-1))
+
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d) / 'distributed'
+            directory.mkdir()
+            history = directory / 'Q3_CPU.node.sqlite3'
+            initialize_q3_cpu_history(history)
+            cases = [
+                ('reference', request(2), profile, 'ACCEPTED', 1, 12, 30.0),
+                ('future', request(3), profile, 'ACCEPTED', 20, 25, 99.0),
+                ('wrong_cpu', request(3), dict(profile, dp_workers=1, task_cpu_count=2), 'ACCEPTED', 2, 14, 500.0),
+                ('target', request(3), profile, 'RUNNING', 19, None, None),
+                ('queued', request(3), profile, 'QUEUED', None, None, None),
+            ]
+            samples = []
+            with closing(sqlite3.connect(directory / 'QUEUE.sqlite3')) as db, db:
+                db.execute("""CREATE TABLE jobs (job_id TEXT PRIMARY KEY, method TEXT, request TEXT,
+                    eligibility TEXT, state TEXT, host_id TEXT, enqueued_epoch REAL,
+                    assigned_epoch REAL, completed_epoch REAL)""")
+                for job, q, runtime, state, assigned, completed, seconds in cases:
+                    db.execute('INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?)',
+                               (job, q['method'], json.dumps(q), json.dumps(dict(execution_profiles={'local': runtime})),
+                                state, 'local' if assigned else None, assigned or 1, assigned, completed))
+                    if completed:
+                        samples.append(dict(key=q3_cpu_measurement_key(q, runtime),
+                            timing_class=q3_cpu_measurement_key(q, runtime, timing_class=True),
+                            job_id=job, task_cpu_count=runtime['task_cpu_count'],
+                            dp_workers=runtime['dp_workers'], wall_seconds=seconds))
+            record_q3_cpu_samples(history, samples)
+
+            forecast = T.forecast_q3_queue(d, job_ids=('target', 'queued', 'missing'))
+            priority = T.Q3PriorityTimings(d, history)
+            priority.refresh()
+            self.assertEqual(priority.estimate(request(3), profile), 99.0)
+            self.assertEqual(priority.estimate(request(3), dict(profile, dp_workers=1, task_cpu_count=2)), 500.0)
+            self.assertIsNone(priority.estimate(dict(request(3), optimizer_source='different'), profile))
+        estimates = {row['job_id']: row for row in forecast['jobs']}
+        target, queued = estimates['target'], estimates['queued']
+        self.assertEqual(forecast['missing_job_ids'], ['missing'])
+        self.assertEqual(target['workload']['count_table_cells'], 27)
+        estimate, = target['estimates']
+        self.assertEqual((estimate['basis'], estimate['seconds'], estimate['sample_count']),
+                         ('CELL_SCALED_EXTRAPOLATION', 45.0, 1))
+        self.assertEqual(estimate['reference_sizes'], [18])
+        estimate, = queued['estimates']
+        self.assertEqual((estimate['basis'], estimate['seconds'], estimate['sample_count']),
+                         ('MEASURED_SIZE', 99.0, 1))
+
     def fixture(self, directory, worker_clock='worker:boot', worker_offset=1000000):
         run=Path(directory);job='job';attempt='attempt'
         def event(name,t,**kw):return dict(event=name,monotonic=t,clock_id='central:boot',invocation='run',**kw)

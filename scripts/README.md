@@ -371,6 +371,8 @@ artifacts/<validation_name>/
 - `run_rpe_schedule_search.py` の `search_overrides.requested_widths` は両PR方式の要求幅を通常の準備・価格・V2 shot/Q3へ渡す。保存照合は `check_pr_requested_width_saved.py`。[SOURCEと起動方法](../docs/research/pr_requested_step_search_20261117/HANDOFF.md)。
 
 - `summarize_rpe_q3_timing.py RUN --output FILE`：通常distributed runの配送・Q3 body・受領・探索採用をhost/attempt別に集計する。SOURCEと時計domainの条件は[HANDOFF](../docs/research/rpe_q3_timing_20261117/HANDOFF.md)。
+- `summarize_rpe_q3_timing.py RUN --forecast` は、キューのQ3候補についてX/Yカウント表の総セル数と実行時間の概算を表示する。`--job-id JOB_ID` を指定すると個別候補を確認できる。同じ実行系・CPU枠の回収済み実測を参照し、近いセル数の実測をセル数の比で換算する。実測件数と参照した範囲を併記し、範囲外は外挿と表示する。時間はQ3の実行時間で、キュー待ちや準備時間を含まない。
+- RomuTailの独立H2拡張探索は、候補の選択とQ3割当にこの時間推定を使う。同じ \(M\) では \(k\) の小さい候補を先にし、異なる \(M\) の先頭候補は予測時間で比較する。最短の予測から10%以内では小さい \(M\) を優先する。
 
 Local0 absolute-kappa interval through the normal physical schedule entry (metadata-only acceptance): `docs/research/rpe_local0_absolute_kappa/README.md`.
 - 分散Q3の自動割当・自動同時枠と計時：[HANDOFF](../docs/research/rpe_q3_auto_allocation/HANDOFF.md)。新run既定auto、保存runの上限保全。実H4起動0。
@@ -426,3 +428,5 @@ worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resu
 ## H2のDF最適化
 
 [H2の共通探索入口](h2_df/README.md) は保存DF3を読み、H-chain共通の方式別最適化器に候補・信号・RZ単価を渡す。
+
+`compact_rpe_pbs_delivery_cache.py` は終了済み独立PBS partの未参照配送bundleの圧縮用。既定は対象一覧のみ、`--apply` では所有・終了・QUEUE/readiness・SHAを照合し可逆archiveの復元を確認した分だけ整理する。原REQUEST・結果を変更しない。計算ノードでのみ実行し、元bundleの復元には `archive_rpe_preparation_inputs.py --restore-cache` を使用する。

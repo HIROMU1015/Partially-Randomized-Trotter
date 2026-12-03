@@ -59,7 +59,7 @@ def leaves(plan, stage, targets):
         yield cell, index, name
 
 
-def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spectral_signals=False, openblas_coretype=None, fixed_plan_sha256=None):
+def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spectral_signals=False, openblas_coretype=None, fixed_plan_sha256=None, adapter_capability_root=None):
     """Build a request for configure_preparation_graph or submit_preparation.
 
     The plan must already be deposited in the existing artifact cache.
@@ -100,7 +100,7 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     price = stage != 'signal' and plan.get('adaptive_price_calibration') is True
     if mapper or price:
         request['preparation']['required_adapter_files'] = transport_module('rpe_hchain_mapper').adapter_capability_files(
-            Path(__file__).resolve().parents[1], mapper=mapper, price=price)
+            adapter_capability_root or Path(__file__).resolve().parents[1], mapper=mapper, price=price)
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
     # H8 startup also compares a reconstructed numerical identity. Its
@@ -133,12 +133,40 @@ def preparation_graph(plan, plan_sha, ordered_batches, *, source, assets, budget
     return dict(tasks=tasks)
 
 
+def replacement_adapter(distributed, row, spec, failed_commit):
+    """Find the configured adapter for the same fixed provider and stage."""
+    from trottertracks.rpe_preparation_worker import select_preparation_profile
+
+    profiles = dict(distributed.get('preparation_profiles') or {})
+    local = distributed.get('local_worker') or {}
+    if local.get('host_id'):
+        profiles.setdefault(local['host_id'], local)
+    hosts = set(profiles)
+    for placement in (
+        (distributed.get('preparation_provider_hosts') or {}).get('HCHAIN_SCOPED'),
+        distributed.get('execution_hosts'),
+        (distributed.get('preparation_request_hosts') or {}).get(row['job_id']),
+    ):
+        if placement is not None:
+            hosts.intersection_update(placement)
+    # A retry's previous adapter pin must not prevent inspecting the new profile.
+    request = {'preparation': {k: v for k, v in spec.items() if k != 'required_adapter_commit'}}
+    for host in sorted(hosts, key=lambda host: (host != row['host_id'], host)):
+        try:
+            manifest = select_preparation_profile(profiles[host], request).get('preparation_adapter_manifest')
+        except ValueError:
+            continue
+        if (manifest and manifest.get('commit') and manifest['commit'] != failed_commit
+                and set(spec.get('required_adapter_files', ())) <= manifest['files'].keys()):
+            return manifest
+
+
 def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None, h2_bootstrap_recovery=None):
     """Preserve complete leaves and queue the missing targets of one ended failure."""
     from trottertracks.rpe_preparation_queue import (
-        H2_PRICE_BOOTSTRAP_FAILURE, ended_technical_preparation, preparation_job_id, technical_preparation_successor)
+        H2_PRICE_BOOTSTRAP_FAILURE, PROVIDER_IMPORT_FAILURE, ended_technical_preparation, preparation_job_id, technical_preparation_successor)
 
-    failure = ended_technical_preparation(executor, job_id, h2_bootstrap_recovery=h2_bootstrap_recovery)
+    failure = ended_technical_preparation(executor, job_id, allow_provider_import=True, h2_bootstrap_recovery=h2_bootstrap_recovery)
     if failure is None:
         return None
     row = failure['row']
@@ -151,9 +179,7 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None, h2_
     budget = budgets.get(spec['stage'], 0)
     try:
         plan_sha = spec['inputs']['PLAN.json']
-        if executor.artifact_cache.missing([plan_sha]):
-            return None
-        plan = json.loads(executor.artifact_cache.path(plan_sha).read_bytes())
+        plan = json.loads(executor.artifact_cache.read_verified_bytes(plan_sha))
         targets_pos = spec['command'].index('--targets') + 1
         targets = json.loads(spec['command'][targets_pos])
         selected = list(leaves(plan, spec['stage'], targets))
@@ -169,7 +195,27 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None, h2_
                     if completed else None)
         spec['source'] = h2_bootstrap_recovery['replacement_source']
         spec['required_adapter_files'] = transport_module('rpe_hchain_mapper').adapter_capability_files(
-            Path(__file__).resolve().parents[1], price=True, mapper=bool(plan.get('adaptive_cases')))
+            h2_bootstrap_recovery.get('replacement_root') or Path(__file__).resolve().parents[1],
+            price=True, mapper=bool(plan.get('adaptive_cases')))
+    import_failure = failure['reason'] == PROVIDER_IMPORT_FAILURE
+    if import_failure:
+        successor = executor.store.preparation_retry_successor(job_id, row['attempt_id'])
+        if successor is not None:
+            if successor['state'] == 'ACCEPTED' and successor['adopted_epoch'] is not None:
+                return dict(status='PREPARATION_COMPLETE', job_id=successor['job_id'])
+            return dict(status='TECHNICAL_RETRY_PENDING', job_id=successor['job_id'], request=successor['request'])
+        if skip is not None and skip(request):
+            return dict(status='PREPARATION_PRUNED', job_id=job_id)
+        if (budget == 0 or not executor.state.approved or executor._user_stop_requested()
+                or any((directory / name).exists() for name in spec['outputs'])):
+            return None
+        adapter = replacement_adapter(executor.distributed, row, spec, failure['adapter_commit'])
+        if adapter is None:
+            return dict(status='PREPARATION_RETRY_WAITING_FOR_SOURCE', job_id=job_id,
+                        adapter_commit=failure['adapter_commit'], reason=failure['reason'])
+        spec['required_adapter_commit'] = adapter['commit']
+        spec['required_adapter_files'] = {name: adapter['files'][name]
+                                          for name in spec.get('required_adapter_files', ())}
     saved = failure['artifacts']
     if not set(saved) <= set(spec['outputs']):
         return None
@@ -179,7 +225,7 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None, h2_
         outputs = [name, event_name] if event_name in spec['outputs'] else [name]
         if all(path in saved for path in outputs):
             try:
-                value = json.loads(executor.artifact_cache.path(saved[name]).read_bytes())
+                value = json.loads(executor.artifact_cache.read_verified_bytes(saved[name]))
                 if value.get('owner') != plan['owner']:
                     return None
             except (OSError, ValueError, AttributeError):
@@ -195,7 +241,7 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None, h2_
             return None
     if not missing:
         return dict(status='PREPARATION_COMPLETE', job_id=job_id, artifacts=reused)
-    if (row['request']['preparation'].get('supersedes_preparation') or executor._user_stop_requested()
+    if ((row['request']['preparation'].get('supersedes_preparation') and not import_failure) or executor._user_stop_requested()
             or not executor.state.approved or budget == 0):
         return None
     spec['command'][targets_pos] = json.dumps(missing, separators=(',', ':'))
@@ -415,6 +461,22 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             provider.write_price(path, dict(value, owner=owner))
 
 
+def write_startup_failure(output, plan_bytes, stage, field, *, numerical_startup):
+    # The provider can add its own packages to sys.path during startup.
+    receipt = dict(schema='HCHAIN_STARTUP_FAILURE_V1', plan_sha256=hashlib.sha256(plan_bytes).hexdigest(),
+                   stage=stage, field=field, numerical_startup=numerical_startup, leaf_started=False,
+                   automatic_retry=False,
+                   budget_disposition='CONSUMED_STARTUP' if numerical_startup else 'NOT_STARTED')
+    try:
+        output.mkdir(parents=True, exist_ok=True)
+        path = output/'HCHAIN_STARTUP_FAILURE.json'
+        temporary = path.with_name(path.name+'.tmp-'+str(os.getpid()))
+        temporary.write_text(json.dumps(receipt, indent=2)+'\n')
+        temporary.replace(path)
+    except OSError as error:
+        print('Startup diagnostic write failed: '+str(error), file=sys.stderr, flush=True)
+
+
 def main():
     os.environ.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
                       QISKIT_PARALLEL="FALSE", RAYON_NUM_THREADS="1")
@@ -444,36 +506,24 @@ def main():
     import importlib
     plan_bytes=args.plan.read_bytes()
     plan=json.loads(plan_bytes)
-    h6_scope_worker=importlib.import_module((plan.get('provider_contract') or {}).get('worker_module','h6_scope_worker'))
-
-    if Path(h6_scope_worker.__file__).resolve().parent != args.provider.resolve():
-        raise ValueError("H-chain preparation worker is outside the fixed provider view")
     prepare_spectra = None
-    if args.spectral_signals:
-        from h8_scope_backend import prepare_tail_spectra
-        prepare_spectra = prepare_tail_spectra
+    try:
+        h6_scope_worker = importlib.import_module((plan.get('provider_contract') or {}).get('worker_module','h6_scope_worker'))
+        if Path(h6_scope_worker.__file__).resolve().parent != args.provider.resolve():
+            raise ValueError("H-chain preparation worker is outside the fixed provider view")
+        if args.spectral_signals:
+            from h8_scope_backend import prepare_tail_spectra as prepare_spectra
+    except ImportError:
+        if not args.check_startup:
+            write_startup_failure(args.output, plan_bytes, args.stage, 'provider_import', numerical_startup=False)
+        raise
+
     try:
         result = run(plan, args.stage, args.targets, args.assets, args.output, h6_scope_worker,
             prepare_spectra=prepare_spectra, cpus=preparation_cpus(), check_startup=args.check_startup,check_full_startup=args.check_full_startup,
             export_adaptive_plan=args.export_adaptive_plan)
     except StartupMismatch as error:
-        # Numerical startup has already executed; never classify this as a
-        # prelaunch rejection or authorize another scientific call.
-        try:
-            # The pinned provider can prepend a different trottertracks
-            # package to sys.path. Do not import transport code from inside
-            # the provider's exception handler or mask the original failure.
-            receipt = dict(
-                schema='HCHAIN_STARTUP_FAILURE_V1', plan_sha256=hashlib.sha256(plan_bytes).hexdigest(),
-                stage=args.stage, field=error.field, numerical_startup=True, leaf_started=False,
-                automatic_retry=False, budget_disposition='CONSUMED_STARTUP')
-            args.output.mkdir(parents=True, exist_ok=True)
-            path = args.output/'HCHAIN_STARTUP_FAILURE.json'
-            temporary = path.with_name(path.name+'.tmp-'+str(os.getpid()))
-            temporary.write_text(json.dumps(receipt,indent=2)+'\n')
-            temporary.replace(path)
-        except OSError as write_error:
-            print('Startup diagnostic write failed: '+str(write_error), file=sys.stderr, flush=True)
+        write_startup_failure(args.output, plan_bytes, args.stage, error.field, numerical_startup=True)
         raise
     if args.check_startup:
         print(json.dumps(result),flush=True)

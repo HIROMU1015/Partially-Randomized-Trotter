@@ -6,6 +6,7 @@ from contextlib import nullcontext
 import importlib.util
 import json
 import hashlib
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -28,6 +29,72 @@ from trottertracks.rpe_preparation_artifacts import ArtifactCache
 from trottertracks.rpe_preparation_queue import normalize_preparation_request
 from trottertracks import rpe_preparation_worker as W
 from trottertracks.rpe_q3_store import JobStore
+
+
+def test_preparation_import_ignores_unrelated_broken_history(tmp_path):
+    producer, receiver = tmp_path/'producer', tmp_path/'receiver'
+
+    def git(repo, *args, **kwargs):
+        return subprocess.check_output(
+            ['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', *args],
+            text=True, **kwargs).strip()
+
+    producer.mkdir()
+    git(producer, 'init', '-q')
+    old = dict(os.environ, GIT_AUTHOR_DATE='2000-01-01T00:00:00Z', GIT_COMMITTER_DATE='2000-01-01T00:00:00Z')
+    git(producer, 'commit', '--allow-empty', '-qm', 'base', env=old)
+    base = git(producer, 'rev-parse', 'HEAD')
+    git(tmp_path, 'clone', '--quiet', str(producer), str(receiver))
+    git(producer, 'commit', '--allow-empty', '-qm', 'result')
+    tip = git(producer, 'rev-parse', 'HEAD')
+    bundle = tmp_path/'result.bundle'
+    git(producer, 'bundle', 'create', str(bundle), 'HEAD', '^'+base)
+    tree = git(receiver, 'rev-parse', 'HEAD^{tree}')
+    parent = git(receiver, 'commit-tree', tree, '-m', 'unrelated parent')
+    unrelated = git(receiver, 'commit-tree', tree, '-p', parent, '-m', 'unrelated child')
+    ref = 'refs/rpe-preparation/prior'
+    git(receiver, 'update-ref', ref, unrelated)
+    (receiver/'.git/objects'/parent[:2]/parent[2:]).unlink()
+    with pytest.raises(subprocess.CalledProcessError):
+        git(receiver, 'bundle', 'verify', str(bundle), stderr=subprocess.PIPE)
+
+    bridge = B.DistributedPreparationBridge(SimpleNamespace(run_dir=tmp_path/'run'), receiver)
+    request = dict(preparation=dict(source=dict(commit=base), path_bindings={}))
+    result = dict(artifact_directory=str(tmp_path), git_bundles=[dict(base=base, head=tip, path=bundle.name)],
+                  artifacts={bundle.name: hashlib.sha256(bundle.read_bytes()).hexdigest()})
+    bridge._import_result(result, request)
+    bridge._import_result(result, request)
+    assert git(receiver, 'cat-file', '-t', tip) == 'commit'
+    assert git(receiver, 'rev-parse', 'HEAD', ref).splitlines() == [base, unrelated]
+    empty = tmp_path/'empty'
+    empty.mkdir()
+    git(empty, 'init', '-q')
+    request['preparation']['controller_root'] = str(empty)
+    with pytest.raises(subprocess.CalledProcessError):
+        bridge._import_result(result, request)
+
+
+def test_artifact_transfer_checks_and_encodes_the_bytes_from_one_read(tmp_path, monkeypatch):
+    cache = ArtifactCache(tmp_path/'cache')
+    raw = b'fixed artificial receipt'
+    sha = hashlib.sha256(raw).hexdigest()
+    cache.put({sha: base64.b64encode(raw).decode('ascii')})
+    blob = cache.path(sha)
+    open_path = Path.open
+    reads = []
+
+    def count_reads(path, mode='r', *args, **kwargs):
+        if path == blob and mode == 'rb':
+            reads.append(path)
+        return open_path(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', count_reads)
+    assert cache.get(iter((sha, sha))) == {sha: base64.b64encode(raw).decode('ascii')}
+    assert reads == [blob]
+    blob.write_bytes(b'corrupt receipt')
+    with pytest.raises(ValueError, match='Corrupt cached artifact'):
+        cache.get([sha])
+    assert reads == [blob, blob]
 
 
 def test_import_paired_df_events_replays_one_immutable_artifact(tmp_path):
@@ -1134,7 +1201,9 @@ def test_flatten_new_clone_alternates_handles_deep_chain_without_rewriting_sourc
     assert result.stdout=='fixed' and not result.stderr
     assert all(file.read_bytes()==raw for file,raw in snapshots.items())
 
-def test_pf_provider_sparse_index_keeps_source_and_publication(tmp_path):
+@pytest.mark.parametrize('fixed_pf', [False, True])
+def test_pf_provider_checkout_keeps_source_and_publication(tmp_path, monkeypatch, fixed_pf):
+    from trottertracks import pf_candidate_space
     from trottertracks.pf_distributed_preparation import create_provider_workspace
     from trottertracks.rpe_worker_storage import compact_provider_source,restore_provider_source
     root=tmp_path/'source';root.mkdir()
@@ -1144,12 +1213,25 @@ def test_pf_provider_sparse_index_keeps_source_and_publication(tmp_path):
     (root/'src').mkdir();(root/'src/base.py').write_text('fixed source')
     archive=root/'docs/archive';archive.mkdir(parents=True)
     for i in range(128):(archive/f'{i}.json').write_text(str(i))
+    (root/'presentation.pdf').write_bytes(b'fixed paper')
+    (root/'abe_trotter_project.ipynb').write_bytes(b'fixed notebook')
+    (root/'requirements.txt').write_text('fixed requirements')
     git('add','.');git('commit','-qm','fixed');source=git('rev-parse','HEAD')
+    if fixed_pf:
+        monkeypatch.setattr(pf_candidate_space, 'PORT_SOURCE', source)
     workspace=tmp_path/'provider';create_provider_workspace(root,workspace,source)
-    assert git('config','--bool','index.sparse',cwd=workspace)=='true'
+    if fixed_pf:
+        assert (workspace/'.git/index').read_bytes()[:8] == b'DIRC\0\0\0\4'
+        assert git('count-objects',cwd=workspace).startswith('0 objects')
+        for filename in ('presentation.pdf', 'abe_trotter_project.ipynb'):
+            assert not (workspace/filename).exists()
+            assert git('show',source+':'+filename,cwd=workspace) == (root/filename).read_text()
+    else:
+        assert git('config','--bool','index.sparse',cwd=workspace)=='true'
+        assert (workspace/'.git/index').stat().st_size < (root/'.git/index').stat().st_size/4
+    assert (workspace/'requirements.txt').read_text()=='fixed requirements'
     assert git('config','gc.auto',cwd=workspace)=='0'
     assert git('config','--bool','maintenance.auto',cwd=workspace)=='false'
-    assert (workspace/'.git/index').stat().st_size < (root/'.git/index').stat().st_size/4
     assert not (workspace/'docs/archive').exists()
     (workspace/'src/new.py').write_text('candidate evidence')
     git('add','src/new.py',cwd=workspace)
@@ -1159,6 +1241,21 @@ def test_pf_provider_sparse_index_keeps_source_and_publication(tmp_path):
     assert (workspace/'src/base.py').read_text()=='fixed source'
     assert (workspace/'src/new.py').read_text()=='candidate evidence'
     assert git('show',source+':docs/archive/71.json',cwd=workspace)=='71'
+
+
+def test_repeated_pf_signal_input_keeps_the_same_bytes_and_mtime(tmp_path):
+    import os
+    from trottertracks.pf_distributed_preparation import put
+
+    path = tmp_path/'PF_SIGNALS.INPUT.json'
+    value = {'input': '固定'}
+    put(path, value, if_changed=True)
+    os.utime(path, (1, 1))
+    original = path.read_bytes(), path.stat().st_mtime_ns
+    put(path, value, if_changed=True)
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    put(path, {'input': '更新'}, if_changed=True)
+    assert json.loads(path.read_bytes()) == {'input': '更新'}
 
 
 def test_independent_pf_hold_retains_the_same_candidate_for_resume(tmp_path, monkeypatch):
@@ -1451,3 +1548,199 @@ def test_bundle_recipe_lock_lives_only_during_build_and_cache_hit(tmp_path):
         with patch.object(B.threading,'Lock',side_effect=AssertionError('warm bundle needs no lock')):
             assert pack()==first
     assert not bridge.bundle_locks
+
+
+def test_local_pf_signal_checkout_retains_tip_but_omits_shared_history_bytes(tmp_path, monkeypatch):
+    import random
+    from trottertracks.rpe_metadata_bundle import restore_bundle
+    from trottertracks.rpe_preparation_worker import _clone, _verify_fixed_git_inputs
+
+    fixed = tmp_path/'fixed'
+    fixed.mkdir()
+
+    def git(root, *args):
+        return subprocess.check_output(['git', '-C', str(root), '-c', 'user.name=fixture',
+            '-c', 'user.email=fixture@example.invalid', *args], text=True).strip()
+
+    git(fixed, 'init', '-q')
+    (fixed/'provider.py').write_text('# fixed scientific source')
+    git(fixed, 'add', '.')
+    git(fixed, 'commit', '-qm', 'fixed')
+    source = git(fixed, 'rev-parse', 'HEAD')
+    (fixed/'history.bin').write_bytes(random.Random(1).randbytes(1024*1024))
+    git(fixed, 'add', '.')
+    git(fixed, 'commit', '-qm', 'historical receipt')
+    producer = git(fixed, 'rev-parse', 'HEAD')
+    git(fixed, 'checkout', '-q', source)
+    workspace = tmp_path/'provider'
+    git(fixed, 'clone', '--shared', '-q', str(fixed), str(workspace))
+    (workspace/'plan.json').write_text('{"candidate": "same"}')
+    git(workspace, 'add', '.')
+    git(workspace, 'commit', '-qm', 'plan')
+    plan = git(workspace, 'rev-parse', 'HEAD')
+    history = subprocess.check_output(['git','-C',str(fixed),'show',producer+':history.bin'])
+    locators = [dict(commit=producer,path='history.bin',sha256=hashlib.sha256(history).hexdigest()),
+                dict(commit=plan,path='plan.json',sha256=hashlib.sha256((workspace/'plan.json').read_bytes()).hexdigest())]
+    shared = str(fixed/'.git/objects')
+    cache = ArtifactCache(tmp_path/'cache')
+    executor = SimpleNamespace(artifact_cache=cache,run_dir=tmp_path/'run',
+        local_shared_git_object_directories=shared,local_shared_preparation_providers={'PF_SIGNALS'})
+    settings = {'stable_input_bundle':True, 'bundle_fixed_source_only':True,
+                'local_shared_git_inputs':True}
+    bridge = B.DistributedPreparationBridge(executor, workspace, settings)
+    monkeypatch.setenv('GIT_ALTERNATE_OBJECT_DIRECTORIES', shared)
+    monkeypatch.setenv('RPE_PBS_FIXED_INPUT_GIT_ALTERNATES', shared)
+    old, = bridge._bundle(workspace, source, locators, tracked_workspace=True, provider='PF_AUDIT')
+    new, = bridge._bundle(workspace, source, locators, tracked_workspace=True, provider='PF_SIGNALS')
+    assert old['ref'] == new['ref'] and new['checkout_input_head']
+    assert cache.path(new['sha256']).stat().st_size < 8192
+    assert cache.path(old['sha256']).stat().st_size > 1024*1024
+    receiver = tmp_path/'metadata.git'
+    subprocess.run(['git','init','--bare','-q',str(receiver)],check=True)
+    restore_bundle(receiver,cache.path(new['sha256']),new['sha256'],required_ref=new['ref'])
+    worker = _clone(fixed,tmp_path/'worker',[new],cache,source_files=['provider.py'])
+    assert git(worker,'rev-parse','HEAD') == git(workspace,'rev-parse',old['ref'])
+    assert (worker/'plan.json').read_text() == (workspace/'plan.json').read_text()
+    _verify_fixed_git_inputs(worker,locators)
+    assert bridge._bundle(workspace,source,locators,tracked_workspace=True, provider='PF_SIGNALS') == [new]
+    from trottertracks.rpe_preparation_retention import restore
+    fresh = ArtifactCache(tmp_path/'restored')
+    req = {'preparation':{'source':{'commit':source},'controller_root':str(workspace),
+                         'input_hashes':locators,'input_git_bundles':[new]}}
+    restore(req,new['sha256'],cache_directory=fresh.root)
+    assert fresh.path(new['sha256']).read_bytes() == cache.path(new['sha256']).read_bytes()
+
+
+def test_new_pf_workspace_waits_for_independent_storage_admission(monkeypatch):
+    from trottertracks.pf_distributed_preparation import require_new_provider_workspace_capacity
+    from trottertracks.pr_candidate_completion import PreparationWait
+
+    storage = {'accepting_new_jobs':False,'reason':'STORAGE_LIMIT_REACHED'}
+    runtime = SimpleNamespace(executor=SimpleNamespace(hosts={'local':{'resource_report':{'storage':storage}}}))
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1')
+    with pytest.raises(PreparationWait,match='PF_NEW_WORKSPACE_STORAGE_HOLD'):
+        require_new_provider_workspace_capacity(runtime)
+    storage['accepting_new_jobs'] = True
+    require_new_provider_workspace_capacity(runtime)
+    storage['accepting_new_jobs'] = False
+    monkeypatch.delenv('RPE_PBS_INDEPENDENT_PREPARATION')
+    require_new_provider_workspace_capacity(runtime)
+
+
+@pytest.mark.parametrize('error', [
+    OSError(5,'artificial temporary I/O fault'),
+    subprocess.CalledProcessError(1,['git','unbundle'],stderr=b'artificial Git import failure'),
+    subprocess.TimeoutExpired(['git','show'],1),
+])
+def test_received_preparation_import_error_waits_for_exact_original_result(tmp_path, error):
+    from trottertracks.pr_candidate_completion import PreparationWait, Held
+    from unittest.mock import Mock
+    stage = 'PF_SIGNALS'
+    job = 'prep-'+'a'*24
+    request = {'preparation':{'provider':stage,'source':{'commit':'f'*40}}}
+    result = {'status':'PREPARATION_COMPLETE','git_bundles':[]}
+    executor = SimpleNamespace(run_dir=tmp_path, adopt_preparation=Mock(),
+                               preparation_result=Mock(return_value=result))
+    bridge = B.DistributedPreparationBridge(executor,tmp_path)
+    completion = SimpleNamespace(log=Mock())
+    with patch.object(bridge,'_import_result',side_effect=error):
+        with pytest.raises(PreparationWait,match='PREPARATION_RESULT_IMPORT_PENDING') as waiting:
+            bridge._adopt_received_stage(completion,tmp_path,stage,job,request,result)
+    assert not (tmp_path/(stage+'.RETURN.json')).exists()
+    executor.adopt_preparation.assert_not_called()
+    assert C.read(tmp_path/(stage+'.IMPORT_WAIT.json'))['job_id']==job
+    with patch.object(bridge,'received_stage',return_value=True):
+        assert bridge.received_after_reservation_stop(tmp_path,str(waiting.value))
+    # A fixed scientific mismatch still stays held, never promoted to an I/O retry.
+    with patch.object(bridge,'_import_result',side_effect=ValueError('fixed source differs')):
+        with pytest.raises(Held,match='PREPARATION_RESULT_MISMATCH') as mismatch:
+            bridge._adopt_received_stage(completion,tmp_path,stage,job,request,result)
+        assert not isinstance(mismatch.value,PreparationWait)
+    with patch.object(bridge,'_import_result') as restore:
+        receipt=bridge._adopt_received_stage(completion,tmp_path,stage,job,request,result)
+        restore.assert_called_once_with(result,request)
+    assert receipt['job_id']==job and receipt['automatic_retry'] is False
+    executor.adopt_preparation.assert_called_once_with(job)
+
+
+@pytest.mark.parametrize('fixed_pf', [False,True])
+def test_shared_provider_source_keeps_candidate_git_and_evidence_private(tmp_path,monkeypatch,fixed_pf):
+    from trottertracks import pf_candidate_space
+    from trottertracks import pf_distributed_preparation as PF
+    from trottertracks.rpe_worker_storage import compact_provider_source,restore_provider_source
+    root=tmp_path/'original';root.mkdir()
+    def git(where,*args):
+        return subprocess.check_output(['git','-C',str(where),'-c','user.name=fixture',
+            '-c','user.email=fixture@example.invalid',*args],text=True,stderr=subprocess.PIPE).strip()
+    git(root,'init')
+    (root/'src').mkdir();(root/'src/base.py').write_text('fixed python\n')
+    (root/'scripts').mkdir();(root/'scripts/task.sh').write_text('#!/bin/sh\n')
+    (root/'scripts/task.sh').chmod(0o755)
+    (root/'docs/archive').mkdir(parents=True);(root/'docs/archive/old.json').write_text('{}')
+    (root/'requirements.txt').write_text('fixed root')
+    git(root,'add','.');git(root,'commit','-qm','fixed')
+    source=git(root,'rev-parse','HEAD')
+    if fixed_pf:monkeypatch.setattr(pf_candidate_space,'PORT_SOURCE',source)
+    cache=tmp_path/'cache'
+    owners=[tmp_path/f'candidate-{i}' for i in range(2)]
+    for owner in owners:
+        owner.mkdir();PF.create_provider_workspace(root,owner/'provider_workspace',source,shared_cache=cache)
+        PF.put(owner/'PROVIDER_SOURCE.json',dict(root=str(root),source=source))
+    a,b=[p/'provider_workspace' for p in owners]
+    assert (a/'src/base.py').samefile(b/'src/base.py')
+    assert not (a/'src/base.py').samefile(root/'src/base.py')
+    assert not (a/'src/base.py').stat().st_mode&0o222
+    assert (a/'scripts/task.sh').stat().st_mode&0o111
+    assert git(a,'status','--porcelain')==git(b,'status','--porcelain')==''
+    assert not (a/'.git/index').samefile(b/'.git/index')
+    if fixed_pf:
+        first={p.name:p for p in (a/'.git').glob('sharedindex.*')}
+        second={p.name:p for p in (b/'.git').glob('sharedindex.*')}
+        assert first and any(p.samefile(second[name]) for name,p in first.items() if name in second)
+    evidence=a/'docs/research/generated.json';evidence.parent.mkdir(parents=True)
+    evidence.write_text('unique evidence')
+    git(a,'add','--sparse','--','docs/research/generated.json')
+    git(a,'commit','-qm','candidate output')
+    assert git(b,'rev-parse','HEAD')==source
+    assert git(a,'show','HEAD:docs/research/generated.json')=='unique evidence'
+    assert git(a,'show',source+':docs/archive/old.json')=='{}'
+    if fixed_pf:
+        assert any(p.exists() and p.samefile(second[name]) for name,p in first.items() if name in second)
+    compact_provider_source(a,source)
+    assert not (a/'src/base.py').exists() and evidence.read_text()=='unique evidence'
+    restore_provider_source(a)
+    assert (a/'src/base.py').samefile(b/'src/base.py')
+    assert git(a,'status','--porcelain')==''
+
+
+def test_existing_pf_source_adopts_only_byte_identical_files(tmp_path):
+    from trottertracks import pf_distributed_preparation as PF
+    root=tmp_path/'source';root.mkdir()
+    def git(where,*args):
+        return subprocess.check_output(['git','-C',str(where),'-c','user.name=fixture',
+            '-c','user.email=fixture@example.invalid',*args],text=True,stderr=subprocess.PIPE).strip()
+    git(root,'init');(root/'src').mkdir()
+    for name in ('same.py','changed.py'):(root/'src'/name).write_text('fixed')
+    git(root,'add','.');git(root,'commit','-qm','fixed');source=git(root,'rev-parse','HEAD')
+    owner=tmp_path/'owner';owner.mkdir()
+    workspace=owner/'provider_workspace'
+    PF.create_provider_workspace(root,workspace,source)
+    (workspace/'src/changed.py').write_text('unique')
+    assert PF.adopt_provider_source_cache(root,workspace,source,tmp_path/'cache')>0
+    template=Path(PF.read(owner/'SHARED_PROVIDER_SOURCE.json')['template'])
+    assert (workspace/'src/same.py').samefile(template/'src/same.py')
+    assert (workspace/'src/changed.py').read_text()=='unique'
+    assert not (workspace/'src/changed.py').samefile(template/'src/changed.py')
+    assert (root/'src/changed.py').read_text()=='fixed'
+
+
+def test_pf_source_sharing_only_uses_independent_molecule_cache(tmp_path,monkeypatch):
+    from trottertracks.pf_distributed_preparation import provider_source_cache
+    molecule=tmp_path/'molecules/H4';leaf=molecule/('b'*20)/'independent-search/parts/part/pf_auto/candidates/id/pf_auto/pf_completion'
+    leaf.mkdir(parents=True)
+    runtime=SimpleNamespace(settings={'local_shared_git_inputs':True})
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1')
+    assert provider_source_cache(leaf,runtime)==molecule/'cache/pf-provider-source-v1'
+    assert provider_source_cache(tmp_path/'other',runtime) is None
+    runtime.settings['local_shared_git_inputs']=False
+    assert provider_source_cache(leaf,runtime) is None

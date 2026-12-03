@@ -1,7 +1,9 @@
 """Evaluate a prepared H-chain Q3 request with the fixed scoped evaluator."""
 
 import argparse
+from collections import OrderedDict
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from fractions import Fraction
 import hashlib
 import gzip
@@ -180,7 +182,73 @@ def h2_terminal_shot_minimum(route, candidate, compiler, axes):
     return minimum_terminal_shots(M, h, EPSILON, noise_factor=terminal_noise_factor(raw["real"], raw["imag"]))
 
 
-def request_inputs(request, *, expected_compiler=None):
+def verified_input_document(name, sha, raw):
+    if hashlib.sha256(raw).hexdigest() != sha:
+        raise ValueError(f"Prepared {name} bytes differ from the Q3 assignment")
+    return json.loads(raw)
+
+
+@dataclass(slots=True)
+class _VerifiedQ3Input:
+    text: str
+    document: object
+    size: int
+    files: set = field(default_factory=set)
+
+
+class Q3HistoryInputCache:
+    """Reuse checked Q3 inputs during one history import."""
+
+    def __init__(self):
+        self._entries = OrderedDict()
+        self._size = 0
+
+    def _document(self, name, sha, text, raw=None):
+        previous = self._entries.get(sha)
+        if previous is not None and text == previous.text:
+            self._entries.move_to_end(sha)
+            return previous
+        if raw is None:
+            raw = text.encode("utf-8")
+        document = verified_input_document(name, sha, raw)
+        size = len(raw)
+        entry = _VerifiedQ3Input(text, document, size)
+        limit = 32 * 1024**2
+        if previous is None and size <= limit:
+            while len(self._entries) >= 256 or self._size + size > limit:
+                _, discarded = self._entries.popitem(last=False)
+                self._size -= discarded.size
+            self._entries[sha] = entry
+            self._size += size
+        return entry
+
+    def inline(self, name, item):
+        return self._document(name, item["sha256"], item["json"]).document
+
+    def cas(self, root, name, item):
+        from trottertracks.rpe_preparation_artifacts import ArtifactCache, artifact_hash
+
+        if set(item) != {"sha256"}:
+            raise ValueError("Invalid H-chain CAS reference")
+        sha = artifact_hash(item["sha256"])
+        path = root / sha[:2] / sha
+        identity = ArtifactCache._identity(path)
+        # Coarse timestamps can alias multiple writes to a recently touched file.
+        stable = time.time_ns() - max(identity[-2:]) >= 1_000_000_000
+        entry = self._entries.get(sha)
+        if not stable or entry is None or identity not in entry.files:
+            raw = path.read_bytes()
+            if ArtifactCache._identity(path) != identity:
+                raise ValueError("H-chain CAS input changed during verification")
+            entry = self._document(name, sha, raw.decode("utf-8"), raw)
+            if stable:
+                entry.files.add(identity)
+        else:
+            self._entries.move_to_end(sha)
+        return dict(sha256=sha, json=entry.text), entry.document
+
+
+def request_inputs(request, *, expected_compiler=None, read_inline_input=None):
     route = request["route"]
     if route["kind"] != KIND or route["view_commit"] != RISK_COMMIT:
         raise ValueError("Wrong scoped Q3 route or risk source")
@@ -198,14 +266,17 @@ def request_inputs(request, *, expected_compiler=None):
             if set(item) != {"sha256"} or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
                 raise ValueError("Invalid H-chain CAS reference")
             raw = (Path(request["hchain_input_cache"]) / sha[:2] / sha).read_bytes()
+        elif read_inline_input is not None:
+            documents[name] = read_inline_input(name, item)
+            continue
         else:
             raw = item["json"].encode("utf-8")
-        if hashlib.sha256(raw).hexdigest() != sha:
-            raise ValueError(f"Prepared {name} bytes differ from the Q3 assignment")
-        documents[name] = json.loads(raw)
+        documents[name] = verified_input_document(name, sha, raw)
     config, signals, registry = (documents[name] for name in ("configuration", "signal_packet", "registered_prices"))
     name = METHOD_LABELS[request["method"]]
     M, h, target = signals["M"], signals["h"], signals["target"]
+    if expected_compiler is not None and signals["compiler"] != expected_compiler:
+        raise ValueError("Scoped Q3 compiler differs from the current price contract")
     binding = config["spec"]["binding"]
     owner = route["scope_owner"]
     if (type(M) is not int or M < 0 or not 0 < h < math.inf or not math.isfinite(target)
