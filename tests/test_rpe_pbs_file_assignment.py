@@ -1612,6 +1612,26 @@ def test_clean_release_update_reuses_fixed_run_and_named_reservations(tmp_path, 
     with pytest.raises(ValueError,match='RUN STOP'):
         assignment.verify_interrupted_attachment(root,spec,plan,recovery)
 
+    # The version-update fence must not make a later authorized recovery
+    # impossible if the *new* session's physical reservation actually ends.
+    active = {}
+    for _,_,_,spec,root in new:
+        host=spec['profile']['host_id']
+        token=active[host]=spec['token']
+        directory=root/'allocations'/token
+        receipt=physical[host]
+        put(directory/'ALLOCATION_END.json',dict(token=token,physical_token=receipt['token'],
+            job_id=receipt['job_id'],job_state='F',job_name='RPE'+receipt['token'][:12]))
+    ended=assignment.ended_inventory(path,active)
+    assert ended['status']=='PASS'
+    target=tmp_path/'after-physical-exit'
+    assignment.prepare_interrupted_resume(tmp_path/'new',target,ended,
+        {host:'replacement-'+host for host in hosts},['/tmp/recovery-inbox'],'/new/fixed-gateway')
+    for _,packet,_,spec,root in assignment.selected_packets(target)[2]:
+        assert 'replay_pilot' not in spec['reason']
+        assert 'release_update_reservation_fence' not in spec['reason']
+        assignment.verify_interrupted_attachment(root,spec,plan,assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume'])
+
 
 def test_peer_cost_hints_use_only_adopted_passes_and_other_packages(tmp_path):
     with sqlite3.connect(':memory:') as db:
@@ -1707,5 +1727,10 @@ def test_release_update_preserves_legacy_pf_plan_and_fixed_q3_adapter(tmp_path, 
     assert new['profile']['pbs']['offline_plan']==spec['profile']['pbs']['offline_plan']
     assert new['profile']['pbs']['offline_controller_overlay']==spec['profile']['pbs']['offline_controller_overlay']
     assert assignment.read(path)==plan
+    original_replay=deepcopy(spec)
+    original_replay['reason']['replay_pilot']=new['reason']['replay_pilot']
+    retained=assignment.released_worker_spec(original_replay,'d'*32,bindings[host],update,peers={})
+    assert 'release_update_reservation_fence' not in retained['reason']
+    assert assignment.interrupted_worker_spec(retained)['reason']['replay_pilot']==original_replay['reason']['replay_pilot']
     recovery=dict(previous=sessions,selected={host:new['token']},release_update=update,release_bindings=bindings,peer_cost_jobs={})
     assignment.verify_interrupted_attachment(root,new,plan,recovery)

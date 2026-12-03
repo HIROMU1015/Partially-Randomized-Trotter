@@ -1006,7 +1006,25 @@ def released_worker_spec(before, token, binding, update, *, peers=None):
     result.pop('managed_handoff', None)
     result['managed_reservation'] = dict(slot=binding['slot'], minimum_remaining_seconds=
         (before.get('managed_reservation') or {}).get('minimum_remaining_seconds',30))
-    result['reason']['replay_pilot'] = {k:binding[k] for k in ('token','job_id')}
+    fence = {k:binding[k] for k in ('token','job_id')}
+    reason = result['reason']
+    if 'replay_pilot' in reason and reason['replay_pilot'] != fence:
+        raise ValueError('Release update differs from an existing reservation fence')
+    if 'replay_pilot' not in reason:
+        # This fence belongs to this one transport handoff, not to a
+        # future recovery after the physical PBS reservation terminates.
+        reason['release_update_reservation_fence'] = True
+    reason['replay_pilot'] = fence
+    return result
+
+
+def interrupted_worker_spec(before):
+    """Retire only a previously completed transport-update reservation fence."""
+    result = deepcopy(before)
+    reason = result.get('reason', {})
+    if reason.get('release_update_reservation_fence') is True:
+        reason.pop('release_update_reservation_fence')
+        reason.pop('replay_pilot', None)
     return result
 
 
@@ -1118,7 +1136,7 @@ def verify_interrupted_attachment(root, spec, plan, resume):
         else:
             def fixed_fields(value):
                 return {k:v for k,v in value.items() if k not in ('token','managed_reservation','managed_handoff')}
-            if fixed_fields(before) != fixed_fields(spec) or not spec.get('managed_reservation'):
+            if fixed_fields(interrupted_worker_spec(before)) != fixed_fields(spec) or not spec.get('managed_reservation'):
                 raise ValueError('Interrupted recovery changed the fixed worker or resources')
         exact_file(record, encode(resume))
 
@@ -1234,7 +1252,7 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
         python = read(run/'distributed/pbs/SETTINGS.json')['gateway_python']
         for _, path, delivery, before, _ in packets:
             host = before['profile']['host_id']
-            spec = deepcopy(before)
+            spec = interrupted_worker_spec(before)
             spec.pop('managed_handoff', None)
             spec['managed_reservation'] = dict(slot=reservations[host], minimum_remaining_seconds=
                 (before.get('managed_reservation') or {}).get('minimum_remaining_seconds',30))
