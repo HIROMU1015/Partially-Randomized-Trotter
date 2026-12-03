@@ -508,16 +508,25 @@ def _hchain_price_workload(path, sha, stage, source, targets):
     if (not isinstance(selected,list) or not selected or
             len({tuple(target) for target in selected})!=len(selected)):
         raise ValueError('Invalid H-chain resource target list')
+    return hchain_price_workload_from_cells(plan, stage, source, [(cells[cid], index) for cid,index in selected])
+
+
+def hchain_price_workload_from_cells(plan, stage, source, selected):
+    """The price admission planner and fixed packet reader share this load proxy."""
     costs=[];shapes=set()
-    for cid,index in selected:
-        cell=cells[cid];q=cell['q'];prefix=cell['prefix'];outer=cell['R_outer'] or 0
+    for cell,index in selected:
+        q=cell['q'];prefix=cell['prefix'];outer=cell['R_outer'] or 0
         paths=plan['scope']['price_paths'] if cell['method']=='PR' else 1
+        # Match the H2 provider's already fixed independent validation looks.
+        if (stage=='audit' and plan.get('h2_price_stopping') is True and cell['method']=='PR'
+                and outer>2 and q in (9,14)):
+            paths=32
         if (type(index) is not int or not 0<=index<paths or type(q) is not int or q<1
                 or type(prefix) is not int or prefix<0 or type(outer) is not int or outer<0):
             raise ValueError('Invalid H-chain workload metadata')
-        # Same non-scientific load proxy as the existing price priority.
         costs.append(q*(prefix+1)+q*outer)
         shapes.add(json.dumps([cell['method'],cell.get('formula')],sort_keys=True,separators=(',',':')))
+    if not costs:raise ValueError('Empty H-chain workload')
     binding=hashlib.sha256(json.dumps(dict(binding=plan.get('binding'),compiler=plan.get('compiler'),
         system=plan['scope'].get('system')),sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return dict(family='HCHAIN_PRICE_LOAD_V1',shape=[binding,*sorted(shapes)],stage=stage,
@@ -779,7 +788,9 @@ class PreparationForecastIndex:
         return result
 
     def forecast(self, request, *, cpu_count=None, host=None):
-        target=preparation_workload(request)
+        return self.forecast_workload(preparation_workload(request),cpu_count=cpu_count,host=host)
+
+    def forecast_workload(self, target, *, cpu_count=None, host=None):
         if not target:return {}
         cache=self.group_caches.get(_forecast_group(target))
         return dict(cache(json.dumps(target,sort_keys=True,separators=(',',':')),cpu_count,host)) if cache else {}

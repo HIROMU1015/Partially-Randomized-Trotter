@@ -564,3 +564,35 @@ def test_h2_price_import_failure_retries_the_same_target_with_corrected_source(t
     log.write_text('  File "/fixed/h2_df_worker.py", line 1, in price\n' + log.read_text())
     assert preparation.recover_failed_batch(executor, job, tmp_path, budgets, h2_bootstrap_recovery=recovery) is None
     assert len(issued) == 1
+
+
+def test_h2_price_admission_ranks_inside_validation_look_before_reserving(monkeypatch):
+    import run_rpe_hchain_round as runner
+    from trottertracks.rpe_q3_resources import hchain_price_workload_from_cells
+    def cell(name, q, outer):
+        return dict(id=name, method='PR',formula='2nd',prefix=0,q=q,R_outer=outer)
+    slow=cell('slow',9,10000);fast=cell('fast',9,5);anchor=cell('anchor',1,1)
+    plan=dict(h2_price_stopping=True,scope={'system':'H2','price_paths':8},designs=[
+        dict(adaptive_status='WAITING_FOR_VALIDATION',holdout=slow),
+        dict(adaptive_status='WAITING_FOR_VALIDATION',holdout=fast)])
+    source='fixed-worker'; settings={'provider_source':{'commit':source}}
+    observations=[dict(host='local',completed=True,cpu_count=2,elapsed_seconds=t,
+        workload=hchain_price_workload_from_cells(plan,'audit',source,[(c,0)]))
+        for c,t in ((slow,500.),(fast,2.))]
+    work={('audit','slow',0):slow,('audit','fast',31):fast,('compile','anchor',0):anchor}
+    issued=[]
+    monkeypatch.setattr(runner,'batch_definition',lambda _e,_p,b,*_:dict(request=b[0][1],budget='UNLIMITED',contract={}))
+    executor=SimpleNamespace(_user_stop_requested=lambda:False,submit_preparation=lambda request,**_:issued.append(request['id']) or request['id'],
+        distributed={'preparation_resource_observations':observations})
+    seen,pending,requests=set(),set(),{}
+    budgets={'audit':'UNLIMITED','compile':'UNLIMITED'}
+    assert runner.submit_price_probes(executor,plan,work,settings,budgets,seen,pending,requests,None,pending_limit=1)
+    assert issued==['fast']
+    pending.clear()
+    assert runner.submit_price_probes(executor,plan,work,settings,budgets,seen,pending,requests,None,pending_limit=1)
+    assert issued==['fast','slow']
+    pending.clear()
+    assert not runner.submit_price_probes(executor,plan,work,settings,budgets,seen,pending,requests,None,pending_limit=1)
+    assert issued==['fast','slow','anchor']
+    assert hchain_price_workload_from_cells(plan,'audit',source,[(fast,31)])['peak_units']==54
+    with pytest.raises(ValueError):hchain_price_workload_from_cells(plan,'audit',source,[(fast,32)])

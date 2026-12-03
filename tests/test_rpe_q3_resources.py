@@ -971,3 +971,21 @@ def test_independent_cold_q3_headroom_keeps_unrelated_preparation_slots():
     _,offer=R.decide_slots(p,prev,resources(96,memory,memory),[],f,now=1)
     assert offer['admitted_task_class_slots']=={q3:1,prep:88}
     assert q3 in offer['cold_q3_trial_classes']
+
+
+def test_h2_extended_validation_looks_keep_detailed_packet_workload(tmp_path):
+    import hashlib
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+    cache=ArtifactCache(tmp_path/'cas')
+    cell=dict(id='probe',q=9,prefix=0,R_outer=34957,method='PR',formula='2nd')
+    plan=dict(scope=dict(system='H2',price_paths=8),h2_price_stopping=True,
+              binding={'synthetic':True},designs=[dict(anchors=[],holdout=cell)])
+    raw=json.dumps(plan).encode();sha=hashlib.sha256(raw).hexdigest();p=tmp_path/sha;p.write_bytes(raw);cache.put_file(p,sha)
+    def req(i):
+        return {'preparation':{'provider':'HCHAIN_SCOPED','stage':'audit','source':{'commit':'fixed'},
+                'inputs':{'PLAN.json':sha},'command':['--targets',json.dumps([['probe',i]])]}}
+    expected=R.preparation_workload(req(0),artifact_cache=cache)
+    assert expected['peak_units']==314622
+    for i in (8,15,16,31):
+        assert R.preparation_workload(req(i),artifact_cache=cache)==expected
+    assert R.preparation_workload(req(32),artifact_cache=cache) is None

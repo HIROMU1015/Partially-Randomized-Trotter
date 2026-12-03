@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -240,11 +241,61 @@ def task_graph(executor, plan, run, worker, settings, budgets):
     return dict(tasks=definitions)
 
 
+def ordered_h2_price_probes(executor, plan, work, settings):
+    """Complete the issued validation look first; rank its paths before admission.
+
+    Use current same-class timings where available, and a same-stage empirical
+    rate or the existing circuit-size proxy otherwise. No eligibility, sampling
+    path, stopping decision, or candidate exclusion is changed.
+    """
+    from statistics import median
+    from trottertracks.rpe_q3_resources import PreparationForecastIndex, hchain_price_workload_from_cells
+    validation = {d['holdout']['id'] for d in plan.get('designs', ())
+                  if d.get('adaptive_status')=='WAITING_FOR_VALIDATION' and d.get('holdout')}
+    distributed = getattr(executor,'distributed',{})
+    observations = distributed.get('preparation_resource_observations') or ()
+    source = (settings.get('provider_source') or {}).get('commit')
+    local = (distributed.get('preparation_profiles') or {}).get('local') or {}
+    profiles = local.get('preparation_profiles') or ()
+    cpus = {p.get('stage'):p.get('profile',{}).get('task_cpu_count') for p in profiles
+            if p.get('provider')=='HCHAIN_SCOPED' and p.get('source_commit')==source}
+    index = getattr(executor,'_preparation_forecast_index',None)
+    forecast = index[1] if index is not None and index[0] is observations else PreparationForecastIndex(observations)
+    rates = {}
+    for item in observations:
+        w=item.get('workload') or {}; elapsed=item.get('elapsed_seconds'); units=w.get('total_units')
+        if (item.get('completed') is True and item.get('host')=='local' and w.get('source')==source
+                and w.get('family')=='HCHAIN_PRICE_LOAD_V1' and type(units) is int and units>0
+                and type(elapsed) in (int,float) and math.isfinite(elapsed) and elapsed>0):
+            rates.setdefault(w.get('stage'),[]).append(elapsed/units * max(1,(item.get('cpu_count') or 1)/(cpus.get(w.get('stage')) or item.get('cpu_count') or 1)))
+    by_stage={k:median(v) for k,v in rates.items()}
+    global_rate=median([x for v in rates.values() for x in v]) if rates else None
+    ranked=[]
+    for order,(key,cell) in enumerate(work.items()):
+        stage,cid,path=key
+        try:
+            target=hchain_price_workload_from_cells(plan,stage,source,[(cell,path)])
+            estimate=forecast.forecast_workload(target,cpu_count=cpus.get(stage),host='local').get('seconds')
+            if estimate is None:
+                rate=by_stage.get(stage,global_rate)
+                estimate=max(1,target['total_units']*rate) if rate is not None else target['total_units']
+            size=circuit_size(cell)
+        except (KeyError,TypeError,ValueError):
+            # Legacy/mock metadata: retain original ordering, never drop a task.
+            estimate, size = float('inf'), (0,0)
+        ranked.append(((0 if cid in validation else 1,estimate,*size,order),key,cell))
+    return [(key,cell) for _,key,cell in sorted(ranked)]
+
+
 def submit_price_probes(executor, plan, work, settings, budgets, seen, pending, requests, dynamic_ranks,
                         *, pending_limit=None):
     if executor._user_stop_requested():
         return False
-    ordered = work.items() if pending_limit is not None else sorted(work.items(), key=lambda item: circuit_size(item[1]))
+    eligible_work = {key:cell for key,cell in work.items() if budgets.get(key[0]) and key not in seen}
+    if pending_limit is not None and plan.get('h2_price_stopping') is True:
+        ordered = ordered_h2_price_probes(executor,plan,eligible_work,settings)
+    else:
+        ordered = eligible_work.items() if pending_limit is not None else sorted(eligible_work.items(), key=lambda item: circuit_size(item[1]))
     for key, cell in ordered:
         stage, _, index = key
         if not budgets.get(stage) or key in seen:
