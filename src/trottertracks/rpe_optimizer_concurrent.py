@@ -89,6 +89,7 @@ def readiness_retry_seconds(decision):
     return LIVE_READINESS_RETRY_SECONDS
 
 _CHECK_PENDING = object()
+_PROBE_HOST_PENDING = object()
 _REUSE_HISTORY_LOCK = threading.Lock()
 _REUSE_HISTORY = {}
 
@@ -948,13 +949,19 @@ class ConcurrentExecutor(O.Executor):
         s = self.state
         return s.active + queued_count(s,'q3') < self._standby_capacity() + self._standby_headroom()
 
+    def _standby_probe_ready(self):
+        if getattr(self, '_awaiting_probe_revision', None) != getattr(self.state, 'probe_revision', 0):
+            return True
+        retry_at = getattr(self, '_standby_probe_retry_at', None)
+        return retry_at is not None and time.monotonic() >= retry_at
+
     def _standby_method_turn(self):
         """Shared speculative window: prioritize the least supplied active method."""
         s = self.state
         competing = [method for method,view in getattr(s,'standby_views',{}).items()
                      if method != self.method and getattr(view,'standby',None)
                      and not view._budget_reserved()
-                     and (getattr(view,'_awaiting_probe_revision',None) != getattr(s,'probe_revision',0))]
+                     and view._standby_probe_ready()]
         # Fairness reserves the last shared positions. An idle selector
         # must not hold an otherwise empty window hostage.
         remaining=self._standby_capacity()+self._standby_headroom()-s.active-queued_count(s,'q3')
@@ -2639,8 +2646,7 @@ class DistributedExecutor(ConcurrentExecutor):
         return min(maximum, max(self.live_readiness_workers, ceil(missing * min(1., seconds / horizon))))
 
     def _standby_can_fill(self):
-        return (getattr(self, '_awaiting_probe_revision', None) !=
-                getattr(self.state, 'probe_revision', 0) and super()._standby_can_fill())
+        return self._standby_probe_ready() and super()._standby_can_fill()
 
     def _host_readiness_limit(self, host):
         window = self._live_readiness_window()
@@ -2732,11 +2738,13 @@ class DistributedExecutor(ConcurrentExecutor):
         # requests are still in dry-check. Leave pending proposals unreserved.
         waiting = []
         added = 0
+        retry_at = None
         with self.state.cv:
             revision = getattr(self.state, 'probe_revision', 0)
+            standby = getattr(self, 'standby', None)
         while True:
             with self.state.cv:
-                if not self._standby_can_fill():
+                if getattr(self, 'standby', None) is not standby or not self._standby_can_fill():
                     break
                 if self._budget_reserved() or self._user_stop_requested():
                     self.standby.clear()
@@ -2744,16 +2752,20 @@ class DistributedExecutor(ConcurrentExecutor):
                     break
                 proposal = self.standby.popleft()
             task = self._enqueue(proposal, defer_readiness=True)
-            if task is _CHECK_PENDING:
+            if task is _CHECK_PENDING or task is _PROBE_HOST_PENDING:
                 waiting.append(proposal)
+                if task is _PROBE_HOST_PENDING:
+                    retry_at = time.monotonic() + LIVE_READINESS_RETRY_SECONDS
                 if len(waiting) >= self._live_readiness_window():
                     break
             elif task:
                 added += 1
         with self.state.cv:
-            if waiting:
-                self.standby.extendleft(reversed(waiting))
+            if waiting and self.standby is standby:
+                standby.extendleft(reversed(waiting))
                 self._awaiting_probe_revision = revision
+                # Admission can return without publishing a dry-check result.
+                self._standby_probe_retry_at = retry_at
         if added:
             self.log(event='Q3_STANDBY_REFILL', added=added, remaining=len(self.standby))
 
@@ -5110,6 +5122,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 self.eligibility_holds[job.name] = eligibility
                 if readiness_hold_signature(previous_hold) != readiness_hold_signature(eligibility):
                     self.log(event='HOST_ELIGIBILITY_HOLD', job=job.name, eligibility=compact_hold_diagnostic(eligibility))
+                if defer_readiness and not demand and eligibility['reasons'] == ['Q3_NO_ACCEPTING_PROBE_HOST']:
+                    return _PROBE_HOST_PENDING
                 return False
             self.eligibility_holds.pop(job.name, None)
             if row and row['state'] == 'QUEUED':
