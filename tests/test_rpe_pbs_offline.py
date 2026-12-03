@@ -2113,7 +2113,12 @@ def test_fresh_foreign_storage_receipt_preserves_real_age_at_resume(tmp_path,mon
     monkeypatch.setattr(storage,'_independent_free_sample',lambda *a:100*1024**3)
     observer=launcher.SharedStorageObservation(policy,lambda:dict(local),warm_start=True)
     first=observer.observe(sample)
-    assert first['sampled_epoch']==430.
+    assert first['sampled_epoch']==430. and first['warm_foreign_age_verified'] is True
+    # A true first sweep can use a proved foreign age but must not renew
+    # the original age or accept a bare foreign clock stamp.
+    assert launcher.initial_scan_sample_epoch(first,local,600,500.)==430.
+    assert launcher.initial_scan_sample_epoch({k:v for k,v in first.items() if k!='warm_foreign_age_verified'},local,600,500.) is None
+    assert launcher.initial_scan_sample_epoch(first,local,600,1030.) is None
     local.update(epoch=510.,monotonic=310.)
     assert observer.observe(sample)==first
     monkeypatch.setattr(launcher,'shared_receipt_age',lambda *a,**k:None)

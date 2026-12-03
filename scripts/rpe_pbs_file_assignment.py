@@ -227,6 +227,27 @@ def verify_assignment_runtime(spec, plan, launcher=None):
                            stdout=subprocess.DEVNULL)
 
 
+class StoppedResumeCancelled(ValueError):
+    """A later user STOP fenced this selected resume before registration."""
+
+
+def stopped_resume_has_stop(root,spec,resume):
+    """A user STOP can be acknowledged even if the new runtime is unavailable."""
+    selected=resume['selected']
+    if (selected.get(spec['profile']['host_id'])!=spec['token']
+            or any(not re.fullmatch(r'[0-9a-f]{32}',token) for token in selected.values())):
+        raise ValueError('Stopped resume session set differs')
+    for token in selected.values():
+        control=root/'allocations'/token/'CONTROL.json'
+        if control.is_file() and read(control).get('stop') is True:
+            return True
+    shared=root/'independent-search/STOP_REQUESTED.json'
+    if shared.is_file():
+        value=read(shared)
+        return value.get('reason')=='USER_REQUESTED_STOP' and value.get('sessions')==selected
+    return False
+
+
 def apply(directory, *, generation=None):
     """No qsub or login-node Python; reuse normal keeper attachment and locks."""
     on_compute_node()
@@ -258,11 +279,22 @@ def apply(directory, *, generation=None):
     if update is not None and 'launcher' in update and launcher != update['launcher']:
         raise ValueError('Release update launcher selection differs')
     stopped_resume = resume if resume and resume.get('stopped_run') is True else None
+    cancelled=False
     if stopped_resume is not None:
         if generation is None:
             raise ValueError('Stopped RUN resume requires the selected keeper inbox')
-        verify_assignment_runtime(spec,plan,launcher)
-        verify_stopped_attachment(root,spec,plan,stopped_resume,generation)
+        cancelled=stopped_resume_has_stop(root,spec,stopped_resume)
+        if not cancelled:
+            verify_assignment_runtime(spec,plan,launcher)
+            try:
+                verify_stopped_attachment(root,spec,plan,stopped_resume,generation)
+            except StoppedResumeCancelled:
+                cancelled=True
+        if cancelled:
+            # Preserve the newer RUN STOP and let the ordinary managed
+            # attachment publish DETACHED_BEFORE_START under its pool locks.
+            control=root/'allocations'/spec['token']/'CONTROL.json'
+            pilot.atomic(control,dict(pilot.read(control,{}),stop=True,release_when_idle=True))
     if plan['settings'].get('file_assignment_shared_stop') and (root/'independent-search'/'STOP_REQUESTED.json').exists():
         # Do not publish DETACHED_BEFORE_START outside the keeper's pool
         # lock: its claim may be recording SESSION_START concurrently.
@@ -276,7 +308,7 @@ def apply(directory, *, generation=None):
     settings = plan['settings']
     code = Path(settings['code_root'])
     provider = plan['round'].get('pf_price_recheck_provider')
-    if (provider and not (root/'independent-search/STOP_REQUESTED.json').exists()
+    if (provider and not cancelled and not (root/'independent-search/STOP_REQUESTED.json').exists()
             and (pf_recovery := pf_input_recovery(spec['transport_root']))):
         # The same longest-prefix rule as the child controller's path map.
         paths = sorted(settings.get('path_map', {}).items(), key=lambda pair: -len(pair[0]))
@@ -300,6 +332,8 @@ def apply(directory, *, generation=None):
     exact_file(reference['path'], encode(plan))
     if stopped_resume is None:
         result = pilot.attach_managed(root, spec)
+    elif cancelled:
+        result=pilot.attach_managed(root,spec,expected_generation=Path(generation).name)
     else:
         result = pilot.attach_managed(root,spec,
             stopped_previous=stopped_resume['previous'][spec['profile']['host_id']],
@@ -640,8 +674,9 @@ def publish_one(output, delivery, *, legacy_submit, reuse_receipt=False):
 def request_stop(output):
     run, _, _ = selected_packets(output)
     from trottertracks.rpe_local0_search import locked
-    config=run/'CONTROLLER_CONFIG.json'
-    with locked(Path(read(config)['state_directory']) if config.is_file() else run):
+    # Gateway.handle may already own the state registry lock. Serialize
+    # STOP publication and resume selection on this RUN, not that registry.
+    with locked(run):
         return _request_stop_locked(output)
 
 
@@ -650,10 +685,16 @@ def _request_stop_locked(output):
     from time import time
     from trottertracks.rpe_local0_search import write
     tokens = {spec['profile']['host_id']:spec['token'] for _,_,_,spec,_ in packets}
-    stop = run/'STOP_REQUESTED.json'
-    if not stop.exists():
-        write(stop, dict(reason='USER_REQUESTED_STOP', requested_epoch=time(),
-                         invocation_id=read(run/'LAUNCH.json').get('invocation_id'), sessions=tokens))
+    stop=run/'STOP_REQUESTED.json'
+    invocation=read(run/'LAUNCH.json').get('invocation_id')
+    current=read(stop) if stop.exists() else None
+    # If an interrupted local resume selected LAUNCH before retiring the
+    # old STOP, a subsequent explicit STOP must belong to the new session
+    # generation. Never remove/overwrite a science STOP.
+    if (current is None or current.get('reason')=='USER_REQUESTED_STOP'
+            and (current.get('invocation_id')!=invocation or current.get('sessions')!=tokens)):
+        write(stop,dict(reason='USER_REQUESTED_STOP',requested_epoch=time(),
+                        invocation_id=invocation,sessions=tokens))
     if multi:
         # Fence the common package pool before detaching individual workers.
         # A generation-specific marker cannot be confused with the old STOP
@@ -1389,7 +1430,7 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
     run = Path(read(prior/'DELIVERY.json')['run'])
     if release_update is not None:
         validate_release_update(release_update)
-    with locked(Path(read(run/'CONTROLLER_CONFIG.json')['state_directory'])):
+    with locked(Path(read(run/'CONTROLLER_CONFIG.json')['state_directory'])), locked(run):
         current = read(run/'LAUNCH.json')
         if any((run/name).exists() for name in ('STOP_REQUESTED.json','EXIT.json','PBS_FILE_ASSIGNMENT_RECOVERY.json')):
             raise ValueError('Interrupted recovery cannot reopen a stopped or finalized RUN')
@@ -1524,7 +1565,7 @@ def prepare_stopped_resume(prior, output, reservations, remote_packet, remote_sc
     if prior==output or not Path(remote_script).is_absolute():
         raise ValueError('Use a distinct packet and fixed compute-site entry')
     run=Path(read(prior/'DELIVERY.json')['run'])
-    with locked(Path(read(run/'CONTROLLER_CONFIG.json')['state_directory'])):
+    with locked(Path(read(run/'CONTROLLER_CONFIG.json')['state_directory'])), locked(run):
         current=read(run/'LAUNCH.json')
         if any((run/name).exists() for name in ('EXIT.json','PBS_FILE_ASSIGNMENT_RECOVERY.json')):
             raise ValueError('A finalized RUN cannot be reopened')
@@ -1610,33 +1651,50 @@ def verify_stopped_attachment(root,spec,plan,resume,generation):
     parents=stopped_inboxes(root,resume['reservations'],[h+'='+p for h,p in resume['inboxes'].items()])
     if Path(parents[host]).parent.resolve()!=Path(generation).resolve():
         raise ValueError('Stopped resume targets another physical generation')
-    before=read(root/'allocations'/previous[host]/'SPEC.json')
+    predecessor=root/'allocations'/previous[host]
+    if (predecessor/'SESSION_END.json').is_file() and read(predecessor/'SESSION_END.json').get('reason')=='DETACHED_BEFORE_START':
+        raise ValueError('Stopped resume predecessor was detached before start; reconcile the prior selection')
+    before=read(predecessor/'SPEC.json')
     if stopped_resume_spec(before,spec['token'],resume['reservations'][host],update)!=spec:
         raise ValueError('Stopped resume changed fixed worker or scientific resources')
     marker=root/'recovery'/hashlib.sha256(encode(previous)).hexdigest()
     marker.mkdir(parents=True,exist_ok=True)
     shared=root/'independent-search';shared.mkdir(parents=True,exist_ok=True)
     active_stop=shared/'STOP_REQUESTED.json'
-    def check_stop(archived):
+    def check_stop(archived,saved):
         for token in selected.values():
             control=root/'allocations'/token/'CONTROL.json'
             if control.is_file() and read(control).get('stop') is True:
-                raise ValueError('Stopped resume encountered a new session STOP')
+                raise StoppedResumeCancelled('Stopped resume encountered a new session STOP')
         if active_stop.exists():
             previous_stop=read(active_stop)
+            if previous_stop.get('reason')=='USER_REQUESTED_STOP' and previous_stop.get('sessions')==selected:
+                raise StoppedResumeCancelled('Stopped resume encountered a new RUN STOP')
             if (archived.exists() or previous_stop.get('reason')!='USER_REQUESTED_STOP'
                     or previous_stop.get('sessions',previous)!=previous):
                 raise ValueError('Stopped resume encountered a new or scientific RUN STOP')
-            return True
-        return False
+            if saved is not None:
+                # If the verified transition had no shared STOP (usual
+                # single-host case), a subsequently appearing bare marker
+                # is not the old fence. Never archive it on a packet retry.
+                if 'prior_shared_stop' in saved:
+                    if saved['prior_shared_stop']!=previous_stop:
+                        raise ValueError('Stopped resume encountered a changed RUN STOP')
+                elif previous_stop.get('sessions')!=previous:
+                    # Earlier transition format did not record absence.
+                    # Do not guess which generation a bare marker belongs to.
+                    raise ValueError('Stopped resume encountered an ambiguous RUN STOP')
+            return previous_stop
+        return None
 
     with (marker/'OWNER.lock').open('a+b') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         record=marker/'SESSIONS.json'
         archived=marker/'STOP_REQUESTED.json'
-        if record.exists() and read(record)!=resume:
+        saved=read(record) if record.exists() else None
+        if saved is not None and saved.get('resume',saved)!=resume:
             raise ValueError('A different successor fleet already owns this RUN')
-        check_stop(archived)
+        check_stop(archived,saved)
         if not record.exists():
             # All package OWNER locks and immutable old session receipts are
             # checked, but accepted Q3 and price history stays in its original
@@ -1659,8 +1717,21 @@ def verify_stopped_attachment(root,spec,plan,resume,generation):
                 ended=directory/'SESSION_END.json'
                 if ended.exists():
                     value=read(ended)
-                    if value.get('reason') in ('WORKER_EXIT','WORKER_ERROR') and type(value.get('returncode')) is int:
+                    code=value.get('returncode')
+                    if (value.get('reason') in ('WORKER_EXIT','WORKER_ERROR') and type(code) is int
+                            and (value['reason']=='WORKER_EXIT')==(code==0)):
                         continue
+                    if value.get('reason')=='HISTORY_ABSENT_NODE_LOCK_FREE':
+                        # An older physical job can have expired from PBS
+                        # history. Accept only its existing exact lock-free
+                        # terminal proof, not missing scheduler data alone.
+                        import rpe_pbs_pilot as pilot
+                        binding=read(directory/'PILOT.json')
+                        started=read(directory/'SESSION_START.json')
+                        gen=pilot.session_pool(root,binding)/'allocations'/pilot.safe_id(binding['token'])
+                        history=gen/'HISTORY_ABSENT.json'
+                        if (gen/'RELEASE.json').is_file() and history.is_file() and read(history).get('job_id')==started.get('job_id'):
+                            continue
                 proof=directory/'ALLOCATION_END.json'
                 if proof.exists():
                     value=read(proof)
@@ -1678,9 +1749,10 @@ def verify_stopped_attachment(root,spec,plan,resume,generation):
                 raise ValueError('Stopped resume has unresolved attempt ownership')
         with (shared/'STOP.lock').open('a+b') as stop_lock:
             fcntl.flock(stop_lock,fcntl.LOCK_EX)
-            retire=check_stop(archived)
-            exact_file(record,encode(resume))
-            if retire:
+            retire=check_stop(archived,saved)
+            if saved is None:
+                exact_file(record,encode(dict(resume=resume,prior_shared_stop=retire)))
+            if retire is not None:
                 os.replace(active_stop,archived)
 
 

@@ -1495,15 +1495,22 @@ class Gateway:
         return 'PLAN_ONLY_COMPLETE'if value.returncode==0 else'PLAN_ONLY_HOLD'
 
     def stop(self,run):
-        write(run/'STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',requested_epoch=time.time()))
         launch=load(run/'LAUNCH.json') if (run/'LAUNCH.json').exists() else {}
         if launch.get('mode') == 'PBS_FILE_ASSIGNMENT':
-            # No local PID does not prove a remote worker has stopped.
+            # The file-assignment entry owns the generation-specific STOP
+            # and preserves a previously recorded scientific STOP.
             from rpe_pbs_file_assignment import request_stop
             try:
                 return request_stop(launch['packet'])['status']
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                # Even if the selected packet is missing/unreadable, fence
+                # further local publication without overwriting an old STOP.
+                marker=run/'STOP_REQUESTED.json'
+                if not marker.exists():
+                    write(marker,dict(reason='USER_REQUESTED_STOP',requested_epoch=time.time(),
+                                      invocation_id=launch.get('invocation_id')))
                 return 'PBS_STOP_DELIVERY_PENDING'
+        write(run/'STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',requested_epoch=time.time()))
         marker=load(run/'NORMAL_DRIVER.json')if(run/'NORMAL_DRIVER.json').exists()else{}
         pid=marker.get('pid');cmd=Path('/proc')/str(pid)/'cmdline'
         try:arguments=cmd.read_bytes().split(b'\0') if pid else ()

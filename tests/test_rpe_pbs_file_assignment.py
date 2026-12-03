@@ -2102,7 +2102,8 @@ def test_combined_apply_probe_checks_reservation_before_apply(tmp_path):
 
 
 @pytest.mark.parametrize('hosts', [HOSTS[:1],HOSTS])
-def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_path,monkeypatch,hosts):
+@pytest.mark.parametrize('cancelled',[False,True])
+def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_path,monkeypatch,hosts,cancelled):
     run,old,_=prepare(tmp_path,monkeypatch,hosts=hosts)
     original=assignment.read(run/'LAUNCH.json')
     plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
@@ -2136,7 +2137,8 @@ def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_p
     put(fixed,plan)
     stop=dict(reason='USER_REQUESTED_STOP',requested_epoch=2,invocation_id=original['invocation_id'],sessions=previous)
     put(run/'STOP_REQUESTED.json',stop)
-    put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',sessions=previous))
+    if len(hosts)>1:
+        put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',sessions=previous))
     update=dict(worker_source='b'*40,worker_root='/new/common')
     out=tmp_path/'stopped-resume'
     args=(old,out,slots,[h+'='+p for h,p in parents.items()],'/new/fixed-gateway')
@@ -2156,6 +2158,15 @@ def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_p
     monkeypatch.setattr(pilot,'physical',lambda pool,token,**kw:physical[token])
     monkeypatch.setattr(pilot.gateway,'submit_async',lambda *a:pytest.fail('unexpected qsub'))
     _,_,new=assignment.selected_packets(out)
+    if cancelled:
+        # No fixed runtime validation or old queue reconciliation is needed
+        # to honour the newer STOP of an unregistered attachment.
+        monkeypatch.setattr(assignment,'verify_assignment_runtime',lambda *args:pytest.fail('runtime probe on cancelled resume'))
+        selected={r[3]['profile']['host_id']:r[3]['token'] for r in new}
+        if len(hosts)>1:
+            put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',sessions=selected))
+        else:
+            put(root/'allocations'/next(iter(selected.values()))/'CONTROL.json',dict(stop=True))
     for _,packet,delivery,spec,root in new:
         h=spec['profile']['host_id'];generation=Path(parents[h]).parent
         assert spec['profile']['pbs']['worker_source']==update['worker_source']
@@ -2170,24 +2181,44 @@ def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_p
         import shutil
         shutil.copytree(packet,inbox)
         old_pool=pilot.current_managed_pool(root,h)
+        if cancelled:
+            assignment.process_inbox(generation)
+            applied=assignment.read(inbox/'APPLIED.json')
+            assert applied['stopped_before_registration'] is True
+            assert assignment.read(root/'allocations'/spec['token']/'SESSION_END.json')['reason']=='DETACHED_BEFORE_START'
+            assert not (root/'allocations'/spec['token']/'SESSION_START.json').exists()
+            assert pilot.current_managed_pool(root,h)==old_pool and not checked
+            continue
         old_token=assignment.read(root/'allocations'/previous[h]/'PILOT.json')['token']
         old_row=physical[old_token]
         physical[old_token]=dict(old_row,status='R')
-        with pytest.raises(ValueError,match='no scheduler end evidence'):
-            assignment.apply(inbox,generation=generation)
+        retries={}
+        assignment.process_inbox(generation,retries)
+        assert inbox in retries and not (inbox/'HOLD.json').exists()
         assert pilot.current_managed_pool(root,h)==old_pool
         physical[old_token]=old_row
-        assignment.process_inbox(generation)
+        retries[inbox]=(0,retries[inbox][1])  # elapsed synthetic backoff
+        assignment.process_inbox(generation,retries)
         assert (inbox/'APPLIED.json').is_file(), assignment.read(inbox/'HOLD.json') if (inbox/'HOLD.json').exists() else None
         assert pilot.claim(generation.parents[1],generation,physical[generation.name]['job_id'])==root/'allocations'/spec['token']
         assert assignment.read(root/'allocations'/previous[h]/'CONTROL.json')['stop']
+    if cancelled:
+        assert (root/'independent-search/STOP_REQUESTED.json').exists()==(len(hosts)>1)
+        return
     assert len(checked)==1
     assert not (root/'independent-search/STOP_REQUESTED.json').exists()
     recovery=root/'recovery'/hashlib.sha256(assignment.encode(previous)).hexdigest()
-    assert assignment.read(recovery/'STOP_REQUESTED.json')['sessions']==previous
+    if len(hosts)>1:
+        assert assignment.read(recovery/'STOP_REQUESTED.json')['sessions']==previous
+    else:
+        assert not (recovery/'STOP_REQUESTED.json').exists()
+        put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP'))
+        with pytest.raises(ValueError,match='changed RUN STOP'):
+            assignment.verify_stopped_attachment(root,spec,plan,assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume'],generation)
+        assert (root/'independent-search/STOP_REQUESTED.json').exists()
     # A subsequent STOP is not removed by replay of a delivered packet.
     put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',sessions={r[3]['profile']['host_id']:r[3]['token'] for r in new}))
-    with pytest.raises(ValueError,match='new or scientific RUN STOP'):
+    with pytest.raises(assignment.StoppedResumeCancelled,match='new RUN STOP'):
         assignment.verify_stopped_attachment(root,spec,plan,assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume'],generation)
 
 
@@ -2217,3 +2248,46 @@ def test_shared_user_stop_preserves_existing_scientific_marker(tmp_path,monkeypa
     put(path,dict(reason='USER_REQUESTED_STOP',sessions={'pbs':'a'*32}))
     assignment.remote_control('fixture',path,assignment.encode(new).decode())
     assert assignment.read(path)==new
+
+
+def test_gateway_stop_does_not_reacquire_state_registry_lock(tmp_path,monkeypatch):
+    from trottertracks.rpe_local0_search import Gateway,locked
+    run,output,_=prepare(tmp_path,monkeypatch,hosts=HOSTS[:1])
+    launch=assignment.read(run/'LAUNCH.json')
+    calls=[]
+    monkeypatch.setattr(assignment,'remote_control',lambda *args:calls.append(args))
+    config=assignment.read(run/'CONTROLLER_CONFIG.json')
+    with locked(Path(config['state_directory'])):  # normal Gateway.handle lock
+        assert Gateway(config).stop(run)=='STOP_REQUESTED_DRAINING'
+    stop=assignment.read(run/'STOP_REQUESTED.json')
+    assert stop['invocation_id']==launch['invocation_id'] and stop['sessions']=={HOSTS[0]:launch['token']}
+    assert len(calls)==1
+    put(run/'STOP_REQUESTED.json',dict(reason='SCIENTIFIC_STOP'))
+    with locked(Path(config['state_directory'])):
+        Gateway(config).stop(run)
+    assert assignment.read(run/'STOP_REQUESTED.json')=={'reason':'SCIENTIFIC_STOP'}
+
+
+def test_stopped_resume_crash_then_new_local_stop_is_not_retired(tmp_path,monkeypatch):
+    run,old,_=prepare(tmp_path,monkeypatch,hosts=HOSTS[:1])
+    original=assignment.read(run/'LAUNCH.json')
+    _,_,rows=assignment.selected_packets(old);spec,root=rows[0][3:]
+    host=spec['profile']['host_id'];slot='replacement'
+    inbox=pilot.reserved_node_pool(root,slot)/'allocations'/('a'*32)/'assignments'
+    stop=dict(reason='USER_REQUESTED_STOP',requested_epoch=1)
+    put(run/'STOP_REQUESTED.json',stop)
+    out=tmp_path/'prepared'
+    args=(old,out,{host:slot},[host+'='+str(inbox)],'/new/fixed-gateway')
+    update=dict(worker_source='b'*40,worker_root='/new/common')
+    marker=assignment.prepare_stopped_resume(*args,release_update=update)
+    # Simulate interruption between writing the new LAUNCH and retiring
+    # the old local marker, followed by a new user STOP.
+    put(run/'STOP_REQUESTED.json',stop)
+    monkeypatch.setattr(assignment,'remote_control',lambda *args:None)
+    assignment.request_stop(out)
+    active=assignment.read(run/'STOP_REQUESTED.json')
+    assert active['invocation_id']==marker['invocation_id']
+    assert active['sessions']=={host:marker['token']}
+    with pytest.raises(ValueError,match='new RUN STOP'):
+        assignment.prepare_stopped_resume(*args,release_update=update)
+    assert assignment.read(run/'invocations'/original['invocation_id']/'STOP_REQUESTED.json')==stop
