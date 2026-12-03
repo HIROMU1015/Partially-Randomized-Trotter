@@ -2266,6 +2266,149 @@ def _reclaim_ended_history_cache(part, methods, excluded):
     return reclaimed
 
 
+@lru_cache(maxsize=8)
+def _full_fixed_blob_manifest(source_root, source):
+    raw=subprocess.check_output(['git','-C',source_root,'ls-tree','-r','-z',source],stderr=subprocess.PIPE)
+    return {os.fsdecode(name):(header.split()[2],header.split()[0])
+            for row in raw.split(b'\0') if row
+            for header,name in [row.split(b'\t',1)]
+            if header.split()[0] in (b'100644',b'100755')}
+
+
+@lru_cache(maxsize=4096)
+def _verified_fixed_blob(path, identity, oid):
+    del identity
+    # Hash the exact Git blob framing, not a filtered worktree representation.
+    info=Path(path).stat()
+    hasher=hashlib.sha1() if len(oid)==40 else hashlib.sha256()
+    hasher.update(b'blob '+str(info.st_size).encode()+b'\0')
+    with open(path,'rb') as stream:
+        while chunk:=stream.read(1024**2):
+            hasher.update(chunk)
+    return hasher.hexdigest().encode()==oid
+
+
+def share_fixed_workspace_files(workspace, source_root, source, cache):
+    """Share only bytes proven equal to a fixed Git blob, including input docs.
+
+    The path stays available, the scientific source repo is never modified,
+    and unique/untracked/changed files and Git state are not touched.
+    """
+    workspace,source_root,cache=map(Path,(workspace,source_root,cache))
+    if workspace.resolve()!=workspace or cache.resolve()!=cache:
+        raise ValueError('Fixed source copy is outside its ordinary path')
+    bindings=_full_fixed_blob_manifest(str(source_root.resolve()),source)
+    names=[];stats={}
+    for parent,dirs,files in os.walk(workspace,followlinks=False):
+        if Path(parent)==workspace and '.git' in dirs:dirs.remove('.git')
+        for name in files:
+            path=Path(parent)/name;relative=path.relative_to(workspace).as_posix()
+            binding=bindings.get(relative)
+            if binding is None or '\n' in relative or '\r' in relative or path.is_symlink():
+                continue
+            info=path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1
+                    or bool(info.st_mode&stat.S_IXUSR)!=(binding[1]==b'100755')):
+                continue
+            names.append(relative);stats[relative]=info
+    if not names:return 0
+    rows=subprocess.check_output(['git','hash-object','--no-filters','--stdin-paths'],cwd=workspace,
+        input=os.fsencode('\n'.join(names)+'\n'),stderr=subprocess.PIPE).splitlines()
+    if len(rows)!=len(names):
+        raise ValueError('Incomplete fixed workspace blob inventory')
+    def key(info):return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_mode)
+    reclaimed=created=0
+    for name,oid in zip(names,rows):
+        if oid!=bindings[name][0]:continue
+        path=workspace/name;info=stats[name]
+        if key(path.lstat())!=key(info):continue
+        mode=stat.S_IMODE(info.st_mode)&~0o222
+        target=cache/oid.decode()[:2]/(oid.decode()+'-'+format(mode,'o'))
+        target.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        if not target.exists():
+            with tempfile.NamedTemporaryFile(dir=target.parent,prefix='.fixed-',delete=False) as tmp:
+                temporary=Path(tmp.name)
+                try:
+                    with path.open('rb') as src:shutil.copyfileobj(src,tmp)
+                    tmp.flush();os.fsync(tmp.fileno())
+                    temporary.chmod(mode)
+                    if not _verified_fixed_blob(str(temporary),key(temporary.stat()),oid):
+                        raise ValueError('Shared blob does not match fixed Git bytes')
+                    try:
+                        os.link(temporary,target)
+                        created+=temporary.stat().st_blocks*512
+                    except FileExistsError:pass
+                finally:temporary.unlink(missing_ok=True)
+        t=target.lstat()
+        if (target.resolve()!=target or not stat.S_ISREG(t.st_mode)
+                or stat.S_IMODE(t.st_mode)!=mode or t.st_size!=info.st_size
+                or not _verified_fixed_blob(str(target),key(t),oid)):
+            raise ValueError('Shared fixed blob is not the declared immutable content')
+        if key(path.lstat())!=key(info):continue
+        temporary=path.with_name('.fixed-share-'+uuid.uuid4().hex)
+        try:
+            os.link(target,temporary);os.replace(temporary,path)
+        finally:temporary.unlink(missing_ok=True)
+        reclaimed+=info.st_blocks*512
+    return max(0,reclaimed-created)
+
+
+def share_terminal_pf_fixed_source(attempt, cache, excluded=()):
+    """Losslessly share reproducible files in an acknowledged failed PF copy."""
+    attempt,cache=Path(attempt),Path(cache)
+    if (attempt.resolve()!=attempt or _overlaps_exclusion(attempt,excluded)
+            or _overlaps_exclusion(cache,excluded)):
+        return 0
+    marker=attempt/'SHARED_FIXED_SOURCE.json'
+    lock=attempt/'WORKER_PROCESS.lock'
+    if marker.exists() or marker.is_symlink() or lock.is_symlink() or not lock.is_file():
+        return 0
+    with lock.open('r+b') as owner:
+        fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        state=json.loads((attempt/'WORKER_STATE.json').read_bytes())
+        assignment=json.loads((attempt/'ASSIGNMENT.json').read_bytes())
+        outcome=json.loads((attempt/'OUTCOME.json').read_bytes())
+        receipt=json.loads((attempt/'PROCESS_RETURN.json').read_bytes())
+        spec=assignment['request'].get('preparation') or {}
+        if (state.get('state')!='TRANSFERRED' or spec.get('provider')!='PF_SIGNALS'
+                or spec.get('workspaces') or not spec.get('source_workspace')
+                or outcome.get('status')!='PREPARATION_FAILED'
+                or (outcome.get('request_id'),outcome.get('request_sha256'))!=
+                    (assignment['job_id'],assignment['request_sha256'])
+                or (assignment['job_id'],assignment['attempt_id'])!=(attempt.parent.name,attempt.name)
+                or type(receipt.get('returncode')) is not int or receipt['returncode']==0):
+            return 0
+        profile=json.loads((attempt/'WORKER_PROFILE.json').read_bytes())
+        source=spec['source']['commit']
+        root=(profile.get('preparation_sources') or {}).get(source,profile.get('root'))
+        if isinstance(root,dict):root=root.get('root')
+        workspace=attempt/'workspace'
+        if not root or not workspace.is_dir() or not re.fullmatch(r'[a-f0-9]{40,64}',source):
+            return 0
+        amount=share_fixed_workspace_files(workspace,Path(root),source,cache)
+        atomic_json(marker,dict(source=source,reclaimed_bytes=amount))
+        return amount
+
+
+def _share_ended_terminal_pf_sources(part, target, excluded, stop):
+    if not run_molecule(part.parents[2]):
+        return 0
+    cache=part.parents[3]/'cache/pf-fixed-blobs-v1'
+    if _overlaps_exclusion(cache,excluded):
+        return 0
+    reclaimed=0
+    for workspace in sorted((part/'worker').glob('*/*/workspace')):
+        if reclaimed>=target or stop is not None and stop.is_set():
+            break
+        if not (workspace/'.git').is_dir():
+            continue
+        try:
+            reclaimed+=share_terminal_pf_fixed_source(workspace.parent,cache,excluded)
+        except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+            continue
+    return reclaimed
+
+
 def _compact_ended_metadata_cache(part, scratch_root, excluded, stop):
     """The ended RUN's import caches may contain many overlapping full packs."""
     if scratch_root is None:
@@ -2398,6 +2541,12 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
                     diagnostics['reclaimed_ended_metadata_bytes']=diagnostics.get('reclaimed_ended_metadata_bytes',0)+metadata_bytes
                 if reclaimed >= target or stop is not None and stop.is_set():
                     return compacted,reclaimed
+                worker_bytes=_share_ended_terminal_pf_sources(part,target-reclaimed,excluded,stop)
+                reclaimed+=worker_bytes
+                if diagnostics is not None:
+                    diagnostics['reclaimed_ended_worker_source_bytes']=diagnostics.get('reclaimed_ended_worker_source_bytes',0)+worker_bytes
+                if reclaimed >= target or stop is not None and stop.is_set():
+                    return compacted,reclaimed
                 if spec.get('executor',{}).get('distributed',{}).get('preparation',{}).get('compact_held_pf_source') is not True:
                     continue
                 workspaces = set(provider_workspaces(part))
@@ -2520,7 +2669,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                 scratch_root=Path(policy.get('exclusion_file',policy['sample_path'])).parent)
             result.update(compacted_provider_workspaces=compacted,
                           reclaimed_provider_bytes=bytes_freed-result.get('reclaimed_ended_history_bytes',0)
-                              -result.get('reclaimed_ended_metadata_bytes',0))
+                              -result.get('reclaimed_ended_metadata_bytes',0)
+                              -result.get('reclaimed_ended_worker_source_bytes',0))
         return result
 
 

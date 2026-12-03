@@ -121,7 +121,7 @@ def _source_template(original, source, cache):
     key = hashlib.sha256((str(original)+'\0'+source).encode()).hexdigest()[:24]
     directory = cache/key
     receipt = dict(root=str(original), source=source)
-    cache.mkdir(parents=True, exist_ok=True)
+    cache.mkdir(mode=0o700,parents=True, exist_ok=True)
     with (cache/(key+'.lock')).open('a+b') as owner:
         fcntl.flock(owner, fcntl.LOCK_EX)
         template = directory/'checkout'
@@ -148,7 +148,7 @@ def _source_template(original, source, cache):
                     mode=path.stat().st_mode
                     if not stat.S_ISREG(mode):
                         raise ValueError('Unexpected fixed PF source file')
-                    path.chmod(stat.S_IMODE(mode)&~0o222)
+                    path.chmod(stat.S_IMODE(mode)&0o500)
             if git(checkout,'rev-parse','HEAD') != source:
                 raise ValueError('Shared PF checkout differs from the fixed source')
             subprocess.run(['git','diff','--quiet','HEAD','--'],cwd=checkout,check=True)
@@ -170,7 +170,7 @@ def _source_template(original, source, cache):
 def _share_source_marker(workspace, template, source):
     from .rpe_q3_coordinator import atomic_json
     atomic_json(workspace.parent/'SHARED_PROVIDER_SOURCE.json',
-                dict(template=str(template),source=source))
+                dict(template=str(template),source=source,permissions='owner-readonly'))
 
 
 def create_provider_workspace(original, workspace, source, *, shared_cache=None):
@@ -211,7 +211,7 @@ def adopt_provider_source_cache(original, workspace, source, cache):
         if saved.get('source')!=source:
             raise ValueError('Shared PF source marker differs from the fixed source')
         path=Path(saved.get('template',''))
-        if (path.is_absolute()
+        if (saved.get('permissions')=='owner-readonly' and path.is_absolute()
                 and path.resolve()==path and path.is_relative_to(Path(cache).resolve()) and path.is_dir()):
             return 0
     template=_source_template(original,source,cache)
@@ -228,7 +228,7 @@ def adopt_provider_source_cache(original, workspace, source, cache):
             continue
         left,right=path.stat(),shared.stat()
         if (left.st_dev!=right.st_dev or left.st_ino==right.st_ino or right.st_mode&0o222
-                or stat.S_IMODE(left.st_mode)&~0o222!=stat.S_IMODE(right.st_mode)):
+                or stat.S_IMODE(left.st_mode)&0o500!=stat.S_IMODE(right.st_mode)):
             continue
         names.append(name)
         identities[name]=(identity(left),identity(right))

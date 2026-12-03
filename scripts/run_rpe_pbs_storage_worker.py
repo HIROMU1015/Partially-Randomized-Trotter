@@ -71,7 +71,8 @@ def next_storage_scan_age(record, *, max_age, sample_seconds, low_water_seconds=
 def low_water_reclaim_progress(result):
     return any(type(result.get(key)) is int and result[key] > 0 for key in
                ('copied_files','shared_bytes','evicted_prefix_checkpoints',
-                'reclaimed_provider_bytes','reclaimed_ended_history_bytes','reclaimed_ended_metadata_bytes'))
+                'reclaimed_provider_bytes','reclaimed_ended_history_bytes','reclaimed_ended_metadata_bytes',
+                'reclaimed_ended_worker_source_bytes'))
 
 
 class GatewayStorage:

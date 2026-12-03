@@ -949,3 +949,42 @@ def test_old_ended_part_reclaims_only_disposable_history_cache(tmp_path):
     count,freed=storage._compact_ended_provider_copies(root,[root],GIB,diagnostics=stats)
     assert count==0 and freed>0 and stats['reclaimed_ended_history_bytes']==freed
     assert not cache.exists() and protected.exists() and queue.exists()
+
+
+def test_terminal_pf_copies_share_fixed_input_docs_without_changing_unique_results(tmp_path):
+    import shutil
+    root=tmp_path/'source';root.mkdir()
+    def git(where,*args):
+        return subprocess.check_output(['git','-C',str(where),'-c','user.name=fixture',
+                    '-c','user.email=fixture@example.invalid',*args],text=True,stderr=subprocess.PIPE).strip()
+    git(root,'init');(root/'docs/research').mkdir(parents=True)
+    (root/'docs/research/fixed.json').write_bytes(b'fixed original'*2048)
+    (root/'docs/research/modified.json').write_text('fixed')
+    git(root,'add','.');git(root,'commit','-qm','fixed');source=git(root,'rev-parse','HEAD')
+    cache=tmp_path/'cache'
+    attempts=[]
+    for job in ('job1','job2'):
+        attempt=tmp_path/'worker'/job/'attempt';attempt.mkdir(parents=True);attempts.append(attempt)
+        workspace=attempt/'workspace';git(root,'clone','--shared',str(root),str(workspace))
+        (workspace/'docs/research/modified.json').write_text('unique scientific diagnostic '+job)
+        write(attempt/'WORKER_STATE.json',{'state':'UNKNOWN'})
+        write(attempt/'ASSIGNMENT.json',dict(job_id=job,attempt_id='attempt',request_sha256='x'*64,
+              request={'preparation':{'provider':'PF_SIGNALS','source_workspace':True,'source':{'commit':source}}}))
+        write(attempt/'OUTCOME.json',dict(status='PREPARATION_FAILED',request_id=job,request_sha256='x'*64))
+        write(attempt/'PROCESS_RETURN.json',dict(returncode=2))
+        write(attempt/'WORKER_PROFILE.json',{'root':str(root)})
+        (attempt/'WORKER_PROCESS.lock').touch()
+        assert storage.share_terminal_pf_fixed_source(attempt,cache)==0
+        assert not (attempt/'SHARED_FIXED_SOURCE.json').exists()
+        write(attempt/'WORKER_STATE.json',{'state':'TRANSFERRED'})
+    a,b=attempts
+    storage.share_terminal_pf_fixed_source(a,cache)
+    amount=storage.share_terminal_pf_fixed_source(b,cache)
+    assert amount>0
+    x,y=(p/'workspace/docs/research/fixed.json' for p in (a,b))
+    assert x.samefile(y) and x.read_bytes()==(root/'docs/research/fixed.json').read_bytes()
+    assert not x.samefile(root/'docs/research/fixed.json')
+    assert not x.stat().st_mode&0o222
+    for p,job in zip((a,b),('job1','job2')):
+        assert (p/'workspace/docs/research/modified.json').read_text()=='unique scientific diagnostic '+job
+        assert storage.share_terminal_pf_fixed_source(p,cache)==0
