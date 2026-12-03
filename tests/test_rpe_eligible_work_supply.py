@@ -1,3 +1,4 @@
+from fractions import Fraction
 from pathlib import Path
 from threading import Condition
 from types import SimpleNamespace
@@ -5,6 +6,29 @@ from unittest.mock import Mock, patch
 
 from trottertracks import pf_saved_prices, rpe_live_q3_readiness
 from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+
+
+def test_balanced_q3_backfill_uses_each_methods_grid_front():
+    cases = [('pr', 'PR_DF', -6), ('truncated', 'TRUNCATED_PF', -5),
+             ('truncated_one_step', 'TRUNCATED_PF', -4), ('truncated_two_steps', 'TRUNCATED_PF', -3)]
+
+    def proposal(method, k):
+        return dict(method=method, origin=dict(kind='RPE_SCALED_SHOTS_V1', M=11, balance_horizon_q3=True,
+                                              aliases=[dict(kind='GRID', k=k, divisor=4)]))
+
+    queue = [SimpleNamespace(job=SimpleNamespace(name=name), proposal=proposal(method, k))
+             for name, method, k in cases]
+    rows = {name: dict(method=method, state='QUEUED', request={}, eligibility={'eligible_host_ids': ['local']})
+            for name, method, _ in cases}
+    executor = SimpleNamespace(pbs_held_methods=set(), _independent_local_host=lambda host: True,
+                               _fits_host_walltime=lambda host, request: True,
+                               live_readiness_grid_coordinates={('pr-probe', 'fixture'): (Fraction(-7, 4), 4, ('PR_DF', 11))})
+
+    upper, deferred = DistributedExecutor._upper_grid_backfill(
+        executor, 'local', queue, rows, owned_proposals=[proposal('FULL_PF', -10)])
+
+    assert upper == {'pr', 'truncated_one_step', 'truncated_two_steps'}
+    assert deferred == {'pr', 'truncated_one_step'}
 
 
 def test_controller_scope_hold_skips_input_delivery_and_host_probes(tmp_path):

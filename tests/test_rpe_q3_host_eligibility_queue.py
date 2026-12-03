@@ -196,6 +196,190 @@ class EligibilityQueue(unittest.TestCase):
         self.assertIsNone(ex.store.row(view.job_dir(p).name))
         self.assertFalse(list(self.run.glob('jobs/*/*/LAUNCH.json')))
 
+    def test_new_q3_proposal_uses_configured_cpu_width_without_pinning_it(self):
+        ex = DistributedExecutor.__new__(DistributedExecutor)
+        local = dict(host_id='local', root='/worker', interpreter='/python', task_cpu_count=8, dp_workers=7,
+                     q3_cpu_policy=dict(independent_auto=True))
+        ex.distributed = dict(local_worker=local)
+        ex.q3_time_priority = True
+        ex.method = 'METHOD'
+        ex.optimizer_source = self.source
+        ex.prefix_cache_directory = None
+        ex.large_shot_bounds = False
+        ex.route = lambda cid: dict(kind='hchain_scoped_q3', view_commit='synthetic')
+
+        def estimate(request, profile):
+            self.assertNotIn('request_id', request)
+            self.assertEqual((profile['task_cpu_count'], profile['dp_workers']), (8, 7))
+            return 42
+
+        ex.q3_priority_timings = SimpleNamespace(refresh=lambda: None, estimate=estimate)
+        self.assertEqual(ex.q3_proposal_estimator()(self.proposal('candidate')), 42)
+
+    def test_short_q3_keeps_priority_over_larger_cold_trial_at_actual_claim(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], q3_time_priority=True)
+        view = ex.for_method('METHOD')
+
+        def candidate(cid, M, k, shots):
+            return dict(self.proposal(cid), vector=(shots, shots) * (M + 1),
+                        origin=dict(kind='RPE_SCALED_SHOTS_V1', balance_horizon_q3=True, M=M,
+                                    aliases=[dict(kind='GRID', k=k, divisor=4)]))
+
+        short, heavy = candidate('short', 9, 11, 20), candidate('heavy', 8, 19, 100)
+        facts = self.policy(ex, [(short, ['local']), (heavy, ['local'])])
+        short_job, heavy_job = (view.job_dir(proposal).name for proposal in (short, heavy))
+        view._enqueue(heavy, demand=True)
+        view._enqueue(short, demand=True)
+
+        def poll(available, cold=()):
+            return ex.rpc('/v1/poll', dict(host_id='local', slots=1, capacity=1, source_sha=ex.optimizer_source,
+                          host_fingerprints={job: proof['local'] for job, proof in facts.items()},
+                          resource_report=dict(admitted_task_classes=[available],
+                                               admitted_task_class_slots={available: 1},
+                                               cold_q3_trial_classes=list(cold))))['assignments']
+
+        timing = SimpleNamespace(refresh=lambda: None,
+                                 estimate=lambda request, profile: {'short': 480, 'heavy': 9000}[
+                                     request['configuration_id']])
+        with patch.object(ex, 'q3_priority_timings', timing), patch.object(
+                ex, '_task_resource_class', side_effect=lambda row, host: row['request']['configuration_id']):
+            self.assertEqual(poll('heavy', ('heavy',)), [])
+            self.assertEqual(ex.store.row(heavy_job)['state'], 'QUEUED')
+            assigned, = poll('short')
+        self.assertEqual(assigned['job_id'], short_job)
+
+    def test_q3_waits_for_host_admission_and_claims_original_request_once(self):
+        ex = self.executor(controller_parallel=True, live_q3_readiness=True,
+                           local_worker=dict(host_id='local', slots=0))
+        view = ex.for_method('METHOD')
+        proposal = self.proposal('temporarily-unavailable')
+        job = view.job_dir(proposal)
+        self.policy(ex, [])
+        ex.hosts['local'] = dict(accepting_new_jobs=False)
+        fingerprint = dict(source_manifest=ex.source_manifest)
+
+        def probe(command, payload):
+            assignment = payload['assignment']
+            if assignment['request']['configuration_id'] == 'rejected':
+                result = dict(status='HOLD', reason='Fixed input differs')
+            else:
+                result = dict(status='PASS', fingerprint=fingerprint, profile=payload['profile'],
+                              request_sha256=assignment['request_sha256'])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(result))
+
+        def wait_for_probe():
+            with ex.state.cv:
+                self.assertTrue(ex.state.cv.wait_for(lambda: not ex.live_readiness_inflight, timeout=5))
+
+        with patch('trottertracks.rpe_live_q3_readiness.run_local_readiness_probe', side_effect=probe) as checker:
+            view.answer_now(proposal)
+            wait_for_probe()
+            waiting = view.answer_now(proposal)
+            self.assertEqual(waiting['status'], 'DISPATCH_PENDING')
+            self.assertEqual(waiting['reason'], 'Q3_NO_ACCEPTING_PROBE_HOST')
+            self.assertEqual(waiting['calls'], 0)
+            self.assertIsNone(ex.store.row(job.name))
+            checker.assert_not_called()
+            self.assertTrue(view.await_dispatch([waiting]))
+
+            receipt_path = self.run/'distributed'/'q3-readiness'/job.name/'READINESS.json'
+            original = json.loads(receipt_path.read_text())['assignment']
+            with ex.state.cv:
+                ex.hosts['local']['accepting_new_jobs'] = True
+                ex.state.cv.notify_all()
+            view.answer_now(proposal)
+            wait_for_probe()
+            view.answer_now(proposal)
+            row = ex.store.row(job.name)
+            self.assertEqual(row['state'], 'QUEUED')
+            self.assertEqual(row['request'], original['request'])
+            self.assertEqual(row['request_sha256'], original['request_sha256'])
+            claimed, = self.poll(ex, 'local', {job.name: fingerprint})['assignments']
+            self.assertEqual(claimed['job_id'], job.name)
+            replay, = self.poll(ex, 'local', {job.name: fingerprint})['assignments']
+            self.assertEqual(replay['attempt_id'], claimed['attempt_id'])
+            request = claimed['request']
+            allocation = [dict(m=m, N_X=x, N_Y=y) for m, (x, y) in enumerate(zip(request['N_X'], request['N_Y']))]
+            bound = O.enc(Fraction(1, 2))
+            outcome = dict(status=O.PASS, MSE_lower=bound, MSE_upper=bound, artificial=True,
+                           identity=dict(request['expected'], allocation=allocation, contract_matches=True))
+            files = {'OUTCOME.json': outcome, 'PROCESS_RETURN.json': dict(returncode=0, signal=None)}
+            result = dict(host_id='local', job_id=job.name, attempt_id=claimed['attempt_id'],
+                          request_sha256=claimed['request_sha256'],
+                          files={name: base64.b64encode(json.dumps(value).encode()).decode() for name, value in files.items()})
+            self.assertFalse(ex.rpc('/v1/complete', result)['duplicate'])
+            self.assertEqual(view.answer_now(proposal)['status'], O.PASS)
+            self.assertIsNotNone(ex.store.row(job.name)['adopted_epoch'])
+            self.assertEqual(ex.store.counts('METHOD'), 1)
+
+            rejected = self.proposal('rejected')
+            view.answer_now(rejected)
+            wait_for_probe()
+            self.assertEqual(view.answer_now(rejected)['status'], 'HOST_ELIGIBILITY_HOLD')
+            self.assertIsNone(ex.store.row(view.job_dir(rejected).name))
+
+    def test_synchronous_scaled_search_defers_unavailable_probe_host(self):
+        ex = self.executor(live_q3_readiness=True, local_worker=dict(host_id='local', slots=0))
+        view = ex.for_method('METHOD')
+        view.defer_probe_host_wait = True
+        proposal = self.proposal('synchronous-host-wait')
+        self.policy(ex, [])
+        ex.hosts['local'] = dict(accepting_new_jobs=False)
+        job = view.job_dir(proposal)
+
+        with patch('trottertracks.rpe_live_q3_readiness.run_local_readiness_probe') as checker:
+            waiting = view.answer(proposal)
+            self.assertEqual(waiting, dict(status='DISPATCH_PENDING', reason='Q3_NO_ACCEPTING_PROBE_HOST',
+                                           job_id=job.name, calls=0))
+            self.assertTrue(view.await_dispatch([waiting]))
+            self.assertIsNone(ex.store.row(job.name))
+            checker.assert_not_called()
+
+    def test_standby_retries_after_host_admission_returns_without_a_new_offer(self):
+        ex = self.executor(controller_parallel=True, live_q3_readiness=True,
+                           local_worker=dict(host_id='local', slots=0))
+        view = ex.for_method('METHOD')
+        proposal = self.proposal('standby-waiting-for-host')
+        job = view.job_dir(proposal)
+        self.policy(ex, [])
+        ex.hosts['local'] = dict(accepting_new_jobs=False)
+
+        def probe(command, payload):
+            assignment = payload['assignment']
+            result = dict(status='PASS', fingerprint=dict(source_manifest=ex.source_manifest),
+                          profile=payload['profile'], request_sha256=assignment['request_sha256'])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(result))
+
+        def wait_for_probe():
+            with ex.state.cv:
+                self.assertTrue(ex.state.cv.wait_for(lambda: not ex.live_readiness_inflight, timeout=5))
+
+        with patch('trottertracks.rpe_live_q3_readiness.run_local_readiness_probe', side_effect=probe) as checker:
+            view.prefetch_standby(None, [proposal], retain_independent=True)
+            wait_for_probe()
+            view._fill_standby()
+            self.assertEqual(list(view.standby), [proposal])
+            self.assertFalse(view._standby_can_fill())
+            self.assertIsNone(ex.store.row(job.name))
+            checker.assert_not_called()
+            receipt = self.run/'distributed'/'q3-readiness'/job.name/'READINESS.json'
+            original = json.loads(receipt.read_text())['assignment']
+
+            with ex.state.cv:
+                ex.hosts['local']['accepting_new_jobs'] = True
+                # No readiness result or replacement selector offer has arrived.
+                self.assertEqual(view._awaiting_probe_revision, ex.state.probe_revision)
+                view._standby_probe_retry_at = 0
+            view._fill_standby()
+            wait_for_probe()
+            view._fill_standby()
+            row = ex.store.row(job.name)
+            self.assertEqual(row['state'], 'QUEUED')
+            self.assertEqual(row['request_sha256'], original['request_sha256'])
+            self.assertEqual(row['request'], original['request'])
+            self.assertEqual(list(view.standby), [])
+            checker.assert_called_once()
+
     def test_challenge_then_current_fingerprint_and_runtime_change_hold(self):
         ex = self.executor();view = ex.for_method('METHOD');p = self.proposal('current')
         facts = self.policy(ex, [(p,['a'])]);task = view._enqueue(p, demand=True)

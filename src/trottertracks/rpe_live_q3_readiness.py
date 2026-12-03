@@ -525,7 +525,7 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
     existing = {(row['commit'], row['path']) for row in assignment['input_hashes']}
     dependencies = [row for row in q3_input_dependencies(executor, request)
                     if (row['commit'], row['path']) not in existing]
-    participants = []
+    configured = []
     # The manager selects the current operational transport separately from
     # the run's immutable PBS contract. Probe the same profile and Git view
     # that a newly attached worker will actually use.
@@ -534,11 +534,10 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
     def accepting(host):
         return accepts_probe(executor, host, policy, error)
 
-    pbs_workers = {worker['host_id']: worker for worker in pbs.get('workers', [])
-                   if pbs.get('walltime_policy') and accepting(worker['host_id'])}
-    if local and accepting(local['host_id']):
-        participants.append((local['host_id'], None))
-    participants.extend((host, None) for host in pbs_workers)
+    pbs_workers = {worker['host_id']: worker for worker in pbs.get('workers', []) if pbs.get('walltime_policy')}
+    if local:
+        configured.append((local['host_id'], None))
+    configured.extend((host, None) for host in pbs_workers)
     relay = executor.run_dir/'distributed'/'relay'/'CONFIG.json'
     bridge = None
     connections = getattr(executor, 'readiness_connections', None)
@@ -546,13 +545,14 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
         bridge = relay_type(executor.distributed.get('relay_script'))(relay)
         bridge.readiness_connections = connections
         bridge.config['request_timeout_seconds'] = 120
-        participants.extend((worker['host_id'], worker) for worker in bridge.config.get('workers', [])
-                            if worker.get('enabled', True)
-                            and accepting(worker['host_id'])
-                            and (not executor._host_admission(worker['host_id'], policy, error)['optional']
-                                 or executor.hosts.get(worker['host_id'], {}).get('accepting_new_jobs') is True))
-    if targets is not None:
-        participants = [item for item in participants if item[0] in targets]
+        configured.extend((worker['host_id'], worker) for worker in bridge.config.get('workers', [])
+                          if worker.get('enabled', True))
+    execution_hosts = executor.distributed.get('execution_hosts')
+    configured = [(host, worker) for host, worker in configured if (targets is None or host in targets)
+                  and (execution_hosts is None or host in execution_hosts)]
+    participants = [(host, worker) for host, worker in configured if accepting(host)
+                    and (worker is None or not executor._host_admission(host, policy, error)['optional']
+                         or executor.hosts.get(host, {}).get('accepting_new_jobs') is True)]
 
     def check_host(item):
         host, worker = item
@@ -640,7 +640,12 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
     def snapshot():
         value = deepcopy(decision)
         value['eligible_host_ids'].sort()
-        value['reasons'] = [] if value['eligible_host_ids'] else ['ALL_LIVE_DRY_CHECKS_HELD']
+        if value['eligible_host_ids']:
+            value['reasons'] = []
+        elif configured and not participants:
+            value['reasons'] = ['Q3_NO_ACCEPTING_PROBE_HOST']
+        else:
+            value['reasons'] = ['ALL_LIVE_DRY_CHECKS_HELD']
         return dict(value, decision_sha256=Q.digest(value))
 
     observations = {}

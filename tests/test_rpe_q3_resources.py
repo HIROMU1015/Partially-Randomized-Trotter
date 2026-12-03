@@ -723,6 +723,27 @@ def test_pack_cold_head_eventually_drains_other_classes_without_signalling():
     assert offer['slots']==1 and offer['isolated_resource_class']==cold
 
 
+def test_cold_q3_wait_survives_rotating_readiness_proofs():
+    p = profile(separate_task_resources=True, pack_measured_task_classes=True, cold_class_drain_seconds=30)
+    prep = 'preparation:audit:HCHAIN_SCOPED:fixed:2'
+    full = 'q3:count_dp:FULL_PF:fixture'
+    truncated = 'q3:count_dp:TRUNCATED_PF:fixture'
+    peak = dict(peak_rss_bytes=1_000_000, dp_workers=2)
+    state = dict(task_resource_peaks={prep: peak})
+    active = [dict(peak, resource_class=prep, state='RUNNING')]
+    base = feedback(0, 1, ready_task_class_order=[prep, prep, full, truncated], mixed_task_class_quotas=True)
+
+    for now, head in ((1, full), (12, truncated), (33, None)):
+        state, offer = R.decide_slots(p, state, resources(), active, dict(base, q3_headroom_class=head), now=now)
+        assert 'isolated_resource_class' not in offer
+        assert offer['slots'] > 0
+
+    state, offer = R.decide_slots(p, state, resources(), active, dict(base, q3_headroom_class=full), now=34)
+    assert offer['slots'] == 0 and offer['isolated_resource_class'] == full
+    _, offer = R.decide_slots(p, state, resources(), [], dict(base, q3_headroom_class=full), now=35)
+    assert offer['slots'] == 1 and offer['isolated_resource_class'] == full
+
+
 def test_legacy_running_peak_is_not_inherited_as_terminal_measurement():
     p=profile(separate_task_resources=True,pack_measured_task_classes=True)
     kind='q3:count_dp:PR_DF:v:a:1:26:15'

@@ -1453,6 +1453,18 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 state.pop('cold_class_wait',None)
             elif not cold_wait or cold_wait.get('kind')!=cold_head or now<cold_wait.get('since',now):
                 cold_wait={'kind':cold_head,'since':now};state['cold_class_wait']=cold_wait
+            if pack_classes:
+                # Rotating worker proofs can interrupt headroom for a class
+                # that is still waiting. Only a current proof may drain work.
+                q3_waits = {kind: since for kind, since in state.get('cold_q3_waits', {}).items()
+                            if kind in waiting and kind not in occupied_classes and now >= since
+                            and not peaks.get(kind, {}).get('peak_rss_bytes')}
+                if headroom is not None and headroom == cold_head:
+                    cold_wait['since'] = q3_waits.setdefault(headroom, cold_wait['since'])
+                if q3_waits:
+                    state['cold_q3_waits'] = q3_waits
+                else:
+                    state.pop('cold_q3_waits', None)
             drain_after=policy.get('cold_class_drain_seconds',30)
             if type(drain_after) not in (int,float) or not math.isfinite(drain_after) or drain_after<0:
                 raise ValueError('Invalid cold class drain interval')
