@@ -6491,6 +6491,13 @@ class DistributedExecutor(ConcurrentExecutor):
             if task is not None:
                 task.validated_transfer = None
         super()._adopt_answer(job, proposal, answer)
+        if (current and current['state'] == 'ACCEPTED' and current.get('host_id') == 'local' and current.get('attempt_id')
+                and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'):
+            from .rpe_worker_storage import reclaim_transferred_attempt
+
+            profile = self.distributed.get('local_worker') or {}
+            spool = Path(profile.get('work_dir') or self.run_dir/'worker')
+            reclaim_transferred_attempt(profile.get('storage_limit'), spool/job.name/current['attempt_id'])
 
     def scope_unknown(self, job, proposal, answer):
         answer = super().scope_unknown(job, proposal, answer)

@@ -352,6 +352,11 @@ RomuTailには `.rpe-central/deployment/central-maintenance-2c68c0544b/` の固�
 実行中・回収待ち・UNKNOWNの作業領域や、計算本体開始後の失敗の部分成果は自動整理しない。
 中央の `distributed/artifacts` は後続候補から参照されることがある。別パスに同じinodeが見える場合は共有分を二重計上せず、中央のハッシュ付き原本と配送コピーの役割を確認する。
 
+独立PBS探索では、受領確認が確定した試行の作業コピーをその時点で整理する。受領済みの準備失敗では、固定Gitから復元できる未変更SOURCEを整理し、部分成果・入力・失敗の証跡は保存する。割当内の定期処理は、中断などで残った受領済みコピーを同じ条件で確認する。確認自体に容量の全走査や目標容量への削減は使わない。受付上限は引き続き容量の実測で判定する。
+同じファイルシステムのworkerとRUNの配送CASに同一のSHA-256の別コピーがある場合は、準備試行の受領と両方の内容を照合して、両パスを同じ実体にまとめる。唯一の原本、未受領の試行、別ファイルシステムのコピーは従来の保管と照合条件に従う。
+PF候補の準備結果を永続化した後、固定SOURCEから読めるGitツリーの複製を候補の作業領域から削除する。候補固有のGitオブジェクトと公開済みの結果は保存する。定期処理は、公開済みの応答があり整理が中断した候補も確認する。
+独立PBSのQ3では、workerの受領確認とRUN側での結果採用が揃った時点で、同一内容の結果コピーを共有する。両方の読み出し先を保ち、定期処理でも中断後の取りこぼしを確認する。
+
 workerの使用量が50 GiB上限の95%に達したときは、中央側と内容を照合できる配送キャッシュも、既存の所有・保護・ロック条件が揃ったものから45 GiBを目安に整理する。
 Gitの正式packと参照先は保存対象とし、停止済みの一時packは正式packと区別する。
 既存データを移すときは、実際に空く容量と現行runからの参照を確認して対象を絞る。診断用ログの保管や重複の削減は、構造化された台帳と原結果の保存を前提に行う。
@@ -376,6 +381,7 @@ python3 scripts/restore_rpe_preparation_bundle.py --request "$request_file" --sh
 別の保管済みGit checkoutを参照するときは `--repository "$source_repository"`、元のSHAの位置へ戻すときは `--restore-into "$artifact_cache"` を加える。checkoutからの再生成は固定SOURCEだけを前提に生成された `inputs-*` を対象とする。SHA-256が一致した場合だけ書き込む。失敗した場合は元bundleか固定オブジェクトを回収する。Gitの版や設定を変えた場合もSHA-256を再確認する。
 
 一時checkoutから独立させる場合は、`archive_rpe_preparation_inputs.py` で元のGit pack内の圧縮済みオブジェクトを一度ずつ保管する。各bundleのヘッダー・部品順序・末尾チェックサムも保持するため、復元時にcheckout、alternates、Gitの再圧縮を使わず、元のバイト列に戻せる。アーカイブ作成時は全件のSHA-256を照合し、元キャッシュを残す。アーカイブの増分も含めて容量が減る対象を選ぶ。
+終了済み独立PBS RUNの旧配送キャッシュは、同じスクリプトの `--cache-directory`、`--hash`、`--output` で、選択した配送bundleを可逆保存できる。元ファイルを整理する前に、現RUNからの参照、未確定試行、保存結果の読み出しを確認する。必要時は `--restore-cache` と `--cache-directory`、`--hash` を使って元のSHA-256で復元する。
 
 旧runの `base-*` と `inputs-*` の配送bundleは、元のREQUESTに対応するSHA-256を保持した圧縮済みGitオブジェクトの共用形式へ変換できる。継承runでは既存のreclaimed manifestを索引に使い、要求されたbundleだけを現runのCASに復元してSHA-256を照合する。元runのCASは展開し直さない。古いmanifestと旧来の明示復元入口も維持する。別ディスク上の通常CASは元バイト列を照合して現CASにコピーする。
 
@@ -1118,7 +1124,9 @@ H4、H6、H8などの運用機能（中央制御・最適化器の実行管理�
 
 - 既存のbundle作成方式・ref・SHAを変更せず、新規stable-input運用では生成recipe（root、ref/tip、prerequisite、locator、追加object）のkeyとCAS SHAを `preparation/BUNDLE_CACHE.jsonl` に追記する。再開時はCAS内容とref/tipを照合して再利用し、欠落時は同じ方式で復元する。indexは使い捨てであり読書き障害で科学結果を止めない。旧固定runのbundle形式は保持する。
 - 登録済み中央runのQ3履歴cacheは同一executor root・validator・Python版のnamespace内でmethod別SQLiteを共有する。元jobの絶対path、signature、validator、route/contract、現在の選択・価格を照合してから再利用する。共有indexは他controllerが更新した別revisionを古い差分で上書きしない。非中央や未登録runは従来のrun-local cacheを使う。既存cacheの削除・移動は行わない。
-- 新しいPF provider workspaceはGitのsparse-indexを最初から使用する。固定SOURCE、所有済みworkspace、証跡の出版・復元を変更しない。人工検証でsource checkoutからのindex縮小、候補証跡commit、clean SOURCEの退避・復元、元blob照合を確認した。
+- 新しいPF provider workspaceは通常Gitのsparse-indexを最初から使用する。固定PF provider `36ad751d4e` の候補作成では、sparse-index生成時のGitツリー複製を避けるため、パス圧縮付きのGit index v4を使用する。リポジトリ直下のPDFと旧ノートブックは展開せず、固定Gitで参照できる。固定SOURCE、既存workspace、証跡の出版・復元は従来の手順を用いる。
+- 固定PF provider `36ad751d4e` の信号準備では、候補が `docs/research/distributed_selected_pf/` の単一ディレクトリに収まる場合、同ディレクトリの追跡済み入力・証跡と上位ディレクトリのGit設定ファイルだけを展開する。保存済みの科学入力は従来どおり固定Gitから照合して読み、出力は試行専用の作業領域とGit差分で回収する。ほかの準備経路は従来のsparse checkoutを使用する。
+- PF信号準備の再照会では、既存の `PF_SIGNALS.INPUT.json` と内容がバイト単位で一致する場合は書き直さない。元の入力参照とREQUESTの照合には同じバイト表現を使用する。
 
 ### H-chainの葉単位再利用・原本の可逆保存（DM-18/33/35/37）
 
@@ -1289,6 +1297,7 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 - ファイル割当は、既存の互いに素な方式・幅のblockを `packages_per_node` に従ってpackageへ分割し、全PBS sessionに**同一の固定PLAN・共有RUN namespace**を渡す。予算はblock間で配分し、ノードごとに元の予算を複製しない。候補ID・packageの重複、選択ノード数より少ないpackage、不適格な工程配置を拒否する。適格なpackageは計算ノード内の既存 `OWNER.lock` で取得し、別ノードは同じpackageを同時に実行しない。先に担当packageが終了したノードは、まだ所有されていないpackageを通常の独立経路で取得できる。移管・再試行に必要な既存の固定入力・所有条件は維持する。
 - すべてのノードで同じ分子のRUN領域とストレージ設定を共有する。容量上限を明示した場合は、既存の共有計測・整理を使い、上限の適用単位はRUN全体とする。実ファイルシステムの空き確認は固定設定に従う。
 - 複数ノード用の `--prepare` は、各論理hostのpacketとsession tokenを一つのローカルpacket directoryに固定する。新版keeperの直接inboxは各hostについて `--remote-packet HOST=/absolute/keeper/generation/assignments` を繰り返す。旧keeperの短時間制御ジョブを使う場合は全host共通のアップロード先を一度指定してよい。`--publish`、`--status`、`--stop` は各sessionの成否を返す。一部失敗時も他sessionへの配送を試み、成功済みの制御ジョブを再投入しない。通常Stopは共有RUNのSTOPを先に公開し、全sessionにdrainを配送する。共有STOPは新しいmulti-node PLAN・workerのみで有効であり、旧固定単独RUNの挙動は変わらない。
+- `--publish` は配送中のタイムアウト・接続切断時に同じsession tokenで一度再試行する。配送を中断した場合も、同じローカルpacket directoryへの `--publish` で再開する。公開済みファイルと照合できればローカルの配送記録を補い、未公開のpacketだけを送る。公開先の内容が一致しない場合は保留する。旧keeper向け制御ジョブの投入が未確定な場合は、元のPBS job IDの照合を先に行う。
 - 全sessionの終了後、必要時に計算ノード上の短時間制御ジョブで `--ended-inventory REMOTE_PLAN --session HOST=TOKEN ... --output INVENTORY` を実行できる。すべてのpackageの実台帳・所有・終了receiptを照合し、未確定の試行があれば `HOLD` を返す。RomuTailへの明示的な `--collect-reports PACKET --inventory-file INVENTORY` は終端確認済みpackageの保存済み集計をSCPで取得し、既存の区分統合器で合成する。未完了packageを探索完了扱いしない。raw結果の保存・回収・採用は従来の明示的な検証済み履歴引継ぎ経路で行う。集計だけで `EXIT` や `harvested` を作らない。物理予約を後継RUNへ移す前には全sessionと全packageの最終照合、および元の結果回収が必要である。
 - 新規multi-node RUNでは対応するgatewayとworkerの固定新版を配置する。既存の稼働版への反映と新規科学計算は別途であり、この実装だけで実行を開始しない。常設のRomuTail制御、PBSログインノード上のPython、定期ポーリングは不要。
 
@@ -1338,6 +1347,7 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 - 履歴キャッシュの索引照合では、最大16件のSQLiteヘッダーを一括取得する。2秒以上の索引付き履歴照合では `PRIOR_HISTORY_LOOKUP_TIMING` に索引・ヘッダー取得・原本マーカー照合・キャッシュ読出しの時間を記録する。固定科学版のH4でこの改善を使用するときは、後継版の `offline_controller_overlay.modules` に通常のSHA照合付きで `rpe_plan_history_cache` を含める。経過時間の比較には同じclock_idの単調時計を使う。
 - PBS独立探索の後継RUNは、指定済み旧RUNの同じ作業ブロックからディレクトリ索引を読み継げる。同じ共有NFS上ではノードによるデバイス番号の差を調整し、inodeと更新時刻が一致するディレクトリの再走査を省く。版が変わった場合は更新手順で差分を確認する。検証済み結果のバイナリキャッシュは各ブロックで管理する。
 - 終了・所有を照合済みの旧PBS台帳は、WALとロールバックジャーナルに未反映のデータがない場合に限り、共有SQLiteロックなしで読み取る。ジャーナルが残る場合は、計算ノードにローカル一時領域があればそこにデータベースとジャーナルをコピーして読み取る。読み取り中に元ファイルが変わった場合は保留する。元台帳の試行・消費済み予算・結果の照合は通常どおり行う。`PBS_STARTUP_HISTORY` には起動時の範囲照合、Q3履歴、準備成果再利用の各所要時間を記録する。
+- H-chainのQ3履歴の引継ぎでは、検証済みの構成・信号・登録価格のJSONを内容ハッシュ単位で引継ぎ中に再利用する。CASでは十分に安定した実ファイルの同一性も照合し、異なるファイルや更新直後のファイルはバイト列を照合する。保存要求・終了証拠・結果・予算、およびショット配分と価格の整合は各試行で確認する。
 - PF候補用に生成する作業リポジトリではGitの自動パックを止め、候補準備と共有容量計測のI/O競合を減らす。通常の証拠登録と容量整理には従来の経路を使う。
 - Full PF・Truncated PFの並列準備では、過去RUNごとの監査記録の読込を準備ラウンド内で共有する。次の準備ラウンドでは、遅れて到着した監査記録も読み込む。現在のRUNでは受理済みの監査記録を既存の索引へ反映する。
 - 起動ファイルを含まない旧PBSのQ3エクスポートは、受入台帳の試行識別子と要求・結果・終了記録のハッシュを照合して終了を確認する。再利用には固定入力の照合が必要。終了を確認できた旧試行が現行入力に対応しない場合は、現行の候補選択と予算の範囲で評価できる。既存の停止記録と未解決の所有保留を尊重する。
@@ -1353,6 +1363,7 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 - 独立探索のPFコンパイルを同じ計算ノードに割り当て、workerが使う共有Git object storeにsparse checkout用のobjectが揃っていると照合できた場合は、そのobjectの追加bundleを生成せずに共有する。不足時と別ノードへの割当では従来のbundleを使う。PF価格再照合が候補単位の保留で終了したときは、作業領域で固定SOURCEと一致する再展開可能なファイルを整理する。候補の入力・中間結果・Git証拠・STOPを保持し、その候補を再び開くときに固定SOURCEを復元する。処理中や再照会待ちの候補にはこの整理を行わない。
 - 独立RUNのPF監査結果は、最初に保存済み結果からメモリ内の索引を作り、通常監査・復旧監査・適応価格試行の結果を取り込むたびに差分更新する。再開時は保存済み原本から索引を再構築する。別のRUNでは遅着結果も読めるよう、従来の参照経路を使う。価格の採用条件とGit証拠の照合を維持する。
 - PBS内独立探索のcompileでは、ローカルファイルシステムの `PBS_JOBFS` または `TMPDIR` が使える場合、コンパイラが一時ディレクトリに作るファイルを試行専用の一時領域に置く。正式な出力、作業領域、診断ログと再開情報は従来の保存先に残す。
+- PFの較正・holdoutコンパイルの子プロセス数は、試行のCPU予約、対象セル数、従来のメモリ・ディスクの空き枠から決める。PBSの試行別予約がない場合は実行profileのCPU割当を使う。
 
 ### PBS予約の異常終了後に同じ独立探索を再開する
 
@@ -1438,6 +1449,8 @@ PBS独立探索の同一ノード資源供給では、現在のworker proofが�
 未起動のQ3を方式内のコスト判定等によって取り消すときは、`CANCEL_QUEUED` に選択器の理由と、存在する場合は比較に使用したコスト上限を保存する。復旧報告ではキューの取消と科学的な `COST_PRUNED` を区別する。遅着した元RUNの結果で再試行を取り消すのは、元の所有・要求・結果判定の照合後に限る。固定科学条件、予算、STOPおよび候補選択基準は変えない。
 
 H-chainの独立RUNを停止・引継ぎする際、HCHAIN_SCOPED準備試行が異常signalで終了して `UNKNOWN` になった場合も、終了済みsessionの正確な所有、解放済み資源、同じ要求、回収待ち・STOP・宣言済み成果がないことを確認できたものに限定して `technical_preparation_holds` に記録する。PBS予約の残時間検査で準備の起動前に拒否された試行も、監督プロセスの起動前終了記録と台帳が一致し、準備開始の記録がない場合は同様に扱う。元の台帳と試行原本は変更しない。通常の後継RUNは受理済み準備葉のみを引き継ぎ、不足する葉を既存の準備graph・予算・探索条件で補う。未確認の所有や回収可能な成果があれば引き継ぎを保留する。
+
+利用者がH-chainのコンパイルの中断と後継RUNでの再試行を指示した場合は、終了照合の `--ended-inventory` に `--retry-stopped-preparation JOB=ATTEMPT` を試行ごとに渡す。元の試行に保存した中断要求・中断記録、同じ所有者のsignal終了、解放済み資源と旧sessionの通常終了を照合する。回収可能な成果や科学STOPが残っている場合は引き継ぎを保留する。条件を満たした試行は `OPERATOR_PBS_ATTEMPT_STOP` として記録し、後継RUNは既存の準備graph・予算の範囲で不足分を割り当てる。
 
 旧PFの信号準備では、読み取り専用化した共有FSで準備キャッシュの `IMPORT.lock` を開けず、dry-checkで終了した試行も、同一試行の終了票と開始前の条件を照合できたものに限り引継ぎ記録へ残す。取込済みのキャッシュは読取り用ロックでGit参照を照合し、追加取込が必要な場合だけ書込み用ロックを取得する。
 

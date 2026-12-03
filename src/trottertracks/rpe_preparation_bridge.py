@@ -2038,9 +2038,12 @@ class DistributedPreparationBridge:
         sources = self.settings.get('bundle_validation_sources')
         if not sources or not (spec['input_git_bundles'] or spec['workspaces']):
             return
-        from .rpe_preparation_worker import _clone, _guard_owned_source, _include_declared_outputs
+        from .rpe_preparation_worker import (
+            _clone, _guard_owned_source, _include_declared_outputs, pf_signal_checkout_paths,
+        )
 
         cache = self.executor.artifact_cache
+        signal_paths = pf_signal_checkout_paths(spec)
         with tempfile.TemporaryDirectory(prefix='rpe-owned-preparation-check-') as temporary:
             directory = Path(temporary)
             owned = {}
@@ -2065,8 +2068,10 @@ class DistributedPreparationBridge:
                 target = directory/('workspace' if alias == 'source' else 'workspaces/'+alias)
                 owned[alias] = (_clone(baseline,target,view.get('input_git_bundles',[]),cache,
                     view.get('checkout_input_head',True),manifest['files']),manifest)
-            _include_declared_outputs(owned,directory,spec['outputs']+spec.get('optional_outputs',[]))
-            _include_declared_outputs(owned,directory,spec['inputs'])
+            _include_declared_outputs(owned,directory,spec['outputs']+spec.get('optional_outputs',[]),
+                                      pf_signal_paths=signal_paths)
+            if not signal_paths:
+                _include_declared_outputs(owned,directory,spec['inputs'])
             cache.materialize(spec['inputs'],directory)
             for workspace, manifest in owned.values():
                 _guard_owned_source(workspace,manifest)

@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import time
 
-from rpe_hchain_q3 import METHOD_LABELS, prepared_route, request_inputs
+from rpe_hchain_q3 import METHOD_LABELS, Q3HistoryInputCache, prepared_route, request_inputs
 from trottertracks import rpe_method_optimizer as optimizer
 
 
@@ -349,8 +349,9 @@ def restore_receipts(run, legacy, *, plan=None, available_only=False):
             raise ValueError(f"Run already has different saved H-chain evidence: {name}")
 
 
-def install(plan, legacy, rows, routes, expected):
+def install(plan, legacy, rows, routes, expected, *, input_cache=None):
     root, history = legacy
+    inputs = Q3HistoryInputCache() if input_cache is None else input_cache
     # Index once: large H6 continuations contain thousands of launches.
     by_case = {}
     for folder in history["jobs"]:
@@ -372,7 +373,7 @@ def install(plan, legacy, rows, routes, expected):
         # Verify at the current adapter boundary for every original allocation,
         # including the charged attempt with a held result.
         for original in by_case.get(cid, []):
-            request_inputs(dict(original, route=route))
+            request_inputs(dict(original, route=route), read_inline_input=inputs.inline)
         row.update(ready=True, needs=[], prices=[optimizer.frac(axis["unit_price_RZ"]) for axis in axes],
                    signal_source=entry["signal_packet"], price_axes=axes, price_status="SOURCE_BOUND_HCHAIN_PRICES")
         expected[cid] = dict(M=row["M"], signal_source=entry["signal_packet"])
@@ -443,7 +444,8 @@ def recovered_summary_holds(settings, history, rows):
     return dict(history,holds=holds,spent=dict(spent))
 
 
-def recovered_summary_records(settings, plan, history, rows, routes, expected, *, by_case=False):
+def recovered_summary_records(settings, plan, history, rows, routes, expected, *,
+                              by_case=False, input_cache=None):
     """Continue from additional results already imported by older packages.
 
     Those imports carry the exact prepared inputs in the original request.
@@ -452,6 +454,7 @@ def recovered_summary_records(settings, plan, history, rows, routes, expected, *
     """
     from rpe_hchain_q3 import declared_provider_contract
     from trottertracks.rpe_pbs_state import read_pbs_state
+    inputs = Q3HistoryInputCache() if input_cache is None else input_cache
     def key(r):return r['configuration_id'],tuple(r['N_X']),tuple(r['N_Y'])
     # A previously charged hold must not hide a later validated result.
     seen={key(r) for r in history['records']}
@@ -484,7 +487,8 @@ def recovered_summary_records(settings, plan, history, rows, routes, expected, *
                 if (result['status'] not in (optimizer.PASS,optimizer.FAIL,'INCONCLUSIVE') or process.get('returncode')!=0
                         or result.get('request_id')!=folder.name or result.get('route')!=route['kind']
                         or result['MSE_lower'] is None or result['MSE_upper'] is None
-                        or result.get('identity')!=request_inputs(request)[-1]):raise ValueError('Imported result is not an accepted exact evaluation')
+                        or result.get('identity')!=request_inputs(request, read_inline_input=inputs.inline)[-1]):
+                    raise ValueError('Imported result is not an accepted exact evaluation')
                 retry_charges=receipt.get('technical_retry_charges',0)
                 if type(retry_charges) is not int or retry_charges<0:
                     raise ValueError('Invalid historical Q3 retry charge')

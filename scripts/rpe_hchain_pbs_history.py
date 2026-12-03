@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 from rpe_hchain_preparation_reuse import ended_pbs_preparation_part, read_ended_pbs_queue
-from rpe_hchain_q3 import METHOD_LABELS, declared_provider_contract, request_inputs
+from rpe_hchain_q3 import METHOD_LABELS, Q3HistoryInputCache, declared_provider_contract, request_inputs
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
 from trottertracks.rpe_hchain_mapper import family_key
@@ -187,10 +187,11 @@ def restore_adaptive(plan, seeds, worker, path, settings, sources, *, protected_
     return result, all(c['id'] in inherited_ids for wave in result.waves for c in wave)
 
 
-def raw_history(part, seeds, adaptive, *, repaired_attempts=None):
+def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=None):
     """Read the authoritative queue and original published receipts, not exports."""
     cases = adaptive.physical_cases if adaptive else seeds
     by_id = {c['id']: c for c in cases}
+    seed_ids = {c['id'] for c in seeds}
     seed_by_family = {}
     for c in seeds:
         seed_by_family.setdefault(family_key(c), c['id'])
@@ -201,6 +202,7 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None):
         if (part/'jobs').exists():
             raise ValueError('Previous PBS Q3 jobs have no queue')
         return
+    inputs = Q3HistoryInputCache() if input_cache is None else input_cache
     with read_ended_pbs_queue(queue) as db:
         retry = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
@@ -228,7 +230,7 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None):
             if (cid not in by_id or by_id[cid]['method'] != method or request['method'] != method
                     or digest(request) != sha or request['request_id'] != jid or Path(jid).name != jid):
                 raise ValueError('Previous PBS Q3 request outside its exact package')
-            seed_id = cid if cid in {c['id'] for c in seeds} else seed_by_family[family_key(by_id[cid])]
+            seed_id = cid if cid in seed_ids else seed_by_family[family_key(by_id[cid])]
             folder = part/'jobs'/method/jid
             if state in ('QUEUED', 'CANCELLED') and attempt is None and completion is None:
                 if read(folder/'REQUEST.json') != request:
@@ -273,18 +275,19 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None):
                 raise ValueError('Previous PBS Q3 has a non-reusable outcome: '+jid)
             # CAS references are transport-only; install the exact original JSON.
             route = dict(request['route'])
+            read_inline = inputs.inline
             if route.get('input_storage') == 'HCHAIN_Q3_CAS_V1':
-                bundle = {}
+                bundle, documents = {}, {}
                 for name, item in route['configurations'][cid].items():
-                    checksum = item['sha256']
-                    payload = (part/'distributed/artifacts'/checksum[:2]/checksum).read_bytes()
-                    if hashlib.sha256(payload).hexdigest() != checksum:
-                        raise ValueError('Previous PBS Q3 CAS input differs')
-                    bundle[name] = dict(sha256=checksum, json=payload.decode('utf-8'))
+                    bundle[name], documents[name] = inputs.cas(part/'distributed/artifacts', name, item)
                 route.pop('input_storage')
                 route['configurations'] = {cid:bundle}
+
+                def read_inline(name, _item):
+                    return documents[name]
             exact = dict(request, route=route)
-            if outcome.get('route') != route['kind'] or outcome.get('identity') != request_inputs(exact)[-1]:
+            if (outcome.get('route') != route['kind']
+                    or outcome.get('identity') != request_inputs(exact, read_inline_input=read_inline)[-1]):
                 raise ValueError('Previous PBS Q3 accepted identity differs')
             record = dict(configuration_id=cid,N_X=request['N_X'],N_Y=request['N_Y'],
                           status=outcome['status'],MSE_lower=outcome['MSE_lower'],MSE_upper=outcome['MSE_upper'],
@@ -292,16 +295,18 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None):
             yield seed_id, exact, record, None, 1+charge
 
 
-def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=()):
+def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(), input_cache=None):
     """Import exact accepted vectors and preserve previous charged attempts."""
     installed = {cid: rule for rules in routes.values() for rule in rules for cid in rule['configuration_ids']}
     def key(r): return r['configuration_id'], tuple(r['N_X']), tuple(r['N_Y'])
     known = {key(r):r for r in existing}
     records, holds, spent = [], [], Counter()
+    inputs = Q3HistoryInputCache() if input_cache is None else input_cache
     for ref, part, seeds, adaptive in sources:
         charges = Counter()
         for seed_id, request, record, hold, charge in raw_history(
-                part,seeds,adaptive,repaired_attempts=ref.get('repaired_validation_attempts')):
+                part, seeds, adaptive, repaired_attempts=ref.get('repaired_validation_attempts'),
+                input_cache=inputs):
             charges[seed_id] += charge
             cid, method = request['configuration_id'], request['method']
             if cid in seed_aliases:

@@ -246,6 +246,77 @@ def test_prior_route_inline_hash_cache_is_exact_and_bounded(tmp_path):
     finally:cache.cache_clear()
 
 
+def test_history_input_cache_shares_documents_but_checks_each_request(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    route = prepared(tmp_path, 'candidate')
+    request = dict(route=route, configuration_id='candidate', method='PR_DF',
+                   cost=20, N_X=[1], N_Y=[1], expected=dict(configuration_id='candidate'))
+    decoded = []
+    original = hchain.verified_input_document
+
+    def observe(name, sha, raw):
+        decoded.append((name, sha))
+        return original(name, sha, raw)
+
+    monkeypatch.setattr(hchain, 'verified_input_document', observe)
+    inputs = hchain.Q3HistoryInputCache()
+    assert hchain.request_inputs(request, read_inline_input=inputs.inline)[2] == [1]
+    second = dict(deepcopy(request), cost=40, N_X=[2], N_Y=[2])
+    assert hchain.request_inputs(second, read_inline_input=inputs.inline)[2] == [2]
+    assert len(decoded) == 3
+    with pytest.raises(ValueError, match='request cost'):
+        hchain.request_inputs(dict(second, cost=20), read_inline_input=inputs.inline)
+    assert len(decoded) == 3
+    second['route']['configurations']['candidate']['signal_packet']['json'] += ' '
+    with pytest.raises(ValueError, match='signal_packet bytes differ'):
+        hchain.request_inputs(second, read_inline_input=inputs.inline)
+
+
+def test_history_cas_cache_checks_each_distinct_file_and_detects_changes(tmp_path, monkeypatch):
+    import os
+    import time
+
+    raw = b'{"value":1}'
+    sha = hashlib.sha256(raw).hexdigest()
+    item = dict(sha256=sha)
+    first_root, linked_root, copied_root = (tmp_path/name for name in ('first', 'linked', 'copied'))
+    first, linked, copied = (root/sha[:2]/sha for root in (first_root, linked_root, copied_root))
+    for path in (first, linked, copied):
+        path.parent.mkdir(parents=True)
+    first.write_bytes(raw)
+    linked.hardlink_to(first)
+    copied.write_bytes(raw)
+    read = Path.read_bytes
+    reads = []
+
+    def observe(path):
+        reads.append(path)
+        return read(path)
+
+    monkeypatch.setattr(Path, 'read_bytes', observe)
+    clock = time.time_ns
+    now = clock() + 2_000_000_000
+    monkeypatch.setattr(hchain.time, 'time_ns', lambda: now)
+    inputs = hchain.Q3HistoryInputCache()
+    expected = (dict(sha256=sha, json=raw.decode('utf-8')), {'value': 1})
+    assert inputs.cas(first_root, 'configuration', item) == expected
+    assert inputs.cas(first_root, 'configuration', item) == expected
+    assert inputs.cas(linked_root, 'configuration', item) == expected
+    assert inputs.cas(copied_root, 'configuration', item) == expected
+    assert reads == [first, copied]
+    stamp = copied.stat()
+    now = clock()
+    copied.write_bytes(b'{"value":2}')
+    os.utime(copied, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    with pytest.raises(ValueError, match='configuration bytes differ'):
+        inputs.cas(copied_root, 'configuration', item)
+    copied.unlink()
+    with pytest.raises(FileNotFoundError):
+        inputs.cas(copied_root, 'configuration', item)
+    assert inputs.cas(first_root, 'configuration', item) == expected
+
+
 @pytest.mark.parametrize('journal', ['checkpointed', 'wal', 'changed-wal'])
 def test_ended_pbs_history_keeps_charges_without_shared_sqlite_locks(tmp_path, monkeypatch, journal):
     import os

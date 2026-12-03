@@ -45,7 +45,7 @@ def terminal_log_reason(path):
         return None
 
 
-def potential_scientific_evidence(directory):
+def potential_scientific_evidence(directory, *, allow_attempt_stop=False):
     """Never discard a result or STOP awaiting collection/validation."""
     import os
     directory = Path(directory)
@@ -55,11 +55,14 @@ def potential_scientific_evidence(directory):
         # cannot establish the absence of a result or scientific STOP.
         if not isinstance(error, FileNotFoundError) or Path(error.filename or directory) != directory:
             errors.append(error)
-    for _, dirs, files in os.walk(directory, onerror=walk_error):
+    for current, dirs, files in os.walk(directory, onerror=walk_error):
         dirs[:] = [d for d in dirs if d not in ('_dry_check', 'attempt-history')]
+        if (not allow_attempt_stop or Path(current) != directory) and any(name in (
+                'PBS_ATTEMPT_STOP_REQUEST.json', 'PBS_ATTEMPT_INTERRUPTED.json') for name in files):
+            return True
         if any(name == 'STOP' or name.endswith('STOP.json') or name in (
                 'RESULT.json', 'ARTIFICIAL_RESULT.json', 'HCHAIN_RESULT.json', 'HCHAIN_RESULT.json.gz',
-                'COLLECTED_OUTCOME.json', 'PBS_ATTEMPT_STOP_REQUEST.json', 'PBS_ATTEMPT_INTERRUPTED.json') for name in files):
+                'COLLECTED_OUTCOME.json') for name in files):
             return True
     return bool(errors)
 
@@ -594,7 +597,10 @@ def coverage_holds(directory, db):
                 technical_attempt_charge=int(proof.get('scientific_execution_started') is not False))
 
 
-def ended_preparation_holds(part, db, sessions, *, legacy_pf=False):
+PREPARATION_OPERATOR_STOP = 'OPERATOR_PBS_ATTEMPT_STOP'
+
+
+def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stopped_preparation=()):
     """Classify strictly proved, uncollected H-chain preparation exits.
 
     The old record stays UNKNOWN and its evidence stays intact. Only a
@@ -624,6 +630,7 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False):
                     or digest(request) != sha or request.get('request_id') != jid
                     or method != 'PREPARATION:'+prep['stage']):
                 continue
+            operator_interruption = False
             if legacy_pf:
                 if method != 'PREPARATION:signal' or prep.get('provider') != 'PF_SIGNALS':
                     continue
@@ -674,8 +681,23 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False):
                 if (not reason or receipt.get('automatic_retry') is not False
                         or any(proof.get(k) != owner[k] for k in (*IDENTITY,'allocation_dir','token','pbs_job_id',
                                                                  'clock_id','supervisor_pid'))
-                        or proof.get('session_ended') is not True or proof.get('operator_stop') is not False
+                        or proof.get('session_ended') is not True
                         or state['detail'].get('pbs_attempt_exit') != proof):
+                    continue
+                if proof.get('operator_stop') is True:
+                    if (method != 'PREPARATION:compile'
+                            or (jid, attempt) not in retry_stopped_preparation
+                            or detail.get('reason') != PREPARATION_OPERATOR_STOP
+                            or read(worker/'PBS_ATTEMPT_STOP_REQUEST.json') != owner
+                            or owner['supervisor_pid'] != (read(worker/'SUPERVISOR_STARTED.json') or {}).get('pid')):
+                        continue
+                    interruption = read(worker/'PBS_ATTEMPT_INTERRUPTED.json') or {}
+                    if (interruption.get('action') != 'SIGNAL_ADAPTER_GROUP'
+                            or any(interruption.get(k) != v for k,v in owner.items())):
+                        continue
+                    operator_interruption = True
+                    reason = PREPARATION_OPERATOR_STOP
+                elif proof.get('operator_stop') is not False:
                     continue
             if reason in (PREPARATION_HORIZON_HOLD, PF_CACHE_READ_ONLY_HOLD) and any(
                     (d/name).exists() for d in (job,transfer)
@@ -683,7 +705,8 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False):
                 continue
             # An existing output/receipt might still be collectable. Do not
             # convert that situation to a new calculation or erase any files.
-            if any(potential_scientific_evidence(d) or any((d/name).exists() for name in
+            if any(potential_scientific_evidence(d, allow_attempt_stop=operator_interruption and d == worker)
+                   or any((d/name).exists() for name in
                    ('OUTCOME.json','PREPARATION_RECEIPT.json','COLLECTED_OUTCOME.json'))
                    for d in (worker,job,transfer)):
                 continue
@@ -728,8 +751,9 @@ def unsettled_coverage(coverage):
                     or not row.get('session') or not row.get('pbs_job')
                     or row.get('reason') not in ('WORKER_ABNORMAL_SIGNAL_2','WORKER_ABNORMAL_SIGNAL_9',
                                                  'WORKER_ABNORMAL_SIGNAL_15', PREPARATION_HORIZON_HOLD,
-                                                 PF_CACHE_READ_ONLY_HOLD)
+                                                 PF_CACHE_READ_ONLY_HOLD, PREPARATION_OPERATOR_STOP)
                     or (row.get('reason') == PF_CACHE_READ_ONLY_HOLD and key[0] != 'PREPARATION:signal')
+                    or (row.get('reason') == PREPARATION_OPERATOR_STOP and key[0] != 'PREPARATION:compile')
                     or re.fullmatch(r'[0-9a-f]{64}',str(row.get('request_sha256'))) is None):
                 return True
             seen.add(key)

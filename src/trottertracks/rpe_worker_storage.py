@@ -1,5 +1,5 @@
 """Host-wide intake limits and reclamation of acknowledged worker copies."""
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
 import ctypes
@@ -1143,15 +1143,196 @@ def restore_failed_workspace(attempt, relative='workspace'):
 
 
 
+def _trim_finished_failure(attempt):
+    layout = attempt/'FAILED_WORKSPACE_LAYOUT.json'
+    try:
+        if json.loads(layout.read_bytes()).get('_cleanup_complete'):
+            return 0
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError):
+        return 0
+    return compact_failed_preparation_workspaces(attempt)
+
+
+def _overlaps_exclusion(path, excluded):
+    return any(path.is_relative_to(root) or root.is_relative_to(path) for root in excluded)
+
+
+def _cleanup_exclusions(policy):
+    # Filesystem-only admission skips quota exclusions, but cleanup must still
+    # respect the configured retained paths.
+    identity = policy_identity(dict(policy, filesystem_only=False))
+    return tuple(map(Path, (*identity.get('excluded_paths', ()), *identity.get('sealed_roots', ()))))
+
+
+def _reclaim_attempt_copies(attempt, *, trim_failed=False, excluded=()):
+    removed = sum(_remove_copy(path) for _, _, path in _attempt_copies(attempt/'WORKER_STATE.json')
+                  if not _overlaps_exclusion(path, excluded))
+    if (trim_failed and not _overlaps_exclusion(attempt, excluded)
+            and ((attempt/'workspace/.git').is_dir()
+                 or any(path.is_dir() for path in (attempt/'workspaces').glob('*/.git')))):
+        removed += bool(_trim_finished_failure(attempt))
+    return removed
+
+
+def _cleanup_on_completion(policy):
+    return (policy.get('cleanup_on_completion') is True
+            or os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1')
+
+
+def _independent_worker_spool(spool):
+    return (spool.name == 'worker' and spool.parent.parent.name == 'parts'
+            and spool.parent.parent.parent.name == 'independent-search')
+
+
+def share_cached_copy(duplicate, original, sha):
+    """Share verified immutable CAS bytes while keeping both locators readable."""
+    if (not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha)
+            or any(path.name != sha or path.parent.name != sha[:2] for path in (duplicate, original))):
+        return 0
+    temporary = None
+
+    def contents(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_size, info.st_mtime_ns)
+
+    try:
+        dest = duplicate.lstat()
+        if dest.st_nlink != 1 or not stat.S_ISREG(dest.st_mode):
+            return 0
+        source = original.lstat()
+        if (dest.st_ino == source.st_ino or dest.st_dev != source.st_dev or dest.st_mode != source.st_mode
+                or dest.st_uid != source.st_uid or dest.st_gid != source.st_gid or dest.st_size != source.st_size):
+            return 0
+        if any(path.resolve(strict=True) != path for path in (duplicate, original)):
+            return 0
+        for path in (duplicate, original):
+            with path.open('rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != sha:
+                    return 0
+        checked_source = original.lstat()
+        if contents(checked_source) != contents(source) or checked_source.st_ctime_ns != source.st_ctime_ns:
+            return 0
+        temporary = duplicate.with_name('.cache-share-' + uuid.uuid4().hex)
+        os.link(original, temporary, follow_symlinks=False)
+        # The link changes source ctime. The old destination must still be the
+        # private copy whose bytes were checked before replacement.
+        checked = duplicate.lstat()
+        if (contents(temporary.lstat()) != contents(source) or contents(checked) != contents(dest)
+                or checked.st_ctime_ns != dest.st_ctime_ns or checked.st_nlink != 1):
+            return 0
+        os.replace(temporary, duplicate)
+        return dest.st_blocks * 512
+    except (OSError, RuntimeError):
+        return 0
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+
+
+def _share_received_cache_copies(attempt, roots, excluded):
+    worker = attempt.parent.parent
+    part = worker.parent
+    if not _independent_worker_spool(worker) or attempt.resolve() != attempt:
+        return 0, 0
+    local_cache = part.parent/'artifacts'
+    central_cache = part/'distributed/artifacts'
+    if (not all(any(path.is_relative_to(root) for root in roots) for path in (local_cache, central_cache))
+            or any(_overlaps_exclusion(path, excluded) for path in (local_cache, central_cache))):
+        return 0, 0
+    shared = reclaimed = 0
+    try:
+        from .rpe_preparation_artifacts import assigned_artifacts, preparation_bundle_hashes
+
+        marker = attempt/'WORKER_STATE.json'
+        if marker.is_symlink() or json.loads(marker.read_bytes()).get('state') != 'TRANSFERRED':
+            return 0, 0
+        assignment = json.loads((attempt/'ASSIGNMENT.json').read_bytes())
+        if (assignment.get('host_id') != 'local' or
+                (assignment['job_id'], assignment['attempt_id']) != (attempt.parent.name, attempt.name)
+                or assignment['request']['route']['kind'] != 'preparation'):
+            return 0, 0
+        profile = json.loads((attempt/'WORKER_PROFILE.json').read_bytes())
+        outcome = json.loads((attempt/'OUTCOME.json').read_bytes())
+        if (profile.get('artifact_cache_directory') != str(local_cache)
+                or outcome.get('status') not in ('PREPARATION_COMPLETE', 'PREPARATION_FAILED')
+                or outcome.get('request_id') != assignment['job_id']
+                or outcome.get('request_sha256') != assignment['request_sha256']):
+            return 0, 0
+        hashes = set(assigned_artifacts(assignment).values()) | set(preparation_bundle_hashes(assignment))
+        hashes.update(outcome.get('artifacts', {}).values())
+        for sha in sorted(hashes):
+            amount = share_cached_copy(local_cache/sha[:2]/sha, central_cache/sha[:2]/sha, sha)
+            if amount:
+                shared += 1
+                reclaimed += amount
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
+        pass
+    return shared, reclaimed
+
+
 def reclaim_transferred_attempt(policy, attempt):
     """Discard acknowledged working copies, retaining receipts and result blobs."""
-    if policy is None or not any(attempt.is_relative_to(Path(root).resolve()) for root in policy['roots']):
+    if policy is None:
         return
-    for _, _, path in _attempt_copies(attempt/'WORKER_STATE.json'):
-        _remove_copy(path)
-    # Failed workspaces are compacted by the existing storage maintenance
-    # pass, not synchronously in ACK/claim; Git and I/O must not delay the
-    # next job.
+    roots = tuple(Path(root).resolve() for root in policy['roots'])
+    if not any(attempt.is_relative_to(root) for root in roots):
+        return
+    at_finish = _cleanup_on_completion(policy)
+    excluded = ()
+    if at_finish:
+        try:
+            excluded = _cleanup_exclusions(policy)
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if any(attempt.is_relative_to(path) for path in excluded):
+            return
+    removed = _reclaim_attempt_copies(attempt, trim_failed=at_finish, excluded=excluded)
+    if at_finish:
+        _share_received_cache_copies(attempt, roots, excluded)
+        spool = attempt.parent.parent
+        if _independent_worker_spool(spool):
+            share_independent_q3_copies([spool], roots, float('inf'), attempt=attempt, excluded=excluded)
+    return removed
+
+
+def _reconcile_transferred_workspaces(policy, spools):
+    roots = tuple(Path(root).resolve() for root in policy['roots'])
+    excluded = _cleanup_exclusions(policy)
+    stop = getattr(_storage_thread, 'stop', None)
+    removed = shared = reclaimed = 0
+    for spool in sorted(set(map(Path, spools))):
+        if spool.resolve() != spool or not any(spool.is_relative_to(root) for root in roots):
+            continue
+        for marker in spool.glob('*/*/WORKER_STATE.json'):
+            if stop is not None and stop.is_set():
+                return dict(status='INTERRUPTED', copied_files=removed, shared_files=shared, shared_bytes=reclaimed)
+            attempt = marker.parent
+            if any(attempt.is_relative_to(path) for path in excluded):
+                continue
+            removed += _reclaim_attempt_copies(attempt, trim_failed=True, excluded=excluded)
+            files, amount = _share_received_cache_copies(attempt, roots, excluded)
+            shared += files
+            reclaimed += amount
+        if _independent_worker_spool(spool):
+            q3 = share_independent_q3_copies([spool], roots, float('inf'), excluded=excluded)
+            shared += q3['files']
+            reclaimed += q3['bytes']
+    return dict(status='CHECKED', copied_files=removed, shared_files=shared, shared_bytes=reclaimed)
+
+
+def reconcile_transferred_workspaces(policy, spools):
+    """Catch acknowledged copies left by interruption, without measuring usage."""
+    lock = storage_exclusion_file(policy).with_name('STORAGE_COPY_RECLAIM.lock')
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open('a+b') as owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return dict(status='CLEANUP_ALREADY_RUNNING')
+        return _reconcile_transferred_workspaces(policy, spools)
 
 
 def pending_pbs_completions(spool):
@@ -1304,14 +1485,7 @@ def _reclaim(spools, roots, used, target, *, du_timeout=10, excluded_paths=(), r
             attempts = {path.parent.parent for path in spool.glob('*/*/workspace/.git') if path.is_dir()}
             attempts.update(path.parent.parent.parent for path in spool.glob('*/*/workspaces/*/.git') if path.is_dir())
             for attempt in sorted(attempts):
-                layout = attempt/'FAILED_WORKSPACE_LAYOUT.json'
-                if layout.is_file():
-                    try:
-                        if json.loads(layout.read_bytes()).get('_cleanup_complete'):
-                            continue
-                    except (OSError, ValueError):
-                        continue
-                if compact_failed_preparation_workspaces(attempt):
+                if _trim_finished_failure(attempt):
                     compacted += 1
                     removed += 1
                     if compacted >= 8:
@@ -1739,7 +1913,7 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                     used = policy_used_bytes(policy,roots,timeout=du_timeout,excluded_paths=excluded_paths)
                     upper_bound = False
                 before, reclaimed, pack_bytes = used, 0, 0
-                cleanup_due = used >= start
+                cleanup_due = used >= start and not _cleanup_on_completion(policy)
                 cleanup_error = None
                 evicted = 0
                 try:
@@ -1951,6 +2125,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
     filesystem scan decides admission; never subtract hypothetical savings
     from a live quota measurement.
     """
+    if _cleanup_on_completion(policy):
+        return reconcile_transferred_workspaces(policy, spools)
     target_bytes = duplicate_reclaim_target(measured)
     if not target_bytes:
         return dict(status='NO_PRESSURE', copied_files=0, shared_bytes=0)
@@ -2033,7 +2209,9 @@ class BackgroundStorage:
             try:
                 result = self.cleanup.result()
                 self.cleanup_error = None
-                if not isinstance(result, dict) or not any(result.get(key, 0) for key in
+                if _cleanup_on_completion(self.policy):
+                    self.cleanup_after = now + 300
+                elif not isinstance(result, dict) or not any(result.get(key, 0) for key in
                         ('copied_files', 'shared_files', 'shared_bytes', 'evicted_prefix_checkpoints')):
                     self.cleanup_after = now + 60
                 else:
@@ -2061,7 +2239,8 @@ class BackgroundStorage:
                 newly_low = pressure and not self.physical_pressure
                 self.physical_pressure = pressure
                 if (self.cleanup is None and (now >= self.cleanup_after or newly_low)
-                        and duplicate_reclaim_target(self.measured)):
+                        and (_cleanup_on_completion(self.policy)
+                             or duplicate_reclaim_target(self.measured))):
                     self.cleanup = self.pool.submit(reclaim_from_measurement, self.policy, self.measured,
                         spools=self.spools, cache_directories=self.caches, du_timeout=10)
         if self.sample is None and now-self.measured_at >= .8*SAMPLE_SECONDS:
@@ -2123,7 +2302,7 @@ def _q3_copy_attempt(spool, job, attempt):
     return directory, assignment['request_sha256']
 
 
-def share_independent_q3_copies(spools, roots, target):
+def share_independent_q3_copies(spools, roots, target, *, attempt=None, excluded=()):
     """Share immutable result bytes with the local independent controller.
 
     A local ACCEPTED+adopted receipt is sufficient to prove a second copy is
@@ -2134,6 +2313,7 @@ def share_independent_q3_copies(spools, roots, target):
     if target <= 0:
         return dict(files=files, bytes=reclaimed)
     monitored = [Path(root).resolve() for root in roots]
+    stop = getattr(_storage_thread, 'stop', None)
     for spool in sorted(set(map(Path, spools))):
         if spool.resolve() != spool or not any(spool.is_relative_to(root) for root in monitored):
             continue
@@ -2143,16 +2323,24 @@ def share_independent_q3_copies(spools, roots, target):
             continue
         try:
             with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
-                for marker in spool.glob('*/*/WORKER_STATE.json'):
-                    job, attempt = marker.parent.parent.name, marker.parent.name
+                if attempt is None:
+                    markers = spool.glob('*/*/WORKER_STATE.json')
+                elif attempt.parent.parent == spool:
+                    markers = (attempt/'WORKER_STATE.json',)
+                else:
+                    continue
+                for marker in markers:
+                    if stop is not None and stop.is_set():
+                        return dict(files=files, bytes=reclaimed)
+                    job, attempt_id = marker.parent.parent.name, marker.parent.name
                     try:
-                        original = _q3_copy_attempt(spool, job, attempt)
+                        original = _q3_copy_attempt(spool, job, attempt_id)
                         if original is None:
                             continue
                         directory, request_sha = original
                         row = db.execute("""SELECT method FROM jobs WHERE job_id=? AND attempt_id=?
                             AND request_sha256=? AND state='ACCEPTED' AND adopted_epoch IS NOT NULL
-                            AND completion_sha256 IS NOT NULL""", (job, attempt, request_sha)).fetchone()
+                            AND completion_sha256 IS NOT NULL""", (job, attempt_id, request_sha)).fetchone()
                         if not row or not re.fullmatch(r'[a-zA-Z0-9_:-]+', row[0]):
                             continue
                         lock = directory/'WORKER_PROCESS.lock'
@@ -2160,7 +2348,7 @@ def share_independent_q3_copies(spools, roots, target):
                             continue
                         with lock.open('rb') as owner:
                             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            if _q3_copy_attempt(spool, job, attempt) != original:
+                            if _q3_copy_attempt(spool, job, attempt_id) != original:
                                 continue
                             # Both compact and older Q3 adapters publish durable
                             # top-level evidence as well as their nested raw files.
@@ -2169,7 +2357,8 @@ def share_independent_q3_copies(spools, roots, target):
                             for relative in paths:
                                 path = directory/relative
                                 source = part/'jobs'/row[0]/job/relative
-                                if path.resolve()!=path or source.resolve()!=source:
+                                if (path.resolve()!=path or source.resolve()!=source
+                                        or _overlaps_exclusion(path, excluded) or _overlaps_exclusion(source, excluded)):
                                     continue
                                 try:
                                     left, right = source.lstat(), path.lstat()

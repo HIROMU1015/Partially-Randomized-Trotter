@@ -49,6 +49,24 @@ def test_independent_copies_only_share_adopted_byte_identical_results(tmp_path):
     assert storage.share_independent_q3_copies([good],[tmp_path],GIB)['files']==0
 
 
+def test_independent_q3_cleanup_runs_at_receipt_and_after_interrupted_adoption(tmp_path):
+    parts = tmp_path/'independent-search/parts'
+    immediate, first, source1 = independent_attempt(parts/'one')
+    delayed, second, source2 = independent_attempt(parts/'two', adopted=None)
+    policy = dict(roots=[str(tmp_path)], limit_bytes=GIB,
+                  sample_path=str(tmp_path/'usage.json'), cleanup_on_completion=True)
+    storage.reclaim_transferred_attempt(policy, first.parent.parent)
+    storage.reclaim_transferred_attempt(policy, second.parent.parent)
+    assert first.samefile(source1)
+    assert not second.samefile(source2)
+    database = delayed.parent/'distributed/QUEUE.sqlite3'
+    with sqlite3.connect(database) as connection:
+        connection.execute('UPDATE jobs SET adopted_epoch=1')
+    result = storage.reconcile_transferred_workspaces(policy, [immediate, delayed])
+    assert result['shared_files'] == 1
+    assert second.samefile(source2)
+
+
 def test_independent_admission_sampling_never_reclaims_or_repeats_scan(tmp_path):
     policy=dict(limit_bytes=50*GIB, roots=[str(tmp_path)], sample_path=str(tmp_path/'STORAGE_USAGE_GATEWAY.json'))
     (tmp_path/'OFFLINE_ACTIVE').touch()

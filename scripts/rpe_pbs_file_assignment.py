@@ -531,6 +531,48 @@ def publish(output, *, legacy_submit=False):
     return operation(path, delivery, spec, root)
 
 
+def publish_packet_files(ssh, output, destination):
+    """Resume the exact packet even if the sender lost the publish reply."""
+    names = ('ASSIGNMENT.json', 'OFFLINE_PLAN.json', 'attach.pbs')
+    temporary = destination.with_name('.'+destination.name+'.incoming-'+uuid.uuid4().hex)
+    target = shlex.quote(str(destination))
+    pending = shlex.quote(str(temporary))
+    # Only read packet bytes in the reconciliation path. The initial transfer
+    # still needs only the two short remote shell calls.
+    checks = [f'test ! -L {target}', f'cd {target}']
+    for name in names:
+        checks.extend((f'test -f {name}', f'test ! -L {name}'))
+    checks.append(shlex.join(['sha256sum', '--', *names]))
+    inspect = ' && '.join(checks)
+
+    def remote(command):
+        return subprocess.run([*ssh, command], check=True, timeout=20,
+                              stdout=subprocess.PIPE, text=True).stdout
+
+    def verify(listing):
+        expected = []
+        for name in names:
+            with (output/name).open('rb') as stream:
+                expected.append(f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {name}\n")
+        if listing != ''.join(expected):
+            raise ValueError('Published PBS assignment differs from the selected packet')
+
+    mkdir = shlex.join(['mkdir', '-p', str(destination.parent)])
+    result = remote(f"if test -e {target} || test -L {target}; then {inspect}; "
+                    f"else umask 077; {mkdir} && mkdir {pending} && printf 'staged\n'; fi")
+    if result != 'staged\n':
+        verify(result)
+        return
+    subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+                    '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
+                    *[str(output/name) for name in names], ssh[-1]+':'+str(temporary)+'/'], check=True)
+    # A racing publisher may already have installed the same token.
+    rename = shlex.join(['mv', '-T', '-n', str(temporary), str(destination)])
+    result = remote(f"if {rename} && test ! -e {pending}; then printf 'published\n'; else {inspect}; fi")
+    if result != 'published\n':
+        verify(result)
+
+
 def publish_one(output, delivery, *, legacy_submit, reuse_receipt=False):
     token = delivery['token']
     if (Path(delivery['run'])/'STOP_REQUESTED.json').exists():
@@ -541,21 +583,17 @@ def publish_one(output, delivery, *, legacy_submit, reuse_receipt=False):
         if reuse_receipt and (output/'CONTROL_JOB.json').is_file():
             return dict(status='CONTROL_JOB_SUBMITTED', job_id=read(output/'CONTROL_JOB.json')['job_id'], token=token)
         raise FileExistsError('Control qsub was already attempted; reconcile its job ID')
-    # A partially copied directory is invisible to the keeper until rename.
-    temporary = destination.with_name('.'+token+'.incoming-'+uuid.uuid4().hex)
     ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', alias]
     published = output/'PUBLISHED.json'
     if not published.exists():
-        subprocess.run([*ssh, 'umask 077; '+shlex.join(['mkdir', '-p', str(destination.parent)])+
-                        ' && '+shlex.join(['mkdir', str(temporary)])], check=True, timeout=20)
-        subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-                        '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
-                        str(output/'ASSIGNMENT.json'), str(output/'OFFLINE_PLAN.json'),
-                        str(output/'attach.pbs'), alias+':'+str(temporary)+'/'], check=True)
-        # Never replace an already published packet. A lost reply leaves an
-        # unresolved delivery, not permission to submit a different session.
-        command = shlex.join(['mv', '-T', '-n', str(temporary), str(destination)])+' && '+shlex.join(['test', '!', '-e', str(temporary)])
-        subprocess.run([*ssh, command], check=True, timeout=20)
+        try:
+            publish_packet_files(ssh, output, destination)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            if isinstance(error, subprocess.CalledProcessError) and error.returncode != 255:
+                raise
+            if (Path(delivery['run'])/'STOP_REQUESTED.json').exists():
+                raise ValueError('This assignment is no longer the selected launch intent') from error
+            publish_packet_files(ssh, output, destination)
         exact_file(published, encode(dict(token=token, destination=str(destination))))
     elif read(published) != dict(token=token, destination=str(destination)):
         raise ValueError('Existing publication location differs')
@@ -659,7 +697,7 @@ def status_one(output, delivery, spec, root, *, include_allocation_end=False):
     return dict(zip(lines[::2], (json.loads(value) for value in lines[1::2])))
 
 
-def ended_inventory(plan_path, sessions):
+def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=()):
     """Explicit compute-node-only final inventory; never marks results imported.
 
     The parent RUN has no central queue. Inspect every durable package after
@@ -805,7 +843,8 @@ def ended_inventory(plan_path, sessions):
                                for r in record['unresolved']):
                             from trottertracks.rpe_q3_recovery import ended_preparation_holds
                             preparations = list(ended_preparation_holds(
-                                part, db, records, legacy_pf=not plan.get('round', {}).get('hchain')))
+                                part, db, records, legacy_pf=not plan.get('round', {}).get('hchain'),
+                                retry_stopped_preparation=retry_stopped_preparation))
                             if preparations:
                                 record['technical_preparation_holds'] = preparations
                                 keys = {(r['job_id'],r['attempt_id'],r['request_sha256']) for r in preparations}
@@ -1073,9 +1112,13 @@ def main():
     parser.add_argument('--remote-script', help='Fixed compute-site gateway zipapp or file-assignment script')
     parser.add_argument('--instruction')
     parser.add_argument('--session', action='append', help='HOST=TOKEN for the explicit final inventory')
+    parser.add_argument('--retry-stopped-preparation', action='append', default=[], metavar='JOB=ATTEMPT',
+                        help='Allow a stopped H-chain compile to be regenerated by the successor')
     parser.add_argument('--inventory-file', type=Path)
     parser.add_argument('--legacy-submit', action='store_true')
     args = parser.parse_args()
+    if args.retry_stopped_preparation and not args.ended_inventory:
+        parser.error('--retry-stopped-preparation applies to --ended-inventory')
     if args.apply:
         apply_command(args.apply)
     elif args.prepare_interrupted_resume:
@@ -1100,7 +1143,13 @@ def main():
         sessions = dict(value.split('=', 1) for value in args.session)
         if len(sessions) != len(args.session):
             parser.error('Repeated inventory host')
-        result = ended_inventory(args.ended_inventory, sessions)
+        selected = set()
+        for value in args.retry_stopped_preparation:
+            job, _, attempt = value.partition('=')
+            if not all(re.fullmatch(r'[A-Za-z0-9_-]+', item) for item in (job, attempt)):
+                parser.error('Use JOB=ATTEMPT for stopped H-chain compile retries')
+            selected.add((job, attempt))
+        result = ended_inventory(args.ended_inventory, sessions, retry_stopped_preparation=selected)
         if args.output:
             exact_file(args.output, encode(result))
         print(json.dumps(result))

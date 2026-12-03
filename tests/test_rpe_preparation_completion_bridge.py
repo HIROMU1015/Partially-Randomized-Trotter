@@ -1157,7 +1157,9 @@ def test_flatten_new_clone_alternates_handles_deep_chain_without_rewriting_sourc
     assert result.stdout=='fixed' and not result.stderr
     assert all(file.read_bytes()==raw for file,raw in snapshots.items())
 
-def test_pf_provider_sparse_index_keeps_source_and_publication(tmp_path):
+@pytest.mark.parametrize('fixed_pf', [False, True])
+def test_pf_provider_checkout_keeps_source_and_publication(tmp_path, monkeypatch, fixed_pf):
+    from trottertracks import pf_candidate_space
     from trottertracks.pf_distributed_preparation import create_provider_workspace
     from trottertracks.rpe_worker_storage import compact_provider_source,restore_provider_source
     root=tmp_path/'source';root.mkdir()
@@ -1167,12 +1169,25 @@ def test_pf_provider_sparse_index_keeps_source_and_publication(tmp_path):
     (root/'src').mkdir();(root/'src/base.py').write_text('fixed source')
     archive=root/'docs/archive';archive.mkdir(parents=True)
     for i in range(128):(archive/f'{i}.json').write_text(str(i))
+    (root/'presentation.pdf').write_bytes(b'fixed paper')
+    (root/'abe_trotter_project.ipynb').write_bytes(b'fixed notebook')
+    (root/'requirements.txt').write_text('fixed requirements')
     git('add','.');git('commit','-qm','fixed');source=git('rev-parse','HEAD')
+    if fixed_pf:
+        monkeypatch.setattr(pf_candidate_space, 'PORT_SOURCE', source)
     workspace=tmp_path/'provider';create_provider_workspace(root,workspace,source)
-    assert git('config','--bool','index.sparse',cwd=workspace)=='true'
+    if fixed_pf:
+        assert (workspace/'.git/index').read_bytes()[:8] == b'DIRC\0\0\0\4'
+        assert git('count-objects',cwd=workspace).startswith('0 objects')
+        for filename in ('presentation.pdf', 'abe_trotter_project.ipynb'):
+            assert not (workspace/filename).exists()
+            assert git('show',source+':'+filename,cwd=workspace) == (root/filename).read_text()
+    else:
+        assert git('config','--bool','index.sparse',cwd=workspace)=='true'
+        assert (workspace/'.git/index').stat().st_size < (root/'.git/index').stat().st_size/4
+    assert (workspace/'requirements.txt').read_text()=='fixed requirements'
     assert git('config','gc.auto',cwd=workspace)=='0'
     assert git('config','--bool','maintenance.auto',cwd=workspace)=='false'
-    assert (workspace/'.git/index').stat().st_size < (root/'.git/index').stat().st_size/4
     assert not (workspace/'docs/archive').exists()
     (workspace/'src/new.py').write_text('candidate evidence')
     git('add','src/new.py',cwd=workspace)
@@ -1182,6 +1197,21 @@ def test_pf_provider_sparse_index_keeps_source_and_publication(tmp_path):
     assert (workspace/'src/base.py').read_text()=='fixed source'
     assert (workspace/'src/new.py').read_text()=='candidate evidence'
     assert git('show',source+':docs/archive/71.json',cwd=workspace)=='71'
+
+
+def test_repeated_pf_signal_input_keeps_the_same_bytes_and_mtime(tmp_path):
+    import os
+    from trottertracks.pf_distributed_preparation import put
+
+    path = tmp_path/'PF_SIGNALS.INPUT.json'
+    value = {'input': '固定'}
+    put(path, value, if_changed=True)
+    os.utime(path, (1, 1))
+    original = path.read_bytes(), path.stat().st_mtime_ns
+    put(path, value, if_changed=True)
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    put(path, {'input': '更新'}, if_changed=True)
+    assert json.loads(path.read_bytes()) == {'input': '更新'}
 
 
 def test_independent_pf_hold_retains_the_same_candidate_for_resume(tmp_path, monkeypatch):

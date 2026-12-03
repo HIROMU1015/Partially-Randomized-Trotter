@@ -443,8 +443,19 @@ def main():
         return
     stop_sampling = threading.Event()
     if compute_sampling and profile.get('storage_limit') and not worker_only:
-        policy = dict(profile['storage_limit'], sample_path=str(sample))
-        policy['exclusion_file'] = str((sampler or storage).storage_exclusion_file(profile['storage_limit']))
+        implementation = sampler or storage
+        cleanup_on_completion = False
+        if reference := profile['pbs'].get('offline_plan'):
+            from trottertracks.rpe_pbs_offline import independent_plan
+
+            raw = Path(reference['path']).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != reference['sha256']:
+                raise ValueError('PBS continuation plan digest differs')
+            cleanup_on_completion = (independent_plan(json.loads(raw))
+                                     and hasattr(implementation, 'reconcile_transferred_workspaces'))
+        policy = dict(profile['storage_limit'], sample_path=str(sample),
+                      cleanup_on_completion=cleanup_on_completion)
+        policy['exclusion_file'] = str(implementation.storage_exclusion_file(profile['storage_limit']))
 
         # A shared-filesystem policy can have several physical reservations.
         # Reuse the existing report lock/cache for exactly that byte policy;
@@ -484,18 +495,29 @@ def main():
             except OSError:
                 pass
             while not stop_sampling.is_set():
-                if not maintenance_due.wait(5):
+                if not maintenance_due.wait(5) and not cleanup_on_completion:
                     continue
                 maintenance_due.clear()
                 if stop_sampling.is_set():
                     break
                 try:
-                    data = json.loads(sample.read_bytes())
-                    if data['policy'] == observer.policy_fingerprint(policy):
-                        implementation = sampler if sampler is not None else storage
-                        result = implementation.reclaim_from_measurement(maintenance_policy, data['report'],
-                            spools=[profile['work_dir']], cache_directories=storage.prefix_caches(profile),
-                            pbs_runs=str(directory.parents[2]), du_timeout=COMPUTE_DU_TIMEOUT)
+                    result = None
+                    if cleanup_on_completion:
+                        parts = sorted(p.parent for p in (directory.parents[1]/'independent-search/parts').glob('*/worker'))
+                        spools = [profile['work_dir'], *(part/'worker' for part in parts)]
+                        result = implementation.reconcile_transferred_workspaces(maintenance_policy, spools)
+                        from trottertracks import pf_distributed_preparation
+
+                        reconcile = getattr(pf_distributed_preparation, 'reconcile_published_pf_workspaces', None)
+                        if reconcile and result.get('status') == 'CHECKED':
+                            reconcile(parts, maintenance_policy, stop_sampling.is_set)
+                    else:
+                        data = json.loads(sample.read_bytes())
+                        if data['policy'] == observer.policy_fingerprint(policy):
+                            result = implementation.reclaim_from_measurement(maintenance_policy, data['report'],
+                                spools=[profile['work_dir']], cache_directories=storage.prefix_caches(profile),
+                                pbs_runs=str(directory.parents[2]), du_timeout=COMPUTE_DU_TIMEOUT)
+                    if result is not None:
                         storage.atomic_json(Path(maintenance_policy['sample_path']), dict(epoch=time.time(), **result))
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                     try:
@@ -628,7 +650,7 @@ def main():
                                     if published == prior:
                                         # No new durable capacity measurement.
                                         unavailable()
-                                    if result.get('reclaim_pending'):
+                                    if not cleanup_on_completion and result.get('reclaim_pending'):
                                         maintenance_due.set()
                                 finally:
                                     shared_active.unlink(missing_ok=True)

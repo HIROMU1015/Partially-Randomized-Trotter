@@ -176,6 +176,7 @@ def test_publish_uses_only_file_transfer_and_short_shell_commands(tmp_path):
     (packet/'attach.pbs').write_text('#!/bin/bash\n')
     with patch.object(assignment.subprocess, 'run') as execute, \
             patch.object(assignment.subprocess, 'check_output') as submit:
+        execute.side_effect = [SimpleNamespace(stdout='staged\n'), None, SimpleNamespace(stdout='published\n')]
         assert assignment.publish(packet)['status'] == 'ASSIGNMENT_PUBLISHED'
         submit.assert_not_called()
         commands = [call.args[0] for call in execute.call_args_list]
@@ -191,6 +192,65 @@ def test_publish_uses_only_file_transfer_and_short_shell_commands(tmp_path):
             assignment.publish(packet)
 
 
+@pytest.mark.parametrize('interruption', ['partial_copy', 'lost_rename_reply', 'offline_after_rename'])
+def test_publish_resumes_the_same_token_after_interruption(tmp_path, monkeypatch, interruption):
+    _, _, generation, packet, spec, _, _ = fixture(tmp_path)
+    run = tmp_path/'local-run'
+    destination = generation/'assignments'/spec['token']
+    assignment.exact_file(run/'LAUNCH.json', assignment.encode(dict(mode='PBS_FILE_ASSIGNMENT',
+        token=spec['token'], packet=str(packet))))
+    assignment.exact_file(packet/'DELIVERY.json', assignment.encode(dict(run=str(run),
+        token=spec['token'], destination=str(destination), ssh_alias='prism')))
+    (packet/'attach.pbs').write_text('#!/bin/bash\n')
+    real_run = subprocess.run
+    copies = []
+    interrupted = False
+    reconnect_failed = False
+
+    def execute(command, **options):
+        nonlocal interrupted, reconnect_failed
+        if command[0] == 'scp':
+            staging = Path(command[-1].split(':', 1)[1])
+            copies.append(staging)
+            for source in map(Path, command[-4:-1]):
+                (staging/source.name).write_bytes(source.read_bytes())
+                if interruption == 'partial_copy' and not interrupted:
+                    interrupted = True
+                    raise subprocess.TimeoutExpired(command, 20)
+            return
+        assert command[0] == 'ssh'
+        shell = command[-1]
+        if interruption == 'offline_after_rename' and interrupted and not reconnect_failed:
+            reconnect_failed = True
+            raise subprocess.TimeoutExpired(command, 20)
+        result = real_run(['/bin/sh', '-c', shell], **options)
+        if 'mv -T -n' in shell and interruption != 'partial_copy' and not interrupted:
+            interrupted = True
+            raise subprocess.TimeoutExpired(command, 20)
+        return result
+
+    monkeypatch.setattr(subprocess, 'run', execute)
+    receipt = packet/'PUBLISHED.json'
+    if interruption == 'offline_after_rename':
+        with pytest.raises(subprocess.TimeoutExpired):
+            assignment.publish(packet)
+        assert destination.is_dir() and not receipt.exists()
+    assert assignment.publish(packet)['token'] == spec['token']
+    count = 2 if interruption == 'partial_copy' else 1
+    assert interrupted and len(copies) == count
+    for name in ('ASSIGNMENT.json', 'OFFLINE_PLAN.json', 'attach.pbs'):
+        assert (destination/name).read_bytes() == (packet/name).read_bytes()
+    receipt.unlink()
+    assert assignment.publish(packet)['token'] == spec['token']
+    assert len(copies) == count
+    receipt.unlink()
+    (destination/'attach.pbs').write_text('different packet\n')
+    with pytest.raises(ValueError, match='differs from the selected packet'):
+        assignment.publish(packet)
+    assert not receipt.exists() and len(copies) == count
+    assert (destination/'attach.pbs').read_text() == 'different packet\n'
+
+
 def test_legacy_control_job_is_submitted_once_without_login_python(tmp_path):
     root, _, generation, packet, spec, _, _ = fixture(tmp_path)
     run = tmp_path/'local-run'
@@ -199,7 +259,8 @@ def test_legacy_control_job_is_submitted_once_without_login_python(tmp_path):
     assignment.exact_file(packet/'DELIVERY.json', assignment.encode(dict(run=str(run),
         token=spec['token'], destination=str(tmp_path/'remote'/spec['token']), ssh_alias='prism')))
     (packet/'attach.pbs').write_text('#!/bin/bash\n')
-    with patch.object(assignment.subprocess, 'run'), \
+    with patch.object(assignment.subprocess, 'run',
+                      side_effect=[SimpleNamespace(stdout='staged\n'), None, SimpleNamespace(stdout='published\n')]), \
             patch.object(assignment.subprocess, 'check_output', return_value='456.prism\n') as submit:
         assert assignment.publish(packet, legacy_submit=True)['job_id'] == '456.prism'
         assert '/opt/pbs/bin/qsub -f ' in submit.call_args.args[0][-1]
@@ -458,6 +519,8 @@ def test_publish_partial_failure_stop_all_and_no_repeated_qsub(tmp_path, monkeyp
         assert args[0] in ('ssh','scp')
         if args[0]=='ssh' and first in args[-1]:
             raise subprocess.CalledProcessError(1,args)
+        if args[0] == 'ssh':
+            return SimpleNamespace(stdout='staged\n' if 'mkdir -p' in args[-1] else 'published\n')
     monkeypatch.setattr(subprocess, 'run', remote)
     submitted=[]
     def qsub(args, **kwargs):
@@ -1297,13 +1360,24 @@ def test_new_plan_binds_known_parent_with_empty_predecessor_lists(tmp_path, monk
         assert 'pbs_continuation_parent' not in physical_handoff['round']['hchain']
 
 
-@pytest.mark.parametrize('fault', [None,'output','unreleased','owner','no_signal','stop'])
-@pytest.mark.parametrize('horizon', [False, True])
-def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_path,monkeypatch,fault,horizon):
+@pytest.mark.parametrize('horizon,operator_stop,fault', [
+    (horizon, None, fault)
+    for horizon in (False, True)
+    for fault in (None, 'output', 'unreleased', 'owner', 'no_signal', 'stop')
+] + [
+    (False, 'selected', None),
+    (False, 'unselected', 'selection'),
+    (False, 'selected', 'output'),
+    (False, 'selected', 'stop'),
+])
+def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(
+        tmp_path, monkeypatch, fault, horizon, operator_stop):
     from trottertracks.rpe_q3_store import JobStore
     from trottertracks.rpe_pbs_offline import restrict_round
     from trottertracks import rpe_pbs
-    from trottertracks.rpe_q3_recovery import PREPARATION_HORIZON_HOLD, SUPERVISOR_HORIZON_REASON
+    from trottertracks.rpe_q3_recovery import (
+        PREPARATION_HORIZON_HOLD, PREPARATION_OPERATOR_STOP, SUPERVISOR_HORIZON_REASON,
+    )
     run,output,prepared=prepare(tmp_path,monkeypatch)
     plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
     _,_,packets=assignment.selected_packets(output)
@@ -1333,8 +1407,13 @@ def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_pat
     owner=dict(job_id=jid,attempt_id=attempt,request_sha256=row['request_sha256'],
                allocation_dir=str(allocation),token=spec['token'],pbs_job_id=f'{i}.fixture',
                clock_id='fixture:boot',supervisor_pid=1)
-    proof=dict(owner,session_ended=True,operator_stop=False)
+    proof=dict(owner,session_ended=True,operator_stop=operator_stop is not None)
     detail=dict(resource_released=fault!='unreleased',automatic_retry=False,pbs_attempt_exit=proof)
+    if operator_stop is not None:
+        detail['reason'] = PREPARATION_OPERATOR_STOP
+        put(worker/'SUPERVISOR_STARTED.json', dict(pid=1))
+        put(worker/'PBS_ATTEMPT_STOP_REQUEST.json', owner)
+        put(worker/'PBS_ATTEMPT_INTERRUPTED.json', dict(owner, action='SIGNAL_ADAPTER_GROUP'))
     if horizon:
         receipt = dict(job_id=jid, attempt_id=attempt, request_sha256=row['request_sha256'],
                        supervisor_pid=1, reason=SUPERVISOR_HORIZON_REASON, returncode=2,
@@ -1359,7 +1438,9 @@ def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_pat
     (worker/'WORKER_PROCESS.lock').touch()
     if fault=='output':put(worker/'prices/output.json',dict(result=1))
     if fault=='stop':(worker/'STOP').touch()
-    result=assignment.ended_inventory(plan_path,prepared['sessions'])
+    selected = {(jid, attempt)} if operator_stop == 'selected' else (
+        {(jid, 'another-attempt')} if operator_stop == 'unselected' else set())
+    result=assignment.ended_inventory(plan_path,prepared['sessions'], retry_stopped_preparation=selected)
     saved=result['packages'][part.name]
     assert store.row(jid)['state']=='UNKNOWN'  # original evidence preserved
     if fault:
@@ -1368,7 +1449,11 @@ def test_ended_inventory_preserves_proved_interrupted_hchain_preparation(tmp_pat
     else:
         hold,=saved['technical_preparation_holds']
         assert hold['attempt_id']==attempt
-        assert hold['reason']==(PREPARATION_HORIZON_HOLD if horizon else 'WORKER_ABNORMAL_SIGNAL_15')
+        if operator_stop:
+            assert hold['reason'] == PREPARATION_OPERATOR_STOP
+            assert assignment.read(worker/'PBS_ATTEMPT_STOP_REQUEST.json') == owner
+        else:
+            assert hold['reason']==(PREPARATION_HORIZON_HOLD if horizon else 'WORKER_ABNORMAL_SIGNAL_15')
         assert result['status']=='PASS' and not saved['unresolved']
         assert rpe_pbs.settled_package_inventory(saved,plan)
         assert not rpe_pbs.settled_package_inventory(dict(saved,technical_preparation_holds=[]),plan)

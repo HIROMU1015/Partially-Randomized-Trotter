@@ -12,7 +12,10 @@ import tempfile
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from trottertracks.rpe_preparation_retention import ArtifactCache, archive_bundle_ref, file_sha256, restore
+from trottertracks.rpe_preparation_retention import (
+    ArtifactCache, archive_bundle_ref, assemble_archive_bundle, file_sha256, publish_bundle,
+    restore, verified_bundle,
+)
 
 
 def git(repository, *command, **kwargs):
@@ -61,13 +64,35 @@ def sync_path(path):
         os.close(fd)
 
 
-def archive_inputs(requests, output, *, selected_hashes=None):
+def pack_recipe(original, scratch, shared, shared_entries):
+    """Store exact encoded pack entries once and return their original layout."""
+    entries = []
+    with original.open('rb', buffering=0) as stream:
+        header, trailer, ranges = bundle_ranges(stream, scratch)
+        for offset, size in ranges:
+            stream.seek(offset)
+            raw = stream.read(size)
+            if len(raw) != size:
+                raise ValueError(f'Truncated Git pack entry: {original.name}')
+            key = hashlib.sha256(raw).digest()
+            if key not in shared_entries:
+                shared_entries[key] = shared.tell(), size
+                shared.write(raw)
+            entries.append(shared_entries[key])
+    return dict(header=header.hex(), trailer=trailer.hex(), entries=entries)
+
+
+def check_archive_destination(output):
     if output.exists():
         raise FileExistsError(output)
     if any(os.environ.get(key) for key in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
                                           'GIT_ALTERNATE_OBJECT_DIRECTORIES')):
         raise ValueError('Clear the Git repository and alternate object overrides before archiving')
     output.parent.mkdir(parents=True, exist_ok=True)
+
+
+def archive_inputs(requests, output, *, selected_hashes=None):
+    check_archive_destination(output)
     with tempfile.TemporaryDirectory(prefix='.rpe-input-archive-', dir=output.parent) as temporary:
         temporary = Path(temporary)
         scratch, archive = temporary/'index.git', temporary/'archive'
@@ -94,21 +119,8 @@ def archive_inputs(requests, output, *, selected_hashes=None):
                     if sha in selected:
                         continue
                     selected[sha] = request
-                    entries = []
-                    with original.open('rb', buffering=0) as stream:
-                        header, trailer, ranges = bundle_ranges(stream, scratch)
-                        for offset, size in ranges:
-                            stream.seek(offset)
-                            raw = stream.read(size)
-                            if len(raw) != size:
-                                raise ValueError(f'Truncated Git pack entry: {sha}')
-                            key = hashlib.sha256(raw).digest()
-                            if key not in shared_entries:
-                                shared_entries[key] = (shared.tell(), size)
-                                shared.write(raw)
-                            entries.append(shared_entries[key])
-                    recipe = dict(sha256=sha, source=spec['source']['commit'], ref=ref, header=header.hex(),
-                                  trailer=trailer.hex(), entries=entries)
+                    recipe = dict(sha256=sha, source=spec['source']['commit'], ref=ref,
+                                  **pack_recipe(original, scratch, shared, shared_entries))
                     with gzip.open(archive/(sha+'.recipe.json.gz'), 'wt') as stream:
                         json.dump(recipe, stream, separators=(',', ':'))
         if not selected:
@@ -130,13 +142,81 @@ def archive_inputs(requests, output, *, selected_hashes=None):
         return receipt
 
 
+def archive_cache_bundles(cache_directory, hashes, output):
+    """Build a reversible archive of explicitly selected, legacy delivery cache files."""
+    check_archive_destination(output)
+    cache = ArtifactCache(cache_directory)
+    with tempfile.TemporaryDirectory(prefix='.rpe-cache-archive-', dir=output.parent) as temporary:
+        temporary = Path(temporary)
+        scratch, archive = temporary/'index.git', temporary/'archive'
+        scratch.mkdir()
+        git(scratch, 'init', '-q', '--bare')
+        archive.mkdir()
+        shared_entries, bundles = {}, {}
+        with (archive/'pack-entries.bin').open('wb') as shared:
+            for sha in sorted(set(hashes)):
+                original = cache.path(sha)
+                if original.resolve() != original or not original.is_file() or file_sha256(original) != sha:
+                    raise ValueError('Original delivery cache file differs from the expected SHA: '+sha)
+                heads = git(scratch, 'bundle', 'list-heads', original).decode().splitlines()
+                fields = heads[0].split() if len(heads) == 1 else ()
+                if len(fields) != 2 or not archive_bundle_ref(fields[1]):
+                    raise ValueError('File is not the declared legacy delivery bundle: '+sha)
+                recipe = {'sha256': sha, **pack_recipe(original, scratch, shared, shared_entries)}
+                with gzip.open(archive/(sha+'.recipe.json.gz'), 'wt') as stream:
+                    json.dump(recipe, stream, separators=(',', ':'))
+                bundles[sha] = {'bytes': original.stat().st_size, 'head': heads[0]}
+        if not bundles:
+            raise ValueError('No delivery bundles selected')
+        receipt = dict(schema='RPE_PREPARATION_CACHE_PACK_ARCHIVE_V1', cache_directory=str(cache.root),
+                       bundles=bundles)
+        (archive/'ARCHIVE.json').write_text(json.dumps(receipt, indent=2)+'\n')
+        for sha in bundles:
+            restore_cache_bundle(archive, sha)
+        for path in archive.iterdir():
+            sync_path(path)
+        sync_path(archive)
+        archive.rename(output)
+        sync_path(output.parent)
+    return receipt
+
+
+def restore_cache_bundle(archive, sha, cache_directory=None):
+    """Recover one archived cache file at its original content address."""
+    from trottertracks.rpe_preparation_artifacts import artifact_hash
+
+    sha = artifact_hash(sha)
+    receipt = json.loads((archive/'ARCHIVE.json').read_bytes())
+    if receipt['schema'] != 'RPE_PREPARATION_CACHE_PACK_ARCHIVE_V1' or sha not in receipt['bundles']:
+        raise ValueError('SHA is absent from the delivery-cache archive: '+sha)
+    with gzip.open(archive/(sha+'.recipe.json.gz'), 'rt') as stream:
+        recipe = json.load(stream)
+    if recipe['sha256'] != sha:
+        raise ValueError('Delivery-cache archive recipe SHA differs: '+sha)
+    with verified_bundle(sha, cache_directory) as (packed, target):
+        assemble_archive_bundle(archive, recipe, packed)
+        if packed.stat().st_size != receipt['bundles'][sha]['bytes']:
+            raise ValueError('Delivery-cache bundle size differs: '+sha)
+        return publish_bundle(packed, target, sha)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--request', action='append', required=True, type=Path)
-    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--request', action='append', type=Path)
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--cache-directory', type=Path)
+    parser.add_argument('--hash', action='append')
+    parser.add_argument('--restore-cache', type=Path)
     args = parser.parse_args()
     try:
-        receipt = archive_inputs(args.request, args.output.absolute())
+        if args.request and args.output and not (args.cache_directory or args.hash or args.restore_cache):
+            receipt = archive_inputs(args.request, args.output.absolute())
+        elif args.cache_directory and args.hash and args.restore_cache and not (args.request or args.output):
+            receipt = {sha: restore_cache_bundle(args.restore_cache, sha, args.cache_directory) for sha in args.hash}
+        elif args.cache_directory and args.hash and args.output and not (args.request or args.restore_cache):
+            receipt = archive_cache_bundles(args.cache_directory, args.hash, args.output.absolute())
+        else:
+            parser.error('Provide request files and output, or cache directory, hashes and output or restore archive')
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'Archive failed: {error}\n')
     print(json.dumps(receipt))

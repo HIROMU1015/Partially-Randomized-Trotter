@@ -6,6 +6,7 @@ or compiler is used.
 import importlib.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -72,7 +73,7 @@ def fake_modules():
     p7 = ModuleType('run_pf_p7_h_prices')
     resources = ModuleType('pf_common_run_contract')
     resources.resources = lambda: {'ARTIFICIAL': True}
-    resources.workers = lambda *args: 1
+    resources.workers = lambda observation, pending, ram_proxy, disk_proxy: pending
     return preparation, {
         'trottertracks.pf_evidence_preparation': preparation,
         'run_pf_m0_prices': m0,
@@ -137,7 +138,8 @@ class PFPreparationModuleBinding(unittest.TestCase):
                     provider = wrapper.load_provider(root)
                 output = root / 'docs' / 'owned'
                 value = dict(configuration={'id': 'ARTIFICIAL-' + str(prefix), 'spec': {'L_D': prefix}},
-                    prepared={'pending': {'requests': [dict(m=2, physical_candidate={'formula': '2nd'})]}})
+                    prepared={'pending': {'requests': [dict(m=m, physical_candidate={'formula': '2nd'})
+                                                       for m in (2, 3)]}})
                 source = {'commit': 'ARTIFICIAL_EXECUTION_SOURCE', 'caller': 'ARTIFICIAL_CALLER'}
                 preparation, modules = fake_modules()
                 child_calls = []
@@ -149,19 +151,23 @@ class PFPreparationModuleBinding(unittest.TestCase):
                     self.assertEqual(kwargs['env']['OPENBLAS_CORETYPE'], 'HASWELL')
                     self.assertEqual(kwargs['env']['OPENBLAS_NUM_THREADS'], '1')
                     job = provider.load(command[6])
+                    self.assertEqual(job['workers'], 1)
+                    self.assertEqual(len(job['cells']), 2)
                     provider.write(Path(job['private']) / 'child.json', dict(results=[dict(ok=True,
-                        cell=job['cells'][0], trial={'ARTIFICIAL': True}, wrappers={'cosine': {'ARTIFICIAL': 'X'},
-                                                                               'sine': {'ARTIFICIAL': 'Y'}})]))
+                        cell=cell, trial={'ARTIFICIAL': True}, wrappers={'cosine': {'ARTIFICIAL': 'X'},
+                                                                       'sine': {'ARTIFICIAL': 'Y'}})
+                        for cell in job['cells']]))
                     return SimpleNamespace(returncode=0)
                 with patch.dict(sys.modules, modules), patch.object(trottertracks, 'pf_evidence_preparation', preparation, create=True), \
+                     patch.dict(os.environ, {'RPE_PF_COMPILE_CPUS': '1'}), \
                      patch.object(wrapper.subprocess, 'run', side_effect=child):
-                    result = wrapper.compile_receipts(value, output, 'simple_validation', [2], source)
+                    result = wrapper.compile_receipts(value, output, 'simple_validation', [2, 3], source)
                 self.assertEqual(len(child_calls), 1)
                 self.assertEqual(result['status'], 'COMPILE_RECEIPTS_READY')
                 self.assertEqual(result['route'], 'FULL_PF' if prefix == 10 else 'TRUNCATED_PF')
                 raw = output / 'simple_validation' / 'run01'
                 prices = provider.load(raw / 'PRICES.json')
-                self.assertEqual([p['axis'] for p in prices], ['X', 'Y'])
+                self.assertEqual([(p['m'], p['axis']) for p in prices], [(2, 'X'), (2, 'Y'), (3, 'X'), (3, 'Y')])
                 self.assertEqual(provider.load(raw / 'RESULT.json')['child_exit_code'], 0)
                 self.assertEqual(provider.load(raw / 'JOB.json')['driver_source'], source)
                 self.assertTrue((raw / 'TRACE' / 'child.log').is_file())

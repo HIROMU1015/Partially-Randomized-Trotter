@@ -53,6 +53,62 @@ def test_provider_retains_unique_source_and_evidence(tmp_path):
     assert not (tmp_path/'RETAINED_PROVIDER_SOURCE.json').exists()
 
 
+@pytest.mark.parametrize('periodic', [False, True])
+def test_published_independent_pf_removes_only_fixed_tree_copies(tmp_path, monkeypatch, periodic):
+    from trottertracks.pf_distributed_preparation import reconcile_published_pf_workspaces
+    from trottertracks.pf_optimizer_connection import complete_selected
+
+    source = tmp_path/'source'
+    source.mkdir()
+    def git(root, *args):
+        return subprocess.check_output(['git', *args], cwd=root, stderr=subprocess.PIPE).decode().strip()
+    git(source, 'init')
+    (source/'src').mkdir()
+    (source/'src/base.py').write_text('fixed')
+    git(source, 'add', 'src')
+    git(source, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'fixed')
+    commit = git(source, 'rev-parse', 'HEAD')
+    tree = git(source, 'rev-parse', 'HEAD:src')
+    part = tmp_path/'part'
+    run = part/'pf_auto/candidates/candidate/pf_auto/pf_completion'
+    run.mkdir(parents=True)
+    workspace = run/'provider_workspace'
+    git(source, 'clone', '--shared', str(source), str(workspace))
+    path = Path(tree[:2])/tree[2:]
+    copy = workspace/'.git/objects'/path
+    copy.parent.mkdir()
+    copy.write_bytes((source/'.git/objects'/path).read_bytes())
+    copy.chmod(0o444)
+    (workspace/'src/unique.py').write_text('candidate data')
+    git(workspace, 'add', 'src')
+    unique = git(workspace, 'write-tree')
+    (run/'PROVIDER_SOURCE.json').write_text(json.dumps({'root': str(source), 'source': commit}))
+    response = run/'RESPONSE.json'
+    spec = dict(science_approved=True, methods=['FULL_PF'], pf_completion=dict(
+        selected=[{'configuration_body': {'id': 'candidate'}}], output_root='out', registry_file='registry'))
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+    def finish(status):
+        response.write_text(json.dumps({'items': [{'status': status}]}))
+        if periodic:
+            policy = dict(limit_bytes=1, roots=[str(part)], sample_path=str(part/'USAGE.json'))
+            reconcile_published_pf_workspaces([part], policy, lambda: False)
+            return json.loads(response.read_bytes())
+        return complete_selected(source, spec, run.parent, stage_executor=object())['response']
+    finish('PRICE_EVIDENCE_REQUIRED')
+    assert copy.is_file()
+    result = finish('READY_FOR_SAME_OPTIMIZER')
+    assert result['items'][0]['status'] == 'READY_FOR_SAME_OPTIMIZER'
+    assert not copy.exists()
+    assert not (workspace/'src/base.py').exists()
+    assert git(workspace, 'cat-file', '-t', tree) == 'tree'
+    assert git(workspace, 'cat-file', '-t', unique) == 'tree'
+    assert (workspace/'src/unique.py').read_text() == 'candidate data'
+    assert json.loads((run/'PROVIDER_TREE_CLEANUP.json').read_text())['removed_files'] == 1
+    finish('READY_FOR_SAME_OPTIMIZER')
+    restore_provider_source(workspace)
+    assert (workspace/'src/base.py').read_text() == 'fixed'
+
+
 def test_pf_indexes_and_restore_layouts_share_only_identical_bytes(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from trottertracks.rpe_worker_storage import write_shared_json
@@ -511,6 +567,16 @@ def test_real_git_base_archive_preserves_exact_bytes_and_selection(tmp_path,part
     assert reconstructed.path(sha).read_bytes()==cache.path(sha).read_bytes()
     with raises(ValueError,match='archived base'):
         restore(request,sha,repository=repo)
+
+    from archive_rpe_preparation_inputs import archive_cache_bundles, restore_cache_bundle
+
+    orphan_archive = tmp_path/'archive-cache'
+    archive_cache_bundles(cache.root, [row['sha256'] for row in bundles], orphan_archive)
+    restored_cache = ArtifactCache(tmp_path/'restored-cache')
+    for row in bundles:
+        key = row['sha256']
+        assert restore_cache_bundle(orphan_archive, key, restored_cache.root) == 'RESTORED'
+        assert restored_cache.path(key).read_bytes() == cache.path(key).read_bytes()
 
     # Exercise the real archive writer, receipt publication, deletion and
     # successor restoration in isolation. Mock only the fixed scientific

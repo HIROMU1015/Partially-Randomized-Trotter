@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from rpe_hchain_q3 import prepared_case
+from rpe_hchain_q3 import Q3HistoryInputCache, prepared_case
 import rpe_hchain_legacy as legacy_io
 from run_rpe_hchain_preparation import planned_inputs, preparation_request, publish_preparation, recover_failed_batch
 from trottertracks import rpe_hchain_scope as scope
@@ -72,13 +72,14 @@ def preflight_context(problem, spec, *, run=None):
     legacy = legacy_io.checked(spec["hchain"], plan, verify_files=True, metadata_only=metadata_only,
                                cache_path=Path(run)/"LEGACY_HASH_CACHE.json" if run is not None else None)
     if legacy is not None:
-        legacy_io.install(plan, legacy, rows, routes, expected)
+        history_inputs = Q3HistoryInputCache()
+        legacy_io.install(plan, legacy, rows, routes, expected, input_cache=history_inputs)
         if legacy_io.summary_continuation(spec['hchain']):
             legacy=legacy[0],legacy_io.recovered_summary_holds(spec['hchain'],legacy[1],rows)
             history = legacy[1]
             case_charges = legacy_io.charges_by_case(history['records'], history['holds'])
             records, imported_charges, rejected = legacy_io.recovered_summary_records(
-                spec['hchain'], plan, history, rows, routes, expected, by_case=True)
+                spec['hchain'], plan, history, rows, routes, expected, by_case=True, input_cache=history_inputs)
             case_charges.update(imported_charges)
             spent = dict(Counter(history['spent']) + legacy_io.charges_by_method(imported_charges, rows))
             legacy=legacy[0],dict(history,records=[*history['records'],*records],spent=spent, q3_charges_by_case=dict(case_charges),
@@ -864,6 +865,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     expected, results, withheld = {}, {}, {}
     selected = set(rows)
     inherited = {}
+    history_inputs = Q3HistoryInputCache()
     legacy_io.verify_summary_predecessors(settings, seed_cases)
     legacy = legacy_io.checked(settings, full_plan, verify_files=True,
                                receipt_plan=seed_plan if "case_ids" in settings else None,
@@ -874,14 +876,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             legacy = directory, legacy_io.selected_history(history, rows)
         legacy_io.restore_receipts(run, legacy, plan=seed_plan if "case_ids" in settings else None,
                                    available_only=legacy_io.summary_continuation(settings))
-        legacy_io.install(plan, legacy, rows, routes, expected)
+        legacy_io.install(plan, legacy, rows, routes, expected, input_cache=history_inputs)
         if legacy_io.summary_continuation(settings):
             legacy=legacy[0],legacy_io.recovered_summary_holds(settings,legacy[1],rows)
         history = legacy[1]
         inherited = dict(source_job=history["source_job"], spent=history["spent"],
                          recovered=len(history["records"]), held=len(history["holds"]))
         if legacy_io.summary_continuation(settings):
-            recovered,charges,rejected=legacy_io.recovered_summary_records(settings,plan,history,rows,routes,expected)
+            recovered,charges,rejected=legacy_io.recovered_summary_records(
+                settings,plan,history,rows,routes,expected,input_cache=history_inputs)
             history=dict(history,spent=dict(Counter(history['spent'])+Counter(charges)))
             inherited['spent']=history['spent']
             # Only adopt summary values for candidates whose exact prepared
@@ -906,12 +909,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         recovery_started = time.monotonic()
         recovered, pbs_holds, charged = pbs_history_io.recover(
             full_plan, pbs_history, rows, routes, expected, extra,
-            seed_aliases=adaptive.aliases if adaptive is not None else ())
+            seed_aliases=adaptive.aliases if adaptive is not None else (), input_cache=history_inputs)
         extra = [*extra, *recovered]
         spec = dict(spec,max_new_q3_per_method=legacy_io.remaining(spec["max_new_q3_per_method"], {'spent':charged}))
         inherited.update(pbs_q3_recovered=len(recovered),pbs_q3_held=len(pbs_holds),pbs_q3_spent=charged)
         print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='q3', predecessors=len(pbs_history),
                               recovered=len(recovered), seconds=round(time.monotonic()-recovery_started, 3))), flush=True)
+    del history_inputs
     distributed = spec["executor"]["distributed"]
     if partition is not None:
         distributed = dict(distributed, pbs_offline_plan=partition)

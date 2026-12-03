@@ -1,8 +1,10 @@
 """Additive recovery of the derived preparation Git object cache."""
+from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 
@@ -50,6 +52,59 @@ def flatten_new_clone_alternates(repo):
     entries = flattened_object_directories(source)
     # Do not rewrite an inherited object database, only this new clone.
     alternate.write_text(''.join(path+'\n' for path in entries))
+
+
+@lru_cache(maxsize=16)
+def _fixed_tree_objects(source, commit):
+    env = {name: value for name, value in os.environ.items()
+           if name not in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
+                           'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_WORK_TREE', 'GIT_INDEX_FILE')}
+    env.update(GIT_NO_LAZY_FETCH='1', GIT_NO_REPLACE_OBJECTS='1')
+    root = git(source, 'rev-parse', '--verify', commit+'^{tree}', env=env).strip()
+    listing = git(source, 'ls-tree', '-rtdz', commit, env=env)
+    trees = {row.split('\t', 1)[0].split()[-1] for row in listing.split('\0') if row}
+    trees.add(root)
+    objects = Path(git(source, 'rev-parse', '--path-format=absolute', '--git-path', 'objects',
+                       env=env).strip()).resolve()
+    return objects, frozenset(trees)
+
+
+def remove_repeated_provider_trees(workspace, source, commit, *, stop_requested=lambda: False):
+    """Remove loose fixed-SOURCE trees already reachable through the private clone's alternate."""
+    workspace, source = Path(workspace), Path(source)
+    objects = workspace/'.git/objects'
+    alternate = objects/'info/alternates'
+    if (not re.fullmatch(r'[0-9a-f]{40}', commit) or not objects.is_dir()
+            or objects.resolve() != objects or not alternate.is_file() or alternate.is_symlink()):
+        return 0, 0
+    source_objects, trees = _fixed_tree_objects(str(source.resolve()), commit)
+    entries = {str((objects/line).resolve()) for line in alternate.read_text().splitlines() if line}
+    if str(source_objects) not in entries or not source_objects.is_dir() or source_objects == objects:
+        return 0, 0
+    if str(objects) in flattened_object_directories([source_objects]):
+        return 0, 0  # The fixed SOURCE must not depend on this private checkout.
+    removed = reclaimed = 0
+    with os.scandir(objects) as shards:
+        for shard in shards:
+            if stop_requested():
+                break
+            if not re.fullmatch(r'[0-9a-f]{2}', shard.name) or not shard.is_dir(follow_symlinks=False):
+                continue
+            with os.scandir(shard) as entries:
+                for entry in entries:
+                    if shard.name+entry.name not in trees:
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o222:
+                            continue
+                        os.unlink(entry.path)
+                    except FileNotFoundError:
+                        continue
+                    removed += 1
+                    if info.st_nlink == 1:
+                        reclaimed += info.st_blocks*512
+    return removed, reclaimed
 
 
 def bundle_heads(path, repo):

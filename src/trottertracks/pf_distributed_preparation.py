@@ -17,9 +17,11 @@ from tempfile import TemporaryDirectory
 
 
 def read(path):return json.loads(Path(path).read_text())
-def put(path,value):
+def put(path,value,*,if_changed=False):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
-    path.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n')
+    raw = (json.dumps(value,ensure_ascii=False,indent=2)+'\n').encode('utf-8')
+    if not if_changed or not path.is_file() or path.read_bytes() != raw:
+        path.write_bytes(raw)
 def git(root,*args):return subprocess.check_output(['git',*args],cwd=root,text=True).strip()
 
 
@@ -48,7 +50,9 @@ def write_metadata_input(path, value, reference, fields, *, fixed):
 
 
 def create_provider_workspace(original, workspace, source):
-    """A newly owned PF view keeps a sparse index, not a full archive index."""
+    """Create a private PF checkout backed by the fixed source's Git objects."""
+    from .pf_candidate_space import PORT_SOURCE
+
     workspace=Path(workspace)
     if workspace.exists():
         raise ValueError('Unidentified PF producer workspace; preserve it')
@@ -59,10 +63,22 @@ def create_provider_workspace(original, workspace, source):
                    stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     from .rpe_metadata_bundle import flatten_new_clone_alternates
     flatten_new_clone_alternates(workspace)
-    subprocess.run(['git','sparse-checkout','init','--cone','--sparse-index'],cwd=workspace,check=True,
-                   capture_output=True)
-    subprocess.run(['git','sparse-checkout','set','--stdin'],cwd=workspace,check=True,
-                   input='scripts\nsrc\nconfigs\nreferences\n',text=True,capture_output=True)
+    directories = ('scripts', 'src', 'configs', 'references')
+    if source == PORT_SOURCE:
+        # Constructing a sparse index for this tree can rewrite thousands of
+        # objects already in the alternate. A path-compressed full index keeps
+        # the objects shared. Exclude the historical PDF and notebook copies.
+        subprocess.run(['git','config','index.version','4'],cwd=workspace,check=True,capture_output=True)
+        patterns = ['/*', '!/*/', *('/'+name+'/' for name in directories),
+                    '!/*.pdf', '!/abe_trotter_project.ipynb']
+        command = ['git','sparse-checkout','set','--no-cone','--stdin']
+    else:
+        subprocess.run(['git','sparse-checkout','init','--cone','--sparse-index'],cwd=workspace,check=True,
+                       capture_output=True)
+        patterns = directories
+        command = ['git','sparse-checkout','set','--stdin']
+    subprocess.run(command,cwd=workspace,check=True,input='\n'.join(patterns)+'\n',
+                   text=True,capture_output=True)
     subprocess.run(['git','checkout','-b','selected-preparation',source],cwd=workspace,check=True,
                    stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
 
@@ -565,6 +581,69 @@ def _compact_selected_source(workspace, marker, cache_path):
         pass  # Optional maintenance must preserve the original result or hold.
 
 
+def cleanup_published_pf_workspace(run, response, *, storage_policy=None, stop_requested=lambda: False):
+    """Release repeated Git objects once every candidate has published its PF evidence."""
+    import fcntl
+    from .rpe_metadata_bundle import remove_repeated_provider_trees
+
+    if not isinstance(response, dict):
+        return
+    items = response.get('items') or ()
+    finished = ('READY_FOR_SAME_OPTIMIZER', 'REUSED_COMPLETED_REGISTRY',
+                'REUSE_COMPLETE_ORIGINAL_OWNER', 'REUSED_PUBLISHED_COMPLETE_INPUTS')
+    if not isinstance(items, list) or not items or any(
+            not isinstance(item, dict) or item.get('status') not in finished for item in items):
+        return
+    marker = run/'PROVIDER_SOURCE.json'
+    receipt = run/'PROVIDER_TREE_CLEANUP.json'
+    output = run/'RESPONSE.json'
+    if (not marker.is_file() or marker.is_symlink() or output.is_symlink()
+            or run.resolve() != run or receipt.exists()):
+        return
+    try:
+        from .rpe_preparation_artifacts import ArtifactCache
+        from .rpe_worker_storage import _cleanup_exclusions, _overlaps_exclusion, compact_provider_source
+        from .rpe_q3_coordinator import _sync_directory, atomic_json
+
+        workspace = run/'provider_workspace'
+        if storage_policy and _overlaps_exclusion(workspace, _cleanup_exclusions(storage_policy)):
+            return
+        with output.open('rb') as published:
+            fcntl.flock(published, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if receipt.exists() or json.load(published) != response:
+                return
+            os.fsync(published.fileno())
+            _sync_directory(run)
+            fixed = read(marker)
+            retained = run/'RETAINED_PROVIDER_SOURCE.json'
+            if not retained.is_file() or any((workspace/name).exists() for name in read(retained)['files']):
+                wave = next((parent for parent in reversed(run.parents) if parent.name == 'pf_auto'), run)
+                compact_provider_source(workspace, fixed['source'],
+                                        metadata_cache=ArtifactCache(wave/'cache/pf-metadata'))
+            count, reclaimed = remove_repeated_provider_trees(
+                workspace, fixed['root'], fixed['source'], stop_requested=stop_requested)
+            if not stop_requested():
+                atomic_json(receipt, dict(source=fixed['source'], removed_files=count, allocated_bytes=reclaimed))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass  # A later read of the published response can retry optional cleanup.
+
+
+def reconcile_published_pf_workspaces(parts, policy, stop_requested):
+    """Catch interrupted candidate cleanup by checking already published responses."""
+    for part in parts:
+        candidates = part/'pf_auto/candidates'
+        for response in candidates.glob('*/pf_auto/pf_completion/RESPONSE.json'):
+            if stop_requested():
+                return
+            if (response.parent/'PROVIDER_TREE_CLEANUP.json').exists() or response.is_symlink():
+                continue
+            try:
+                cleanup_published_pf_workspace(response.parent, read(response), storage_policy=policy,
+                                               stop_requested=stop_requested)
+            except (OSError, ValueError):
+                continue  # A response file may still be getting published.
+
+
 def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_registry=None,
                        audit_receipts=None):
     """Original finite PF contract; no independent candidate/shot selection."""
@@ -767,7 +846,7 @@ def _complete_selected(root,spec,run,request,entry,output,runtime,*,inherited_re
                 if read(stage_in) != stage_input:
                     raise Held('INHERITED_PF_STAGE_INPUTS_CHANGED:'+tag)
             else:
-                put(stage_in, stage_input)
+                put(stage_in, stage_input, if_changed=tag == 'PF_SIGNALS')
             cmd=[spec['pf_completion'].get('interpreter',sys.executable),'-B',
                 str(Path(root)/'scripts/run_pf_preparation_stage.py'),'--provider-root',str(workspace),
                 '--input',str(stage_in),'--output',str(stage_out)]

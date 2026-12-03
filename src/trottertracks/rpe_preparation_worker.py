@@ -804,9 +804,46 @@ def _clone(source, destination, bundles, cache, checkout_input_head=True, source
     return destination
 
 
-def _include_declared_outputs(owned, directory, outputs):
-    """Permit the provider's ordinary git add only inside declared output cones."""
+def pf_signal_checkout_paths(spec):
+    """Select the output subtree of the fixed PF provider that publishes with git add --sparse."""
+    if ((spec.get('stage'), spec.get('provider')) != ('signal', 'PF_SIGNALS')
+            or not spec.get('source_workspace') or spec.get('workspaces')
+            or spec.get('optional_outputs') or len(spec['outputs']) != 1):
+        return ()
+    from .pf_candidate_space import PORT_SOURCE
+
+    script = next((Path(arg).name for arg in spec['command'] if arg.endswith('.py')), None)
+    output, = spec['outputs']
+    if (spec['source']['commit'] != PORT_SOURCE or script != 'run_pf_preparation_stage.py'
+            or not re.fullmatch(r'workspace/docs/research/distributed_selected_pf/[0-9a-f]{64}', output)):
+        return ()
+    inputs = spec.get('inputs', {})
+    if output + '/PF_SIGNALS.INPUT.json' not in inputs:
+        return ()
+    for name in (*inputs, *(spec.get('materialize_inputs') or {}).values()):
+        if name.startswith('workspace/') and not name.startswith(output + '/'):
+            return ()
+    relative = Path(output).relative_to('workspace')
+    # Preserve Git's per-directory publication and checkout rules as well.
+    return (relative.as_posix(), *(str(parent / name) for parent in relative.parents if parent != Path('.')
+                                  for name in ('.gitattributes', '.gitignore')))
+
+
+def _include_declared_outputs(owned, directory, outputs, *, pf_signal_paths=()):
+    """Prepare the provider's declared paths for writing and publishing results."""
     for alias,(workspace,source)in owned.items():
+        if alias == 'source' and pf_signal_paths:
+            # Keep tracked inputs and any existing evidence within this candidate.
+            # Other docs remain accessible from Git without widening the checkout.
+            tracked = subprocess.check_output(
+                ['git', '--literal-pathspecs', 'ls-files', '-z', '--', *pf_signal_paths],
+                cwd=workspace, stderr=subprocess.PIPE)
+            if tracked:
+                subprocess.run(['git', '--literal-pathspecs', 'restore', '--source=HEAD', '--worktree',
+                                '--ignore-skip-worktree-bits', '--pathspec-from-file=-',
+                                '--pathspec-file-nul'], cwd=workspace, input=tracked,
+                               check=True, capture_output=True)
+            continue
         directories=output_directories(outputs,workspace.relative_to(directory),workspace)
         if directories:
             subprocess.run(['git','sparse-checkout','add','--stdin'],input='\n'.join(sorted(directories))+'\n',
@@ -837,6 +874,7 @@ def _check_owned_workspaces(spec, profile, views):
     source = Path(views[spec['source']['commit']])
     metadata = _metadata_repository_path(profile, source) if metadata_bundles(spec) else None
     entries = []
+    signal_paths = pf_signal_checkout_paths(spec)
     if spec.get('source_workspace'):
         entries.append((Path('workspace'), source, spec, True))
     for alias, workspace in spec.get('workspaces', {}).items():
@@ -872,7 +910,9 @@ def _check_owned_workspaces(spec, profile, views):
 
             initial_cones = checkout_directories(workspace['source']['files'])
             cones = set(initial_cones)
-            for name in list(spec['outputs']) + list(spec.get('optional_outputs', [])):
+            exact = signal_paths if prefix == Path('workspace') else ()
+            outputs = [] if exact else list(spec['outputs']) + list(spec.get('optional_outputs', []))
+            for name in outputs:
                 try:
                     relative = Path(*artifact_path(name).parts).relative_to(prefix)
                 except ValueError:
@@ -898,8 +938,9 @@ def _check_owned_workspaces(spec, profile, views):
                 rows = tree(commit, '--', parent)
                 if rows and rows[0][1] == 'tree':
                     oids.update(oid for _, kind, oid, _ in tree(commit+':'+parent) if kind == 'blob')
-            if cones:
-                oids.update(oid for _, kind, oid, _ in tree('-r', commit, '--', *sorted(cones)) if kind == 'blob')
+            paths = sorted(cones.union(exact))
+            if paths:
+                oids.update(oid for _, kind, oid, _ in tree('-r', commit, '--', *paths) if kind == 'blob')
             if oids:
                 checked = subprocess.check_output(['git', 'cat-file', '--batch-check'],
                     cwd=repo, env=env, input=''.join(oid+'\n' for oid in sorted(oids)),
@@ -1026,12 +1067,15 @@ def execute(assignment, base_profile, directory):
         command = bind_df_signal_workers(command, profile['task_cpu_count'])
     if command[0]!=profile['interpreter'] and command[0]not in {t['path']for t in fingerprint['tools'].values()}:raise ValueError('Command does not use verified Python/compiler')
     outcome['resolved_path_bindings'] = bindings
+    signal_paths = pf_signal_checkout_paths(spec)
     try:
-        _include_declared_outputs(owned,directory,list(spec['outputs'])+list(spec.get('optional_outputs',[])))
+        _include_declared_outputs(owned,directory,list(spec['outputs'])+list(spec.get('optional_outputs',[])),
+                                  pf_signal_paths=signal_paths)
     except subprocess.CalledProcessError as error:
         # Git has already exited and the provider has not started. Return the
         # failure with the original attempt so recovery need not infer it.
-        return failed_git_workspace(directory, outcome, 'git sparse-checkout add', error)
+        step = 'git owned workspace' if signal_paths else 'git sparse-checkout add'
+        return failed_git_workspace(directory, outcome, step, error)
     # Inputs may contain prior owned workspace outputs. Materialize after clone.
     target_inputs=spec.get('materialize_inputs')
     if target_inputs is None:
@@ -1077,6 +1121,12 @@ def execute(assignment, base_profile, directory):
         if type(cpus) is not int or cpus < 1:
             raise ValueError('H-chain preparation requires a positive CPU reservation')
         env['RPE_HCHAIN_PREPARATION_CPUS'] = str(cpus)
+    if spec.get('provider') in ('PF_COMPILE', 'PF_HOLDOUT_COMPILE'):
+        reservation = assignment.get('pbs_launch_resources') or {}
+        cpus = reservation.get('cpu', profile.get('task_cpu_count') or profile.get('dp_workers') or 1)
+        if type(cpus) is not int or cpus < 1:
+            raise ValueError('PF compilation requires a positive CPU reservation')
+        env['RPE_PF_COMPILE_CPUS'] = str(cpus)
     if spec.get('parallel_df_price_axes') is True:
         env.update(RPE_DF_PRICE_AXIS_WORKERS=str(profile['task_cpu_count']),
                    OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1',
