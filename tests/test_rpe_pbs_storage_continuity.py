@@ -988,3 +988,67 @@ def test_terminal_pf_copies_share_fixed_input_docs_without_changing_unique_resul
     for p,job in zip((a,b),('job1','job2')):
         assert (p/'workspace/docs/research/modified.json').read_text()=='unique scientific diagnostic '+job
         assert storage.share_terminal_pf_fixed_source(p,cache)==0
+
+
+def test_initial_same_clock_scan_bridges_soft_pressure_without_renewing_sample(tmp_path):
+    from run_rpe_pbs_storage_worker import GatewayStorage
+    sample=tmp_path/'STORAGE_SAMPLE.json'
+    policy=dict(roots=[str(tmp_path)],limit_bytes=100*GIB,
+                reclaim_start_bytes=40*GIB,reclaim_target_bytes=35*GIB,
+                sample_path=str(sample),parent_compute_sample=str(sample))
+    identity=storage.policy_identity(policy)
+    measured=dict(limit_bytes=100*GIB,used_bytes=51*GIB,accepting_new_jobs=True,
+                  reason=None,filesystem_free_bytes=100*GIB,filesystem_min_free_bytes=10*GIB,
+                  reclaim_start_bytes=40*GIB,reclaim_target_bytes=35*GIB,
+                  reclaim_pending=True,measurement_seconds=200)
+    good=dict(policy=identity,sampled_epoch=100,report=measured,independent_low_water_seconds=600)
+    marker=sample.with_name('STORAGE_SAMPLE_IN_PROGRESS.json')
+    active=dict(policy=identity,started_epoch=250,timeout_seconds=400,initial_sampled_epoch=100)
+    write(sample,good)
+    gateway=GatewayStorage(sample,max_age=30,local_clock=True,policy_fingerprint=storage.policy_identity)
+    with patch.object(storage.time,'time',return_value=300), patch.object(storage,'_independent_free_sample',return_value=98*GIB):
+        assert not gateway.report(policy)['accepting_new_jobs']
+        write(marker,active)
+        report=gateway.report(policy)
+        assert report['initial_scan_reuse'] and report['used_bytes']==53*GIB
+        assert report['reclaim_pending'] and report['measurement_age_seconds']==200
+        assert storage.parent_compute_storage_report(policy)==report
+        assert storage.json.loads(sample.read_bytes())==good
+    for now,free in ((700,98*GIB),(651,98*GIB),(300,70*GIB),(300,9*GIB)):
+        with patch.object(storage.time,'time',return_value=now), patch.object(storage,'_independent_free_sample',return_value=free):
+            assert not gateway.report(policy)['accepting_new_jobs']
+    write(marker,dict(active,initial_sampled_epoch=99))
+    with patch.object(storage.time,'time',return_value=300), patch.object(storage,'_independent_free_sample',return_value=98*GIB):
+        assert not gateway.report(policy)['accepting_new_jobs']
+    write(marker,active)
+    write(sample,dict(good,report=dict(measured,reason='STORAGE_LIMIT_REACHED',accepting_new_jobs=False)))
+    with patch.object(storage.time,'time',return_value=300):
+        assert not gateway.report(policy)['accepting_new_jobs']
+
+
+def test_maintenance_input_command_can_be_cancelled(tmp_path):
+    import subprocess, sys, threading, time
+    stop=threading.Event()
+    errors=[]
+    marker=tmp_path/'pid'
+    def maintenance():
+        storage.set_storage_stop_event(stop)
+        try:
+            storage._maintenance_output([sys.executable,'-c',
+                'import os,time,pathlib,sys; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)',str(marker)],
+                input=b'object\n',stderr=subprocess.PIPE)
+        except subprocess.TimeoutExpired:
+            errors.append('cancelled')
+    thread=threading.Thread(target=maintenance)
+    thread.start()
+    try:
+        deadline=time.monotonic()+5
+        while not marker.exists() and time.monotonic()<deadline:
+            time.sleep(.01)
+        assert marker.exists()
+        pid=int(marker.read_text())
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+    assert not thread.is_alive() and errors==['cancelled']
+    assert not Path('/proc',str(pid)).exists()

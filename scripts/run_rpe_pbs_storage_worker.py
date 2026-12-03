@@ -357,17 +357,43 @@ def drain_adopted_worker_children():
                 pass
 
 
-def run_sampled_worker(launcher, script, args, stop_sampling, sampler_threads=()):
+def drain_requested(directory, *, shared_stop=False):
+    try:
+        if json.loads((directory/'CONTROL.json').read_bytes()).get('stop') is True:
+            return True
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return shared_stop and (directory.parents[1]/'independent-search/STOP_REQUESTED.json').is_file()
+
+
+def run_sampled_worker(launcher, script, args, stop_sampling, sampler_threads=(),
+                       *, maintenance_stop=None, draining=None):
     # Sampling/maintenance stay in the launcher process. Exceptions in the
     # allocation worker cannot stop these threads while its owned children drain.
     try:
         become_worker_subreaper()
-        returncode = subprocess.run([sys.executable, '-B', str(launcher), '--worker-only',
-                                    str(script), *args]).returncode
+        command = [sys.executable, '-B', str(launcher), '--worker-only', str(script), *args]
+        if maintenance_stop is None or draining is None:
+            returncode = subprocess.run(command).returncode
+        else:
+            # End optional maintenance early while sampling continues
+            # until every owned scientific child has finished.
+            with subprocess.Popen(command) as worker:
+                while True:
+                    if not maintenance_stop.is_set() and draining():
+                        maintenance_stop.set()
+                    try:
+                        returncode = worker.wait(timeout=2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            maintenance_stop.set()
         drain_adopted_worker_children()
         return returncode
     finally:
         stop_sampling.set()
+        if maintenance_stop is not None:
+            maintenance_stop.set()
         for thread in sampler_threads:
             thread.join()
 
@@ -476,23 +502,25 @@ def main():
         rescan_due = threading.Event()
         maintenance_policy = dict(policy, sample_path=str(directory/'STORAGE_USAGE_MAINTENANCE.json'))
 
-        def bind_storage_stop():
+        stop_maintenance = threading.Event()
+
+        def bind_storage_stop(event):
             for module in (storage, sampler):
                 bind = getattr(module, 'set_storage_stop_event', None)
                 if bind is not None:
-                    bind(stop_sampling)
+                    bind(event)
 
         def maintain_storage():
-            bind_storage_stop()
+            bind_storage_stop(stop_maintenance)
             try:
                 os.nice(10)
             except OSError:
                 pass
-            while not stop_sampling.is_set():
+            while not stop_maintenance.is_set():
                 if not maintenance_due.wait(5) and not cleanup_on_completion:
                     continue
                 maintenance_due.clear()
-                if stop_sampling.is_set():
+                if stop_maintenance.is_set():
                     break
                 try:
                     result = None
@@ -510,17 +538,21 @@ def main():
                         result = implementation.reclaim_from_measurement(maintenance_policy, measured,
                             spools=spools, cache_directories=storage.prefix_caches(profile),
                             pbs_runs=str(directory.parents[2]), du_timeout=COMPUTE_DU_TIMEOUT)
-                    if cleanup_on_completion and result.get('status') == 'CHECKED':
+                    if stop_maintenance.is_set():
+                        break
+                    if cleanup_on_completion and result is not None and result.get('status') == 'CHECKED':
                         from trottertracks import pf_distributed_preparation
 
                         reconcile = getattr(pf_distributed_preparation, 'reconcile_published_pf_workspaces', None)
                         if reconcile:
-                            reconcile(parts, maintenance_policy, stop_sampling.is_set)
+                            reconcile(parts, maintenance_policy, stop_maintenance.is_set)
                     if result is not None:
                         storage.atomic_json(Path(maintenance_policy['sample_path']), dict(epoch=time.time(), **result))
                         if cleanup_on_completion and low_water_reclaim_progress(result):
                             rescan_due.set()
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                    if stop_maintenance.is_set():
+                        break
                     try:
                         storage.atomic_json(Path(maintenance_policy['sample_path']),
                                             dict(epoch=time.time(), status='CLEANUP_DEFERRED', reason=str(error)))
@@ -528,10 +560,10 @@ def main():
                         pass  # a temporary filesystem error must not end maintenance
                 # The common central storage service also reclaims verified
                 # copies; avoid repeated expensive reconciliation at poll rate.
-                stop_sampling.wait(300)
+                stop_maintenance.wait(300)
 
         def sample_storage():
-            bind_storage_stop()
+            bind_storage_stop(stop_sampling)
             try:
                 os.nice(5)
             except OSError:
@@ -557,6 +589,7 @@ def main():
             active_generation = None
             local_retry_at = 0
             last_good = None
+            first_scan = True
             low_water_seconds = getattr(implementation, 'INDEPENDENT_LOW_WATER_SECONDS', 0) if cleanup_on_completion else 0
 
             def local_receipt(record):
@@ -655,10 +688,15 @@ def main():
                                               base_generation=observation.generation,
                                               scan_clock=stamp(), timeout_seconds=timeout)
                                 storage.atomic_json(shared_active, active)
-                                storage.atomic_json(marker, dict(policy=active['policy'],
-                                                    started_epoch=time.time(),
+                                local_active = dict(policy=active['policy'],started_epoch=time.time(),
                                                     timeout_seconds=min(timeout, MAX_COMPUTE_DU_TIMEOUT),
-                                                    sweep_timeout_seconds=timeout))
+                                                    sweep_timeout_seconds=timeout)
+                                if (first_scan and low_water_seconds and record is not None
+                                        and record.get('sample_clock', {}).get('clock_id') == active['scan_clock']['clock_id']
+                                        and 0 <= time.time()-record['sampled_epoch'] < low_water_seconds):
+                                    local_active['initial_sampled_epoch'] = record['sampled_epoch']
+                                first_scan = False
+                                storage.atomic_json(marker, local_active)
                                 try:
                                     started = time.monotonic()
                                     result = sample_report(shared_policy, refresh=True, proactive=True,
@@ -684,6 +722,8 @@ def main():
                                     shared_active.unlink(missing_ok=True)
                                     marker.unlink(missing_ok=True)
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                    if stop_sampling.is_set():
+                        break
                     local_retry_at = max(local_retry_at, time.monotonic()+60)
                     if isinstance(error, subprocess.TimeoutExpired):
                         timeout = min(MAX_STORAGE_SWEEP_SECONDS, 2*timeout)
@@ -698,11 +738,23 @@ def main():
             except OSError:
                 pass
 
+        if cleanup_on_completion:
+            try:
+                warm = SharedStorageObservation(initial_identity, stamp).observe(shared_sample)
+                if warm is not None:
+                    warm['independent_low_water_seconds'] = implementation.INDEPENDENT_LOW_WATER_SECONDS
+                    storage.atomic_json(sample, warm)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass  # No valid warm observation: the ordinary sampler measures first.
+
         threads = [threading.Thread(target=maintain_storage, name='pbs-storage-maintenance', daemon=True),
                    threading.Thread(target=sample_storage, name='pbs-storage-sample', daemon=True)]
         for thread in threads:
             thread.start()
-        raise SystemExit(run_sampled_worker(launcher, script, args, stop_sampling, threads))
+        raise SystemExit(run_sampled_worker(launcher, script, args, stop_sampling, threads,
+            maintenance_stop=stop_maintenance, draining=(lambda: drain_requested(directory,
+                shared_stop=profile['pbs'].get('file_assignment_shared_stop') is True))
+                if cleanup_on_completion else None))
     if worker_only:
         # PBS's Linux keeper already uses this same subreaper mechanism. Put
         # it inside the worker subprocess so that the sampling parent remains

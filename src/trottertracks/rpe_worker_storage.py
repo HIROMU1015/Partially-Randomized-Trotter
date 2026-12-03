@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import selectors
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -59,11 +60,13 @@ def _independent_free_sample(roots, tick):
     return min(shutil.disk_usage(root).free for root in paths)
 
 
-def reusable_low_water_sample(policy, observation, age, *, max_age=STALE_LOW_WATER_SECONDS):
+def reusable_low_water_sample(policy, observation, age, *, max_age=STALE_LOW_WATER_SECONDS, initial_scan=False):
     """Estimate delayed low-water usage from the measured bytes and real free space.
 
     A long independent lease is only allowed strictly below the cleanup
-    target, with reserve to the hard quota. Shared-filesystem free-space
+    target, with reserve to the hard quota. A real initial replacement scan
+    can bridge a same-node sample above the soft target, with 20% hard
+    quota headroom. Shared-filesystem free-space
     changes are an operational estimate, not a certified per-tree bound.
     """
     if not 0 <= age < max_age or observation.get('reason') is not None:
@@ -84,9 +87,10 @@ def reusable_low_water_sample(policy, observation, age, *, max_age=STALE_LOW_WAT
     start,target=reclaim_watermarks(policy['limit_bytes'],proactive=True,policy=policy)
     minimum=observation.get('filesystem_min_free_bytes',policy['limit_bytes']//10)
     estimate=None if filesystem_only else used+max(0,old_free-free)
-    boundary=min(start,policy['limit_bytes']*80//100) if long else start
+    boundary=(policy['limit_bytes']*80//100 if initial_scan else
+              min(start,policy['limit_bytes']*80//100) if long else start)
     if (free<minimum or not filesystem_only and
-            (estimate>=boundary or long and (used>target or observation.get('reclaim_pending')))):
+            (estimate>=boundary or long and not initial_scan and (used>target or observation.get('reclaim_pending')))):
         return None
     report=dict(observation,filesystem_free_bytes=free,measurement_in_progress=True,
                 measurement_age_seconds=age)
@@ -377,30 +381,46 @@ def set_storage_stop_event(event):
     _storage_thread.stop = event
 
 
-def _du_output(command, *, timeout, **kwargs):
+def storage_stopping():
+    stop = getattr(_storage_thread, 'stop', None)
+    return stop is not None and stop.is_set()
+
+
+def _maintenance_output(command, *, timeout=None, input=None, **kwargs):
+    """Cancel only maintenance-owned reads or temporary builds, not workers."""
     stop = getattr(_storage_thread, 'stop', None)
     if stop is None:
-        return subprocess.check_output(command, timeout=timeout, **kwargs)
+        options = {} if input is None else dict(input=input)
+        return subprocess.check_output(command, timeout=timeout, **options, **kwargs)
     if stop.is_set():
         raise subprocess.TimeoutExpired(command, 0)
-    with subprocess.Popen(command, stdout=subprocess.PIPE, **kwargs) as process:
-        deadline = time.monotonic()+timeout
+    if input is not None:
+        kwargs['stdin'] = subprocess.PIPE
+    with subprocess.Popen(command, stdout=subprocess.PIPE, start_new_session=True, **kwargs) as process:
+        deadline = None if timeout is None else time.monotonic()+timeout
+        complete = False
         try:
             while True:
-                remaining = deadline-time.monotonic()
+                remaining = .2 if deadline is None else deadline-time.monotonic()
                 if stop.is_set() or remaining <= 0:
                     raise subprocess.TimeoutExpired(command, timeout)
                 try:
-                    output, errors = process.communicate(timeout=min(0.2,remaining))
+                    output, errors = process.communicate(input=input, timeout=min(.2,remaining))
+                    complete = True
                     if process.returncode:
                         raise subprocess.CalledProcessError(process.returncode,command,output,errors)
                     return output
                 except subprocess.TimeoutExpired:
-                    continue
+                    input = None
         finally:
-            if process.poll() is None:
-                process.kill()
+            if not complete:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
                 process.communicate()
+
+
+def _du_output(command, *, timeout, **kwargs):
+    return _maintenance_output(command, timeout=timeout, **kwargs)
 
 
 def _timed_du(command, roots, observations, *, timeout):
@@ -896,6 +916,8 @@ def _acknowledged_copies(spools, roots):
     for spool in sorted({Path(path).resolve() for path in spools}):
         if any(spool.is_relative_to(root) for root in monitored):
             for marker in spool.glob('*/*/WORKER_STATE.json'):
+                if storage_stopping():
+                    return
                 if any((marker.parent/name).exists() for name in ('_dry_check',*PREPARATION_COPIES)):
                     yield from _attempt_copies(marker)
 
@@ -919,7 +941,7 @@ def _remove_copy(path):
 
 
 def provider_source_blobs(workspace, revision):
-    raw = subprocess.check_output(['git','ls-tree','-r','-z',revision,'--','src','scripts','configs',
+    raw = _maintenance_output(['git','ls-tree','-r','-z',revision,'--','src','scripts','configs',
                                    'schemas','references','docs/archive'],cwd=workspace,stderr=subprocess.PIPE)
     return {os.fsdecode(name):(header.split()[2],header.split()[0]) for row in raw.split(b'\0') if row
             for header,name in [row.split(b'\t',1)] if header.split()[0] in (b'100644',b'100755')}
@@ -956,7 +978,7 @@ def compact_provider_source(workspace, source, *, metadata_cache=None):
     workspace = Path(workspace).resolve()
     layout = workspace.parent/'RETAINED_PROVIDER_SOURCE.json'
     def git(*args, input=None):
-        return subprocess.check_output(['git', *args], cwd=workspace,
+        return _maintenance_output(['git', *args], cwd=workspace,
                                        input=input, stderr=subprocess.PIPE)
     head = git('rev-parse', 'HEAD').decode().strip()
     base, current = provider_source_blobs(workspace,source), provider_source_blobs(workspace,head)
@@ -987,6 +1009,8 @@ def compact_provider_source(workspace, source, *, metadata_cache=None):
     modes=dict(previous.get('modes',{}))
     modes.update({name:stat.S_IMODE((workspace/name).stat().st_mode) for name in removable})
     record = dict(source=source, files=sorted(set(previous.get('files', ())) | set(removable)), modes=modes)
+    if storage_stopping():
+        return 0
     if metadata_cache is None:
         atomic_json(layout, record)
     else:
@@ -1120,7 +1144,7 @@ def compact_failed_preparation_workspaces(attempt):
                 prefix = workspace.relative_to(attempt).as_posix()
                 source = spec['source'] if prefix == 'workspace' else spec['workspaces'][workspace.name]['source']
                 def git(*args):
-                    return subprocess.check_output(['git', *args], cwd=workspace,
+                    return _maintenance_output(['git', *args], cwd=workspace,
                                                    stderr=subprocess.PIPE, timeout=30)
                 head = git('rev-parse', 'HEAD').decode().strip()
                 saved = records.get(prefix, {})
@@ -1154,7 +1178,7 @@ def compact_failed_preparation_workspaces(attempt):
                 # Git object. Verify source availability and actual file bytes.
                 names = sorted(candidates)
                 oids = set(candidates.values())
-                checked = subprocess.check_output(['git','cat-file','--batch-check'],
+                checked = _maintenance_output(['git','cat-file','--batch-check'],
                     cwd=workspace, input=b'\n'.join(sorted(oids))+b'\n',
                     stderr=subprocess.PIPE,timeout=30).splitlines()
                 known = {oid for oid,row in zip(sorted(oids),checked) if not row.endswith(b' missing')}
@@ -1163,7 +1187,7 @@ def compact_failed_preparation_workspaces(attempt):
                 names = [name for name in names if candidates[name] in known]
                 if not names:
                     continue
-                actual = subprocess.check_output(['git','hash-object','--no-filters','--stdin-paths'],
+                actual = _maintenance_output(['git','hash-object','--no-filters','--stdin-paths'],
                     cwd=workspace, input=os.fsencode('\n'.join(names)+'\n'),
                     stderr=subprocess.PIPE,timeout=30).splitlines()
                 if len(actual) != len(names):
@@ -1546,10 +1570,14 @@ def _reclaim(spools, roots, used, target, *, du_timeout=10, excluded_paths=(), r
     # end, never use the estimate as an admission sample.
     initial = used
     for offset in range(0, len(copies), 32):
+        if storage_stopping():
+            return used, removed
         paths = [str(path) for _, _, path in copies[offset:offset+32]]
         sizes=ledger.sizes(paths,du_timeout)
         remaining = used
         for filename in paths:
+            if storage_stopping():
+                return max(0,remaining), removed
             if _remove_copy(Path(filename)):
                 ledger.retire(filename)
                 removed += 1
@@ -1571,6 +1599,8 @@ def _reclaim(spools, roots, used, target, *, du_timeout=10, excluded_paths=(), r
             attempts = {path.parent.parent for path in spool.glob('*/*/workspace/.git') if path.is_dir()}
             attempts.update(path.parent.parent.parent for path in spool.glob('*/*/workspaces/*/.git') if path.is_dir())
             for attempt in sorted(attempts):
+                if storage_stopping():
+                    return used, removed
                 if not _overlaps_exclusion(attempt, excluded) and _trim_finished_failure(attempt):
                     compacted += 1
                     removed += 1
@@ -1591,7 +1621,7 @@ def _share_transferred_git_packs(spools, roots, bytes_needed, *, excluded=()):
         if not any(spool.is_relative_to(root) for root in monitored):
             continue
         for marker in spool.glob('*/*/WORKER_STATE.json'):
-            if reclaimed >= bytes_needed:
+            if reclaimed >= bytes_needed or storage_stopping():
                 return reclaimed
             attempt = marker.parent
             if (marker.resolve() != marker or _overlaps_exclusion(attempt, excluded)
@@ -1616,6 +1646,8 @@ def _share_attempt_git_packs(attempt):
     original = attempt/'workspace/.git/objects/pack'
     reclaimed = 0
     for path in copies:
+        if storage_stopping():
+            return reclaimed
         source = original/path.name
         if (not re.fullmatch(r'pack-[a-f0-9]{40,64}\.(pack|idx)', path.name)
                 or source.resolve() != source or path.resolve() != path):
@@ -1647,7 +1679,7 @@ def _packed_objects(directory):
     objects = set()
     for index in sorted(directory.glob('*.idx')):
         with index.open('rb') as stream:
-            output = subprocess.check_output(['git', 'show-index'], stdin=stream, timeout=30)
+            output = _maintenance_output(['git', 'show-index'], stdin=stream, timeout=30)
         objects.update(line.split()[1] for line in output.splitlines())
     return objects
 
@@ -1775,8 +1807,8 @@ def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=Fa
            for path in reverse_indexes):
         return 0
     for path in reverse_indexes:
-        subprocess.run(['git', '-C', str(directory.parent.parent), 'index-pack', '--verify', '--rev-index',
-                        str(path.with_suffix('.pack'))], check=True, capture_output=True, timeout=60)
+        _maintenance_output(['git', '-C', str(directory.parent.parent), 'index-pack', '--verify', '--rev-index',
+                        str(path.with_suffix('.pack'))], stderr=subprocess.PIPE, timeout=60)
     if directory.stat().st_dev != scratch_root.stat().st_dev:
         return 0
     original_stats = {path.name:path.lstat() for path in entries}
@@ -1794,18 +1826,20 @@ def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=Fa
         env = dict(os.environ, GIT_OBJECT_DIRECTORY=str(scratch),
                    GIT_ALTERNATE_OBJECT_DIRECTORIES=str(repo/'objects'))
         git = ['git', '-C', str(repo)]
-        name = subprocess.check_output([*git, '-c', 'pack.threads=2', 'pack-objects',
+        name = _maintenance_output([*git, '-c', 'pack.threads=2', 'pack-objects',
                                         str(stage/'pack')],
             input=b'\n'.join(sorted(originals)) + b'\n',
             env=env, stderr=subprocess.PIPE, timeout=180).decode().strip()
-        subprocess.run([*git, 'index-pack', '--verify', str(stage/f'pack-{name}.pack')],
-                       check=True, capture_output=True, timeout=60)
+        _maintenance_output([*git, 'index-pack', '--verify', str(stage/f'pack-{name}.pack')],
+                           stderr=subprocess.PIPE, timeout=60)
         if _packed_objects(stage) != originals:
             raise ValueError('Compacted metadata pack has a different object set')
         after = sum(path.stat().st_blocks * 512 for path in stage.iterdir())
         if after >= before:
             if diagnostics is not None:
                 diagnostics['no_savings']=True
+            return 0
+        if storage_stopping():
             return 0
         try:
             exchanged = _exchange_pack_directories(stage, directory)
@@ -1952,6 +1986,24 @@ def allocation_storage_report(policy, sample, *, max_age=30, fingerprint=None, s
                     return unavailable
         if 0 <= age <= max_age:
             return report
+        # The first full sweep after switching sessions need not block
+        # intake when a same-boot, positive previous sample still has ample
+        # headroom. The sampler marks the actual sweep, not just an intention;
+        # neither the sample's age nor the cleanup thresholds are renewed.
+        if (type(lease) is int and 0 < lease <= INDEPENDENT_LOW_WATER_SECONDS
+                and max_age < age < lease and report.get('accepting_new_jobs') is True
+                and policy.get('filesystem_only') is not True):
+            try:
+                active = json.loads(sample.with_name('STORAGE_SAMPLE_IN_PROGRESS.json').read_bytes())
+                started, timeout = active['started_epoch'], active['timeout_seconds']
+                if (active['policy'] == identity and active.get('initial_sampled_epoch') == epoch
+                        and type(timeout) is int and 0 < timeout <= 600
+                        and epoch <= started and 0 <= time.time()-started <= timeout):
+                    estimate = reusable_low_water_sample(policy,report,age,max_age=lease,initial_scan=True)
+                    if estimate is not None:
+                        return dict(estimate,initial_scan_reuse=True)
+            except (OSError,ValueError,KeyError,TypeError):
+                pass
         used = report.get('used_bytes')
         measured = report.get('measurement_seconds')
         if (0 <= age <= max_age+600 and type(used) is int and 0 <= used <= policy['limit_bytes']*95//100
@@ -2268,7 +2320,7 @@ def _reclaim_ended_history_cache(part, methods, excluded):
 
 @lru_cache(maxsize=8)
 def _full_fixed_blob_manifest(source_root, source):
-    raw=subprocess.check_output(['git','-C',source_root,'ls-tree','-r','-z',source],stderr=subprocess.PIPE)
+    raw=_maintenance_output(['git','-C',source_root,'ls-tree','-r','-z',source],stderr=subprocess.PIPE)
     return {os.fsdecode(name):(header.split()[2],header.split()[0])
             for row in raw.split(b'\0') if row
             for header,name in [row.split(b'\t',1)]
@@ -2300,6 +2352,7 @@ def share_fixed_workspace_files(workspace, source_root, source, cache):
     bindings=_full_fixed_blob_manifest(str(source_root.resolve()),source)
     names=[];stats={}
     for parent,dirs,files in os.walk(workspace,followlinks=False):
+        if storage_stopping():return 0
         if Path(parent)==workspace and '.git' in dirs:dirs.remove('.git')
         for name in files:
             path=Path(parent)/name;relative=path.relative_to(workspace).as_posix()
@@ -2312,13 +2365,14 @@ def share_fixed_workspace_files(workspace, source_root, source, cache):
                 continue
             names.append(relative);stats[relative]=info
     if not names:return 0
-    rows=subprocess.check_output(['git','hash-object','--no-filters','--stdin-paths'],cwd=workspace,
+    rows=_maintenance_output(['git','hash-object','--no-filters','--stdin-paths'],cwd=workspace,
         input=os.fsencode('\n'.join(names)+'\n'),stderr=subprocess.PIPE).splitlines()
     if len(rows)!=len(names):
         raise ValueError('Incomplete fixed workspace blob inventory')
     def key(info):return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_mode)
     reclaimed=created=0
     for name,oid in zip(names,rows):
+        if storage_stopping():break
         if oid!=bindings[name][0]:continue
         path=workspace/name;info=stats[name]
         if key(path.lstat())!=key(info):continue
@@ -2386,7 +2440,8 @@ def share_terminal_pf_fixed_source(attempt, cache, excluded=()):
         if not root or not workspace.is_dir() or not re.fullmatch(r'[a-f0-9]{40,64}',source):
             return 0
         amount=share_fixed_workspace_files(workspace,Path(root),source,cache)
-        atomic_json(marker,dict(source=source,reclaimed_bytes=amount))
+        if not storage_stopping():
+            atomic_json(marker,dict(source=source,reclaimed_bytes=amount))
         return amount
 
 
@@ -2606,6 +2661,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
     reconciled = reconcile_transferred_workspaces(policy, spools) if completion else None
     if reconciled is not None and reconciled['status'] != 'CHECKED':
         return reconciled
+    if storage_stopping():
+        return reconciled or dict(status='NO_PRESSURE',copied_files=0,shared_files=0,shared_bytes=0)
     target_bytes = duplicate_reclaim_target(measured) if 'reason' in measured else 0
     if not target_bytes:
         return reconciled or dict(status='NO_PRESSURE', copied_files=0, shared_bytes=0)
@@ -2646,7 +2703,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
             for pattern in ('*/independent-search/parts/dp-cache', '*/independent-search/parts/*/dp-cache'):
                 caches.extend(Path(pbs_runs).glob(pattern))
         for path in dict.fromkeys(map(Path,caches)):
-            if estimated <= goal:
+            if estimated <= goal or storage_stopping():
                 break
             try:
                 path = path.resolve()
@@ -2663,7 +2720,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                       shared_files=shared['files']+reconciled['shared_files'],
                       shared_bytes=shared['bytes']+pack_bytes+reconciled['shared_bytes'],
                       evicted_prefix_checkpoints=evicted)
-        if pbs_runs and estimated > goal and policy.get('reclaim_ended_provider_sources') is True:
+        if pbs_runs and estimated > goal and not storage_stopping() and policy.get('reclaim_ended_provider_sources') is True:
             compacted, bytes_freed = _compact_ended_provider_copies(
                 pbs_runs, roots, estimated-goal, excluded_paths=exclusions,diagnostics=result,
                 scratch_root=Path(policy.get('exclusion_file',policy['sample_path'])).parent)
