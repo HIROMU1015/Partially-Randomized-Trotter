@@ -1583,7 +1583,7 @@ class DistributedPreparationBridge:
         stage, _, detail = payload.partition(':')
         if prefix == 'DISTRIBUTED_PREPARATION_IN_PROGRESS' and stage in STAGES:
             return self.recovery_evidence(directory, stage, detail)
-        if prefix == 'PREPARATION_RESULT_ARTIFACTS_MISSING':
+        if prefix in ('PREPARATION_RESULT_ARTIFACTS_MISSING', 'PREPARATION_RESULT_IMPORT_PENDING'):
             return self.recovery_evidence(directory, stage, detail.split(':', 1)[0])
         if prefix == 'STAGE_FAILED':
             _, _, detail = detail.partition(':NO_AUTOMATIC_RETRY:')
@@ -1653,15 +1653,17 @@ class DistributedPreparationBridge:
     def received_after_reservation_stop(self, directory, reason):
         prefix, _, payload = reason.partition(':')
         stage, _, detail = payload.partition(':')
-        if prefix == 'PREPARATION_RESULT_ARTIFACTS_MISSING':
+        if prefix in ('PREPARATION_RESULT_ARTIFACTS_MISSING', 'PREPARATION_RESULT_IMPORT_PENDING'):
             job_id = detail.split(':', 1)[0]
             if not self.received_stage(directory, stage, job_id):
                 return False
             wait = directory/(stage+'.IMPORT_WAIT.json')
             if wait.is_file():
                 evidence = read(wait)
-                if (evidence.get('job_id') != job_id or not evidence.get('missing_path')
-                        or not Path(evidence['missing_path']).exists()):
+                if evidence.get('job_id') != job_id:
+                    return False
+                if prefix == 'PREPARATION_RESULT_ARTIFACTS_MISSING' and (
+                        not evidence.get('missing_path') or not Path(evidence['missing_path']).exists()):
                     return False
             # The missing artifact is recoverable only when the original
             # accepted result and its declared blobs are available again.
@@ -2910,10 +2912,28 @@ class DistributedPreparationBridge:
             else:
                 self._import_result(result, request, inherited_workspace=inherited_workspace)
         except FileNotFoundError as error:
-            put(directory/(stage+'.IMPORT_WAIT.json'), dict(job_id=job_id, missing_path=error.filename))
+            try:
+                put(directory/(stage+'.IMPORT_WAIT.json'), dict(job_id=job_id, missing_path=error.filename))
+            except OSError:
+                pass
             raise PreparationWait('PREPARATION_RESULT_ARTIFACTS_MISSING:'+stage+':'+job_id+':'+str(error)) from error
         except ValueError as error:
             raise Held('PREPARATION_RESULT_MISMATCH:'+stage+':'+job_id+':'+str(error)) from error
+        except (OSError, subprocess.SubprocessError) as error:
+            # The worker already completed the original scientific attempt.
+            # An interrupted Git import or filesystem operation is an
+            # adoption wait, not authorization to rerun science. Keep the
+            # original owner, allow the accepted-result receiver to retry.
+            detail = getattr(error, 'stderr', None) or str(error)
+            if isinstance(detail, bytes):
+                detail = detail.decode(errors='replace')
+            detail = detail[-800:]
+            try:
+                put(directory/(stage+'.IMPORT_WAIT.json'),
+                    dict(job_id=job_id, error_type=type(error).__name__, detail=detail))
+            except OSError:
+                pass  # The same storage fault may also prevent a diagnostic write.
+            raise PreparationWait('PREPARATION_RESULT_IMPORT_PENDING:'+stage+':'+job_id+':'+detail) from error
         receipt = dict(returncode=0, signal=None, source=request['preparation']['source']['commit'], job_id=job_id,
                        transport='distributed', automatic_retry=False, preparation_calls=result.get('preparation_calls', 0))
         heads = [bundle['head'] for bundle in result.get('git_bundles', [])

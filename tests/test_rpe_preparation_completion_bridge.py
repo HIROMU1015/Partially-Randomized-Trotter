@@ -1625,3 +1625,39 @@ def test_new_pf_workspace_waits_for_independent_storage_admission(monkeypatch):
     storage['accepting_new_jobs'] = False
     monkeypatch.delenv('RPE_PBS_INDEPENDENT_PREPARATION')
     require_new_provider_workspace_capacity(runtime)
+
+
+@pytest.mark.parametrize('error', [
+    OSError(5,'artificial temporary I/O fault'),
+    subprocess.CalledProcessError(1,['git','unbundle'],stderr=b'artificial Git import failure'),
+    subprocess.TimeoutExpired(['git','show'],1),
+])
+def test_received_preparation_import_error_waits_for_exact_original_result(tmp_path, error):
+    from trottertracks.pr_candidate_completion import PreparationWait, Held
+    from unittest.mock import Mock
+    stage = 'PF_SIGNALS'
+    job = 'prep-'+'a'*24
+    request = {'preparation':{'provider':stage,'source':{'commit':'f'*40}}}
+    result = {'status':'PREPARATION_COMPLETE','git_bundles':[]}
+    executor = SimpleNamespace(run_dir=tmp_path, adopt_preparation=Mock(),
+                               preparation_result=Mock(return_value=result))
+    bridge = B.DistributedPreparationBridge(executor,tmp_path)
+    completion = SimpleNamespace(log=Mock())
+    with patch.object(bridge,'_import_result',side_effect=error):
+        with pytest.raises(PreparationWait,match='PREPARATION_RESULT_IMPORT_PENDING') as waiting:
+            bridge._adopt_received_stage(completion,tmp_path,stage,job,request,result)
+    assert not (tmp_path/(stage+'.RETURN.json')).exists()
+    executor.adopt_preparation.assert_not_called()
+    assert C.read(tmp_path/(stage+'.IMPORT_WAIT.json'))['job_id']==job
+    with patch.object(bridge,'received_stage',return_value=True):
+        assert bridge.received_after_reservation_stop(tmp_path,str(waiting.value))
+    # A fixed scientific mismatch still stays held, never promoted to an I/O retry.
+    with patch.object(bridge,'_import_result',side_effect=ValueError('fixed source differs')):
+        with pytest.raises(Held,match='PREPARATION_RESULT_MISMATCH') as mismatch:
+            bridge._adopt_received_stage(completion,tmp_path,stage,job,request,result)
+        assert not isinstance(mismatch.value,PreparationWait)
+    with patch.object(bridge,'_import_result') as restore:
+        receipt=bridge._adopt_received_stage(completion,tmp_path,stage,job,request,result)
+        restore.assert_called_once_with(result,request)
+    assert receipt['job_id']==job and receipt['automatic_retry'] is False
+    executor.adopt_preparation.assert_called_once_with(job)
