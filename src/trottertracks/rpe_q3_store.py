@@ -141,7 +141,7 @@ class JobStore:
             db.close()
 
     @contextmanager
-    def _connection(self, *, write=False):
+    def _connection(self, *, write=False, snapshot=False):
         # Keep one idle connection per active PBS controller. Concurrent and
         # nested transactions always use separate handles and SQLite locking.
         reuse = self._connection_pid == os.getpid()
@@ -158,8 +158,10 @@ class JobStore:
                 db.execute('PRAGMA synchronous=FULL')
             if write:
                 db.execute('BEGIN IMMEDIATE')
+            elif snapshot:
+                db.execute('BEGIN')
             yield db
-            if write:
+            if write or snapshot:
                 db.commit()
             clean = not db.in_transaction
         finally:
@@ -247,8 +249,7 @@ class JobStore:
         """One durable snapshot for the whole observer rather than a per-host scan."""
         hosts=list(dict.fromkeys(hosts));result={host:[0,0,None] for host in hosts}
         if not hosts:return {}
-        with self._connection() as db:
-            db.execute('BEGIN')
+        with self._connection(snapshot=True) as db:
             host_json=json.dumps(hosts)
             # Preserve the two selective existing indexes; an OR across
             # completed/adopted epochs scans the wide job rows on real queues.
@@ -288,8 +289,7 @@ class JobStore:
         ids = list(dict.fromkeys(job_ids))
         if not ids:
             return {}
-        with self._connection() as db:
-            db.execute('BEGIN')
+        with self._connection(snapshot=True) as db:
             result = {}
             for start in range(0, len(ids), 500):
                 group = ids[start:start+500]
@@ -325,8 +325,7 @@ class JobStore:
         transaction; unchanged heartbeat timestamps are not part of the
         snapshot. Consumers receive copies, never mutable cache entries.
         """
-        with self._owned_lock, self._connection() as db:
-            db.execute('BEGIN')
+        with self._owned_lock, self._connection(snapshot=True) as db:
             revision=db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
             if self._owned_snapshot is None or self._owned_snapshot[0]!=revision:
                 rows=db.execute(
@@ -343,8 +342,7 @@ class JobStore:
         transaction. Claim still verifies the latest state independently.
         """
         ids = set(job_ids)
-        with self._connection() as db:
-            db.execute('BEGIN')
+        with self._connection(snapshot=True) as db:
             current = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
             changed = (set(known)|ids if revision is None or current < revision else
                        {row[0] for row in db.execute('SELECT DISTINCT job_id FROM events WHERE sequence>?',(revision,))})
@@ -378,8 +376,7 @@ class JobStore:
 
     def idle_revision(self):
         """Positive idle snapshot for a block handoff, not scientific completion."""
-        with self._connection() as db:
-            db.execute('BEGIN')
+        with self._connection(snapshot=True) as db:
             if db.execute("SELECT 1 FROM jobs WHERE state IN ('QUEUED','ASSIGNED','STARTING','RUNNING',"
                           "'COMPLETED_PENDING_TRANSFER','UNKNOWN') LIMIT 1").fetchone():
                 return None
@@ -403,8 +400,7 @@ class JobStore:
         exact full request and host evidence remain in the durable ledger for
         validation, result reuse and science, but need not stay in RAM.
         """
-        with self._connection() as db:
-            db.execute('BEGIN')
+        with self._connection(snapshot=True) as db:
             active=[self._decoded(row) for row in db.execute(
                 f"SELECT * FROM {self._read_jobs} WHERE state IN ('QUEUED','ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER') ORDER BY enqueued_epoch,job_id")]
             accepted=[dict(row) for row in db.execute(

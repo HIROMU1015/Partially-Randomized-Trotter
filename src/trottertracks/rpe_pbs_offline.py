@@ -968,6 +968,13 @@ def part_documents(plan, part, profile, path):
         spec['hchain']['pbs_nodes'] = 0
         if independent_plan(plan):
             selected['parallel_hchain_readiness'] = True
+            # Match the proven independent controller's supply policy.
+            # Explicit round settings continue to win, including step limits.
+            distributed.setdefault('controller_parallel', spec.get('search_overrides', {}).get('controller_parallel', True))
+            distributed.setdefault('controller_queue_first', True)
+            distributed.setdefault('live_ready_refill', True)
+            distributed.setdefault('ready_queue_waves', 2)
+            distributed.setdefault('live_readiness_max_workers', 8)
         if selected.get('storage_limit'):
             # Host-specific sampler names cannot freeze a block to one node.
             # Keep the same quota roots and limit; only the cache path follows
@@ -1063,6 +1070,8 @@ class OfflineSearch:
             self.profile['slots'] = maximum
             self.profile['slot_policy'].update(mode='auto', initial_slots=initial, max_slots=maximum,
                 separate_task_resources=True, pack_measured_task_classes=True)
+            if profile['pbs'].get('library_threads', 1) == 1:
+                self.profile['slot_policy'].update(measured_q3_cpu=True, adjacent_q3_trial_memory=True)
             sizing = (plan['round'].get('executor', {}).get('distributed', {}).get('pbs') or {}).get('allocation_sizing', {})
             q3_memory = sizing.get('q3_startup_memory_bytes_per_task')
             if type(q3_memory) is int and q3_memory > 0:
@@ -1575,6 +1584,12 @@ class OfflineSearch:
                     if 'host_eligibility' not in settings:
                         settings['host_eligibility'] = {'schema':'RPE_Q3_HOST_ELIGIBILITY_V1','jobs':{}}
                     current = data['executor']['distributed']
+                    # Same-node queue supply only changes how existing
+                    # eligible work is fed to workers, not its science.
+                    for key in ('controller_parallel', 'controller_queue_first', 'live_ready_refill',
+                                'ready_queue_waves', 'live_readiness_max_workers'):
+                        if key in current:
+                            settings[key] = deepcopy(current[key])
                     # These two fields select same-node transport and
                     # resource admission, never a scientific request change.
                     if current.get('local_result_manifest') is True and 'local_result_manifest' not in settings:
@@ -1619,9 +1634,9 @@ class OfflineSearch:
                         if self.plan['settings'].get('file_assignment_shared_stop') is True:
                             old_profile['slot_policy'] = deepcopy(new_profile['slot_policy'])
                         else:
-                            for key in ('initial_slots','max_slots','resource_limits'):
+                            for key in ('initial_slots','max_slots','resource_limits','measured_q3_cpu','adjacent_q3_trial_memory'):
                                 if key in new_profile['slot_policy']:
-                                    old_profile['slot_policy'][key] = new_profile['slot_policy'][key]
+                                    old_profile.setdefault('slot_policy', {})[key] = new_profile['slot_policy'][key]
                         old_quota = old_profile.get('storage_limit') or {}
                         new_quota = new_profile.get('storage_limit') or {}
                         old_limit, new_limit = old_quota.get('limit_bytes'), new_quota.get('limit_bytes')

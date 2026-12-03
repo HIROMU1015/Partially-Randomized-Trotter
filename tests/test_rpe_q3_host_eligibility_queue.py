@@ -73,6 +73,35 @@ class EligibilityQueue(unittest.TestCase):
         return ex.rpc('/v1/poll', dict(host_id=host, slots=slots, source_sha=ex.optimizer_source,
                       cached_prefixes=[], host_fingerprints=facts or {}))
 
+    def test_independent_probe_window_prioritizes_startable_preferred_grid(self):
+        from trottertracks import rpe_scaled_shots as S
+        ex = self.executor(controller_queue_first=True)
+        ex.local_pbs_horizon = dict(deadline=1)
+        low = self.proposal('low')
+        far = self.proposal('far')
+        for proposal, k in ((low,-12),(far,-2)):
+            proposal['origin'] = dict(kind=S.RULE, aliases=[dict(kind='GRID',k=k,divisor=4)])
+        view=ex.for_method('METHOD')
+        facts=self.policy(ex,[(low,['local']),(far,['local'])])
+        for proposal in (low,far):
+            view._enqueue(proposal,demand=True)
+        low_id,far_id=(view.job_dir(p).name for p in (low,far))
+        ex.poll_probe_offsets['local']=1
+        with patch.object(ex,'_host_readiness_limit',return_value=1), \
+                patch.object(ex,'_fits_host_walltime',return_value=True):
+            reply=self.poll(ex,'local')
+            self.assertEqual(reply['assignments'],[])
+            self.assertEqual([c['job_id'] for c in reply['eligibility_challenges']],[low_id])
+            # A resource class that cannot use the offer must not consume
+            # the one metadata lane ahead of a startable surplus candidate.
+            with patch.object(ex,'_fits_host_task_class',side_effect=lambda host,row:row['job_id']!=low_id):
+                reply=self.poll(ex,'local')
+                self.assertEqual(reply['assignments'],[])
+                self.assertEqual([c['job_id'] for c in reply['eligibility_challenges']],[far_id])
+                reply=self.poll(ex,'local',{far_id:facts[far_id]['local']})
+                self.assertEqual([a['job_id'] for a in reply['assignments']],[far_id])
+        self.assertEqual(ex.store.row(low_id)['state'],'QUEUED')
+
     def test_prelaunch_failure_redispatches_once_with_same_reservation(self):
         self.check_prelaunch_failure_redispatch(generic=False)
 
