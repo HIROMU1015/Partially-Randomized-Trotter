@@ -20,7 +20,18 @@ import threading
 from weakref import WeakValueDictionary
 import runpy
 
+from .rpe_metadata_bundle import bundle_heads, git, unbundle_objects
 from .rpe_preparation_artifacts import artifact_path, df_calibration_receipt, file_digest
+
+
+def _set_bundle_ref(repository, ref, tip):
+    existing = subprocess.run(['git', '-C', str(repository), 'rev-parse', '--verify', ref],
+                              capture_output=True, text=True)
+    if existing.returncode == 0:
+        if existing.stdout.strip() != tip:
+            raise ValueError('Existing preparation ref differs from its bundle')
+    else:
+        git(repository, 'update-ref', ref, tip, '0' * len(tip))
 
 
 _DF_SIGNAL_BOOTSTRAP = """
@@ -2034,6 +2045,24 @@ class DistributedPreparationBridge:
                 subprocess.run(['git','update-ref',ref,tip],cwd=root,check=True)
         return dict(self._pack_bundle(root,ref,[base],(),False,sorted(objects)), workspace_objects=True)
 
+    def _fixed_bundle_source(self, spec, manifest, *, allow_profile):
+        baseline = (self.settings.get('bundle_validation_sources') or {}).get(manifest['commit'])
+        if not baseline and allow_profile:
+            from .rpe_preparation_worker import select_preparation_profile
+
+            configured = getattr(self.executor, 'distributed', {}).get('preparation_profiles', {}).get('local')
+            if configured:
+                local = configured if isinstance(configured, dict) else read(Path(configured))
+                profile = select_preparation_profile(local, dict(preparation=spec))
+                baseline = profile.get('preparation_sources', {}).get(manifest['commit'])
+                if isinstance(baseline, dict):
+                    baseline = baseline.get('root')
+        if baseline:
+            if git(baseline, 'rev-parse', 'HEAD').strip() != manifest['commit']:
+                raise ValueError('Fixed bundle validation view SOURCE differs: '+manifest['commit'])
+            return Path(baseline).resolve()
+        return None
+
     def _validate_bundle_inputs(self, spec):
         sources = self.settings.get('bundle_validation_sources')
         if not sources or not (spec['input_git_bundles'] or spec['workspaces']):
@@ -2050,21 +2079,9 @@ class DistributedPreparationBridge:
             views = dict(source=spec, **spec['workspaces'])
             for alias, view in views.items():
                 manifest = view['source']
-                baseline = sources.get(manifest['commit'])
-                if not baseline and alias == 'source':
-                    from .rpe_preparation_worker import select_preparation_profile
-                    configured = getattr(self.executor, 'distributed', {}).get('preparation_profiles', {}).get('local')
-                    if configured:
-                        local = configured if isinstance(configured, dict) else read(Path(configured))
-                        profile = select_preparation_profile(local, dict(preparation=spec))
-                        baseline = profile.get('preparation_sources', {}).get(manifest['commit'])
-                        if isinstance(baseline, dict):
-                            baseline = baseline.get('root')
+                baseline = self._fixed_bundle_source(spec, manifest, allow_profile=alias == 'source')
                 if not baseline:
                     raise ValueError('Fixed bundle validation view missing: '+manifest['commit'])
-                baseline = Path(baseline)
-                if subprocess.check_output(['git','rev-parse','HEAD'],cwd=baseline,text=True).strip() != manifest['commit']:
-                    raise ValueError('Fixed bundle validation view SOURCE differs: '+manifest['commit'])
                 target = directory/('workspace' if alias == 'source' else 'workspaces/'+alias)
                 owned[alias] = (_clone(baseline,target,view.get('input_git_bundles',[]),cache,
                     view.get('checkout_input_head',True),manifest['files']),manifest)
@@ -2626,31 +2643,30 @@ class DistributedPreparationBridge:
             namespace = 'refs/rpe-preparation/' + digest(str(self.executor.run_dir))[:16]
             result_ref = namespace + '/' + key
             source_ref = bundle.get('ref', 'HEAD')
-            if path is not None:
-                heads = subprocess.check_output(['git','bundle','list-heads',str(path),source_ref],text=True).splitlines()
-                if len(heads) != 1 or heads[0].split()[0] != bundle['head']:
-                    raise ValueError('Returned Git bundle HEAD differs')
-
-            def import_tip(repository):
-                command = (['rev-parse','--verify',bundle['input_head']+'^{commit}'] if path is None
-                           else ['fetch','--no-tags','--no-write-fetch-head',str(path),source_ref+':'+result_ref])
-                return subprocess.run(['git',*command],cwd=repository,capture_output=True,text=True)
-
             with self.lock:
                 for repository in dict.fromkeys([destination,self.root]):
-                    fetched = import_tip(repository)
-                    if fetched.returncode and inputs:
+                    if path is not None and [oid for oid, ref in bundle_heads(path, repository)
+                                             if ref == source_ref] != [bundle['head']]:
+                        raise ValueError('Returned Git bundle HEAD differs')
+                    try:
+                        if path is not None:
+                            unbundle_objects(repository, path)
+                        git(repository, 'cat-file', '-e', bundle['head']+'^{commit}')
+                    except subprocess.CalledProcessError:
+                        if not inputs:
+                            raise
+                        fixed = self._fixed_bundle_source(request['preparation'], view['source'],
+                                                          allow_profile=alias == 'workspace')
                         for file, ref in inputs:
-                            subprocess.run(['git','fetch','--no-tags','--no-write-fetch-head',str(file),
-                                            ref+':'+namespace+'/input/'+file.name],
-                                           cwd=repository,check=True,capture_output=True)
-                        fetched = import_tip(repository)
-                    fetched.check_returncode()
-                    if path is None:
-                        tip = fetched.stdout.strip()
-                        if tip != bundle['head']:
-                            raise ValueError('Returned Git bundle HEAD differs')
-                        subprocess.run(['git','update-ref',result_ref,tip],cwd=repository,check=True)
+                            tips = [oid for oid, head in bundle_heads(file, repository) if head == ref]
+                            if len(tips) != 1:
+                                raise ValueError('Assigned Git input bundle HEAD differs')
+                            unbundle_objects(repository, file, source=fixed)
+                            _set_bundle_ref(repository, namespace+'/input/'+file.name, tips[0])
+                        if path is not None:
+                            unbundle_objects(repository, path, source=fixed)
+                        git(repository, 'cat-file', '-e', bundle['head']+'^{commit}')
+                    _set_bundle_ref(repository, result_ref, bundle['head'])
         private = next((old for old,value in request['preparation'].get('path_bindings',{}).items()if value=='@WORK@/private'),None)
         if private:workspaces['private']=Path(private)
         paired_events = (paired_df_event_outputs(request['preparation'], artifacts)
