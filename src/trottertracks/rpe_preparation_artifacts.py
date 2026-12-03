@@ -416,7 +416,7 @@ class ArtifactCache:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def capture(self, directory, outputs):
+    def capture(self, directory, outputs, *, manifest_only=False):
         directory = Path(directory).resolve();manifest = {}; files = {}
         for name in outputs:
             relative = artifact_path(name);path = directory.joinpath(*relative.parts)
@@ -431,7 +431,8 @@ class ArtifactCache:
                 inode = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
                 sha = files.get(inode)
                 if sha is None:
-                    sha = self.put_file(item);files[inode] = sha
+                    sha = file_digest(item) if manifest_only else self.put_file(item)
+                    files[inode] = sha
                 manifest[rel] = sha
         return manifest
 
