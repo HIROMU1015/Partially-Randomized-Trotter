@@ -1106,3 +1106,33 @@ def test_adjacent_price_trial_is_common_and_only_uses_matching_layout():
     _,limited=R.decide_slots(p,dict(task_resource_peaks=measured),
         resources(cpu=8,memory=17_000_000,free=7_000_000),jobs,f,now=1)
     assert limited['slots']==0
+
+def test_empirical_q3_trial_without_fixed_memory_reservation():
+    measured='q3:count_dp:TRUNCATED_PF:view:adapter:7:22:6'
+    target='q3:count_dp:TRUNCATED_PF:view:adapter:7:20:7'
+    far='q3:count_dp:TRUNCATED_PF:view:adapter:7:20:8'
+    longer='q3:count_dp:TRUNCATED_PF:view:adapter:7:24:6'
+    different=target.replace(':view:', ':other:')
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,adjacent_q3_trial_memory=True)
+    peaks={measured:dict(peak_rss_bytes=1_000_000,dp_workers=8)}
+    assert R._adjacent_q3_trial_memory(peaks,target,0)==6_000_000
+    assert R._adjacent_q3_trial_memory(peaks,far,0)==0
+    assert R._adjacent_q3_trial_memory(peaks,longer,0)==0
+    assert R._adjacent_q3_trial_memory(peaks,different,0)==0
+    narrower=target.replace(':7:20:', ':3:20:')
+    assert R._adjacent_q3_trial_memory(peaks,narrower,0)==6_000_000
+    assert R._adjacent_q3_trial_memory(peaks,target.replace(':7:20:', ':8:20:'),0)==0
+    exact_narrower=measured.replace(':7:22:', ':3:22:')
+    assert R._adjacent_q3_trial_memory(dict(peaks,**{exact_narrower:dict(peak_rss_bytes=500_000)}),
+                                      narrower,0)==3_000_000
+    f=feedback(0,1,ready_task_class_order=[target]+[measured]*20,
+               mixed_task_class_quotas=True,q3_trial_runtime_cpus={target:8})
+    facts=resources(cpu=32,memory=40_000_000,free=40_000_000)
+    state,offer=R.decide_slots(p,dict(task_resource_peaks=peaks),facts,[],f,now=1)
+    assert offer['admitted_task_class_slots']=={target:1,measured:3}
+    assert offer['cold_q3_trial_classes']==[target]
+    assert target not in state['task_resource_peaks']
+    # The measured evidence is an estimate and still must fit current RAM.
+    _,limited=R.decide_slots(p,dict(task_resource_peaks=peaks),
+        resources(cpu=32,memory=5_000_000,free=5_000_000),[],f,now=1)
+    assert target not in limited.get('cold_q3_trial_classes', ())

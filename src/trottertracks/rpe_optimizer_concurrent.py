@@ -3450,8 +3450,10 @@ class DistributedExecutor(ConcurrentExecutor):
         ready_classes = set()
         declared_classes = {}
         q3_trial_cpus = {}
-        q3_trial_memory = ((local.get('slot_policy') or {}).get('q3_trial_memory_bytes')
-                           if host == local.get('host_id') else None)
+        q3_trial_policy = (local.get('slot_policy') or {}) if host == local.get('host_id') else {}
+        q3_trial_memory = q3_trial_policy.get('q3_trial_memory_bytes')
+        q3_trial_enabled = (type(q3_trial_memory) is int and q3_trial_memory > 0
+                            or q3_trial_policy.get('adjacent_q3_trial_memory') is True)
         class_order = []
         pending_class_order = []
         upper_class_order = []
@@ -3475,7 +3477,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     or not row['request'].get('preparation') and runtime):
                 from .rpe_q3_resources import runtime_cpu_footprint
                 cpus = runtime_cpu_footprint(runtime, request=row['request'], evaluator=evaluator)
-            if (type(q3_trial_memory) is int and q3_trial_memory>0 and kind.startswith('q3:')
+            if (q3_trial_enabled and kind.startswith('q3:')
                     and runtime and type(cpus) is int and 0 < cpus <= runtime.get('q3_initial_cpu_count', cpus)):
                 q3_trial_cpus[kind] = max(cpus, q3_trial_cpus.get(kind,0))
             if row['request'].get('preparation') and type(cpus) is int and cpus>0:
@@ -3588,7 +3590,7 @@ class DistributedExecutor(ConcurrentExecutor):
             **({'ready_task_class_order': order, 'mixed_task_class_quotas': True,
                 **({'q3_headroom_class': headroom_class} if headroom_class else {}),
                 'declared_task_class_resources': declared_classes,
-                **({'q3_trial_runtime_cpus': q3_trial_cpus} if q3_trial_memory else {})} if class_admission else {}))
+                **({'q3_trial_runtime_cpus': q3_trial_cpus} if q3_trial_enabled else {})} if class_admission else {}))
 
     def _restore_user_stop_q3(self, policy):
         """Re-arm exact, never-assigned legacy user-stop reservations on Resume.

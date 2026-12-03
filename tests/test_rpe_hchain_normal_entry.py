@@ -1928,3 +1928,44 @@ def test_partition_legacy_budget_counts_charges_including_prelaunch_and_retries(
         assert prior['spent'].get('PR_DF',0) == charge
         unused += remaining(child['max_new_q3_per_method'], prior)['PR_DF']
     assert unused == spec['max_new_q3_per_method']['PR_DF'] - history['spent']['PR_DF']
+
+def test_asynchronously_restored_preparation_is_rewatched_and_published(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore, digest
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    run = tmp_path/'run'
+    store = JobStore(run/'QUEUE.sqlite3')
+    cache = ArtifactCache(run/'cas')
+    job, method, name = 'prep-restored', 'PREPARATION:audit', 'prices/fixture-6.json'
+    request = dict(request_id=job, route={'kind':'preparation'},
+                   original_contract={'scope_owner':'fixed-owner'},
+                   preparation={'provider':'HCHAIN_SCOPED','stage':'audit','artificial':True,
+                                'command':['--targets','[["fixture",6]]'],'outputs':[name]})
+    assert store.reserve(method, job, request, 1, True)
+    store.cancel(method, job, cancellation={'reason':'USER_STOP_REQUESTED'})
+    pending, requests, audits, signals, withheld = set(), {}, set(), set(), {}
+    assert not hchain.rewatch_owned_preparations(store,'fixed-owner',pending,requests,audits,signals,withheld)
+    # The readiness worker restores the original reservation after the
+    # selector has built its initial pending set.
+    assert store.reserve(method, job, request, 1, True)
+    owned, = store.claim('local',1)
+    store.update('local',job,owned['attempt_id'],'RUNNING',{'pid':1})
+    store.update('local',job,owned['attempt_id'],'COMPLETED_PENDING_TRANSFER',
+                 {'outcome_status':'PREPARATION_COMPLETE'})
+    store.complete('local',job,owned['attempt_id'],digest(request),{'fixture':'validated'})
+    raw=tmp_path/'price.json';raw.write_bytes(b'{"fixture":"accepted"}')
+    sha=cache.put_file(raw)
+    outcome=run/'jobs'/method/job/'OUTCOME.json';outcome.parent.mkdir(parents=True)
+    central.write(outcome,dict(status='PREPARATION_COMPLETE',artifacts={name:sha}))
+    assert not hchain.rewatch_owned_preparations(store,'foreign-owner',pending,requests,audits,signals,withheld)
+    assert hchain.rewatch_owned_preparations(store,'fixed-owner',pending,requests,audits,signals,withheld)
+    assert pending=={job} and requests[job]==request and audits=={('audit','fixture',6)}
+    assert not hchain.rewatch_owned_preparations(store,'fixed-owner',pending,requests,audits,signals,withheld)
+    executor=SimpleNamespace(store=store,run_dir=run,artifact_cache=cache,
+        state=SimpleNamespace(closed=False,failure=None,tasks={}),_preparation_request=lambda req:req['preparation'],
+        adopt_preparation=store.adopt)
+    executor.preparation_result=lambda job,**kw:DistributedExecutor.preparation_result(executor,job,**kw)
+    assert hchain.publish_preparation(executor,job,run)['status']=='PREPARATION_COMPLETE'
+    pending.remove(job)
+    assert (run/name).read_bytes()==raw.read_bytes() and store.row(job)['adopted_epoch'] is not None
+    assert not hchain.rewatch_owned_preparations(store,'fixed-owner',pending,requests,audits,signals,withheld)
+    assert [e['event'] for e in store.events()].count('ASSIGN')==1
