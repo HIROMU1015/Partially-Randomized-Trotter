@@ -1969,3 +1969,32 @@ def test_asynchronously_restored_preparation_is_rewatched_and_published(tmp_path
     assert (run/name).read_bytes()==raw.read_bytes() and store.row(job)['adopted_epoch'] is not None
     assert not hchain.rewatch_owned_preparations(store,'fixed-owner',pending,requests,audits,signals,withheld)
     assert [e['event'] for e in store.events()].count('ASSIGN')==1
+
+
+def test_same_run_legacy_receipt_restore_reuses_unchanged_digest_not_changed_bytes(tmp_path,monkeypatch):
+    import hashlib,os,time
+    import rpe_hchain_legacy as legacy
+    root=tmp_path/'prior';run=tmp_path/'current'
+    name='signals/test.json';src=root/name
+    src.parent.mkdir(parents=True);src.write_bytes(b'fixed')
+    run.mkdir();target=run/name;target.parent.mkdir()
+    os.link(src,target)
+    old=time.time()-5
+    os.utime(src,(old,old))
+    # ctime may reflect the hardlink, so simulate passing the existing
+    # one-second freshness window without changing file identity.
+    actual=time.time_ns
+    monkeypatch.setattr(legacy.time,'time_ns',lambda:actual()+10**10)
+    history=dict(files={name:hashlib.sha256(b'fixed').hexdigest()})
+    cache=run/'receipt-cache.json'
+    legacy.restore_receipts(run,(root,history),available_only=True,cache_path=cache)
+    digest=legacy.digest;calls=[]
+    def measured(path):
+        calls.append(path);return digest(path)
+    monkeypatch.setattr(legacy,'digest',measured)
+    legacy.restore_receipts(run,(root,history),available_only=True,cache_path=cache)
+    assert not calls
+    src.write_bytes(b'changed')
+    with pytest.raises(ValueError,match='receipt differs'):
+        legacy.restore_receipts(run,(root,history),available_only=True,cache_path=cache)
+    assert calls==[src]

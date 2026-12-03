@@ -76,7 +76,7 @@ def request_interruptions(plan_path, sessions, update, *, include_compile=False,
     return requested
 
 
-def release_retry_plan(store, part, row, root, sessions, update):
+def release_retry_plan(store, part, row, root, sessions, update, *, user_resume=False):
     """Build retirement plan solely from exact old receipts, not a new verdict."""
     worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
     detail=row['detail']
@@ -93,7 +93,7 @@ def release_retry_plan(store, part, row, root, sessions, update):
             or any(proof.get(k)!=v or interrupt.get(k)!=v for k,v in owner.items())
             or interrupt.get('action')!='SIGNAL_ADAPTER_GROUP'
             or not interrupted_signal(receipt, confirmed_operator_stop=True) or receipt.get('automatic_retry') is not False
-            or optional(worker/RELEASE_RETRY)!=dict(owner=owner,release_update=update)
+            or optional(worker/RELEASE_RETRY)!=(None if user_resume else dict(owner=owner,release_update=update))
             or optional(worker/attempt_control.REQUEST)!=owner
             or retry_blocked_by_detail(detail,historical=True)):
         return None
@@ -110,16 +110,17 @@ def release_retry_plan(store, part, row, root, sessions, update):
                          (row['job_id'],)).fetchone()[0]
     # Preserve actual operator stop/exit evidence; charge a started attempt.
     # This proof is distinct from automatic technical-failure classification.
-    retry=dict(proof,reason='PBS_RELEASE_HANDOFF_INTERRUPTED',scientific_execution_started=True,
-               release_update=update)
+    retry=dict(proof,reason=('USER_RESUME_ENDED_OPERATOR_STOP' if user_resume else 'PBS_RELEASE_HANDOFF_INTERRUPTED'),
+               scientific_execution_started=True)
+    if not user_resume:retry['release_update']=update
     return row,retry,count,versions
 
 
-def release_compile_retry_plan(store, part, row, root, sessions, update, inventory):
+def release_compile_retry_plan(store, part, row, root, sessions, update, inventory, *, user_resume=False):
     if not release_compile(row):
         return None
     worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
-    if (optional(worker/RELEASE_RETRY)!=dict(owner=owner,release_update=update)
+    if (optional(worker/RELEASE_RETRY)!=(None if user_resume else dict(owner=owner,release_update=update))
             or optional(worker/attempt_control.REQUEST)!=owner):
         return None
     with store._connection() as db:
@@ -132,14 +133,38 @@ def release_compile_retry_plan(store, part, row, root, sessions, update, invento
     versions={}
     if retry_blocked_by_saved_evidence((worker,job,transfer),historical=True,versions=versions):
         return None
-    proof=dict(owner,reason='PBS_RELEASE_COMPILE_INTERRUPTED',scientific_execution_started=True,
-               release_update=update)
+    proof=dict(owner,reason=('USER_RESUME_COMPILE_INTERRUPTED' if user_resume else 'PBS_RELEASE_COMPILE_INTERRUPTED'),
+               scientific_execution_started=True)
+    if not user_resume:proof['release_update']=update
     return row,proof,count,versions
 
 
 def reconcile_interruptions(plan_path, sessions, update, inventory):
     """Only after all old sessions have exited normally; keep the original budget."""
     root,plan=context(plan_path,sessions,update)
+    return reconcile_owned_interruptions(root,plan,sessions,update,inventory)
+
+
+def reconcile_stopped_attempts(plan_path,sessions,inventory):
+    """Called only by the explicitly selected stopped-RUN keeper attachment."""
+    on_compute_node()
+    plan_path=Path(plan_path).resolve();plan=read(plan_path);root=plan_path.parent.parent
+    if (plan_path!=root/'offline-plans'/(hashlib.sha256(encode(plan)).hexdigest()+'.json')
+            or set(sessions)!=set(plan_hosts(plan)) or len(set(sessions.values()))!=len(sessions)):
+        raise ValueError('Stopped resume plan/session identity differs')
+    for host,token in sessions.items():
+        if not re.fullmatch(r'[0-9a-f]{32}',token):
+            raise ValueError('Invalid old session')
+        control=read(root/'allocations'/token/'CONTROL.json')
+        if control.get('stop') is not True or 'transport_release_update' in control:
+            raise ValueError('Stopped resume requires user-stopped sessions')
+    stop=optional(root/'independent-search/STOP_REQUESTED.json')
+    if stop is not None and (stop.get('reason')!='USER_REQUESTED_STOP' or stop.get('sessions',sessions)!=sessions):
+        raise ValueError('Stopped resume encountered a different or scientific STOP')
+    return reconcile_owned_interruptions(root,plan,sessions,None,inventory,user_resume=True)
+
+
+def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_resume=False):
     if (inventory.get('namespace')!=root.name or set(inventory['sessions'])!=set(sessions)
             or inventory.get('plan_sha256')!=hashlib.sha256(encode(plan)).hexdigest()
             or set(inventory['packages'])!={p['id'] for p in plan['packages']}
@@ -158,7 +183,7 @@ def reconcile_interruptions(plan_path, sessions, update, inventory):
             continue
         with (part/'OWNER.lock').open('rb') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            if (root/'independent-search/STOP_REQUESTED.json').exists():
+            if not user_resume and (root/'independent-search/STOP_REQUESTED.json').exists():
                 raise ValueError('Permanent RUN STOP')
             store=JobStore(part/'distributed/QUEUE.sqlite3')
             round_spec=read(part/'ROUND.json')
@@ -170,14 +195,15 @@ def reconcile_interruptions(plan_path, sessions, update, inventory):
                     if row['method'].startswith('PREPARATION:') and not release_compile(row):
                         continue
                     worker,job,_=locations(part,row)
-                    if not (worker/RELEASE_RETRY).is_file():
+                    if (worker/RELEASE_RETRY).is_file()==user_resume:
                         continue
                     with (worker/'WORKER_PROCESS.lock').open('rb') as owner_lock:
                         fcntl.flock(owner_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
                         compile_retry=release_compile(row)
-                        retry=(release_compile_retry_plan(store,part,row,root,sessions,update,inventory)
-                               if compile_retry else release_retry_plan(store,part,row,root,sessions,update))
-                        commit=store.commit_release_compile_retry if compile_retry else store.commit_technical_q3_retry
+                        retry=(release_compile_retry_plan(store,part,row,root,sessions,update,inventory,user_resume=user_resume)
+                               if compile_retry else release_retry_plan(store,part,row,root,sessions,update,user_resume=user_resume))
+                        commit=((store.commit_stopped_compile_retry if user_resume else store.commit_release_compile_retry)
+                                if compile_retry else store.commit_technical_q3_retry)
                         if retry and commit(retry,release_budget(round_spec,row),job):
                             restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
                 except (OSError,ValueError,KeyError,TypeError):

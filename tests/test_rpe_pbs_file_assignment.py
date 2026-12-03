@@ -990,6 +990,11 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
     monkeypatch.setattr(history,'charge_inventory',counted)
     assert assignment.ended_inventory(plan_path,prepared_run['sessions'],reuse_release_charges=True)==held_inventory
     assert calls == []
+    ownership=assignment.ended_inventory(plan_path,prepared_run['sessions'],ownership_only=True)
+    assert ownership['ownership_only'] is True and ownership['status']=='PASS'
+    assert 'q3_charges' not in ownership['packages'][part.name] and calls==[]
+    with pytest.raises(ValueError,match='inventory differs'):
+        assignment.check_interrupted_inventory(ownership,plan,root,prepared_run['sessions'],release_update=True)
     import fcntl
     with (part/'OWNER.lock').open('rb') as owner:
         fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -2094,3 +2099,121 @@ def test_combined_apply_probe_checks_reservation_before_apply(tmp_path):
     data=json.loads(subprocess.check_output([sys.executable,'-B','-c',rollout.PROBE,*args],env=env,text=True))
     assert data['applied']=={'token':token}
     assert data['start'] is None  # attachment is not a scientific start
+
+
+@pytest.mark.parametrize('hosts', [HOSTS[:1],HOSTS])
+def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_path,monkeypatch,hosts):
+    run,old,_=prepare(tmp_path,monkeypatch,hosts=hosts)
+    original=assignment.read(run/'LAUNCH.json')
+    plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _,_,packets=assignment.selected_packets(old)
+    previous={spec['profile']['host_id']:spec['token'] for _,_,_,spec,_ in packets}
+    slots={h:'replacement-'+h for h in hosts};parents={};physical={}
+    monkeypatch.setattr(assignment,'on_compute_node',lambda:None)
+    monkeypatch.setattr(assignment,'verify_assignment_runtime',lambda *args:None)
+    for i,(_,_,_,spec,root) in enumerate(packets):
+        h=spec['profile']['host_id'];token=spec['token'];directory=root/'allocations'/token
+        put(directory/'SPEC.json',spec)
+        old_pool=pilot.reserved_node_pool(root,spec['managed_reservation']['slot'])
+        old_token=str(i)*32
+        put(old_pool/'CURRENT.json',dict(token=old_token))
+        put(old_pool/'allocations'/old_token/'RELEASE.json',dict(epoch=3))
+        put(old_pool/'OWNER.json',dict(namespace=root.name,session=token,reservation=old_pool.name,logical_host=h))
+        pilot.record_managed_origin(pilot.managed_pool(root,h),old_pool)
+        put(directory/'PILOT.json',pilot.managed_binding(root,h,old_pool,old_token))
+        put(directory/'SESSION_START.json',dict(job_id=str(i)+'.old',epoch=1))
+        physical[old_token]=dict(status='F',job_id=str(i)+'.old',scheduler=dict(Job_Name='RPE'+old_token[:12]))
+        put(directory/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0,epoch=2))
+        put(directory/'CONTROL.json',dict(stop=True,release_when_idle=True))
+        pool=pilot.reserved_node_pool(root,slots[h])
+        generation=pool/'allocations'/(str(i+5)*32)
+        put(pool/'CURRENT.json',dict(token=generation.name))
+        put(generation/'SPEC.json',dict(resources=spec['resources'],run_managed=True))
+        parents[h]=str(generation/'assignments')
+        physical[generation.name]=dict(status='R',job_id=str(i+5)+'.test',
+            scheduler=dict(Job_Name='RPE'+generation.name[:12],Resource_List=spec['resources'],resources_used=dict(walltime='00:01:00')))
+    fixed=Path(spec['profile']['pbs']['offline_plan']['path'])
+    put(fixed,plan)
+    stop=dict(reason='USER_REQUESTED_STOP',requested_epoch=2,invocation_id=original['invocation_id'],sessions=previous)
+    put(run/'STOP_REQUESTED.json',stop)
+    put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',sessions=previous))
+    update=dict(worker_source='b'*40,worker_root='/new/common')
+    out=tmp_path/'stopped-resume'
+    args=(old,out,slots,[h+'='+p for h,p in parents.items()],'/new/fixed-gateway')
+    marker=assignment.prepare_stopped_resume(*args,release_update=update)
+    assert assignment.prepare_stopped_resume(*args,release_update=update)==marker
+    assert marker['phase']=='STOPPED_RESUME_PREPARED'
+    assert assignment.read(run/'invocations'/original['invocation_id']/'STOP_REQUESTED.json')==stop
+    assert not (run/'STOP_REQUESTED.json').exists()
+    assert assignment.read(run/'PBS_PARTITION_PLAN.json')==plan
+    with pytest.raises(ValueError):assignment.selected_packets(old)
+    checked=[];real=assignment.ended_inventory
+    def inventory(*args,**kwargs):
+        assert kwargs=={'ownership_only':True}
+        checked.append(args)
+        return real(*args,**kwargs)
+    monkeypatch.setattr(assignment,'ended_inventory',inventory)
+    monkeypatch.setattr(pilot,'physical',lambda pool,token,**kw:physical[token])
+    monkeypatch.setattr(pilot.gateway,'submit_async',lambda *a:pytest.fail('unexpected qsub'))
+    _,_,new=assignment.selected_packets(out)
+    for _,packet,delivery,spec,root in new:
+        h=spec['profile']['host_id'];generation=Path(parents[h]).parent
+        assert spec['profile']['pbs']['worker_source']==update['worker_source']
+        assert spec['token']!=previous[h]
+        assert assignment.read(packet/'OFFLINE_PLAN.json')==plan
+        with pytest.raises(ValueError,match='RUN STOP'):
+            assignment.verify_interrupted_attachment(root,spec,plan,assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume'])
+        with pytest.raises(ValueError,match='keeper inbox'):
+            assignment.apply(packet)
+        inbox=Path(delivery['destination'])
+        inbox.parent.mkdir(parents=True,exist_ok=True)
+        import shutil
+        shutil.copytree(packet,inbox)
+        old_pool=pilot.current_managed_pool(root,h)
+        old_token=assignment.read(root/'allocations'/previous[h]/'PILOT.json')['token']
+        old_row=physical[old_token]
+        physical[old_token]=dict(old_row,status='R')
+        with pytest.raises(ValueError,match='no scheduler end evidence'):
+            assignment.apply(inbox,generation=generation)
+        assert pilot.current_managed_pool(root,h)==old_pool
+        physical[old_token]=old_row
+        assignment.process_inbox(generation)
+        assert (inbox/'APPLIED.json').is_file(), assignment.read(inbox/'HOLD.json') if (inbox/'HOLD.json').exists() else None
+        assert pilot.claim(generation.parents[1],generation,physical[generation.name]['job_id'])==root/'allocations'/spec['token']
+        assert assignment.read(root/'allocations'/previous[h]/'CONTROL.json')['stop']
+    assert len(checked)==1
+    assert not (root/'independent-search/STOP_REQUESTED.json').exists()
+    recovery=root/'recovery'/hashlib.sha256(assignment.encode(previous)).hexdigest()
+    assert assignment.read(recovery/'STOP_REQUESTED.json')['sessions']==previous
+    # A subsequent STOP is not removed by replay of a delivered packet.
+    put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',sessions={r[3]['profile']['host_id']:r[3]['token'] for r in new}))
+    with pytest.raises(ValueError,match='new or scientific RUN STOP'):
+        assignment.verify_stopped_attachment(root,spec,plan,assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume'],generation)
+
+
+def test_stopped_resume_does_not_override_scientific_stop(tmp_path,monkeypatch):
+    run,old,_=prepare(tmp_path,monkeypatch,hosts=HOSTS[:1])
+    _,_,rows=assignment.selected_packets(old)
+    spec,root=rows[0][3:];host=spec['profile']['host_id'];slot='replacement'
+    parent=pilot.reserved_node_pool(root,slot)/'allocations'/('f'*32)/'assignments'
+    put(run/'STOP_REQUESTED.json',dict(reason='SCIENTIFIC_STOP'))
+    with pytest.raises(ValueError,match='scientific'):
+        assignment.prepare_stopped_resume(old,tmp_path/'new',{host:slot},[host+'='+str(parent)],'/fixed/entry',
+            release_update=dict(worker_root='/new',worker_source='a'*40))
+    assert assignment.read(run/'STOP_REQUESTED.json')['reason']=='SCIENTIFIC_STOP'
+
+
+def test_shared_user_stop_preserves_existing_scientific_marker(tmp_path,monkeypatch):
+    path=tmp_path/'independent-search/STOP_REQUESTED.json'
+    put(path,dict(reason='SCIENTIFIC_STOP'))
+    run=subprocess.run
+    def local_shell(cmd,**kwargs):
+        assert cmd[0]=='ssh'
+        return run(['sh','-c',cmd[-1]],check=True)
+    monkeypatch.setattr(assignment.subprocess,'run',local_shell)
+    new=dict(reason='USER_REQUESTED_STOP',sessions={'pbs':'b'*32})
+    assignment.remote_control('fixture',path,assignment.encode(new).decode())
+    assert assignment.read(path)=={'reason':'SCIENTIFIC_STOP'}
+    put(path,dict(reason='USER_REQUESTED_STOP',sessions={'pbs':'a'*32}))
+    assignment.remote_control('fixture',path,assignment.encode(new).decode())
+    assert assignment.read(path)==new

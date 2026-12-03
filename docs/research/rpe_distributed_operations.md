@@ -1613,3 +1613,10 @@ H-chainの適応価格処理では、現在の非除外かつ未準備の候補�
 統一rollout CLIは、対象計算ノードにattachした一つの呼出しで既存のapplyと状態確認を続けて実施する。物理job/nodeと固定updateの照合および通常applyの所有fenceは維持し、単なるattachと科学試行開始を区別する。preflight、staging、drain/inventory、successor packet、publication、attach/probeの実測時間を応答に表示する。
 
 同一RUNの最終inventoryでは、既存の同一queue世代の集計cacheに加えて、個別の転送byte照合を次回の版切替へ再利用できる。正確に終了確認したSESSION_ENDの同一FS上のctimeと既存validatorを使い、転送・原本のファイルidentityや内容が変化した場合は通常の全byte確認へ戻す。queue所有、要求、結果判定、route、予算・STOPの照合は従来どおりで、別RUNへの引継ぎは変更しない。
+
+### 停止・物理予約解放後の同一RUN再開
+
+- 利用者が明示的に停止済みRUNの再開を指示した場合、新しい継続RUNを作って全履歴を再輸送・再集計する代わりに、通常のファイル割当入口の `--prepare-stopped-resume` を使用できる。対象は選択中のPBS独立RUNで、ユーザーSTOPと旧sessionの正常終了、旧物理予約の終了・解放が一致し、まだ別RUNへの最終引継ぎ（EXIT/recovery）が確定していないもの。科学上のSTOP、終了済みpackage、予算、原試行は変更しない。
+- この入口は `--reservation HOST=SLOT` と `--remote-packet HOST=INBOX` で、指定された新しい管理型keeperの実際の `allocations/<physical-token>/assignments` を選択する。`--release-file` は固定共通transport、`--output` は別のローカル割当packet、`--remote-script` は固定compute entryを指定する。`--publish-after-prepare` を併用すると、準備と直接inbox配送を一つの操作で行う。対応する最新版keeperが必要で、旧keeper・直接applyによる暗黙の起動フォールバックはしない。
+- 旧STOPを元invocationとcompute側のrecovery記録に保全し、新規sessionだけを選択する。最初のkeeperが一度だけ旧session・package OWNER・台帳内の未確定試行を照合する。旧RUNの正本・採用済み結果・固定PLAN・残予算をそのまま使用するので、別RUNへの引継ぎ向けの全Q3 charge inventoryや価格履歴の再インポートを行わない。終了が証明されたユーザー中断Q3・HCHAIN_SCOPED compileだけを、既存の試行履歴保全・課金付きrequeue経路で処理し、結果・科学STOP・未確定所有や予算不足があれば保留する。
+- 容量測定は同じ分子・同じ会計範囲の実測receiptを新しいノードでも利用できる。共有ディレクトリの時刻で実年齢を評価し、元の鮮度期限を延長せず、現在の空き容量・余裕条件を確認する。古い/不一致/推定だけのreceiptや容量超過では通常計測を待つ。既存の履歴差分キャッシュも同じRUNで継続使用する。短時間の通常再開（最適化器起動1–3分）を目標とし、共有FS障害・容量再計測・未確定所有がある場合はそれを無理に回避しない。

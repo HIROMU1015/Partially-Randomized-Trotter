@@ -708,6 +708,12 @@ class JobStore:
             return False
         return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
 
+    def commit_stopped_compile_retry(self, plan, budget, directory):
+        from .rpe_pbs_release_interruption import release_compile
+        if not release_compile(plan[0]) or plan[1].get('reason') != 'USER_RESUME_COMPILE_INTERRUPTED':
+            return False
+        return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
+
     def _commit_attempt_retry(self, plan, budget, directory, *, event):
         """Revalidate the exact observed owner and budget before retiring the attempt."""
         from .rpe_q3_recovery import archive_attempt, evidence_version

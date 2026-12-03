@@ -345,9 +345,34 @@ def receipt_names(plan):
     return allowed
 
 
-def restore_receipts(run, legacy, *, plan=None, available_only=False):
+def restore_receipts(run, legacy, *, plan=None, available_only=False, cache_path=None):
     root, history = legacy
     allowed = receipt_names(plan) if plan is not None else None
+    # The same RUN keeps its existing installed receipts. Cache only exact
+    # source/target byte checks, bound to their paths and expected hashes.
+    cache_path=Path(cache_path) if cache_path is not None else None
+    cached={};updated={}
+    if cache_path is not None:
+        try:
+            saved=json.loads(cache_path.read_bytes())
+            if saved.get('root')==str(root) and isinstance(saved.get('files'),dict):
+                cached=saved['files']
+        except (OSError,ValueError,AttributeError):
+            pass
+
+    def verify_file(path,name,expected,kind):
+        if path.is_symlink():
+            return False
+        identity=_identity(path)
+        row=dict(identity=list(identity),sha256=expected)
+        key=kind+':'+name
+        stable=time.time_ns()-max(identity[-2:])>=1_000_000_000
+        if not (stable and cached.get(key)==row) and digest(path)!=expected:
+            return False
+        if _identity(path)!=identity:
+            raise ValueError('Legacy evidence changed during hash verification: '+str(path))
+        if stable:updated[key]=row
+        return True
     for name, expected in history["files"].items():
         if not name.startswith(("signals/", "prices/")) or (allowed is not None and name not in allowed):
             continue
@@ -363,7 +388,7 @@ def restore_receipts(run, legacy, *, plan=None, available_only=False):
                 elif name.endswith('.json'):
                     sidecar = str(Path(name).with_suffix('.events.json.xz'))
                     if sidecar in history['files'] and not (root/sidecar).is_file(): continue
-            if source.is_symlink() or digest(source) != expected:
+            if not verify_file(source,name,expected,'source'):
                 raise ValueError('Available legacy receipt differs: '+name)
         target = run / name
         target.parent.mkdir(exist_ok=True)
@@ -372,8 +397,14 @@ def restore_receipts(run, legacy, *, plan=None, available_only=False):
                 os.link(source, target)
             except OSError:
                 shutil.copyfile(source, target)
-        if target.is_symlink() or (not target.samefile(source) and digest(target) != expected):
+        if target.is_symlink() or (not target.samefile(source) and not verify_file(target,name,expected,'target')):
             raise ValueError(f"Run already has different saved H-chain evidence: {name}")
+    if cache_path is not None and updated!=cached:
+        try:
+            from trottertracks.rpe_q3_worker import atomic
+            atomic(cache_path,dict(root=str(root),files=updated))
+        except OSError:
+            pass
 
 
 def install(plan, legacy, rows, routes, expected, *, input_cache=None):

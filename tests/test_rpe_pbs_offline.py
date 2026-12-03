@@ -2098,3 +2098,42 @@ def test_new_session_startup_maintenance_yields_only_with_safe_capacity():
     assert startup_maintenance_delay(dict(positive,accepting_new_jobs=False,reason='FILESYSTEM_SPACE_LOW'),**options)==0
     assert startup_maintenance_delay(None,**options)==0
     assert startup_maintenance_delay(positive,**dict(options,remaining=0))==0
+
+
+def test_fresh_foreign_storage_receipt_preserves_real_age_at_resume(tmp_path,monkeypatch):
+    import run_rpe_pbs_storage_worker as launcher
+    from trottertracks import rpe_worker_storage as storage
+    policy=dict(limit_bytes=50*1024**3,roots=[str(tmp_path)])
+    foreign=dict(clock_id='old-node:boot',epoch=10000.,monotonic=2000.)
+    local=dict(clock_id='new-node:boot',epoch=500.,monotonic=300.)
+    sample=tmp_path/'shared.json'
+    report=dict(accepting_new_jobs=True,reason=None,admission_sample=True,used_bytes=10*1024**3,filesystem_free_bytes=100*1024**3)
+    atomic(sample,dict(policy=policy,sampled_epoch=foreign['epoch'],sample_clock=foreign,report=report))
+    monkeypatch.setattr(launcher,'shared_receipt_age',lambda *a,**k:70.)
+    monkeypatch.setattr(storage,'_independent_free_sample',lambda *a:100*1024**3)
+    observer=launcher.SharedStorageObservation(policy,lambda:dict(local),warm_start=True)
+    first=observer.observe(sample)
+    assert first['sampled_epoch']==430.
+    local.update(epoch=510.,monotonic=310.)
+    assert observer.observe(sample)==first
+    monkeypatch.setattr(launcher,'shared_receipt_age',lambda *a,**k:None)
+    assert launcher.SharedStorageObservation(policy,lambda:dict(local),warm_start=True).observe(sample) is None
+    monkeypatch.setattr(launcher,'shared_receipt_age',lambda *a,**k:4.)
+    monkeypatch.setattr(storage,'_independent_free_sample',lambda *a:0)
+    assert launcher.SharedStorageObservation(policy,lambda:dict(local),warm_start=True).observe(sample) is None
+
+
+def test_shared_receipt_age_uses_fresh_same_directory_witness(tmp_path):
+    import os,time
+    from run_rpe_pbs_storage_worker import shared_receipt_age
+    path=tmp_path/'sample.json'
+    path.write_bytes(b'fixed')
+    before=path.stat()
+    age=shared_receipt_age(path,before,max_age=600)
+    assert age is not None and 0<=age<600
+    path.write_bytes(b'changed')
+    assert shared_receipt_age(path,before,max_age=600) is None
+    old=time.time()-1000
+    os.utime(path,(old,old))
+    assert shared_receipt_age(path,path.stat(),max_age=600) is None
+    assert not list(tmp_path.glob('.storage-clock-*'))
