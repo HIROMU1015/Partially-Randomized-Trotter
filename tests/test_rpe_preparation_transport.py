@@ -848,6 +848,42 @@ def test_pf_snapshot_can_be_resolved_twice_inside_controller_root(tmp_path, monk
     assert str(local) not in bindings
 
 
+def test_fixed_pf_output_is_captured_by_the_worker_after_collection(tmp_path):
+    attempt = tmp_path / 'worker' / 'attempt'
+    attempt.mkdir(parents=True)
+    output = attempt / 'signal.json'
+    output.write_bytes(b'fixed synthetic signal')
+    profile = {'work_dir': str(attempt.parent), 'artifact_cache_directory': str(tmp_path / 'worker-cas')}
+    cache = ArtifactCache(Path(profile['artifact_cache_directory']))
+    manifest = cache.capture(attempt, [output.name], manifest_only=True)
+    sha = hashlib.sha256(output.read_bytes()).hexdigest()
+    assert manifest == {'signal.json': sha}
+    assert cache.missing([sha]) == [sha]
+
+    assignment = {'job_id': 'fixed-job', 'request_sha256': 'request-digest',
+                  'request': {'route': {'kind': 'preparation'}, 'preparation': {'provider': 'PF_SIGNALS'}}}
+    outcome = {'request_id': 'fixed-job', 'request_sha256': 'request-digest',
+               'status': 'PREPARATION_COMPLETE', 'deferred_artifact_capture': True, 'artifacts': manifest}
+    (attempt / 'OUTCOME.json').write_text(json.dumps(outcome))
+    assert P.collect(assignment, profile, attempt) == outcome
+    assert cache.missing([sha]) == [sha]
+
+    transfers = []
+
+    def post(endpoint, payload):
+        transfers.append((endpoint, payload))
+        return {'missing': [sha]} if endpoint.endswith('/missing') else {}
+
+    worker = SimpleNamespace(profile=profile, _post=post)
+    W.Worker._upload_artifacts(worker, attempt, assignment)
+    assert transfers == [
+        ('/v1/artifacts/missing', {'hashes': [sha]}),
+        ('/v1/artifacts/put', {'blobs': {sha: base64.b64encode(output.read_bytes()).decode('ascii')}}),
+    ]
+    assert cache.path(sha).read_bytes() == output.read_bytes()
+    assert not cache.path(sha).samefile(output)
+
+
 def test_in_progress_stage_hold_revisits_only_its_received_owner(tmp_path):
     from unittest.mock import Mock
     bridge=DistributedPreparationBridge.__new__(DistributedPreparationBridge)

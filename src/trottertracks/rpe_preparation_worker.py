@@ -1199,6 +1199,11 @@ def execute(assignment, base_profile, directory):
         receipt['provider_session_drained'] = calibration_session_drained(directory)
     put(directory/'PREPARATION_RECEIPT.json',receipt)
     outputs=list(spec['outputs']);bundles=[]
+    # The fixed PF wrapper can write to the attempt, while the worker daemon
+    # owns the delivery cache outside that mount namespace.
+    defer_capture = (spec.get('provider') or '').startswith('PF_') and bool(os.environ.get('RPE_PF_LEGACY_RUNTIME'))
+    if defer_capture:
+        outcome['deferred_artifact_capture'] = True
     for name in spec.get('optional_outputs',[]):
         artifact_path(name)
         if directory.joinpath(*Path(name).parts).exists():outputs.append(name)
@@ -1209,9 +1214,9 @@ def execute(assignment, base_profile, directory):
                 bundle['workspace']='workspace'if alias=='source'else'workspaces/'+alias
                 if 'path' in bundle:outputs.append(path.name)
                 bundles.append(bundle)
-        artifacts=cache.capture(directory,outputs)
+        artifacts=cache.capture(directory,outputs,manifest_only=defer_capture)
     else:
-        artifacts = cache.capture(directory, failed_preparation_outputs(directory, spec))
+        artifacts = cache.capture(directory, failed_preparation_outputs(directory, spec),manifest_only=defer_capture)
         # Every provider reports enough information to classify an exited
         # body, even when it produces no stdout or result artifacts. Do not
         # infer numerical failure from a generic process exit code.
@@ -1298,11 +1303,34 @@ def collect(assignment, profile, directory):
     if outcome.get('request_id')!=assignment['job_id']or outcome.get('request_sha256')!=assignment['request_sha256']:raise ValueError('Preparation outcome identity differs')
     if outcome.get('status')not in ('PREPARATION_COMPLETE','PREPARATION_FAILED'):raise ValueError('No established preparation outcome')
     cache=worker_cache(profile)
-    if cache.missing(outcome.get('artifacts',{}).values()):raise ValueError('Completed preparation artifact missing')
+    if outcome.get('deferred_artifact_capture') is not True and cache.missing(outcome.get('artifacts',{}).values()):
+        raise ValueError('Completed preparation artifact missing')
     for path,sha in outcome.get('artifacts',{}).items():
         actual=directory.joinpath(*artifact_path(path).parts)
         if not actual.is_file()or hashlib.sha256(actual.read_bytes()).hexdigest()!=sha:raise ValueError('Completed preparation output differs: '+path)
     return outcome
+
+
+def cache_deferred_artifacts(assignment, directory, outcome, cache, missing):
+    if outcome.get('deferred_artifact_capture') is not True or not missing:
+        return
+    spec = assignment['request']['preparation']
+    if (not (spec.get('provider') or '').startswith('PF_')
+            or outcome['request_id'] != assignment['job_id']
+            or outcome['request_sha256'] != assignment['request_sha256']):
+        raise ValueError('Deferred preparation artifacts have a different owner')
+    remaining = set(missing)
+    directory = Path(directory).resolve()
+    for relative, sha in outcome['artifacts'].items():
+        if sha not in remaining:
+            continue
+        path = directory / artifact_path(relative)
+        if path.resolve() != path or not path.is_file():
+            raise ValueError('Deferred artifact is outside its owned workspace or missing: ' + relative)
+        cache.put_file(path, sha)
+        remaining.remove(sha)
+    if remaining:
+        raise ValueError('Deferred preparation manifest is incomplete')
 
 
 def validate_preparation_fingerprint(assignment, base_profile, fingerprint):

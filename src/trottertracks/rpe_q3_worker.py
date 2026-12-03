@@ -1181,10 +1181,12 @@ class Worker:
 
     def _upload_artifacts(self, attempt, assignment):
         if not Preparation.is_preparation(assignment):return
-        manifest = read(attempt/'OUTCOME.json').get('artifacts', {})
+        outcome = read(attempt/'OUTCOME.json')
+        manifest = outcome.get('artifacts', {})
         hashes = list(dict.fromkeys(manifest.values()))
         missing = self._post('/v1/artifacts/missing', dict(hashes=hashes))['missing']
         cache = worker_cache(self.profile)
+        Preparation.cache_deferred_artifacts(assignment, attempt, outcome, cache, missing)
         # The controller explicitly supplies this path to its local worker.
         # Only immutable worker-CAS objects are linked; remote workers use RPC.
         shared = self.profile.get('central_artifact_cache_directory')
