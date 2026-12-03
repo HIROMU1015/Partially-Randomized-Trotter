@@ -869,6 +869,15 @@ workerのproof窓が切り替わっても継続待ち時間を保持する。Q3�
 採用済みtimingを利用し、未計測の近い規模にも運用上の推定を与える。
 優先順位だけを変え、MSE・コスト判定、格子の許可範囲、試行の所有は変更しない。
 
+再開時の非同期readiness復元は、初期pendingスナップショットの後にも古い予約を復元し得る。
+共通H-chain driverは同一scope ownerの未決着予約と受領済み・未採用の正常準備結果を
+定期的に照合し、既存のpublish/adopt経路で回収する。計算の再投入や失敗STOPの解除はしない。
+また slot_policy.adjacent_q3_trial_memory=true は固定の試行容量を必須とせず、同一method・
+固定runtimeの完了済み実測から、同一または一つ大きいhorizon、同一または一つ小さいshot bit帯を
+参考に一件の仮予約を計算できる。同一DP幅を優先し、なければ大きい幅の実測全体を使う。
+適合する実測がない場合やRAMに収まらない場合は従来の単独計測を保持する。仮予約は観測値を
+偽造せず、試行中の実測増分と既存の失敗時の単独fallbackを引き継ぐ。
+
 
 H4・H6・H8等の中央制御、最適化器、ワーカーを修正するときは、他分子の実際の稼働版・関連する最新版も確認し、互換性があり有用な改善を相互に取り込む。共通版への毎回の統合は必須ではない。分子固有の科学条件・固定SOURCE、稼働RUNの所有、予算、STOP、PBS予約を維持し、別チャットの変更を上書きしない。通常報告で確認した版と採用・保留した改善を示す。詳細は [AGENTS.md](../../AGENTS.md) の「H-chain最適化の分子間の改善共有」を参照する。
 
@@ -1297,6 +1306,7 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 ## PBS単独探索とログインノードの利用制限（2026-11-30）
 
 新規PBS探索は原則1計算ノードにつき1分子・1 RUNとし、最適化器・worker・準備計算・Q3・結果保存・容量計測を計算ノード内で完結する。ログインノードは必要時の短時間のqsub、qstat、qdel、小さな制御ファイル操作とファイル転送に限定する。Python gateway、常設保守、逐次回収、Git展開、容量走査はログインノードに置かない。RomuTailは必要時だけ結果を回収する。接続復旧の明示的な監視は失敗後5分以上待つ。
+PBS独立探索の明示的なSSH接続・ファイル割当CLIでは `ConnectTimeout=60` を使用する。短時間の制御コマンドを待つ側は接続時間に加えて従来のコマンド実行時間を確保する。計算・PBS予約のwalltime、再試行間隔、常設接続の方針は変更しない。
 
 ### ファイルによるRUN割当
 
@@ -1413,6 +1423,8 @@ python3 -B scripts/rpe_pbs_file_assignment.py \
 5. 通常の `--publish` で配送し、keeperが新版対応ならinboxで適用する。旧keeperが新版の切替検証に未対応なら、旧inboxの自動適用に依存せず、配送したpacketを元の計算ノード内で新版入口の `--apply` に渡す。ログインノードではPythonやGit展開を動かさない。適用時に旧sessionの正の終了証拠と全packageのsettled inventoryを再照合し、元の物理予約・job IDが変わっていれば接続しない。
 
 通常の短縮経路は、工程2・3を計算ノード上の `--drain-and-inventory-for-release-update PLAN --release-file UPDATE --session HOST=TOKEN …` にまとめ、工程4・5をRomuTail側の `--prepare-release-update … --publish-after-prepare` にまとめる。終了待ちは計算ノード側で行い、毎回SSHを再接続しない。`--drain-wait-seconds`（既定600秒）は入口の待機時間だけであり、科学計算や予約の制限ではない。待機が満了した場合は `RELEASE_DRAIN_PENDING` を返し、STOP要求と所有を保持する。旧keeperで直接適用が必要な場合のみ、追加の計算ノード内 `--apply` を行う。配送受理と新版探索開始は区別する。接続障害時は既存の選択packet・終了証拠から照合を再開し、RomuTailの常設監視を新設しない。
+
+明示的に長時間Q3の中断・同一RUN再試行を許可された版切替では、計算ノード内の `scripts/rpe_pbs_release_interruption.py PLAN --session HOST=TOKEN … --release-file UPDATE` を使用できる。通常停止の内部handoffが設定済みで、元のattempt supervisor、固定要求、元SESSION、実予算に一致するQ3だけが対象。旧workerの既存attempt停止機構を使用し、今回新設した停止要求だけを版切替専用と記録する。既存のattempt STOP・永久RUN STOP・科学STOP・数値結果・未回収結果・不明な所有は再試行しない。全旧sessionの正常終了と各attemptの実際のsignal終了、所有lock、保存済み結果の不存在が確認された後に旧試行を保存・課金し、同じjob/requestを通常QUEUEへ戻す。実行中のattemptの回路条件やMSE条件は変えない。複数nodeの場合、停止要求は該当所有node内で行う。通常の切替では明示指示なしに長時間Q3を中断しない。
 
 通常切替の停止要求を認識したworker launcherは任意の容量整理を中断する（未公開のGit圧縮・検査を中止し、確定した置換は安全に完了させる）。科学試行・保存・子孫回収およびその間の容量観測は継続する。終了inventoryのQ3履歴確認結果は同じ旧session組と固定PLAN、変更されていないQUEUEとROUND/ADAPTIVE_CASESの範囲で適用時に再利用する。適用時は全packageの所有lock、状態・未確定試行・hold・peer候補を再確認し、履歴キャッシュの欠落や相違では通常の全履歴検証に戻る。新版子controllerの履歴検証も維持する。
 

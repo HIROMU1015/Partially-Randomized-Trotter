@@ -634,7 +634,7 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         try:
             models=shared_models if shared_models is not None else models_for(provider.select_cases(ready,[case]))
             axes, entry, route = prepared_case(provider, run, plan, case, models, interpreter=sys.executable)
-            if plan["scope"].get("scaled_shots", {}).get("h2_mk_expansion"):
+            if plan.get("scope", {}).get("scaled_shots", {}).get("h2_mk_expansion"):
                 rows[cid]["terminal_shot_minimum"] = h2_terminal_shot_minimum(route, rows[cid], plan["compiler"], axes)
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
             rows[cid]["preparation_hold"] = str(error)
@@ -807,6 +807,37 @@ def rewatch_preparations(store, withheld, pending):
     for job in resumed:
         del withheld[job]
     return bool(resumed)
+
+
+def rewatch_owned_preparations(store, owner, pending, requests, seen_audits, seen_signals, withheld):
+    """Observe restored queue owners even when the selector did not submit them.
+
+    A readiness reservation may be restored asynchronously after the initial
+    pending snapshot on Resume. Only observe the existing request; do not
+    submit, retry, or change its scope or owner.
+    """
+    find = getattr(store, 'unsettled_hchain_preparation_ids', None)
+    if find is None:
+        return False
+    added = False
+    jobs = [job for job in find() if job not in pending and job not in withheld]
+    for job, row in store.rows_for(jobs).items():
+        request = row['request']
+        prep = request.get('preparation') or {}
+        if (request.get('request_id') != job or prep.get('provider') != 'HCHAIN_SCOPED'
+                or request.get('original_contract', {}).get('scope_owner') != owner
+                or prep.get('stage') not in ('signal', 'compile', 'audit')):
+            continue
+        command = prep['command']
+        targets = json.loads(command[command.index('--targets') + 1])
+        if prep['stage'] == 'signal':
+            seen_signals.add(tuple(cid for cid, _ in targets))
+        else:
+            seen_audits.update((prep['stage'], cid, index) for cid, index in targets)
+        requests[job] = request
+        pending.add(job)
+        added = True
+    return added
 
 
 def rewatch_preparation_imports(store, owner, pending, requests, seen_audits, seen_signals):
@@ -1315,10 +1346,17 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             last_ready_install = float("-inf")
             refresh = True
             price_backlog = False
+            last_owned_watch = float('-inf')
             initial_ready = {row["method"] for row in rows.values() if row["ready"]
                              and spec["max_new_q3_per_method"][row["method"]] == "UNLIMITED"}
             while not executor._user_stop_requested():
                 rewatch_preparations(executor.store, withheld, pending)
+                now = time.monotonic()
+                if now-last_owned_watch >= 2:
+                    last_owned_watch = now
+                    if rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,
+                                                  seen_audits, seen_adaptive_signals, withheld):
+                        refresh = priority_dirty = True
                 for job in executor.ready_preparations(pending, wait=False, stop_requested=executor._user_stop_requested):
                     receipt = publish_preparation(executor, job, run)
                     if receipt is None:
@@ -1467,7 +1505,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                                  max_new=spec["max_new_q3_per_method"], science_approved=True, **options)
                 if future is None and not pending:
                     with executor.state.cv:
-                        if not rewatch_preparations(executor.store, withheld, pending):
+                        restored = rewatch_preparations(executor.store, withheld, pending)
+                        restored |= rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,
+                                                              seen_audits, seen_adaptive_signals, withheld)
+                        if not restored:
                             break
                 if 'case_ids' in settings and hasattr(executor.store,'idle_revision'):
                     # Only the independent package driver knows that no
