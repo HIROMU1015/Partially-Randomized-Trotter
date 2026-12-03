@@ -971,3 +971,47 @@ def test_independent_cold_q3_headroom_keeps_unrelated_preparation_slots():
     _,offer=R.decide_slots(p,prev,resources(96,memory,memory),[],f,now=1)
     assert offer['admitted_task_class_slots']=={q3:1,prep:88}
     assert q3 in offer['cold_q3_trial_classes']
+
+
+def test_independent_measured_count_dp_cpu_packs_fractional_demand():
+    kind='q3:count_dp:PR_DF:view:adapter:1:26:15'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,measured_q3_cpu=True)
+    f=feedback(0,1,ready_task_classes=[kind],ready_task_class_order=[kind]*95,
+               mixed_task_class_quotas=True,
+               declared_task_class_resources={kind:dict(cpu=2,memory_bytes=100_000)})
+    r=resources(cpu=96,memory=10**9,free=10**9)
+    sample=dict(state='TRANSFERRED',terminal_success=True,resource_class=kind,
+                dp_workers=2,peak_rss_bytes=100_000,observed_cpu_cores=1.)
+    _,offer=R.decide_slots(p,{},r,[sample],f,now=1)
+    assert offer['capacity']==76
+    # No observation or an explicit wider reservation retains the old charge.
+    _,unknown=R.decide_slots(p,{},r,[dict(sample,observed_cpu_cores=0)],f,now=1)
+    assert unknown['capacity']==48
+    f['declared_task_class_resources'][kind]['cpu']=4
+    _,wider=R.decide_slots(p,{},r,[sample],f,now=1)
+    assert wider['capacity']==24
+
+
+def test_adjacent_q3_trial_memory_uses_only_same_runtime_and_retains_fallback():
+    old='q3:count_dp:FULL_PF:view:adapter:1:26:8'
+    new='q3:count_dp:FULL_PF:view:adapter:1:26:9'
+    other='q3:count_dp:FULL_PF:other:adapter:1:26:9'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,
+              q3_trial_memory_bytes=60_000_000,adjacent_q3_trial_memory=True)
+    previous=dict(task_resource_peaks={old:dict(peak_rss_bytes=1_000_000,dp_workers=2)})
+    f=feedback(0,1,ready_task_classes=[old,new],ready_task_class_order=[new]+[old]*80,
+               mixed_task_class_quotas=True,q3_trial_runtime_cpus={new:2,other:2})
+    r=resources(cpu=96,memory=100_000_000,free=100_000_000)
+    state,offer=R.decide_slots(p,previous,r,[],f,now=1)
+    assert offer['cold_q3_trial_classes']==[new]
+    assert offer['admitted_task_class_slots']=={new:1,old:47}
+    assert new not in state['task_resource_peaks']
+    assert R._adjacent_q3_trial_memory(previous['task_resource_peaks'],other,60_000_000)==60_000_000
+    active=dict(state='RUNNING',attempt_id='one',resource_class=new,dp_workers=2,
+                peak_rss_bytes=10_000_000,current_rss_bytes=10_000_000)
+    state,offer=R.decide_slots(p,state,r,[active],f,now=2)
+    assert state['cold_q3_trial_reservation_bytes']==15_000_000
+    # The unsuccessful attempt never becomes a measured peak or a repeated mixed trial.
+    state,offer=R.decide_slots(p,state,r,[dict(active,state='EXITED')],f,now=3)
+    assert new in state['cold_q3_trial_fallback']
+    assert new not in state['task_resource_peaks']

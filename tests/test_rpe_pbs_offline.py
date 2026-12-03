@@ -702,14 +702,20 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
     unit = offline.pbs_units(plan)[0]
     fixed = offline.restrict_round(plan, offline.unit_members(plan, unit))
     fixed['hchain'] = {'case_ids':['fixed-case']}
+    fixed['max_steps_per_method'] = 100000
     monkeypatch.setattr(offline, 'restrict_round', lambda *_: deepcopy(fixed))
     plan['round']['hchain'] = {'case_ids':['fixed-case']}
     path = tmp_path/'part';path.mkdir()
     profile = dict(host_id='pbs0', slots=12, dp_workers=7, root='/fixed', pbs={})
     problem, old = offline.part_documents(plan, unit, profile, path)
     old['executor']['distributed'].pop('local_result_manifest')  # pre-upgrade transport
+    supply = ('controller_parallel','controller_queue_first','live_ready_refill',
+              'ready_queue_waves','live_readiness_max_workers')
+    for key in supply:
+        old['executor']['distributed'].pop(key, None)
     atomic(path/'PROBLEM.json', problem);atomic(path/'ROUND.json', old)
-    profile['slot_policy'] = {'q3_trial_memory_bytes': 3*rpe_pbs.GIB}
+    profile['slot_policy'] = {'q3_trial_memory_bytes': 3*rpe_pbs.GIB,
+                              'measured_q3_cpu':True,'adjacent_q3_trial_memory':True}
     adapter = dict(adapter_root='/updated-adapter',adapter_manifest=dict(commit='new',files={'scripts/run_rpe_optimizer_q3_job.py':'hash'}))
     profile['pbs']['offline_controller_overlay'] = dict(base_source=plan['settings']['source'], q3_adapter=adapter)
     _, new = offline.part_documents(plan, unit, profile, path)
@@ -720,6 +726,8 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
         assert target['root']=='/fixed'
         assert target['slot_policy']['q3_trial_memory_bytes']==3*rpe_pbs.GIB
     assert new['executor']['distributed']['local_result_manifest'] is True
+    assert [new['executor']['distributed'][key] for key in supply] == [True,True,True,2,8]
+    assert new['max_steps_per_method'] == old['max_steps_per_method'] == 100000
     search=object.__new__(offline.OfflineSearch)
     search.plan=plan;search.profile=profile;search.independent=True;search.claim=None
     search._entry=lambda:tmp_path/'entry.py';search._recover_fixed_input_failure=lambda *_:None

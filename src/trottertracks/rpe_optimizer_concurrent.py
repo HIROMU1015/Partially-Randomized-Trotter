@@ -2963,7 +2963,7 @@ class DistributedExecutor(ConcurrentExecutor):
         return self._independent_local_host(host) and getattr(self, 'hchain_preparation_priority', None) is not None
 
     def _upper_grid_backfill(self, host, queue, rows, owned_proposals=()):
-        """Prioritize lower work, then allow the band exactly two grid steps ahead."""
+        """Rank the current front and next stride before other eligible grid work."""
         if not self._independent_local_host(host):
             return set(), set()
         from .rpe_q3_timing import q3_grid_coordinate, q3_grid_coordinates, q3_horizon_lane
@@ -3338,6 +3338,7 @@ class DistributedExecutor(ConcurrentExecutor):
         class_order = []
         pending_class_order = []
         upper_class_order = []
+        surplus_class_order = []
         observed = self.hosts.get(host, {})
         fingerprints = observed.get('host_fingerprints') or {}
         rejected = observed.get('readiness_errors') or {}
@@ -3382,10 +3383,10 @@ class DistributedExecutor(ConcurrentExecutor):
                 running = [task.proposal for task in tasks_with_status(self.state, 'RUNNING')]
             upper, deferred = self._upper_grid_backfill(host, pending, rows, running)
         for task in pending:
-            if task.job.name in deferred:
-                continue
             row = rows.get(task.job.name)
-            if row is not None and task.rule['kind']=='preparation':
+            if row is None or row['state'] != 'QUEUED' or row['method'] in self.pbs_held_methods:
+                continue
+            if task.rule['kind']=='preparation':
                 deps_ready=(ready_preparations.get(task.job.name,False) if ready_preparations is not None
                        else self._task_ready(task,row,verify=False))
                 if not deps_ready:continue
@@ -3413,7 +3414,9 @@ class DistributedExecutor(ConcurrentExecutor):
                     # isolate this worker for a class that cannot currently
                     # start due to RAM or storage. Independent classes remain
                     # eligible for a cold trial or a measured free slot.
-                    if row['job_id'] in upper:
+                    if row['job_id'] in deferred:
+                        surplus_class_order.append(kind)
+                    elif row['job_id'] in upper:
                         upper_class_order.append(kind)
                     else:
                         (class_order if fresh else pending_class_order).append(kind)
@@ -3447,7 +3450,7 @@ class DistributedExecutor(ConcurrentExecutor):
             ready = max(observations, default=0)
         # A successful durable check is supply, even while its latest worker
         # proof is being refreshed. Never confuse it with permission to claim.
-        order = (class_order + pending_class_order + upper_class_order if self._independent_local_host(host)
+        order = (class_order + pending_class_order + upper_class_order + surplus_class_order if self._independent_local_host(host)
                  else class_order or pending_class_order)
         return dict(controller_invocation=self.invocation, measurement_seconds=now-self.state.allocation_start,
             controller_clock_id=stamp()['clock_id'],
@@ -5321,7 +5324,12 @@ class DistributedExecutor(ConcurrentExecutor):
             limits = report.get('limits') or {}
             cpu, ram = limits.get('cpu_slots'), limits.get('memory_slots')
             executing = owned[host]-transfer[host]
-            if transfer[host] and executing < (info.get('capacity') or 0):
+            demand = (report.get('feedback') or {}).get('capacity_ready_jobs')
+            if (demand == 0 and self._independent_local_host(host) and executing >= (info.get('capacity') or 0)
+                    and info.get('accepting_new_jobs', True)
+                    and (report.get('storage') or {}).get('accepting_new_jobs', True)):
+                reason = 'NO_READY_DEMAND'
+            elif transfer[host] and executing < (info.get('capacity') or 0):
                 reason = 'RESULT_TRANSFER_WAIT'
             elif report.get('stage') in ('ISOLATED_RESOURCE_CLASS_TRIAL','COLD_START_UNMEASURED'):
                 reason = 'RESOURCE_TRIAL_WAIT'
@@ -5351,7 +5359,8 @@ class DistributedExecutor(ConcurrentExecutor):
             if not dependencies_ready.get(task.job.name, True):reason='PREPARATION_DEPENDENCY_OR_ARTIFACT_WAIT'
             elif admission_error or(admission is not None and not allowed):reason='HOST_ADMISSION_HOLD'
             elif allowed and all(h in self.hosts and capacity(h) == 0 for h in allowed):
-                reason='ELIGIBLE_HOSTS_REPORT_ZERO_CAPACITY'
+                reason=('NO_READY_DEMAND' if all(capacity_wait[h] == 'NO_READY_DEMAND' for h in allowed)
+                        else 'ELIGIBLE_HOSTS_REPORT_ZERO_CAPACITY')
             elif allowed and all(h in self.hosts and capacity(h) is not None and
                     owned[h]>=capacity(h) for h in allowed):
                 waits = {capacity_wait[h] for h in allowed}
@@ -5672,9 +5681,10 @@ class DistributedExecutor(ConcurrentExecutor):
             pending_challenges = self._pending_preparation_challenges(host, probe_slots, fingerprints=fingerprints)
         else:
             pending_challenges = self._pending_preparation_challenges(host, probe_slots) if may_probe else []
-        if (may_probe and self._independent_hchain_host(host)
+        if (may_probe and self._independent_local_host(host)
                 and not getattr(self, 'hchain_priority_pending', False)
-                and not self._host_has_executing_q3(host, owned)):
+                and (not new_slots or self._independent_hchain_host(host)
+                     and not self._host_has_executing_q3(host, owned))):
             pending_challenges = self._independent_q3_challenge(host, fingerprints) + pending_challenges
         mark("prepare_readiness_challenges")
         observed_only = value.get('observe_only') is True
@@ -5730,13 +5740,37 @@ class DistributedExecutor(ConcurrentExecutor):
             challenges = {item['job_id']:item for item in existing+pending_challenges}
             is_pbs = self.pbs_manager is not None and host in self.pbs_manager.configured
             prioritize_q3 = is_pbs or self._independent_hchain_host(host)
+            independent = self._independent_local_host(host)
+            if independent and probe_rows:
+                # Filter before sizing/advancing the metadata window. A
+                # blocked preparation or a held method cannot use a native
+                # readiness lane that a startable Q3 needs.
+                candidates = []
+                for row in probe_rows:
+                    task = s.tasks.get(self.run_dir/'jobs'/row['method']/row['job_id'])
+                    if (task is None or task.status != 'QUEUED' or row['state'] != 'QUEUED'
+                            or row['method'] in self.pbs_held_methods
+                            or not self._fits_host_preparation_forecast(host, row)
+                            or (task.rule['kind'] == 'preparation' and not self._task_ready(task, row, verify=False))):
+                        continue
+                    candidates.append(row)
+                probe_rows = candidates
             if probe_rows:
                 # Workers verify the exact release during their metadata
                 # check. Keep a slow host from holding the shared lock
                 # while the controller validates every waiting request.
                 start = self.poll_probe_offsets.get(host, 0) % len(probe_rows)
                 limit = min(len(probe_rows), max(new_slots, self._host_readiness_limit(host)))
-                ordered = self._prioritize_probe_classes(host, probe_rows[start:]+probe_rows[:start], len(probe_rows), new_slots)
+                rotated = probe_rows[start:]+probe_rows[:start]
+                if independent:
+                    with s.cv:
+                        running = [task.proposal for task in tasks_with_status(s, 'RUNNING')]
+                    upper, surplus = self._upper_grid_backfill(host, queue, rows, running)
+                    ordered = sorted(rotated, key=lambda row: (
+                        not self._fits_host_task_class(host, row),
+                        row['job_id'] in surplus, row['job_id'] in upper))
+                else:
+                    ordered = self._prioritize_probe_classes(host, rotated, len(probe_rows), new_slots)
                 window = hchain_q3_probe_window(ordered, 0, limit) if prioritize_q3 else ordered[:limit]
                 for row in window:
                     try:
@@ -6039,7 +6073,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 if q3_headroom is not None:
                     eligible.sort(key=lambda task: task is not q3_headroom[0])
             if upper_grid:
-                eligible.sort(key=lambda task: task.job.name in upper_grid)
+                eligible.sort(key=lambda task: (task.job.name in deferred_grid, task.job.name in upper_grid))
             standby_claimed = 0
             planned, details, expected = {}, {}, {}
             class_quotas = (value.get('resource_report') or {}).get('admitted_task_class_slots')
@@ -6048,7 +6082,9 @@ class DistributedExecutor(ConcurrentExecutor):
                 if (remaining <= 0 and (not extra or not spare_delivery)) or self._user_stop_requested(): break
                 if task.status != 'QUEUED': continue
                 upper_probe = task.job.name in upper_grid
-                if task.job.name in deferred_grid or (upper_probe and not remaining):
+                # Beyond the preferred bands, spend only genuinely free slots.
+                # Do not reserve standby work or create extra grid requests.
+                if upper_probe and not remaining:
                     continue
                 row = self.store.row(task.job.name)
                 if row is None or row['state']!='QUEUED':continue

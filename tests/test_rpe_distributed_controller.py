@@ -280,6 +280,7 @@ class ControllerFailures(unittest.TestCase):
         ex.distributed={'local_worker':{'host_id':'local','slot_policy':{'separate_task_resources':True}}}
         ex.local_pbs_horizon={'deadline':1}
         ex.invocation='fixture'
+        ex.pbs_held_methods=set()
         ex.hosts={'local':{'host_fingerprints':{'p':{'fresh':True}},'resource_report':{}}}
         ex.state=SimpleNamespace(allocation_start=0,failure=None,closed=False,cv=threading.Condition(),tasks={})
         ex._user_stop_requested=lambda:False
@@ -293,7 +294,7 @@ class ControllerFailures(unittest.TestCase):
         for job,kind in [('p','preparation'),('q','hchain_scoped_q3'),('r','hchain_scoped_q3')]:
             tasks.append(SimpleNamespace(job=SimpleNamespace(name=job),status='QUEUED',rule={'kind':kind},
                                          proposal={}))
-            rows[job]={'job_id':job,'state':'QUEUED','request':{'route':{'kind':kind}},
+            rows[job]={'job_id':job,'state':'QUEUED','method':'METHOD','request':{'route':{'kind':kind}},
                 'request_sha256':'fixture-'+job,'resource_class':'preparation:p' if job=='p' else 'q3:'+job,
                 'eligibility':{'eligible_host_ids':['local'],'host_fingerprints':{'local':'fixture'}}}
         ex.store=SimpleNamespace(eligible=lambda req,el,host,facts,jid,**kw:jid in facts,
@@ -372,6 +373,19 @@ class ControllerFailures(unittest.TestCase):
             q.assert_called_once_with('local',{})
         self.assertEqual(reply['assignments'],[])
         self.assertEqual(reply['eligibility_challenges'],[q3,prep])
+
+    def test_saturated_independent_q3_refreshes_next_proof_even_with_active_q3(self):
+        ex=self.executor()
+        ex.local_pbs_horizon={'deadline':1}
+        challenge={'job_id':'next','request':{'route':{'kind':'hchain_scoped_q3'}}}
+        with patch.object(ex,'_independent_q3_challenge',return_value=[challenge]) as check, \
+             patch.object(ex,'_host_has_executing_q3',return_value=True), \
+             patch.object(ex,'_pending_preparation_challenges',return_value=[]), \
+             patch.object(ex,'_recover_technical_q3'), patch.object(ex,'_timing_queue'):
+            reply=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=0,capacity=2))
+            check.assert_called_once_with('local',{})
+        self.assertEqual(reply['assignments'],[])
+        self.assertEqual(reply['eligibility_challenges'],[challenge])
 
     def test_independent_q3_proof_is_metadata_only_and_requires_compatible_saved_owner(self):
         ex=object.__new__(DistributedExecutor)
@@ -739,25 +753,19 @@ class ControllerFailures(unittest.TestCase):
             first = executor.rpc('/v1/poll', offer)['assignments']
         ids = [a['job_id'] for a in first]
         self.assertEqual(set(ids[:2]), {light, prepare_id})
-        self.assertEqual(ids[2:], upper)
+        self.assertEqual(ids[2:], [*upper, between, farther])
         self.assertEqual(executor.store.row(blocked)['state'], 'QUEUED')
         receipts = [[a[k] for k in ('job_id', 'attempt_id', 'request_sha256')] for a in first]
         second = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
         self.assertEqual([a['job_id'] for a in second], [blocked])
         receipts += [[a[k] for k in ('job_id', 'attempt_id', 'request_sha256')] for a in second]
         self.assertEqual(executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments'], [])
-        self.assertEqual(executor.store.row(between)['state'], 'QUEUED')
-        self.assertEqual(executor.store.row(farther)['state'], 'QUEUED')
-
-        for assignment in [*first, *second]:
-            if assignment['job_id'] in (light, blocked):
-                executor.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
-        third, = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
-        # An intermediate point may later be the lowest pending work.
-        self.assertEqual(third['job_id'], between)
-        executor.rpc('/v1/complete', dict(self.completion(third), host_id='local'))
-        fourth, = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
-        self.assertEqual(fourth['job_id'], farther)
+        self.assertEqual(executor.store.row(between)['state'], 'ASSIGNED')
+        self.assertEqual(executor.store.row(farther)['state'], 'ASSIGNED')
+        # The low, next-stride and surplus bands used only eight actual
+        # slots. No additional candidate, attempt or standby was created.
+        self.assertEqual(len(receipts), 8)
+        self.assertEqual(sum(e['event']=='ASSIGN' for e in executor.store.events()), 8)
 
     def test_independent_grid_stride_uses_the_divisor_of_pending_lower_check(self):
         executor = self.executor(capacity=5, controller_queue_first=True)
@@ -776,13 +784,27 @@ class ControllerFailures(unittest.TestCase):
         executor.live_readiness_grid_coordinates[('checking', 'fixture')] = (Fraction(-2, 8), 8)
         offer = dict(host_id='local', slots=5, source_sha=self.source)
         first = executor.rpc('/v1/poll', offer)['assignments']
-        self.assertEqual({a['job_id'] for a in first}, set(near))
-        self.assertEqual(executor.store.row(between)['state'], 'QUEUED')
-        self.assertEqual(executor.store.row(farther)['state'], 'QUEUED')
-        executor.live_readiness_grid_coordinates.clear()
-        receipts = [[a[k] for k in ('job_id', 'attempt_id', 'request_sha256')] for a in first]
-        second = executor.rpc('/v1/poll', dict(offer, durable_assignments=receipts))['assignments']
-        self.assertEqual([a['job_id'] for a in second], [between, farther])
+        self.assertEqual({a['job_id'] for a in first[:2]}, set(near))
+        self.assertEqual([a['job_id'] for a in first[2:]], [between, farther])
+        self.assertEqual(executor.store.row(between)['state'], 'ASSIGNED')
+        self.assertEqual(executor.store.row(farther)['state'], 'ASSIGNED')
+
+    def test_independent_grid_surplus_remains_resource_demand(self):
+        executor = self.executor(capacity=8, controller_queue_first=True)
+        executor.local_pbs_horizon = dict(deadline=time.monotonic() + 2400, host='pbs-0',
+                                          rules=dict(task_seconds=dict(q3=1200)), minimum_task_seconds=1)
+        executor.distributed['local_worker'] = dict(host_id='local', slot_policy={'separate_task_resources': True})
+        view = executor.for_method('PR_PAULI')
+        for i in range(6):
+            view._enqueue(dict(self.proposal('upper-' + str(i)),
+                origin=dict(kind=S.RULE, aliases=[dict(kind='GRID', k=i+4, divisor=8)])), demand=True)
+        # A lower, still-checking candidate used to suppress every one of
+        # these independently executable jobs from the worker's demand.
+        executor.live_readiness_grid_coordinates[('checking', 'fixture')] = (Fraction(-12, 8), 8)
+        with patch.object(executor, '_task_resource_class', return_value='synthetic-q3'):
+            feedback = executor._capacity_feedback('local')
+        self.assertEqual(feedback['capacity_ready_jobs'], 6)
+        self.assertEqual(feedback['ready_task_class_order'], ['synthetic-q3']*6)
 
     def test_preparation_binding_mismatch_does_not_block_reconciliation_or_q3(self):
         executor = self.executor()
