@@ -781,6 +781,7 @@ def test_resume_and_restore_storage_limit_with_explicit_cleanup_thresholds(tmp_p
 
     profile['storage_limit'].update(reclaim_start_bytes=40*rpe_pbs.GIB, reclaim_target_bytes=35*rpe_pbs.GIB,
                                     reclaim_ended_provider_sources=True)
+    profile['slot_policy']['mixed_hchain_compile_shape_trials'] = True
     _, expected = offline.part_documents(plan, unit, profile, part)
     assert search._start_part(part, unit, 1)
     assert read(part/'ROUND.json') == expected
@@ -1845,7 +1846,8 @@ def test_explicit_drain_stops_maintenance_before_scientific_worker_exits(monkeyp
     assert waits and stop.is_set() and maintenance.is_set()
 
 
-def test_release_drain_interrupts_only_owned_quiescent_controller(tmp_path):
+@pytest.mark.parametrize('shell_status', [False,True])
+def test_release_drain_interrupts_only_owned_quiescent_controller(tmp_path,shell_status):
     import signal
     from trottertracks.rpe_q3_store import JobStore
     from trottertracks.rpe_pbs_offline import OfflineSearch, atomic
@@ -1888,7 +1890,8 @@ def test_release_drain_interrupts_only_owned_quiescent_controller(tmp_path):
     assert not values  # Permanent operator STOP has no release marker.
     atomic(worker/'PBS_RELEASE_HANDOFF_RETRY.json',dict(owner=owner,release_update=update))
     atomic(worker/'PBS_ATTEMPT_INTERRUPTED.json',dict(owner,action='SIGNAL_ADAPTER_GROUP'))
-    atomic(worker/'PROCESS_RETURN.json',dict(returncode=None,signal=15,automatic_retry=False))
+    atomic(worker/'PROCESS_RETURN.json',dict(returncode=143 if shell_status else None,
+                                            signal=None if shell_status else 15,automatic_retry=False))
     search._interrupt_idle_release_child(145)
     search._interrupt_idle_release_child(175)
     assert not values

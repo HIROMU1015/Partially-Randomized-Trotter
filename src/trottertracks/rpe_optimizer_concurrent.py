@@ -3382,6 +3382,15 @@ class DistributedExecutor(ConcurrentExecutor):
         return cached[1].forecast(row['request'], cpu_count=runtime.get('task_cpu_count'), host=host)
 
     @staticmethod
+    def _preparation_storage_reservation(owned, old, forecast, excluded):
+        # Only paths explicitly excluded from this physical storage report
+        # have released their forecast reservation.
+        if (owned['job_id'], owned['attempt_id']) in excluded:
+            return 0
+        return max(old['detail'].get('storage_reservation_bytes', 0),
+                   forecast.get('storage_bytes', 0))
+
+    @staticmethod
     def _fits_preparation_storage(report, forecast, reserved=0):
         storage = report.get('storage') or {}
         needed = forecast.get('storage_bytes', 0)
@@ -3505,6 +3514,16 @@ class DistributedExecutor(ConcurrentExecutor):
                 running = [dict(task.proposal, method=task.view.method)
                            for task in tasks_with_status(self.state, 'RUNNING')]
             upper, deferred = self._upper_grid_backfill(host, pending, rows, running)
+        reserved_storage = storage_wait = 0
+        owned = None
+        if storage and pending:
+            owned = self._owned_attempts()
+            host_owners = [row for row in owned if row['host_id'] == host]
+            owner_rows = self.store.rows_for(row['job_id'] for row in host_owners)
+            excluded = {tuple(Path(path).parts[-2:]) for path in storage.get('excluded_paths', ())}
+            reserved_storage = sum(self._preparation_storage_reservation(
+                row, owner_rows[row['job_id']], self._preparation_forecast(host, owner_rows[row['job_id']]), excluded)
+                for row in host_owners if row['job_id'] in owner_rows)
         for task in pending:
             row = rows.get(task.job.name)
             if row is None or row['state'] != 'QUEUED' or row['method'] in self.pbs_held_methods:
@@ -3521,12 +3540,17 @@ class DistributedExecutor(ConcurrentExecutor):
             fresh = self.store.eligible(row['request'], row['eligibility'], host, fingerprints, row['job_id'],
                                         request_sha256=row['request_sha256'])
             live_fit = self._fits_host_preparation_forecast(host, row, live=True)
-            ready += int(fresh and live_fit)
+            storage_fit = not storage or self._fits_preparation_storage(
+                report, self._preparation_forecast(host, row), reserved_storage)
+            ready += int(fresh and live_fit and storage_fit)
             # A request-specific dry-check establishes demand even while the
             # busy worker has no claim-time fingerprint in its current poll.
             if not fresh and (row['job_id'] in fingerprints or row['job_id'] in rejected
                               or host not in eligibility.get('eligible_host_ids', ())
                               or not eligibility.get('host_fingerprints', {}).get(host)):
+                continue
+            if not storage_fit:
+                storage_wait += 1
                 continue
             capacity_ready += 1
             if classify:
@@ -3554,7 +3578,8 @@ class DistributedExecutor(ConcurrentExecutor):
         if class_admission:
             # Keep estimates for currently owned work even after it is no
             # longer in the ready queue. Ownership and worker RAM checks remain.
-            owned = self._owned_attempts()
+            if owned is None:
+                owned = self._owned_attempts()
             active = [row['job_id'] for row in owned
                       if row['host_id'] == host and row['method'].startswith('PREPARATION:')]
             if self._independent_hchain_host(host) and not self._host_has_executing_q3(host, owned):
@@ -3587,6 +3612,7 @@ class DistributedExecutor(ConcurrentExecutor):
             decision_wait_seconds=selected,
             decision_wait_scope='SUM_SELECTED_JOB_DEPENDENCY_WAIT_SPANS_SAME_CONTROLLER_CLOCK',
             ready_jobs=ready, ready_jobs_now=ready_now, capacity_ready_jobs=capacity_ready,
+            storage_reservation_wait_jobs=storage_wait,
             ready_task_classes=sorted(ready_classes), capacity=self.capacity,
             **({'ready_task_class_order': order, 'mixed_task_class_quotas': True,
                 **({'q3_headroom_class': headroom_class} if headroom_class else {}),
@@ -4404,7 +4430,8 @@ class DistributedExecutor(ConcurrentExecutor):
             if changed:
                 modified.add(job_id)
                 self.log(event='PREPARATION_HOST_READINESS',job=job_id,host_id=host,status='UNCHECKED',stage=record['request']['preparation']['stage'],reason=failure)
-            if old is not None and old['state']=='QUEUED' and (changed or old['eligibility']!=decision):self.store.set_eligibility(job_id,decision)
+            if old is not None and old['state']=='QUEUED' and old['eligibility']!=decision:
+                updates[job_id] = decision
             hold=self._preparation_probe_hold(record)
             if hold is not None:self.preparation_holds[job_id]=hold
 
@@ -4417,6 +4444,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     break
                 current_rows = readiness_rows(group)
                 reservations = []
+                updates = {}
                 deferred = {}
                 for job_id in group:
                     record, checked, error = reports[job_id]
@@ -4449,7 +4477,8 @@ class DistributedExecutor(ConcurrentExecutor):
                             if len(reservations) != count:
                                 deferred[job_id] = (record, old, decision, changed)
                                 continue
-                        elif old['state']=='QUEUED' and (changed or old['eligibility']!=decision):self.store.set_eligibility(job_id,decision)
+                        elif old['state']=='QUEUED' and old['eligibility']!=decision:
+                            updates[job_id] = decision
                         report_pass(job_id, record, changed)
                     except (OSError,KeyError,ValueError,TypeError) as exc:
                         report_failure(job_id, record, old, decision, exc)
@@ -4469,6 +4498,8 @@ class DistributedExecutor(ConcurrentExecutor):
                         except (OSError, KeyError, ValueError, TypeError) as exc:
                             report_failure(job_id, record, old, decision, exc)
                     self.state.cv.notify_all()
+                if updates:
+                    self.store.set_eligibility_many(updates)
         if modified:
             with self.state.cv:
                 self._save_preparation_pending(modified)
@@ -5578,7 +5609,9 @@ class DistributedExecutor(ConcurrentExecutor):
             cpu, ram = limits.get('cpu_slots'), limits.get('memory_slots')
             executing = owned[host]-transfer[host]
             demand = (report.get('feedback') or {}).get('capacity_ready_jobs')
-            if (demand == 0 and self._independent_local_host(host) and executing >= (info.get('capacity') or 0)
+            if demand == 0 and (report.get('feedback') or {}).get('storage_reservation_wait_jobs', 0):
+                reason = 'STORAGE_RESERVATION_WAIT'
+            elif (demand == 0 and self._independent_local_host(host) and executing >= (info.get('capacity') or 0)
                     and info.get('accepting_new_jobs', True)
                     and (report.get('storage') or {}).get('accepting_new_jobs', True)):
                 reason = 'NO_READY_DEMAND'
@@ -5611,6 +5644,9 @@ class DistributedExecutor(ConcurrentExecutor):
                 return min(value,maximum)if value is not None and maximum is not None else value
             if not dependencies_ready.get(task.job.name, True):reason='PREPARATION_DEPENDENCY_OR_ARTIFACT_WAIT'
             elif admission_error or(admission is not None and not allowed):reason='HOST_ADMISSION_HOLD'
+            elif (task.rule['kind'] == 'preparation' and allowed
+                    and all(capacity_wait.get(h) == 'STORAGE_RESERVATION_WAIT' for h in allowed)):
+                reason = 'STORAGE_RESERVATION_WAIT'
             elif allowed and all(h in self.hosts and capacity(h) == 0 for h in allowed):
                 reason=('NO_READY_DEMAND' if all(capacity_wait[h] == 'NO_READY_DEMAND' for h in allowed)
                         else 'ELIGIBLE_HOSTS_REPORT_ZERO_CAPACITY')
@@ -6218,7 +6254,8 @@ class DistributedExecutor(ConcurrentExecutor):
             if (unknown and not any(h in self.hosts for h in higher) and
                     now-since < self.allocation_config['discovery_grace_seconds']):
                 def needs_discovery(task):
-                    decision = self.store.row(task.job.name)['eligibility']
+                    row = rows.get(task.job.name)
+                    decision = row['eligibility'] if row else None
                     return decision is None or bool(set(unknown).intersection(decision['eligible_host_ids']))
 
                 eligible = [task for task in eligible if not needs_discovery(task)]
@@ -6228,7 +6265,7 @@ class DistributedExecutor(ConcurrentExecutor):
         # Prefix locality is considered only among eligible hosts for
         # the same first dispatchable task, never an unsupported host.
         if eligible and time.monotonic()-eligible[0].enqueue < self.distributed.get('affinity_wait_seconds', .2):
-            first = self.store.row(eligible[0].job.name)
+            first = rows.get(eligible[0].job.name)
             if first and not self._preparation_request(first['request']) and (key := Q.prefix_key(first['request'])) not in value.get('cached_prefixes', []):
                 preferred = [h for h, info in self.hosts.copy().items() if h != host and info['slots'] > 0
                     and self._host_rank(h) <= self._host_rank(host)
@@ -6304,9 +6341,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 existing_forecast = self._preparation_forecast(host, old)
                 # PBS storage is shared between physical allocations. Release
                 # forecast bytes only for an explicitly excluded attempt path.
-                if (owned['job_id'], owned['attempt_id']) not in excluded:
-                    saved_reservation = old['detail'].get('storage_reservation_bytes', 0)
-                    reserved_storage += max(saved_reservation, existing_forecast.get('storage_bytes', 0))
+                reserved_storage += self._preparation_storage_reservation(
+                    owned, old, existing_forecast, excluded)
                 if owned['attempt_id'] in current_owners:
                     reserved_memory += existing_forecast.get('memory_bytes', 0)
             host_busy = False
@@ -6337,6 +6373,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 eligible.sort(key=lambda task: (task.job.name in deferred_grid, task.job.name in upper_grid))
             standby_claimed = 0
             planned, details, expected = {}, {}, {}
+            # Reuse the fetched ready-queue snapshot, not another NFS
+            # read transaction for every candidate under the lock. The
+            # atomic claim compares request, eligibility and detail before
+            # creating an owner; a stale proposal can only leave a slot idle.
+            claim_rows = rows
             class_quotas = (value.get('resource_report') or {}).get('admitted_task_class_slots')
             class_claimed = Counter()
             cold_predecessors = self._cold_q3_predecessors(host, queue, rows, upper_grid, deferred_grid, value)
@@ -6350,8 +6391,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 if ((upper_probe and not remaining)
                         or (predecessors and not predecessors <= planned.keys())):
                     continue
-                row = self.store.row(task.job.name)
-                if row is None or row['state']!='QUEUED':continue
+                row = claim_rows.get(task.job.name)
+                if task.status != 'QUEUED' or row is None or row['state']!='QUEUED':continue
                 if task.rule['kind']=='preparation' and not self._task_ready(task,row,verify=False):continue
                 if not self._fits_host_walltime(host, row['request']) or not self._fits_host_task_class(host, row):
                     continue

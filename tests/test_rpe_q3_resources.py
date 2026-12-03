@@ -1136,3 +1136,102 @@ def test_empirical_q3_trial_without_fixed_memory_reservation():
     _,limited=R.decide_slots(p,dict(task_resource_peaks=peaks),
         resources(cpu=32,memory=5_000_000,free=5_000_000),[],f,now=1)
     assert target not in limited.get('cold_q3_trial_classes', ())
+
+
+def test_parallel_empirical_q3_trials_are_accounted_per_class_and_per_attempt():
+    a='q3:count_dp:FULL_PF:view:adapter:2:20:6'
+    b=a.replace('FULL_PF','TRUNCATED_PF')
+    aa=a[:-1]+'7'
+    bb=b[:-1]+'7'
+    unknown=aa.replace(':view:', ':other:')
+    measured={a:dict(peak_rss_bytes=1_000_000,dp_workers=3),
+              b:dict(peak_rss_bytes=1_000_000,dp_workers=3)}
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,adjacent_q3_trial_memory=True)
+    f=feedback(0,1,ready_task_class_order=[aa,aa,bb,bb,a,b,unknown],
+               q3_trial_runtime_cpus={aa:3,bb:3,unknown:3},mixed_task_class_quotas=True)
+    r=resources(cpu=24,memory=60_000_000,free=60_000_000)
+    state,offer=R.decide_slots(p,dict(task_resource_peaks=measured),r,[],f,now=1)
+    assert offer['admitted_task_class_slots']=={aa:1,bb:1,a:1,b:1}
+    assert set(state['cold_q3_trial_offers'])=={aa,bb}
+    # At a frontier all lower-bin work may already be complete. Prior
+    # compatible samples still suffice to pack two distinct bounded trials.
+    frontier=dict(f,ready_task_class_order=[unknown,aa,bb])
+    _,offer=R.decide_slots(p,dict(task_resource_peaks=measured),r,[],frontier,now=1)
+    assert offer['admitted_task_class_slots']=={aa:1,bb:1}
+    jobs=[dict(state='RUNNING',attempt_id='A',resource_class=aa,dp_workers=3,peak_rss_bytes=1_000_000),
+          dict(state='RUNNING',attempt_id='B',resource_class=bb,dp_workers=3,peak_rss_bytes=1_000_000)]
+    f['q3_trial_runtime_cpus']={}
+    f['ready_task_class_order']=[a,b]
+    state,offer=R.decide_slots(p,state,r,jobs,f,now=2)
+    assert set(state['cold_q3_trials'])=={aa,bb}
+    assert offer['admitted_task_class_slots']=={a:1,b:1}
+    jobs[0]['state']='EXITED'
+    f['ready_task_class_order']=[bb,a,b]
+    state,offer=R.decide_slots(p,state,r,jobs,f,now=3)
+    assert state['cold_q3_trial_fallback']==[aa]
+    assert set(state['cold_q3_trials'])=={bb}
+    assert offer['admitted_task_class_slots']=={a:1,b:1}
+
+
+def test_pbs_compile_shape_trial_keeps_bounded_q3_and_other_work_running():
+    gib=2**30
+    old='preparation:compile:HCHAIN_SCOPED:fixed:1:::HCHAIN_PRICE_LOAD_V1:old:False:10:11:2:10'
+    new=old.replace(':old:',':new:')
+    known='q3:count_dp:TRUNCATED_PF:view:adapter:7:22:6'
+    q3=known[:-1]+'7'
+    measured={old:dict(peak_rss_bytes=2*gib,dp_workers=1),
+              known:dict(peak_rss_bytes=gib,dp_workers=8,observed_cpu_cores=2.,average_cpu_cores=1.)}
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,
+              mixed_cold_preparation_trials=True,mixed_hchain_compile_shape_trials=True,
+              adjacent_q3_trial_memory=True,measured_q3_cpu=True)
+    f=feedback(0,1,ready_task_class_order=[new,q3]+[known]*80,
+               q3_trial_runtime_cpus={q3:8},mixed_task_class_quotas=True)
+    jobs=[dict(state='RUNNING',resource_class=known,dp_workers=8,
+               peak_rss_bytes=gib,current_rss_bytes=gib) for _ in range(57)]
+    actual=resources(cpu=96,memory=350*gib,free=293*gib)
+    state,offer=R.decide_slots(p,dict(task_resource_peaks=measured),actual,jobs,f,now=1)
+    assert offer['admitted_task_class_slots'][new]==1
+    assert offer['admitted_task_class_slots'][q3]==1
+    assert offer['capacity']>57
+    assert new not in state['task_resource_peaks']
+    assert q3 not in state['task_resource_peaks']
+    # No extrapolation to an unrelated SOURCE, an audit, or a distant bin.
+    for target in (new.replace(':fixed:',':different:'),new.replace(':compile:',':audit:'),
+                   new.replace(':10:11:2:10',':20:21:2:20')):
+        assert R._nearby_compile_shape_peak(measured,R._detailed_hchain_price_class(target)) is None
+    _,limited=R.decide_slots(p,dict(task_resource_peaks=measured),
+        resources(cpu=96,memory=88*gib,free=31*gib),jobs,f,now=1)
+    assert new not in limited.get('admitted_task_class_slots',{})
+
+
+def test_preparation_cpu_charge_uses_complete_adapter_cpu_time_not_short_peak():
+    kind='preparation:compile:HCHAIN_SCOPED:fixed:1:::HCHAIN_PRICE_LOAD_V1:shape:False:10:11:2:10'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True)
+    f=feedback(0,1,ready_task_class_order=[kind]*100,mixed_task_class_quotas=True)
+    sample=dict(state='TRANSFERRED',terminal_success=True,resource_class=kind,dp_workers=1,
+                peak_rss_bytes=100_000,observed_cpu_cores=9.2,
+                average_cpu_cores=R.preparation_average_cpu(dict(returncode=0,signal=None,cpu_seconds=10,wall_seconds=10)))
+    r=resources(cpu=96,memory=100_000_000,free=100_000_000)
+    state,offer=R.decide_slots(p,{},r,[sample],f,now=1)
+    assert offer['capacity']==76
+    assert state['task_resource_peaks'][kind]['observed_cpu_cores']==9.2
+    assert offer['measured_preparation_cpu_classes']==[kind]
+    f['declared_task_class_resources']={kind:dict(cpu=4,memory_bytes=100_000)}
+    _,offer=R.decide_slots(p,state,r,[],f,now=2)
+    assert offer['capacity']==24
+    assert R.preparation_average_cpu(dict(returncode=1,signal=None,cpu_seconds=1,wall_seconds=1)) is None
+    assert R.preparation_average_cpu(dict(returncode=0,signal=None,wall_seconds=1)) is None
+
+
+def test_q3_measured_average_cpu_replaces_high_water_for_same_class_only():
+    kind='q3:count_dp:TRUNCATED_PF:view:adapter:7:22:6'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,measured_q3_cpu=True)
+    f=feedback(0,1,ready_task_class_order=[kind]*100,mixed_task_class_quotas=True)
+    sample=dict(state='TRANSFERRED',terminal_success=True,resource_class=kind,dp_workers=8,
+                peak_rss_bytes=100_000,observed_cpu_cores=7.9,average_cpu_cores=2.)
+    r=resources(cpu=96,memory=100_000_000,free=100_000_000)
+    _,offer=R.decide_slots(p,{},r,[sample],f,now=1)
+    assert offer['capacity']==38
+    sample.pop('average_cpu_cores')
+    _,legacy=R.decide_slots(p,{},r,[sample],f,now=1)
+    assert legacy['capacity']==9

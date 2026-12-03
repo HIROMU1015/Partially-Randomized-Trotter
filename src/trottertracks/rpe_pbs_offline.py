@@ -1163,6 +1163,7 @@ class OfflineSearch:
                 self.profile['slot_policy']['q3_trial_memory_bytes'] = q3_memory
             if plan['round'].get('hchain'):
                 self.profile['slot_policy'].update(mixed_cold_preparation_trials=True,
+                    mixed_hchain_compile_shape_trials=True,
                     preparation_trial_memory_bytes=plan['settings'].get('memory_bytes_per_task') or 0)
         self.directory = Path(directory)/'offline-search'
         if self.independent:
@@ -1320,6 +1321,7 @@ class OfflineSearch:
                 worker_state=read(worker/'WORKER_STATE.json')
                 interruption=read(worker/'PBS_ATTEMPT_INTERRUPTED.json')
                 receipt=read(worker/'PROCESS_RETURN.json')
+                from .rpe_q3_recovery import interrupted_signal
                 if (marker.get('release_update')!=update or detail.get('resource_released') is not True
                         or detail.get('collection_retry_pending')
                         or proof.get('session_ended') is not True or proof.get('operator_stop') is not True
@@ -1331,7 +1333,7 @@ class OfflineSearch:
                         or worker_state.get('detail',{}).get('pbs_attempt_exit')!=proof
                         or interruption.get('action')!='SIGNAL_ADAPTER_GROUP'
                         or any(interruption.get(k)!=v for k,v in owner.items())
-                        or receipt.get('returncode') is not None or receipt.get('signal') not in (2,9,15)
+                        or not interrupted_signal(receipt, confirmed_operator_stop=True)
                         or receipt.get('automatic_retry') is not False):
                     return False
                 with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
@@ -1839,9 +1841,12 @@ class OfflineSearch:
                         if self.plan['settings'].get('file_assignment_shared_stop') is True:
                             old_profile['slot_policy'] = deepcopy(new_profile['slot_policy'])
                         else:
-                            for key in ('initial_slots','max_slots','resource_limits','measured_q3_cpu','adjacent_q3_trial_memory'):
+                            for key in ('initial_slots','max_slots','resource_limits','measured_q3_cpu',
+                                        'adjacent_q3_trial_memory','mixed_hchain_compile_shape_trials'):
                                 if key in new_profile['slot_policy']:
                                     old_profile.setdefault('slot_policy', {})[key] = new_profile['slot_policy'][key]
+                                elif key == 'mixed_hchain_compile_shape_trials':
+                                    old_profile.get('slot_policy', {}).pop(key, None)
                         old_quota = old_profile.get('storage_limit') or {}
                         new_quota = new_profile.get('storage_limit') or {}
                         old_limit, new_limit = old_quota.get('limit_bytes'), new_quota.get('limit_bytes')

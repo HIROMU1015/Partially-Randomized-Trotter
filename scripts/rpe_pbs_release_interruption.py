@@ -90,7 +90,7 @@ def release_retry_plan(store, part, row, root, sessions, update):
             or proof.get('session_ended') is not True or proof.get('operator_stop') is not True
             or any(proof.get(k)!=v or interrupt.get(k)!=v for k,v in owner.items())
             or interrupt.get('action')!='SIGNAL_ADAPTER_GROUP'
-            or not interrupted_signal(receipt) or receipt.get('automatic_retry') is not False
+            or not interrupted_signal(receipt, confirmed_operator_stop=True) or receipt.get('automatic_retry') is not False
             or optional(worker/RELEASE_RETRY)!=dict(owner=owner,release_update=update)
             or optional(worker/attempt_control.REQUEST)!=owner
             or retry_blocked_by_detail(detail,historical=True)):
