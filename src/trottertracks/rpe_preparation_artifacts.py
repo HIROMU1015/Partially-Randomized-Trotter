@@ -82,6 +82,7 @@ class ArtifactCache:
         self._inventory_lock = threading.Lock()
         self._inventory = {}
         self._archive_directories = None
+        self._known_archive_directories = set()
         # Cold storage may replace distributed/artifacts with a symlink.
         # Preserve the original RUN-relative path for reclamation receipts,
         # while ordinary CAS access continues to use the physical location.
@@ -101,7 +102,7 @@ class ArtifactCache:
         sha = artifact_hash(sha)
         return self.root / sha[:2] / sha
 
-    def _archived(self, sha):
+    def _archived(self, sha, *, catalogs=None):
         # The allocation launcher overlays this CAS class on older fixed
         # workers; those workers have no central archive catalog.
         if __name__.endswith('._pipeline_preparation_artifacts'):
@@ -114,10 +115,11 @@ class ArtifactCache:
             self._archive_directories = {
                 root: archive_directories(root) for root in roots
             }
-        return archived_bundle(self._archive_directories, sha)
+        return archived_bundle(self._archive_directories, sha, catalogs=catalogs,
+                               known=self._known_archive_directories)
 
-    def _restore_archived(self, sha):
-        archived = self._archived(sha)
+    def _restore_archived(self, sha, *, catalogs=None):
+        archived = self._archived(sha, catalogs=catalogs)
         if archived is None:
             return False
         from .rpe_preparation_retention import restore_archived_bundle
@@ -131,6 +133,7 @@ class ArtifactCache:
         The dispatch/transfer/materialization paths still hash exact bytes.
         A scheduler predicate must not read a multi-GiB bundle under its lock.
         """
+        catalogs = {}
         for sha in dict.fromkeys(hashes):
             path = self.path(sha)
             candidates = (path, *(root/sha[:2]/sha for root in self.prior_roots))
@@ -141,12 +144,13 @@ class ArtifactCache:
                     continue
                 break
             else:
-                if self._archived(sha) is None:
+                if self._archived(sha, catalogs=catalogs) is None:
                     return False
         return True
 
     def missing(self, hashes):
         result = []
+        catalogs = {}
         for sha in dict.fromkeys(hashes):
             path = self.path(sha)
             # Immutable CAS files may be shared by dozens of queued requests.
@@ -159,7 +163,7 @@ class ArtifactCache:
                     identity=self._identity(path)
                 except FileNotFoundError:
                     self._verified.pop(sha,None)
-                    if not self._link_prior(sha, path) and not self._restore_archived(sha):
+                    if not self._link_prior(sha, path) and not self._restore_archived(sha, catalogs=catalogs):
                         result.append(sha);continue
                     identity=self._identity(path)
                 # Another consumer may materialize a hard link while we read

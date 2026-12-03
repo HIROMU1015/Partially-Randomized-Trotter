@@ -456,7 +456,8 @@ def test_queue_common_reason_rebase_preserves_exact_old_and_new_rows(tmp_path):
 
 
 @pytest.mark.parametrize('cold_cache', [False, True])
-def test_archived_predecessor_bundle_restores_on_demand(tmp_path, cold_cache):
+@pytest.mark.parametrize('configured', [False, True])
+def test_archived_predecessor_bundle_restores_on_demand(tmp_path, cold_cache, configured):
     import gzip
     from pytest import raises
     from trottertracks.rpe_preparation_retention import file_sha256
@@ -466,7 +467,8 @@ def test_archived_predecessor_bundle_restores_on_demand(tmp_path, cold_cache):
     successor = tmp_path/'new-release/search-new'
     for run in (predecessor, successor):
         run.mkdir(parents=True)
-        (run/'CONTROLLER_CONFIG.json').write_text(json.dumps({'state_directory':str(state)}))
+        if configured:
+            (run/'CONTROLLER_CONFIG.json').write_text(json.dumps({'state_directory':str(state)}))
     original = predecessor/'distributed/artifacts'
     if cold_cache:
         cold = tmp_path/'coldstore/artifacts'
@@ -479,7 +481,7 @@ def test_archived_predecessor_bundle_restores_on_demand(tmp_path, cold_cache):
     sha = hashlib.sha256(raw).hexdigest()
     # The catalog can be published after the cache is constructed.
     assert not current.available([sha])
-    archive = state.parent/'archives/preparation-inputs/retained'
+    archive = (state.parent if configured else predecessor.parent)/'archives/preparation-inputs/retained'
     archive.mkdir(parents=True)
     request = predecessor/'jobs/PREPARATION:signal/job/REQUEST.json'
     request.parent.mkdir(parents=True)
@@ -849,3 +851,74 @@ def test_ended_pbs_orphan_delivery_compaction(tmp_path,cold):
         assert fresh.path(sha).read_bytes() == (tmp_path/f'{i}.bundle').read_bytes()
         restore_cache_bundle(Path(result['archive']),sha,cache.root)
         assert cache.path(sha).read_bytes() == (tmp_path/f'{i}.bundle').read_bytes()
+
+
+@pytest.mark.parametrize('parent_exists', [False, True])
+def test_running_cache_discovers_new_delivery_catalog_without_rescan_per_hash(tmp_path, monkeypatch, parent_exists):
+    import gzip
+    from trottertracks import rpe_preparation_retention as R
+
+    molecule = tmp_path/'H4'
+    prior = [molecule/f'old-{i}/independent-search/parts/package/distributed/artifacts' for i in range(2)]
+    cache = ArtifactCache(molecule/'new/independent-search/parts/package/distributed/artifacts',
+                          prior_roots=prior)
+    direct = ArtifactCache(molecule/'direct/independent-search/parts/package/distributed/artifacts',
+                           prior_roots=prior)
+    catalog = molecule/'archives/delivery-cache'
+    if parent_exists:
+        (catalog.parent/'preparation-inputs').mkdir(parents=True)
+    payloads = [b'original delivery one', b'original delivery two', b'original delivery three']
+    hashes = [hashlib.sha256(raw).hexdigest() for raw in payloads]
+    # Force directory discovery and a negative catalog lookup before publication.
+    assert not cache.available(hashes)
+    assert cache.missing(hashes) == hashes
+    assert direct.missing(hashes) == hashes
+    assert not catalog.exists()
+
+    directory = catalog/'committed'
+    directory.mkdir(parents=True)
+    bundles, offset = {}, 0
+    with (directory/'pack-entries.bin').open('wb') as out:
+        for sha,raw in zip(hashes,payloads):
+            bundles[sha] = {'bytes':len(raw)}
+            with gzip.open(directory/(sha+'.recipe.json.gz'),'wt') as stream:
+                json.dump({'sha256':sha,'header':'','trailer':'','entries':[[offset,len(raw)]]},stream)
+            out.write(raw)
+            offset += len(raw)
+    (directory/'ARCHIVE.json').write_text(json.dumps(
+        {'schema':'RPE_PREPARATION_CACHE_PACK_ARCHIVE_V1','cache_directory':str(prior[1]),'bundles':bundles}))
+
+    # Restoration can be the very first lookup after publishing.
+    assert not direct.missing(hashes)
+    assert [direct.path(sha).read_bytes() for sha in hashes] == payloads
+
+    # Count only catalog metadata operations, not actual blob verification.
+    original_stat = Path.stat
+    stats = Counter()
+    def counted(path, *args, **kwargs):
+        if path.name in ('archives','delivery-cache','preparation-inputs'):
+            stats[path] += 1
+        return original_stat(path,*args,**kwargs)
+    monkeypatch.setattr(Path,'stat',counted)
+    R._archive_catalog.cache_clear()
+    assert cache.available(hashes)
+    # The initial pathlib.glob may itself stat the directory once while
+    # building the new catalog. It must not do so for every hash.
+    assert stats[catalog] <= 2 and stats[catalog.parent] == 1 and max(stats.values()) <= 2
+    before = R._archive_catalog.cache_info()
+    stats.clear()
+    # The next call notices any directory revision change, but identical
+    # catalogs do not reread manifest files or scan per hash/prior run.
+    assert cache.available(hashes)
+    after = R._archive_catalog.cache_info()
+    assert stats[catalog] == 1 and max(stats.values()) == 1
+    assert not any(p.name == 'archives' for p in stats)
+    assert set(stats) <= {catalog,catalog.parent/'preparation-inputs'}
+    assert after.misses == before.misses and after.hits > before.hits
+    assert not cache.missing(hashes)
+    assert [cache.path(sha).read_bytes() for sha in hashes] == payloads
+    assert not any((root/sha[:2]/sha).exists() for root in prior for sha in hashes)
+    # Ordinary hits do not revisit the archive hierarchy.
+    stats.clear()
+    assert cache.available(hashes) and not cache.missing(hashes)
+    assert not stats
