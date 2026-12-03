@@ -1843,3 +1843,56 @@ def test_explicit_drain_stops_maintenance_before_scientific_worker_exits(monkeyp
     assert launcher.run_sampled_worker(Path('worker.pyz'),Path('run_rpe_pbs_worker.py'),[],stop,
         maintenance_stop=maintenance,draining=lambda:True)==0
     assert waits and stop.is_set() and maintenance.is_set()
+
+
+def test_release_drain_interrupts_only_owned_quiescent_controller(tmp_path):
+    import signal
+    from trottertracks.rpe_q3_store import JobStore
+    from trottertracks.rpe_pbs_offline import OfflineSearch, atomic
+    search=object.__new__(OfflineSearch)
+    search.independent=True
+    search.directory=tmp_path/'independent-search'
+    part=search.directory/'parts'/('1'*20)
+    allocation=tmp_path/'allocations'/('a'*32)
+    search.part=part
+    search.profile={'pbs':{'allocation_dir':str(allocation)}}
+    allocation.mkdir(parents=True)
+    part.mkdir(parents=True)
+    update=dict(worker_source='b'*40,worker_root='/fixed/new')
+    atomic(allocation/'CONTROL.json',dict(stop=True,transport_release_update=update))
+    atomic(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF'))
+    store=JobStore(part/'distributed/QUEUE.sqlite3')
+    request=dict(request_id='q3',method='PR_DF',route={'kind':'artificial'})
+    assert store.reserve('PR_DF','q3',request,'UNLIMITED',True)
+    row,=store.claim('local',1)
+    values=[]
+    class Child:
+        def poll(self):return None
+        def send_signal(self,number):values.append(number)
+    search.process=Child()
+    search._interrupt_idle_release_child(0)
+    search._interrupt_idle_release_child(70)
+    assert not values  # Still owned by a real assignment.
+    proof=dict(job_id='q3',attempt_id=row['attempt_id'],request_sha256=row['request_sha256'],
+               allocation_dir=str(allocation),session_ended=True,operator_stop=True)
+    owner={k:v for k,v in proof.items() if k not in ('session_ended','operator_stop')}
+    detail=dict(reason='OPERATOR_PBS_ATTEMPT_STOP',resource_released=True,
+                automatic_retry=False,pbs_attempt_exit=proof)
+    store.update('local','q3',row['attempt_id'],'UNKNOWN',detail)
+    worker=part/'worker'/'q3'/row['attempt_id']
+    worker.mkdir(parents=True)
+    atomic(worker/'WORKER_STATE.json',dict(state='UNKNOWN',detail=detail))
+    (worker/'WORKER_PROCESS.lock').touch()
+    search._interrupt_idle_release_child(75)
+    search._interrupt_idle_release_child(140)
+    assert not values  # Permanent operator STOP has no release marker.
+    atomic(worker/'PBS_RELEASE_HANDOFF_RETRY.json',dict(owner=owner,release_update=update))
+    atomic(worker/'PBS_ATTEMPT_INTERRUPTED.json',dict(owner,action='SIGNAL_ADAPTER_GROUP'))
+    atomic(worker/'PROCESS_RETURN.json',dict(returncode=None,signal=15,automatic_retry=False))
+    search._interrupt_idle_release_child(145)
+    search._interrupt_idle_release_child(175)
+    assert not values
+    search._interrupt_idle_release_child(205)
+    assert values==[signal.SIGINT]
+    search._interrupt_idle_release_child(300)
+    assert values==[signal.SIGINT]
