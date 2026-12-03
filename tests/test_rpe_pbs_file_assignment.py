@@ -984,6 +984,12 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
     monkeypatch.setattr(history,'charge_inventory',counted)
     assert assignment.ended_inventory(plan_path,prepared_run['sessions'],reuse_release_charges=True)==held_inventory
     assert calls == []
+    import fcntl
+    with (part/'OWNER.lock').open('rb') as owner:
+        fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            assignment.ended_inventory(plan_path,prepared_run['sessions'],reuse_release_charges=True)
+    assert calls == []
     age(store)
     assert store.requeue_technical_q3('job', row['attempt_id'], cap, job)
     inventory = assignment.ended_inventory(plan_path, prepared_run['sessions'], reuse_release_charges=True)
@@ -1749,3 +1755,32 @@ def test_release_update_preserves_legacy_pf_plan_and_fixed_q3_adapter(tmp_path, 
     assert assignment.interrupted_worker_spec(retained)['reason']['replay_pilot']==original_replay['reason']['replay_pilot']
     recovery=dict(previous=sessions,selected={host:new['token']},release_update=update,release_bindings=bindings,peer_cost_jobs={})
     assignment.verify_interrupted_attachment(root,new,plan,recovery)
+
+
+def test_prepare_and_publish_release_update_cli_uses_existing_operations(tmp_path,monkeypatch,capsys):
+    import sys
+    prior=tmp_path/'prior'
+    output=tmp_path/'new'
+    inventory_file=tmp_path/'inventory.json'
+    release_file=tmp_path/'release.json'
+    inventory=dict(status='PASS')
+    update=dict(worker_source='a'*40,worker_root='/fixed/new')
+    put(inventory_file,inventory)
+    put(release_file,update)
+    calls=[]
+    def prepare_release(*args,**kwargs):
+        calls.append(('prepare',args,kwargs))
+        return dict(phase='RELEASE_UPDATE_PREPARED')
+    def publish_release(path):
+        calls.append(('publish',path))
+        return dict(status='ASSIGNMENT_PUBLISHED')
+    monkeypatch.setattr(assignment,'prepare_interrupted_resume',prepare_release)
+    monkeypatch.setattr(assignment,'publish',publish_release)
+    monkeypatch.setattr(sys,'argv',['rpe_pbs_file_assignment.py','--prepare-release-update',str(prior),
+        '--output',str(output),'--inventory-file',str(inventory_file),'--release-file',str(release_file),
+        '--remote-packet','/fixed/inbox','--remote-script','/fixed/entry','--publish-after-prepare'])
+    assignment.main()
+    assert calls==[('prepare',(prior,output,inventory,None,['/fixed/inbox'],'/fixed/entry'),
+                    {'release_update':update}),('publish',output)]
+    assert assignment.json.loads(capsys.readouterr().out)==dict(phase='RELEASE_UPDATE_PREPARED',
+        publication=dict(status='ASSIGNMENT_PUBLISHED'))
