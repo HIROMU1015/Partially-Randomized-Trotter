@@ -279,3 +279,94 @@ def test_ended_technical_preparation_retries_in_same_run(tmp_path,monkeypatch,st
     assert store.technical_retry_charges('PREPARATION:'+stage)==1
     assert store.events()[-1]['detail']['reason']=='PBS_SAME_RUN_PREPARATION_INTERRUPTED'
     assert not release.reconcile_interruptions(path,sessions,update,inventory)
+
+
+def timed(f,*,before,waited,kind='q3:A',slot=None):
+    """Same-node drain and attempt evidence, in epoch seconds of this clock."""
+    from trottertracks.rpe_q3_timing import stamp
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    clock=stamp()
+    requested=clock['epoch']-waited
+    put(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF',requested_epoch=requested,clock_id=clock['clock_id']))
+    put(part/'worker/SLOT_STATE.json',dict(decision_clock=dict(clock_id=clock['clock_id']),**(slot or {})))
+    put(worker/'SCIENTIFIC_STARTING.json',dict(epoch=requested-before,automatic_retry=False))
+    put(worker/'OWNED_RESOURCES.json',dict(resource_class=kind))
+    return clock
+
+def log_rows(part):
+    import json
+    return [json.loads(line) for line in (part/local_release.RELEASE_LOG).read_text().splitlines()]
+
+@pytest.mark.parametrize('compile',[False,True])
+def test_release_keeps_isolated_unmeasured_trial_only_while_bounded(tmp_path,monkeypatch,compile):
+    f=fixture(tmp_path,monkeypatch,compile=compile)
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    timed(f,before=2700,waited=20,slot=dict(isolated_resource_class='q3:A'))
+    assert release.request_interruptions(path,sessions,update,include_compile=compile)==[]
+    assert not (worker/'PBS_ATTEMPT_STOP_REQUEST.json').exists()
+    first,=log_rows(part)
+    assert first['interrupted_count']==0 and first['kept_count']==1 and first['handed_over_count']==0
+    assert first['kept'][0]['reason']=='ISOLATED_UNMEASURED_CLASS'
+    # An unchanged kept set is not logged again.
+    assert release.request_interruptions(path,sessions,update,include_compile=compile)==[]
+    assert len(log_rows(part))==1
+    # Never wait longer than the attempt had run before the drain.
+    timed(f,before=2700,waited=2700,slot=dict(isolated_resource_class='q3:A'))
+    requested=release.request_interruptions(path,sessions,update,include_compile=compile)
+    assert len(requested)==1
+    assert release.read(worker/'PBS_ATTEMPT_STOP_REQUEST.json')==owner
+    last=log_rows(part)[-1]
+    assert last['interrupted_count']==1 and last['kept_count']==0
+    assert last['interrupted_elapsed_seconds']>=5400
+
+@pytest.mark.parametrize('case',['half','short','measured_isolated','other_clock','no_class'])
+def test_release_keeps_measured_attempt_past_half_of_class_wall(tmp_path,monkeypatch,case):
+    f=fixture(tmp_path,monkeypatch)
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    peaks={'q3:A':dict(peak_rss_bytes=1,max_wall_seconds=3000)}
+    before=1000 if case=='short' else 2000
+    clock=timed(f,before=before,waited=20,slot=dict(task_resource_peaks=peaks,
+        isolated_resource_class='q3:A' if case=='measured_isolated' else None))
+    if case=='other_clock':
+        put(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF',requested_epoch=clock['epoch']-20,clock_id='other'))
+    if case=='no_class':
+        (worker/'OWNED_RESOURCES.json').unlink()
+    requested=release.request_interruptions(path,sessions,update)
+    kept=case in ('half','measured_isolated')
+    assert len(requested)==(0 if kept else 1)
+    assert (worker/'PBS_ATTEMPT_STOP_REQUEST.json').exists()!=kept
+    if kept:
+        value,=log_rows(part)[-1]['kept']
+        assert value['reason']=='MEASURED_WALL_HALF_ELAPSED'
+        assert 950<=value['remaining_bound_seconds']<=1000
+
+@pytest.mark.parametrize('others,kept',[(1,True),(3,False)])
+def test_release_keeps_long_attempt_only_if_discarded_work_exceeds_idle_wait(tmp_path,monkeypatch,others,kept):
+    f=fixture(tmp_path,monkeypatch)
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    peaks={'q3:A':dict(peak_rss_bytes=1,max_wall_seconds=3000),'q3:B':dict(peak_rss_bytes=1,max_wall_seconds=3000)}
+    clock=timed(f,before=2000,waited=20,slot=dict(task_resource_peaks=peaks))
+    extra=[]
+    for index in range(others):
+        name='short%d'%index
+        request=dict(request_id=name,method='PR_DF',route=dict(kind='artificial'))
+        assert store.reserve('PR_DF',name,request,'UNLIMITED',True)
+        row,=store.claim('local',1)
+        store.update('local',name,row['attempt_id'],'RUNNING')
+        row=store.row(name)
+        other,other_job,_=release.locations(part,row)
+        other_owner=dict({k:row[k] for k in release.attempt_control.IDENTITY},token=allocation.name,
+            allocation_dir=str(allocation),pbs_job_id='1.fixture',supervisor_pid=500+index,clock_id='fixture')
+        put(other/'PBS_ATTEMPT_OWNER.json',other_owner)
+        put(other/'ASSIGNMENT.json',dict({k:row[k] for k in release.attempt_control.IDENTITY},request=request))
+        put(other/'SUPERVISOR_STARTED.json',dict(pid=500+index))
+        put(other/'WORKER_STATE.json',dict(state='RUNNING',detail={}))
+        put(other_job/'REQUEST.json',request)
+        put(other/'SCIENTIFIC_STARTING.json',dict(epoch=clock['epoch']-120))
+        put(other/'OWNED_RESOURCES.json',dict(resource_class='q3:B'))
+        extra.append(name)
+    requested={r['job_id'] for r in release.request_interruptions(path,sessions,update)}
+    # 2000 s already run vs. about 1000 s of each freed slot left idle.
+    assert requested==(set(extra) if kept else {'job',*extra})
+    record=log_rows(part)[-1]
+    assert record['interrupted_count']==len(requested) and record['kept_count']==(1 if kept else 0)

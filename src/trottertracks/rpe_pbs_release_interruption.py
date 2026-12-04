@@ -5,6 +5,8 @@ The scientific supervisor remains the only authority that signals its adapter.
 """
 from contextlib import closing
 import fcntl
+import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,7 +19,10 @@ from .rpe_q3_store import JobStore, digest
 from .rpe_q3_timing import stamp
 
 RELEASE_RETRY = 'PBS_RELEASE_HANDOFF_RETRY.json'
-FAST_IDLE_GRACE_SECONDS = 15
+RELEASE_LOG = 'RELEASE_INTERRUPTIONS.jsonl'
+# A settled old controller has nothing left to report; its export is
+# deferred to the successor session (D-08).
+FAST_IDLE_GRACE_SECONDS = 5
 
 
 def optional(path):
@@ -128,6 +133,88 @@ def _current_drain(root, part, token, update):
             and not (root/'allocations'/token/'SESSION_END.json').exists())
 
 
+def _seconds(value):
+    return value if type(value) in (int,float) and math.isfinite(value) else None
+
+
+def release_protections(part, candidates, freed, clock):
+    """D-01: attempts whose interruption would discard more than waiting costs.
+
+    The keeper attaches the successor only after this session's processes
+    end, so a kept attempt delays the node's switch. Keep (a) the node's
+    isolated first attempt of an unmeasured class and (b) an attempt that
+    had run at least half of its class's measured maximum wall time, but
+    only while the drain has waited less than the attempt had already run
+    before the drain, and only if their elapsed time exceeds the slot time
+    the interrupted attempts leave idle until the last expected end. All
+    times are epochs of this node's clock; any other evidence keeps the
+    previous behaviour (interrupt).
+    """
+    stop = optional(part/'STOP_REQUESTED.json') or {}
+    slot = optional(part/'worker/SLOT_STATE.json') or {}
+    requested = _seconds(stop.get('requested_epoch'))
+    if (requested is None or stop.get('clock_id') != clock['clock_id']
+            or (slot.get('decision_clock') or {}).get('clock_id') != clock['clock_id']):
+        return {}
+    now = clock['epoch']
+    waited = now-requested
+    peaks = slot.get('task_resource_peaks') or {}
+    kept = {}
+    for row, worker in candidates:
+        start = _seconds((optional(worker/'SCIENTIFIC_STARTING.json') or {}).get('epoch'))
+        kind = (optional(worker/'OWNED_RESOURCES.json') or {}).get('resource_class')
+        if start is None or not isinstance(kind, str) or requested-start <= waited:
+            continue
+        before = requested-start
+        peak = peaks.get(kind) or {}
+        wall = _seconds(peak.get('max_wall_seconds'))
+        if kind == slot.get('isolated_resource_class') and not peak.get('peak_rss_bytes'):
+            reason, remaining = 'ISOLATED_UNMEASURED_CLASS', before-waited
+        elif wall and wall > 0 and 2*before >= wall:
+            reason = 'MEASURED_WALL_HALF_ELAPSED'
+            remaining = wall-(now-start) if now-start < wall else before-waited
+        else:
+            continue
+        kept[(row['job_id'], row['attempt_id'])] = dict(
+            job_id=row['job_id'], attempt_id=row['attempt_id'], method=row['method'],
+            resource_class=kind, reason=reason, elapsed_seconds=round(now-start, 3),
+            remaining_bound_seconds=round(remaining, 3), protect_until_epoch=requested+before)
+    if kept and sum(v['elapsed_seconds'] for v in kept.values()) < (
+            (len(candidates)-len(kept)+freed)*max(v['remaining_bound_seconds'] for v in kept.values())):
+        return {}
+    return kept
+
+
+def _log_release(part, update, clock, requested, kept):
+    """Append only changes: interruptions, or a different kept set."""
+    path = part/RELEASE_LOG
+    source = update.get('worker_source')
+    previous = None
+    try:
+        with path.open() as stream:
+            for line in stream:
+                try:
+                    value = json.loads(line)
+                except ValueError:
+                    continue
+                if value.get('worker_source') == source:
+                    previous = value
+    except FileNotFoundError:
+        pass
+    ids = sorted([v['job_id'], v['attempt_id']] for v in kept)
+    if not requested and ids == (previous or {}).get('kept_ids', []):
+        return
+    interrupted_seconds = sum(v['elapsed_seconds'] for v in requested if v['elapsed_seconds'] is not None)
+    value = dict(event='PBS_RELEASE_INTERRUPTIONS', clock_id=clock['clock_id'], epoch=clock['epoch'],
+                 worker_source=source, interrupted_count=len(requested),
+                 interrupted_elapsed_seconds=round(interrupted_seconds, 3),
+                 interrupted=requested, kept_count=len(kept), kept=kept, kept_ids=ids,
+                 handed_over_count=0)
+    with path.open('a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        stream.write(json.dumps(value, sort_keys=True)+'\n')
+
+
 def request_part_interruptions(part, root, sessions, update, *, include_compile=False, include_q3=True):
     """Request only positively owned, retry-budgeted Q3s in the local block.
 
@@ -180,6 +267,7 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                 except (OSError,ValueError,KeyError,TypeError,AttributeError):
                     if marker_exists:
                         uncertain_methods.add(row['method'])
+            candidates=[]
             for row in rows:
                 if (row['state']!='RUNNING' or (row['job_id'],row['attempt_id']) in already
                         or row['method'] in uncertain_methods):
@@ -187,10 +275,6 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                 try:
                     worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
                     if not live_supervisor(worker,owner):
-                        continue
-                    limit=release_budget(round_spec,row)
-                    if limit!='UNLIMITED' and (type(limit) is not int or
-                            JobStore._counts(db,row['method'])+outstanding.get(row['method'],0)+1>limit):
                         continue
                     state=read(worker/'WORKER_STATE.json')
                     if (state['state']!='RUNNING' or (worker/'PROCESS_RETURN.json').exists()
@@ -200,10 +284,34 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                                    for p in (worker,job,transfer))
                             or retry_blocked_by_detail(row['detail'],historical=True)):
                         continue
+                    candidates.append((row,worker,owner))
+                except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                    continue
+            clock=stamp()
+            try:
+                kept=release_protections(part,[(row,worker) for row,worker,_ in candidates],len(already),clock)
+            except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                kept={}
+            interrupted=[]
+            for row,worker,owner in candidates:
+                if (row['job_id'],row['attempt_id']) in kept:
+                    continue
+                try:
+                    limit=release_budget(round_spec,row)
+                    if limit!='UNLIMITED' and (type(limit) is not int or
+                            JobStore._counts(db,row['method'])+outstanding.get(row['method'],0)+1>limit):
+                        continue
                     if not _current_drain(root,part,owner['token'],update) or not publish_request(worker,owner,update):
                         continue
                     outstanding[row['method']]=outstanding.get(row['method'],0)+1
                     requested.append(dict(package=part.name,**{k:row[k] for k in attempt_control.IDENTITY}))
+                    start=_seconds((optional(worker/'SCIENTIFIC_STARTING.json') or {}).get('epoch'))
+                    interrupted.append(dict(job_id=row['job_id'],attempt_id=row['attempt_id'],method=row['method'],
+                        elapsed_seconds=None if start is None else round(clock['epoch']-start,3)))
                 except (OSError,ValueError,KeyError,TypeError,AttributeError):
                     continue
+        try:
+            _log_release(part,update,clock,interrupted,list(kept.values()))
+        except (OSError,ValueError,TypeError,KeyError):
+            pass  # The log never blocks or changes an interruption.
     return requested
