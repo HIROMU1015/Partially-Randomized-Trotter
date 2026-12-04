@@ -12,6 +12,8 @@ from .rpe_q3_timing import stamp
 OWNER = 'PBS_ATTEMPT_OWNER.json'
 REQUEST = 'PBS_ATTEMPT_STOP_REQUEST.json'
 INTERRUPTED = 'PBS_ATTEMPT_INTERRUPTED.json'
+STOP_TIMING = 'PBS_ATTEMPT_STOP_TIMING.json'
+MEMORY_RELEASE = 'PBS_ATTEMPT_MEMORY_RELEASE'
 IDENTITY = ('job_id', 'attempt_id', 'request_sha256')
 CONTROLLER_ROLLOVER_PROTOCOL = 1
 CONTROLLER_ROLLOVER_ENV = 'RPE_PBS_CONTROLLER_ROLLOVER_PART'
@@ -133,7 +135,100 @@ def attempt_tag(owner):
     return owner['token']+':'+owner['attempt_id']
 
 
-def wait_adapter(process, attempt, owner, write_once):
+def observe_memory_release(attempt, owner, snapshot, append):
+    """Observe an owned stop once, without changing its outcome or timing fence."""
+    before = None
+    timing = None
+
+    def observe(phase, group):
+        nonlocal before, timing
+        try:
+            if phase == 'before':
+                before = snapshot()
+                return
+            if before is None:
+                return
+            # PROCESS_RETURN alone is insufficient when an adapter has
+            # descendants outside its original process group.
+            drained = not group_has_live_members(group) and not detached_child_remains(owner)
+            after = snapshot()
+            timing = (before, after, drained)
+        except Exception:
+            pass  # an unavailable observation never changes the stop
+
+    def save():
+        if timing is None:
+            return
+        try:
+            first, last, drained = timing
+            request = read(attempt/STOP_TIMING) or {}
+            append(attempt/'TRANSPORT_TIMING.jsonl', MEMORY_RELEASE, **{
+                **{key:owner[key] for key in IDENTITY},
+                **memory_release_observation(owner, first, last, request, drained=drained),
+            })
+        except Exception:
+            pass  # advisory telemetry must never poison a stop or receipt
+
+    return observe, save
+
+
+def memory_release_observation(owner, before, after, request, *, drained):
+    """Time only comparable same-allocation samples; report measurement misses."""
+    first, last = (reading['clock'] for reading in (before, after))
+    group_before, group_after = (
+        reading['remaining_group_memory_bytes'] for reading in (before, after))
+    free_before, free_after = (reading['machine_mem_available_bytes'] for reading in (before, after))
+    limits = [[bound for bound in reading['memory_bounds'] if bound['kind'].startswith('CGROUP_')]
+              for reading in (before, after)]
+    declared = [[bound['value'] for bound in reading['memory_bounds']
+                 if bound['kind'] == 'DECLARED_RESEARCH_MEMORY_BOUND'] for reading in (before, after)]
+    same_clock = first['clock_id'] == last['clock_id'] == owner['clock_id']
+    detected = first['monotonic']
+    finished = last['monotonic']
+    timing = dict(
+        status='UNCONFIRMED', owner_clock_id=owner['clock_id'], pbs_job_id=owner['pbs_job_id'],
+        detected_to_observed_seconds=finished-detected if same_clock and finished >= detected else None,
+        group_free_before_bytes=group_before, group_free_after_bytes=group_after,
+        host_free_before_bytes=free_before, host_free_after_bytes=free_after,
+        allocation_memory_bytes=before.get('allowed_memory_bytes'),
+    )
+    if (not drained or timing['detected_to_observed_seconds'] is None
+            or not all(reading.get('allocation_bounds_complete') is True for reading in (before, after))
+            or limits[0] != limits[1]
+            or before.get('allowed_memory_bytes') != after.get('allowed_memory_bytes')
+            or any(type(value) is not int or value < 0 for value in (free_before, free_after))):
+        return timing
+    if limits[0]:
+        if any(type(value) is not int or value < 0 for value in (group_before, group_after)):
+            return timing
+        timing['memory_scope'] = 'CGROUP_AND_HOST'
+        gain = min(group_after, free_after) - min(group_before, free_before)
+        recovered = group_after > group_before and gain > 0
+    else:
+        # Several PBS nodes expose no finite memory controller limit. In
+        # that case keep the same declared reservation and corroborate the
+        # drained owner with actual host headroom, as a separate measurement.
+        if group_before is not None or group_after is not None or not declared[0] or declared[0] != declared[1]:
+            return timing
+        timing['memory_scope'] = 'PBS_DECLARED_LIMIT_AND_HOST'
+        gain = free_after-free_before
+        recovered = gain > 0
+    timing['effective_headroom_gain_bytes'] = gain
+    if recovered:
+        timing['status'] = 'HEADROOM_RECOVERED'
+    source = request.get('clock') or {}
+    start = source.get('monotonic')
+    if (request.get('owner') == owner and source.get('clock_id') == owner['clock_id']
+            and request.get('reason') == 'RELEASE_UPDATE'
+            and type(start) in (float, int) and 0 <= start <= detected):
+        timing['request_to_detected_seconds'] = detected-start
+        timing['request_to_observed_seconds'] = finished-start
+        timing['requested_monotonic'] = start
+        timing['observed_monotonic'] = finished
+    return timing
+
+
+def wait_adapter(process, attempt, owner, write_once, *, observe_stop=None):
     """Signal only the private group of this supervisor's unreaped child."""
     if not owner:
         return process.wait(), False
@@ -158,23 +253,32 @@ def wait_adapter(process, attempt, owner, write_once):
     except ProcessLookupError:
         return process.wait(), False
     write_once(attempt/INTERRUPTED, dict(owner, action='SIGNAL_ADAPTER_GROUP', stopped_epoch=time.time()))
+    if observe_stop is not None:
+        observe_stop('before', group)
+
+    def stopped():
+        code = process.wait()
+        if observe_stop is not None:
+            observe_stop('after', group)
+        return code, True
+
     try:
         os.killpg(group, signal.SIGTERM)
     except ProcessLookupError:
-        return process.wait(), True
+        return stopped()
 
     # Keep the child unreaped until escalation or group exit. This pins the
     # group ID even if the adapter exits ahead of one of its children.
     deadline = time.monotonic() + STOP_GRACE_SECONDS
     while time.monotonic() < deadline:
         if not group_has_live_members(group):
-            return process.wait(), True
+            return stopped()
         time.sleep(.25)
     try:
         os.killpg(group, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    return process.wait(), True
+    return stopped()
 
 
 def group_has_live_members(group):

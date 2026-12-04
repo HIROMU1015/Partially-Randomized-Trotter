@@ -95,6 +95,7 @@ def publish_request(worker, owner, update):
     value = dict(owner=owner, release_update=update)
     if request.exists():
         return optional(mark) == value and read(request) == owner
+    requested = stamp()
     try:
         atomic(request,owner,publish_once=True)
     except FileExistsError:
@@ -105,6 +106,12 @@ def publish_request(worker, owner, update):
     except FileExistsError:
         if optional(mark)!=value:
             raise ValueError('Existing release interruption differs')
+    if requested['clock_id'] == owner.get('clock_id') and os.environ.get('PBS_JOBID') == owner.get('pbs_job_id'):
+        try:
+            atomic(worker/attempt_control.STOP_TIMING,
+                   dict(owner=owner, clock=requested, reason='RELEASE_UPDATE'), publish_once=True)
+        except OSError:
+            pass  # an advisory clock never changes the ordinary STOP/retry proof
     return True
 
 

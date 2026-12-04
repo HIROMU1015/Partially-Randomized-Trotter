@@ -429,6 +429,7 @@ def _run_adapter(profile, attempt, mode, output):
                 cpu_before = Resources.child_cpu_seconds()
         except (OSError, ValueError, KeyError, TypeError):
             pass
+    save_stop_timing = None
     with (Path(attempt) / ('WORKER_' + mode.upper() + '.log')).open('a') as log:
         process = subprocess.Popen(_adapter_command(profile, attempt, mode, output), cwd=profile.get('adapter_root', profile['root']),
             env=(PBSAttempt.adapter_environment(owner,profile) if profile.get('library_threads') is not None
@@ -444,9 +445,13 @@ def _run_adapter(profile, attempt, mode, output):
                 # A launched adapter still needs its exit receipt on marker/log failure.
                 launch_error = error
         try:
+            observe_stop = None
+            if owner is not None and measurement_assignment is not None:
+                observe_stop, save_stop_timing = PBSAttempt.observe_memory_release(
+                    attempt, owner, lambda: Resources.resource_snapshot(profile), timing_append)
             with Resources.sample_q3_execution(process.pid, measurement_assignment is not None,
                     measure_pss=(profile.get('slot_policy') or {}).get('pss_memory_accounting') is True) as sample:
-                code, stopped = PBSAttempt.wait_adapter(process, attempt, owner, exclusive)
+                code, stopped = PBSAttempt.wait_adapter(process, attempt, owner, exclusive, observe_stop=observe_stop)
         finally:
             process.wait()  # Retain ownership even if monitoring or marker publication fails.
     receipt = dict(returncode=code if code >= 0 else None, signal=-code if code < 0 else None,
@@ -459,6 +464,8 @@ def _run_adapter(profile, attempt, mode, output):
             receipt['cpu_seconds'] = cpu_after - preparation_cpu_before
     destination = 'PROCESS_RETURN.json' if mode == 'execute' else 'WORKER_' + mode.upper() + '_RETURN.json'
     atomic(Path(attempt) / destination, receipt, publish_once=True)
+    if stopped and save_stop_timing is not None:
+        save_stop_timing()
     if measurement_assignment is not None and not stopped:
         try:
             observation = Resources.q3_execution_observation(measurement_assignment, profile, receipt, sample, cpu_before)
@@ -600,7 +607,7 @@ def supervise(attempt):
 _TRANSFER_OMIT = {'ASSIGNMENT.json', 'WORKER_PROFILE.json', 'WORKER_STATE.json', 'WORKER_PROCESS.lock',
     'SUPERVISOR_STARTED.json', 'SCIENTIFIC_STARTING.json', 'WORKER_LAUNCH.json', 'WORKER_SUPERVISOR.log',
     'SUPERVISOR_LAUNCH.json', 'STARTING.json', 'LAUNCH.json', 'REQUEST.json'}
-_TRANSFER_OMIT.update((PBSAttempt.OWNER, PBSAttempt.REQUEST, PBSAttempt.INTERRUPTED))
+_TRANSFER_OMIT.update((PBSAttempt.OWNER, PBSAttempt.REQUEST, PBSAttempt.INTERRUPTED, PBSAttempt.STOP_TIMING))
 
 
 def result_bundle_paths(attempt):
