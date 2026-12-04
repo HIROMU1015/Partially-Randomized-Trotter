@@ -963,13 +963,21 @@ class Worker:
             peers=json.loads(configured)
             if not isinstance(peers,list) or not all(type(k) is str and safe_id(k)==k for k in peers):
                 return {}
-            def profile(path):
-                doc=read(path/'ROUND.json')
+            def signature(path):
+                info=path.stat()
+                return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+            def profile(part):
+                path=part/'ROUND.json'
+                if path.resolve()!=path:
+                    raise ValueError('Peer ROUND path differs')
+                before=signature(path)
+                doc=read(path)
                 local=doc['executor']['distributed']['local_worker']
-                if not doc.get('hchain') or Path(local['work_dir'])!=path/'worker':
-                    raise ValueError('Peer does not name the fixed independent part')
-                return local
-            current=profile(part)
+                if (not doc.get('hchain') or Path(local['work_dir'])!=part/'worker'
+                        or signature(path)!=before):
+                    raise ValueError('Peer does not name the stable fixed independent part')
+                return local,path,before
+            current,current_round,current_signature=profile(part)
             for name in dict.fromkeys(peers):
                 if name==part.name:
                     continue
@@ -977,22 +985,29 @@ class Worker:
                     sibling=part.parent/name
                     if sibling.resolve()!=sibling:
                         continue
-                    old=profile(sibling)
+                    old,peer_round,peer_signature=profile(sibling)
                     path=sibling/'worker/SLOT_STATE.json'
                     if path.resolve()!=path:
                         continue
                     state=read(path)
-                    remote=Resources.slot_resource_host(state)
-                    if (not remote or remote==host
-                            or state.get('task_resource_peak_scope')!='SUCCESSFUL_TERMINAL_ONLY'):
+                    # Only the current physical-node-bound slot format
+                    # may supply peer hints. A legacy decision clock alone
+                    # does not prove the aggregate was kept on that node.
+                    remote=state.get('resource_host')
+                    clock_host=Resources.physical_resource_host(state.get('decision_clock') or {})
+                    if (not isinstance(remote,str) or not remote or remote==host
+                            or clock_host is not None and clock_host!=remote
+                            or state.get('task_resource_peak_scope')!='SUCCESSFUL_TERMINAL_ONLY'
+                            or signature(peer_round)!=peer_signature
+                            or signature(current_round)!=current_signature):
                         continue
                     for kind,sample in Resources.peer_resource_samples(old,current,state['task_resource_peaks']).items():
                         entry=result.setdefault(kind,{})
                         for key,value in sample.items():
                             entry[key]=max(entry.get(key,0),value)
-                except (OSError,ValueError,TypeError,KeyError,AttributeError):
+                except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError):
                     continue
-        except (OSError,ValueError,TypeError,KeyError,AttributeError):
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError):
             pass
         self._peer_resource_cache=(now,result)
         return result

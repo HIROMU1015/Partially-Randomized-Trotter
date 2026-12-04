@@ -385,6 +385,20 @@ class ControllerFailures(unittest.TestCase):
             got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
         self.assertEqual(got['declared_task_class_resources']['preparation:p'],
                          dict(cpu=1,memory_bytes=456,explicit_memory_bytes=123))
+        # PSS dynamic backfill must compute the actual numeric forecast,
+        # including pending Q3 profiles, without breaking the queue observer.
+        ex.distributed['local_worker']['slot_policy']['dynamic_cold_q3_backfill']=True
+        ex._preparation_forecast=lambda host,row: {'seconds': 12.5}
+        for jid in ('q','r'):
+            rows[jid]['eligibility']['execution_profiles']={'local':dict(dp_workers=1,task_cpu_count=2)}
+        ex.q3_priority_timings=SimpleNamespace(estimate=lambda request,runtime: (
+            21.0 if request is rows['q']['request'] else float('nan')))
+        got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
+        self.assertEqual(got['ready_task_class_seconds_upper'],{'preparation:p':12.5,'q3:q':21.0})
+        del ex.distributed['local_worker']['slot_policy']['dynamic_cold_q3_backfill']
+        del ex.q3_priority_timings
+        for jid in ('q','r'): rows[jid]['eligibility'].pop('execution_profiles')
+
         rows['p']['request'].pop('preparation')
         rows['p']['eligibility'].pop('execution_profiles')
 

@@ -410,9 +410,31 @@ def _maintenance_output(command, *, timeout=None, input=None, **kwargs):
         return subprocess.check_output(command, timeout=timeout, **options, **kwargs)
     if stop.is_set():
         raise subprocess.TimeoutExpired(command, 0)
-    if input is not None:
-        kwargs['stdin'] = subprocess.PIPE
-    with subprocess.Popen(command, stdout=subprocess.PIPE, start_new_session=True, **kwargs) as process:
+    with ExitStack() as stack:
+        if input is not None:
+            if kwargs.get('stdin') is not None:
+                raise ValueError('stdin and input arguments may not both be used')
+            # Popen.communicate(timeout=...) can time out before a large
+            # input pipe is fully written. Retrying with input=None may
+            # omit that pipe from the selector and wait forever for EOF.
+            # An anonymous temporary file supplies the same exact bytes
+            # independently of observation/cancellation polling.
+            text = kwargs.get('text') or kwargs.get('universal_newlines') or kwargs.get('encoding') or kwargs.get('errors')
+            if isinstance(input, str):
+                if not text:
+                    raise TypeError('Binary maintenance input must be bytes')
+                stream = stack.enter_context(tempfile.TemporaryFile(mode='w+',
+                    encoding=kwargs.get('encoding'), errors=kwargs.get('errors')))
+            else:
+                if text:
+                    raise TypeError('Text maintenance input must be str')
+                stream = stack.enter_context(tempfile.TemporaryFile(mode='w+b'))
+            stream.write(input)
+            stream.seek(0)
+            kwargs['stdin'] = stream
+        if stop.is_set():
+            raise subprocess.TimeoutExpired(command, 0)
+        process = stack.enter_context(subprocess.Popen(command, stdout=subprocess.PIPE, start_new_session=True, **kwargs))
         deadline = None if timeout is None else time.monotonic()+timeout
         complete = False
         try:
@@ -421,13 +443,13 @@ def _maintenance_output(command, *, timeout=None, input=None, **kwargs):
                 if stop.is_set() or remaining <= 0:
                     raise subprocess.TimeoutExpired(command, timeout)
                 try:
-                    output, errors = process.communicate(input=input, timeout=min(.2,remaining))
+                    output, errors = process.communicate(timeout=min(.2,remaining))
                     complete = True
                     if process.returncode:
                         raise subprocess.CalledProcessError(process.returncode,command,output,errors)
                     return output
                 except subprocess.TimeoutExpired:
-                    input = None
+                    continue
         finally:
             if not complete:
                 with suppress(ProcessLookupError):

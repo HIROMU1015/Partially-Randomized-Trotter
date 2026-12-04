@@ -1694,9 +1694,23 @@ def test_independent_peer_resource_reader_is_same_run_terminal_and_read_only(tmp
     assert worker._peer_resource_samples()=={kind:dict(peak_rss_bytes=100,dp_workers=1)}
     assert path.read_bytes()==original
     for bad in (dict(state,resource_host='node-a'),dict(state,task_resource_peak_scope='RUNNING_OR_UNKNOWN'),
-                dict(state,resource_host=None)):
+                dict(state,resource_host=None,decision_clock={'clock_id':'node-b:boot'}),
+                dict(state,decision_clock={'clock_id':'node-c:boot'})):
         W.atomic(path,bad);worker._peer_resource_cache=None
         assert worker._peer_resource_samples()=={}
     W.atomic(path,state);worker._peer_resource_cache=None
+    # A concurrent peer version switch must not pair the new runtime with
+    # the old slot evidence during the read.
+    peer_round=peer/'ROUND.json'
+    original_round=peer_round.read_bytes()
+    actual_read=W.read
+    def changing_round(p):
+        result=actual_read(p)
+        if p==path:
+            peer_round.write_bytes(original_round+b' ')
+        return result
+    with patch.object(W,'read',side_effect=changing_round):
+        assert worker._peer_resource_samples()=={}
+    worker._peer_resource_cache=None
     monkeypatch.setenv('RPE_PBS_PEER_RESOURCE_PARTS',json.dumps(['../peer']))
     assert worker._peer_resource_samples()=={}

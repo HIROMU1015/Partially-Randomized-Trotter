@@ -13,6 +13,7 @@ from copy import copy, deepcopy
 import fcntl
 import hashlib
 import json
+import math
 import os
 import shutil
 import re
@@ -4632,12 +4633,64 @@ class DistributedExecutor(ConcurrentExecutor):
             hold=self._preparation_probe_hold(record)
             if hold is not None:self.preparation_holds[job_id]=hold
 
+        # A fresh readiness report used to re-enter submit_preparation with
+        # this condition already held, implicitly locking the entire old
+        # history/CAS lookup. Check each fresh owner outside that condition.
+        # The import itself still owns the ordinary lock and SQLite fence.
+        def lookup_prior(job_id):
+            from .rpe_preparation_queue import normalize_preparation_request
+            record, _, _ = reports[job_id]
+            request = contract = None
+            try:
+                request = normalize_preparation_request(record['request'], source_manifest=self.source_manifest)
+                if request['request_id'] != job_id:
+                    raise ValueError('Pending preparation request identity differs')
+                preparation = request['preparation']
+                contract = dict(evaluation=deepcopy(record['contract']), dependencies=preparation['dependencies'])
+
+                def current():
+                    return (self.hosts.get(host,{}).get('poll_started') == poll_started
+                            and self.preparation_pending.get(job_id) is record
+                            and record['request'] == request and record['contract'] == contract['evaluation']
+                            and not getattr(self.state,'closed',False) and not getattr(self.state,'failure',None))
+
+                reused = (not preparation.get('dry_check_only') and current()
+                          and not self._user_stop_requested() and self.store.attempt_owner(job_id) is None
+                          and self._reuse_partition_preparation(request,'PREPARATION:'+preparation['stage'],
+                                contract,still_current=current))
+                return job_id, (request,contract,bool(reused),None)
+            except (OSError,KeyError,ValueError,TypeError) as error:
+                return job_id, (request,contract,False,error)
+
         # Commit fresh H-chain reservations in bounded groups, leaving the queue
         # lock between groups. All existing submit/ownership checks still run.
+        prior_seconds = 0.
+        prior_checked = prior_reused = 0
         for offset in range(0, len(ready), 16):
             group = ready[offset:offset+16]
+            # Do not start another I/O group for a superseded poll or STOP.
+            if (self.hosts.get(host,{}).get('poll_started') != poll_started or self._user_stop_requested()
+                    or getattr(self.state,'closed',False) or getattr(self.state,'failure',None)):
+                break
+            prior = {}
+            if getattr(self,'prior_run_dirs',()):
+                fresh = [job_id for job_id in group if rows.get(job_id) is None
+                         and reports[job_id][1] is not None and reports[job_id][2] is None]
+                began = time.monotonic()
+                if len(fresh)>1 and self._independent_local_host(host):
+                    # Bounded NFS metadata/CAS overlap, not a scientific pool.
+                    # Reused results need no new budget. New reservations
+                    # below still commit in the original report order.
+                    with ThreadPoolExecutor(max_workers=min(4,len(fresh)), thread_name_prefix='pbs-prep-reuse') as pool:
+                        prior = dict(pool.map(lookup_prior,fresh))
+                else:
+                    prior = dict(map(lookup_prior,fresh))
+                prior_seconds += time.monotonic()-began
+                prior_checked += len(fresh)
+                prior_reused += sum(value[2] for value in prior.values())
             with self._defer_progress(), self.state.cv:
-                if self.hosts[host]['poll_started'] != poll_started or self._user_stop_requested():
+                if (self.hosts[host]['poll_started'] != poll_started or self._user_stop_requested()
+                        or getattr(self.state,'closed',False) or getattr(self.state,'failure',None)):
                     break
                 current_rows = readiness_rows(group)
                 reservations = []
@@ -4648,7 +4701,15 @@ class DistributedExecutor(ConcurrentExecutor):
                     if self.preparation_pending.get(job_id) is not record:
                         continue
                     old = current_rows.get(job_id)
-                    if old is not None and (old['state'] not in ('QUEUED', 'CANCELLED')
+                    reused = False
+                    if job_id in prior:
+                        request,contract,reused,lookup_error = prior[job_id]
+                        if contract is not None and (record['request']!=request or record['contract']!=contract['evaluation']):
+                            continue  # report/preflight no longer names the current request
+                        if lookup_error is not None:
+                            error=lookup_error
+                    if old is not None and ((old['state'] not in ('QUEUED', 'CANCELLED')
+                                            and not (reused and old['state']=='ACCEPTED'))
                                             or old['detail'].get('prelaunch_recovery') is True):
                         continue
                     decision=deepcopy(record['decision']);changed=False
@@ -4670,7 +4731,8 @@ class DistributedExecutor(ConcurrentExecutor):
                         if old is None or old['state']=='CANCELLED':
                             count = len(reservations)
                             self.submit_preparation(record['request'],budget=record['budget'],approved=record['approved'],
-                                contract=record['contract'],eligibility=decision,_reservation_batch=reservations)
+                                contract=record['contract'],eligibility=decision,_reservation_batch=reservations,
+                                _partition_reuse_checked=True)
                             if len(reservations) != count:
                                 deferred[job_id] = (record, old, decision, changed)
                                 continue
@@ -4701,6 +4763,9 @@ class DistributedExecutor(ConcurrentExecutor):
             with self.state.cv:
                 self._save_preparation_pending(modified)
                 self.state.cv.notify_all()
+        if prior_seconds>=2:
+            self.log(event='PREPARATION_HISTORY_LOOKUP_TIMING',host_id=host,
+                     seconds=prior_seconds,checked=prior_checked,reused=prior_reused)
 
     def _recover_technical_q3(self):
         """Return failed Q3 allocations to the normal dispatch queue."""
@@ -4868,10 +4933,12 @@ class DistributedExecutor(ConcurrentExecutor):
                 continue
         return challenges
 
-    def _reuse_partition_preparation(self, request, method, contract):
+    def _reuse_partition_preparation(self, request, method, contract, *, still_current=None):
         """Use the normal exact preparation identity; never adopt mismatched input."""
         job_id = request['request_id']
         for base in self.prior_run_dirs:
+            if still_current is not None and not still_current():
+                return False
             if base.name != 'offline-history' and not (base/'parts').is_dir():
                 continue
             directory = base/'jobs'/method.replace(':','-')/job_id
@@ -4908,12 +4975,17 @@ class DistributedExecutor(ConcurrentExecutor):
                     for name, raw in documents.items():
                         (staged/name).write_bytes(raw)
                     with self.state.cv:
-                        if self._user_stop_requested() or self.store.attempt_owner(job_id) is not None:
+                        if (self._user_stop_requested() or (still_current is not None and not still_current())
+                                or self.store.attempt_owner(job_id) is not None):
                             return False
                         target.mkdir(exist_ok=True)
                         if any(target.glob('STOP*.json')) or any((target/name).exists() and
                                 (target/name).read_bytes() != documents[name] for name in documents):
                             continue
+                        # If the existing target comparison took time, a
+                        # new user STOP still wins before the import commit.
+                        if still_current is not None and (not still_current() or self._user_stop_requested()):
+                            return False
                         def publish():
                             nonlocal publishing
                             publishing = True
@@ -4921,6 +4993,9 @@ class DistributedExecutor(ConcurrentExecutor):
                                 (staged/name).replace(target/name)
                         if self.store.import_partition_preparation(job_id,method,request,contract,origin,
                                                                   publish=publish):
+                            getattr(self,'preparation_holds',{}).pop(job_id,None)
+                            getattr(self,'eligibility_holds',{}).pop(job_id,None)
+                            self.state.cv.notify_all()
                             self.log(event='PREPARATION_PARTITION_REUSE',job=job_id,origin=origin)
                             return True
             except (KeyError,OSError,ValueError,TypeError):
@@ -4931,7 +5006,7 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def submit_preparation(self, request, *, budget='UNLIMITED', approved=False, contract=None,
                            eligibility=None, dependencies=(), expected_job_id=None, _reservation_batch=None,
-                           _initial_readiness=None):
+                           _initial_readiness=None, _partition_reuse_checked=False):
         """Reserve one exact preparation, independent of candidate aliases/Q3 budget.
 
         Signal and compile callers may submit together; dependency-bearing work
@@ -4952,7 +5027,7 @@ class DistributedExecutor(ConcurrentExecutor):
         task_contract = dict(evaluation=deepcopy(contract),dependencies=preparation['dependencies'])
         # The ordinary graph registration has no queue lock here. Filesystem
         # lookup, artifact validation and staging do not block worker polls.
-        if (self.prior_run_dirs and not preparation.get('dry_check_only')
+        if (not _partition_reuse_checked and self.prior_run_dirs and not preparation.get('dry_check_only')
                 and not self._user_stop_requested() and self.store.attempt_owner(job_id) is None
                 and self._reuse_partition_preparation(request,method,task_contract)):
             return job_id
@@ -6189,6 +6264,7 @@ class DistributedExecutor(ConcurrentExecutor):
         try:self._learn_preparation_resources(host, value.get('resource_report'))
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             self.log(event='PREPARATION_RESOURCE_OBSERVATION_FAILED', host_id=host, reason=str(error))
+        mark("learn_preparation_resources")
         self._refresh_pending_preparation(host, preparation_reports, poll_started=poll_started)
         mark("publish_preparation_readiness")
         new_slots = self._offer_free(host, admission_policy, admission_error, owned=owned, current_poll=poll_started)
