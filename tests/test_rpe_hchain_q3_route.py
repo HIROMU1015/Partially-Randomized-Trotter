@@ -133,6 +133,26 @@ def test_prepared_q3_uses_shared_assignment_and_completion_on_two_workers(tmp_pa
                                                 scoped_problem,['PR_DF'])=={}
         with pytest.raises(ValueError, match='compiler'):
             method_cost_incumbents(ROOT, settings, dict(plan, compiler='another'), scoped_problem, ['PR_DF'])
+        # A successor reads every ended predecessor package's cheapest adopted
+        # PASS through the same exact gate, and only ever lowers a ceiling.
+        from rpe_hchain_legacy import merge_cost_hints, predecessor_cost_hints
+        part = incumbent_job.parents[2]
+        hints = predecessor_cost_hints([part, tmp_path/'missing-part'], ['PR_DF'])
+        assert hints == [str(part/'jobs/PR_DF'/min(method.job_dir(p).name for p in proposals))]
+        assert predecessor_cost_hints([part], ['FULL_PF']) == []
+        ceilings = {'PR_DF': dict(cost=Fraction(30), job='explicit')}
+        assert merge_cost_hints(ceilings, hints, ROOT, dict(adaptive_kappa=True), plan, scoped_problem,
+                                ['PR_DF'], ended=True) == 1
+        assert ceilings['PR_DF']['cost'] == 20 and ceilings['PR_DF']['job'] == hints[0]
+        lower = {'PR_DF': dict(cost=Fraction(10), job='explicit')}
+        merge_cost_hints(lower, hints, ROOT, {}, plan, scoped_problem, ['PR_DF'], ended=True)
+        assert lower == {'PR_DF': dict(cost=Fraction(10), job='explicit')}
+        for other_plan, other_problem in ((dict(plan, compiler='another'), scoped_problem),
+                                          (plan, dict(problem, search={'scaled_shots': {'M': [0, 1]}}))):
+            unchanged = {}
+            assert merge_cost_hints(unchanged, hints, ROOT, {}, other_plan, other_problem,
+                                    ['PR_DF'], ended=True) == 0
+            assert unchanged == {}
     finally:
         with executor.state.cv:
             for task in executor.state.tasks.values():

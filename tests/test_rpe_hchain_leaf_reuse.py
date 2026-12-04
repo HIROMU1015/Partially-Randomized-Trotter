@@ -19,7 +19,7 @@ from trottertracks.rpe_q3_coordinator import digest
 
 
 def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports=False, retired_diagnostic=False,
-            extra_leaf=False, split_batches=False, mismatched_profile=False):
+            extra_leaf=False, split_batches=False, mismatched_profile=False, leaf_override=None):
     prior=tmp_path/'prior';run=tmp_path/'new';prior.mkdir();run.mkdir()
     for name in ('LAUNCH.json','EXIT.json'):
         (prior/name).write_text(json.dumps({'invocation_id':'ended'}))
@@ -53,6 +53,7 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
             manifest[side]=put(events)
             value.update(index=0,cohort=plan['price_cohort'],compiler=plan['compiler'],
                          events={'sha256':manifest[side],'size_bytes':len(events),'file':Path(side).name})
+        value.update(leaf_override or {})
         manifest[basename]=put(json.dumps(value).encode())
     contract={'evaluation':{'fixed_plan_sha256':settings['plan']['sha256']}}
     db=prior/'distributed/QUEUE.sqlite3'
@@ -219,6 +220,18 @@ def test_changed_or_unresolved_predecessor_is_not_reused(tmp_path,change):
     elif change=='missing':old.path(manifest[next(n for n in manifest if n.endswith('.xz'))]).unlink()
     assert reuse_prior_leaves(executor,plan,settings,{'compile':1},run)==0
     assert not (run/name).exists()
+
+
+@pytest.mark.parametrize('field',['owner','candidate','index','cohort','compiler'])
+def test_leaf_identity_mismatch_is_counted_by_reason(tmp_path,field):
+    override={'candidate':{'id':'another'},'index':1}.get(field,'different')
+    executor,plan,settings,run,_,name,_,_,_=fixture(tmp_path,stage='compile',leaf_override={field:override})
+    events=[]
+    executor.log=lambda **event:events.append(event)
+    assert reuse_prior_leaves(executor,plan,settings,{'compile':1},run)==0
+    assert not (run/name).exists()
+    assert events==[dict(event='PREPARATION_LEAF_REUSE_SUMMARY',reused=0,
+                         rejected={'LEAF_'+field.upper()+'_DIFFERS':1},skipped_unneeded_batches=0)]
 
 
 def test_intermediate_report_omits_duplicate_exact_arrays_only():

@@ -956,6 +956,46 @@ def test_saved_approximate_cost_ranks_direct_and_shared_price_dependencies():
     assert hchain.approximate_price_priorities(plan,worker,None)=={}
 
 
+def test_compile_order_defers_only_prices_proven_above_the_method_ceiling(tmp_path):
+    from fractions import Fraction
+    worker = SimpleNamespace(group_key=lambda c:c['id'], design_key=lambda d:d['anchors'][0]['id'],
+                             h8_preparation_priority=lambda *args: lambda job: (0, 1))
+    def cell(name, m):
+        return dict(id=name, m=m, q=30, prefix=10, R_outer=100, method='PR')
+    measured, open_, shared, beyond, other = (cell(n, m) for n, m in
+        (('measured', 0), ('open', 1), ('shared', 1), ('beyond', 1), ('other', 1)))
+    plan = dict(owner='fixed', scope=dict(M=1, price_paths=1),
+                cases=[dict(id='costly', method='PR_DF', rounds=[measured, beyond, shared]),
+                       dict(id='cheap', method='PR_DF', rounds=[open_, shared]),
+                       dict(id='unlimited', method='FULL_PF', rounds=[measured, other])],
+                designs=[dict(mode='DIRECT', anchors=[c], holdout=None)
+                         for c in (measured, open_, shared, beyond, other)])
+    screen = SimpleNamespace(partial_prices={'measured': Fraction(7)}, minimum_shots=(2, 3),
+                             state={'excluded': {}})
+    ceilings = {'PR_DF': Fraction(10)}
+    # costly: 7*2=14 > 10, so only its exclusive leaf moves; shared stays needed by cheap.
+    assert hchain.cost_floor_deferred_prices(plan, worker, screen, ceilings) == {'beyond'}
+    assert hchain.cost_floor_deferred_prices(plan, worker, screen, {'PR_DF': Fraction(14)}) == set()
+    assert hchain.cost_floor_deferred_prices(plan, worker, SimpleNamespace(state={}), ceilings) == set()
+    screen.state['excluded']['cheap'] = {}
+    assert hchain.cost_floor_deferred_prices(plan, worker, screen, ceilings) == {'beyond', 'shared'}
+    screen.state['excluded'].clear()
+    descriptors = [(name, 'compile', [[name, 0]]) for name in ('beyond', 'open', 'shared', 'other')]
+    before = hchain.preparation_priorities(None, None, plan, tmp_path, worker, screen, descriptors=descriptors)
+    after = hchain.preparation_priorities(None, None, plan, tmp_path, worker, screen, descriptors=descriptors,
+                                          ceilings=ceilings)
+    assert set(before) == set(after)
+    assert {job: rank for job, rank in after.items() if job != 'beyond'} == {
+        job: rank for job, rank in before.items() if job != 'beyond'}
+    assert after['beyond'] == (3, *before['beyond'])
+    assert sorted(after, key=after.get)[-1] == 'beyond'
+    # Ceilings: lowest adopted PASS cost at the fixed horizon only.
+    assert hchain.method_cost_ceilings(plan, {'PR_DF': dict(cost=Fraction(12), M=1)},
+        {'PR_DF': {'scaled_shots': {'all_M_best': dict(cost={'numerator': 21, 'denominator': 2}, M=1)}},
+         'FULL_PF': {'scaled_shots': {'all_M_best': dict(cost=5, M=2)}},
+         'PR_PAULI': {'scaled_shots': {}}}) == {'PR_DF': Fraction(21, 2)}
+
+
 def test_new_local_only_scope_needs_no_pbs_gateway(tmp_path):
     _, options = fixed_scope(tmp_path)
     options['pbs_nodes'] = 0

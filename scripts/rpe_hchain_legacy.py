@@ -16,8 +16,12 @@ from rpe_hchain_q3 import METHOD_LABELS, Q3HistoryInputCache, prepared_route, re
 from trottertracks import rpe_method_optimizer as optimizer
 
 
-def method_cost_incumbents(root, settings, plan, problem, methods):
-    """Use explicitly selected, adopted Q3 PASS results as cost ceilings."""
+def method_cost_incumbents(root, settings, plan, problem, methods, *, ended=False):
+    """Use explicitly selected, adopted Q3 PASS results as cost ceilings.
+
+    ended: the owning package is a verified ended predecessor; read its
+    ledger immutably, without creating SQLite side files in that package.
+    """
     jobs = settings.get('method_cost_incumbent_jobs', [])
     if not isinstance(jobs, list) or any(not isinstance(job, str) or not job for job in jobs):
         raise ValueError('method_cost_incumbent_jobs must list Q3 job directories')
@@ -45,8 +49,13 @@ def method_cost_incumbents(root, settings, plan, problem, methods):
             request = json.loads((job / 'REQUEST.json').read_bytes())
             if (request['method'], request['request_id']) != (method, job.name):
                 raise ValueError('Q3 request identity differs')
-            with closing(sqlite3.connect((parent / 'distributed/QUEUE.sqlite3').as_uri() + '?mode=ro',
-                                         uri=True, timeout=2)) as db:
+            if ended:
+                from rpe_hchain_preparation_reuse import read_ended_pbs_queue
+                ledger = read_ended_pbs_queue(parent / 'distributed/QUEUE.sqlite3')
+            else:
+                ledger = closing(sqlite3.connect((parent / 'distributed/QUEUE.sqlite3').as_uri() + '?mode=ro',
+                                                 uri=True, timeout=2))
+            with ledger as db:
                 adopted = db.execute(
                     """SELECT 1 FROM jobs WHERE job_id=? AND method=? AND request_sha256=?
                        AND state='ACCEPTED' AND adopted_epoch IS NOT NULL AND attempt_id IS NOT NULL
@@ -85,30 +94,62 @@ def method_cost_incumbents(root, settings, plan, problem, methods):
 
 
 
+def merge_cost_hints(incumbents, hints, root, settings, plan, problem, methods, *, ended=False):
+    """Lower method ceilings only with hints that pass the exact adopted-result gate.
+
+    A missing archived input or stale optional hint is not adopted and does
+    not stop the local package. Returns the number of adopted hints.
+    """
+    if not hints:
+        return 0
+    from trottertracks.rpe_scaled_shots import settings as shot_settings
+    if len(shot_settings(problem['search']['scaled_shots'])['M']) != 1:
+        return 0  # Never compare prices at different horizons.
+    adopted = 0
+    for hint in hints:
+        try:
+            peer = method_cost_incumbents(root, dict(settings,method_cost_incumbent_jobs=[hint]),
+                                          plan,problem,methods,ended=ended)
+        except (OSError,ValueError,KeyError,TypeError,ArithmeticError,sqlite3.Error,subprocess.SubprocessError):
+            continue
+        adopted += bool(peer)
+        for method, row in peer.items():
+            if method not in incumbents or row['cost'] < incumbents[method]['cost']:
+                incumbents[method] = row
+    return adopted
+
+
 def method_cost_incumbents_with_peers(root, settings, plan, problem, methods):
     """Optional same-RUN peer hints use the existing exact adopted-result gate.
 
-    A missing archived input or stale optional hint does not stop the local
-    package. Explicitly configured incumbents retain their strict behavior.
+    Explicitly configured incumbents retain their strict behavior.
     """
     incumbents = method_cost_incumbents(root, settings, plan, problem, methods)
     hints = settings.get('offline_peer_cost_incumbent_jobs', [])
     if not isinstance(hints,list):
         raise ValueError('Invalid peer cost hint list')
-    if hints:
-        from trottertracks.rpe_scaled_shots import settings as shot_settings
-        if len(shot_settings(problem['search']['scaled_shots'])['M']) != 1:
-            return incumbents  # Never compare prices at different horizons.
-    for hint in hints:
-        try:
-            peer = method_cost_incumbents(root, dict(settings,method_cost_incumbent_jobs=[hint]),
-                                          plan,problem,methods)
-        except (OSError,ValueError,KeyError,TypeError,ArithmeticError,sqlite3.Error,subprocess.SubprocessError):
-            continue
-        for method, row in peer.items():
-            if method not in incumbents or row['cost'] < incumbents[method]['cost']:
-                incumbents[method] = row
+    merge_cost_hints(incumbents, hints, root, settings, plan, problem, methods)
     return incumbents
+
+
+def predecessor_cost_hints(parts, methods):
+    """Cheapest adopted PASS job per method of each ended predecessor package.
+
+    The successor's declared Q3 ancestry covers every started package of the
+    earlier RUNs, including other packages. Only the read-only ended ledger is
+    opened here; each hint must still pass the exact adopted-result gate.
+    """
+    from rpe_hchain_preparation_reuse import read_ended_pbs_queue
+    from rpe_pbs_file_assignment import adopted_cost_jobs
+    hints = []
+    for part in parts:
+        try:
+            with read_ended_pbs_queue(Path(part)/'distributed/QUEUE.sqlite3') as db:
+                jobs = adopted_cost_jobs(db, set(methods))
+        except (OSError, ValueError, sqlite3.Error):
+            continue
+        hints.extend(str(Path(part)/'jobs'/method/job) for method, job in sorted(jobs.items()))
+    return hints
 
 def summary_continuation(settings):
     """New explicitly selected continuation; old PBS metadata-only stays fixed."""

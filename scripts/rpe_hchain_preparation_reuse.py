@@ -721,8 +721,6 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 request=row['request']=json.loads(row['request'])
                 prep=request['preparation'];stage=prep['stage']
                 command=prep['command']
-                if ('--spectral-signals' in command)!=(stage=='signal' and bool(settings.get('spectral_signals'))):
-                    continue
                 batch=json.loads(command[command.index('--targets')+1])
                 # The ledger already names the requested targets. Open the
                 # old plan and receipts only if this batch may fill a gap.
@@ -731,6 +729,8 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 if not needed:
                     skipped_unneeded_batches += 1
                     continue
+                if ('--spectral-signals' in command)!=(stage=='signal' and bool(settings.get('spectral_signals'))):
+                    rejected['SPECTRAL_SIGNALS_DIFFERS']+=1;continue
                 if (digest(request)!=row['request_sha256'] or
                         json.loads(row['contract'])['evaluation'].get('fixed_plan_sha256')!=settings['plan']['sha256'] or
                         prep['source']!=settings['provider_source'] or
@@ -751,12 +751,14 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                         continue
                     last_packet_sha = packet_sha
                 if not _matching_packet(packet,plan):rejected['PACKET_DIFFERS']+=1;continue
-                matching=[]
+                matching=[];present=False
                 for cell,index,name in leaves(packet,stage,batch):
                     key=(stage,cell['id'],index)
-                    if targets.get(key)==cell and not (run/name).exists():
-                        matching.append((key,cell,name))
-                if not matching:continue
+                    if targets.get(key)==cell:
+                        if (run/name).exists():present=True
+                        else:matching.append((key,cell,name))
+                if not matching:
+                    rejected['TARGET_ALREADY_PRESENT' if present else 'PACKET_TARGET_DIFFERS']+=1;continue
                 expected=preparation_request(packet,packet_sha,stage,batch,source=settings['provider_source'],
                     assets=settings['assets'],spectral_signals=bool(settings.get('spectral_signals')),
                     openblas_coretype=core)['preparation']
@@ -773,7 +775,8 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 if old_runtime!=new_runtime or prep['command']!=expected['command']:
                     rejected['RUNTIME_OR_COMMAND_DIFFERS']+=1;continue
                 process,outcome,receipt=_completion(prior,row)
-                if outcome.get('status')!='PREPARATION_COMPLETE':continue
+                if outcome.get('status')!='PREPARATION_COMPLETE':
+                    rejected['OUTCOME_NOT_COMPLETE']+=1;continue
                 row['eligibility'] = json.loads(row['eligibility'])
                 artifacts = preparation_result_manifest(row, process, outcome)
                 runtime=receipt['runtime'];environment=receipt['numerical_environment']
@@ -782,8 +785,9 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                         runtime['packages']!=prep['runtime_requirements']['packages'] or
                         environment.get('OPENBLAS_CORETYPE')!=core or
                         any(environment.get(k)!='1' for k in ('OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS'))):
-                    continue
-                if set(artifacts)!=set(prep['outputs']):continue
+                    rejected['RECEIPT_RUNTIME_DIFFERS']+=1;continue
+                if set(artifacts)!=set(prep['outputs']):
+                    rejected['OUTPUT_MANIFEST_DIFFERS']+=1;continue
                 for key,cell,name in matching:
                     manifest = {name: artifacts[name]}
                     sidecar = None
@@ -796,19 +800,20 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                     except FileNotFoundError:
                         rejected['INVALID_OR_UNAVAILABLE_RECEIPT'] += 1
                         continue
-                    if value.get('owner')!=plan['owner'] or value.get('candidate')!=cell:
-                        continue
+                    # Count each exact-identity mismatch by its first differing field.
+                    expected_fields=[('owner',plan['owner']),('candidate',cell)]
                     if stage!='signal':
-                        cohort=plan.get('price_cohort','H6_SCOPE_'+plan['owner'])
-                        if (value.get('index')!=key[2] or value.get('cohort')!=cohort
-                                or value.get('compiler')!=plan['compiler']):
-                            continue
-                        if sidecar is not None:
-                            event=value.get('events',{})
-                            if (event.get('sha256')!=manifest[sidecar] or event.get('file')!=Path(sidecar).name
-                                    or old.missing([manifest[sidecar]])
-                                    or event.get('size_bytes')!=old.path(manifest[sidecar]).stat().st_size):
-                                continue
+                        expected_fields+=[('index',key[2]),('cohort',plan.get('price_cohort','H6_SCOPE_'+plan['owner'])),
+                                          ('compiler',plan['compiler'])]
+                    differs=next((field for field,expected in expected_fields if value.get(field)!=expected),None)
+                    if differs is not None:
+                        rejected['LEAF_'+differs.upper()+'_DIFFERS']+=1;continue
+                    if sidecar is not None:
+                        event=value.get('events',{})
+                        if (event.get('sha256')!=manifest[sidecar] or event.get('file')!=Path(sidecar).name
+                                or old.missing([manifest[sidecar]])
+                                or event.get('size_bytes')!=old.path(manifest[sidecar]).stat().st_size):
+                            rejected['LEAF_EVENTS_DIFFERS']+=1;continue
                     staged[key] = dict(stage=key[0], cell=key[1], index=key[2], prior_run=str(prior),
                                        job_id=row['job_id'], attempt_id=row['attempt_id'],
                                        request_sha256=row['request_sha256'], completion_sha256=row['completion_sha256'],

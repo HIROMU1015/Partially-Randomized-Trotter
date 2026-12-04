@@ -348,12 +348,23 @@ def submit_adaptive_signals(executor, plan, adaptive, run, worker, settings, bud
             dynamic_ranks[job] = min(dispatch_preparation_order('signal',cell,(0,1)) for _,cell,_ in batch)
 
 
+def price_dependencies(plan, worker, case, designs):
+    """Price cells a case needs, by the fixed provider's dependency identity
+    (direct anchors versus shared fitted anchors/holdout)."""
+    for cell in case["rounds"]:
+        design = designs.get(worker.group_key(cell))
+        if not design: continue
+        dependencies = (x for x in design["anchors"] if x["id"] == cell["id"]) if design["mode"] == "DIRECT" else (*design["anchors"], design.get("holdout"))
+        for dep in dependencies:
+            if dep is not None:
+                yield dep["id"]
+
+
 def approximate_price_priorities(plan, worker, screen):
     """Best already-available approximate RZ of each price dependency.
 
     No new estimate, evaluation or pruning is introduced. A missing estimate
-    does not exclude the cell. The existing fixed provider defines dependency
-    identity (direct anchors versus shared fitted anchors/holdout).
+    does not exclude the cell.
     """
     estimates = getattr(getattr(screen, "approximation", None), "estimates", {})
     if not estimates:
@@ -371,15 +382,54 @@ def approximate_price_priorities(plan, worker, screen):
         except (TypeError, ValueError, KeyError, ZeroDivisionError):
             continue
         if cost <= 0: continue
-        for cell in case["rounds"]:
-            design = designs.get(worker.group_key(cell))
-            if not design: continue
-            dependencies = (x for x in design["anchors"] if x["id"] == cell["id"]) if design["mode"] == "DIRECT" else (*design["anchors"], design.get("holdout"))
-            for dep in dependencies:
-                if dep is not None:
-                    key=dep["id"]
-                    result[key]=min(result.get(key,cost),cost)
+        for key in price_dependencies(plan, worker, case, designs):
+            result[key]=min(result.get(key,cost),cost)
     return result
+
+
+def cost_floor_deferred_prices(plan, worker, screen, ceilings):
+    """Price cells needed only by candidates whose proven cost floor exceeds the ceiling.
+
+    The floor is the price screen's receipt-based lower bound (observed price
+    paths times each round's minimum shots), never an approximate estimate.
+    The ceiling is the method's current adopted-PASS cost limit. This only
+    moves such leaves behind the others; no leaf is skipped or retired.
+    """
+    partial = getattr(screen, "partial_prices", None)
+    shots = getattr(screen, "minimum_shots", None)
+    if not ceilings or not partial or shots is None:
+        return set()
+    excluded = getattr(screen, "state", {}).get("excluded", {})
+    designs = {worker.design_key(d): d for d in plan["designs"]}
+    needed, beyond = set(), set()
+    for case in plan["cases"]:
+        if case["id"] in excluded:
+            continue
+        ceiling = ceilings.get(case["method"])
+        try:
+            over = ceiling is not None and sum(partial.get(cell["id"], 0) * shots[cell["m"]]
+                                               for cell in case["rounds"]) > ceiling
+        except (KeyError, IndexError, TypeError):
+            return set()  # Unknown screen layout: keep the existing order.
+        (beyond if over else needed).update(price_dependencies(plan, worker, case, designs))
+    return beyond - needed
+
+
+def method_cost_ceilings(plan, incumbents, results):
+    """Each method's lowest adopted-PASS cost at the fixed scope horizon."""
+    ceilings = {}
+    rows = list((incumbents or {}).items())
+    rows += [(m, best) for m, value in (results or {}).items()
+             if (best := (value.get("scaled_shots") or {}).get("all_M_best")) is not None]
+    for method, row in rows:
+        if row.get("M", plan["scope"].get("M")) != plan["scope"].get("M"):
+            continue  # Never compare prices at different horizons.
+        try:
+            cost = optimizer.frac(row["cost"])
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            continue
+        ceilings[method] = min(ceilings.get(method, cost), cost)
+    return ceilings
 
 
 def dispatch_preparation_order(kind, cell, base_priority, cost=None, *, small_price_size=64):
@@ -419,11 +469,16 @@ def preparation_priority_descriptors(graph, executor):
     return descriptors
 
 
-def preparation_priorities(graph, executor, plan, run, worker, screen=None, *, small_price_size=64, descriptors=None):
-    """Re-rank the frozen tasks using saved completion filenames, never resize them."""
+def preparation_priorities(graph, executor, plan, run, worker, screen=None, *, small_price_size=64, descriptors=None,
+                           ceilings=None):
+    """Re-rank the frozen tasks using saved completion filenames, never resize them.
+
+    Prices needed only by candidates proven above the method ceiling go last.
+    """
     priority = getattr(worker,(plan.get('provider_contract') or {}).get('priority_function','h8_preparation_priority'))(plan,run,circuit_size)
     inputs = {stage: planned_inputs(plan, stage) for stage in scope.STAGES}
     costs = approximate_price_priorities(plan, worker, screen)
+    deferred = cost_floor_deferred_prices(plan, worker, screen, ceilings)
     ranks = {}
     if descriptors is None:
         descriptors = preparation_priority_descriptors(graph, executor)
@@ -432,6 +487,8 @@ def preparation_priorities(graph, executor, plan, run, worker, screen=None, *, s
         rank = min(dispatch_preparation_order(kind, inputs[stage][cid],
                     priority((kind, inputs[stage][cid], index, None, plan['owner'])), costs.get(cid),
                     small_price_size=small_price_size) for cid, index in targets)
+        if kind == 'price' and deferred and all(cid in deferred for cid, _ in targets):
+            rank = (3, *rank)
         ranks[job] = rank
     return ranks
 
@@ -1024,6 +1081,16 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                               seconds=round(time.monotonic()-coverage_started, 3))), flush=True)
     if settings.get('pbs_q3_predecessors'):
         pbs_history = list(pbs_history_io.predecessors(settings, full_plan, worker))
+        # Earlier RUNs' adopted PASS costs (all packages) may only lower the
+        # method ceilings, through the same exact gate as same-RUN peer hints.
+        ceilings_started = time.monotonic()
+        hints = legacy_io.predecessor_cost_hints([part for _, part, _, _ in pbs_history], spec['methods'])
+        adopted = legacy_io.merge_cost_hints(cost_incumbents, hints, root, settings, plan, problem, spec['methods'],
+                                             ended=True)
+        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='cost_incumbents', hints=len(hints),
+                              adopted=adopted, ceilings={m: optimizer.jsonable(r['cost'])
+                                                         for m, r in sorted(cost_incumbents.items())},
+                              seconds=round(time.monotonic()-ceilings_started, 3))), flush=True)
     if settings.get('adaptive_kappa') is True and 'PR_DF' in spec['methods']:
         from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
         checkpoint = run/'ADAPTIVE_CASES.json'
@@ -1228,7 +1295,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             raise ValueError("small_price_priority_size must be positive")
         priority_descriptors = preparation_priority_descriptors(graph, executor)
         ranks = preparation_priorities(graph, executor, plan, run, worker, screen,
-            small_price_size=small_price_size, descriptors=priority_descriptors)
+            small_price_size=small_price_size, descriptors=priority_descriptors,
+            ceilings=method_cost_ceilings(plan, cost_incumbents, results))
         # The rank table is complete before graph registration begins. Large
         # independent graphs must not keep already eligible leaves idle while
         # the remaining leaves are registered on the shared filesystem.
@@ -1303,7 +1371,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         withheld[job] = receipt
                 if priority_dirty and time.monotonic() - last_priority_refresh >= 30:
                     ranks=preparation_priorities(graph, executor, initial_price_plan or plan, run, worker, screen,
-                        small_price_size=small_price_size, descriptors=priority_descriptors)
+                        small_price_size=small_price_size, descriptors=priority_descriptors,
+                        ceilings=method_cost_ceilings(plan, cost_incumbents, results))
                     install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
                     last_priority_refresh = time.monotonic()
                     priority_dirty = False

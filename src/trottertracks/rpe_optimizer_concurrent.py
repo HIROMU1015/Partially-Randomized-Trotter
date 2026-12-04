@@ -1075,6 +1075,17 @@ class ConcurrentExecutor(O.Executor):
         return (getattr(self, 'standby', None) and not self.state.failure and not self.state.closed
                 and self._standby_method_turn() and self._standby_has_capacity())
 
+    def _standby_has_task(self, proposal):
+        """An already reserved, running or finished proposal needs no _enqueue.
+
+        The selector re-offers its whole standby each cycle. Skipping these
+        avoids per-dependency ledger reads and a false refill record.
+        """
+        job = self.job_dir(proposal)  # route lookup stays outside the lock
+        with self.state.cv:
+            task = self.state.tasks.get(job)
+            return task is not None and task.status != 'CANCELLED'
+
     def _fill_standby(self):
         # Prepare the next jobs while the current ones run. Advance past
         # duplicates and holds so a completion never revisits the same work.
@@ -1084,6 +1095,8 @@ class ConcurrentExecutor(O.Executor):
                 if not self._standby_can_fill():
                     break
                 proposal = self.standby.popleft()
+            if self._standby_has_task(proposal):
+                continue
             if self._enqueue(proposal) is False:
                 with self.state.cv:
                     if self._budget_reserved() or self._user_stop_requested():
@@ -3058,11 +3071,11 @@ class DistributedExecutor(ConcurrentExecutor):
         # requests are still in dry-check. Leave pending proposals unreserved.
         waiting = []
         checking = []
-        added = 0
         retry_at = None
         with self.state.cv:
             revision = getattr(self.state, 'probe_revision', 0)
             standby = getattr(self, 'standby', None)
+            before = self.state.metrics['submitted']
         while True:
             with self.state.cv:
                 if getattr(self, 'standby', None) is not standby or not self._standby_can_fill():
@@ -3072,6 +3085,10 @@ class DistributedExecutor(ConcurrentExecutor):
                     waiting.clear()
                     break
                 proposal = self.standby.popleft()
+            if self._standby_has_task(proposal):
+                getattr(self,'_standby_short_check_started',{}).pop(
+                    (proposal.get('configuration_id'),tuple(proposal.get('vector',()))),None)
+                continue
             now=time.monotonic()
             deadline=self._standby_priority_deadline(proposal,checking,now)
             if deadline is not None:
@@ -3093,13 +3110,14 @@ class DistributedExecutor(ConcurrentExecutor):
                     break
             else:
                 getattr(self,'_standby_short_check_started',{}).pop(key,None)
-                if task:added += 1
         with self.state.cv:
             if waiting and self.standby is standby:
                 standby.extendleft(reversed(waiting))
                 self._awaiting_probe_revision = revision
                 # Admission can return without publishing a dry-check result.
                 self._standby_probe_retry_at = retry_at
+            # Count only new durable reservations, as the base refill does.
+            added = self.state.metrics['submitted'] - before
         if added:
             self.log(event='Q3_STANDBY_REFILL', added=added, remaining=len(self.standby))
 
@@ -4571,7 +4589,9 @@ class DistributedExecutor(ConcurrentExecutor):
                             or checked >= self._live_readiness_window()
                             or not self._live_readiness_has_room()):
                         break
-                if self.has_job(proposal) or not self._candidate_preparation_ready(proposal):
+                # An in-memory task already answers has_job without a ledger read.
+                if (self._standby_has_task(proposal) or self.has_job(proposal)
+                        or not self._candidate_preparation_ready(proposal)):
                     continue
                 route = self.route(proposal['configuration_id'])
                 if route is None:

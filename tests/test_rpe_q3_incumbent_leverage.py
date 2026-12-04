@@ -224,8 +224,8 @@ def test_standby_refill_does_not_reserve_very_large_job_while_short_check_is_pen
         attempts.append(p['configuration_id'])
         return concurrent._CHECK_PENDING if p is light else True
     ex=SimpleNamespace(q3_time_priority=True,live_readiness_pool=True,controller_parallel=True,
-        standby=deque([light,heavy,another]),state=SimpleNamespace(cv=threading.Condition()),
-        _enqueue=enqueue,_budget_reserved=lambda:False,_user_stop_requested=lambda:False,
+        standby=deque([light,heavy,another]),state=SimpleNamespace(cv=threading.Condition(),metrics={'submitted':0}),
+        _enqueue=enqueue,_standby_has_task=lambda _:False,_budget_reserved=lambda:False,_user_stop_requested=lambda:False,
         _live_readiness_window=lambda:4,log=lambda **_:None)
     ex._standby_can_fill=lambda:bool(ex.standby)
     ex._standby_priority_deadline=MethodType(concurrent.DistributedExecutor._standby_priority_deadline,ex)

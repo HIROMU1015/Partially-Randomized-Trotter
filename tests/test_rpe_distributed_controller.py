@@ -1846,6 +1846,79 @@ class ControllerFailures(unittest.TestCase):
         finally:
             gate.set()
 
+    def repeated_standby_cycles(self, ex, cycles=3):
+        """Offer one standby several times; count only work after the first cycle."""
+        view = ex.for_method('PR_PAULI')
+        ex.state.budgets['PR_PAULI'] = 8
+        proposals = [self.proposal(f'standby-{i}') for i in range(3)]
+        for proposal in proposals:
+            ex.preparation_dependencies[proposal['configuration_id']] = ['prep-dependency']
+        calls = dict(enqueue=0, rows=0)
+        events = []
+        store_row = ex.store.row
+        selector = threading.get_ident()
+        def row(job_id):
+            # Count the selector's own reads, not asynchronous readiness I/O.
+            calls['rows'] += threading.get_ident() == selector
+            return store_row(job_id)
+        def preparation_result(job_id, **_):
+            row(job_id)  # the real dependency check reads the shared ledger
+            return dict(status='PREPARATION_COMPLETE')
+        enqueue = view._enqueue
+        def counted_enqueue(*args, **kwargs):
+            calls['enqueue'] += 1
+            return enqueue(*args, **kwargs)
+        def log(**event):
+            events.append(event)
+        ex.store.row = row
+        view.preparation_result = preparation_result
+        view._enqueue = counted_enqueue
+        view.log = log
+        view.prefetch_standby(None, proposals)
+        with ex.state.cv:
+            self.assertTrue(ex.state.cv.wait_for(lambda: ex.store.counts('PR_PAULI') == 3, timeout=3))
+        first = dict(calls, refills=sum(e['event'] == 'Q3_STANDBY_REFILL' for e in events))
+        self.assertGreaterEqual(first['refills'], 1)  # live dry-checks may settle in parts
+        self.assertGreater(first['enqueue'], 0)
+        for _ in range(cycles):
+            view.prefetch_standby(None, proposals)
+        self.assertEqual(calls['enqueue'], first['enqueue'])
+        self.assertEqual(calls['rows'], first['rows'])
+        self.assertEqual(sum(e['event'] == 'Q3_STANDBY_REFILL' for e in events), first['refills'])
+        self.assertEqual(sum(e['event'] == 'ENQUEUE' for e in events), 3)
+        self.assertEqual(ex.store.counts('PR_PAULI'), 3)
+        # A new proposal is still reserved, and only it is reported.
+        view.prefetch_standby(None, [*proposals, self.proposal('standby-new')])
+        with ex.state.cv:
+            self.assertTrue(ex.state.cv.wait_for(lambda: ex.store.counts('PR_PAULI') == 4, timeout=3))
+        refills = [e for e in events if e['event'] == 'Q3_STANDBY_REFILL']
+        self.assertEqual(len(refills), first['refills'] + 1)
+        self.assertEqual(refills[-1]['added'], 1)
+        self.assertEqual(calls['enqueue'], first['enqueue'] + 1)
+
+    def test_repeated_standby_skips_existing_tasks_without_ledger_reads(self):
+        self.repeated_standby_cycles(self.executor(capacity=8))
+
+    def test_repeated_live_standby_skips_existing_tasks_without_ledger_reads(self):
+        ex = self.executor(capacity=8, controller_queue_first=True, work_conserving_search=True,
+            live_q3_readiness=True, host_eligibility=dict(schema='RPE_Q3_HOST_ELIGIBILITY_V1', jobs={}))
+        def check(executor, request, job, decision, *, publish):
+            return dict(decision, eligible_host_ids=['server1'], host_fingerprints={'server1': 'fixture'})
+        with patch('trottertracks.rpe_live_q3_readiness.probe', side_effect=check):
+            view = ex.for_method('PR_PAULI')
+            self.assertTrue(view.live_readiness_pool)
+            original = DistributedExecutor._fill_standby
+            def settled(self_view):
+                # Let the asynchronous dry-checks of the first cycle finish.
+                for _ in range(50):
+                    original(self_view)
+                    if not self_view.standby:
+                        return
+                    with ex.state.cv:
+                        ex.state.cv.wait(.05)
+            with patch.object(DistributedExecutor, '_fill_standby', settled):
+                self.repeated_standby_cycles(ex)
+
     def test_work_conserving_records_distinct_idle_slot_reasons(self):
         from trottertracks.rpe_preparation_queue import normalize_preparation_request
         from trottertracks.rpe_q3_timing import read_lines
