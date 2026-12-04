@@ -12,6 +12,7 @@ import sys
 import types
 
 from . import baseline_signal_pipeline as C
+from .rpe_q3_evaluation import valid_raw_mean
 
 A_SOURCE = 'fefd548ecd56f60d72031b3d385f6f5e6ee95d06'
 B_SOURCE = 'b9b9ffa6233db9dd2b413dc07b27e7039324c666'
@@ -239,7 +240,7 @@ def pr_means(request, records):
             mean['status']=record['status']
             if record['status']=='LOCAL_FINITE_MEAN_NOT_RMSE_QUALIFIED' and record['numerical'].get('gate_pass') is True:
                 sig=record['signal']; values=[sig[k][a] for k in ('raw','corrected','reference') for a in ('real','imag')]+[sig['log_B']]
-                if not all(type(v) in (int,float) and math.isfinite(v) for v in values) or max(abs(sig['raw'][a]) for a in ('real','imag'))>1:
+                if not valid_raw_mean(sig['raw']) or not all(type(v) in (int,float) and math.isfinite(v) for v in values):
                     mean['status']='NUMERICAL_RANGE_UNRESOLVED'
                 else:
                     mean.update(raw=deepcopy(sig['raw']),corrected=deepcopy(sig['corrected']),reference=deepcopy(sig['reference']),

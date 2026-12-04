@@ -162,9 +162,13 @@ def resolve(config, requested):
     scope = requested["scope"]
     keys(scope, {"system", "methods", "stop", "preparation_budgets", "execution_hosts", "pbs_reservations",
                  "adaptive_shots", "adaptive_price_calibration", "adaptive_kappa_planning", "adaptive_kappa", "widths_to_two",
-                 "q3_evaluation_policy"}, "scope")
+                 "q3_evaluation_policy", "exploratory_cost"}, "scope")
     try:
         settings = deepcopy(config["hchain"])
+        if 'exploratory_cost' in scope:
+            if type(scope['exploratory_cost']) is not bool:
+                raise ValueError('exploratory_cost must be a boolean')
+            settings['exploratory_cost'] = scope['exploratory_cost']
         if "adaptive_price_calibration" in scope:
             if type(scope["adaptive_price_calibration"]) is not bool:
                 raise ValueError("adaptive_price_calibration must be a boolean")
@@ -181,6 +185,10 @@ def resolve(config, requested):
             if scope.get('adaptive_price_calibration') is False:
                 raise ValueError('Adaptive κ requires the common same-step price model for new schedules')
             settings.update(adaptive_price_calibration=True, adaptive_kappa_planning=True)
+        if settings.get('exploratory_cost') is True:
+            if scope.get('adaptive_price_calibration') is False or settings.get('saved_price_screen'):
+                raise ValueError('Exploratory cost requires adaptive price calibration without a legacy price screen')
+            settings['adaptive_price_calibration'] = True
         from .rpe_release_registry import common_worker_policy
         policy = common_worker_policy(config.get("release_worker_policy"))
         if settings.get("pbs_nodes", 0) > 0 and "pbs_offline_search" in policy:
@@ -197,6 +205,7 @@ def resolve(config, requested):
             raise ValueError("Requested methods differ from the fixed H-chain plan")
         if settings.get('adaptive_kappa') is True and 'PR_DF' in methods:
             from .rpe_hchain_mapper import family_key, _frac
+            from .rpe_schedule_search import INITIAL_ABSOLUTE_KAPPA
             mapping = plan.get('adaptive_kappa_mapper')
             families = {}
             wanted = set(settings.get('case_ids', (c['id'] for c in plan['cases'])))
@@ -205,7 +214,7 @@ def resolve(config, requested):
                     if not isinstance(mapping, dict) or str(case['prefix']) not in mapping:
                         raise ValueError('Adaptive PLAN must retain exact mapper values from fixed provider startup')
                     families.setdefault(family_key(case), set()).add(_frac(case['kappa']))
-            if not families or any(values != {1, 2, 4} for values in families.values()):
+            if not families or any(values != set(INITIAL_ABSOLUTE_KAPPA) for values in families.values()):
                 raise ValueError('Adaptive κ requires a complete seed family (κ=1,2,4) in the selected fixed PLAN')
         if "widths_to_two" in scope:
             from .rpe_hchain_adaptive_scope import seed_scope
@@ -320,6 +329,11 @@ def resolve(config, requested):
             raise ValueError('Declare batch_sizes for the fixed preparation stages')
         canonical = dict(system=system, methods=methods, hchain_scope=frozen, execution_hosts=host_ids,
                          preparation_budgets=prep, stop=stop)
+        if 'exploratory_cost' in settings:
+            canonical['exploratory_cost'] = settings['exploratory_cost']
+        if settings.get('exploratory_cost') is True:
+            problem['search']['exploratory_cost'] = True
+            canonical['adaptive_price_calibration'] = True
         if "q3_evaluation_policy" in scope:
             from .rpe_q3_evaluation import policy as evaluation_policy
             selected_evaluation = evaluation_policy(scope['q3_evaluation_policy'])

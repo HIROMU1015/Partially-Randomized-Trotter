@@ -5,12 +5,12 @@ logical κ points are selected by the same rule as the physical-schedule driver.
 """
 from collections import defaultdict
 from copy import deepcopy
-from fractions import Fraction
 import json
 from pathlib import Path
 
 from .rpe_kappa_schedule import _frac
-from .rpe_schedule_search import adaptive_kappa_points, adaptive_point_status, width_ratios_to_two
+from .rpe_schedule_search import (INITIAL_ABSOLUTE_KAPPA, adaptive_kappa_points, adaptive_point_status,
+                                  width_ratios_to_two)
 
 
 from .rpe_hchain_mapper import family_key, physical_schedule, mapped_case, verify_mapper
@@ -23,7 +23,7 @@ def seed_scope(scope, *, width_increment=1):
     for method, rule in result['methods'].items():
         rule['width_over_h'] = list(widths)
         if method == 'PR_DF':
-            rule['kappas'] = ['1', '2', '4']
+            rule['kappas'] = [str(k) for k in INITIAL_ABSOLUTE_KAPPA]
     return result
 
 
@@ -90,7 +90,7 @@ class AdaptiveCases:
         for case in self.seed:
             if case['method'] == 'PR_DF':
                 self.families.setdefault(family_key(case), []).append(case)
-        if any({_frac(c['kappa']) for c in cs} != {Fraction(1), Fraction(2), Fraction(4)}
+        if any({_frac(c['kappa']) for c in cs} != set(INITIAL_ABSOLUTE_KAPPA)
                for cs in self.families.values()):
             raise ValueError('Each adaptive family must own all three κ seed points')
         self.waves = []

@@ -480,6 +480,14 @@ HCHAIN_CAS_INPUTS = 'HCHAIN_Q3_CAS_V1'
 HCHAIN_Q3_NAMES = ('configuration', 'signal_packet', 'registered_prices')
 
 
+def hchain_q3_input_names(route):
+    if 'price_independent' not in route:
+        return HCHAIN_Q3_NAMES
+    if route['price_independent'] is not True:
+        raise ValueError('Invalid H-chain price-independent route')
+    return HCHAIN_Q3_NAMES[:2]
+
+
 def hchain_q3_hashes(request):
     route = request.get('route', {})
     if route.get('input_storage') != HCHAIN_CAS_INPUTS:
@@ -487,7 +495,7 @@ def hchain_q3_hashes(request):
     if route.get('kind') != 'hchain_scoped_q3':
         raise ValueError('CAS input storage on non H-chain route')
     bundle = route['configurations'][request['configuration_id']]
-    if set(bundle) != set(HCHAIN_Q3_NAMES) or any(set(item) != {'sha256'} for item in bundle.values()):
+    if set(bundle) != set(hchain_q3_input_names(route)) or any(set(item) != {'sha256'} for item in bundle.values()):
         raise ValueError('Invalid H-chain CAS references')
     return {name: artifact_hash(item['sha256']) for name, item in bundle.items()}
 
@@ -497,7 +505,7 @@ def reference_hchain_q3(request, cache):
     route = request['route']
     cid = request['configuration_id']
     bundle = route['configurations'][cid]
-    if set(bundle) != set(HCHAIN_Q3_NAMES):
+    if set(bundle) != set(hchain_q3_input_names(route)):
         raise ValueError('Incomplete H-chain preparation')
     hashes = {}
     for name, item in bundle.items():

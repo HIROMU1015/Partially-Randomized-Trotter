@@ -737,6 +737,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if c.get('technical_recovery_only'):
             return None
         prices = c.get('prices')
+        scoped_price_pending = c.get('price_status') == 'WAITING_FOR_SCOPED_EXPLORATORY_PRICE'
+        if scoped_price_pending and c.get('ready') and not c.get('execution_needs'):
+            points = [r for r in rows if r['smallest_grid_k'] is not None]
+            if points and all(r['status'] == O.FAIL for r in points):
+                group['adaptive_wait'] = 'SCOPED_UPPER_GRID_PRICE_PENDING'
         if (not c.get('ready') or c.get('execution_needs') or prices is None
                 or len(prices) != 2 * (c['M'] + 1) or any(p < 0 for p in prices) or not any(prices)):
             return None
@@ -786,6 +791,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                         group['adaptive_wait'] = 'NO_COMPARABLE_FEASIBLE_INCUMBENT'
                         return None
                     if cost >= incumbent:
+                        if exploratory and c.get('price_status') == 'SOURCE_BOUND_HCHAIN_PRICES':
+                            group['adaptive_wait'] = 'SCOPED_UPPER_GRID_PROVISIONAL_COST'
+                            return None
                         group['adaptive_stop'] = dict(reason='METHOD_INCUMBENT_COST', next_k=k, cost=cost)
                         return None
                 elif best is not None and cost >= best['cost']:
@@ -1288,6 +1296,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 return 'PROVISIONAL_EVALUATED_MINIMUM' if exploratory else 'EVALUATED_MINIMUM'
             limit = best['cost']
             can_improve = walk is not None and any(g.get('adaptive_boundary_status') in walk.WAITS for g in groups)
+            can_improve = can_improve or any((g.get('adaptive_shots') or {}).get('wait') for g in groups)
             can_improve = can_improve or any(r['smallest_grid_k'] is not None and
                               (r['status'] in unresolved or exploratory and r['status'] == O.PASS and r['cost'] is None)
                               and (r['cost'] is None or r['cost'] < limit)

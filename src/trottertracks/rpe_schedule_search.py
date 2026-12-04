@@ -37,6 +37,7 @@ RULE = 'SCHEDULE_WIDE_V1'
 DEFAULTS = dict(ladder_ratio='4', explore_ratio='2', refine_ratio='33/32', exploit_per_explore=2, window='3/2',
                 upper_stop_steps=2, upper_stop_margin='1/20', max_kappa='65536', per_decision=8)
 TINY = Fraction(1, 10 ** 12)
+INITIAL_ABSOLUTE_KAPPA = tuple(map(Fraction, (1, 2, 4)))
 
 
 def width_ratios_to_two(h, increment=1):
@@ -163,8 +164,7 @@ def adaptive_kappa_points(points):
     points must settle before advancing the frontier.
     """
     by_kappa = {KS._frac(p['kappa']): p for p in points}
-    initial = (Fraction(1), Fraction(2), Fraction(4))
-    missing = [k for k in initial if k not in by_kappa]
+    missing = [k for k in INITIAL_ABSOLUTE_KAPPA if k not in by_kappa]
     if missing:
         return [(k, 'ADAPTIVE_INITIAL') for k in missing], 'OPEN'
     if any(p['status'] not in ('FEASIBLE', 'NO_FEASIBLE_FOUND', 'COST_LIMITED') for p in points):
@@ -196,13 +196,8 @@ def _adaptive_kappa_steps(index, ordered, by_kappa):
     best = ordered[index]
     if index == len(ordered) - 1:
         return [(2 * best, 'ADAPTIVE_EXTEND_UP')]
-    intervals = []
-    if index:
-        intervals.append((ordered[index - 1], best))
-    if index + 1 < len(ordered):
-        intervals.append((best, ordered[index + 1]))
     choices = []
-    for lo, hi in intervals:
+    for lo, hi in _kappa_neighbour_intervals(index, ordered):
         # All new refined values are exact decimal tenths. Search both sides
         # of the best, preferring the side with the cheaper evaluated neighbour.
         lower, upper = math.floor(10 * lo) + 1, math.ceil(10 * hi) - 1
@@ -252,7 +247,7 @@ def plan_adaptive(families, points, s):
 def kappa_seed_allowed(s, value):
     """Saved evidence becomes a candidate only when the adaptive rule selects it."""
     return kappa_allowed(s, value) and (not (s or {}).get('adaptive_absolute_kappa')
-                                       or KS._frac(value) in (1, 2, 4))
+                                       or KS._frac(value) in INITIAL_ABSOLUTE_KAPPA)
 
 
 def plan_grid(families, points, s):
@@ -304,7 +299,7 @@ def plan_adaptive_kappa(families, points, policy):
                         if p.get('closure_screening_cost') is not None), default=None)
         proposals = []
         unresolved = any(p['status'] in ('PENDING', 'IN_PROGRESS', 'UNAVAILABLE') for p in sampled.values())
-        if missing := [Fraction(k) for k in (1, 2, 4) if k not in sampled]:
+        if missing := [k for k in INITIAL_ABSOLUTE_KAPPA if k not in sampled]:
             proposals = [(k, 'INITIAL_ABSOLUTE_KAPPA') for k in missing]
         elif not unresolved:
             if best is not None:
@@ -331,14 +326,19 @@ def plan_adaptive_kappa(families, points, policy):
         families=reports, global_best=min(costs, default=None), stop=stop)
 
 
+def _kappa_neighbour_intervals(index, ordered):
+    if index > 0:
+        yield ordered[index - 1], ordered[index]
+    if index < len(ordered) - 1:
+        yield ordered[index], ordered[index + 1]
+
+
 def absolute_kappa_steps(kappa, ordered, sampled):
     position = ordered.index(kappa)
     if kappa == ordered[-1]:
         return [(2*kappa, 'DOUBLE_BEST_UPPER_KAPPA')]
-    neighbours = ([ordered[position-1]] if position > 0 else []) + [ordered[position+1]]
     steps = []
-    for neighbour in neighbours:
-        left, right = sorted((kappa, neighbour))
+    for left, right in _kappa_neighbour_intervals(position, ordered):
         midpoint = Fraction((10*left + 10*right)//2, 10)
         if left < midpoint < right and midpoint not in sampled:
             steps.append((midpoint, 'REFINE_ABSOLUTE_KAPPA'))

@@ -15,7 +15,8 @@ from pathlib import Path
 import sys
 
 from rpe_hchain_preparation_reuse import ended_pbs_preparation_part, read_ended_pbs_queue, read_ended_pbs_plan
-from rpe_hchain_q3 import METHOD_LABELS, Q3HistoryInputCache, declared_provider_contract, request_inputs
+from rpe_hchain_q3 import (Q3HistoryInputCache, declared_provider_contract, install_history_route,
+                           request_inputs, same_prepared_inputs)
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
 from trottertracks.rpe_hchain_mapper import family_key
@@ -455,7 +456,7 @@ class AdoptedReceiptMemo:
 
 # Raise whenever the accepted-history rules elided by a sealed import change.
 # tests/test_rpe_hchain_q3_route.py pins the sources this version vouches for.
-HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v1'
+HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v2'
 
 
 class PredecessorHistorySeal:
@@ -945,21 +946,12 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(),
                     or (plan.get('provider_contract') and route.get('provider_contract') !=
                         declared_provider_contract(plan['binding'],plan['provider_contract']))):
                 raise ValueError('Previous PBS Q3 route differs from fixed scope')
-            bundle = route['configurations'][cid]
             if cid in installed:
-                current = installed[cid]['configurations'][cid]
-                if {k:v['sha256'] for k,v in current.items()} != {k:v['sha256'] for k,v in bundle.items()}:
+                if not same_prepared_inputs(cid, installed[cid], route):
                     raise ValueError('Previous PBS Q3 prepared inputs conflict')
             else:
-                registry = json.loads(bundle['registered_prices']['json'])
-                axes = registry['methods'][METHOD_LABELS[method]]['axes']
-                chosen = dict(route, interpreter=sys.executable, configuration_ids=[cid], configurations={cid:bundle})
-                chosen.pop('view',None)
                 locator = record['job']+'/REQUEST.json#signal_packet'
-                rows[cid].update(ready=True,needs=[],prices=[optimizer.frac(a['unit_price_RZ']) for a in axes],
-                                 signal_source=locator,price_axes=axes,price_status='SOURCE_BOUND_HCHAIN_PRICES')
-                expected[cid] = dict(M=rows[cid]['M'],signal_source=locator)
-                routes[method].append(chosen);installed[cid]=chosen
+                installed[cid] = install_history_route(cid, method, route, locator, rows[cid], routes, expected)
             ident = key(record)
             if ident in known:
                 if any(optimizer.frac(known[ident][k]) != optimizer.frac(record[k]) for k in ('MSE_lower','MSE_upper')) or known[ident]['status'] != record['status']:

@@ -12,7 +12,8 @@ import subprocess
 import sys
 import time
 
-from rpe_hchain_q3 import METHOD_LABELS, Q3HistoryInputCache, prepared_route, request_inputs
+from rpe_hchain_q3 import (METHOD_LABELS, Q3HistoryInputCache, install_history_route, prepared_route,
+                           request_inputs, same_prepared_inputs)
 from trottertracks import rpe_method_optimizer as optimizer
 
 
@@ -609,23 +610,12 @@ def recovered_summary_records(settings, plan, history, rows, routes, expected, *
                     raise ValueError('Invalid historical Q3 retry charge')
                 seen.add(ident)
                 charges[cid if by_case else method] += 1 + retry_charges
-                bundle=route['configurations'][cid]
                 if cid in installed:
-                    current=installed[cid]['configurations'][cid]
-                    if {k:v['sha256'] for k,v in current.items()}!={k:v['sha256'] for k,v in bundle.items()}:
+                    if not same_prepared_inputs(cid, installed[cid], route):
                         rejected+=1;continue
                 else:
-                    # The current worker can consume these same inline bytes;
-                    # the recorded old interpreter/path is not a scientific input.
-                    registry=json.loads(bundle['registered_prices']['json'])
-                    axes=registry['methods'][METHOD_LABELS[method]]['axes']
-                    selected=dict(route,interpreter=sys.executable,configuration_ids=[cid],configurations={cid:bundle})
-                    selected.pop('view',None)
                     locator=str(folder/'REQUEST.json')+'#signal_packet'
-                    rows[cid].update(ready=True,needs=[],prices=[optimizer.frac(axis['unit_price_RZ']) for axis in axes],
-                                     signal_source=locator,price_axes=axes,price_status='SOURCE_BOUND_HCHAIN_PRICES')
-                    expected[cid]=dict(M=rows[cid]['M'],signal_source=locator)
-                    routes[method].append(selected);installed[cid]=selected
+                    installed[cid] = install_history_route(cid, method, route, locator, rows[cid], routes, expected)
                 records.append(dict(configuration_id=cid,N_X=request['N_X'],N_Y=request['N_Y'],status=result['status'],
                                     MSE_lower=result['MSE_lower'],MSE_upper=result['MSE_upper'],
                                     source='ACCEPTED_CENTRAL_SUMMARY',job=str(folder),

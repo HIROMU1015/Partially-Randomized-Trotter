@@ -843,6 +843,9 @@ class Executor:
         if rule.get('closure_screening_rounds'):
             entry = rule['configurations'][proposal['configuration_id']]
             identity.append(dict(df_closure_screening=entry['signal_packet']))
+        if rule.get('kind') == 'hchain_scoped_q3' and rule.get('price_independent') is True:
+            bundle = rule['configurations'][proposal['configuration_id']]
+            identity.append({name: item['sha256'] for name, item in bundle.items()})
         key = json.dumps(identity)
         return self.run_dir / 'jobs' / self.method / hashlib.sha256(key.encode()).hexdigest()[:20]
 
@@ -866,8 +869,10 @@ class Executor:
 
     def request(self, proposal, job, rule):
         nx, ny = split(proposal['vector'])
+        price_independent = rule.get('kind') == 'hchain_scoped_q3' and rule.get('price_independent') is True
         return dict(request_id=job.name, method=self.method, configuration_id=proposal['configuration_id'], N_X=nx, N_Y=ny,
-                    cost=None if proposal['cost'] is None else enc(proposal['cost']), origin=proposal['origin'], route=rule,
+                    cost=None if price_independent or proposal['cost'] is None else enc(proposal['cost']),
+                    origin=proposal['origin'], route=rule,
                     expected=self.expected_for(proposal['configuration_id'], rule), optimizer_source=self.optimizer_source)
 
     def run_adapter(self, job, rule, mode):
@@ -901,8 +906,8 @@ class Executor:
         entry = (rule.get('configurations') or {}).get(source_cid)
         if rule.get('kind') == 'hchain_scoped_q3' and entry is not None:
             import hashlib
-            from .rpe_preparation_artifacts import artifact_hash, HCHAIN_CAS_INPUTS, HCHAIN_Q3_NAMES
-            if set(entry) != set(HCHAIN_Q3_NAMES):
+            from .rpe_preparation_artifacts import artifact_hash, HCHAIN_CAS_INPUTS, hchain_q3_input_names
+            if set(entry) != set(hchain_q3_input_names(rule)):
                 raise ValueError('Incomplete H-chain prepared inputs')
             storage = rule.get('input_storage')
             if storage not in (None, HCHAIN_CAS_INPUTS):

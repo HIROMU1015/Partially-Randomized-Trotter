@@ -35,6 +35,10 @@ def load_q3_helper(name):
     return module
 
 
+EVALUATION = load_q3_helper('rpe_q3_evaluation')
+INPUTS = load_q3_helper('rpe_preparation_artifacts')
+
+
 def read(path):
     return json.loads(path.read_bytes())
 
@@ -144,12 +148,12 @@ def supported_binding(binding,contract=None):
 
 def prepared_route(entry, price_path, *, owner, target, binding, interpreter, view=None, provider_contract=None):
     """Pack one candidate's existing, checksummed configuration and round inputs."""
-    price_path = Path(price_path)
     documents = {
         "configuration": (Path(entry["configuration"]), entry["configuration_sha256"]),
         "signal_packet": (Path(entry["signal_packet"]), entry["signal_packet_sha256"]),
-        "registered_prices": (price_path, None),
     }
+    if price_path is not None:
+        documents["registered_prices"] = (Path(price_path), None)
     bundle = {}
     for name, (path, expected) in documents.items():
         raw = path.read_bytes()
@@ -161,6 +165,8 @@ def prepared_route(entry, price_path, *, owner, target, binding, interpreter, vi
     route = dict(kind=KIND, interpreter=interpreter, view_commit=RISK_COMMIT,
                  scope_owner=owner, target_energy=target, binding=binding,
                  configuration_ids=[cid], configurations={cid: bundle})
+    if price_path is None:
+        route['price_independent'] = True
     if provider_contract is not None:
         route['provider_contract']=declared_provider_contract(binding,provider_contract)
     if view is not None:
@@ -175,6 +181,68 @@ def prepared_case(provider, directory, plan, case, models, *, interpreter, view=
                            binding=plan["binding"], interpreter=interpreter, view=view,
                            provider_contract=plan.get("provider_contract"))
     return axes, entry, route
+
+
+def prepared_signals(provider, run, plan, case, *, interpreter):
+    """Publish the fixed signal receipt independently of price preparation."""
+    from trottertracks.rpe_method_optimizer import enc
+
+    cid, method = case['id'], case['method']
+    horizon = case.get('M', plan['scope']['M'])
+    h = float(exact_price(plan['scope']['h']))
+    signals, rounds = [], []
+    for cell in case['rounds']:
+        raw = provider.read(run / 'signals' / (cell['id'] + '.json'))
+        if raw['owner'] != plan['owner'] or raw['candidate'] != cell:
+            raise ValueError('Scoped signal belongs to a different physical schedule')
+        validate_raw_mean(raw['signal']['raw'])
+        signals.append(dict(m=cell['m'], candidate=cell, signal=raw['signal']))
+        rounds.append(dict(m=cell['m'], q_PF=cell['q'], R_outer=cell['R_outer'],
+                           actual_delta_pf=cell['actual_step']))
+    if [row['m'] for row in rounds] != list(range(horizon + 1)):
+        raise ValueError('Scoped Q3 requires all requested rounds')
+    folder = run / 'cases' / cid
+    folder.mkdir(parents=True, exist_ok=True)
+    config, packet = folder / 'CONFIGURATION.json', folder / 'SIGNALS.json'
+    evaluation = dict(binding=plan['binding'], M=horizon, formula=case['formula'], L_D=case['prefix'],
+                      h=enc(Fraction(h)), delta_pf=enc(Fraction(h) * exact_price(case['width_over_h'])))
+    provider.retain(config, dict(id=cid, spec=evaluation, rounds=rounds))
+    provider.retain(packet, dict(status='SIGNAL_PACKETS_READY', target=plan['target'], h=h, M=horizon,
+                                 compiler=plan['compiler'], run_id=plan['owner'], scope_owner=plan['owner'],
+                                 methods={METHOD_LABELS[method]: signals}))
+    entry = dict(configuration_id=cid, configuration=str(config), configuration_sha256=provider.sha(config),
+                 signal_packet=str(packet), signal_packet_sha256=provider.sha(packet))
+    route = prepared_route(entry, None, owner=plan['owner'], target=plan['target'], binding=plan['binding'],
+                           interpreter=interpreter, provider_contract=plan.get('provider_contract'))
+    return entry, route
+
+
+def same_prepared_inputs(cid, left, right):
+    current, previous = (route['configurations'][cid] for route in (left, right))
+    # A validated price registry does not alter the scientific inputs.
+    names = ('configuration', 'signal_packet') if any(
+        route.get('price_independent') is True for route in (left, right)) else current.keys() | previous.keys()
+    return all(name in current and name in previous and current[name]['sha256'] == previous[name]['sha256']
+               for name in names)
+
+
+def install_history_route(cid, method, route, locator, row, routes, expected):
+    from trottertracks.rpe_method_optimizer import frac
+
+    bundle = route['configurations'][cid]
+    selected = dict(route, interpreter=sys.executable, configuration_ids=[cid], configurations={cid: bundle})
+    selected.pop('view', None)
+    row.update(ready=True, needs=[], signal_source=locator)
+    if route.get('price_independent') is True:
+        row.update(prices=None, price_status='WAITING_FOR_SCOPED_EXPLORATORY_PRICE')
+    else:
+        registry = json.loads(bundle['registered_prices']['json'])
+        axes = registry['methods'][METHOD_LABELS[method]]['axes']
+        row.update(prices=[frac(axis['unit_price_RZ']) for axis in axes], price_axes=axes,
+                   price_status='SOURCE_BOUND_HCHAIN_PRICES')
+    expected[cid] = dict(M=row['M'], signal_source=locator)
+    routes[method].append(selected)
+    return selected
 
 
 def verified_input_document(name, sha, raw):
@@ -253,7 +321,7 @@ def request_inputs(request, *, expected_compiler=None, read_inline_input=None):
     storage = route.get("input_storage")
     if storage not in (None, "HCHAIN_Q3_CAS_V1"):
         raise ValueError("Unknown H-chain input storage")
-    if set(bundle) != {"configuration", "signal_packet", "registered_prices"}:
+    if set(bundle) != set(INPUTS.hchain_q3_input_names(route)):
         raise ValueError("Incomplete H-chain prepared inputs")
     for name, item in bundle.items():
         sha = item["sha256"]
@@ -267,7 +335,8 @@ def request_inputs(request, *, expected_compiler=None, read_inline_input=None):
         else:
             raw = item["json"].encode("utf-8")
         documents[name] = verified_input_document(name, sha, raw)
-    config, signals, registry = (documents[name] for name in ("configuration", "signal_packet", "registered_prices"))
+    config, signals = documents["configuration"], documents["signal_packet"]
+    price_independent = route.get('price_independent') is True
     name = METHOD_LABELS[request["method"]]
     M, h, target = signals["M"], signals["h"], signals["target"]
     if expected_compiler is not None and signals["compiler"] != expected_compiler:
@@ -287,37 +356,52 @@ def request_inputs(request, *, expected_compiler=None, read_inline_input=None):
         raise ValueError("Scoped Q3 requires all requested rounds")
     for config_round, row in zip(config["rounds"], method_rows, strict=True):
         candidate = row.get("candidate")
-        mean = row["signal"]["raw"]
-        if set(mean) != {"real", "imag"} or any(not math.isfinite(v) or abs(v) > 1 for v in mean.values()):
-            raise ValueError("Invalid binary64 raw measurement mean")
+        validate_raw_mean(row['signal']['raw'])
         if (row["m"] != config_round["m"] or candidate is not None
                 and (candidate["q"] != config_round["q_PF"] or candidate["R_outer"] != config_round["R_outer"]
                      or candidate["formula"] != config["spec"]["formula"]
                      or candidate["prefix"] != config["spec"]["L_D"])):
             raise ValueError("Signal schedule differs from the canonical candidate")
+        if price_independent and (candidate is None or candidate['m'] != row['m']
+                or candidate['actual_step'] != config_round['actual_delta_pf']):
+            raise ValueError('Signal round or physical step differs from the canonical candidate')
     shots = request["N_X"]
     if len(shots) != M + 1 or shots != request["N_Y"] or any(type(n) is not int or n <= 0 for n in shots):
         raise ValueError("The scoped evaluator requires a positive symmetric allocation")
     signal_sha = bundle["signal_packet"]["sha256"]
-    price = check_registered_prices(registry, signal_sha, signals["compiler"], name, M)
-    if price["configuration_id"] != cid or price["configuration_sha256"] != bundle["configuration"]["sha256"]:
-        raise ValueError("Registered prices belong to a different configuration")
-    for row in price["axes"]:
-        if row["kind"] == "CONDITIONAL_STEP_TRANSFER_PRICE":
-            raise ValueError("Scoped Q3 requires a model calibrated at the physical step")
-        if row["kind"] == "CONDITIONAL_COMPILED_PRICE_MODEL":
-            step = config["rounds"][row["m"]]["actual_delta_pf"]
-            evidence = row["price_evidence"]
-            if evidence.get("calibration_step") != step or evidence.get("target_step") != step:
-                raise ValueError("Price calibration differs from the physical step")
-    cost = sum(shots[row["m"]] * exact_price(row["unit_price_RZ"]) for row in price["axes"])
-    if cost != exact_price(request["cost"]):
-        raise ValueError("Registered prices do not reproduce the Q3 request cost")
+    if price_independent:
+        if request['cost'] is not None or exact_price(config['spec']['h']) != Fraction(h):
+            raise ValueError('Price-independent Q3 request differs from its signal contract')
+    else:
+        validate_request_price(request, bundle, config, signals, documents['registered_prices'], name, M)
     source = dict(view_commit=RISK_COMMIT, source_job=owner, signal_packet_sha256=signal_sha,
                   configuration_id=cid, evaluator="rpe_total_risk", route=KIND)
     identity = dict(configuration_id=cid, M=M, contract_matches=True,
                     allocation=[dict(m=m, N_X=n, N_Y=n) for m, n in enumerate(shots)])
     return name, method_rows, shots, h, target, source, identity
+
+
+def validate_raw_mean(mean):
+    if not EVALUATION.valid_raw_mean(mean):
+        raise ValueError('Invalid binary64 raw measurement mean')
+
+
+def validate_request_price(request, bundle, config, signals, registry, method, horizon):
+    price = check_registered_prices(registry, bundle['signal_packet']['sha256'], signals['compiler'], method, horizon)
+    if (price['configuration_id'] != request['configuration_id']
+            or price['configuration_sha256'] != bundle['configuration']['sha256']):
+        raise ValueError('Registered prices belong to a different configuration')
+    for row in price['axes']:
+        if row['kind'] == 'CONDITIONAL_STEP_TRANSFER_PRICE':
+            raise ValueError('Scoped Q3 requires a model calibrated at the physical step')
+        if row['kind'] == 'CONDITIONAL_COMPILED_PRICE_MODEL':
+            step = config['rounds'][row['m']]['actual_delta_pf']
+            evidence = row['price_evidence']
+            if evidence.get('calibration_step') != step or evidence.get('target_step') != step:
+                raise ValueError('Price calibration differs from the physical step')
+    cost = sum(request['N_X'][row['m']] * exact_price(row['unit_price_RZ']) for row in price['axes'])
+    if cost != exact_price(request['cost']):
+        raise ValueError('Registered prices do not reproduce the Q3 request cost')
 
 
 @contextmanager
@@ -461,14 +545,13 @@ def run(request, output, mode):
     kernel = None
     risk_loaded = False
     if (request.get('execution_profile') or {}).get('q3_evaluation_policy') is not None:
-        evaluation = load_q3_helper('rpe_q3_evaluation')
-        selected_policy = evaluation.request_policy(request)
+        selected_policy = EVALUATION.request_policy(request)
         if request.get('origin', {}).get('kind') != 'RPE_SCALED_SHOTS_V1':
             raise ValueError('Adaptive Q3 evaluation requires scaled-shot inputs')
         raw_rows = [dict(m=row['m'], N_X=n, N_Y=n, raw=row['signal']['raw'])
                     for row, n in zip(rows, shots, strict=True)]
         candidate_kernel = load_q3_helper('rpe_large_shot_bounds')
-        if evaluation.use_finite_support(raw_rows, candidate_kernel):
+        if EVALUATION.use_finite_support(raw_rows, candidate_kernel):
             fixed_risk_imports(request)
             risk_loaded = True
             from trottertracks import rpe_deterministic_risk as D

@@ -27,18 +27,20 @@ def write(path, data):
     return hashlib.sha256(raw).hexdigest()
 
 
-def prepared(tmp_path, cid, *, owner="fixture", horizon=0, raw_real=1.0):
+def prepared(tmp_path, cid, *, owner="fixture", horizon=0, raw_real=1.0, price_independent=False):
     inputs = tmp_path / cid
     inputs.mkdir()
     config, signals, prices = (inputs / name for name in ("configuration", "signals", "prices"))
     binding = dict(system="H8", rank=28, hamiltonian="synthetic")
-    config_sha = write(config, dict(id=cid, spec=dict(binding=binding, M=horizon, formula="S2", L_D=4),
+    config_sha = write(config, dict(id=cid, spec=dict(binding=binding, M=horizon, formula="S2", L_D=4,
+                                                    h=optimizer.enc(Fraction(0.1))),
                                    rounds=[dict(m=m, q_PF=1, R_outer=1, actual_delta_pf=0.1)
                                            for m in range(horizon + 1)]))
     signals_sha = write(signals, dict(M=horizon, h=0.1, target=-1.0, status="SIGNAL_PACKETS_READY",
                                     scope_owner=owner, run_id=owner, compiler="test",
                                     methods={"PR-DF": [dict(m=m, candidate=dict(q=1, R_outer=1,
-                                        formula="S2", prefix=4), signal=dict(raw=dict(real=raw_real, imag=0.0)))
+                                        formula="S2", prefix=4, m=m, actual_step=0.1),
+                                        signal=dict(raw=dict(real=raw_real, imag=0.0)))
                                         for m in range(horizon + 1)]}))
     entry = dict(configuration=str(config), configuration_sha256=config_sha,
                  configuration_id=cid, signal_packet=str(signals), signal_packet_sha256=signals_sha)
@@ -46,7 +48,7 @@ def prepared(tmp_path, cid, *, owner="fixture", horizon=0, raw_real=1.0):
                  status="ADMITTED", unit_price_RZ=10) for m in range(horizon + 1) for axis in ("X", "Y")]
     write(prices, dict(compiler="test", signal_packet_sha256=signals_sha,
                        methods={"PR-DF": dict(entry, axes=axes)}))
-    route = hchain.prepared_route(entry, prices, owner=owner, target=-1.0, binding=binding,
+    route = hchain.prepared_route(entry, None if price_independent else prices, owner=owner, target=-1.0, binding=binding,
                                   interpreter=sys.executable)
     shutil.rmtree(inputs)
     return route
@@ -165,11 +167,15 @@ def test_historical_dry_check_handles_finite_support_integer_limit(tmp_path, mon
 
 
 @pytest.mark.parametrize("cas", [False, True])
-def test_prepared_q3_uses_shared_assignment_and_completion_on_two_workers(tmp_path, monkeypatch, cas):
+@pytest.mark.parametrize("price_independent", [False, True])
+def test_prepared_q3_uses_shared_assignment_and_completion_on_two_workers(tmp_path, monkeypatch, cas,
+                                                                         price_independent):
     cids = ("early", "later")
-    routes = {"PR_DF": [prepared(tmp_path, cid) for cid in cids]}
+    routes = {"PR_DF": [prepared(tmp_path, cid, price_independent=price_independent) for cid in cids]}
     expected = {cid: dict(M=0) for cid in cids}
     problem = dict(accuracy=dict(epsilon_E_decimal=hchain.EPSILON), target=dict(energy_ha=-1.0), rpe=dict(M=0))
+    if price_independent:
+        problem['search'] = {'exploratory_cost': True}
     source = worker.head(ROOT)
     server = SimpleNamespace(server_address=("127.0.0.1", 1), shutdown=lambda: None, server_close=lambda: None)
     monkeypatch.setattr(transport, "serve", lambda *args: (server, SimpleNamespace(join=lambda: None)))
@@ -208,7 +214,7 @@ def test_prepared_q3_uses_shared_assignment_and_completion_on_two_workers(tmp_pa
                 from trottertracks.rpe_preparation_artifacts import hchain_q3_hashes, worker_cache, resolve_hchain_q3
                 profile["work_dir"] = str(tmp_path / host / "work")
                 hashes = hchain_q3_hashes(request)
-                assert len(hashes) == 3
+                assert len(hashes) == (2 if price_independent else 3)
                 assert all("json" not in entry for entry in request["route"]["configurations"][request["configuration_id"]].values())
                 cache = worker_cache(profile)
                 cache.put(executor.rpc("/v1/artifacts/get", dict(host_id=host, hashes=list(hashes.values())))["blobs"])
@@ -233,6 +239,12 @@ def test_prepared_q3_uses_shared_assignment_and_completion_on_two_workers(tmp_pa
             assert executor.rpc("/v1/complete", completion) == {"ok": True, "duplicate": False}
             assert executor.rpc("/v1/complete", completion) == {"ok": True, "duplicate": True}
             assert method.answer(proposal)["status"] == optimizer.PASS
+        if price_independent:
+            for proposal in proposals:
+                repriced = dict(proposal, cost=Fraction(100))
+                result = method.answer(repriced)
+                assert result['status'] == optimizer.PASS and result['calls'] == 0
+            return
         from rpe_hchain_legacy import method_cost_incumbents, method_cost_incumbents_with_peers
 
         incumbent_job = method.job_dir(proposals[0])
@@ -325,6 +337,24 @@ def test_hchain_cas_exact_input_equivalence_and_missing_corrupt_bytes(tmp_path):
         hchain.request_inputs(resolved)
     with pytest.raises(ValueError, match="Corrupt cached artifact"):
         resolve_hchain_q3(dict(ref), profile)
+
+
+def test_price_independent_q3_request_is_stable_after_repricing(tmp_path):
+    cid = 'unpriced'
+    route = prepared(tmp_path, cid, price_independent=True)
+    problem = dict(accuracy=dict(epsilon_E_decimal=hchain.EPSILON), target=dict(energy_ha=-1), rpe=dict(M=0))
+    executor = optimizer.Executor(ROOT, tmp_path/'run', {'PR_DF': [route]}, {cid: dict(M=0)}, problem)
+    executor.method = 'PR_DF'
+    proposal = dict(configuration_id=cid, vector=(1, 1), cost=None, origin=dict(M=0))
+    repriced = dict(proposal, cost=40)
+    job = executor.job_dir(proposal)
+    request = executor.request(proposal, job, route)
+    assert executor.job_dir(repriced) == job
+    assert executor.request(repriced, job, route) == request
+    assert request['cost'] is None
+    assert hchain.request_inputs(request)[-1]['contract_matches']
+    with pytest.raises(ValueError, match='signal contract'):
+        hchain.request_inputs(dict(request, cost=40))
 
 
 @pytest.mark.parametrize("pipeline", [False, True])
@@ -523,7 +553,8 @@ def test_ended_pbs_history_keeps_charges_without_shared_sqlite_locks(tmp_path, m
 
 @pytest.mark.parametrize('cas',[False, True])
 @pytest.mark.parametrize('legacy_owner',[False, True])
-def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner):
+@pytest.mark.parametrize('price_independent',[False, True])
+def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner, price_independent):
     """No solver: preserve an exact old adaptive allocation after a repartition."""
     import sqlite3
     from trottertracks.rpe_q3_store import digest
@@ -546,8 +577,11 @@ def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner)
     other=mapped_case(plan,seeds[3],'1.5',mapper,plan['adaptive_kappa_mapper'])
     for case in (dynamic,other):old._add(case)
     old.waves=[[dynamic,other]]
-    cid=dynamic['id']; route=prepared(tmp_path,cid,owner='legacy-case-owner' if legacy_owner else plan['owner'])
-    request=dict(request_id='oldjob',method='PR_DF',configuration_id=cid,N_X=[1],N_Y=[1],cost=20,
+    cid=dynamic['id']
+    route=prepared(tmp_path,cid,owner='legacy-case-owner' if legacy_owner else plan['owner'],
+                   price_independent=price_independent)
+    request=dict(request_id='oldjob',method='PR_DF',configuration_id=cid,N_X=[1],N_Y=[1],
+                 cost=None if price_independent else 20,
                  expected=dict(configuration_id=cid,M=0),route=route)
     identity=hchain.request_inputs(request)[-1]
     distributed=part/'distributed';distributed.mkdir()
@@ -605,6 +639,8 @@ def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner)
     assert (cached.hits,cached.misses)==(0,1)
     cached.save()
     assert records[0]['MSE_lower']==0 and rows[cid]['ready']
+    if price_independent and not legacy_owner:
+        assert rows[cid]['prices'] is None
     assert routes['PR_DF'][0]['configurations']==route['configurations']
     cached=history.TransferValidationCache(tmp_path/'transfer-cache.json')
     assert history.recover(plan,sources,rows,routes,expected,records,transfer_cache=cached)==([],[],{'PR_DF':2})
@@ -711,8 +747,10 @@ def test_history_seal_version_pins_the_elided_acceptance_rules():
     import rpe_hchain_pbs_history as history
     from trottertracks import rpe_q3_coordinator as coordinator
     rules = (history._accepted_receipt, history._adopted_summary, history._same_bound_pair,
-             history.raw_history, hchain.request_inputs, coordinator.verified_staged_result,
+             history.raw_history, hchain.request_inputs, hchain.validate_request_price,
+             hchain.validate_raw_mean, hchain.EVALUATION.valid_raw_mean,
+             hchain.INPUTS.hchain_q3_input_names, coordinator.verified_staged_result,
              optimizer.job_outcome)
-    pinned = {'hchain-pbs-history-seal-v1': 'e940cade2254b04aec581dccdef1c3a65777663d7b4fae2321029ed2da000bbc'}
+    pinned = {'hchain-pbs-history-seal-v2': '6d08cdac1ab7d4dcb8b3d644dc38581972ceffacabb988bfae743e1d5c4cd3d4'}
     source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
     assert pinned.get(history.HISTORY_SEAL_VERSION) == source

@@ -8,6 +8,12 @@ VERIFICATION_WORK = 55043173
 TRANSITION_WORK = 141559036
 
 
+def valid_raw_mean(mean):
+    """Check the two binary64 measurement means before building count laws."""
+    return (isinstance(mean, dict) and set(mean) == {'real', 'imag'}
+            and all(type(value) in (int, float) and -1 <= value <= 1 for value in mean.values()))
+
+
 def policy(value):
     if value not in (None, ADAPTIVE):
         raise ValueError('Unknown Q3 evaluation policy')

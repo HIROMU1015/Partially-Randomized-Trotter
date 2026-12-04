@@ -1081,6 +1081,132 @@ def test_q3_evaluation_policy_is_fixed_on_the_normal_scope(tmp_path):
         scope=dict(system='H8')))[1]['executor']
 
 
+def test_exploratory_cost_pins_the_q3_first_policy(tmp_path):
+    _, options = fixed_scope(tmp_path)
+    options['pbs_nodes'] = 0
+    path = tmp_path/'template.json'
+    central.write(path, dict(max_new_q3_per_method={'FULL_PF': 0}, executor=dict(
+        scheduler='concurrent', distributed=dict(local_worker=dict(host_id='local', slots=1)))))
+    config = dict(hchain=options, round=str(path))
+    request = dict(action='preview', scope=dict(system='H8', exploratory_cost=True))
+    problem, spec, canonical = scope.resolve(config, request)
+    assert problem['search']['exploratory_cost'] is True
+    for declaration in (spec['hchain'], canonical):
+        assert declaration['exploratory_cost'] is True and declaration['adaptive_price_calibration'] is True
+    with pytest.raises(central.RequestError, match='without a legacy price screen'):
+        scope.resolve(dict(config, hchain=dict(options, saved_price_screen=True)), request)
+
+
+def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monkeypatch):
+    from trottertracks import rpe_hchain_adaptive_price as calibration
+    import rpe_hchain_preparation_reuse as reuse
+
+    plan, options = fixed_scope(tmp_path)
+    plan['scope']['h'] = '1/8'
+    cells = {case['rounds'][0]['id']: case['rounds'][0] for case in plan['cases']}
+    for cell in cells.values():
+        cell.update(m=0, actual_step=optimizer.enc(Fraction(1, 8)))
+    options.update(exploratory_cost=True, adaptive_price_calibration=True, pbs_nodes=0,
+                   batch_sizes=dict(signal=1, compile=1))
+    problem = dict(accuracy=dict(epsilon_E_decimal='0.00159360010199040'),
+                   search=dict(exploratory_cost=True, scaled_shots={}))
+    spec = dict(hchain=options, methods=['FULL_PF'], science_approved=True,
+                max_new_q3_per_method={'FULL_PF': 'UNLIMITED'}, executor=dict(
+                    distributed=dict(preparation={'budgets': {'signal': 'UNLIMITED', 'compile': 1}})))
+    run = tmp_path/'run'
+    run.mkdir()
+    monkeypatch.setattr(hchain, 'selected_plan', lambda *_: (plan, plan['cases']))
+    monkeypatch.setattr(scope, 'provider_root', lambda *_: ROOT)
+    monkeypatch.setattr(reuse, 'seed_prior_worker_resources', lambda *_a, **_k: None)
+    monkeypatch.setattr(hchain, 'publish_search_view', lambda *_a, **_k: None)
+    monkeypatch.setattr(hchain, 'finish_block', lambda *_a, **_k: None)
+
+    def select(p, cases):
+        required = {cell['id'] for case in cases for cell in case['rounds']}
+        return dict(p, cases=cases, designs=[d for d in p['designs'] if d['anchors'][0]['id'] in required])
+
+    def sha(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def candidate_inputs(run, plan, case, models):
+        cid = case['id']
+        assert (run/'prices'/f"{case['rounds'][0]['id']}-0.json").is_file()
+        folder = run/'cases'/cid
+        config, signal = folder/'CONFIGURATION.json', folder/'SIGNALS.json'
+        entry = dict(configuration_id=cid, configuration=str(config), configuration_sha256=sha(config),
+                     signal_packet=str(signal), signal_packet_sha256=sha(signal))
+        axes = [dict(m=0, axis=axis, kind='DIRECT_COMPILED_RZ', price_evidence={'fixture': True},
+                     status='ADMITTED', unit_price_RZ=7) for axis in ('X', 'Y')]
+        price = folder/'REGISTERED_PRICES.json'
+        central.write(price, dict(compiler=plan['compiler'], signal_packet_sha256=sha(signal),
+                                  methods={'Full PF': dict(entry, axes=axes)}))
+        return axes, entry, price
+
+    provider = SimpleNamespace(select_cases=select, read=central.load, sha=sha, retain=central.write,
+        price_models=lambda *_a, **_k: ({}, {}), path_count=lambda *_: 1, candidate_inputs=candidate_inputs,
+        ready_batch=lambda p, *_a, **_k: select(p, [case for case in p['cases']
+            if (run/'prices'/f"{case['rounds'][0]['id']}-0.json").is_file()]))
+    worker = SimpleNamespace(h8_preparation_priority=lambda *_: lambda __: (0, 1))
+    monkeypatch.setattr(hchain, 'load_provider', lambda *_: (provider, worker))
+    monkeypatch.setattr(calibration, 'designs', lambda cases, _: [
+        dict(mode='DIRECT', anchors=case['rounds'], holdout=None, adaptive_holdouts=[]) for case in cases])
+
+    submitted, science_routes, priced = [], {}, []
+
+    def register(graph, **_):
+        initial = {task['name']: task['request']['preparation']['outputs'][0] for task in graph['tasks']}
+        assert len(initial) == 2 and all(name.startswith('signals/') for name in initial.values())
+        return initial
+
+    def submit(request, *, budget, **_):
+        name, = request['preparation']['outputs']
+        assert budget == 1 and HOSTS[0] in science_routes
+        submitted.append(name)
+        return name
+
+    def receive(executor, job, run):
+        if job.startswith('signals/'):
+            central.write(run/job, dict(owner=plan['owner'], candidate=cells[Path(job).stem],
+                                       signal=dict(raw=dict(real=0.9, imag=0.1))))
+        else:
+            central.write(run/job, {'fixture': True})
+        return {'status': 'PREPARATION_COMPLETE'}
+
+    executor = SimpleNamespace(_user_stop_requested=lambda: False, state=SimpleNamespace(cv=Condition(), failure=None),
+        artifact_cache=ArtifactCache(run/'cas'), source_manifest=dict(commit='fixture', files={}),
+        store=SimpleNamespace(failed_preparation_imports=lambda: [], rows_for=lambda _: {}),
+        configure_preparation_graph=register, submit_preparation=submit,
+        ready_preparations=lambda jobs, **_: sorted(jobs), finish=lambda: None)
+    monkeypatch.setattr(hchain, 'publish_preparation', receive)
+
+    def optimize(root, problem, *, context, **_):
+        outcomes = []
+        for row in context['candidates']:
+            cid = row['configuration_id']
+            if not row['ready']:
+                continue
+            rule = next(rule for rule in executor.routes['FULL_PF'] if cid in rule['configuration_ids'])
+            assert rule['price_independent'] is True
+            science_routes.setdefault(cid, rule)
+            assert rule is science_routes[cid]
+            if row['prices'] is not None:
+                priced.append(cid)
+                assert row['prices'] == [7, 7]
+            status = optimizer.PASS if cid == HOSTS[0] else optimizer.FAIL
+            outcomes.append(dict(configuration_id=cid, prices=row['prices'],
+                                 allocations=[dict(status=status, smallest_grid_k=0)]))
+        return {'FULL_PF': dict(by_configuration=outcomes, stop_reason='EXPLORATORY_GRID_COMPLETE')}
+
+    def factory(root, run, routes, expected, problem, spec):
+        executor.routes, executor.expected = routes, expected
+        return executor, optimize
+
+    hchain.run_round(ROOT, run, problem, spec, [], make_executor=factory)
+    assert set(science_routes) == set(HOSTS)
+    assert submitted == [f'prices/{HOSTS[0]}-physical-0.json']
+    assert priced == [HOSTS[0]]
+
+
 def test_new_non_pbs_scope_selects_only_explicit_relay_hosts(tmp_path):
     _, options = fixed_scope(tmp_path)
     options['pbs_nodes'] = 0

@@ -153,7 +153,7 @@ def resolve(config, request):
     keys(scope, {'system', 'methods', 'per_method', 'shots', 'stop', 'preparation_budgets', 'scaled_shots', 'widths_to_two',
                  'adaptive_kappa', 'adaptive_shots', 'adaptive_price_calibration', 'adaptive_price_validation',
                  'pbs_walltime_overrides', 'execution_hosts', 'exploration_order', 'pbs_reservations', 'optimization_rule',
-                 'q3_evaluation_policy'}, 'scope')
+                 'q3_evaluation_policy', 'exploratory_cost'}, 'scope')
     problem = load(config['problem']); spec = load(config['round'])
     if config.get('release_worker_policy'):
         from .rpe_release_registry import common_worker_policy
@@ -521,6 +521,12 @@ def resolve(config, request):
         canonical['exploration_order'] = scope['exploration_order']
         spec.setdefault('search_overrides', {})['coarse_axes'] = coarse_axes(axes)
     shots = scope.get('shots', 'auto')
+    if 'exploratory_cost' in scope:
+        if scope['exploratory_cost'] is not True or problem.get('problem', {}).get('system') != 'H4':
+            raise RequestError('scope.exploratory_cost', 'use true for the historical H4 scaled-shot search')
+        if config.get('scaled_shots_default') is not True and 'scaled_shots' not in scope:
+            raise RequestError('scope.exploratory_cost', 'the selected search must use scaled shots')
+        canonical['exploratory_cost'] = True
     if config.get('scaled_shots_default') is True or 'scaled_shots' in scope:
         from . import rpe_scaled_shots as scaled
         if shots != 'auto':
