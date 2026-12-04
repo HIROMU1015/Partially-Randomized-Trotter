@@ -1296,7 +1296,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             directory, history = legacy
             legacy = directory, legacy_io.selected_history(history, rows)
         legacy_io.restore_receipts(run, legacy, plan=seed_plan if "case_ids" in settings else None,
-                                   available_only=legacy_io.summary_continuation(settings))
+                                   available_only=legacy_io.summary_continuation(settings),
+                                   cache_path=run/'LEGACY_RECEIPT_HASH_CACHE.json')
         legacy_io.install(plan, legacy, rows, routes, expected, input_cache=history_inputs)
         if legacy_io.summary_continuation(settings):
             legacy=legacy[0],legacy_io.recovered_summary_holds(settings,legacy[1],rows)
@@ -1328,7 +1329,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     pbs_holds = []
     if pbs_history:
         recovery_started = time.monotonic()
-        transfer_cache = pbs_history_io.TransferValidationCache(run/'PBS_PREDECESSOR_TRANSFER_CACHE.json')
+        transfer_cache = pbs_history_io.predecessor_transfer_cache(run, pbs_history)
         recovered, pbs_holds, charged = pbs_history_io.recover(
             full_plan, pbs_history, rows, routes, expected, extra,
             seed_aliases=adaptive.aliases if adaptive is not None else (), input_cache=history_inputs,

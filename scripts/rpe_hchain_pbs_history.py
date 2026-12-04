@@ -156,6 +156,89 @@ class TransferValidationCache:
                 self.cache_device = self.cache_mtime = None
 
 
+class PredecessorTransferValidationCache:
+    """Borrow exact byte checks from settled ancestor/sibling cache files.
+
+    The validator, completion, file signature, device and freshness cutoff
+    are still independently checked for each hit. Never copy raw entries
+    from another cache into a newly timestamped file without that check.
+    """
+    def __init__(self, path, previous=()):
+        self.primary = TransferValidationCache(path)
+        self._previous_paths = tuple(dict.fromkeys(map(Path, previous)))
+        self._previous = None
+
+    @property
+    def previous(self):
+        # A warm same-RUN restart already has the exact checks in primary;
+        # do not reopen every ancestor cache unless an entry is missing.
+        if self._previous is None:
+            self._previous = []
+            for candidate in self._previous_paths:
+                try:
+                    if candidate != self.primary.path and candidate.is_file():
+                        cache = TransferValidationCache(candidate)
+                        if cache.entries and cache.validator == self.primary.validator:
+                            self._previous.append(cache)
+                except OSError:
+                    continue  # optional prior cache, never a start fence
+        return self._previous
+
+    @property
+    def hits(self):
+        return self.primary.hits
+
+    @property
+    def misses(self):
+        return self.primary.misses
+
+    def verify(self, stage, job, completion):
+        primary = self.primary
+        key = str(stage)
+        if key in primary.entries:
+            return primary.verify(stage, job, completion)
+        candidates = [cache for cache in self.previous if key in cache.entries]
+        if candidates:
+            signature = primary._signature(stage, job) if primary.validator else None
+            if signature is not None:
+                expected = dict(completion=completion, signature=signature[0])
+                for cache in candidates:
+                    if (cache.entries[key] == expected and
+                            cache.cache_device == signature[2] and cache.cache_mtime is not None
+                            and cache.cache_mtime-signature[1] >= 1_000_000_000):
+                        # An observed identity change during the recheck
+                        # invalidates the hit, not just cache persistence.
+                        if primary._signature(stage,job) != signature:
+                            break
+                        # Only persist entries older than the receiver's own
+                        # fixed ROUND, with the same stability check as a miss.
+                        if (primary.reference_device == signature[2] and
+                                primary.reference_time is not None and
+                                primary.reference_time-signature[1] >= 1_000_000_000):
+                            if primary.entries.get(key) != expected:
+                                primary.entries[key] = expected
+                                primary.dirty = True
+                        primary.hits += 1
+                        return True
+        return primary.verify(stage, job, completion)
+
+    def save(self):
+        self.primary.save()
+
+
+def predecessor_transfer_cache(run, sources):
+    run = Path(run)
+    paths = [part/name for _,part,_,_ in sources for name in
+             ('PBS_PREDECESSOR_TRANSFER_CACHE.json','PBS_RELEASE_TRANSFER_CACHE.json')]
+    # Each sibling publishes its cache atomically; the cache is only advisory.
+    try:
+        paths.extend(p/'PBS_PREDECESSOR_TRANSFER_CACHE.json' for p in run.parent.iterdir()
+                     if p != run and p.is_dir())
+    except OSError:
+        pass
+    return PredecessorTransferValidationCache(run/'PBS_PREDECESSOR_TRANSFER_CACHE.json', paths)
+
+
 def check_predecessor_coverage(settings):
     """Verify the declared ended ancestry and started siblings on the PBS filesystem."""
     kinds = ('pbs_preparation_predecessors', 'pbs_q3_predecessors')
@@ -334,7 +417,7 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
             raise ValueError('Previous PBS Q3 jobs have no queue')
         return
     inputs = Q3HistoryInputCache() if input_cache is None else input_cache
-    with read_ended_pbs_queue(queue) as db:
+    with read_ended_pbs_queue(queue,bulk=True) as db:
         retry = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
             retry = dict(db.execute("SELECT job_id,sum(json_extract(detail,'$.charged')) FROM events "
@@ -497,7 +580,27 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(),
                      (not h.get('technical_recovery') or key(h) not in held_vectors)], dict(spent)
 
 
-def charge_inventory(part, *, accepted_validation_holds=None):
+def release_transfer_cache(part, ended_sessions):
+    """Reuse exact transfer-byte checks across settled same-RUN releases.
+
+    The matched SESSION_END files are newer than this session's writes.
+    Their shared-filesystem ctime, not a node's wall clock, allows the
+    existing conservative transfer validator to persist current-run hits.
+    """
+    part = Path(part)
+    cache = TransferValidationCache(part/'PBS_RELEASE_TRANSFER_CACHE.json')
+    try:
+        device = part.stat().st_dev
+        ends = [Path(path).stat() for path in ended_sessions]
+        times = [info.st_ctime_ns for info in ends if info.st_dev == device]
+        if times:
+            cache.reference_device, cache.reference_time = device, max(times)
+    except OSError:
+        pass  # no newer reference: keep ordinary validation
+    return cache
+
+
+def charge_inventory(part, *, accepted_validation_holds=None, transfer_cache=None):
     """Compact per-seed charges for planning a finite successor budget."""
     from trottertracks.rpe_hchain_scope import fixed_plan, provider_root
     from run_rpe_hchain_round import load_provider
@@ -510,7 +613,7 @@ def charge_inventory(part, *, accepted_validation_holds=None):
         adaptive = AdaptiveCases(plan,seeds,worker,part/'ADAPTIVE_CASES.json',
                                  settings['plan']['sha256'],preserve_seed=bool(settings.get('legacy')))
     charges = Counter()
-    for cid, _, _, hold, amount in raw_history(part,seeds,adaptive):
+    for cid, _, _, hold, amount in raw_history(part,seeds,adaptive,transfer_cache=transfer_cache):
         charges[cid] += amount
         if (accepted_validation_holds is not None and hold and hold['state'] == 'ACCEPTED'
                 and not hold['technical_recovery']):

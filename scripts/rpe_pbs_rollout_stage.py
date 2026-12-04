@@ -75,7 +75,8 @@ target=Path(manifest['target'])
 def git(path,*args,**kw):
     return subprocess.check_output(['git','-c','gc.autoDetach=false','-c','maintenance.auto=false','-C',str(path),*args],stderr=subprocess.PIPE,**kw)
 def verify(path):
-    if (path.resolve()!=path or git(path,'rev-parse','HEAD').decode().strip()!=manifest['head']
+    if (path.resolve()!=path or Path(git(path,'rev-parse','--show-toplevel').decode().strip())!=path
+            or git(path,'rev-parse','HEAD').decode().strip()!=manifest['head']
             or git(path,'diff','--name-only',manifest['head'],'--')
             or not (path/'scripts/rpe_pbs_file_assignment.py').is_file()):
         raise ValueError('Fixed transport runtime differs')
@@ -110,4 +111,30 @@ if update.get('launcher'):
     publish(directory/'launcher.pyz',Path(binding['path']),binding['sha256'])
 publish(directory/'UPDATE.json',release_file,sha(directory/'UPDATE.json'))
 print(json.dumps(dict(status='STAGED',source=manifest['head'],path=str(target),job=job)))
+"""
+
+
+# The private incoming directory belongs only to this invocation. Clean it
+# from the staging process itself (also on a confirmed placement failure),
+# rather than opening another SSH connection or assuming a lost reply ended it.
+STAGE_AND_CLEAN = r"""
+import os,re,shutil,socket,sys
+from pathlib import Path
+_incoming=Path(sys.argv[1])
+_release=Path(sys.argv[2])
+_job,_node=sys.argv[-2:]
+if (os.environ.get('PBS_JOBID')!=_job
+        or socket.gethostname().split('.')[0].lower()!=_node.split('.')[0].lower()
+        or _node.split('.')[0].lower() not in {n.split('.')[0].lower() for n in Path(os.environ['PBS_NODEFILE']).read_text().split()}):
+    raise ValueError('Stage must execute inside the selected PBS allocation')
+if (_incoming.parent!=_release.parent or not re.fullmatch(r'\.rollout-stage-[0-9a-f]{32}',_incoming.name)
+        or _incoming.resolve()!=_incoming or not _incoming.is_dir()):
+    raise ValueError('Expected this rollout private incoming directory')
+try:
+    exec(compile("""+repr(STAGE)+r""",'<rollout-stage>','exec'))
+finally:
+    try:
+        shutil.rmtree(_incoming)
+    except OSError as error:
+        print('Private stage cleanup requires reconciliation: '+str(_incoming)+': '+str(error),file=sys.stderr)
 """

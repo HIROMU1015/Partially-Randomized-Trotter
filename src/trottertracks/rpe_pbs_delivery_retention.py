@@ -1,4 +1,5 @@
 """Lossless PBS delivery-cache reclamation; never removes unresolved inputs."""
+from bisect import bisect_right
 from contextlib import closing
 import fcntl
 import hashlib
@@ -22,6 +23,7 @@ HASH = re.compile(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])')
 # Avoid rebuilding the same incompressible active batch every maintenance pass.
 _NO_SAVINGS_UNTIL = {}
 _SHARED_REPAIR_AFTER = {}
+_SHARED_REPAIR_CURSOR = {}
 
 
 def read(path):
@@ -238,29 +240,62 @@ def _reconcile_shared_delivery(part, *, active, max_bundles):
     archived = {}
     saved = 0
     examined = 0
-    for sha in sorted(delivery_hashes(part)):
+    try:
+        indexed = delivery_hashes(part)
+    except FileNotFoundError:
+        if active:
+            raise
+        indexed = set()  # no archive/deletion authorisation, only exact CAS sharing
+    # Ended packages may contain CAS objects copied before delivery-index
+    # creation (or retained for other preparation/Q3 inputs). Share their
+    # exact live duplicates too, but never archive/delete unindexed objects.
+    hashes = sorted(indexed if active else indexed | set(reader.hashes()))
+    offset = bisect_right(hashes,_SHARED_REPAIR_CURSOR.get(part,''))
+    last = None
+    complete = True
+    for sha in hashes[offset:]:
         if storage_stopping() or examined >= max_bundles:
+            complete = False
             break
         duplicate = shared/sha[:2]/sha
         original = central/sha[:2]/sha
         try:
             info = duplicate.lstat()
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            if (not stat.S_ISREG(info.st_mode) or (active and info.st_nlink != 1)
                     or info.st_size < 1024**2 or duplicate.resolve() != duplicate):
                 continue
             if original.is_file():
+                if not active:
+                    other = original.lstat()
+                    if ((other.st_dev,other.st_ino)==(info.st_dev,info.st_ino)
+                            or info.st_nlink>1 and other.st_nlink>1):
+                        continue  # already shared, or no private inode to free
                 examined += 1
-                saved += share_cached_copy(duplicate,original,sha)
+                last = sha
+                amount = share_cached_copy(duplicate,original,sha)
+                if not active and not amount and info.st_nlink > 1:
+                    amount = share_cached_copy(original,duplicate,sha)
+                saved += amount
+                continue
+            if sha not in indexed or info.st_nlink != 1:
                 continue
             item = reader._archived(sha,catalogs=catalogs)
             if item is not None and item[0] == central and item[1][2].get('kind') == 'DELIVERY_CACHE':
+                examined += 1
+                last = sha
                 archived[sha] = item[1][0]
         except (FileNotFoundError, NotADirectoryError):
             continue
-    if not archived or storage_stopping() or examined >= max_bundles:
+    # A bounded batch with no savings (e.g. incompatible file metadata) must
+    # not starve later hashes on every scheduled maintenance pass.
+    if complete:
+        _SHARED_REPAIR_CURSOR.pop(part,None)
+    elif last is not None:
+        _SHARED_REPAIR_CURSOR[part] = last
+    if not archived or storage_stopping():
         return saved
     selected = candidates(part,True,active=active,selected_hashes=archived,
-                          max_bundles=max_bundles-examined,shared_cache=True)
+                          max_bundles=len(archived),shared_cache=True)
     verified = []
     for sha, info in selected:
         if storage_stopping():
@@ -295,6 +330,11 @@ def _reconcile_shared_delivery(part, *, active, max_bundles):
     return saved
 
 
+def shared_repair_pending(part):
+    """A pressure-driven pass reached its batch boundary, not a cold scope."""
+    return Path(part).absolute() in _SHARED_REPAIR_CURSOR
+
+
 def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, active=False,
             reconcile_shared=True, throttle_shared=False):
     part = Path(part).absolute()
@@ -327,6 +367,9 @@ def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, act
                     for key,expiry in list(_SHARED_REPAIR_AFTER.items()):
                         if expiry <= now:
                             _SHARED_REPAIR_AFTER.pop(key,None)
+        index=part/'preparation/BUNDLE_CACHE.jsonl'
+        if not active and not index.exists() and not index.is_symlink():
+            return dict(status='NO_UNREFERENCED_BUNDLES')
         selected = candidates(part,preserve_referenced,active=active,max_bundles=max_bundles)
         if not selected:
             return dict(status='NO_UNREFERENCED_BUNDLES')

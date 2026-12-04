@@ -990,6 +990,11 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
     monkeypatch.setattr(history,'charge_inventory',counted)
     assert assignment.ended_inventory(plan_path,prepared_run['sessions'],reuse_release_charges=True)==held_inventory
     assert calls == []
+    ownership=assignment.ended_inventory(plan_path,prepared_run['sessions'],ownership_only=True)
+    assert ownership['ownership_only'] is True and ownership['status']=='PASS'
+    assert 'q3_charges' not in ownership['packages'][part.name] and calls==[]
+    with pytest.raises(ValueError,match='inventory differs'):
+        assignment.check_interrupted_inventory(ownership,plan,root,prepared_run['sessions'],release_update=True)
     import fcntl
     with (part/'OWNER.lock').open('rb') as owner:
         fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -1849,10 +1854,12 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     args=SimpleNamespace(prior=prior,output=output,release_file=release_file,
         remote_release_file=Path('/fixed/update.json'),remote_packet=['/fixed/inbox'],
         node=[h+'='+j+'@'+n for h,(j,n) in nodes.items()],execute=False,
-        drain_wait_seconds=30)
+        drain_wait_seconds=30,stage_runtime=len(hosts)>1)
     old=rollout.packet_rows(prior)
     calls=[]
     hold=True
+    fail_prepare=True
+    heartbeat_fresh=True
     end=dict(reason='WORKER_EXIT',returncode=0,epoch=2)
     def start(h):
         return dict(job_id=nodes[h][0],epoch=1)
@@ -1860,10 +1867,11 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
         h=next(h for h,v in nodes.items() if v==binding)
         if '-c' in cmd:
             token=cmd[5]
-            calls.append(('probe',h))
+            calls.append(('apply' if '--apply' in cmd else 'probe',h))
             if token==old[h][3]['token']:
-                return json.dumps(dict(start=start(h),end=end if not hold else None))
+                return json.dumps(dict(start=start(h),end=end if not hold else None,staged_release_ready=True))
             return json.dumps(dict(start=start(h),end=None,applied=dict(token=token),
+                fresh_heartbeat=heartbeat_fresh,
                 state=dict(source_sha=update['worker_source'],independent_active=True)))
         if '--drain-and-inventory-for-release-update' in cmd:
             calls.append(('drain',h))
@@ -1878,6 +1886,8 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     def prepare_update(prior_,output_,inventory,_,remote_packet,entry,**kw):
         assert inventory['status']=='PASS'
         calls.append(('prepare',None))
+        if fail_prepare:
+            raise RuntimeError('synthetic local interruption after inventory')
         for h,row in old.items():
             _,path,delivery,spec,root=row
             updated=deepcopy(spec)
@@ -1900,13 +1910,28 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     assert rollout.rollout(args)['status']=='HOLD'
     assert not any(c[0] in ('prepare','publish','apply') for c in calls)
     hold=False
+    with pytest.raises(RuntimeError,match='after inventory'):
+        rollout.rollout(args)
+    assert (tmp_path/'new-inventory.json').is_file()
+    assert not any(c[0] in ('publish','apply') for c in calls)
+    fail_prepare=False
+    calls.clear()
+    # Same final inventory is reused rather than draining or staging again.
     # Multi-node calls use the original reservations; no extra submission.
     result=rollout.rollout(args)
+    assert not any(c[0]=='drain' for c in calls)
     assert result['status']=='INDEPENDENT_ACTIVE'
     assert {h for stage,h in calls if stage=='apply'}==set(hosts)
+    assert {'preflight','prepare_successor','publish','attach_and_probe'} <= result['timings_seconds'].keys()
+    assert 'drain_and_inventory' not in result['timings_seconds']
+    assert sum(1 for stage,_ in calls if stage=='apply')==len(hosts)
     assert (tmp_path/'new-inventory.json').is_file()
     calls.clear()
     assert rollout.rollout(args)['status']=='INDEPENDENT_ACTIVE'
+    assert not any(c[0] in ('prepare','drain','publish','apply') for c in calls)
+    heartbeat_fresh=False
+    calls.clear()
+    assert rollout.rollout(args)['status']=='ATTACH_PENDING'
     assert not any(c[0] in ('prepare','drain','publish','apply') for c in calls)
     args.node[0]=hosts[0]+'=different.test@node0'
     calls.clear()
@@ -1935,7 +1960,9 @@ def test_rollout_compute_uses_only_attached_node(monkeypatch,tmp_path):
 def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     import os
     import socket
-    from rpe_pbs_rollout_stage import build_payload, STAGE, file_sha
+    import shutil
+    from rpe_pbs_rollout import PROBE
+    from rpe_pbs_rollout_stage import build_payload, STAGE, STAGE_AND_CLEAN, file_sha
     repo=tmp_path/'repo'
     repo.mkdir()
     def git(*cmd):
@@ -1971,11 +1998,21 @@ def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     inode=runtime.stat().st_ino
     assert json.loads(subprocess.check_output(cmd,env=env))['status']=='STAGED'
     assert inode==runtime.stat().st_ino
+    stage=release.parent/('.rollout-stage-'+'a'*32)
+    shutil.copytree(payload,stage)
+    cleaned=list(cmd);cleaned[3]=STAGE_AND_CLEAN;cleaned[4]=str(stage)
+    assert json.loads(subprocess.check_output(cleaned,env=env))['status']=='STAGED'
+    assert not stage.exists() and inode==runtime.stat().st_ino
+    probe=[sys.executable,'-B','-c',PROBE,str(tmp_path/'run'),'b'*32,str(release),
+           assignment.encode(update).decode(),job,node,str(tmp_path/'packet'),'allow-missing-release']
+    assert json.loads(subprocess.check_output(probe,env=env))['staged_release_ready']
     # A changed fixed release must not be overwritten by a repeat build.
     (runtime/'src/固定.py').write_text('# changed')
     with pytest.raises(subprocess.CalledProcessError):
         subprocess.check_output(cmd,env=env,stderr=subprocess.PIPE)
     assert (runtime/'src/固定.py').read_text()=='# changed'
+    with pytest.raises(subprocess.CalledProcessError):
+        subprocess.check_output(probe,env=env,stderr=subprocess.PIPE)
 
 
 def test_rollout_status_file_reuses_actual_node_and_checks_session(tmp_path):
@@ -1992,3 +2029,265 @@ def test_rollout_status_file_reuses_actual_node_and_checks_session(tmp_path):
     put(file,dict(token='b'*32,job='1.test',host='NODE-01.example'))
     with pytest.raises(ValueError,match='selected session'):
         rollout.status_node_values(['pbs-a='+str(file)],rows,tmp_path,False)
+
+
+@pytest.mark.parametrize('age,matching_job,expected',[(1,True,True),(120,True,False),(1,False,False)])
+def test_rollout_probe_checks_actual_heartbeat_freshness(tmp_path,age,matching_job,expected):
+    import os
+    import socket
+    import time
+    import rpe_pbs_rollout as rollout
+    root=tmp_path/'root';token='a'*32
+    session=root/'allocations'/token
+    session.mkdir(parents=True)
+    job='123.fixture';node=socket.gethostname()
+    put(session/'SESSION_START.json',dict(job_id=job,epoch=time.time()-300))
+    # The status is otherwise plausible, but may be stale or from a different reservation.
+    put(session/'STATE.json',dict(state='READY',ready=True,independent_active=True,
+        source_sha='b'*40,epoch=time.time()-age,hostname=node,
+        job_id=job if matching_job else '999.fixture'))
+    nodefile=tmp_path/'nodes';nodefile.write_text(node+'\n')
+    env=dict(os.environ,PBS_JOBID=job,PBS_NODEFILE=str(nodefile))
+    report=json.loads(subprocess.check_output([sys.executable,'-B','-c',rollout.PROBE,
+        str(root),token,'','{}',job,node,str(tmp_path/'packet')],env=env))
+    assert report['fresh_heartbeat'] is expected
+
+
+def test_rollout_stage_cleans_only_its_private_input(tmp_path):
+    import os
+    import socket
+    from rpe_pbs_rollout_stage import STAGE_AND_CLEAN
+    job='123.fixture';node=socket.gethostname()
+    nodefile=tmp_path/'nodes';nodefile.write_text(node+'\n')
+    env=dict(os.environ,PBS_JOBID=job,PBS_NODEFILE=str(nodefile))
+    release=tmp_path/'UPDATE.json';release.write_text('original release')
+    stage=tmp_path/('.rollout-stage-'+'a'*32);stage.mkdir()
+    (stage/'UPDATE.json').write_text('broken input')
+    other=tmp_path/'keep';other.mkdir()
+    cmd=[sys.executable,'-B','-c',STAGE_AND_CLEAN,str(stage),str(release),'{}','{}',job,node]
+    # Placement fails on invalid payload, but the confirmed local stage
+    # process retires its own private input, not the original fixed release.
+    with pytest.raises(subprocess.CalledProcessError):
+        subprocess.check_output(cmd,env=env,stderr=subprocess.PIPE)
+    assert not stage.exists()
+    assert release.read_text()=='original release' and other.is_dir()
+    cmd[4]=str(other)
+    with pytest.raises(subprocess.CalledProcessError):
+        subprocess.check_output(cmd,env=env,stderr=subprocess.PIPE)
+    assert other.is_dir()
+
+
+def test_combined_apply_probe_checks_reservation_before_apply(tmp_path):
+    import os,socket,sys
+    import rpe_pbs_rollout as rollout
+    root=tmp_path/'root';root.mkdir()
+    target=tmp_path/'inbox';target.mkdir()
+    runtime=tmp_path/'runtime';(runtime/'scripts').mkdir(parents=True)
+    update=tmp_path/'update.json';put(update,dict(worker_source='b'*40,worker_root=str(runtime)))
+    marker=target/'APPLIED.json'
+    entry=runtime/'scripts/rpe_pbs_file_assignment.py'
+    token='a'*32
+    entry.write_text("import pathlib,sys,json\n"
+                     "assert sys.argv[1]=='--apply'\n"
+                     "pathlib.Path(sys.argv[2],'APPLIED.json').write_text(json.dumps({'token':"+repr(token)+"}))\n")
+    args=[str(root),token,str(update),update.read_text(),'123.test',socket.gethostname(),str(target),'--apply',str(entry)]
+    nodefile=tmp_path/'nodes';nodefile.write_text(socket.gethostname()+'\n')
+    env=dict(os.environ,PBS_JOBID='different.test',PBS_NODEFILE=str(nodefile))
+    failed=subprocess.run([sys.executable,'-B','-c',rollout.PROBE,*args],env=env,capture_output=True,text=True)
+    assert failed.returncode and not marker.exists()
+    env['PBS_JOBID']='123.test'
+    data=json.loads(subprocess.check_output([sys.executable,'-B','-c',rollout.PROBE,*args],env=env,text=True))
+    assert data['applied']=={'token':token}
+    assert data['start'] is None  # attachment is not a scientific start
+
+
+@pytest.mark.parametrize('hosts', [HOSTS[:1],HOSTS])
+@pytest.mark.parametrize('cancelled',[False,True])
+def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_path,monkeypatch,hosts,cancelled):
+    run,old,_=prepare(tmp_path,monkeypatch,hosts=hosts)
+    original=assignment.read(run/'LAUNCH.json')
+    plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _,_,packets=assignment.selected_packets(old)
+    previous={spec['profile']['host_id']:spec['token'] for _,_,_,spec,_ in packets}
+    slots={h:'replacement-'+h for h in hosts};parents={};physical={}
+    monkeypatch.setattr(assignment,'on_compute_node',lambda:None)
+    monkeypatch.setattr(assignment,'verify_assignment_runtime',lambda *args:None)
+    for i,(_,_,_,spec,root) in enumerate(packets):
+        h=spec['profile']['host_id'];token=spec['token'];directory=root/'allocations'/token
+        put(directory/'SPEC.json',spec)
+        old_pool=pilot.reserved_node_pool(root,spec['managed_reservation']['slot'])
+        old_token=str(i)*32
+        put(old_pool/'CURRENT.json',dict(token=old_token))
+        put(old_pool/'allocations'/old_token/'RELEASE.json',dict(epoch=3))
+        put(old_pool/'OWNER.json',dict(namespace=root.name,session=token,reservation=old_pool.name,logical_host=h))
+        pilot.record_managed_origin(pilot.managed_pool(root,h),old_pool)
+        put(directory/'PILOT.json',pilot.managed_binding(root,h,old_pool,old_token))
+        put(directory/'SESSION_START.json',dict(job_id=str(i)+'.old',epoch=1))
+        physical[old_token]=dict(status='F',job_id=str(i)+'.old',scheduler=dict(Job_Name='RPE'+old_token[:12]))
+        put(directory/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0,epoch=2))
+        put(directory/'CONTROL.json',dict(stop=True,release_when_idle=True))
+        pool=pilot.reserved_node_pool(root,slots[h])
+        generation=pool/'allocations'/(str(i+5)*32)
+        put(pool/'CURRENT.json',dict(token=generation.name))
+        put(generation/'SPEC.json',dict(resources=spec['resources'],run_managed=True))
+        parents[h]=str(generation/'assignments')
+        physical[generation.name]=dict(status='R',job_id=str(i+5)+'.test',
+            scheduler=dict(Job_Name='RPE'+generation.name[:12],Resource_List=spec['resources'],resources_used=dict(walltime='00:01:00')))
+    fixed=Path(spec['profile']['pbs']['offline_plan']['path'])
+    put(fixed,plan)
+    stop=dict(reason='USER_REQUESTED_STOP',requested_epoch=2,invocation_id=original['invocation_id'],sessions=previous)
+    put(run/'STOP_REQUESTED.json',stop)
+    if len(hosts)>1:
+        put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',sessions=previous))
+    update=dict(worker_source='b'*40,worker_root='/new/common')
+    out=tmp_path/'stopped-resume'
+    args=(old,out,slots,[h+'='+p for h,p in parents.items()],'/new/fixed-gateway')
+    marker=assignment.prepare_stopped_resume(*args,release_update=update)
+    assert assignment.prepare_stopped_resume(*args,release_update=update)==marker
+    assert marker['phase']=='STOPPED_RESUME_PREPARED'
+    assert assignment.read(run/'invocations'/original['invocation_id']/'STOP_REQUESTED.json')==stop
+    assert not (run/'STOP_REQUESTED.json').exists()
+    assert assignment.read(run/'PBS_PARTITION_PLAN.json')==plan
+    with pytest.raises(ValueError):assignment.selected_packets(old)
+    checked=[];real=assignment.ended_inventory
+    def inventory(*args,**kwargs):
+        assert kwargs=={'ownership_only':True}
+        checked.append(args)
+        return real(*args,**kwargs)
+    monkeypatch.setattr(assignment,'ended_inventory',inventory)
+    monkeypatch.setattr(pilot,'physical',lambda pool,token,**kw:physical[token])
+    monkeypatch.setattr(pilot.gateway,'submit_async',lambda *a:pytest.fail('unexpected qsub'))
+    _,_,new=assignment.selected_packets(out)
+    if cancelled:
+        # No fixed runtime validation or old queue reconciliation is needed
+        # to honour the newer STOP of an unregistered attachment.
+        monkeypatch.setattr(assignment,'verify_assignment_runtime',lambda *args:pytest.fail('runtime probe on cancelled resume'))
+        selected={r[3]['profile']['host_id']:r[3]['token'] for r in new}
+        if len(hosts)>1:
+            put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',sessions=selected))
+        else:
+            put(root/'allocations'/next(iter(selected.values()))/'CONTROL.json',dict(stop=True))
+    for _,packet,delivery,spec,root in new:
+        h=spec['profile']['host_id'];generation=Path(parents[h]).parent
+        assert spec['profile']['pbs']['worker_source']==update['worker_source']
+        assert spec['token']!=previous[h]
+        assert assignment.read(packet/'OFFLINE_PLAN.json')==plan
+        with pytest.raises(ValueError,match='RUN STOP'):
+            assignment.verify_interrupted_attachment(root,spec,plan,assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume'])
+        with pytest.raises(ValueError,match='keeper inbox'):
+            assignment.apply(packet)
+        inbox=Path(delivery['destination'])
+        inbox.parent.mkdir(parents=True,exist_ok=True)
+        import shutil
+        shutil.copytree(packet,inbox)
+        old_pool=pilot.current_managed_pool(root,h)
+        if cancelled:
+            assignment.process_inbox(generation)
+            applied=assignment.read(inbox/'APPLIED.json')
+            assert applied['stopped_before_registration'] is True
+            assert assignment.read(root/'allocations'/spec['token']/'SESSION_END.json')['reason']=='DETACHED_BEFORE_START'
+            assert not (root/'allocations'/spec['token']/'SESSION_START.json').exists()
+            assert pilot.current_managed_pool(root,h)==old_pool and not checked
+            continue
+        old_token=assignment.read(root/'allocations'/previous[h]/'PILOT.json')['token']
+        old_row=physical[old_token]
+        physical[old_token]=dict(old_row,status='R')
+        retries={}
+        assignment.process_inbox(generation,retries)
+        assert inbox in retries and not (inbox/'HOLD.json').exists()
+        assert pilot.current_managed_pool(root,h)==old_pool
+        physical[old_token]=old_row
+        retries[inbox]=(0,retries[inbox][1])  # elapsed synthetic backoff
+        assignment.process_inbox(generation,retries)
+        assert (inbox/'APPLIED.json').is_file(), assignment.read(inbox/'HOLD.json') if (inbox/'HOLD.json').exists() else None
+        assert pilot.claim(generation.parents[1],generation,physical[generation.name]['job_id'])==root/'allocations'/spec['token']
+        assert assignment.read(root/'allocations'/previous[h]/'CONTROL.json')['stop']
+    if cancelled:
+        assert (root/'independent-search/STOP_REQUESTED.json').exists()==(len(hosts)>1)
+        return
+    assert len(checked)==1
+    assert not (root/'independent-search/STOP_REQUESTED.json').exists()
+    recovery=root/'recovery'/hashlib.sha256(assignment.encode(previous)).hexdigest()
+    if len(hosts)>1:
+        assert assignment.read(recovery/'STOP_REQUESTED.json')['sessions']==previous
+    else:
+        assert not (recovery/'STOP_REQUESTED.json').exists()
+        put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP'))
+        with pytest.raises(ValueError,match='changed RUN STOP'):
+            assignment.verify_stopped_attachment(root,spec,plan,assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume'],generation)
+        assert (root/'independent-search/STOP_REQUESTED.json').exists()
+    # A subsequent STOP is not removed by replay of a delivered packet.
+    put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',sessions={r[3]['profile']['host_id']:r[3]['token'] for r in new}))
+    with pytest.raises(assignment.StoppedResumeCancelled,match='new RUN STOP'):
+        assignment.verify_stopped_attachment(root,spec,plan,assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume'],generation)
+
+
+def test_stopped_resume_does_not_override_scientific_stop(tmp_path,monkeypatch):
+    run,old,_=prepare(tmp_path,monkeypatch,hosts=HOSTS[:1])
+    _,_,rows=assignment.selected_packets(old)
+    spec,root=rows[0][3:];host=spec['profile']['host_id'];slot='replacement'
+    parent=pilot.reserved_node_pool(root,slot)/'allocations'/('f'*32)/'assignments'
+    put(run/'STOP_REQUESTED.json',dict(reason='SCIENTIFIC_STOP'))
+    with pytest.raises(ValueError,match='scientific'):
+        assignment.prepare_stopped_resume(old,tmp_path/'new',{host:slot},[host+'='+str(parent)],'/fixed/entry',
+            release_update=dict(worker_root='/new',worker_source='a'*40))
+    assert assignment.read(run/'STOP_REQUESTED.json')['reason']=='SCIENTIFIC_STOP'
+
+
+def test_shared_user_stop_preserves_existing_scientific_marker(tmp_path,monkeypatch):
+    path=tmp_path/'independent-search/STOP_REQUESTED.json'
+    put(path,dict(reason='SCIENTIFIC_STOP'))
+    run=subprocess.run
+    def local_shell(cmd,**kwargs):
+        assert cmd[0]=='ssh'
+        return run(['sh','-c',cmd[-1]],check=True)
+    monkeypatch.setattr(assignment.subprocess,'run',local_shell)
+    new=dict(reason='USER_REQUESTED_STOP',sessions={'pbs':'b'*32})
+    assignment.remote_control('fixture',path,assignment.encode(new).decode())
+    assert assignment.read(path)=={'reason':'SCIENTIFIC_STOP'}
+    put(path,dict(reason='USER_REQUESTED_STOP',sessions={'pbs':'a'*32}))
+    assignment.remote_control('fixture',path,assignment.encode(new).decode())
+    assert assignment.read(path)==new
+
+
+def test_gateway_stop_does_not_reacquire_state_registry_lock(tmp_path,monkeypatch):
+    from trottertracks.rpe_local0_search import Gateway,locked
+    run,output,_=prepare(tmp_path,monkeypatch,hosts=HOSTS[:1])
+    launch=assignment.read(run/'LAUNCH.json')
+    calls=[]
+    monkeypatch.setattr(assignment,'remote_control',lambda *args:calls.append(args))
+    config=assignment.read(run/'CONTROLLER_CONFIG.json')
+    with locked(Path(config['state_directory'])):  # normal Gateway.handle lock
+        assert Gateway(config).stop(run)=='STOP_REQUESTED_DRAINING'
+    stop=assignment.read(run/'STOP_REQUESTED.json')
+    assert stop['invocation_id']==launch['invocation_id'] and stop['sessions']=={HOSTS[0]:launch['token']}
+    assert len(calls)==1
+    put(run/'STOP_REQUESTED.json',dict(reason='SCIENTIFIC_STOP'))
+    with locked(Path(config['state_directory'])):
+        Gateway(config).stop(run)
+    assert assignment.read(run/'STOP_REQUESTED.json')=={'reason':'SCIENTIFIC_STOP'}
+
+
+def test_stopped_resume_crash_then_new_local_stop_is_not_retired(tmp_path,monkeypatch):
+    run,old,_=prepare(tmp_path,monkeypatch,hosts=HOSTS[:1])
+    original=assignment.read(run/'LAUNCH.json')
+    _,_,rows=assignment.selected_packets(old);spec,root=rows[0][3:]
+    host=spec['profile']['host_id'];slot='replacement'
+    inbox=pilot.reserved_node_pool(root,slot)/'allocations'/('a'*32)/'assignments'
+    stop=dict(reason='USER_REQUESTED_STOP',requested_epoch=1)
+    put(run/'STOP_REQUESTED.json',stop)
+    out=tmp_path/'prepared'
+    args=(old,out,{host:slot},[host+'='+str(inbox)],'/new/fixed-gateway')
+    update=dict(worker_source='b'*40,worker_root='/new/common')
+    marker=assignment.prepare_stopped_resume(*args,release_update=update)
+    # Simulate interruption between writing the new LAUNCH and retiring
+    # the old local marker, followed by a new user STOP.
+    put(run/'STOP_REQUESTED.json',stop)
+    monkeypatch.setattr(assignment,'remote_control',lambda *args:None)
+    assignment.request_stop(out)
+    active=assignment.read(run/'STOP_REQUESTED.json')
+    assert active['invocation_id']==marker['invocation_id']
+    assert active['sessions']=={host:marker['token']}
+    with pytest.raises(ValueError,match='new RUN STOP'):
+        assignment.prepare_stopped_resume(*args,release_update=update)
+    assert assignment.read(run/'invocations'/original['invocation_id']/'STOP_REQUESTED.json')==stop

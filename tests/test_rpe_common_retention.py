@@ -1007,3 +1007,81 @@ def test_running_cache_discovers_new_delivery_catalog_without_rescan_per_hash(tm
     stats.clear()
     assert cache.available(hashes) and not cache.missing(hashes)
     assert not stats
+
+
+def test_shared_delivery_repair_progresses_past_unshareable_first_batch(tmp_path, monkeypatch):
+    from trottertracks import rpe_pbs_delivery_retention as delivery, rpe_worker_storage as storage
+    root = tmp_path/'molecules/H4'/('a'*20)/'independent-search/parts/package'
+    shared=root.parents[3]/'cache/artifacts'
+    central=root/'distributed/artifacts'
+    hashes=[f'{i:064x}' for i in range(3)]
+    (root/'preparation').mkdir(parents=True)
+    (root/'preparation/BUNDLE_CACHE.jsonl').write_text(''.join(json.dumps({'sha256':sha})+'\n' for sha in hashes))
+    for sha in hashes:
+        for cache in (shared,central):
+            path=cache/sha[:2]/sha
+            path.parent.mkdir(parents=True,exist_ok=True)
+            with path.open('wb') as stream:
+                stream.truncate(1024**2)
+    calls=[]
+    def share(duplicate,original,sha):
+        calls.append(sha)
+        return 4096 if sha==hashes[-1] else 0
+    monkeypatch.setattr(storage,'share_cached_copy',share)
+    assert delivery._reconcile_shared_delivery(root,active=True,max_bundles=2)==0
+    assert delivery.shared_repair_pending(root)
+    assert delivery._reconcile_shared_delivery(root,active=True,max_bundles=2)>0
+    assert hashes[-1] in calls
+    assert not delivery.shared_repair_pending(root)
+
+
+def test_ended_nonindexed_cas_duplicates_are_shared_not_deleted(tmp_path):
+    import os
+    from trottertracks import rpe_pbs_delivery_retention as delivery
+    part=tmp_path/'molecules/H4'/('a'*20)/'independent-search/parts/package'
+    cache=ArtifactCache(part/'distributed/artifacts')
+    shared=ArtifactCache(part.parents[3]/'cache/artifacts')
+    payload=b'exact fixture'*(100*1024)
+    import hashlib
+    sha=hashlib.sha256(payload).hexdigest()
+    for path in (cache.path(sha),shared.path(sha)):
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_bytes(payload)
+    (part/'preparation').mkdir(parents=True)
+    (part/'preparation/BUNDLE_CACHE.jsonl').touch()
+    another=tmp_path/'linked';os.link(shared.path(sha),another)
+    assert delivery._reconcile_shared_delivery(part,active=True,max_bundles=24)==0
+    assert delivery._reconcile_shared_delivery(part,active=False,max_bundles=24)>0
+    assert cache.path(sha).samefile(shared.path(sha))
+    assert another.read_bytes()==cache.path(sha).read_bytes()==payload
+
+
+def test_ended_cas_sharing_without_delivery_index_is_lossless(tmp_path):
+    import hashlib
+    from trottertracks import rpe_pbs_delivery_retention as delivery
+    part=tmp_path/'molecules/H4'/('a'*20)/'independent-search/parts/package'
+    cache=ArtifactCache(part/'distributed/artifacts')
+    shared=ArtifactCache(part.parents[3]/'cache/artifacts')
+    payload=b'fixture bytes'*(100*1024)
+    sha=hashlib.sha256(payload).hexdigest()
+    for path in (cache.path(sha),shared.path(sha)):
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_bytes(payload)
+    solo=hashlib.sha256(b'only copy').hexdigest()
+    shared.path(solo).parent.mkdir(parents=True,exist_ok=True)
+    shared.path(solo).write_bytes(b'only copy')
+    (part/'OWNER.lock').touch()
+    (part/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF'}))
+    session=part.parents[2]/'allocations/old'
+    session.mkdir(parents=True)
+    (session/'SESSION_START.json').write_text(json.dumps({'job_id':'fixture','epoch':1}))
+    with pytest.raises((ValueError,FileNotFoundError)):
+        delivery.compact(part,apply=True,preserve_referenced=True)
+    (session/'SESSION_END.json').write_text(json.dumps({'reason':'WORKER_EXIT','returncode':0,'epoch':2}))
+    result=delivery.compact(part,apply=True,preserve_referenced=True)
+    assert result['status']=='SHARED_CACHE_RECONCILED' and result['net_bytes']>0
+    assert cache.path(sha).samefile(shared.path(sha))
+    assert cache.path(sha).read_bytes()==payload
+    assert shared.path(solo).read_bytes()==b'only copy'
+    assert not (part/'preparation/BUNDLE_CACHE.jsonl').exists()
+    assert delivery.compact(part,apply=True,preserve_referenced=True)['status']=='NO_UNREFERENCED_BUNDLES'

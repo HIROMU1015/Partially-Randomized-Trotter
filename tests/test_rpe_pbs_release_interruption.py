@@ -186,3 +186,32 @@ def test_compile_release_requeues_only_proved_same_run_attempt(tmp_path,monkeypa
     assert store.events()[-1]['event']=='PREPARATION_RELEASE_REQUEUED'
     assert (worker/'PROCESS_RETURN.json').exists()
     assert not release.reconcile_interruptions(path,sessions,update,inventory)
+
+
+@pytest.mark.parametrize('compile',[False,True])
+@pytest.mark.parametrize('fault',[None,'budget','result','science_stop','wrong_stop'])
+def test_user_resume_retires_only_ended_selected_operator_attempt(tmp_path,monkeypatch,compile,fault):
+    f=fixture(tmp_path,monkeypatch,budget=1 if fault=='budget' else 'UNLIMITED',compile=compile)
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    put(allocation/'CONTROL.json',dict(stop=True,release_when_idle=True))
+    put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',sessions=sessions))
+    put(worker/'PBS_ATTEMPT_STOP_REQUEST.json',owner)
+    inventory=ended(f)
+    if fault=='result':
+        (worker/('compile-output.json' if compile else 'RESULT.json')).write_text('existing result')
+    elif fault=='science_stop':put(worker/'STOP.json',dict(reason='scientific'))
+    elif fault=='wrong_stop':
+        put(root/'independent-search/STOP_REQUESTED.json',dict(reason='SCIENTIFIC_STOP'))
+        with pytest.raises(ValueError,match='scientific STOP'):
+            release.reconcile_stopped_attempts(path,sessions,inventory)
+        return
+    restored=release.reconcile_stopped_attempts(path,sessions,inventory)
+    if fault:
+        assert not restored and store.row('job')['state']=='UNKNOWN'
+    else:
+        assert len(restored)==1 and store.row('job')['state']=='QUEUED'
+        assert store.technical_retry_charges(store.row('job')['method'])==1
+        assert store.events()[-1]['detail']['retry']['reason'].startswith('USER_RESUME_')
+        assert not release.reconcile_stopped_attempts(path,sessions,inventory)
+    assert (worker/'PROCESS_RETURN.json').exists()
+    assert (root/'independent-search/STOP_REQUESTED.json').exists()

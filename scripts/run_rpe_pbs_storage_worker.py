@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import zipfile
 
@@ -19,6 +20,7 @@ PARALLEL_SCAN_INITIAL_TIMEOUT = 360
 MAX_COMPUTE_DU_TIMEOUT = 600
 MAX_STORAGE_SWEEP_SECONDS = 1800
 MAINTENANCE_PASS_SECONDS = 600
+STARTUP_MAINTENANCE_GRACE_SECONDS = 120
 
 
 def scan_timeout(seconds, *, failed=False):
@@ -79,6 +81,17 @@ def next_storage_scan_age(record, *, max_age, sample_seconds, low_water_seconds=
     return sample_seconds
 
 
+def startup_maintenance_delay(report, *, remaining, limit, reserve_boundary):
+    """Delay only optional maintenance while a current positive sample has reserve."""
+    if remaining <= 0 or type(limit) is not int:
+        return 0
+    used = (report or {}).get('used_bytes')
+    if (type(used) is int and 0 <= used < reserve_boundary(limit, report)
+            and report.get('accepting_new_jobs') is True and report.get('reason') is None):
+        return min(5., remaining)
+    return 0  # hard holds, low reserve and unknown capacity remain actionable
+
+
 def low_water_reclaim_progress(result):
     return any(type(result.get(key)) is int and result[key] > 0 for key in
                ('copied_files','shared_bytes','evicted_prefix_checkpoints',
@@ -127,14 +140,36 @@ class GatewayStorage:
         return unavailable
 
 
+def shared_receipt_age(path, before, *, max_age):
+    """Bound age using two timestamps from the same shared directory.
+
+    Cross-node wall clocks are not comparable. A tiny same-filesystem
+    witness is stamped by the same filesystem as the atomic receipt;
+    do not renew the receipt or accept a concurrent replacement.
+    """
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent,prefix='.storage-clock-') as witness:
+            witness.write(b'1');witness.flush();os.fsync(witness.fileno())
+            stamp=os.fstat(witness.fileno())
+            after=path.stat()
+            identity=lambda info:(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+            if identity(before)!=identity(after) or stamp.st_dev!=before.st_dev:
+                return None
+            age=(max(stamp.st_mtime_ns,stamp.st_ctime_ns)-min(before.st_mtime_ns,before.st_ctime_ns))/1e9
+            return age if 0<=age<max_age else None
+    except (OSError,ValueError):
+        return None
+
+
 class SharedStorageObservation:
     """Translate shared receipts to this node's clock without renewing them.
 
     Same-boot monotonic timestamps are comparable. For a foreign clock, a
     changed generation after the previous successful read bounds its age.
     """
-    def __init__(self, policy, clock):
+    def __init__(self, policy, clock, *, warm_start=False):
         self.policy, self.clock = policy, clock
+        self.warm_start = warm_start
         self.generation = None
         self.last_poll = None
         self.receipt = None
@@ -144,12 +179,14 @@ class SharedStorageObservation:
     def observe(self, path):
         now = self.clock()
         try:
+            before=path.stat() if self.warm_start and self.generation is None else None
             record = json.loads(path.read_bytes())
             source = record['sample_clock']
             generation = [source['clock_id'], source['monotonic']]
             if (record['policy'] != self.policy or not isinstance(source['clock_id'], str)
                     or type(source['monotonic']) not in (int, float)
                     or not 0 <= source['monotonic'] < float('inf')
+                    or type(source['epoch']) not in (int,float) or not 0<=source['epoch']<float('inf')
                     or record['sampled_epoch'] != source['epoch']
                     or not isinstance(record['report'], dict)):
                 return None
@@ -170,11 +207,26 @@ class SharedStorageObservation:
             self.retry_at = ended + storage_retry_delay(record['report'])
             anchor = (source['monotonic'] if source['clock_id'] == now['clock_id']
                       else self.last_poll)
+            warm_foreign=False
+            # An explicitly enabled first observation may reuse a genuinely
+            # recent foreign measurement, with current free-space/reserve
+            # validation and its real age. The ordinary lease still expires.
+            if (anchor is None and before is not None and record['report'].get('accepting_new_jobs') is True
+                    and record['report'].get('admission_sample') is True
+                    and not record['report'].get('used_bytes_estimate')):
+                from trottertracks.rpe_worker_storage import INDEPENDENT_LOW_WATER_SECONDS, reusable_low_water_sample
+                age=shared_receipt_age(path,before,max_age=INDEPENDENT_LOW_WATER_SECONDS)
+                if age is not None and reusable_low_water_sample(self.policy,record['report'],age,
+                        max_age=INDEPENDENT_LOW_WATER_SECONDS,initial_scan=True) is not None:
+                    anchor=now['monotonic']-age
+                    warm_foreign=True
             # A delayed observation after a long I/O outage is not fresh.
             self.generation, self.receipt = generation, None
             if anchor is not None and 0 <= now['monotonic']-anchor:
                 self.receipt = dict(record, sampled_epoch=now['epoch']-(now['monotonic']-anchor),
                                     source_sampled_epoch=record['sampled_epoch'])
+                self.receipt.pop('warm_foreign_age_verified',None)
+                if warm_foreign:self.receipt['warm_foreign_age_verified']=True
         self.last_poll = now['monotonic']
         return self.receipt
 
@@ -188,6 +240,17 @@ class SharedStorageObservation:
         # later than the actual scan's deadline.
         return dict(policy=self.policy, started_epoch=self.receipt['sampled_epoch'],
                     timeout_seconds=min(active['timeout_seconds'], MAX_COMPUTE_DU_TIMEOUT))
+
+
+def initial_scan_sample_epoch(record, scan_clock, max_age, now):
+    """Bind a real first sweep to an already freshness-checked sample."""
+    if not record or not max_age:
+        return None
+    if (record.get('sample_clock',{}).get('clock_id')!=scan_clock['clock_id']
+            and record.get('warm_foreign_age_verified') is not True):
+        return None
+    epoch=record['sampled_epoch']
+    return epoch if 0<=now-epoch<max_age else None
 
 
 def configure_artifact_transport(launcher):
@@ -517,6 +580,7 @@ def main():
         maintenance_policy = dict(policy, sample_path=str(directory/'STORAGE_USAGE_MAINTENANCE.json'))
 
         stop_maintenance = threading.Event()
+        startup_maintenance_until = time.monotonic()+STARTUP_MAINTENANCE_GRACE_SECONDS
 
         def bind_storage_stop(event):
             for module in (storage, sampler):
@@ -559,6 +623,17 @@ def main():
                         # restart admission before a real observation exists.
                         stop_maintenance.wait(10)
                         continue
+                    if cleanup_on_completion and time.monotonic() < startup_maintenance_until:
+                        # Use the existing admission reader, not a stale raw
+                        # sample, for this scheduling decision. Never defer
+                        # reclamation required for the hard quota/free space.
+                        delay = startup_maintenance_delay(observer.report(policy),
+                            remaining=startup_maintenance_until-time.monotonic(),
+                            limit=policy['limit_bytes'],
+                            reserve_boundary=implementation.independent_reserve_boundary)
+                        if delay:
+                            stop_maintenance.wait(delay)
+                            continue
                     spools = [profile['work_dir']]
                     if cleanup_on_completion:
                         parts = sorted(p.parent for p in (directory.parents[1]/'independent-search/parts').glob('*/worker'))
@@ -608,6 +683,8 @@ def main():
                 bind_storage_stop(stop_maintenance)
                 stop_maintenance.wait(300)
 
+        initial_observation=SharedStorageObservation(initial_identity,stamp,warm_start=cleanup_on_completion)
+
         def sample_storage():
             bind_storage_stop(stop_sampling)
             try:
@@ -630,7 +707,7 @@ def main():
                 except (OSError, KeyError, ValueError, TypeError):
                     pass
             marker = observer.in_progress
-            observation = SharedStorageObservation(initial_identity, stamp)
+            observation = initial_observation
             published = None
             active_generation = None
             local_retry_at = 0
@@ -737,10 +814,9 @@ def main():
                                 local_active = dict(policy=active['policy'],started_epoch=time.time(),
                                                     timeout_seconds=min(timeout, MAX_COMPUTE_DU_TIMEOUT),
                                                     sweep_timeout_seconds=timeout)
-                                if (first_scan and low_water_seconds and record is not None
-                                        and record.get('sample_clock', {}).get('clock_id') == active['scan_clock']['clock_id']
-                                        and 0 <= time.time()-record['sampled_epoch'] < low_water_seconds):
-                                    local_active['initial_sampled_epoch'] = record['sampled_epoch']
+                                if first_scan:
+                                    epoch=initial_scan_sample_epoch(record,active['scan_clock'],low_water_seconds,time.time())
+                                    if epoch is not None:local_active['initial_sampled_epoch']=epoch
                                 first_scan = False
                                 storage.atomic_json(marker, local_active)
                                 try:
@@ -784,15 +860,9 @@ def main():
             except OSError:
                 pass
 
-        if cleanup_on_completion:
-            try:
-                warm = SharedStorageObservation(initial_identity, stamp).observe(shared_sample)
-                if warm is not None:
-                    warm['independent_low_water_seconds'] = implementation.INDEPENDENT_LOW_WATER_SECONDS
-                    storage.atomic_json(sample, warm)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                pass  # No valid warm observation: the ordinary sampler measures first.
-
+        # The sampler's first publish observes the old shared receipt.
+        # Do not wait for potentially slow NFS metadata/fsync in the worker
+        # startup thread; missing capacity still blocks scientific admission.
         threads = [threading.Thread(target=maintain_storage, name='pbs-storage-maintenance', daemon=True),
                    threading.Thread(target=sample_storage, name='pbs-storage-sample', daemon=True)]
         for thread in threads:

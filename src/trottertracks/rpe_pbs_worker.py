@@ -381,7 +381,9 @@ class AllocationWorker(Worker):
             self.readiness_thread.join()
             self.readiness_thread = None
         if getattr(self, 'readiness_pool', None) is not None:
-            self.readiness_pool.shutdown(wait=True)
+            # Pending readiness probes have no scientific owner. Do not
+            # run all queued probes during drain; running checks still finish.
+            self.readiness_pool.shutdown(wait=True, cancel_futures=True)
             self.readiness_pool = None
 
     def _close_collection(self):
@@ -703,6 +705,12 @@ class AllocationWorker(Worker):
                 if getattr(self, 'offline_search', None) is not None:
                     from .rpe_pbs_offline import advance_independent
                     busy = advance_independent(self, control)
+                    # An explicit same-RUN release has no further mailbox
+                    # acquisition. The owned controller is settled; a
+                    # final empty transport poll cannot add safety.
+                    if (self.draining and not busy and control.get('transport_release_update')
+                            and not self.pending()):
+                        break
                 if busy:
                     self._reap_supervisors()
                 else:

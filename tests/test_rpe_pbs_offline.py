@@ -2000,3 +2000,145 @@ def test_fast_release_idle_controller_tracker_only_term_after_grace():
     s._interrupt_idle_release_child(55,idle_grace=15)
     s._interrupt_idle_release_child(80,idle_grace=15)
     assert values==[signal.SIGINT,signal.SIGTERM]
+
+
+def test_settled_same_run_release_defers_only_nonterminal_derived_export(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore
+    s=object.__new__(OfflineSearch)
+    s.plan={'settings':{}}
+    s.independent=True
+    s.directory=tmp_path/'independent-search'
+    part=s.part=s.directory/'parts'/('1'*20)
+    part.mkdir(parents=True)
+    allocation=tmp_path/'allocations'/('a'*32); allocation.mkdir(parents=True)
+    s.profile={'pbs':{'allocation_dir':str(allocation)}}
+    update=dict(worker_source='b'*40,worker_root='/fixed/new',q3_drain_grace_seconds=30)
+    atomic(allocation/'CONTROL.json',dict(stop=True,transport_release_update=update))
+    atomic(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF'))
+    store=JobStore(part/'distributed/QUEUE.sqlite3')
+    request=dict(method='FULL_PF',request_id='q3',route={'kind':'artificial'})
+    assert store.reserve('FULL_PF','q3',request,'UNLIMITED',True)
+    s.revision=0
+    old=dict(counts={},termination=None,reports={'ROUND_RESULT.json':123},report_revision=7)
+    atomic(s.directory/'COVERAGE.json',dict(changes=1,parts={part.name:old}))
+    # The same owned child has ended; no real scientific task is launched.
+    s.process=SimpleNamespace(poll=lambda:0)
+    s.claim=None
+    s.retry_after={}
+    s.export=lambda *_:pytest.fail('nonterminal same-run release must not bulk-export')
+    s.record_coverage=lambda *_:pytest.fail('nonterminal same-run release must not rebuild reports')
+    assert not s.advance(disconnected=False,runnable=False,batch=1,stop=True,release_update=update)
+    row=read(s.directory/'COVERAGE.json')['parts'][part.name]
+    assert row==dict(counts={'FULL_PF':{'QUEUED':1}},termination=None,
+                     export_hold='SAME_RUN_RELEASE_EXPORT_DEFERRED',reports=old['reports'],report_revision=7)
+    assert store.row('q3')['state']=='QUEUED'
+    assert s.process is None and s.part is None
+    # A successor can read the identical raw ledger. No deletion, no
+    # premature scientific completion or export-owner-reconciled flag.
+    s.part=part
+    assert s._defer_release_export(part,dict(update,worker_source='c'*40)) is None
+    atomic(part/'SEARCH_TERMINATION.json',dict(reason='ARTIFICIAL_COMPLETE'))
+    assert s._defer_release_export(part,update) is None
+    (part/'SEARCH_TERMINATION.json').unlink()
+    store.claim('host',1)
+    assert s._defer_release_export(part,update) is None
+
+
+def test_periodic_export_is_bounded_and_retries_the_remaining_jobs(tmp_path):
+    from trottertracks.rpe_pbs_offline import export_count
+    s=object.__new__(OfflineSearch)
+    s.directory=tmp_path/'export';s.directory.mkdir()
+    s.independent=True;s.revision=0
+    s.plan={'round':{'executor':{'distributed':{'offline_export_delta':True}}}}
+    part=tmp_path/'part'
+    for name in ('job1','job2','job3'):
+        job=part/'jobs'/'PR_DF'/name;job.mkdir(parents=True)
+        atomic(job/'REQUEST.json',dict(request_id=name))
+        atomic(job/'OUTCOME.json',dict(status='ARTIFICIAL'))
+        atomic(job/'PROCESS_RETURN.json',dict(returncode=0,signal=None))
+    with (s.directory/'EXPORT.lock').open('a+b') as lock:
+        import fcntl
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert s.export(part,max_seconds=1) is None
+    assert export_count(s.directory)==0
+    assert s.export(part,max_seconds=0)==1
+    assert s._delta_export_pending[part.name]==2
+    assert s.export(part)==2
+    assert s._delta_export_pending[part.name]==0
+    assert export_count(s.directory)==3
+    assert s.export(part)==0
+
+
+def test_coverage_only_revision_does_not_reload_growing_manifest(tmp_path,monkeypatch):
+    from trottertracks import rpe_pbs_offline as offline
+    s=object.__new__(OfflineSearch);s.directory=tmp_path;s.independent=True
+    atomic(tmp_path/'RESULTS.json',{'a':{}})
+    atomic(tmp_path/'COVERAGE.json',dict(changes=1,parts={}))
+    calls=[]
+    original=offline.export_count
+    monkeypatch.setattr(offline,'export_count',lambda directory:calls.append(directory) or original(directory))
+    assert s.shared_revision()==2
+    atomic(tmp_path/'COVERAGE.json',dict(changes=2,parts={}))
+    assert s.shared_revision()==3
+    assert len(calls)==1
+    atomic(tmp_path/'RESULTS.json',{'a':{},'b':{}})
+    assert s.shared_revision()==4
+    assert len(calls)==2
+
+
+def test_new_session_startup_maintenance_yields_only_with_safe_capacity():
+    from run_rpe_pbs_storage_worker import startup_maintenance_delay
+    from trottertracks.rpe_worker_storage import independent_reserve_boundary
+    limit=100*2**30
+    options=dict(remaining=30,limit=limit,reserve_boundary=independent_reserve_boundary)
+    positive=dict(used_bytes=70*2**30,accepting_new_jobs=True,reason=None)
+    assert startup_maintenance_delay(positive,**options)==5
+    assert startup_maintenance_delay(dict(positive,used_bytes=95*2**30),**options)==0
+    assert startup_maintenance_delay(dict(positive,recent_growth_bytes=20*2**30),**options)==0
+    assert startup_maintenance_delay(dict(positive,accepting_new_jobs=False,reason='FILESYSTEM_SPACE_LOW'),**options)==0
+    assert startup_maintenance_delay(None,**options)==0
+    assert startup_maintenance_delay(positive,**dict(options,remaining=0))==0
+
+
+def test_fresh_foreign_storage_receipt_preserves_real_age_at_resume(tmp_path,monkeypatch):
+    import run_rpe_pbs_storage_worker as launcher
+    from trottertracks import rpe_worker_storage as storage
+    policy=dict(limit_bytes=50*1024**3,roots=[str(tmp_path)])
+    foreign=dict(clock_id='old-node:boot',epoch=10000.,monotonic=2000.)
+    local=dict(clock_id='new-node:boot',epoch=500.,monotonic=300.)
+    sample=tmp_path/'shared.json'
+    report=dict(accepting_new_jobs=True,reason=None,admission_sample=True,used_bytes=10*1024**3,filesystem_free_bytes=100*1024**3)
+    atomic(sample,dict(policy=policy,sampled_epoch=foreign['epoch'],sample_clock=foreign,report=report))
+    monkeypatch.setattr(launcher,'shared_receipt_age',lambda *a,**k:70.)
+    monkeypatch.setattr(storage,'_independent_free_sample',lambda *a:100*1024**3)
+    observer=launcher.SharedStorageObservation(policy,lambda:dict(local),warm_start=True)
+    first=observer.observe(sample)
+    assert first['sampled_epoch']==430. and first['warm_foreign_age_verified'] is True
+    # A true first sweep can use a proved foreign age but must not renew
+    # the original age or accept a bare foreign clock stamp.
+    assert launcher.initial_scan_sample_epoch(first,local,600,500.)==430.
+    assert launcher.initial_scan_sample_epoch({k:v for k,v in first.items() if k!='warm_foreign_age_verified'},local,600,500.) is None
+    assert launcher.initial_scan_sample_epoch(first,local,600,1030.) is None
+    local.update(epoch=510.,monotonic=310.)
+    assert observer.observe(sample)==first
+    monkeypatch.setattr(launcher,'shared_receipt_age',lambda *a,**k:None)
+    assert launcher.SharedStorageObservation(policy,lambda:dict(local),warm_start=True).observe(sample) is None
+    monkeypatch.setattr(launcher,'shared_receipt_age',lambda *a,**k:4.)
+    monkeypatch.setattr(storage,'_independent_free_sample',lambda *a:0)
+    assert launcher.SharedStorageObservation(policy,lambda:dict(local),warm_start=True).observe(sample) is None
+
+
+def test_shared_receipt_age_uses_fresh_same_directory_witness(tmp_path):
+    import os,time
+    from run_rpe_pbs_storage_worker import shared_receipt_age
+    path=tmp_path/'sample.json'
+    path.write_bytes(b'fixed')
+    before=path.stat()
+    age=shared_receipt_age(path,before,max_age=600)
+    assert age is not None and 0<=age<600
+    path.write_bytes(b'changed')
+    assert shared_receipt_age(path,before,max_age=600) is None
+    old=time.time()-1000
+    os.utime(path,(old,old))
+    assert shared_receipt_age(path,path.stat(),max_age=600) is None
+    assert not list(tmp_path.glob('.storage-clock-*'))

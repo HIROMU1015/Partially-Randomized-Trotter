@@ -1090,7 +1090,7 @@ def settled_file_assignment_inventory(launch, recovery, plan, allocations, names
     rows = recovery.get('sessions', {})
     packages = recovery.get('packages', {})
     plan_sha = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    if (recovery.get('status') != 'PASS' or recovery.get('namespace') != namespace
+    if (recovery.get('ownership_only') or recovery.get('status') != 'PASS' or recovery.get('namespace') != namespace
             or recovery.get('plan_sha256') != plan_sha or len(tokens) < 2
             or set(tokens) != set(rows) or set(allocations) != set(tokens.values())
             or set(packages) != expected_packages or not expected_packages):

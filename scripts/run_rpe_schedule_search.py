@@ -1155,19 +1155,43 @@ def restore_recovery_catalog(root, run, completion, context, problem, routes, ta
     # A separate producer normally restores the PF WAVES registry. Recover
     # just the exact interrupted configurations now so a selector work slice
     # does not end before that producer publishes them.
+    # Holds from another method may survive in the shared run's history;
+    # they do not belong to this cycle's fixed method scope.
+    targets = {(method,cid) for method,cid in targets if method in problem['methods']}
     pf_ids = {cid for method, cid in targets if method in ('FULL_PF', 'TRUNCATED_PF')}
     index = Path(run)/'pf_auto/WAVES.json'
     if pf_ids and (index.is_file() or pf_settings.get('prior_waves_from')):
         try:
-            waves = O.load_json(index) if index.is_file() else Connection.read_source(
-                root, context['reader'], pf_settings['prior_waves_from'])
+            waves = O.load_json(index) if index.is_file() else {}
+            if not isinstance(waves,dict):
+                raise ValueError('Malformed local PF wave index')
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+            # An unreadable current index cannot establish that a predecessor
+            # would not override an unresolved current ownership/STOP record.
             waves = {}
             context.setdefault('scope_excluded', []).extend(dict(configuration_id=cid,
                 reason='RECOVERY_INPUTS_UNAVAILABLE: '+str(error)) for cid in pf_ids)
+        else:
+            missing = pf_ids - waves.keys()
+            if missing and pf_settings.get('prior_waves_from'):
+                try:
+                    prior = Connection.read_source(root,context['reader'],pf_settings['prior_waves_from'])
+                    if not isinstance(prior,dict):
+                        raise ValueError('Malformed predecessor PF wave index')
+                    # Reuse only absent exact records. Never replace a current
+                    # incomplete/held/stopped wave with older evidence.
+                    waves.update({cid:prior[cid] for cid in missing if cid in prior})
+                except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+                    context.setdefault('scope_excluded', []).extend(dict(configuration_id=cid,
+                        reason='RECOVERY_INPUTS_UNAVAILABLE: '+str(error)) for cid in missing)
         for cid in sorted(pf_ids):
-            entry = (waves.get(cid, {}).get('configurations') or {}).get(cid)
-            if (not entry or (entry.get('method'), cid) not in targets
+            wave = waves.get(cid,{})
+            if not isinstance(wave,dict) or not isinstance(wave.get('configurations',{}),dict):
+                context.setdefault('scope_excluded', []).append(dict(configuration_id=cid,
+                    reason='RECOVERY_INPUTS_UNAVAILABLE: malformed PF wave record'))
+                continue
+            entry = (wave.get('configurations') or {}).get(cid)
+            if (not isinstance(entry,dict) or (entry.get('method'), cid) not in targets
                     or not entry.get('signal_packet') or not entry.get('q3_inputs')):
                 continue
             try:
@@ -1188,34 +1212,52 @@ def restore_recovery_catalog(root, run, completion, context, problem, routes, ta
     wanted = targets - present
     points = [p for p in context['catalog']['candidates']
               if (p['method'],p['configuration_id']) in wanted and p['method'].startswith('PR_')]
-    if points:
+    def restore_pr_points(base, bindings, group):
         scoped_methods = {}
-        for method in {p['method'] for p in points}:
+        for method in {p['method'] for p in group}:
             setting = dict(problem['methods'][method])
-            ids = {p['configuration_id'] for p in points if p['method'] == method}
+            ids = {p['configuration_id'] for p in group if p['method'] == method}
             if setting.get('configuration_ids') is not None:
                 ids &= set(setting['configuration_ids'])
             setting['configuration_ids'] = sorted(ids)
             scoped_methods[method] = setting
         scoped_problem = dict(problem, methods=scoped_methods)
-        snapshot = snapshot_context(context)
+        snapshot = snapshot_context(base)
+        snapshot['scope_excluded'] = list(base.get('scope_excluded', ()))
+        declared = O.enumerate_candidates(base['reader'], scoped_problem, base['facts'],
+                                           dict(base['catalog'], candidates=group))
+        scoped = O.scope_absolute_kappa(dict(snapshot, candidates=declared, scope_excluded=[]),
+                                        scoped_problem, recovery_ids=targets)
+        candidates = scoped['candidates']
+        for c in candidates:
+            if (problem['search'].get('exploratory_cost') is True and c.get('signal_source')
+                    and not O.science_needs(c['needs'])):
+                c['ready'] = True
+        snapshot['candidates'].extend(candidates)
+        snapshot['scope_excluded'].extend(scoped['scope_excluded'])
+        proposed = completion.install_saved_routes(snapshot, deepcopy(bindings))
+        return snapshot, proposed
+
+    if points:
         try:
-            declared = O.enumerate_candidates(context['reader'], scoped_problem, context['facts'],
-                                               dict(context['catalog'], candidates=points))
-            scoped = O.scope_absolute_kappa(dict(snapshot, candidates=declared, scope_excluded=[]),
-                                            scoped_problem, recovery_ids=targets)
-            candidates = scoped['candidates']
-            for c in candidates:
-                if (problem['search'].get('exploratory_cost') is True and c.get('signal_source')
-                        and not O.science_needs(c['needs'])):
-                    c['ready'] = True
-            snapshot['candidates'].extend(candidates)
-            snapshot.setdefault('scope_excluded', []).extend(scoped['scope_excluded'])
-            proposed = completion.install_saved_routes(snapshot, deepcopy(routes))
-            context, routes = snapshot, proposed
+            context, routes = restore_pr_points(context,routes,points)
         except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
-            context.setdefault('scope_excluded', []).extend(dict(configuration_id=p['configuration_id'],
-                reason='RECOVERY_INPUTS_UNAVAILABLE: '+str(error)) for p in points)
+            # A missing source for one historical configuration must not
+            # stall every unrelated exact retry. Keep the efficient batch
+            # path normally, and isolate only the failed verification batch.
+            groups = {}
+            for p in points:
+                groups.setdefault((p['method'],p['configuration_id']),[]).append(p)
+            for (_,cid), group in groups.items():
+                if len(groups)==1:
+                    context.setdefault('scope_excluded', []).append(dict(configuration_id=cid,
+                        reason='RECOVERY_INPUTS_UNAVAILABLE: '+str(error)))
+                    continue
+                try:
+                    context, routes = restore_pr_points(context,routes,group)
+                except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as individual:
+                    context.setdefault('scope_excluded', []).append(dict(configuration_id=cid,
+                        reason='RECOVERY_INPUTS_UNAVAILABLE: '+str(individual)))
     return context, routes
 
 
@@ -3415,6 +3457,10 @@ class WidthDriver:
         for method, method_result in result.items():
             indexed = by_id.setdefault(method, {})
             for row in method_result.get('by_configuration') or []:
+                # Exact recovery-only results remain in the result/attempt
+                # ledger, but cannot establish a completed adaptive grid.
+                if row.get('technical_recovery_only'):
+                    continue
                 ids = (row['configuration_id'],)
                 if getattr(self, 'scaled_shots', False) and row.get('source_configuration_id'):
                     ids = dict.fromkeys((*ids, row['source_configuration_id']))

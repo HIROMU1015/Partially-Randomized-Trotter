@@ -210,27 +210,11 @@ def checked(settings, plan, *, verify_files=False, metadata_only=False, receipt_
             if (relative.is_absolute() or ".." in relative.parts or path.is_symlink()
                     or not path.resolve().is_relative_to(root)):
                 raise ValueError(f"Legacy H-chain evidence changed: {name}")
-            identity = _identity(path)
-            row = dict(identity=list(identity),sha256=expected)
-            stable = time.time_ns()-max(identity[-2:])>=1_000_000_000
-            prior=cached.get(name,{})
-            if not isinstance(prior,dict):prior={}
-            trusted=stable and all(prior.get(k)==v for k,v in row.items())
-            if request_identity:
-                if trusted and isinstance(prior.get('configuration_id'),str):
-                    row['configuration_id']=prior['configuration_id']
-                else:
-                    raw=path.read_bytes()
-                    if hashlib.sha256(raw).hexdigest()!=expected:
-                        raise ValueError(f"Legacy H-chain evidence changed: {name}")
-                    row['configuration_id']=json.loads(raw)['configuration_id']
-            elif not trusted:
-                if digest(path) != expected:
-                    raise ValueError(f"Legacy H-chain evidence changed: {name}")
-            if _identity(path)!=identity:
+            row = _checked_legacy_file(path, expected, cached.get(name), request_identity=request_identity)
+            if row is None:
                 raise ValueError(f"Legacy H-chain evidence changed: {name}")
-            if stable:
-                updated[name]=row
+            if time.time_ns()-max(row['identity'][-2:]) >= 1_000_000_000:
+                updated[name] = row
             verified.add(name)
             return row.get('configuration_id')
 
@@ -324,6 +308,41 @@ def _read_digest(path, identity):
 _verified_digest = lru_cache(maxsize=16384)(_read_digest)
 
 
+def _checked_legacy_file(path, expected, prior=None, *, request_identity=False):
+    """Recheck a link-count/ctime-only race without accepting changed bytes."""
+    prior = prior if isinstance(prior, dict) else {}
+    for _ in range(3):
+        identity = _identity(path)
+        row = dict(identity=list(identity), sha256=expected)
+        stable = time.time_ns()-max(identity[-2:]) >= 1_000_000_000
+        trusted = stable and all(prior.get(k)==v for k,v in row.items())
+        try:
+            if request_identity:
+                if trusted and isinstance(prior.get('configuration_id'), str):
+                    row['configuration_id'] = prior['configuration_id']
+                else:
+                    raw = path.read_bytes()
+                    if hashlib.sha256(raw).hexdigest() != expected:
+                        return None
+                    row['configuration_id'] = json.loads(raw)['configuration_id']
+            elif not trusted:
+                if digest(path) != expected:
+                    return None
+        except ValueError:
+            after = _identity(path)
+            if after[:4] != identity[:4] or after == identity:
+                raise
+            continue
+        after = _identity(path)
+        if after == identity:
+            return row
+        if after[:4] != identity[:4]:
+            break
+        # Creating another hardlink changes only ctime. Retry under the new
+        # identity and rehash the exact expected bytes, never trust old ctime.
+    raise ValueError('Legacy evidence changed during hash verification: '+str(path))
+
+
 def digest(path):
     path = Path(path)
     identity = _identity(path)
@@ -346,9 +365,31 @@ def receipt_names(plan):
     return allowed
 
 
-def restore_receipts(run, legacy, *, plan=None, available_only=False):
+def restore_receipts(run, legacy, *, plan=None, available_only=False, cache_path=None):
     root, history = legacy
     allowed = receipt_names(plan) if plan is not None else None
+    # The same RUN keeps its existing installed receipts. Cache only exact
+    # source/target byte checks, bound to their paths and expected hashes.
+    cache_path=Path(cache_path) if cache_path is not None else None
+    cached={};updated={}
+    if cache_path is not None:
+        try:
+            saved=json.loads(cache_path.read_bytes())
+            if saved.get('root')==str(root) and isinstance(saved.get('files'),dict):
+                cached=saved['files']
+        except (OSError,ValueError,AttributeError):
+            pass
+
+    def verify_file(path,name,expected,kind):
+        if path.is_symlink():
+            return False
+        key=kind+':'+name
+        row=_checked_legacy_file(path,expected,cached.get(key))
+        if row is None:
+            return False
+        if time.time_ns()-max(row['identity'][-2:])>=1_000_000_000:
+            updated[key]=row
+        return True
     for name, expected in history["files"].items():
         if not name.startswith(("signals/", "prices/")) or (allowed is not None and name not in allowed):
             continue
@@ -364,7 +405,7 @@ def restore_receipts(run, legacy, *, plan=None, available_only=False):
                 elif name.endswith('.json'):
                     sidecar = str(Path(name).with_suffix('.events.json.xz'))
                     if sidecar in history['files'] and not (root/sidecar).is_file(): continue
-            if source.is_symlink() or digest(source) != expected:
+            if not verify_file(source,name,expected,'source'):
                 raise ValueError('Available legacy receipt differs: '+name)
         target = run / name
         target.parent.mkdir(exist_ok=True)
@@ -373,8 +414,14 @@ def restore_receipts(run, legacy, *, plan=None, available_only=False):
                 os.link(source, target)
             except OSError:
                 shutil.copyfile(source, target)
-        if target.is_symlink() or (not target.samefile(source) and digest(target) != expected):
+        if target.is_symlink() or (not target.samefile(source) and not verify_file(target,name,expected,'target')):
             raise ValueError(f"Run already has different saved H-chain evidence: {name}")
+    if cache_path is not None and updated!=cached:
+        try:
+            from trottertracks.rpe_q3_worker import atomic
+            atomic(cache_path,dict(root=str(root),files=updated))
+        except OSError:
+            pass
 
 
 def install(plan, legacy, rows, routes, expected, *, input_cache=None):
@@ -579,7 +626,8 @@ def resource_peaks(legacy, runtime, *, memory_root=None):
         request_path = root / folder / "REQUEST.json"
         if not path.is_file():
             continue
-        if digest(path) != history["files"][name] or digest(request_path) != history["files"][folder+"/REQUEST.json"]:
+        if (_checked_legacy_file(path,history["files"][name]) is None or
+                _checked_legacy_file(request_path,history["files"][folder+"/REQUEST.json"]) is None):
             raise ValueError("Legacy resource receipt changed: " + folder)
         request = json.loads(request_path.read_bytes(),parse_int=optimizer._outcome_int)
         sample = json.loads(path.read_bytes())

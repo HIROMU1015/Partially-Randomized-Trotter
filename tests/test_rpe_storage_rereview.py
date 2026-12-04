@@ -121,8 +121,15 @@ def test_optional_history_cleanup_rotates_without_scanning_other_live_run(tmp_pa
     control.mkdir()
     policy=dict(roots=[str(molecule)],limit_bytes=100*GIB,sample_path=str(control/'usage.json'),
         cleanup_on_completion=True,reclaim_ended_provider_sources=True)
-    measured=dict(reason=None,used_bytes=90*GIB,limit_bytes=100*GIB,reclaim_pending=True)
-    scans=[]; closed=[]
+    measured=dict(reason=None,used_bytes=90*GIB,limit_bytes=100*GIB,reclaim_pending=True,
+                  root_subtotals={str(old[0]):{'bytes':GIB},str(old[1]):{'bytes':37*GIB}})
+    # Historical CAS-only parts with no delivery index must reach the
+    # ended-part sharing path, but never scan the other live namespace.
+    from trottertracks import rpe_pbs_delivery_retention as delivery
+    for run in [*old,other]:
+        (run/'independent-search/parts/p/distributed/artifacts').mkdir(parents=True)
+    scans=[]; closed=[]; delivered=[]
+    monkeypatch.setattr(delivery,'compact',lambda part,**kw:delivered.append(part) or {'net_bytes':0})
     monkeypatch.setattr(S,'_compact_metadata_root',lambda *a,**kw:0)
     monkeypatch.setattr(S,'_reconcile_transferred_workspaces',lambda *a,**kw:dict(status='CHECKED',copied_files=0,shared_files=0,shared_bytes=0))
     monkeypatch.setattr(S,'share_independent_q3_copies',lambda *a,**kw:dict(files=0,bytes=0))
@@ -138,8 +145,9 @@ def test_optional_history_cleanup_rotates_without_scanning_other_live_run(tmp_pa
     for _ in range(3):
         S.reclaim_from_measurement(policy,measured,spools=[all_spools[2]],
             pbs_runs=str(molecule),active_namespace=active)
-    assert closed==[{old[0]},{old[1]}]
-    assert scans==[{all_spools[0],all_spools[2]},{all_spools[1]},set()]
+    assert closed==[{old[1]},{old[0]}]
+    assert scans==[{all_spools[1],all_spools[2]},{all_spools[0]},set()]
+    assert delivered==[old[1]/'independent-search/parts/p',old[0]/'independent-search/parts/p']
 
 
 def test_git_housekeeping_environment_preserves_other_settings():

@@ -2918,7 +2918,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                 publish_progress('SHARED_METADATA')
             # Prioritize active, terminal legacy delivery bundles before
             # expensive historical repair. These archives preserve exact bytes.
-            from .rpe_pbs_delivery_retention import compact
+            from .rpe_pbs_delivery_retention import compact, shared_repair_pending
             extra['reclaimed_delivery_bytes'] = 0
             for part in sorted(namespace.glob('independent-search/parts/*')):
                 if storage_stopping():
@@ -2967,9 +2967,13 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     # a partial pass gets another turn after the other RUNs.
                     delay = 21600 if previous.get('complete') else 1800
                     if time.time()-checked >= delay:
-                        ended.append((checked,str(run),generation))
+                        subtotal=(measured.get('root_subtotals') or {}).get(str(run),{})
+                        size=subtotal.get('bytes',0) if isinstance(subtotal,dict) else 0
+                        # Largest previously unscanned namespace first, then
+                        # rotate by last check so small RUNs cannot starve.
+                        ended.append((checked,-size if type(size) is int else 0,str(run),generation))
                 if ended:
-                    _, name, generation = min(ended)
+                    _, _, name, generation = min(ended)
                     selected_ended = Path(name)
                     history[name] = dict(generation=generation,epoch=time.time(),complete=False)
                     atomic_json(history_marker,history)
@@ -2977,7 +2981,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     for part in sorted(selected_ended.glob('independent-search/parts/*')):
                         if storage_stopping():
                             break
-                        if (not (part/'preparation/BUNDLE_CACHE.jsonl').is_file()
+                        if (not ((part/'preparation/BUNDLE_CACHE.jsonl').is_file() or
+                                 (part/'distributed/artifacts').is_dir())
                                 or _overlaps_exclusion(part,exclusions)
                                 or _overlaps_exclusion(molecule/'cache/artifacts',exclusions)
                                 or _overlaps_exclusion(molecule/'archives/delivery-cache',exclusions)):
@@ -2986,7 +2991,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                             archived = compact(part,max_bundles=24,apply=True,preserve_referenced=True)
                             net = max(0,archived.get('net_bytes',0))
                             extra['reclaimed_delivery_bytes'] += net
-                            old_delivery_progress |= bool(net)
+                            old_delivery_progress |= bool(net) or shared_repair_pending(part)
                             publish_progress('ENDED_DELIVERY_CACHE')
                         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error,subprocess.SubprocessError):
                             # A still-owned or changed original must remain.

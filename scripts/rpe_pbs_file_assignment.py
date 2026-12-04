@@ -227,6 +227,27 @@ def verify_assignment_runtime(spec, plan, launcher=None):
                            stdout=subprocess.DEVNULL)
 
 
+class StoppedResumeCancelled(ValueError):
+    """A later user STOP fenced this selected resume before registration."""
+
+
+def stopped_resume_has_stop(root,spec,resume):
+    """A user STOP can be acknowledged even if the new runtime is unavailable."""
+    selected=resume['selected']
+    if (selected.get(spec['profile']['host_id'])!=spec['token']
+            or any(not re.fullmatch(r'[0-9a-f]{32}',token) for token in selected.values())):
+        raise ValueError('Stopped resume session set differs')
+    for token in selected.values():
+        control=root/'allocations'/token/'CONTROL.json'
+        if control.is_file() and read(control).get('stop') is True:
+            return True
+    shared=root/'independent-search/STOP_REQUESTED.json'
+    if shared.is_file():
+        value=read(shared)
+        return value.get('reason')=='USER_REQUESTED_STOP' and value.get('sessions')==selected
+    return False
+
+
 def apply(directory, *, generation=None):
     """No qsub or login-node Python; reuse normal keeper attachment and locks."""
     on_compute_node()
@@ -252,23 +273,42 @@ def apply(directory, *, generation=None):
             token = transfer['pilot_token']
         if generation != (pool/'allocations'/pilot.safe_id(token)).resolve():
             raise ValueError('Assignment targets a different physical reservation')
+    resume = packet.get('interrupted_resume')
+    launcher = packet.get('launcher')
+    update = (resume or {}).get('release_update')
+    if update is not None and 'launcher' in update and launcher != update['launcher']:
+        raise ValueError('Release update launcher selection differs')
+    stopped_resume = resume if resume and resume.get('stopped_run') is True else None
+    cancelled=False
+    if stopped_resume is not None:
+        if generation is None:
+            raise ValueError('Stopped RUN resume requires the selected keeper inbox')
+        cancelled=stopped_resume_has_stop(root,spec,stopped_resume)
+        if not cancelled:
+            verify_assignment_runtime(spec,plan,launcher)
+            try:
+                verify_stopped_attachment(root,spec,plan,stopped_resume,generation)
+            except StoppedResumeCancelled:
+                cancelled=True
+        if cancelled:
+            # Preserve the newer RUN STOP and let the ordinary managed
+            # attachment publish DETACHED_BEFORE_START under its pool locks.
+            control=root/'allocations'/spec['token']/'CONTROL.json'
+            pilot.atomic(control,dict(pilot.read(control,{}),stop=True,release_when_idle=True))
     if plan['settings'].get('file_assignment_shared_stop') and (root/'independent-search'/'STOP_REQUESTED.json').exists():
         # Do not publish DETACHED_BEFORE_START outside the keeper's pool
         # lock: its claim may be recording SESSION_START concurrently.
         # The ordinary attach/claim path owns the terminal receipt.
         control = root/'allocations'/spec['token']/'CONTROL.json'
         pilot.atomic(control, dict(pilot.read(control, {}), stop=True, release_when_idle=True))
-    if resume := packet.get('interrupted_resume'):
+    if resume is not None and stopped_resume is None:
         verify_interrupted_attachment(root, spec, plan, resume)
-    launcher = packet.get('launcher')
-    update = (packet.get('interrupted_resume') or {}).get('release_update')
-    if update is not None and 'launcher' in update and launcher != update['launcher']:
-        raise ValueError('Release update launcher selection differs')
-    verify_assignment_runtime(spec, plan, launcher)
+    if stopped_resume is None:
+        verify_assignment_runtime(spec, plan, launcher)
     settings = plan['settings']
     code = Path(settings['code_root'])
     provider = plan['round'].get('pf_price_recheck_provider')
-    if (provider and not (root/'independent-search/STOP_REQUESTED.json').exists()
+    if (provider and not cancelled and not (root/'independent-search/STOP_REQUESTED.json').exists()
             and (pf_recovery := pf_input_recovery(spec['transport_root']))):
         # The same longest-prefix rule as the child controller's path map.
         paths = sorted(settings.get('path_map', {}).items(), key=lambda pair: -len(pair[0]))
@@ -290,7 +330,14 @@ def apply(directory, *, generation=None):
                 print('Fixed PF provider recovery held: '+str(error), file=sys.stderr, flush=True)
     reference = spec['profile']['pbs']['offline_plan']
     exact_file(reference['path'], encode(plan))
-    result = pilot.attach_managed(root, spec)
+    if stopped_resume is None:
+        result = pilot.attach_managed(root, spec)
+    elif cancelled:
+        result=pilot.attach_managed(root,spec,expected_generation=Path(generation).name)
+    else:
+        result = pilot.attach_managed(root,spec,
+            stopped_previous=stopped_resume['previous'][spec['profile']['host_id']],
+            expected_generation=Path(generation).name)
     print(json.dumps(result), flush=True)
     exact_file(directory/'APPLIED.json', encode({'token': spec['token'], 'pilot': result.get('pilot'),
                                                'stopped_before_registration': result.get('stopped_before_registration', False)}))
@@ -335,10 +382,10 @@ def apply_command(directory):
         raise
 
 
-def write_delivery(local, packet, plan, parent, interpreter, remote_script, alias, run):
+def write_delivery(local, packet, plan, parent, interpreter, remote_script, alias, run, *, reuse_inputs=False):
     session = packet['spec']
     token = session['token']
-    if provider := plan['round'].get('pf_price_recheck_provider'):
+    if not reuse_inputs and (provider := plan['round'].get('pf_price_recheck_provider')):
         if recovery := pf_input_recovery(ROOT):
             inputs = recovery['delivery_inputs'](provider, ROOT)
             if inputs['blobs']:
@@ -534,6 +581,9 @@ def publish(output, *, legacy_submit=False):
     run, multi, packets = selected_packets(output)
     if (run/'STOP_REQUESTED.json').exists():
         raise ValueError('This assignment is no longer the selected launch intent')
+    if legacy_submit and any((read(path/'ASSIGNMENT.json').get('interrupted_resume') or {}).get('stopped_run')
+                             for _,path,_,_,_ in packets):
+        raise ValueError('Stopped RUN resume requires direct keeper inbox publication')
     def operation(path, delivery, spec, root):
         return publish_one(path, delivery, legacy_submit=legacy_submit, reuse_receipt=multi)
     if multi:
@@ -622,18 +672,37 @@ def publish_one(output, delivery, *, legacy_submit, reuse_receipt=False):
 
 
 def request_stop(output):
+    run, _, _ = selected_packets(output)
+    from trottertracks.rpe_local0_search import locked
+    # Gateway.handle may already own the state registry lock. Serialize
+    # STOP publication and resume selection on this RUN, not that registry.
+    with locked(run):
+        return _request_stop_locked(output)
+
+
+def _request_stop_locked(output):
     run, multi, packets = selected_packets(output)
     from time import time
     from trottertracks.rpe_local0_search import write
-    if not (run/'STOP_REQUESTED.json').exists():
-        write(run/'STOP_REQUESTED.json', dict(reason='USER_REQUESTED_STOP', requested_epoch=time()))
+    tokens = {spec['profile']['host_id']:spec['token'] for _,_,_,spec,_ in packets}
+    stop=run/'STOP_REQUESTED.json'
+    invocation=read(run/'LAUNCH.json').get('invocation_id')
+    current=read(stop) if stop.exists() else None
+    # If an interrupted local resume selected LAUNCH before retiring the
+    # old STOP, a subsequent explicit STOP must belong to the new session
+    # generation. Never remove/overwrite a science STOP.
+    if (current is None or current.get('reason')=='USER_REQUESTED_STOP'
+            and (current.get('invocation_id')!=invocation or current.get('sessions')!=tokens)):
+        write(stop,dict(reason='USER_REQUESTED_STOP',requested_epoch=time(),
+                        invocation_id=invocation,sessions=tokens))
     if multi:
         # Fence the common package pool before detaching individual workers.
-        # If this short write fails, still try every per-session STOP.
+        # A generation-specific marker cannot be confused with the old STOP
+        # when the user explicitly selects a later same-RUN resume.
         shared_error = None
         try:
             remote_control(packets[0][2]['ssh_alias'], packets[0][4]/'independent-search'/'STOP_REQUESTED.json',
-                           '{"reason":"USER_REQUESTED_STOP"}')
+                           encode(dict(reason='USER_REQUESTED_STOP',sessions=tokens)).decode())
         except (OSError, subprocess.SubprocessError) as error:
             shared_error = str(error)
         result = fleet_operation(packets, stop_one, 'STOP_REQUESTED_DRAINING', 'PBS_STOP_DELIVERY_PENDING')
@@ -656,6 +725,16 @@ def remote_control(alias, target, payload):
     command = ('umask 077; '+shlex.join(['mkdir', '-p', str(directory)])+' && '
                +shlex.join(['printf', '%s\\n', payload])+' > '+shlex.quote(str(temporary))+' && '
                +shlex.join(['mv', '-T', str(temporary), str(target)]))
+    if target.name == 'STOP_REQUESTED.json' and directory.name == 'independent-search':
+        # The shared STOP may be a scientific/other hold. Only replace the
+        # normal compact USER STOP formats produced by this entry.
+        path=shlex.quote(str(target))
+        permitted=(shlex.quote('{"reason":"USER_REQUESTED_STOP"}')+'|'
+                   +shlex.quote('{"reason":"USER_REQUESTED_STOP","sessions":{')+'*'+shlex.quote('}}'))
+        guard=(f'if test -e {path}; then case "$(cat {path})" in '
+               f'{permitted}) ;; *) exit 0 ;; esac; fi; ')
+        command = (shlex.join(['mkdir','-p',str(directory)])+' && '+
+                   shlex.join(['flock','-x','-w','5',str(directory/'STOP.lock'),'sh','-c',guard+command]))
     subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', SSH_CONNECT_OPTION,
                     alias, command], check=True, timeout=SSH_CONNECT_TIMEOUT + 20)
 
@@ -785,7 +864,7 @@ def charge_snapshot_identity(part):
     return result
 
 
-def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_release_charges=False):
+def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_release_charges=False, ownership_only=False):
     """Explicit compute-node-only final inventory; never marks results imported.
 
     The parent RUN has no central queue. Inspect every durable package after
@@ -891,7 +970,7 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
     # The resumed scientific child independently validates its history.
     controls = [row.get('control', {}) for row in records.values()]
     update = controls[0].get('transport_release_update') if controls else None
-    normal_release = (update is not None and not retry_stopped_preparation
+    normal_release = (not ownership_only and update is not None and not retry_stopped_preparation
                       and not (root/'independent-search/STOP_REQUESTED.json').exists()
                       and all((row.get('session_end') or {}).get('reason') == 'WORKER_EXIT'
                               and control.get('stop') is True
@@ -933,7 +1012,7 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
                     with closing(sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
                         for method, state, count in db.execute('SELECT method,state,count(*) FROM jobs GROUP BY 1,2'):
                             record['counts'].setdefault(method, {})[state] = count
-                        if plan['round'].get('hchain') and len(plan['packages']) > 1:
+                        if not ownership_only and plan['round'].get('hchain') and len(plan['packages']) > 1:
                             record['adopted_cost_jobs'] = adopted_cost_jobs(db, set(plan['round']['methods']))
                         if any(state not in unsettled | {'QUEUED','ACCEPTED','CANCELLED'}
                                for states in record['counts'].values() for state in states):
@@ -968,10 +1047,10 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
                         charged_retries = has_events and db.execute(
                             "SELECT 1 FROM events WHERE event='Q3_TECHNICAL_REQUEUED' "
                             "AND json_extract(detail,'$.charged')>0 LIMIT 1").fetchone()
-                    if plan.get('round',{}).get('hchain') and not record['unresolved']:
+                    if not ownership_only and plan.get('round',{}).get('hchain') and not record['unresolved']:
                         # Expose compact accounting, not a raw import or a
                         # scientific recalculation. The child checks it again.
-                        from rpe_hchain_pbs_history import charge_inventory
+                        import rpe_hchain_pbs_history as history
                         accepted_q3 = any(not method.startswith('PREPARATION:') and counts.get('ACCEPTED',0)
                                           for method,counts in record['counts'].items())
                         if charged_retries and not (part/'ROUND.json').is_file():
@@ -987,7 +1066,17 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
                                 charges, accepted_holds = saved['charges'], saved['accepted_holds']
                             else:
                                 accepted_holds = []
-                                charges = charge_inventory(part, accepted_validation_holds=accepted_holds)
+                                # The existing whole-inventory cache only
+                                # survives one exact settled queue. Across
+                                # successive releases retain individually
+                                # byte-verified immutable transfer signatures.
+                                transfer_cache = (history.release_transfer_cache(part,
+                                    [root/'allocations'/token/'SESSION_END.json' for token in sessions.values()])
+                                    if normal_release and hasattr(history,'release_transfer_cache') else None)
+                                options = {'transfer_cache':transfer_cache} if transfer_cache is not None else {}
+                                charges = history.charge_inventory(part, accepted_validation_holds=accepted_holds, **options)
+                                if transfer_cache is not None:
+                                    transfer_cache.save()
                             if identity is not None and identity == charge_snapshot_identity(part):
                                 charge_snapshots[package] = dict(identity=identity,ownership=ownership,
                                     charges=charges,accepted_holds=accepted_holds)
@@ -1011,8 +1100,10 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
             pass  # An optional acceleration cannot prevent the old handoff path.
     # A final inventory is ownership evidence only. Preserve original results
     # and use normal result adoption/collection independently before handoff.
-    return dict(status='HOLD' if any(r['unresolved'] for r in packages.values()) else 'PASS',
+    result=dict(status='HOLD' if any(r['unresolved'] for r in packages.values()) else 'PASS',
                 namespace=root.name, plan_sha256=sha, sessions=records, packages=packages)
+    if ownership_only:result['ownership_only']=True
+    return result
 
 
 def validate_release_update(update):
@@ -1064,8 +1155,8 @@ def release_update_bindings(inventory, plan, root, previous, update):
             for host, row in inventory['sessions'].items()}
 
 
-def released_worker_spec(before, token, binding, update, *, peers=None):
-    """Derive the exact new transport spec; fixed scientific PLAN stays byte-identical."""
+def updated_worker_spec(before, token, update, *, peers=None):
+    """Only the operational transport may change; the fixed PLAN is untouched."""
     validate_release_update(update)
     result = deepcopy(before)
     pbs = result['profile']['pbs']
@@ -1080,6 +1171,12 @@ def released_worker_spec(before, token, binding, update, *, peers=None):
     if 'launcher' in update:
         result['python'] = update['launcher']['path']
     result.pop('managed_handoff', None)
+    return result
+
+
+def released_worker_spec(before, token, binding, update, *, peers=None):
+    """Derive the exact new transport spec; fixed scientific PLAN stays byte-identical."""
+    result = updated_worker_spec(before, token, update, peers=peers)
     result['managed_reservation'] = dict(slot=binding['slot'], minimum_remaining_seconds=
         (before.get('managed_reservation') or {}).get('minimum_remaining_seconds',30))
     fence = {k:binding[k] for k in ('token','job_id')}
@@ -1286,7 +1383,7 @@ def verify_interrupted_attachment(root, spec, plan, resume):
 
 def check_interrupted_inventory(inventory, plan, root, previous, *, release_update=False):
     rows = inventory['sessions']
-    if (inventory.get('namespace') != root.name or inventory.get('plan_sha256') != hashlib.sha256(encode(plan)).hexdigest()
+    if (inventory.get('ownership_only') or inventory.get('namespace') != root.name or inventory.get('plan_sha256') != hashlib.sha256(encode(plan)).hexdigest()
             or set(rows) != set(previous) or set(inventory['packages']) != {p['id'] for p in plan['packages']}
             or inventory.get('status') not in ('PASS','HOLD')):
         raise ValueError('Interrupted inventory differs from the selected RUN')
@@ -1333,7 +1430,7 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
     run = Path(read(prior/'DELIVERY.json')['run'])
     if release_update is not None:
         validate_release_update(release_update)
-    with locked(Path(read(run/'CONTROLLER_CONFIG.json')['state_directory'])):
+    with locked(Path(read(run/'CONTROLLER_CONFIG.json')['state_directory'])), locked(run):
         current = read(run/'LAUNCH.json')
         if any((run/name).exists() for name in ('STOP_REQUESTED.json','EXIT.json','PBS_FILE_ASSIGNMENT_RECOVERY.json')):
             raise ValueError('Interrupted recovery cannot reopen a stopped or finalized RUN')
@@ -1424,6 +1521,241 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
         return marker
 
 
+def stopped_resume_spec(before, token, slot, update):
+    """Replace only the ended reservation and operational transport."""
+    before = interrupted_worker_spec(before)
+    if (before.get('reason') or {}).get('replay_pilot'):
+        raise ValueError('Fixed reservation fence does not permit stopped RUN resume')
+    if (str(before.get('python','')).endswith('.pyz')
+            and before['profile']['pbs']['worker_source']!=update['worker_source'] and 'launcher' not in update):
+        raise ValueError('The new transport requires its fixed matching worker launcher')
+    result = updated_worker_spec(before, token, update)
+    result['managed_reservation'] = dict(slot=slot, minimum_remaining_seconds=
+        (before.get('managed_reservation') or {}).get('minimum_remaining_seconds',30))
+    return result
+
+
+def stopped_inboxes(root, reservations, remote_packet):
+    """Require actual named keeper inboxes, not an extra compute apply step."""
+    import rpe_pbs_pilot as pilot
+    parents = remote_parents(remote_packet, reservations)
+    if len(set(reservations.values())) != len(reservations) or len(set(parents.values())) != len(parents):
+        raise ValueError('Stopped RUN resume needs distinct named reservations')
+    for host, slot in reservations.items():
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+',slot) or slot in ('.','..'):
+            raise ValueError('Invalid named reservation')
+        inbox = Path(parents[host])
+        pool = pilot.reserved_node_pool(root,slot)
+        if (inbox.name!='assignments' or inbox.parent.parent!=pool/'allocations'
+                or not re.fullmatch(r'[0-9a-f]{32}',inbox.parent.name)):
+            raise ValueError('Stopped RUN resume requires the selected keeper inbox for '+host)
+    return parents
+
+
+def prepare_stopped_resume(prior, output, reservations, remote_packet, remote_script, *, release_update):
+    """Select an explicit same-RUN successor; the keeper checks ended ownership.
+
+    No historical result/charge import, new RUN, or remote compute preflight.
+    The user's old STOP is archived with its invocation, not erased from history.
+    """
+    from trottertracks.rpe_local0_search import locked, write
+    from trottertracks.rpe_pbs_state import read_pbs_state, StateJournal
+    prior,output=Path(prior).resolve(),Path(output).resolve()
+    validate_release_update(release_update)
+    if prior==output or not Path(remote_script).is_absolute():
+        raise ValueError('Use a distinct packet and fixed compute-site entry')
+    run=Path(read(prior/'DELIVERY.json')['run'])
+    with locked(Path(read(run/'CONTROLLER_CONFIG.json')['state_directory'])), locked(run):
+        current=read(run/'LAUNCH.json')
+        if any((run/name).exists() for name in ('EXIT.json','PBS_FILE_ASSIGNMENT_RECOVERY.json')):
+            raise ValueError('A finalized RUN cannot be reopened')
+        stop_path=run/'STOP_REQUESTED.json'
+        if current.get('packet')==str(output) and current.get('previous_packet')==str(prior):
+            if (current.get('phase')!='STOPPED_RESUME_PREPARED' or current.get('release_update')!=release_update
+                    or current.get('reservations')!=reservations
+                    or current.get('inboxes')!=remote_parents(remote_packet,reservations)
+                    or current.get('entry')!=remote_script):
+                raise ValueError('Stopped resume selection differs')
+            # A crash after selecting LAUNCH but before retiring its old
+            # STOP may be retried. Never retire a later invocation's STOP.
+            archived=run/'invocations'/current['previous_invocation']/'STOP_REQUESTED.json'
+            if stop_path.exists():
+                if not archived.exists() or stop_path.read_bytes()!=archived.read_bytes():
+                    raise ValueError('Stopped resume encountered a new RUN STOP')
+                stop_path.unlink()
+            selected_packets(output)
+            return current
+        run,multi,packets=selected_packets(prior)
+        previous={row[3]['profile']['host_id']:row[3]['token'] for row in packets}
+        if set(reservations)!=set(previous):
+            raise ValueError('Select one named reservation per previous host')
+        root=packets[0][4]
+        parents=stopped_inboxes(root,reservations,remote_packet)
+        if not stop_path.is_file():
+            raise ValueError('Stopped resume requires an existing user STOP')
+        stop=read(stop_path)
+        if (stop.get('reason')!='USER_REQUESTED_STOP' or stop.get('sessions',previous)!=previous
+                or stop.get('invocation_id',current['invocation_id'])!=current['invocation_id']):
+            raise ValueError('Stopped resume cannot override a scientific or different RUN STOP')
+        plan=read(run/'PBS_PARTITION_PLAN.json')
+        old=run/'invocations'/current['invocation_id']
+        invocation=uuid.uuid5(uuid.NAMESPACE_URL,str(run)+':'+current['invocation_id']+':stopped-resume').hex
+        selected={h:uuid.uuid5(uuid.UUID(invocation),h).hex for h in previous}
+        recovery=dict(previous=previous,selected=selected,reservations=reservations,inboxes=parents,
+                      release_update=release_update,stop=stop,stopped_run=True)
+        exact_file(old/'STOPPED_RESUME.json',encode(dict(recovery,output=str(output),entry=remote_script)))
+        # Store the original bytes including older marker formats.
+        exact_file(old/'STOP_REQUESTED.json',stop_path.read_bytes())
+        state_path=run/'distributed/pbs/STATE.json';saved=old/'PBS_STATE.before-resume.json'
+        if not saved.exists():
+            exact_file(saved,encode(read_pbs_state(state_path)))
+        state=read(saved)
+        python=read(run/'distributed/pbs/SETTINGS.json')['gateway_python']
+        for _,path,delivery,before,_ in packets:
+            host=before['profile']['host_id']
+            spec=stopped_resume_spec(before,selected[host],reservations[host],release_update)
+            packet=read(path/'ASSIGNMENT.json')
+            packet.update(spec=spec,interrupted_resume=recovery)
+            if 'launcher' in release_update:packet['launcher']=deepcopy(release_update['launcher'])
+            validate(root,spec,plan)
+            write_delivery(output/host if multi else output,packet,plan,parents[host],python,
+                           remote_script,delivery['ssh_alias'],run,reuse_inputs=True)
+            state['allocations'].pop(previous[host])
+            state['allocations'][selected[host]]=dict(status='INTENT',spec=spec)
+        if multi:exact_file(output/'DELIVERY.json',encode(dict(run=str(run),sessions=selected)))
+        marker=dict(mode='PBS_FILE_ASSIGNMENT',phase='STOPPED_RESUME_PREPARED',invocation_id=invocation,
+                    previous_invocation=current['invocation_id'],pid=None,packet=str(output),previous_packet=str(prior),
+                    release_update=release_update,reservations=reservations,inboxes=parents,entry=remote_script)
+        marker.update(dict(sessions=selected) if multi else dict(token=next(iter(selected.values()))))
+        exact_file(run/'invocations'/invocation/'LAUNCH.json',encode(marker))
+        StateJournal(state_path,write).save(state,checkpoint=True)
+        write(run/'LAUNCH.json',marker)
+        stop_path.unlink()
+        return marker
+
+
+def verify_stopped_attachment(root,spec,plan,resume,generation):
+    """One compute-side ownership reconciliation for the whole resumed fleet."""
+    import fcntl
+    previous,selected=resume['previous'],resume['selected']
+    hosts=set(plan_hosts(plan))
+    host=spec['profile']['host_id'];update=resume['release_update']
+    validate_release_update(update)
+    if (set(previous)!=hosts or set(selected)!=hosts or set(resume['reservations'])!=hosts
+            or len(set(previous.values()))!=len(hosts) or len(set(selected.values()))!=len(hosts)
+            or set(previous.values())&set(selected.values()) or selected[host]!=spec['token']
+            or any(not re.fullmatch(r'[0-9a-f]{32}',t) for t in (*previous.values(),*selected.values()))
+            or resume['stop'].get('reason')!='USER_REQUESTED_STOP'
+            or resume['stop'].get('sessions',previous)!=previous):
+        raise ValueError('Stopped resume session set differs')
+    parents=stopped_inboxes(root,resume['reservations'],[h+'='+p for h,p in resume['inboxes'].items()])
+    if Path(parents[host]).parent.resolve()!=Path(generation).resolve():
+        raise ValueError('Stopped resume targets another physical generation')
+    predecessor=root/'allocations'/previous[host]
+    if (predecessor/'SESSION_END.json').is_file() and read(predecessor/'SESSION_END.json').get('reason')=='DETACHED_BEFORE_START':
+        raise ValueError('Stopped resume predecessor was detached before start; reconcile the prior selection')
+    before=read(predecessor/'SPEC.json')
+    if stopped_resume_spec(before,spec['token'],resume['reservations'][host],update)!=spec:
+        raise ValueError('Stopped resume changed fixed worker or scientific resources')
+    marker=root/'recovery'/hashlib.sha256(encode(previous)).hexdigest()
+    marker.mkdir(parents=True,exist_ok=True)
+    shared=root/'independent-search';shared.mkdir(parents=True,exist_ok=True)
+    active_stop=shared/'STOP_REQUESTED.json'
+    def check_stop(archived,saved):
+        for token in selected.values():
+            control=root/'allocations'/token/'CONTROL.json'
+            if control.is_file() and read(control).get('stop') is True:
+                raise StoppedResumeCancelled('Stopped resume encountered a new session STOP')
+        if active_stop.exists():
+            previous_stop=read(active_stop)
+            if previous_stop.get('reason')=='USER_REQUESTED_STOP' and previous_stop.get('sessions')==selected:
+                raise StoppedResumeCancelled('Stopped resume encountered a new RUN STOP')
+            if (archived.exists() or previous_stop.get('reason')!='USER_REQUESTED_STOP'
+                    or previous_stop.get('sessions',previous)!=previous):
+                raise ValueError('Stopped resume encountered a new or scientific RUN STOP')
+            if saved is not None:
+                # If the verified transition had no shared STOP (usual
+                # single-host case), a subsequently appearing bare marker
+                # is not the old fence. Never archive it on a packet retry.
+                if 'prior_shared_stop' in saved:
+                    if saved['prior_shared_stop']!=previous_stop:
+                        raise ValueError('Stopped resume encountered a changed RUN STOP')
+                elif previous_stop.get('sessions')!=previous:
+                    # Earlier transition format did not record absence.
+                    # Do not guess which generation a bare marker belongs to.
+                    raise ValueError('Stopped resume encountered an ambiguous RUN STOP')
+            return previous_stop
+        return None
+
+    with (marker/'OWNER.lock').open('a+b') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        record=marker/'SESSIONS.json'
+        archived=marker/'STOP_REQUESTED.json'
+        saved=read(record) if record.exists() else None
+        if saved is not None and saved.get('resume',saved)!=resume:
+            raise ValueError('A different successor fleet already owns this RUN')
+        check_stop(archived,saved)
+        if not record.exists():
+            # All package OWNER locks and immutable old session receipts are
+            # checked, but accepted Q3 and price history stays in its original
+            # queue: no predecessor import/rehashing or new scientific call.
+            sys.path[:0]=[str(Path(update['worker_root'])/'src'),str(Path(update['worker_root'])/'scripts')]
+            from rpe_pbs_release_interruption import reconcile_stopped_attempts
+            plan_path=Path(spec['profile']['pbs']['offline_plan']['path'])
+            inventory=ended_inventory(plan_path,previous,ownership_only=True)
+            for h,row in inventory['sessions'].items():
+                control=row.get('control',{})
+                end=row.get('session_end') or {}
+                if (row.get('session')!=previous[h] or end.get('reason')!='WORKER_EXIT'
+                        or end.get('returncode')!=0 or control.get('stop') is not True
+                        or 'transport_release_update' in control):
+                    raise ValueError('Stopped resume requires normally ended user-stopped sessions')
+            # No older or unrelated session may still own this RUN.
+            for directory in (root/'allocations').iterdir():
+                if directory.name in previous.values() or not (directory/'SESSION_START.json').exists():
+                    continue
+                ended=directory/'SESSION_END.json'
+                if ended.exists():
+                    value=read(ended)
+                    code=value.get('returncode')
+                    if (value.get('reason') in ('WORKER_EXIT','WORKER_ERROR') and type(code) is int
+                            and (value['reason']=='WORKER_EXIT')==(code==0)):
+                        continue
+                    if value.get('reason')=='HISTORY_ABSENT_NODE_LOCK_FREE':
+                        # An older physical job can have expired from PBS
+                        # history. Accept only its existing exact lock-free
+                        # terminal proof, not missing scheduler data alone.
+                        import rpe_pbs_pilot as pilot
+                        binding=read(directory/'PILOT.json')
+                        started=read(directory/'SESSION_START.json')
+                        gen=pilot.session_pool(root,binding)/'allocations'/pilot.safe_id(binding['token'])
+                        history=gen/'HISTORY_ABSENT.json'
+                        if (gen/'RELEASE.json').is_file() and history.is_file() and read(history).get('job_id')==started.get('job_id'):
+                            continue
+                proof=directory/'ALLOCATION_END.json'
+                if proof.exists():
+                    value=read(proof)
+                    started=read(directory/'SESSION_START.json')
+                    binding=read(directory/'PILOT.json')
+                    if (value.get('token')==directory.name and value.get('physical_token')==binding.get('token')
+                            and value.get('job_id')==started.get('job_id') and value.get('job_state') in ('F','X')
+                            and value.get('job_name')=='RPE'+binding['token'][:12]):
+                        continue
+                raise ValueError('Another RUN session has no end evidence')
+            if inventory['status']=='HOLD':
+                reconcile_stopped_attempts(plan_path,previous,inventory)
+                inventory=ended_inventory(plan_path,previous,ownership_only=True)
+            if inventory['status']!='PASS':
+                raise ValueError('Stopped resume has unresolved attempt ownership')
+        with (shared/'STOP.lock').open('a+b') as stop_lock:
+            fcntl.flock(stop_lock,fcntl.LOCK_EX)
+            retire=check_stop(archived,saved)
+            if saved is None:
+                exact_file(record,encode(dict(resume=resume,prior_shared_stop=retire)))
+            if retire is not None:
+                os.replace(active_stop,archived)
+
+
 def collect_reports(output, inventory_file):
     """Explicit transfer/merge of ended package summaries; raw receipt adoption is separate."""
     run, multi, packets = selected_packets(output)
@@ -1436,7 +1768,7 @@ def collect_reports(output, inventory_file):
     tokens = {host: spec['token'] for host, _, _, spec, _ in packets}
     observed = inventory.get('sessions', {})
     packages = inventory.get('packages', {})
-    if (inventory.get('status') not in ('PASS','HOLD') or inventory.get('namespace') != root.name
+    if (inventory.get('ownership_only') or inventory.get('status') not in ('PASS','HOLD') or inventory.get('namespace') != root.name
             or inventory.get('plan_sha256') != hashlib.sha256(encode(plan)).hexdigest()
             or tokens != {host: row['session'] for host,row in observed.items()}
             or set(packages) != {p['id'] for p in plan['packages']}):
@@ -1512,6 +1844,7 @@ def main():
     mode.add_argument('--apply', '--apply-assignment', type=Path, metavar='PACKET')
     mode.add_argument('--prepare-interrupted-resume', type=Path, metavar='PREVIOUS_PACKET')
     mode.add_argument('--prepare-release-update', type=Path, metavar='PREVIOUS_PACKET')
+    mode.add_argument('--prepare-stopped-resume', type=Path, metavar='PREVIOUS_PACKET')
     mode.add_argument('--drain-for-release-update', type=Path, metavar='REMOTE_PLAN')
     mode.add_argument('--drain-and-inventory-for-release-update', type=Path, metavar='REMOTE_PLAN')
     parser.add_argument('--drain-wait-seconds', type=float, default=600,
@@ -1537,9 +1870,9 @@ def main():
     args = parser.parse_args()
     if args.retry_stopped_preparation and not args.ended_inventory:
         parser.error('--retry-stopped-preparation applies to --ended-inventory')
-    release_mode = args.prepare_release_update or args.drain_for_release_update or args.drain_and_inventory_for_release_update
-    if args.publish_after_prepare and not args.prepare_release_update:
-        parser.error('--publish-after-prepare applies only to --prepare-release-update')
+    release_mode = args.prepare_release_update or args.prepare_stopped_resume or args.drain_for_release_update or args.drain_and_inventory_for_release_update
+    if args.publish_after_prepare and not (args.prepare_release_update or args.prepare_stopped_resume):
+        parser.error('--publish-after-prepare applies to release or stopped resume preparation')
     if args.release_file and not release_mode:
         parser.error('--release-file applies only to release updates')
     if release_mode:
@@ -1569,6 +1902,18 @@ def main():
               None,args.remote_packet,args.remote_script,release_update=read(args.release_file))
         if args.publish_after_prepare:
             result = dict(result,publication=publish(args.output))
+        print(json.dumps(result))
+    elif args.prepare_stopped_resume:
+        if not all((args.output,args.reservation,args.remote_packet,args.remote_script)) or args.inventory_file or args.legacy_submit:
+            parser.error('Stopped resume needs new reservations, exact keeper inboxes, output and release; no predecessor inventory')
+        sys.path.insert(0,str(ROOT/'src'))
+        slots = dict(item.split('=',1) for item in args.reservation)
+        if len(slots)!=len(args.reservation):
+            parser.error('Repeated recovery host')
+        result=prepare_stopped_resume(args.prepare_stopped_resume,args.output,slots,args.remote_packet,
+                                      args.remote_script,release_update=read(args.release_file))
+        if args.publish_after_prepare:
+            result=dict(result,publication=publish(args.output))
         print(json.dumps(result))
     elif args.prepare_interrupted_resume:
         if not all((args.output, args.inventory_file, args.reservation, args.remote_packet, args.remote_script)):

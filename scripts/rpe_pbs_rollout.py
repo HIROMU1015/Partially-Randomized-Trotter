@@ -15,6 +15,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 import rpe_pbs_file_assignment as assignment
@@ -25,14 +26,50 @@ sys.path.insert(0, str(ROOT/'src'))
 # Verify the actual allocation and fixed update before the drain modifies
 # any session. The same bounded probe distinguishes attachment from startup.
 PROBE = r"""
-import json,os,socket,sys
+import hashlib,json,os,socket,subprocess,sys,time
 from pathlib import Path
-root,token,update_file,expected,job,node,destination=sys.argv[1:]
+root,token,update_file,expected,job,node,destination,*optional=sys.argv[1:]
+if optional and optional!=['allow-missing-release'] and not (len(optional)==2 and optional[0]=='--apply'):
+    raise ValueError('Invalid attached apply/probe request')
 if (os.environ.get('PBS_JOBID') != job or
-        socket.gethostname().split('.')[0].lower()!=node.split('.')[0].lower()):
+        socket.gethostname().split('.')[0].lower()!=node.split('.')[0].lower()
+        or node.split('.')[0].lower() not in {n.split('.')[0].lower() for n in Path(os.environ['PBS_NODEFILE']).read_text().split()}):
     raise ValueError('Not the selected physical PBS allocation')
-if update_file and json.loads(Path(update_file).read_bytes())!=json.loads(expected):
-    raise ValueError('Staged release update differs')
+update=json.loads(expected)
+release_present=False
+if update_file:
+    release=Path(update_file)
+    release_present=release.is_file()
+    if release_present:
+        if json.loads(release.read_bytes())!=update:
+            raise ValueError('Staged release update differs')
+    elif optional!=['allow-missing-release']:
+        raise ValueError('Fixed release update is not staged')
+staged_ready=bool(release_present and
+    (Path(update['worker_root'])/'scripts/rpe_pbs_file_assignment.py').is_file()
+    and ('launcher' not in update or Path(update['launcher']['path']).is_file()))
+if staged_ready and optional==['allow-missing-release']:
+    # Reuse an already staged fixed runtime only after the same clean
+    # checkout check as the placement path. No pack rebuild or transfer.
+    runtime=Path(update['worker_root'])
+    def git(*args):
+        return subprocess.check_output(['git','-c','gc.autoDetach=false','-c','maintenance.auto=false','-C',str(runtime),*args])
+    if (runtime.resolve()!=runtime or Path(git('rev-parse','--show-toplevel').decode().strip())!=runtime
+            or git('rev-parse','HEAD').decode().strip()!=update['worker_source']
+            or git('diff','--name-only',update['worker_source'],'--')):
+        raise ValueError('Existing fixed transport runtime differs')
+    if binding:=update.get('launcher'):
+        with Path(binding['path']).open('rb') as stream:
+            if hashlib.file_digest(stream,'sha256').hexdigest()!=binding['sha256']:
+                raise ValueError('Existing fixed launcher differs')
+if optional[:1]==['--apply']:
+    entry=Path(update['worker_root'])/'scripts/rpe_pbs_file_assignment.py'
+    if not staged_ready or Path(optional[1])!=entry:
+        raise ValueError('Attached apply requires the staged fixed release')
+    # Reuse this verified compute attachment. Ordinary apply still performs
+    # the complete reservation/ownership fence.
+    subprocess.run([sys.executable,'-B',str(entry),'--apply',destination],
+                   check=True,stdout=subprocess.DEVNULL)
 directory=Path(root)/'allocations'/token
 def read(path):
     return json.loads(path.read_bytes()) if path.is_file() else None
@@ -40,8 +77,23 @@ start=read(directory/'SESSION_START.json')
 if start is not None and start.get('job_id')!=job:
     raise ValueError('Session belongs to another PBS reservation')
 state=read(directory/'STATE.json') or {}
+# A recorded attachment and an old READY marker are not evidence that a
+# controller is currently active. Prefer the allocation-local monotonic clock.
+age=None
+try:
+    clock=socket.gethostname()+':'+Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+except OSError:
+    clock=None
+if clock and state.get('clock_id')==clock and type(state.get('monotonic')) in (int,float):
+    age=time.monotonic()-state['monotonic']
+elif type(state.get('epoch')) in (int,float):
+    age=time.time()-state['epoch']
+fresh=bool(age is not None and 0<=age<=60 and state.get('job_id')==job
+    and isinstance(state.get('hostname'),str) and state['hostname'].split('.')[0].lower()==node.split('.')[0].lower()
+    and state.get('ready') is True and state.get('state')!='EXITED')
 print(json.dumps(dict(start=start,end=read(directory/'SESSION_END.json'),
     state={k:state.get(k) for k in ('state','source_sha','ready','independent_active')},
+    fresh_heartbeat=fresh,heartbeat_age_seconds=age,staged_release_ready=staged_ready,
     applied=read(Path(destination)/'APPLIED.json'),hold=read(Path(destination)/'HOLD.json'))))
 """
 
@@ -92,7 +144,7 @@ def status_node_values(values, rows, prior, prepared):
 
 def stage_runtime(args, update, alias, binding, interpreter):
     """Build locally, transfer files, place Git/runtime only in the allocation."""
-    from rpe_pbs_rollout_stage import build_payload, STAGE
+    from rpe_pbs_rollout_stage import build_payload, STAGE_AND_CLEAN
     release_file = args.remote_release_file
     paths = [release_file,Path(update['worker_root'])]
     if 'launcher' in update:
@@ -103,19 +155,23 @@ def stage_runtime(args, update, alias, binding, interpreter):
     with tempfile.TemporaryDirectory(prefix='rpe-rollout-') as tmp:
         payload = Path(tmp)
         manifest = build_payload(payload,args.runtime_source,update,args.launcher_file)
-        compute(args,alias,binding,'/bin/mkdir','-p','--',stage,timeout=120)
         # scp is only a file transfer through the configured login host.
-        subprocess.run(['scp','-q','-p','-o','BatchMode=yes','-o',assignment.SSH_CONNECT_OPTION,
-                        '-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3',
-                        *map(str,sorted(payload.iterdir())),alias+':'+str(stage)+'/'],
-                       check=True,timeout=300)
-        result = json.loads(compute(args,alias,binding,interpreter,'-B','-c',STAGE,stage,
-            release_file,assignment.encode(update).decode(),assignment.encode(manifest).decode(),
-            *binding,timeout=600))
+        try:
+            compute(args,alias,binding,'/bin/mkdir','-p','--',stage,timeout=120)
+            subprocess.run(['scp','-q','-p','-o','BatchMode=yes','-o',assignment.SSH_CONNECT_OPTION,
+                            '-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3',
+                            *map(str,sorted(payload.iterdir())),alias+':'+str(stage)+'/'],
+                           check=True,timeout=300)
+            result = json.loads(compute(args,alias,binding,interpreter,'-B','-c',STAGE_AND_CLEAN,stage,
+                release_file,assignment.encode(update).decode(),assignment.encode(manifest).decode(),
+                *binding,timeout=600))
+        except (OSError,ValueError,subprocess.SubprocessError) as error:
+            # A lost connection does not prove that remote staging stopped.
+            # Report the exact private directory instead of reconnecting to
+            # delete potentially in-use files.
+            raise RuntimeError('Release staging not confirmed; reconcile temporary directory '+str(stage)) from error
         if result.get('status')!='STAGED' or result.get('job')!=binding[0] or result.get('source')!=update['worker_source']:
             raise ValueError('Fixed runtime placement was not confirmed')
-        # Only the temporary directory created by this explicit invocation.
-        compute(args,alias,binding,'/bin/rm','-r','--',stage,timeout=120)
     return result
 
 
@@ -189,10 +245,18 @@ def rollout(args):
     def at(host,*command,timeout=1800):
         return compute(args,alias,nodes[host],*command,timeout=timeout)
 
-    def probe(host,row,*,staged=True):
+    timings = {}
+    def timed(name, operation):
+        began = time.monotonic()
+        try:
+            return operation()
+        finally:
+            timings[name] = round(time.monotonic()-began,3)
+    def probe(host,row,*,staged=True,apply=False):
+        action = ('--apply',str(entry)) if apply else (() if staged else ('allow-missing-release',))
         return json.loads(at(host,interpreter,'-B','-c',PROBE,row[4],row[3]['token'],
-            args.remote_release_file if staged else '',assignment.encode(update).decode(),*nodes[host],
-            row[2]['destination'],timeout=120))
+            args.remote_release_file,assignment.encode(update).decode(),*nodes[host],
+            row[2]['destination'],*action,timeout=1800 if apply else 120))
 
     def parallel(operation, selected):
         with ThreadPoolExecutor(max_workers=len(selected)) as pool:
@@ -201,13 +265,13 @@ def rollout(args):
     # Before draining, the old SESSION_START must match all selected physical
     # reservations. No science or maintenance runs on the login host.
     should_stage = getattr(args,'stage_runtime',False) and not prepared
-    probes = parallel(lambda h:probe(h,rows[h],staged=not should_stage),hosts)
+    probes = timed('preflight',lambda:parallel(lambda h:probe(h,rows[h],staged=not should_stage),hosts))
     if not prepared:
         if any(not row['start'] for row in probes.values()):
             raise ValueError('Every old session must have started in its selected allocation')
-        if should_stage:
-            stage_runtime(args,update,alias,nodes[hosts[0]],interpreter)
-            probes = parallel(lambda h:probe(h,rows[h]),hosts)
+        if should_stage and not all(row.get('staged_release_ready') is True for row in probes.values()):
+            timed('stage_runtime',lambda:stage_runtime(args,update,alias,nodes[hosts[0]],interpreter))
+            probes = timed('staged_preflight',lambda:parallel(lambda h:probe(h,rows[h]),hosts))
         if inventory_path.is_file():
             # Resume a stopped local orchestration without discarding the
             # already verified final inventory. The original start/end
@@ -221,26 +285,26 @@ def rollout(args):
         else:
             first = hosts[0]
             session_args = [value for h in hosts for value in ('--session',h+'='+sessions[h])]
-            inventory = json.loads(at(first,interpreter,'-B',entry,'--drain-and-inventory-for-release-update',
+            inventory = timed('drain_and_inventory',lambda:json.loads(at(first,interpreter,'-B',entry,'--drain-and-inventory-for-release-update',
                 remote_plan,'--release-file',args.remote_release_file,*session_args,
                 '--drain-wait-seconds',str(args.drain_wait_seconds),
-                timeout=max(1800,args.drain_wait_seconds+300)))
+                timeout=max(1800,args.drain_wait_seconds+300))))
             if inventory['status'] != 'PASS':
-                return dict(status=inventory['status'],inventory=inventory)
+                return dict(status=inventory['status'],inventory=inventory,timings_seconds=timings)
         if any(inventory['sessions'][h]['session_start']['job_id']!=nodes[h][0] for h in hosts):
             raise ValueError('Final inventory differs from original physical reservations')
         assignment.exact_file(inventory_path,assignment.encode(inventory))
-        assignment.prepare_interrupted_resume(prior,output,inventory,None,args.remote_packet,
-                                              str(entry),release_update=update)
+        timed('prepare_successor',lambda:assignment.prepare_interrupted_resume(prior,output,inventory,None,args.remote_packet,
+                                              str(entry),release_update=update))
         rows = packet_rows(output)
     def applied(h,report):
         return bool(report.get('applied') and report['applied'].get('token') == rows[h][3]['token'])
     if prepared and all(applied(h,probes[h]) for h in hosts):
         publication = dict(status='ASSIGNMENTS_ALREADY_APPLIED')
     else:
-        publication = assignment.publish(output)
+        publication = timed('publish',lambda:assignment.publish(output))
         if publication.get('status') not in ('ASSIGNMENT_PUBLISHED','ASSIGNMENTS_PUBLISHED'):
-            return dict(status='PUBLICATION_PENDING',publication=publication)
+            return dict(status='PUBLICATION_PENDING',publication=publication,timings_seconds=timings)
 
     def apply_one(host):
         row = rows[host]
@@ -249,15 +313,15 @@ def rollout(args):
             if applied(host,previous) or previous.get('hold') or previous.get('end'):
                 return previous  # Never retry an already attached/ended session.
         try:
-            at(host,interpreter,'-B',entry,'--apply',row[2]['destination'])
-            return probe(host,row)
+            return probe(host,row,apply=True)
         except (OSError,ValueError,subprocess.SubprocessError) as error:
             return dict(error=str(error))
-    reports = parallel(apply_one,hosts)
+    reports = timed('attach_and_probe',lambda:parallel(apply_one,hosts))
     # A successful attachment does not certify a started scientific process.
     def started(h, row):
         return (row.get('applied') and row['applied'].get('token') == rows[h][3]['token']
                 and row.get('start') and not row.get('end') and not row.get('hold')
+                and row.get('fresh_heartbeat') is True
                 and row.get('state',{}).get('source_sha') == update['worker_source']
                 and row.get('state',{}).get('independent_active') is True)
     status = 'ATTACH_PENDING'
@@ -265,7 +329,7 @@ def rollout(args):
         status = 'ATTACH_HOLD'
     elif all(started(h,row) for h,row in reports.items()):
         status = 'INDEPENDENT_ACTIVE'
-    return dict(status=status,publication=publication,sessions=reports)
+    return dict(status=status,publication=publication,sessions=reports,timings_seconds=timings)
 
 
 def main():
