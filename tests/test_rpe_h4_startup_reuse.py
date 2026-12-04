@@ -95,9 +95,8 @@ class SavedCatalogCacheTest(unittest.TestCase):
         self.calls = 0
 
     def load(self, revisions=None):
-        def rebuild(root, problem):
+        def rebuild(root, problem, reader):
             self.calls += 1
-            reader = Reader(Path(root))
             reader.requested_commits.update(revisions or {self.commit, self.commit[:12]})
             return reader, deepcopy(self.document), deepcopy(self.catalog)
         with patch.object(O, 'load_catalog', side_effect=rebuild):
@@ -127,6 +126,13 @@ class SavedCatalogCacheTest(unittest.TestCase):
             path.unlink()
         self.load({self.commit, 'main'})
         self.assertEqual(list(self.cache.glob('*.json')), [])
+
+    def test_rebuild_reader_records_each_resolved_revision(self):
+        reader = O._RevisionRecorder(self.root)
+        self.assertEqual(reader.commit(self.commit[:10]), self.commit)
+        reader.commit(self.commit[:10])
+        self.assertEqual(reader.requested_commits, {self.commit[:10]})
+        self.assertFalse(hasattr(Reader(self.root), 'requested_commits'))
 
     def test_abbreviated_input_commit_and_code_change_use_another_key(self):
         self.load()

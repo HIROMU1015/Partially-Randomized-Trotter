@@ -40,7 +40,7 @@ import ast
 from collections import deque
 from copy import deepcopy
 from fractions import Fraction
-from functools import lru_cache, partial
+from functools import lru_cache
 import hashlib
 import inspect
 from itertools import islice
@@ -171,9 +171,9 @@ def check_comparison(problem, facts, comparison):
         raise ValueError('Saved catalog target/RPE differs')
 
 
-def load_catalog(root, problem):
+def load_catalog(root, problem, reader=None):
     """Rebuild C's catalog from C's fixed INPUTS (reuse of C's reader, normalizer and checks)."""
-    reader = Reader(Path(root))
+    reader = Reader(Path(root)) if reader is None else reader
     source = problem['evidence']['saved_catalog_inputs']
     from .pf_optimizer_connection import read_source
     inputs = read_source(root, reader, source)
@@ -183,16 +183,25 @@ def load_catalog(root, problem):
     return reader, inputs, catalog.result()
 
 
-CATALOG_CACHE_SCHEMA = 'RPE_SAVED_CATALOG_REBUILD_CACHE_V1'
-# The rebuild code named by the cache key (fixed at import, not a patch point).
-_CATALOG_REBUILD = load_catalog
+# Module-level names here would enter the prior-history validator digest
+# (rpe_plan_history_cache._validation_digest) and invalidate every warm H4
+# history cache on deployment. Keep the cache's names inside its functions.
+class _RevisionRecorder(Reader):
+    """The ordinary Reader, listing each revision text a rebuild resolved."""
+    def __init__(self, root):
+        self.requested_commits = set()
+        super().__init__(root)
+
+    def commit(self, value):
+        self.requested_commits.add(value)
+        return Reader.commit(self, value)
 
 
 def _full_sha(value):
     return isinstance(value, str) and len(value) in (40, 64) and all(c in '0123456789abcdef' for c in value)
 
 
-def _catalog_cache_key(root, source):
+def _catalog_cache_key(root, source, rebuild=load_catalog):
     """Content key of one saved-catalog rebuild, or None when it is not immutable.
 
     The key names the fixed INPUTS blob (full commit SHA, path) and the code
@@ -206,10 +215,11 @@ def _catalog_cache_key(root, source):
     # Whole modules: Catalog's PF evidence join reaches PF.hydrate and the
     # pinned published API, not only read_source and blob.
     from . import baseline_signal_pipeline, pf_optimizer_connection, saved_rpe_cost_catalog
-    code = hashlib.sha256(inspect.getsource(_CATALOG_REBUILD).encode())
+    # The default argument names the rebuild code fixed at import, not a patch point.
+    code = hashlib.sha256(inspect.getsource(rebuild).encode())
     for module in (saved_rpe_cost_catalog, pf_optimizer_connection, baseline_signal_pipeline):
         code.update(Path(module.__file__).read_bytes())
-    return hashlib.sha256(json.dumps(dict(schema=CATALOG_CACHE_SCHEMA, commit=commit, path=source['path'],
+    return hashlib.sha256(json.dumps(dict(schema='RPE_SAVED_CATALOG_REBUILD_CACHE_V1', commit=commit, path=source['path'],
         selector=source.get('selector', []), code=code.hexdigest()), sort_keys=True).encode()).hexdigest()
 
 
@@ -234,14 +244,15 @@ def load_catalog_cached(root, problem, directory):
             info = path.lstat()
             if (stat_mode.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022):
                 saved = json.loads(path.read_text())
-                if (saved.get('schema') == CATALOG_CACHE_SCHEMA and saved.get('key') == key and
+                if (saved.get('schema') == 'RPE_SAVED_CATALOG_REBUILD_CACHE_V1' and saved.get('key') == key and
                         hashlib.sha256(saved['payload'].encode()).hexdigest() == saved.get('sha256')):
                     payload = json.loads(saved['payload'])
                     return Reader(Path(root)), payload['inputs'], payload['catalog']
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
-    reader, inputs, catalog = load_catalog(root, problem)
-    requested = getattr(reader, 'requested_commits', None)
+    recorder = _RevisionRecorder(Path(root))
+    reader, inputs, catalog = load_catalog(root, problem, reader=recorder)
+    requested = recorder.requested_commits
     if path is not None and requested and all(
             isinstance(c, str) and len(c) >= 7 and all(x in '0123456789abcdef' for x in c) for c in requested):
         try:
@@ -251,7 +262,7 @@ def load_catalog_cached(root, problem, directory):
                 directory.mkdir(parents=True, exist_ok=True)
                 temporary = directory/('.%s.%d.tmp' % (key, os.getpid()))
                 with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
-                    json.dump(dict(schema=CATALOG_CACHE_SCHEMA, key=key, payload=text,
+                    json.dump(dict(schema='RPE_SAVED_CATALOG_REBUILD_CACHE_V1', key=key, payload=text,
                                    sha256=hashlib.sha256(text.encode()).hexdigest()), f)
                 os.replace(temporary, path)
         except (OSError, ValueError, TypeError):
@@ -2097,7 +2108,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 if await_dispatch is not None:
                     ex.defer_probe_host_wait = True
                     # Re-answer only the deferred heads whose state changed (P5).
-                    await_dispatch = partial(await_dispatch, selective=True)
+                    await_dispatch = lambda pending, wait=await_dispatch: wait(pending, selective=True)
                 if executor is not None and price_work_pending is not None:
                     candidate_ready = getattr(ex, 'ready_pending', lambda: False)
                     ex.ready_pending = lambda: price_work_pending() or candidate_ready()
