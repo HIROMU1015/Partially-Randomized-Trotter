@@ -6417,8 +6417,12 @@ class DistributedExecutor(ConcurrentExecutor):
         # Compact operational columns only: do not deserialize every saved REQUEST.
         with self.store._connection() as db:
             snapshot={r['job_id']:dict(r)for r in db.execute(
-                "SELECT job_id,host_id,state,eligibility FROM jobs WHERE state IN "
+                "SELECT job_id,method,host_id,state,eligibility FROM jobs WHERE state IN "
                 "('QUEUED','ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER')")}
+        # PBS method holds are kept in the durable queue but are not restored
+        # as runnable tasks. Explain them without changing admission or ownership.
+        reasons.update((job, 'PBS_METHOD_HELD') for job, row in snapshot.items()
+                       if row['state'] == 'QUEUED' and row['method'] in self.pbs_held_methods)
         owned_attempts = self._owned_attempts()
         queued_tasks=tasks_with_status(s,'QUEUED')
         queued_preparation = [task.job.name for task in queued_tasks
@@ -6457,7 +6461,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 reason = 'EXECUTOR_SLOT_LIMIT'
             capacity_wait[host] = reason
         for task in queued_tasks:
-            if task.status!='QUEUED':continue
+            if task.status!='QUEUED' or task.job.name in reasons:continue
             row=snapshot.get(task.job.name)
             if row is None:continue
             decision=json.loads(row['eligibility'])

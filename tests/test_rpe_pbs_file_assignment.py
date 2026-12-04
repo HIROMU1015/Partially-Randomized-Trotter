@@ -1998,6 +1998,7 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     fail_prepare=True
     fail_observe=False
     heartbeat_fresh=True
+    verified_jobs={}
     end=dict(reason='WORKER_EXIT',returncode=0,epoch=2)
     def start(h):
         return dict(job_id=nodes[h][0],epoch=1)
@@ -2010,7 +2011,11 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
                 return json.dumps(dict(start=start(h),end=end if not hold else None,staged_release_ready=True))
             if fail_observe and h==hosts[0] and '--wait-attach' in cmd:
                 raise subprocess.TimeoutExpired('synthetic attached observation',1)
-            return json.dumps(dict(start=start(h),end=None,applied=dict(token=token),
+            verification={}
+            if '--start-jobs' in cmd:
+                assert json.loads(cmd[cmd.index('--start-jobs')+1])==args.start_jobs
+                verification['target_task_starts']=verified_jobs.get(h,{})
+            return json.dumps(dict(start=start(h),end=None,applied=dict(token=token),**verification,
                 fresh_heartbeat=heartbeat_fresh,
                 state=dict(source_sha=update['worker_source'],independent_active=True)))
         if '--drain-and-inventory-for-release-update' in cmd:
@@ -2069,6 +2074,19 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     calls.clear()
     assert rollout.rollout(args)['status']=='INDEPENDENT_ACTIVE'
     assert not any(c[0] in ('prepare','drain','publish','apply') for c in calls)
+    args.start_jobs=['original-one','original-two']
+    args.attach_wait_seconds=0
+    verified_jobs[hosts[0]]={'original-one':{'job_id':'original-one'}}
+    pending=rollout.rollout(args)
+    assert pending['status']=='JOB_START_PENDING'
+    assert pending['job_start_verification']['pending']==['original-two']
+    verified_jobs.setdefault(hosts[-1],{})['original-two']={'job_id':'original-two'}
+    confirmed=rollout.rollout(args)
+    assert confirmed['status']=='INDEPENDENT_ACTIVE'
+    assert confirmed['job_start_verification']['pending']==[]
+    assert set(confirmed['job_start_verification']['started'])==set(args.start_jobs)
+    assert not any(c[0] in ('prepare','drain','publish','apply') for c in calls)
+    args.start_jobs=[]
     heartbeat_fresh=False
     calls.clear()
     assert rollout.rollout(args)['status']=='ATTACH_PENDING'
@@ -2310,14 +2328,40 @@ def test_rollout_probe_observes_only_new_controller_task_on_its_clock(tmp_path, 
     assert report['first_task'][key] == (1 if rolling else 7)
     assert report['first_task']['method']=='PREPARATION:signal'
 
+    # A package may have moved since the target began. Its original local
+    # clock and new-session boundary still establish that specific start.
+    put(part/'BLOCK_STATUS.json',dict(host_id='pbs-b'))
+    with sqlite3.connect(database) as db:
+        db.executemany('INSERT INTO jobs VALUES (?,?)',
+                       [('original-one','PR_DF'),('original-two','TRUNCATED_PF')])
+        db.executemany('INSERT INTO events VALUES (?,?,?,?,?)',[
+            (5,'original-one','STARTING',start+11,json.dumps({'clock_id':clock})),
+            (6,'original-two','STARTING',start-1,json.dumps({'clock_id':clock})),
+            (7,'original-two','STARTING',start+12,json.dumps({'clock_id':'foreign'})),
+            (8,'original-two','RUNNING',start+13,json.dumps({'clock_id':clock})),
+        ])
+    probe=[sys.executable,'-B','-c',PROBE,str(root),token,'',json.dumps(update),job,node,str(packet),
+           '--start-jobs',json.dumps(['original-one','original-two'])]
+    report=json.loads(subprocess.check_output(probe,env=env))
+    assert set(report['target_task_starts'])=={'original-one'}
+    assert 'first_task' not in report
+    with sqlite3.connect(database) as db:
+        db.execute('INSERT INTO events VALUES (?,?,?,?,?)',
+                   (9,'original-two','STARTING',start+14,json.dumps({'clock_id':clock})))
+    report=json.loads(subprocess.check_output(probe,env=env))
+    assert report['target_task_starts']['original-two']['host_id']=='pbs-a'
+    assert report['target_task_starts']['original-two'][key]==(6 if rolling else 14)
+    assert set(report['target_task_starts'])=={'original-one','original-two'}
+
 
 def test_fleet_rollout_plans_once_and_runs_distinct_groups(tmp_path,monkeypatch):
     import rpe_pbs_rollout as R
     manifest=tmp_path/'fleet.json'
     put(manifest,{'H4':{'prior':'a','output':'new-a','node':['local=1.test@node1']},
-                  'H6':{'prior':'b','output':'new-b','node':['local=2.test@node2']}})
+                  'H6':{'prior':'b','output':'new-b','node':['local=2.test@node2'],'start_jobs':['original']}})
     calls=[]
     def rollout(args):
+        assert args.start_jobs==(['original'] if args.prior.name=='b' else None)
         calls.append((args.prior.name,args.execute,args.stage_runtime))
         return dict(status='INDEPENDENT_ACTIVE' if args.execute else 'PLAN_ONLY',
             run=str(args.prior),nodes={'local':(args.node[0].split('=')[1].split('@')[0], 'node')},
@@ -2330,7 +2374,7 @@ def test_fleet_rollout_plans_once_and_runs_distinct_groups(tmp_path,monkeypatch)
     assert R.fleet_rollout(args)['status']=='FLEET_INDEPENDENT_ACTIVE'
     assert sorted(calls)==[('a',False,False),('a',True,False),('b',False,False),('b',True,False)]
     put(manifest,{'H4':{'prior':'a','output':'new-a','node':['local=1.test@node']},
-                  'H6':{'prior':'b','output':'new-b','node':['local=1.test@node']}})
+                  'H6':{'prior':'b','output':'new-b','node':['local=1.test@node'],'start_jobs':['original']}})
     with pytest.raises(ValueError,match='distinct RUNs'):
         R.fleet_rollout(args)
 

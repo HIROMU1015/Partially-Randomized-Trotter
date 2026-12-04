@@ -1,10 +1,13 @@
 """Technical checks for the in-allocation search and chunked result import."""
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 import importlib.util
 from copy import deepcopy
 import json
 import subprocess
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 import pytest
@@ -14,6 +17,97 @@ from trottertracks.rpe_pbs_offline import OfflineSearch, prepare_plan
 from trottertracks.rpe_q3_worker import atomic, read
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize('replace_during_read', [False, True])
+def test_legacy_owner_lookups_share_only_an_overlapping_read(tmp_path, monkeypatch, replace_during_read):
+    from trottertracks import rpe_pbs_offline as offline
+
+    manifest = tmp_path/'RESULTS.json'
+    records = {'PR_DF/one': {'attempt_id': 'old1'}, 'FULL_PF/two': {'attempt_id': 'old2'}}
+    atomic(manifest, records)
+    jobs = [tmp_path/'jobs'/key for key in records]
+    opened = threading.Event()
+    joined = threading.Event()
+    release = threading.Event()
+    reads = []
+    original_open = Path.open
+
+    class ObservedFuture(Future):
+        def result(self, *args, **kwargs):
+            joined.set()
+            return super().result(*args, **kwargs)
+
+    @contextmanager
+    def paused_open(path, *args, **kwargs):
+        with original_open(path, *args, **kwargs) as stream:
+            reads.append(path)
+            opened.set()
+            assert release.wait(5)
+            yield stream
+
+    def track_open(path, *args, **kwargs):
+        if path == manifest and args == ('rb',):
+            return paused_open(path, *args, **kwargs)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', track_open)
+    monkeypatch.setattr(offline, 'Future', ObservedFuture)
+    replacement = {key: dict(record, attempt_id='new1') for key, record in records.items()}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(offline.independent_q3_export_record, jobs[0])
+        try:
+            assert opened.wait(5)
+            second = pool.submit(offline.independent_q3_export_record, jobs[1])
+            assert joined.wait(5)
+            if replace_during_read:
+                atomic(manifest, replacement)
+        finally:
+            release.set()
+        expected = [None, None] if replace_during_read else list(records.values())
+        assert [first.result(5), second.result(5)] == expected
+    assert reads == [manifest]
+    if not replace_during_read:
+        manifest.write_text(json.dumps(replacement, separators=(',', ':')))
+    assert offline.independent_q3_export_record(jobs[0]) == replacement['PR_DF/one']
+    assert reads == [manifest, manifest]
+
+
+def test_legacy_owner_lookup_after_read_gets_fresh_bytes_even_with_cached_attributes(tmp_path, monkeypatch):
+    from trottertracks import rpe_pbs_offline as offline
+
+    manifest = tmp_path/'RESULTS.json'
+    manifest.write_bytes(b'{"PR_DF/job":{"attempt_id":"old"}}')
+    job = tmp_path/'jobs/PR_DF/job'
+    attributes = manifest.stat()
+    original_stat = Path.stat
+    bytes_read = threading.Event()
+    release = threading.Event()
+    read_checks = 0
+
+    def stat(path, *args, **kwargs):
+        return attributes if path == manifest else original_stat(path, *args, **kwargs)
+
+    def fstat(fd):
+        nonlocal read_checks
+        read_checks += 1
+        if read_checks == 2:
+            bytes_read.set()
+            assert release.wait(5)
+        return attributes
+
+    monkeypatch.setattr(Path, 'stat', stat)
+    monkeypatch.setattr(offline, 'os', SimpleNamespace(fstat=fstat))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        earlier = pool.submit(offline.independent_q3_export_record, job)
+        try:
+            assert bytes_read.wait(5)
+            manifest.write_bytes(b'{"PR_DF/job":{"attempt_id":"new"}}')
+            later = pool.submit(offline.independent_q3_export_record, job)
+            assert later.result(3) == {'attempt_id': 'new'}
+        finally:
+            release.set()
+        assert earlier.result(3) == {'attempt_id': 'old'}
 
 
 @pytest.mark.parametrize("delta", [False, True])

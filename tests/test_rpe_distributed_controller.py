@@ -901,6 +901,17 @@ class ControllerFailures(unittest.TestCase):
         ex._report_queue_snapshot()
         self.assertNotEqual(ex.state.last_queue_reasons[task.job.name],'RESOURCE_CLASS_OR_FORECAST_WAIT')
 
+    def test_queue_observation_explains_pbs_held_reservation_outside_runnable_tasks(self):
+        ex = self.executor()
+        task = self.enqueue(ex, 'pbs-held')
+        ex.pbs_held_methods = frozenset({'PR_PAULI'})
+        with patch('trottertracks.rpe_optimizer_concurrent.tasks_with_status', return_value=[]):
+            ex._report_queue_snapshot()
+        self.assertEqual(ex.state.last_queue_reasons, {task.job.name: 'PBS_METHOD_HELD'})
+        row = ex.store.row(task.job.name)
+        self.assertEqual(row['state'], 'QUEUED')
+        self.assertIsNone(row['attempt_id'])
+
     def test_coordinator_first_leaves_remote_work_and_runs_local_preparation(self):
         from trottertracks.rpe_preparation_queue import normalize_preparation_request
         executor = self.executor(controller_queue_first=True,

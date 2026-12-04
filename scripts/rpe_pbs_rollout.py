@@ -31,6 +31,10 @@ import hashlib,json,math,os,socket,sqlite3,subprocess,sys,time
 from contextlib import closing
 from pathlib import Path
 root,token,update_file,expected,job,node,destination,*optional=sys.argv[1:]
+target_jobs=set()
+if len(optional)>=2 and optional[-2]=='--start-jobs':
+    target_jobs=set(json.loads(optional[-1]))
+    optional=optional[:-2]
 attach_wait=task_wait=0.
 if len(optional)>=4 and optional[-4]=='--wait-attach' and optional[-2]=='--wait-task':
     attach_wait,task_wait=float(optional[-3]),float(optional[-1])
@@ -129,7 +133,8 @@ deadline=time.monotonic()+attach_wait
 while not (active(report) or report['end'] or report['hold']) and time.monotonic()<deadline:
     time.sleep(min(1.,max(0.,deadline-time.monotonic())))
     report=observe()
-if task_wait and active(report) and not report['end'] and not report['hold']:
+target_starts={}
+if (task_wait or target_jobs) and active(report) and not report['end'] and not report['hold']:
     # Observe the original queue, read-only, within this one attached
     # compute process. The session clock fences out all old RUN events.
     # Keep a per-queue high-water sequence after the initial indexed scan.
@@ -140,8 +145,11 @@ if task_wait and active(report) and not report['end'] and not report['hold']:
     deadline=time.monotonic()+task_wait
     while True:
         for pkg in plan.get('packages',[]):
+            missing=sorted(target_jobs-target_starts.keys())
+            if target_jobs and not missing:
+                break
             part=Path(root)/'independent-search/parts'/pkg['id']
-            if (read(part/'BLOCK_STATUS.json') or {}).get('host_id')!=host:
+            if not target_jobs and (read(part/'BLOCK_STATUS.json') or {}).get('host_id')!=host:
                 continue
             path=part/'distributed/QUEUE.sqlite3'
             if not path.is_file() or not clock or report['state']['clock_id']!=clock:
@@ -150,25 +158,40 @@ if task_wait and active(report) and not report['end'] and not report['hold']:
                 with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
                     db.execute('BEGIN')
                     high=db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
-                    row=db.execute("SELECT e.epoch,e.job_id,j.method FROM events e "
-                        "JOIN jobs j ON j.job_id=e.job_id "
-                        "WHERE e.sequence>? AND e.sequence<=? AND e.event='STARTING' "
-                        "AND e.epoch>=? AND json_extract(e.detail,'$.clock_id')=? "
-                        "ORDER BY e.epoch LIMIT 1",(seen.get(path,0),high,start_epoch,clock)).fetchone()
+                    query=("SELECT e.epoch,e.job_id,j.method FROM events e "
+                           "JOIN jobs j ON j.job_id=e.job_id "
+                           "WHERE e.sequence>? AND e.sequence<=? AND e.event='STARTING' "
+                           "AND e.epoch>=? AND json_extract(e.detail,'$.clock_id')=?")
+                    params=(seen.get(path,0),high,start_epoch,clock)
+                    if missing:
+                        query+=" AND e.job_id IN ("+",".join("?" for _ in missing)+")"
+                        params+=tuple(missing)
+                    query+=" ORDER BY e.epoch,e.sequence"
+                    if not target_jobs:
+                        query+=" LIMIT 1"
+                    events=db.execute(query,params).fetchall()
                     seen[path]=high
-                if row and (first is None or row[0]<first['epoch']):
-                    first=dict(event='STARTING',epoch=row[0],job_id=row[1],method=row[2],package=pkg['id'])
+                for epoch,jid,method in events:
+                    started=dict(event='STARTING',epoch=epoch,job_id=jid,method=method,package=pkg['id'])
                     key='seconds_from_controller_start' if rolling else 'seconds_from_session_start'
-                    first[key]=round(row[0]-start_epoch,3)
+                    started[key]=round(epoch-start_epoch,3)
+                    if target_jobs:
+                        started['host_id']=host
+                        target_starts.setdefault(jid,started)
+                    elif first is None or epoch<first['epoch']:
+                        first=started
             except (OSError,sqlite3.Error,KeyError,TypeError):
                 continue  # Optional observation never changes an attachment.
-        if first or time.monotonic()>=deadline:
+        if first or (target_jobs and target_jobs<=target_starts.keys()) or time.monotonic()>=deadline:
             break
         time.sleep(min(2.,max(0.,deadline-time.monotonic())))
         report=observe()
         if report['end'] or report['hold'] or not active(report):
             break
-    report['first_task']=first
+    if not target_jobs:
+        report['first_task']=first
+if target_jobs:
+    report['target_task_starts']=target_starts
 print(json.dumps(report))
 """
 
@@ -272,7 +295,28 @@ def packet_rows(path):
     return {row[3]['profile']['host_id']:row for row in packets}
 
 
+def job_start_result(status, reports, start_jobs):
+    if not start_jobs:
+        return dict(status=status)
+    observed = {}
+    for report in reports.values():
+        for job, event in report.get('target_task_starts', {}).items():
+            if job in start_jobs:
+                observed.setdefault(job, event)
+    missing = [job for job in start_jobs if job not in observed]
+    if missing and status == 'INDEPENDENT_ACTIVE':
+        status = 'JOB_START_PENDING'
+    return dict(status=status, job_start_verification=dict(started=observed, pending=missing))
+
+
 def rollout(args):
+    start_jobs = getattr(args,'start_jobs',None)
+    if start_jobs is None:
+        start_jobs = []
+    if (not isinstance(start_jobs,list) or any(not isinstance(job,str) or
+            not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', job) for job in start_jobs)
+            or len(set(start_jobs))!=len(start_jobs)):
+        raise ValueError('Specify distinct job IDs for the selected RUN')
     prior, output = args.prior.resolve(), args.output.resolve()
     if prior == output:
         raise ValueError('Use a separate successor packet directory')
@@ -337,6 +381,7 @@ def rollout(args):
                     mode='LIVE_CONTROLLER_UPDATE' if rolling else 'STOPPED_RESUME' if reservations else 'RELEASE_UPDATE',
                     nodes=nodes,sessions=sessions,remote_plan=remote_plan,output=str(output),
                     inventory=str(inventory_path),inboxes=parents,
+                    **({'start_jobs':start_jobs} if start_jobs else {}),
                     stage_runtime=bool(getattr(args,'stage_runtime',False) and not prepared))
 
     def at(host,*command,timeout=1800):
@@ -355,6 +400,8 @@ def rollout(args):
         task_wait=getattr(args,'first_task_wait_seconds',0) if wait else 0
         if attach_wait or task_wait:
             action+=('--wait-attach',str(attach_wait),'--wait-task',str(task_wait))
+        if wait and start_jobs:
+            action+=('--start-jobs',json.dumps(start_jobs))
         return json.loads(at(host,interpreter,'-B','-c',PROBE,row[4],row[3]['token'],
             args.remote_release_file,assignment.encode(update).decode(),*nodes[host],
             row[2]['destination'],*action,timeout=max(1800 if apply else 120,attach_wait+task_wait+60)))
@@ -412,7 +459,7 @@ def rollout(args):
                     and current.get('status') == 'ACTIVE' and current.get('update') == update
                     and current.get('source') == update['worker_source'] for row in reports.values()):
                 status = 'INDEPENDENT_ACTIVE'
-            return dict(status=status,sessions=reports,timings_seconds=timings)
+            return dict(job_start_result(status,reports,start_jobs),sessions=reports,timings_seconds=timings)
         if inventory_path.is_file():
             # Resume a stopped local orchestration without discarding the
             # already verified final inventory. The original start/end
@@ -455,7 +502,7 @@ def rollout(args):
                 if previous.get('hold') or previous.get('end'):
                     return previous  # Never retry an ended session.
                 if applied(host,previous):
-                    if getattr(args,'attach_wait_seconds',0) or getattr(args,'first_task_wait_seconds',0):
+                    if getattr(args,'attach_wait_seconds',0) or getattr(args,'first_task_wait_seconds',0) or start_jobs:
                         return probe(host,row,wait=True)
                     return previous
             return probe(host,row,apply=True,wait=True)
@@ -476,7 +523,7 @@ def rollout(args):
         status = 'ATTACH_HOLD'
     elif all(started(h,row) for h,row in reports.items()):
         status = 'INDEPENDENT_ACTIVE'
-    return dict(status=status,publication=publication,sessions=reports,timings_seconds=timings)
+    return dict(job_start_result(status,reports,start_jobs),publication=publication,sessions=reports,timings_seconds=timings)
 
 
 def fleet_rollout(args):
@@ -487,7 +534,7 @@ def fleet_rollout(args):
         raise ValueError('Fleet plan must map names to selected rollout packets')
     groups={};plans={};runs=set();jobs=set();outputs=set()
     for name,spec in entries.items():
-        if (not isinstance(spec,dict) or set(spec)-{'prior','output','node','status_file','remote_packet'}
+        if (not isinstance(spec,dict) or set(spec)-{'prior','output','node','status_file','remote_packet','start_jobs'}
                 or not {'prior','output'} <= set(spec)):
             raise ValueError('Invalid fleet rollout entry: '+name)
         group=copy(args)
@@ -499,6 +546,7 @@ def fleet_rollout(args):
         if len(group.status_file)!=len(spec.get('status_file',[])):
             raise ValueError('Invalid fleet saved status: '+name)
         group.remote_packet=spec.get('remote_packet')
+        group.start_jobs=spec.get('start_jobs')
         group.execute=False
         plan=rollout(group)
         selected_jobs={j for j,n in plan['nodes'].values()}
@@ -566,12 +614,14 @@ def main():
     parser.add_argument('--attach-wait-seconds',type=float,default=30,
                         help='One bounded attached-node observation for a fresh controller heartbeat')
     parser.add_argument('--first-task-wait-seconds',type=float,default=0,
-                        help='Optional bounded observation of first STARTING after the new session')
+                        help='Bounded observation of STARTING after the new session')
+    parser.add_argument('--start-job',dest='start_jobs',action='append',metavar='JOB_ID',
+                        help='Verify this job STARTING after the update; repeat for each target')
     parser.add_argument('--execute',action='store_true',help='Perform an explicitly authorized same-RUN update; otherwise plan only')
     args = parser.parse_args()
     if args.fleet_plan:
-        if any((args.prior,args.output,args.remote_packet,args.node,args.status_file,args.reservation)):
-            parser.error('Fleet packet and node inputs belong in --fleet-plan')
+        if any((args.prior,args.output,args.remote_packet,args.node,args.status_file,args.reservation,args.start_jobs)):
+            parser.error('Fleet packet, node and job inputs belong in --fleet-plan')
     elif not args.prior or not args.output:
         parser.error('Select --prior and --output, or --fleet-plan')
     if not all(math.isfinite(v) and v>=0 for v in (args.drain_wait_seconds,args.attach_wait_seconds,args.first_task_wait_seconds)):
