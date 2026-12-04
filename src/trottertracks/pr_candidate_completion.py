@@ -1216,20 +1216,39 @@ class Completion:
         if persist:self.save_record(record)
         return record
 
-    def refresh_exploratory_prices(self, *, selected_keys=None, configuration_ids=None):
+    def refresh_exploratory_prices(self, *, selected_keys=None, configuration_ids=None,
+                                   workers=1, stop_requested=lambda:False):
         if not self.settings.get('exploratory_cost'):
             return
         self.ingest_price_results()
+        def eligible(record):
+            return (record and record['status'] == 'READY_FOR_SEARCH' and record.get('prices') is None
+                    and (selected_keys is None or configuration_ids is None or record['key'] in selected_keys
+                         or bool({record.get('configuration_id'), record.get('installed_configuration_id')}
+                                 & configuration_ids)))
         with self.lock:
-            keys = list(self.state['records'])
-            for key_ in keys:
+            keys = [key_ for key_, record in self.state['records'].items() if eligible(record)]
+
+        def refresh_one(key_):
+            if stop_requested():
+                return
+            with self.lock:
                 record = self.state['records'].get(key_)
-                if record and selected_keys is not None and configuration_ids is not None and (
-                        key_ not in selected_keys and not ({record.get('configuration_id'),
-                            record.get('installed_configuration_id')} & configuration_ids)):
-                    continue
-                if record and record['status'] == 'READY_FOR_SEARCH' and record.get('prices') is None:
+                if eligible(record):
                     self._refresh_held_candidate(record,error_field='exploratory_price_reason')
+        # The existing per-record refresh releases the Completion lock only
+        # for its fixed quote and fences the commit by record and registry
+        # identity. Independent candidates can therefore overlap I/O without
+        # changing the selected scope or installing a partial batch.
+        if workers > 1 and len(keys) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers,len(keys)),thread_name_prefix='rpe-price-refresh') as pool:
+                for _ in pool.map(refresh_one,keys):
+                    pass
+        else:
+            for key_ in keys:
+                if stop_requested():
+                    break
+                refresh_one(key_)
 
     def prepare_shortlist_prices(self, candidates, *, stop_requested, on_ready=None):
         """Complete approximate prices for evaluated PR-DF candidates by the existing planner."""

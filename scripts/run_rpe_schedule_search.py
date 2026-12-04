@@ -2651,17 +2651,26 @@ class WidthDriver:
             accepted={p.get('completion',{}).get('key')for p in self.state['points']if p['status']in('REGISTERED','EVALUATED')}
             accepted.update(horizon_keys.copy())
             return accepted
-        def refresh_selected_prices():
+        def refresh_selected_prices(startup=False):
             if not exploratory or not hasattr(comp, 'refresh_exploratory_prices'):
                 return
+            kwargs = {}
+            if (startup and search.get('controller_parallel') is True
+                    and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'):
+                from trottertracks.rpe_q3_resources import controller_metadata_workers
+                kwargs = dict(workers=controller_metadata_workers(concurrent_producers=3),
+                              stop_requested=lambda:(self.run/'STOP_REQUESTED.json').exists())
+            began = time.monotonic()
             if any(self.wide_for(method).get('adaptive_absolute_kappa') is True for method in self.widths):
                 ids = {cid for c in context['candidates'] if c['method'] in self.widths
                        for cid in (c.get('configuration_id'), c.get('source_configuration_id')) if cid}
                 ids.update(cid for p in self.state['points'] for cid in
                            (p.get('configuration_id'), p.get('evaluation_configuration_id')) if cid)
-                comp.refresh_exploratory_prices(selected_keys=accepted_keys() - {None}, configuration_ids=ids)
+                comp.refresh_exploratory_prices(selected_keys=accepted_keys() - {None}, configuration_ids=ids, **kwargs)
             else:
-                comp.refresh_exploratory_prices()
+                comp.refresh_exploratory_prices(**kwargs)
+            if startup and kwargs:
+                self.log(event='PBS_INITIAL_PRICE_REFRESH', seconds=time.monotonic()-began,workers=kwargs['workers'])
         def install_ready(current_routes, snapshot=False):
             accepted=accepted_keys()
             if snapshot and hasattr(comp,'install_snapshot_delta'):
@@ -2684,7 +2693,7 @@ class WidthDriver:
                     p['evaluation_configuration_id']=canonical
                     self.checkpoint_point(p)
             return current_routes
-        refresh_selected_prices()
+        refresh_selected_prices(startup=True)
         base=None
         if (prepare_during and search.get('controller_parallel') is True
                 and hasattr(comp,'restore_cycle_installation')):

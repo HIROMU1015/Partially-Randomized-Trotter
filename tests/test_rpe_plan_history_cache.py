@@ -1,11 +1,14 @@
 """Small synthetic saved-evidence delta checks; no scientific adapter runs."""
 from fractions import Fraction
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 import pickle
+import sqlite3
+import threading
 import zlib
 from unittest.mock import patch
 
@@ -111,6 +114,73 @@ class SavedHistoryDeltas(unittest.TestCase):
             self.assertEqual((again,refused_again),(known,refused))
         unregistered=self.root/'other';unregistered.mkdir()
         self.assertEqual(optimizer_history_directory(unregistered,self.executor),unregistered/'cache/prior-q3')
+
+    def test_parallel_cold_history_connections_share_the_same_index(self):
+        self.evidence(1)
+        self.evidence(2, O.FAIL)
+        expected = self.executor.prior_records(self.candidates)
+        self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(self.executor.prior_history_inventory.close)
+        path = self.root/'parallel'/'history.sqlite3'
+        barrier = threading.Barrier(6)
+
+        def load(_):
+            barrier.wait(timeout=5)
+            with HistoryCache(path) as cache:
+                return cache.prior_records(self.executor.for_method('FULL_PF'),
+                                           self.candidates, details=False)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for known, refused, stats in pool.map(load, range(6)):
+                self.assertEqual((known, refused), expected)
+                self.assertFalse(stats['cache_busy_open'])
+                self.assertEqual(stats['cache_busy_writes'], 0)
+        with HistoryCache(path) as cache:
+            known, refused, stats = cache.prior_records(self.executor, self.candidates, details=False)
+            self.assertEqual((known, refused), expected)
+            self.assertEqual(stats['cache_hits'], 2)
+
+    def test_contended_cache_write_does_not_discard_validated_history(self):
+        self.evidence(1)
+        expected = self.executor.prior_records(self.candidates)
+        self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(self.executor.prior_history_inventory.close)
+        self.cache.db.execute('PRAGMA busy_timeout=0')
+        with sqlite3.connect(self.cachefile) as foreign:
+            foreign.execute('BEGIN IMMEDIATE')
+            known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+            self.assertEqual((known, refused), expected)
+            self.assertGreater(stats['cache_busy_writes'], 0)
+            self.assertEqual(stats['validated_jobs'], 1)
+        known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual((known, refused), expected)
+        self.assertEqual(stats['validated_jobs'], 1)
+        _, _, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual(stats['cache_hits'], 1)
+
+    def test_busy_cache_initialization_uses_indexed_validation_not_legacy_scan(self):
+        self.evidence(1)
+        expected = self.executor.prior_records(self.candidates)
+        self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(self.executor.prior_history_inventory.close)
+        from trottertracks import rpe_plan_history_cache as history
+        path = self.root/'busy-init.sqlite3'
+        # A competing first-time writer prevents the journal-mode transition.
+        with sqlite3.connect(path) as foreign:
+            foreign.execute('CREATE TABLE fixture (x INTEGER)')
+            foreign.execute('BEGIN IMMEDIATE')
+            connect = sqlite3.connect
+            def quick_connect(*args, **kwargs):
+                kwargs['timeout'] = 0
+                return connect(*args, **kwargs)
+            with patch.object(history.sqlite3, 'connect', side_effect=quick_connect):
+                with HistoryCache(path) as cache:
+                    known, refused, stats = cache.prior_records(self.executor, self.candidates, details=False)
+                    self.assertEqual((known, refused), expected)
+                    self.assertTrue(stats['cache_busy_open'])
+                    self.assertEqual(stats['validated_jobs'], 1)
+            self.assertEqual(foreign.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(),
+                             [('fixture',)])
 
     def test_independent_history_cache_is_molecule_and_physical_host_local(self):
         from trottertracks.rpe_plan_history_cache import optimizer_history_directory
@@ -527,6 +597,51 @@ def test_pbs_history_index_seeds_successor_without_copying_outcome_cache(tmp_pat
         assert HistoryInventory().index(prior, cache, seeds=seeds).configurations == {
             'original': ['one'], 'new': ['two']}
         assert cache.db.execute('SELECT DISTINCT device FROM history_job').fetchall() == [(observed[0],)]
+
+
+def test_pbs_validator_change_reuses_same_host_directory_index_only(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks import rpe_plan_history_cache as history
+    monkeypatch.setattr(history.socket, 'gethostname', lambda: 'node01')
+    molecule = tmp_path/'molecules'/'H4'
+    old = molecule/('a'*20)/'independent-search'
+    new = molecule/('b'*20)/'independent-search'/'parts'/'block'
+    new.mkdir(parents=True)
+    directory = old/'jobs'/'PR_DF'
+    (directory/'one').mkdir(parents=True)
+    (directory/'one'/'REQUEST.json').write_text('{"configuration_id": "original"}')
+    host_base = molecule/'cache'/'prior-q3-v1'/'node01'
+    old_db = host_base/('1'*64)/'PR_DF.sqlite3'
+    new_db = host_base/('2'*64)/'PR_DF.sqlite3'
+    old_db.parent.mkdir(mode=0o700, parents=True)
+    new_db.parent.mkdir(mode=0o700, parents=True)
+    with HistoryCache(old_db) as cache:
+        assert HistoryInventory().index(directory, cache).configurations == {'original': ['one']}
+        cache.db.execute('INSERT INTO evidence VALUES (?, ?, ?, ?)', ('old', '', '', b'not transferred'))
+        cache.db.commit()
+    foreign_db = host_base.parent/'node02'/('3'*64)/'PR_DF.sqlite3'
+    with HistoryCache(foreign_db):
+        pass
+    unsafe = host_base/('4'*64)
+    unsafe.symlink_to(foreign_db.parent, target_is_directory=True)
+    view = SimpleNamespace(run_dir=new, distributed=dict(local_result_manifest=True), prior_run_dirs=[old])
+    with HistoryCache(new_db) as cache:
+        seeds = cache._pbs_index_seeds(view)
+        assert seeds[0] == old_db
+        assert foreign_db not in seeds
+        assert not any(seed.parent == unsafe for seed in seeds)
+        original_scan = history.os.scandir
+        with monkeypatch.context() as checked:
+            def scan(path):
+                assert path != directory, 'validator-only update must not rescan unchanged REQUEST directories'
+                return original_scan(path)
+            checked.setattr(history.os, 'scandir', scan)
+            assert HistoryInventory().index(directory, cache, seeds=seeds).configurations == {'original': ['one']}
+        assert cache.db.execute('SELECT count(*) FROM evidence').fetchone()[0] == 0
+        (directory/'two').mkdir()
+        (directory/'two'/'REQUEST.json').write_text('{"configuration_id": "new"}')
+        updated = HistoryInventory().index(directory, cache, seeds=seeds)
+        assert updated.configurations == {'original': ['one'], 'new': ['two']}
 
 
 def test_history_decode_child_exits_when_parent_disappears(tmp_path):

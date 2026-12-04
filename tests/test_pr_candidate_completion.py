@@ -446,6 +446,34 @@ def test_held_quote_does_not_hold_global_lock_and_is_candidate_local(tmp_path):
     assert b['status']=='READY_FOR_SEARCH'
 
 
+def test_parallel_startup_quote_refresh_preserves_scope_and_record_fence():
+    c=object.__new__(C.Completion);c.lock=threading.RLock()
+    c.settings={'exploratory_cost':True}
+    c.state={'records':{k:dict(key=k, status='READY_FOR_SEARCH', prices=None,
+                             configuration_id=k) for k in ('one','two','outside')}}
+    c.ingest_price_results=lambda:None
+    c.price_registry_digest=lambda:'fixed'
+    saved=[];c.save_record=lambda record:saved.append(record['key'])
+    simultaneous=threading.Barrier(2)
+    def refresh(record, **kwargs):
+        assert record['key'] in ('one','two')
+        simultaneous.wait(timeout=3)
+        if record['key']=='two':
+            # Another owner changed this record while its quote was in flight.
+            with c.lock:c.state['records']['two']['reason']='changed'
+        record['prices']=[1]
+        return record
+    c.refresh_price_hold=refresh
+    c.refresh_exploratory_prices(selected_keys={'one'},configuration_ids={'two'},workers=2)
+    assert c.state['records']['one']['prices']==[1]
+    assert c.state['records']['two']['prices'] is None
+    assert c.state['records']['two']['reason']=='changed'
+    assert c.state['records']['outside']['prices'] is None
+    assert saved==['one']
+    c.refresh_exploratory_prices(workers=2,stop_requested=lambda:True)
+    assert saved==['one']
+
+
 def test_fixed_schedule_keys_cache_returns_independent_list():
     loc={'commit':'a'*40,'path':'fixture.json'}
     C._fixed_json_locator.cache_clear()
