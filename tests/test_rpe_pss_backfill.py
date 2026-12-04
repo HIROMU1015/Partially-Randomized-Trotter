@@ -1,4 +1,5 @@
 """Synthetic process telemetry and scheduling tests, no scientific execution."""
+import math
 from pathlib import Path
 from trottertracks import rpe_q3_resources as R
 
@@ -155,6 +156,43 @@ def test_isolated_compile_reserves_unused_declared_memory_before_backfill(monkey
         _, offer = R.decide_slots(p, prior, resources(), [lead], facts, now=100)
         assert offer['slots'] == 0
         assert offer['occupied'] == 1
+
+
+def test_mixed_compile_reservations_can_backfill_only_measured_short_q3(monkeypatch):
+    clock=dict(clock_id='node:boot',monotonic=100,epoch=100)
+    monkeypatch.setattr(R,'stamp',lambda:clock)
+    first='preparation:compile:HCHAIN_SCOPED:fixed:2:::first'
+    second='preparation:compile:HCHAIN_SCOPED:fixed:2:::second'
+    next_compile='preparation:compile:HCHAIN_SCOPED:fixed:2:::next'
+    short='q3:count_dp:FULL_PF:view:adapter:3:10:8'
+    job=dict(cold_job(values=(8,8,8,8)),dp_workers=2,
+             compile_start_clock=dict(clock_id='node:boot',monotonic=84))
+    leads=[dict(job,resource_class=first),dict(job,resource_class=second,attempt_id='other')]
+    p=profile()
+    p['slot_policy'].update(dynamic_cold_compile_backfill=True,mixed_cold_preparation_trials=True,
+                            mixed_hchain_compile_shape_trials=True,preparation_trial_memory_bytes=32*G)
+    peaks=raw_peaks()
+    peaks[short]=dict(peaks[LIGHT])
+    prior=dict(task_resource_peaks=peaks)
+    waiting=[short,short,LIGHT,LONG,next_compile]
+    f=dict(feedback(),ready_task_classes=waiting,ready_task_class_order=waiting)
+    reservation=dict(peak_rss_bytes=32*G,trial_reservation_bytes=32*G,dp_workers=2)
+    monkeypatch.setattr(R,'_cold_hchain_preparation_trial',
+                        lambda *args,**kwargs: {k:dict(reservation) for k in (first,second,next_compile)})
+    _,offer=R.decide_slots(p,prior,resources(60*G),leads,f,now=100)
+    assert offer['admitted_task_class_slots']=={short:2}
+    assert offer['growth_bounded_backfill']['growth_reserve_bytes']==math.ceil(.6*64*G)
+    assert offer['occupied']==2
+    for blockers,values in (
+        (leads,resources(35*G)),
+        ([leads[0],dict(leads[1],compile_start_clock=dict(clock,monotonic=93))],resources(60*G)),
+        ([leads[0],dict(leads[1],declared_memory_bytes=40*G)],resources(60*G)),
+    ):
+        _,offer=R.decide_slots(p,prior,values,blockers,f,now=100)
+        assert offer['slots']==0 and offer['occupied']==2
+    f['ready_task_class_order']=[next_compile,*waiting[:-1]]
+    _,offer=R.decide_slots(p,prior,resources(60*G),leads,f,now=100)
+    assert offer['slots']==0  # preserve the next compile's drain
 
 
 def test_short_ready_classes_get_bounded_turn_before_isolated_start(monkeypatch):

@@ -630,7 +630,8 @@ def test_advisory_wait_does_not_recompute_on_every_telemetry_notification():
     calls=[]
     executor=types.SimpleNamespace(state=types.SimpleNamespace(cv=cv),log=lambda **_:None,
         ready_pending=lambda:(calls.append(time.monotonic()),False)[1],completion_pending=None,
-        standby=None,_can_take_ready_candidates=lambda:False,_standby_can_fill=lambda:False)
+        standby=None,_can_take_ready_candidates=lambda:False,_standby_can_fill=lambda:False,
+        _controller_rollover_requested=lambda:False)
     def telemetry():
         end=time.monotonic()+.35
         while time.monotonic()<end:
@@ -692,6 +693,9 @@ def test_finished_prior_owner_checks_export_record_and_route_each_time(tmp_path)
     view.route=lambda cid:{'kind':'fixture'}
     view.log=lambda **row:None
     view.prior_run_dirs=[root];view.job_dir=lambda proposal:tmp_path/'new/jobs/FULL_PF/job'
+    view.distributed={'local_result_manifest':True}
+    view.state=types.SimpleNamespace(budgets={'FULL_PF':'UNLIMITED'},cv=threading.Condition(),tasks={})
+    selection_has_job=view.selection_has_job()
     prop=dict(configuration_id='fixed',vector=(1,2))
     with patch.object(view,'prior_same_route',return_value=False) as route, \
          patch.object(view,'_prior_completed_receipt',wraps=view._prior_completed_receipt) as proof:
@@ -703,13 +707,21 @@ def test_finished_prior_owner_checks_export_record_and_route_each_time(tmp_path)
         assert view.prior_job(prop)==job
         assert proof.call_count==2
         route.return_value=False
+        for _ in range(5):
+            assert not selection_has_job(prop)
+        assert proof.call_count==2
+        (job/'STOP.json').write_text('{}')
+        assert view.prior_job(prop,advisory=True)==job
+        (job/'STOP.json').unlink()
         original=manifest.read_text()
         manifest.write_text(original.replace(hashes['REQUEST.json'], '0'*64))
         assert view.prior_job(prop)==job  # same size, but a changed receipt hash
         assert proof.call_count==3
+        assert view.prior_job(prop,advisory=True)==job  # authoritative failure invalidated the advice
+        assert proof.call_count==4
         manifest.write_text('{}')
         assert view.prior_job(prop)==job  # not proven ended any more
-        assert proof.call_count==4
+        assert proof.call_count==5
 
 
 def test_finished_prior_owner_rechecks_sqlite_wal_export_changes(tmp_path):

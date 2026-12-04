@@ -505,7 +505,7 @@ class ConcurrentExecutor(O.Executor):
         view.__dict__.pop('finish',None)
         return view
 
-    def prior_job(self, proposal, *, exclude=()):
+    def prior_job(self, proposal, *, exclude=(), advisory=False):
         """Find earlier owners through the same index as saved result selection."""
         from .rpe_q3_recovery import released_prior_owner
         inventory = getattr(self, 'prior_history_inventory', None)
@@ -525,6 +525,9 @@ class ConcurrentExecutor(O.Executor):
                     retired.add(job)
                     continue
                 if marker == 'OUTCOME.json':
+                    if advisory and self._ended_incompatible_prior(job, proposal, advice_only=True):
+                        retired.add(job)
+                        continue
                     if self.prior_same_route(job, cid):
                         return job
                     if self._ended_incompatible_prior(job, proposal):
@@ -712,7 +715,7 @@ class ConcurrentExecutor(O.Executor):
         except (OSError,ValueError,IndexError,RuntimeError):
             return None
 
-    def _ended_incompatible_prior(self, job, proposal):
+    def _ended_incompatible_prior(self, job, proposal, *, advice_only=False):
         # Recalculate only a different evaluation after proving the old owner
         # finished. An explicit hold or failed/absent exit still owns its job.
         from .rpe_q3_recovery import prior_job_directory
@@ -729,6 +732,11 @@ class ConcurrentExecutor(O.Executor):
         # change as fixed Git objects are recovered and is never memoized here.
         inventory = getattr(self,'prior_history_inventory',None)
         key=(job,self.method,proposal['configuration_id'],tuple(proposal['vector']))
+        if advice_only:
+            if inventory is None:
+                return False
+            with inventory.lock:
+                return time.monotonic() < inventory.prior_export_advice.get(key, 0)
         signature=self._finished_prior_signature(job) if inventory is not None else None
         if signature is not None:
             with inventory.lock:
@@ -736,6 +744,7 @@ class ConcurrentExecutor(O.Executor):
                     inventory.prior_finished.move_to_end(key)
                     return True
                 inventory.prior_finished.pop(key,None)
+        verified = False
         try:
             receipt = O.load_json(job/'PROCESS_RETURN.json')
             request = O.load_json(job/'REQUEST.json')
@@ -747,8 +756,17 @@ class ConcurrentExecutor(O.Executor):
             out, _ = O.job_outcome(job, metadata_only=True)
             if out['request_id'] != job.name or out['status'] not in (O.PASS, O.FAIL, 'INCONCLUSIVE'):
                 return False
+            verified = True
         except (OSError, ValueError, KeyError, TypeError):
             return False
+        finally:
+            if inventory is not None and signature is None:
+                with inventory.lock:
+                    inventory.prior_export_advice.pop(key, None)
+                    if verified:
+                        inventory.prior_export_advice[key] = time.monotonic() + 120
+                        while len(inventory.prior_export_advice) > 4096:
+                            inventory.prior_export_advice.popitem(last=False)
         if signature is not None:
             if self._finished_prior_signature(job)!=signature:
                 return False  # changed while checking: retain ownership
@@ -760,6 +778,14 @@ class ConcurrentExecutor(O.Executor):
         self.log(event='PRIOR_Q3_OWNER_FINISHED_DIFFERENT_EVALUATION', job=job,
                  prior_job=str(job), configuration=proposal['configuration_id'])
         return True
+
+    def selection_has_job(self):
+        """Use bounded export advice only when ranking unlimited PBS work."""
+        policy = getattr(self, 'distributed', None) or {}
+        if (not policy.get('local_result_manifest')
+                or self.state.budgets.get(self.method) not in (None, 'UNLIMITED')):
+            return self.has_job
+        return lambda proposal: self.has_job(proposal, advisory=True)
 
     def log(self,**event):
         record = dict(UTC=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),
@@ -913,12 +939,13 @@ class ConcurrentExecutor(O.Executor):
         base=self.run_dir/'jobs'/method
         return sum((d/'LAUNCH.json').exists()or(d/'STARTING.json').exists()for d in base.iterdir())if base.exists()else 0
 
-    def has_job(self,proposal):
+    def has_job(self,proposal,*,advisory=False):
         job=self.job_dir(proposal)
         with self.state.cv:
             task=self.state.tasks.get(job)
             queued=task is not None and task.status!='CANCELLED'
-        return queued or super().has_job(proposal) or(job/'STARTING.json').exists()
+        return (queued or (job/'OUTCOME.json').exists() or (job/'LAUNCH.json').exists()
+                or self.prior_job(proposal,advisory=advisory) is not None or (job/'STARTING.json').exists())
 
     def _enqueue(self,proposal,demand=False):
         job=self.job_dir(proposal);s=self.state
@@ -2560,7 +2587,7 @@ class DistributedExecutor(ConcurrentExecutor):
 
         return estimate
 
-    def _ready_queue(self, *, rows=None, readiness=None, tasks=None, include_preparation=True):
+    def _ready_queue(self, *, rows=None, readiness=None, tasks=None, include_preparation=True, probe_only=False):
         manager = getattr(self, 'pbs_manager', None)
         offline_priority = manager.offline_priority() if hasattr(manager, 'offline_priority') else {}
 
@@ -2640,16 +2667,16 @@ class DistributedExecutor(ConcurrentExecutor):
             # A single-M independent search has no balance_horizon_q3
             # marker in its immutable request. Rank within its existing grid
             # lane, not by adding a new origin field.
-            single = positions if (getattr(self, 'q3_priority_single_horizon', False)
+            single = positions if (not probe_only and getattr(self, 'q3_priority_single_horizon', False)
                                    and self.q3_priority_timings is not None) else []
             timed = balanced + single
             estimate = None
-            if timed and getattr(self, 'q3_time_priority', False):
+            if timed and not probe_only and getattr(self, 'q3_time_priority', False):
                 timing = self.q3_priority_timings
                 if timing is None:
                     estimate = lambda task: None
                 else:
-                    timing.refresh()
+                    timing.refresh(background=True)
                     forecast_rows = (rows if rows is not None else
                                      self.store.rows_for(queue[index].job.name for index in timed))
                     from .rpe_q3_timing import _q3_forecast_profile
@@ -3522,34 +3549,38 @@ class DistributedExecutor(ConcurrentExecutor):
         with self.state.cv:
             tasks = tuple(task for task in tasks_with_status(self.state, 'QUEUED')
                           if task.rule['kind'] in Q3_EXECUTION_ROUTE_KINDS)
-        queue = self._ready_queue(tasks=tasks, include_preparation=False)
+        queue = self._ready_queue(tasks=tasks, include_preparation=False, probe_only=True)
         # Do not read thousands of unrelated preparation rows, or the
         # entire Q3 queue, just to refresh the next metadata window.
         requests = []
+        def needs_probe(row):
+            return (row is not None and row['state'] == 'QUEUED' and row['method'] not in self.pbs_held_methods
+                    and (inflight or {}).get(row['job_id']) != row['request_sha256']
+                    and host in (row['eligibility'] or {}).get('eligible_host_ids', ())
+                    and not self.store.eligible(row.get('request', {}), row['eligibility'], host, fingerprints,
+                                                row['job_id'], request_sha256=row['request_sha256']))
+
         for offset in range(0, len(queue), 32):
             group = queue[offset:offset+32]
-            rows = self.store.rows_for(task.job.name for task in group)
-            for task in group:
-                row = rows.get(task.job.name)
-                if (row is None or row['state'] != 'QUEUED' or row['method'] in self.pbs_held_methods
-                        or (inflight or {}).get(row['job_id']) == row['request_sha256']
-                        or host not in (row['eligibility'] or {}).get('eligible_host_ids', ())
-                        or not self._host_supports_stage(host, row['request'])
-                        or not self._fits_host_walltime(host, row['request'])):
-                    continue
-                # Do not spend the next metadata lane rechecking a proof
-                # already in this poll. Fill ahead of it instead.
-                if self.store.eligible(row['request'], row['eligibility'], host, fingerprints,
-                                       row['job_id'], request_sha256=row['request_sha256']):
-                    continue
-                try:
-                    challenge = self._assignment(row, host_id=host)
-                except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-                    continue
-                challenge.pop('attempt_id', None)
-                requests.append(challenge)
-                if len(requests) >= limit:
-                    return requests
+            compact = self.store.q3_readiness_rows(task.job.name for task in group)
+            waiting = [task.job.name for task in group if needs_probe(compact.get(task.job.name))]
+            while waiting and len(requests) < limit:
+                size = limit - len(requests)
+                selected, waiting = waiting[:size], waiting[size:]
+                rows = self.store.rows_for(selected)
+                for job in selected:
+                    row = rows.get(job)
+                    if (not needs_probe(row) or not self._host_supports_stage(host, row['request'])
+                            or not self._fits_host_walltime(host, row['request'])):
+                        continue
+                    try:
+                        challenge = self._assignment(row, host_id=host)
+                    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                        continue
+                    challenge.pop('attempt_id', None)
+                    requests.append(challenge)
+            if len(requests) >= limit:
+                break
         return requests
 
     def _hchain_q3_headroom(self, host, queue, rows, owners, pool, profile, settings):
@@ -6279,9 +6310,9 @@ class DistributedExecutor(ConcurrentExecutor):
     def launched(self, method):
         return self.store.counts(method, started_only=True)
 
-    def has_job(self, proposal):
+    def has_job(self, proposal, *, advisory=False):
         row = self.store.row(self.job_dir(proposal).name)
-        return (row is not None and row['state'] != 'CANCELLED') or super().has_job(proposal)
+        return (row is not None and row['state'] != 'CANCELLED') or super().has_job(proposal,advisory=advisory)
 
     def _task_release(self, request, host):
         reference = self.distributed.get('required_release')
@@ -6849,6 +6880,7 @@ class DistributedExecutor(ConcurrentExecutor):
         probe_slots = max(new_slots, buffer_slots)
         if may_probe and not getattr(self,'hchain_priority_pending',False):
             self._refresh_resume_q3_rechecks(host)
+        mark("resume_q3_rechecks")
         if may_probe and self._independent_local_host(host):
             pending_challenges = self._pending_preparation_challenges(host, probe_slots, fingerprints=fingerprints)
         else:

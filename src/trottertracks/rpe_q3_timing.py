@@ -15,6 +15,7 @@ from pathlib import Path
 import socket
 import sqlite3
 import statistics
+from threading import Lock, Thread
 import time
 import uuid
 
@@ -271,21 +272,29 @@ class Q3PriorityTimings:
     """Shared, periodically refreshed advisory timing index for one local RUN."""
 
     def __init__(self, run, history, *, class_only=False):
-        from threading import Lock
-
         self.queue = Path(run).resolve() / 'distributed' / 'QUEUE.sqlite3'
         self.history = Path(history)
         self.class_only = class_only
         self.lock = Lock()
         self.refreshed = float('-inf')
+        self.refreshing = False
         self.observations = {}
         self._estimate = lru_cache(maxsize=4096)(self._estimate_uncached)
 
-    def refresh(self):
+    def refresh(self, *, background=False):
         with self.lock:
             now = time.monotonic()
-            if now - self.refreshed < 30:
+            if self.refreshing or now - self.refreshed < 30:
                 return
+            self.refreshing = True
+        if background:
+            Thread(target=self._refresh, name='rpe-q3-timing-refresh', daemon=True).start()
+        else:
+            self._refresh()
+
+    def _refresh(self):
+        samples = None
+        try:
             try:
                 if self.class_only:
                     # H6/H8 retain large historical requests (including
@@ -298,11 +307,14 @@ class Q3PriorityTimings:
                     with closing(sqlite3.connect(self.queue.as_uri() + '?mode=ro', uri=True, timeout=.1)) as db:
                         samples = _q3_forecast_observations(db, self.history)
             except (OSError, sqlite3.Error, ValueError):
-                samples = None
-            if samples is not None:
-                self.observations = samples
-                self._estimate.cache_clear()
-            self.refreshed = now
+                pass
+        finally:
+            with self.lock:
+                if samples is not None:
+                    self.observations = samples
+                    self._estimate.cache_clear()
+                self.refreshed = time.monotonic()
+                self.refreshing = False
 
     def _estimate_uncached(self, family, cpu, cells):
         references = self.observations.get((family, cpu), ())

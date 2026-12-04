@@ -4,8 +4,10 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
@@ -13,6 +15,39 @@ from trottertracks import rpe_q3_timing as T
 
 
 class TimingTests(unittest.TestCase):
+    def test_background_priority_refresh_keeps_previous_advice_available(self):
+        entered, release, finished = (threading.Event() for _ in range(3))
+        old = {'old': {1: 2}}
+        updated = {'new': {1: 3}}
+
+        def load(_):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return updated
+
+        index = T.Q3PriorityTimings(Path('unused'), Path('unused'), class_only=True)
+        index.observations = old
+        refresh = index._refresh
+
+        def observe_refresh():
+            try:
+                refresh()
+            finally:
+                finished.set()
+
+        with patch.object(index, '_refresh', side_effect=observe_refresh) as refresh_call, \
+                patch('trottertracks.rpe_host_profiles.q3_timing_seconds', side_effect=load):
+            index.refresh(background=True)
+            try:
+                self.assertTrue(entered.wait(2))
+                index.refresh(background=True)
+                self.assertEqual(refresh_call.call_count, 1)
+                self.assertIs(index.observations, old)
+            finally:
+                release.set()
+                self.assertTrue(finished.wait(3))
+        self.assertIs(index.observations, updated)
+
     def test_balanced_horizons_keep_k_order_and_prefer_smaller_M_for_close_times(self):
         def candidate(M, k, shots, seconds):
             return dict(cost=shots, vector=(shots, shots) * (M + 1), seconds=seconds,

@@ -96,12 +96,20 @@ class FailureContinuity(unittest.TestCase):
             try:
                 self.assertTrue(notified.wait(3));self.assertTrue(thread.is_alive())
                 deadline=time.monotonic()+3
-                while not (run/'RUNTIME_ERRORS.jsonl').exists():
+                error_log=run/'RUNTIME_ERRORS.jsonl'
+                while True:
+                    try:
+                        with error_log.open() as stream:
+                            first=stream.readline()
+                    except FileNotFoundError:
+                        first=''
+                    if first.endswith('\n'):
+                        break
                     if time.monotonic()>deadline:self.fail('Exception not saved before drain')
                     time.sleep(.005)
-                rows=[json.loads(s)for s in(run/'RUNTIME_ERRORS.jsonl').read_text().splitlines()]
-                self.assertEqual(rows[0]['phase'],'METHOD_OPTIMIZE')
-                self.assertIn('before drain',rows[0]['message'])
+                record=json.loads(first)
+                self.assertEqual(record['phase'],'METHOD_OPTIMIZE')
+                self.assertIn('before drain',record['message'])
             finally:release.set();thread.join(5)
             self.assertFalse(thread.is_alive());self.assertIsInstance(caught[0],RuntimeError)
             self.assertIn('method failure before drain',str(caught[0]))

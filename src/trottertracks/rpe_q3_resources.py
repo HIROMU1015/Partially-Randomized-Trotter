@@ -1952,25 +1952,9 @@ def _light_task_duration(kind, measured, forecasts, policy):
     return duration if window and duration<=window else None
 
 
-def _growth_bounded_light_backfill(isolated, waiting, measured, effective, jobs, resources, policy, feedback, clock):
-    """Allow measured short work beside one isolated Q3 or compile trial.
-
-    Charge each light class's full peak and an upper estimate for growth over
-    its duration. Actual host/cgroup available memory and CPU are rechecked
-    on every offer. A declining offer drains; it never terminates an owner.
-    """
-    compile_trial = isolated.startswith('preparation:compile:')
-    enabled = 'dynamic_cold_compile_backfill' if compile_trial else 'dynamic_cold_q3_backfill'
-    if (not policy.get('pss_memory_accounting') or policy.get(enabled) is not True
-            or resources.get('allocation_bounds_complete') is False
-            or not feedback.get('mixed_task_class_quotas')):
+def _backfill_growth(lead, clock, total, *, compile_trial, explicit_memory):
+    if lead['state'] != 'RUNNING' or lead.get('memory_basis') != 'PSS':
         return None
-    occupied=[j for j in jobs if j['state'] in OCCUPIED]
-    unknown=[j for j in occupied if j.get('resource_class')==isolated]
-    if len(unknown) != 1 or not (compile_trial or isolated.startswith('q3:')) or unknown[0]['state'] != 'RUNNING':
-        return None
-    lead=unknown[0]
-    if lead.get('memory_basis')!='PSS':return None
     start = clock['monotonic'] - 40
     if compile_trial:
         # Dry-check/input staging PSS says little about the compiler body.
@@ -1992,14 +1976,6 @@ def _growth_bounded_light_backfill(isolated, waiting, measured, effective, jobs,
         dt=b['monotonic']-a['monotonic']
         if dt<=0 or dt>PSS_SAMPLE_MAX_AGE:return None
         delta=max(0,b['bytes']-a['bytes']);rates.append(delta/dt);jumps.append(delta)
-    total=_positive(resources.get('allowed_memory_bytes'));cpu=_positive(resources.get('allowed_cpu_count'))
-    available=[resources[k] for k in ('remaining_group_memory_bytes','machine_mem_available_bytes')
-               if type(resources.get(k)) is int and resources[k]>=0]
-    if not total or not cpu or not available:return None
-    forecasts=feedback.get('ready_task_class_seconds_upper') or {}
-    # Keep an extra margin for phase changes/other host users, independent
-    # of the extrapolated incremental allocation.
-    safety=max(1024**3,.10*total)
     growth_floor=max(2*1024**3,.20*total,2*max(jumps,default=0))
     current_charge = lead.get('current_pss_charge_bytes') or lead['current_rss_bytes']
     if compile_trial:
@@ -2007,44 +1983,86 @@ def _growth_bounded_light_backfill(isolated, waiting, measured, effective, jobs,
         # phase, even if the recent PSS is flat or falling.
         regrowth = max(0, lead['peak_rss_bytes'] - current_charge)
         growth_floor = max(.30*total, growth_floor + regrowth)
-    explicit_lead = (feedback.get('declared_task_class_resources') or {}).get(isolated, {})
-    lead_reservation = max(lead.get('declared_memory_bytes', 0), explicit_lead.get('explicit_memory_bytes', 0))
+    lead_reservation = max(lead.get('declared_memory_bytes', 0), explicit_memory)
     growth_floor = max(growth_floor, lead_reservation - current_charge)
-    rate=2*max(rates,default=0.)
+    return growth_floor, max(rates,default=0.), max(0,current_charge-lead['current_rss_bytes'])
+
+
+def _growth_bounded_light_backfill(isolated, waiting, measured, effective, jobs, resources, policy, feedback, clock,
+                                  *, compile_leads=()):
+    """Charge each running trial's growth and each short job's full footprint."""
+    compile_trial = bool(compile_leads) or isolated.startswith('preparation:compile:')
+    if not compile_trial and not isolated.startswith('q3:'):
+        return None
+    enabled = 'dynamic_cold_compile_backfill' if compile_trial else 'dynamic_cold_q3_backfill'
+    if (not policy.get('pss_memory_accounting') or policy.get(enabled) is not True
+            or resources.get('allocation_bounds_complete') is False
+            or not feedback.get('mixed_task_class_quotas')):
+        return None
+    total=_positive(resources.get('allowed_memory_bytes'));cpu=_positive(resources.get('allowed_cpu_count'))
+    available=[resources[k] for k in ('remaining_group_memory_bytes','machine_mem_available_bytes')
+               if type(resources.get(k)) is int and resources[k]>=0]
+    if not total or not cpu or not available:return None
+    occupied=[j for j in jobs if j['state'] in OCCUPIED]
+    lead_classes=set(compile_leads or (isolated,))
+    leads=[j for j in occupied if j.get('resource_class') in lead_classes]
+    if len(leads)!=len(lead_classes):
+        return None
+    forecasts=feedback.get('ready_task_class_seconds_upper') or {}
+    declarations=feedback.get('declared_task_class_resources') or {}
+    safety=max(1024**3,.10*total)
     free=min(min(available),total-sum(max(0,j.get('current_rss_bytes',0) or 0) for j in occupied))-safety
-    free-=max(0,current_charge-lead['current_rss_bytes'])
-    free_cpu=cpu-_class_cpu_charge(lead,cpu)
+    free_cpu=cpu
+    growth_models=[]
+    for job in leads:
+        kind=job['resource_class']
+        observed=_backfill_growth(job,clock,total,compile_trial=compile_trial,
+            explicit_memory=declarations.get(kind,{}).get('explicit_memory_bytes',0))
+        if observed is None:
+            return None
+        floor,rate,unmaterialized=observed
+        growth_models.append((floor,rate))
+        free-=unmaterialized
+        free_cpu-=_class_cpu_charge(job,cpu)
+
+    def growth_in(seconds):
+        return sum(max(floor,2*rate*seconds) for floor,rate in growth_models)
+
     active_window=0.
     for job in occupied:
-        if job is lead:continue
         kind=job.get('resource_class');sample=measured.get(kind,{})
-        duration=_light_task_duration(kind,measured,forecasts,policy)
-        if not sample.get('peak_rss_bytes') or duration is None:return None
+        if kind in lead_classes:continue
+        if not sample.get('peak_rss_bytes'):return None
+        if not compile_leads:
+            duration=_light_task_duration(kind,measured,forecasts,policy)
+            if duration is None:return None
+            active_window=max(active_window,duration)
         footprint=effective.get(kind,sample)
         reserved=max(math.ceil(1.5*footprint['peak_rss_bytes']),footprint.get('trial_reservation_bytes',0),job.get('declared_memory_bytes',0))
         free-=max(0,reserved-max(0,job.get('current_rss_bytes',0) or 0))
         free_cpu-=_class_cpu_charge(footprint,cpu)
-        active_window=max(active_window,duration)
     quotas={};used=0.;window=active_window
     explicit=policy.get('max_slots')
     for kind in waiting:
-        if kind==isolated:continue
+        if kind in lead_classes or (compile_leads and not kind.startswith('q3:')):continue
         sample=measured.get(kind,{});duration=_light_task_duration(kind,measured,forecasts,policy)
         if not sample.get('peak_rss_bytes') or duration is None:continue
+        if compile_leads and sample.get('memory_basis')!='PSS':
+            continue
         footprint=effective.get(kind,sample)
         charge=max(math.ceil(1.5*footprint['peak_rss_bytes']),footprint.get('trial_reservation_bytes',0))
         # Only light classes, with a footprint conservative relative to this
         # allocation, may be introduced during an unknown phase.
         if charge>.10*total:continue
         cpus=_class_cpu_charge(footprint,cpu);new_window=max(window,duration)
-        growth=max(growth_floor,rate*new_window)
+        growth=growth_in(new_window)
         if (free_cpu<cpus or used+charge+growth>free
                 or type(explicit) is int and len(occupied)+sum(quotas.values())>=explicit):continue
         quotas[kind]=quotas.get(kind,0)+1;used+=charge;free_cpu-=cpus;window=new_window
     if not quotas:return None
-    return dict(quotas=quotas,slots=sum(quotas.values()),growth_reserve_bytes=math.ceil(max(growth_floor,rate*window)),
+    return dict(quotas=quotas,slots=sum(quotas.values()),growth_reserve_bytes=math.ceil(growth_in(window)),
                 safety_bytes=math.ceil(safety),light_reservation_bytes=math.ceil(used),
-                window_seconds=window,observed_growth_bytes_per_second=max(rates,default=0.),
+                window_seconds=window,observed_growth_bytes_per_second=sum(rate for _,rate in growth_models),
                 available_bytes=int(min(available)))
 
 
@@ -2527,10 +2545,23 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                 state['isolated_resource_class'] = isolated
                 stage = 'ISOLATED_RESOURCE_CLASS_TRIAL'
                 reasons = ['No measured class fits; sample one unmeasured class on the idle host']
-    if isolated is not None and occupied and pack_classes and policy.get('separate_task_resources'):
-        dynamic_backfill=_growth_bounded_light_backfill(isolated,
-            [kind for kind in feedback.get('ready_task_class_order',()) if kind not in overrun],
-            measured_peaks,peaks,jobs,resources,policy,feedback,decision_clock)
+    if occupied and pack_classes and policy.get('separate_task_resources'):
+        compile_leads=()
+        if isolated is None and target==occupied and policy.get('mixed_hchain_compile_shape_trials') is True:
+            # Leave room for the next first trial when the ordinary packer
+            # has deliberately drained for it. Otherwise a bounded offer
+            # can use fresh compile-body PSS for the already running trials.
+            cold_head = waiting and waiting[0] in (preparation_trials | q3_trials | coarse_preparation)
+            if not cold_head or waiting[0] in occupied_classes or waiting[0] in overrun:
+                compile_leads=tuple(kind for kind in state.get('cold_preparation_trials_active', ())
+                                    if kind.startswith('preparation:compile:HCHAIN_SCOPED:'))
+        if isolated is not None or compile_leads:
+            backfill_peaks = ({kind:sample for kind,sample in measured_peaks.items() if kind not in inherited_classes}
+                              if compile_leads else measured_peaks)
+            dynamic_backfill=_growth_bounded_light_backfill(isolated,
+                [kind for kind in feedback.get('ready_task_class_order',()) if kind not in overrun],
+                backfill_peaks,peaks,jobs,resources,policy,feedback,decision_clock,
+                compile_leads=compile_leads)
         if dynamic_backfill:
             class_quotas=dynamic_backfill['quotas']
             offered_classes=list(class_quotas)

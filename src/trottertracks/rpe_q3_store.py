@@ -383,6 +383,18 @@ class JobStore:
                 result[value['job_id']] = value
             return result
 
+    def q3_readiness_rows(self, job_ids):
+        """Filter a Q3 readiness wave before reading full fixed requests."""
+        ids = list(dict.fromkeys(job_ids))
+        if not ids:
+            return {}
+        with self._connection() as db:
+            rows = db.execute(
+                f'SELECT job_id,method,state,request_sha256,eligibility FROM {self._read_jobs} '
+                "WHERE job_id IN (SELECT value FROM json_each(?)) AND state='QUEUED'",
+                (json.dumps(ids),))
+            return {row['job_id']: dict(row, eligibility=json.loads(row['eligibility'])) for row in rows}
+
     def owned_rows(self):
         """Reuse the owner snapshot until the durable queue event revision changes.
 

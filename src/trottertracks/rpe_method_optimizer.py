@@ -1958,7 +1958,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
         prefetch = None
         if executor is not None:
             answer, spent = ChainBackend(context['saved'], ex), ex.launched(name)
-            free = lambda p, ex=ex: (p['configuration_id'], p['vector']) in table or ex.has_job(p)
+            existing = ex.selection_has_job() if hasattr(ex, 'selection_has_job') else ex.has_job
+            free = lambda p, existing=existing: (p['configuration_id'], p['vector']) in table or existing(p)
             if getattr(ex, 'supports_nonblocking_prefetch', False) and search.get('rule') == 'METHOD_MINIMUM_PRIORITY_V2':
                 prefetch = lambda ps, ex=ex: ex.prefetch([p for p in ps if (p['configuration_id'], p['vector']) not in table], scope='METHOD')
             else:

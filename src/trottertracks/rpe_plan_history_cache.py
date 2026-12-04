@@ -521,6 +521,7 @@ class HistoryInventory:
         self.decoded_bytes = 0
         self.route_equivalence = {}
         self.prior_finished = OrderedDict()
+        self.prior_export_advice = OrderedDict()
         self.decode_pool = None
         self.metadata_pool = None
         self.seed_paths = {}

@@ -581,7 +581,8 @@ class ControllerFailures(unittest.TestCase):
         ex._fits_host_walltime=lambda *_:True
         row={'job_id':'q','method':'PR_DF','state':'QUEUED','request':{'route':{'kind':'hchain_scoped_q3'}},
              'request_sha256':'fixture','eligibility':{'eligible_host_ids':['local']}}
-        ex.store=SimpleNamespace(rows_for=lambda ids:{'q':row},eligible=lambda req,el,host,facts,jid,**kw:jid in facts)
+        ex.store=SimpleNamespace(rows_for=lambda ids:{'q':row},q3_readiness_rows=lambda ids:{'q':row},
+                                 eligible=lambda req,el,host,facts,jid,**kw:jid in facts)
         ex._assignment=lambda row,host_id:dict(job_id='q',attempt_id=None,request=row['request'])
         result=ex._independent_q3_challenge('local',{})
         self.assertEqual(result,[dict(job_id='q',request=row['request'])])
@@ -605,15 +606,23 @@ class ControllerFailures(unittest.TestCase):
         ex.pbs_held_methods=set()
         ex._host_supports_stage=lambda *_:True
         ex._fits_host_walltime=lambda *_:True
-        ex.store=SimpleNamespace(rows_for=lambda ids:{job:rows[job] for job in ids},
+        payload_reads=[]
+        def full_rows(ids):
+            payload_reads.extend(ids)
+            return {job:rows[job] for job in ids}
+        ex.store=SimpleNamespace(rows_for=full_rows,
+            q3_readiness_rows=lambda ids:{job:{k:v for k,v in rows[job].items() if k!='request'} for job in ids},
             eligible=lambda req,el,host,facts,jid,**kw:jid in facts)
         ex._assignment=lambda row,host_id:dict(job_id=row['job_id'],attempt_id=None,request=row['request'])
         hints=ex._independent_q3_challenge('local',{'first':{'current':True}},limit=2)
         self.assertEqual([item['job_id'] for item in hints],['second','third'])
         self.assertTrue(all('attempt_id' not in item for item in hints))
+        self.assertEqual(payload_reads,['second','third'])
+        payload_reads.clear()
         hints = ex._independent_q3_challenge('local', {'first': {'current': True}}, limit=2,
                                              inflight={'second': 'fixture-second', 'third': 'stale'})
         self.assertEqual([item['job_id'] for item in hints], ['third', 'fourth'])
+        self.assertEqual(payload_reads,['third','fourth'])
 
     def test_local_second_slot_only_pairs_sized_price_calibrations(self):
         from types import SimpleNamespace

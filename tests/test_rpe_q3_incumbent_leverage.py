@@ -160,7 +160,7 @@ def test_distributed_queue_applies_bonus_without_changing_preparation_positions_
                                       q3_incumbent_leverage_methods=['FULL_PF']),
         local_pbs_horizon=False,state=state,pbs_held_methods=set(),q3_time_priority=True,
         q3_priority_single_horizon=single_horizon,
-        q3_priority_timings=SimpleNamespace(refresh=lambda:None,
+        q3_priority_timings=SimpleNamespace(refresh=lambda **_:None,
             estimate=lambda request,profile:times[request['configuration_id']]),
         _fits_host_walltime=lambda *_:True,_task_ready=lambda *_,**__:True,log=lambda **event:logs.append(event))
     ex._independent_local_host=MethodType(DistributedExecutor._independent_local_host,ex)

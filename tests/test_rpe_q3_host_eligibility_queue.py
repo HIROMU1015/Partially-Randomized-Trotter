@@ -220,7 +220,7 @@ class EligibilityQueue(unittest.TestCase):
             self.assertEqual((profile['task_cpu_count'], profile['dp_workers']), (8, 7))
             return 42
 
-        ex.q3_priority_timings = SimpleNamespace(refresh=lambda: None, estimate=estimate)
+        ex.q3_priority_timings = SimpleNamespace(refresh=lambda **_: None, estimate=estimate)
         self.assertEqual(ex.q3_proposal_estimator()(self.proposal('candidate')), 42)
 
     def test_short_q3_keeps_priority_over_larger_cold_trial_at_actual_claim(self):
@@ -245,7 +245,7 @@ class EligibilityQueue(unittest.TestCase):
                                                admitted_task_class_slots={available: 1},
                                                cold_q3_trial_classes=list(cold))))['assignments']
 
-        timing = SimpleNamespace(refresh=lambda: None,
+        timing = SimpleNamespace(refresh=lambda **_: None,
                                  estimate=lambda request, profile: {'short': 480, 'heavy': 9000}[
                                      request['configuration_id']])
         with patch.object(ex, 'q3_priority_timings', timing), patch.object(
