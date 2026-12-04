@@ -47,7 +47,7 @@ def kernels(root):
     return SimpleNamespace(**scope)
 
 
-def load_shared_h4(root, binding):
+def load_shared_h4(root, binding, *, path_for=None):
     """Same frozen saved-snapshot loader/matrix constructor as A; no prepare/N.
 
     Only called by explicit execute, never by planning. Reuses array/hash/state
@@ -55,12 +55,14 @@ def load_shared_h4(root, binding):
     """
     from . import pf_pr_rpe_pipeline as p
     from .r_price_phase1_science import functions
+    if path_for is None:
+        path_for = Path
     idx = p.SavedArtifacts(root).read(INDEX)
     inputs = idx['saved_inputs']['H4']['inputs']; spec = idx['T20_reference_files']['H4']
     for v in [*inputs.values(), spec]:
-        if hashlib.sha256(Path(v['path']).read_bytes()).hexdigest() != v['sha256']:
+        if hashlib.sha256(path_for(v['path']).read_bytes()).hexdigest() != v['sha256']:
             raise ValueError('Saved input/context SOURCE bytes differ')
-    meta = json.loads(Path(spec['path']).read_bytes())
+    meta = json.loads(path_for(spec['path']).read_bytes())
     for key in ('system', 'hamiltonian', 'state', 'snapshot', 'rank'):
         if meta['binding'].get(key) != binding.get(key):raise ValueError('Shared snapshot binding differs: ' + key)
     for key in set(meta['binding']) & set(binding):
@@ -72,7 +74,8 @@ def load_shared_h4(root, binding):
         read=lambda path: json.loads(Path(path).read_bytes()), require=require))
     functions(root, SNAPSHOT, 'scripts/h46_m5_tol_saved_input.py', ('array_record', 'load'), scope)
     ham, sector, full, state, evidence = scope['load'](dict(mapping=dict(
-        tol_snapshot=inputs['H4_tol_snapshot.npz']['path'], tol_receipt=inputs['H4_tol_receipt.json']['path'])))
+        tol_snapshot=str(path_for(inputs['H4_tol_snapshot.npz']['path'])),
+        tol_receipt=str(path_for(inputs['H4_tol_receipt.json']['path'])))))
     if ham.n_blocks != 10 or ham.n_qubits != 8 or len(state) != 36:
         raise ValueError('H4 DF10/sector saved layout required')
     saved = kernels(str(root)).make_context(ham, sector, state, {})
@@ -121,6 +124,43 @@ class Context:
                 result = kernels(self.root).expm_step(self.matrices[:c['prefix']+1], (1.,), time, self.half) @ result
             self.steps[key] = result
         return self.steps[key]
+
+
+def _pf_projection(ctx, candidate, powered):
+    import numpy as np
+
+    time = candidate['T']
+    vector = powered @ ctx.state
+    vector *= np.exp(-1j * time * ctx.constant)
+    value = complex(np.vdot(ctx.state, vector))
+    if candidate['method'] == 'B0I':
+        value *= np.exp(-1j * time * ctx.tail_scalar(candidate['prefix']))
+    return vector, complex(value)
+
+
+def scoped_exploratory_pf_signal(ctx, cell):
+    """Use H4's fixed PF operator and scalar for a scoped exploratory signal."""
+    import numpy as np
+    from .pf_pr_rpe_pipeline import structure
+    from .rpe_q3_evaluation import EXPLORATORY_PF_RECIPE, valid_raw_mean
+
+    rank = ctx.binding['rank']
+    prefix, q = cell['prefix'], cell['q']
+    if (ctx.binding['system'] != 'H4' or cell.get('system', 'H4') != 'H4'
+            or type(prefix) is not int or not 0 <= prefix <= rank
+            or cell['method'] != ('FULL' if prefix == rank else 'B0I')
+            or cell.get('R_outer') is not None or cell.get('K') is not None
+            or type(q) is not int or q < 1
+            or not 0 < cell['T'] < math.inf):
+        raise ValueError('Invalid H4 exploratory deterministic PF cell')
+    with np.errstate(over='raise', invalid='raise', divide='raise'):
+        step = ctx.pf_step(cell, structure(cell)['signed_weights'])
+        _, mean = _pf_projection(ctx, cell, np.linalg.matrix_power(step, q))
+    raw = dict(real=mean.real, imag=mean.imag)
+    if not valid_raw_mean(raw) or abs(mean) > 1 + 1e-9:
+        raise ValueError('RAW_OUTCOME_RANGE')
+    return dict(status='EXPLORATORY_RAW_MEAN', recipe=EXPLORATORY_PF_RECIPE,
+                m=cell['m'], candidate=deepcopy(cell), signal=dict(raw=raw))
 
 
 def evaluate(ctx, request, reference, *, source):
@@ -181,11 +221,9 @@ def evaluate(ctx, request, reference, *, source):
                 step = ctx.pf_step(c, request['structure']['signed_weights'])
                 powered, metrics = kernels(ctx.root).power_diagnostics(step, c['q'], ctx.state)
                 diag.update(metrics, backend='DIRECT_EXPM_SIGNED_PF_MATRIX_POWER', raw_corrected_independent_propagation=False)
-                vector = powered @ ctx.state; vector *= np.exp(-1j*T*ctx.constant)
+                vector, corrected = _pf_projection(ctx, c, powered)
                 diag['maximum_intermediate_norm'] = float(max(1.,np.linalg.norm(vector)))
                 diag['maximum_norm_domain'] = 'POWER_OUTPUT_BOUNDARIES_NOT_EVERY_EVENT'
-                corrected = complex(np.vdot(ctx.state, vector))
-                if c['method'] == 'B0I':corrected *= np.exp(-1j*T*ctx.tail_scalar(c['prefix']))
                 raw = corrected
         record['signal'] = dict(raw=zz(raw), corrected=zz(corrected), reference=deepcopy(reference['reference']),
             total_signed_bias=zz(corrected-ref), log_B=logB, B=None, attenuation=None)

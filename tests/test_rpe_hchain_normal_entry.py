@@ -1100,6 +1100,23 @@ def test_exploratory_cost_pins_the_q3_first_policy(tmp_path):
         scope.resolve(dict(config, hchain=dict(options, saved_price_screen=True)), request)
 
 
+def test_historical_h4_pins_the_same_exploratory_price_defaults(tmp_path):
+    template = tmp_path/'ROUND.json'
+    methods = ['FULL_PF', 'TRUNCATED_PF', 'PR_DF']
+    central.write(template, dict(methods=methods, max_new_q3_per_method=dict.fromkeys(methods, 0),
+                                 executor=dict(scheduler='concurrent')))
+    config = dict(entry='schedule', problem=str(ROOT/'configs/rpe_method_optimizer/h4_df10_problem.json'),
+                  round=str(template), code_source='fixture', code_root=str(ROOT), scaled_shots_default=True)
+    request = dict(action='preview', scope=dict(system='H4', exploratory_cost=True, methods=methods))
+    _, spec, canonical = central.resolve(config, request)
+    assert canonical['adaptive_price_calibration'] is True and canonical['matched_pr_price'] is True
+    assert spec['candidate_completion']['adaptive_price_calibration'] is True
+    assert spec['candidate_completion']['matched_pr_price'] is True
+    assert spec['pf_completion']['adaptive_price_calibration'] is True
+    with pytest.raises(central.RequestError, match='requires adaptive price calibration'):
+        central.resolve(config, dict(request, scope=dict(request['scope'], adaptive_price_calibration=False)))
+
+
 @pytest.mark.parametrize(('q3_budget', 'signal_state'),
                          [('UNLIMITED', 'ready'), (2, 'ready'), (2, 'missing'), (2, 'invalid')])
 def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monkeypatch, q3_budget, signal_state):

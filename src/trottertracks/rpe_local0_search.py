@@ -225,18 +225,26 @@ def resolve(config, request):
         if not isinstance(shot_policy, dict) or shot_policy.get('adaptive_bounds',scope['adaptive_shots']) != scope['adaptive_shots']:
             raise RequestError('scope.adaptive_shots','conflicting scaled-shot policy')
         shot_policy['adaptive_bounds'] = scope['adaptive_shots']
+    calibration_methods = {'FULL_PF', 'TRUNCATED_PF', 'PR_DF'}
+    explicit_calibration = scope.get('adaptive_price_calibration') is True
+    if calibration_methods.intersection(methods):
+        from .rpe_hchain_scope import exploratory_price_defaults
+        try:
+            exploratory_price_defaults(scope)
+        except ValueError as error:
+            raise RequestError('scope.adaptive_price_calibration', str(error)) from error
     if scope.get('adaptive_price_calibration') is True:
         if not config.get('code_source'):
             raise RequestError('scope.adaptive_price_calibration','Historical H4 adaptive calibration requires a fixed provider release')
         if 'PR_DF' in methods:
             completion=spec.setdefault('candidate_completion',{})
             completion.update(adaptive_price_calibration=True,df_price_source=config['code_source'])
-        if 'PR_PAULI' in methods:
+        if 'PR_PAULI' in methods and explicit_calibration:
             spec.setdefault('candidate_completion',{}).update(adaptive_pauli_price_calibration=True,
                 pauli_adaptive_provider_source=config['code_source'],pauli_price_wrapper_source=config['code_source'])
         if any(m in methods for m in ('FULL_PF','TRUNCATED_PF')):
             spec.setdefault('pf_completion',{})['adaptive_price_calibration']=True
-    if scope.get('exploratory_cost') is True and scope.get('adaptive_price_calibration') is True:
+    if scope.get('exploratory_cost') is True and explicit_calibration:
         scope.setdefault('matched_pr_price', True)
     if 'matched_pr_price' in scope:
         matched = scope['matched_pr_price']
@@ -298,7 +306,8 @@ def resolve(config, request):
     if 'matched_pr_price' in scope:
         canonical['matched_pr_price'] = scope['matched_pr_price']
     if scope.get('adaptive_price_calibration') is True:
-        canonical['adaptive_price_methods']=[m for m in methods if m in ('FULL_PF','TRUNCATED_PF','PR_DF','PR_PAULI')]
+        canonical['adaptive_price_methods'] = [m for m in methods if m in calibration_methods
+                                               or (m == 'PR_PAULI' and explicit_calibration)]
     if 'pbs_reservations' in scope:
         from .rpe_pbs import select_named_pbs_reservations
         try:

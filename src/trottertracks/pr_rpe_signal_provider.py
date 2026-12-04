@@ -235,7 +235,7 @@ def scoped_exploratory_signal(ctx, job, cell):
             or cell['method'] != 'PR' or job['m'] != cell['m']
             or any(candidate[key] != cell[key] for key in ('prefix', 'formula', 'q', 'R_outer', 'K'))
             or _scalar(candidate['T']) != _scalar(cell['T'])
-            or _scalar(candidate['delta']) != _scalar(cell['actual_step'])):
+            or float(_scalar(candidate['delta'])) != float(_scalar(cell['actual_step']))):
         raise ValueError('H4 exploratory signal differs from the fixed scoped cell')
     return dict(evaluate_exploratory_raw(ctx, job), candidate=deepcopy(cell))
 

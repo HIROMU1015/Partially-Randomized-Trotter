@@ -107,7 +107,7 @@ def declared_provider_contract(binding, contract):
     required={'system','rank','packages'}
     optional={'openblas_coretype','provider_directory','entry_module','worker_module','priority_function',
               'startup_source_files','startup_asset_files','signal_phase_cache_policy','saved_preparation_export','startup_prefixes',
-              'pr_df_signal_recipe'}
+              *EVALUATION.EXPLORATORY_SIGNAL_RECIPES, 'h4_signal_request_index'}
     if not isinstance(contract,dict) or not required<=contract.keys() or set(contract)-required-optional:
         raise ValueError('H-chain provider contract must declare system, rank and runtime packages')
     if (not isinstance(contract['system'],str) or not contract['system']
@@ -133,9 +133,14 @@ def declared_provider_contract(binding, contract):
                   or '..' in PurePosixPath(path).parts for path in paths):
                 raise ValueError('Invalid provider startup path')
         if key=='startup_prefixes' and type(value) is not bool:raise ValueError('Invalid prefix-scoped startup declaration')
-        if key == 'pr_df_signal_recipe':
-            if binding['system'] != 'H4' or value != EVALUATION.EXPLORATORY_RAW_RECIPE:
-                raise ValueError('Unsupported scoped PR-DF signal recipe')
+        if key in EVALUATION.EXPLORATORY_SIGNAL_RECIPES:
+            if binding['system'] != 'H4' or value != EVALUATION.EXPLORATORY_SIGNAL_RECIPES[key]:
+                raise ValueError('Unsupported scoped H4 signal recipe')
+        if key == 'h4_signal_request_index':
+            if (contract.get('pr_df_signal_recipe') != EVALUATION.EXPLORATORY_RAW_RECIPE
+                    or not isinstance(value, str) or not value or PurePosixPath(value).name != value
+                    or value in ('.', '..')):
+                raise ValueError('H4 signal request index must name a fixed PR-DF asset')
         if key=='saved_preparation_export':
             if (not isinstance(value,dict) or set(value)!={'path','key_prefix','hash_field'}
                     or any(not isinstance(v,str) or not v for v in value.values())
@@ -195,7 +200,7 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
     cid, method = case['id'], case['method']
     horizon = case.get('M', plan['scope']['M'])
     provider_contract = declared_provider_contract(plan['binding'], plan.get('provider_contract'))
-    recipe = (provider_contract or {}).get('pr_df_signal_recipe') if method == 'PR_DF' else None
+    recipe = EVALUATION.signal_recipe(provider_contract or {}, method)
     h = float(exact_price(plan['scope']['h']))
     signals, rounds, closure = [], [], {}
     for cell in case['rounds']:
@@ -203,12 +208,12 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
         if raw['owner'] != plan['owner'] or raw['candidate'] != cell:
             raise ValueError('Scoped signal belongs to a different physical schedule')
         validate_raw_mean(raw['signal']['raw'])
-        if EVALUATION.EXPLORATORY_RAW_RECIPE in (recipe, raw.get('recipe')):
+        if recipe or raw.get('recipe') in EVALUATION.EXPLORATORY_SIGNAL_RECIPES.values():
             if (recipe != raw.get('recipe') or raw.get('status') != 'EXPLORATORY_RAW_MEAN'
-                    or raw.get('m') != cell['m']
-                    or raw.get('raw_corrected_independent_propagation') is not False
-                    or raw.get('signal_closure') != closure_observation()
-                    or set(raw['signal']) != {'raw'}):
+                    or raw.get('m') != cell['m'] or set(raw['signal']) != {'raw'}):
+                raise ValueError('Invalid H4 exploratory raw signal receipt')
+            if method == 'PR_DF' and (raw.get('raw_corrected_independent_propagation') is not False
+                    or raw.get('signal_closure') != closure_observation()):
                 raise ValueError('Invalid H4 exploratory raw signal receipt')
         if method == 'PR_DF':
             closure[str(cell['m'])] = recorded_closure(raw)
@@ -238,8 +243,8 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
 
 
 def same_prepared_inputs(cid, left, right):
-    if ((left.get('provider_contract') or {}).get('pr_df_signal_recipe')
-            != (right.get('provider_contract') or {}).get('pr_df_signal_recipe')):
+    if any((left.get('provider_contract') or {}).get(field) != (right.get('provider_contract') or {}).get(field)
+           for field in EVALUATION.EXPLORATORY_SIGNAL_RECIPES):
         return False
     current, previous = (route['configurations'][cid] for route in (left, right))
     # A validated price registry does not alter the scientific inputs.
@@ -378,8 +383,8 @@ def request_inputs(request, *, expected_compiler=None, read_inline_input=None):
             or request["expected"].get("M", M) != M or request.get("origin", {}).get("M", M) != M):
         raise ValueError("Scoped Q3 inputs disagree on the candidate, binding or evaluation horizon")
     method_rows = signals["methods"][name]
-    if (name == 'PR-DF' and (route.get('provider_contract') or {}).get('pr_df_signal_recipe')
-            == EVALUATION.EXPLORATORY_RAW_RECIPE and any(set(row['signal']) != {'raw'} for row in method_rows)):
+    if (EVALUATION.signal_recipe(route.get('provider_contract') or {}, request['method'])
+            and any(set(row['signal']) != {'raw'} for row in method_rows)):
         raise ValueError('H4 exploratory Q3 packet must contain raw-only means')
     if [row["m"] for row in method_rows] != list(range(M + 1)):
         raise ValueError("Scoped Q3 requires all requested rounds")

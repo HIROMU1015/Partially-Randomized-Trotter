@@ -92,15 +92,17 @@ def test_scoped_signal_admission_holds_bad_declared_closure(tmp_path, residual, 
         assert rows['case']['signal_closure']['0'] == dict(status=status, residual=residual)
 
 
-def test_h4_raw_signal_uses_normal_scoped_q3_and_resume(tmp_path):
-    from run_rpe_hchain_preparation import run as prepare
+def test_h4_raw_signal_uses_normal_scoped_q3_and_resume(tmp_path, monkeypatch):
+    from run_rpe_hchain_preparation import preparation_request, run as prepare
     from run_rpe_hchain_round import candidate, install_signal_ready
     from run_rpe_method_optimizer import resume_input
     from test_pr_df_candidate_signal_jobs import ExploratoryRawSignalTests as fixture
     from test_rpe_large_shot_bounds import FIXTURE
+    from trottertracks import pr_df_descriptor_extension as descriptor
     from trottertracks import pr_rpe_signal_provider as raw_provider, rpe_scaled_shots as scaled
+    from trottertracks.rpe_h4_raw_inputs import REQUEST_INDEX, exploratory_plan
     from trottertracks.rpe_hchain_scope import verify_startup_contract
-    from trottertracks.rpe_q3_evaluation import BOUNDED, EXPLORATORY_RAW_RECIPE
+    from trottertracks.rpe_q3_evaluation import BOUNDED
 
     context = fixture.artificial_context()
     job = fixture.artificial_job(context, 1, '2nd')
@@ -111,19 +113,37 @@ def test_h4_raw_signal_uses_normal_scoped_q3_and_resume(tmp_path):
                 rounds=[cell], kappa=1, K=2)
     plan = dict(cases=[case], owner='fixture', binding=binding,
                 provider_contract=dict(system='H4', rank=binding['rank'],
-                                       packages=dict(numpy='1.26.4', qiskit='fixture'),
-                                       pr_df_signal_recipe=EXPLORATORY_RAW_RECIPE),
+                                       packages=dict(numpy='1.26.4', qiskit='fixture')),
                 scope=dict(system='H4', M=0, h=.11), compiler='fixture', target=-1.0)
+    source = dict(commit='a'*40, path='fixed/DF_SIGNAL_REQUEST.json')
+    with pytest.raises(ValueError, match='cover exactly'):
+        exploratory_plan(plan, {})
+    plan, index = exploratory_plan(plan, {cell['id']: source})
     context.target, context.compiler, context.cases = plan['target'], plan['compiler'], plan['cases']
     provider = SimpleNamespace(read=lambda p: json.loads(p.read_bytes()), retain=write, write=write,
                                sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest(),
-                               startup=lambda *_: context,
-                               signal=lambda item: raw_provider.scoped_exploratory_signal(context, job, item))
+                               startup=lambda *_: context, __file__=__file__)
+    configuration = dict(id=job['B_configuration_id'],
+                         spec=dict(binding=binding, L_D=1, split=job['physical_context']['split']))
+    frozen = dict(configuration=configuration, plan=dict(configuration_id=configuration['id'],
+                  rounds=[dict(m=0, job=job, decision='REQUEST')]))
+    monkeypatch.setattr(descriptor, 'read', lambda root, loc: {source['path']: frozen}[loc['path']])
+    def load_context(root, config, tail, numerical_provider, *, path_for):
+        assert config == configuration and numerical_provider is raw_provider and tail is None
+        assert path_for('/old/site/H4_tol_snapshot.npz') == tmp_path/'H4_tol_snapshot.npz'
+        return context
+    monkeypatch.setattr(descriptor, 'context', load_context)
+    assets = dict(files={REQUEST_INDEX: write(tmp_path/REQUEST_INDEX, index)})
     spec = dict(methods=['PR_DF'], max_new_q3_per_method={'PR_DF': 'UNLIMITED'})
-    verify_startup_contract(dict(exploratory_cost=True), plan, {})
-    with pytest.raises(ValueError, match='requires a scoped exploratory run'):
+    verify_startup_contract(dict(exploratory_cost=True, assets=assets), plan, {})
+    with pytest.raises(ValueError, match='require a scoped exploratory run'):
         verify_startup_contract({}, plan, {})
-    prepare(plan, 'signal', [(cell['id'], 0)], tmp_path, tmp_path, provider)
+    with pytest.raises(ValueError, match='binds new PR-DF requests'):
+        verify_startup_contract(dict(exploratory_cost=True, assets=assets, adaptive_kappa=True), plan, {})
+    targets = [(cell['id'], 0)]
+    package = preparation_request(plan, 'fixed', 'signal', targets, source={}, assets=assets)
+    assert 'src/trottertracks/rpe_h4_raw_inputs.py' in package['preparation']['required_adapter_files']
+    prepare(plan, 'signal', targets, tmp_path, tmp_path, provider)
     signal_path = tmp_path/'signals'/(cell['id']+'.json')
     raw, signal_sha = provider.read(signal_path), provider.sha(signal_path)
     with pytest.raises(ValueError, match='differs from the fixed scoped cell'):
@@ -186,6 +206,62 @@ def test_h4_raw_signal_uses_normal_scoped_q3_and_resume(tmp_path):
     hchain.install_history_route('case', 'PR_DF', route, 'fixture/REQUEST.json#signal_packet',
                                  restored, {'PR_DF': []}, {})
     assert restored['signal_closure'] == resumed['signal_closure']
+
+
+@pytest.mark.parametrize(('method', 'physical', 'prefix'), [('FULL_PF', 'FULL', 2), ('TRUNCATED_PF', 'B0I', 1)])
+def test_h4_raw_pf_worker_reuses_the_fixed_signal_and_q3_intake(tmp_path, monkeypatch, method, physical, prefix):
+    from run_rpe_hchain_preparation import run as prepare
+    from run_rpe_hchain_round import candidate, install_signal_ready
+    from test_pr_df_candidate_signal_jobs import ExploratoryRawSignalTests as fixture
+    from trottertracks import baseline_signal_numerics as pf, pf_pr_rpe_pipeline as pipeline
+    from trottertracks import pr_df_descriptor_extension as descriptor
+    from trottertracks.rpe_h4_raw_inputs import H4_B0I_SCALAR_SOURCE, exploratory_plan
+    from trottertracks.rpe_q3_evaluation import EXPLORATORY_PF_RECIPE
+
+    pr = fixture.artificial_context()
+    saved = SimpleNamespace(state=pr.state, matrices=pr.matrices, ham=SimpleNamespace(constant=pr.constant))
+    metadata = dict(prefixes={'1': dict(scalar=-.11)})
+    ctx = pf.Context(ROOT, saved, pr.binding, metadata)
+    cell = dict(id='cell', m=0, system='H4', method=physical, prefix=prefix, q=2,
+                T=.11, actual_step=.055, R_outer=None, K=None, formula='2nd')
+    case = dict(id='case', method=method, prefix=prefix, formula='2nd', width_over_h=1, rounds=[cell])
+    plan = dict(owner='fixture', binding=pr.binding, scope=dict(system='H4', M=0, h=.11),
+                target=-1.0, compiler='fixture', cases=[case],
+                provider_contract=dict(system='H4', rank=2, packages=dict(numpy='1.26.4', qiskit='fixture')))
+    plan, index = exploratory_plan(plan, {})
+    assert index is None
+    reference = dict(T=.11, binding=pr.binding, source={'fixture': 'reference'}, signal_difference=0.,
+                     reference=dict(real=1., imag=0.), independent_reference=dict(real=1., imag=0.))
+    strict = pf.evaluate(ctx, dict(domain=dict(reference=reference), physical_candidate=cell,
+                                  comparison_method=method, structure=pipeline.structure(cell)),
+                         reference, source={'fixture': 'strict'})
+    assert strict['status'] == 'NUMERICAL_MEAN_AVAILABLE'
+    startup = SimpleNamespace(binding=pr.binding, target=plan['target'], compiler=plan['compiler'], cases=[case])
+    def read_scalar(root, locator):
+        assert method == 'TRUNCATED_PF'
+        assert locator['commit'] == H4_B0I_SCALAR_SOURCE and locator['selector'] == ['tail_coefficients', 'used_c_tail']
+        return -.11
+    monkeypatch.setattr(descriptor, 'read', read_scalar)
+    def load_pf_context(root, binding, *, path_for):
+        assert binding == pr.binding and path_for('/old/H4_tol_snapshot.npz') == tmp_path/'H4_tol_snapshot.npz'
+        return saved, binding, dict(prefixes={'1': dict(scalar=.17)})
+    monkeypatch.setattr(pf, 'load_shared_h4', load_pf_context)
+    provider = SimpleNamespace(startup=lambda *_: startup, __file__=__file__, write=write,
+                               retain=write, read=lambda p: json.loads(p.read_bytes()),
+                               sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
+
+    prepare(plan, 'signal', [(cell['id'], 0)], tmp_path, tmp_path, provider)
+    round_result = provider.read(tmp_path/'signals'/'cell.json')
+    assert round_result['recipe'] == EXPLORATORY_PF_RECIPE
+    assert round_result['signal'] == {'raw': strict['signal']['raw']}
+    assert 'signal_closure' not in round_result
+    rows, routes, expected = {'case': candidate(plan, case)}, {method: []}, {}
+    spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
+    assert install_signal_ready(provider, plan, tmp_path, rows, routes, expected, spec, (), final=False) == {method}
+    request = dict(method=method, route=routes[method][0], configuration_id='case',
+                   cost=None, N_X=[1], N_Y=[1], expected=dict(expected['case'], configuration_id='case'))
+    _, [retained], *_ = hchain.request_inputs(request)
+    assert retained['signal'] == round_result['signal']
 
 
 @pytest.mark.parametrize(("shots", "evaluator"), [(2, "RPE_COUNT_DP"), (128, "RPE_FINITE_SUPPORT_MSE_V1")])
@@ -898,6 +974,6 @@ def test_history_seal_version_pins_the_elided_acceptance_rules():
              hchain.validate_raw_mean, hchain.EVALUATION.valid_raw_mean,
              hchain.INPUTS.hchain_q3_input_names, coordinator.verified_staged_result,
              optimizer.job_outcome)
-    pinned = {'hchain-pbs-history-seal-v3': '13a85f9059eb60ff97b1d7b0bc31c5c450e9fc8f394f10f5aa510af13a2c5384'}
+    pinned = {'hchain-pbs-history-seal-v4': '9de61f19753aa4d1b8d19a3f60e203597cb76a43f6bb8667caa1d63448860095'}
     source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
     assert pinned.get(history.HISTORY_SEAL_VERSION) == source

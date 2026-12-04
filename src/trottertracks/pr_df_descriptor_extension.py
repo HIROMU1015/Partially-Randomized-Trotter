@@ -97,9 +97,11 @@ def entry(root,locator,base_class,*,runtime=None):
     return result
 
 
-def context(root,config,locator,provider):
+def context(root,config,locator,provider,*,path_for=None):
     """Relocate saved-H inputs while preserving supplied or saved tail SOURCE."""
     from trottertracks.rpe_preparation_paths import resolve
+    if path_for is None:
+        path_for = resolve
     split=config['spec']['split']
     if locator is not None:
         document=read(root,locator);descriptor=validate(document,locator,config)
@@ -115,7 +117,7 @@ def context(root,config,locator,provider):
     relocated = False
     for entry in (saved, *inputs.values()):
         original=entry['path']
-        entry['path']=resolve(original)
+        entry['path']=str(path_for(original))
         relocated |= entry['path'] != original
     raw=Path(saved['path']).read_bytes()
     if hashlib.sha256(raw).hexdigest()!=saved['sha256']:raise ValueError('Original saved context bytes differ')

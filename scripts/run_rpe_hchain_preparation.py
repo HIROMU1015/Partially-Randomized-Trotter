@@ -3,12 +3,13 @@ import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
-from functools import lru_cache
+from functools import lru_cache, partial
 import multiprocessing as mp
 import json
 import hashlib
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 
@@ -71,7 +72,11 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     runtime = {"packages": {"qiskit": "1.3.0", "numpy": "1.26.4"}}
     if plan.get('provider_contract') is not None:
         from rpe_hchain_q3 import declared_provider_contract
-        runtime['packages']=declared_provider_contract(plan['binding'],plan['provider_contract'])['packages']
+        contract = declared_provider_contract(plan['binding'], plan['provider_contract'])
+        runtime['packages'] = contract['packages']
+        if (stage == 'signal' and (index := contract.get('h4_signal_request_index'))
+                and index not in assets.get('files', {})):
+            raise ValueError('The H4 signal request index is missing from the fixed assets')
     elif plan['scope'].get('system') in ('H6', 'H8'):
         # Historical frozen providers eagerly import these dependencies via
         # trotterlib.__init__. Check them before starting numerical startup.
@@ -95,9 +100,11 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
                              "--stage", stage, "--targets", json.dumps(targets, separators=(",", ":"))]))
     mapper = bool(plan.get('adaptive_cases')) and (stage == 'signal' or plan.get('matched_pr_price') is True)
     price = stage != 'signal' and plan.get('adaptive_price_calibration') is True
-    if mapper or price:
+    declaration = plan.get('provider_contract') or {}
+    h4_raw = stage == 'signal' and bool(declaration.get('pr_df_signal_recipe') or declaration.get('pf_signal_recipe'))
+    if mapper or price or h4_raw:
         request['preparation']['required_adapter_files'] = transport_module('rpe_hchain_mapper').adapter_capability_files(
-            Path(__file__).resolve().parents[1], mapper=mapper, price=price)
+            Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw)
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
     # H8 startup also compares a reconstructed numerical identity. Its
@@ -262,27 +269,40 @@ def publish_preparation(executor, job_id, directory, *, wait=False):
 
 # The provider's fixed state (including H8 shared TailSpectrum buffers) is
 # initialized once before fork. Each child computes only its assigned leaf.
-_SIGNAL_PROVIDER = None
+_SIGNAL_EVALUATOR = None
 
 
 def _signal_leaf(cell):
-    return _SIGNAL_PROVIDER.signal(cell)
+    return _SIGNAL_EVALUATOR(cell)
 
 
-def signal_results(provider, cells, cpus):
-    global _SIGNAL_PROVIDER
+def signal_results(provider, cells, cpus, *, evaluate=None):
+    global _SIGNAL_EVALUATOR
+    signal = provider.signal if evaluate is None else evaluate
     workers = min(cpus, len(cells))
     if workers <= 1:
-        yield from map(provider.signal, cells)
+        yield from map(signal, cells)
         return
-    previous = _SIGNAL_PROVIDER
-    _SIGNAL_PROVIDER = provider
+    previous = _SIGNAL_EVALUATOR
+    _SIGNAL_EVALUATOR = signal
     try:
         with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("fork")) as pool:
             # Ordered results keep the original target/output association.
             yield from pool.map(_signal_leaf, cells)
     finally:
-        _SIGNAL_PROVIDER = previous
+        _SIGNAL_EVALUATOR = previous
+
+
+def declared_signal(provider, contract, inputs, cell):
+    """Run the shared lightweight checks with the provider's fixed H4 inputs."""
+    if cell['method'] == 'PR' and contract.get('pr_df_signal_recipe'):
+        from trottertracks.pr_rpe_signal_provider import scoped_exploratory_signal
+        context, job = inputs(cell)
+        return scoped_exploratory_signal(context, job, cell)
+    if cell['method'] in ('FULL', 'B0I') and contract.get('pf_signal_recipe'):
+        from trottertracks.baseline_signal_numerics import scoped_exploratory_pf_signal
+        return scoped_exploratory_pf_signal(inputs(cell), cell)
+    return provider.signal(cell)
 
 
 @contextmanager
@@ -432,7 +452,25 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     if type(cpus) is not int or cpus < 1:
         raise ValueError("H-chain preparation CPU reservation must be positive")
     if stage == "signal":
-        values = signal_results(provider, [cell for cell, _, _ in selected], cpus)
+        evaluate = None
+        contract = dict(plan.get('provider_contract') or {})
+        if contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'):
+            inputs = getattr(provider, 'h4_raw_signal_input', None)
+            index = contract.get('h4_signal_request_index')
+            if inputs is None and (index or contract.get('pf_signal_recipe')):
+                from trottertracks.rpe_h4_raw_inputs import FixedH4RawInputs
+                source_root = Path(subprocess.check_output(['git', 'rev-parse', '--show-toplevel'],
+                    cwd=Path(provider.__file__).resolve().parent, text=True).strip())
+                inputs = FixedH4RawInputs(source_root, assets, plan['binding'], index)
+                if not index:
+                    contract.pop('pr_df_signal_recipe', None)
+                for cell, _, _ in selected:
+                    if ((cell['method'] == 'PR' and index)
+                            or (cell['method'] in ('FULL', 'B0I') and contract.get('pf_signal_recipe'))):
+                        inputs(cell)  # Share the validated contexts with forked workers.
+            if inputs is not None:
+                evaluate = partial(declared_signal, provider, contract, inputs)
+        values = signal_results(provider, [cell for cell, _, _ in selected], cpus, evaluate=evaluate)
         for (_, _, name), value in zip(selected, values, strict=True):
             path = output / name
             path.parent.mkdir(parents=True, exist_ok=True)

@@ -79,11 +79,16 @@ def pbs_profiles(distributed, node_count):
 def verify_startup_contract(settings,plan,distributed):
     """Static declaration/placement check; no provider startup or leaf execution."""
     declaration=plan.get('provider_contract') or {}
-    if 'pr_df_signal_recipe' in declaration:
-        from .rpe_q3_evaluation import EXPLORATORY_RAW_RECIPE
-        if (declaration['pr_df_signal_recipe'] != EXPLORATORY_RAW_RECIPE or plan['binding'].get('system') != 'H4'
+    from .rpe_q3_evaluation import EXPLORATORY_SIGNAL_RECIPES
+    for field, recipe in EXPLORATORY_SIGNAL_RECIPES.items():
+        if field in declaration and (declaration[field] != recipe or plan['binding'].get('system') != 'H4'
                 or settings.get('exploratory_cost') is not True or plan['scope']['M'] > 12):
-            raise ValueError('H4 raw PR-DF requires a scoped exploratory run with M at most 12')
+            raise ValueError('H4 raw signal recipes require a scoped exploratory run with M at most 12')
+    if index := declaration.get('h4_signal_request_index'):
+        if index not in settings.get('assets', {}).get('files', {}):
+            raise ValueError('The H4 signal request index is missing from the fixed assets')
+        if settings.get('adaptive_kappa') is True:
+            raise ValueError('Adaptive H4 κ needs a provider that binds new PR-DF requests beyond the fixed index')
     core=declaration.get('openblas_coretype',settings.get('openblas_coretype'))
     if plan['scope'].get('system')=='H8' and plan.get('verified_saved_preparations') and core is None:
         raise ValueError('Fixed H8 startup requires a declared OpenBLAS core')
@@ -128,13 +133,17 @@ def verify_startup_contract(settings,plan,distributed):
             {'hchain_assets':dict(path=assets['controller_path'],files=assets['files'])})
 
 
-def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods):
+def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods, *, plan=None):
     """New capabilities require a matching worker before ordinary Start."""
     from .rpe_hchain_mapper import adapter_capability_files
     root = Path(__file__).resolve().parents[2]
     required = {}
-    if settings.get('adaptive_kappa') is True and 'PR_DF' in methods and budgets.get('signal'):
-        required['signal'] = adapter_capability_files(root, mapper=True)
+    contract = (plan or {}).get('provider_contract') or {}
+    mapper = settings.get('adaptive_kappa') is True and 'PR_DF' in methods
+    h4_raw = bool(('PR_DF' in methods and contract.get('pr_df_signal_recipe'))
+                  or ({'FULL_PF', 'TRUNCATED_PF'}.intersection(methods) and contract.get('pf_signal_recipe')))
+    if budgets.get('signal') and (mapper or h4_raw):
+        required['signal'] = adapter_capability_files(root, mapper=mapper, h4_raw=h4_raw)
     if settings.get('adaptive_price_calibration') is True:
         for stage in ('compile','audit'):
             if budgets.get(stage):required[stage] = adapter_capability_files(root, price=True)
@@ -158,6 +167,15 @@ def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods):
                 checked.append(host)
         if not checked:
             raise ValueError(f'No selected preparation profile for adaptive H-chain {stage}')
+
+
+def exploratory_price_defaults(settings):
+    """Apply the same pricing defaults to the two normal exploration entries."""
+    if settings.get('exploratory_cost') is True:
+        if settings.get('adaptive_price_calibration') is False or settings.get('saved_price_screen'):
+            raise ValueError('Exploratory cost requires adaptive price calibration without a legacy price screen')
+        settings['adaptive_price_calibration'] = True
+        settings.setdefault('matched_pr_price', True)
 
 
 def resolve(config, requested):
@@ -190,11 +208,7 @@ def resolve(config, requested):
             if scope.get('adaptive_price_calibration') is False:
                 raise ValueError('Adaptive κ requires the common same-step price model for new schedules')
             settings.update(adaptive_price_calibration=True, adaptive_kappa_planning=True)
-        if settings.get('exploratory_cost') is True:
-            if scope.get('adaptive_price_calibration') is False or settings.get('saved_price_screen'):
-                raise ValueError('Exploratory cost requires adaptive price calibration without a legacy price screen')
-            settings['adaptive_price_calibration'] = True
-            settings.setdefault('matched_pr_price', True)
+        exploratory_price_defaults(settings)
         if 'matched_pr_price' in scope:
             if type(scope['matched_pr_price']) is not bool:
                 raise ValueError('matched_pr_price must be a boolean')
@@ -315,7 +329,7 @@ def resolve(config, requested):
                 value != "UNLIMITED" and (type(value) is not int or value < 0)
                 for value in (*budgets.values(), *prep.values())):
             raise ValueError("Use nonnegative task budgets or UNLIMITED")
-        verify_adaptive_adapter_profiles(settings,distributed,prep,methods)
+        verify_adaptive_adapter_profiles(settings,distributed,prep,methods,plan=plan)
         max_steps = stop.get("max_steps_per_method", spec.get("max_steps_per_method", 100000))
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("A positive optimization step limit is required")

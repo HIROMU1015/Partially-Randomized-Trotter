@@ -3,6 +3,9 @@
 ADAPTIVE = 'ADAPTIVE_COUNT_SUPPORT_V1'
 BOUNDED = 'ADAPTIVE_BOUNDED_COUNT_SUPPORT_V2'
 EXPLORATORY_RAW_RECIPE = 'H4_PR_DF_EXPLORATORY_RAW_V1'
+EXPLORATORY_PF_RECIPE = 'H4_PF_EXPLORATORY_RAW_V1'
+EXPLORATORY_SIGNAL_RECIPES = {'pr_df_signal_recipe': EXPLORATORY_RAW_RECIPE,
+                              'pf_signal_recipe': EXPLORATORY_PF_RECIPE}
 # Use the existing finite-support cell budget and adopted count evaluator's
 # pair budgets as switching points, not as scientific shot limits.
 ROUND_WORK = 16384
@@ -14,6 +17,13 @@ def valid_raw_mean(mean):
     """Check the two binary64 measurement means before building count laws."""
     return (isinstance(mean, dict) and set(mean) == {'real', 'imag'}
             and all(type(value) in (int, float) and -1 <= value <= 1 for value in mean.values()))
+
+
+def signal_recipe(contract, method):
+    if method == 'PR_DF':
+        return contract.get('pr_df_signal_recipe')
+    if method in ('FULL_PF', 'TRUNCATED_PF'):
+        return contract.get('pf_signal_recipe')
 
 
 def policy(value):
