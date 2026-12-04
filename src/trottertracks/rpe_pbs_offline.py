@@ -2119,6 +2119,13 @@ class OfflineSearch:
             environment = dict(self.environment or os.environ)
             if self.independent:
                 environment['RPE_PBS_INDEPENDENT_PREPARATION'] = '1'
+                # Only explicitly selected sibling packages of the same
+                # independent H-chain RUN can offer provisional measurements.
+                environment.pop('RPE_PBS_PEER_RESOURCE_PARTS',None)
+                if spec.get('hchain') and common_controller_root(self.plan,self.profile):
+                    peers = [u['id'] for u in pbs_units(self.plan) if u['id']!=part['id']]
+                    if peers:
+                        environment['RPE_PBS_PEER_RESOURCE_PARTS'] = json.dumps(peers)
             if self.profile.get('host_id'):
                 # Preserve block portability: physical host identity is
                 # attempt-local runtime metadata, never a ROUND field.

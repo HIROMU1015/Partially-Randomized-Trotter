@@ -25,6 +25,7 @@ import subprocess
 import sys
 import signal
 import sqlite3
+import stat
 
 from . import rpe_method_optimizer as O
 from .rpe_q3_timing import stamp, compact_queue_reasons, q3_count_cells, q3_horizon_lane
@@ -676,6 +677,37 @@ class ConcurrentExecutor(O.Executor):
         view.expected = dict(self.expected, **{cid: old['expected']})
         return view.ingest(job, proposal, calls=0)
 
+    @staticmethod
+    def _finished_prior_signature(job):
+        """Bind a positive terminal proof to every receipt it relied on."""
+        job=Path(job)
+        try:
+            if job.resolve()!=job:
+                return None
+            names=('REQUEST.json','PROCESS_RETURN.json','OUTCOME.json',
+                   'COLLECTED_OUTCOME.json','COLLECT_SUPERVISION.json','LAUNCH.json')
+            paths=[job/name for name in names]
+            if not (job/'LAUNCH.json').is_file():
+                # An exported job's accepted-owner record can come from either
+                # manifest or the live SQLite index (including WAL/journal).
+                root=job.parents[2]
+                paths.extend(root/name for name in ('RESULTS.json','RESULTS.sqlite3',
+                    'RESULTS.sqlite3-wal','RESULTS.sqlite3-journal'))
+            evidence=[]
+            for path in paths:
+                try:
+                    info=path.lstat()
+                except FileNotFoundError:
+                    evidence.append((path,None))
+                else:
+                    if not stat.S_ISREG(info.st_mode):
+                        return None
+                    evidence.append((path,(info.st_dev,info.st_ino,info.st_size,
+                        info.st_mtime_ns,info.st_ctime_ns)))
+            return tuple(evidence)
+        except (OSError,ValueError,IndexError,RuntimeError):
+            return None
+
     def _ended_incompatible_prior(self, job, proposal):
         # Recalculate only a different evaluation after proving the old owner
         # finished. An explicit hold or failed/absent exit still owns its job.
@@ -688,6 +720,18 @@ class ConcurrentExecutor(O.Executor):
                 and prior_job_directory(row).resolve() == job.resolve()
                 for row in getattr(self, 'prior_q3_holds', ()))):
             return False
+        # The owner proof, not the scientific route comparison, is memoized.
+        # A new STOP/hold is checked on every call; route availability may
+        # change as fixed Git objects are recovered and is never memoized here.
+        inventory = getattr(self,'prior_history_inventory',None)
+        key=(job,self.method,proposal['configuration_id'],tuple(proposal['vector']))
+        signature=self._finished_prior_signature(job) if inventory is not None else None
+        if signature is not None:
+            with inventory.lock:
+                if inventory.prior_finished.get(key)==signature:
+                    inventory.prior_finished.move_to_end(key)
+                    return True
+                inventory.prior_finished.pop(key,None)
         try:
             receipt = O.load_json(job/'PROCESS_RETURN.json')
             request = O.load_json(job/'REQUEST.json')
@@ -701,6 +745,14 @@ class ConcurrentExecutor(O.Executor):
                 return False
         except (OSError, ValueError, KeyError, TypeError):
             return False
+        if signature is not None:
+            if self._finished_prior_signature(job)!=signature:
+                return False  # changed while checking: retain ownership
+            with inventory.lock:
+                inventory.prior_finished[key]=signature
+                inventory.prior_finished.move_to_end(key)
+                while len(inventory.prior_finished)>4096:
+                    inventory.prior_finished.popitem(last=False)
         self.log(event='PRIOR_Q3_OWNER_FINISHED_DIFFERENT_EVALUATION', job=job,
                  prior_job=str(job), configuration=proposal['configuration_id'])
         return True

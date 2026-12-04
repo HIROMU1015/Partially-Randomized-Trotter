@@ -312,20 +312,8 @@ def keeper_resource_predecessors(profile):
 
 
 def _resource_runtime(profile):
-    """Compare the actual runtime, not the worker's spool or transport location."""
-    from trottertracks.rpe_preparation_worker import preparation_profile_core
-    core = preparation_profile_core(profile)
-    for key in ('host_id', 'storage_limit', 'prefix_cache_directory', 'host_prefix_cache_directories',
-                'parallel_hchain_readiness', 'persist_resource_offer'):
-        core.pop(key, None)
-    for manifest, root in (('preparation_adapter_manifest', 'preparation_adapter_root'),
-                           ('adapter_manifest', 'adapter_root')):
-        if isinstance(core.get(manifest), dict) and core[manifest].get('files'):
-            # A release that changes only controller/transport code can use
-            # the same operational sample. Actual adapter bytes must match.
-            core[manifest] = core[manifest]['files']
-            core.pop(root, None)
-    return core
+    from trottertracks.rpe_q3_resources import resource_runtime
+    return resource_runtime(profile)
 
 
 def _compatible_resource_classes(previous, current, peaks, provider_commit):

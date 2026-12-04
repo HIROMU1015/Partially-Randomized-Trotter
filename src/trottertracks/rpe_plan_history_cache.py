@@ -477,6 +477,7 @@ class HistoryInventory:
         self.decoded = OrderedDict()
         self.decoded_bytes = 0
         self.route_equivalence = {}
+        self.prior_finished = OrderedDict()
         self.decode_pool = None
 
     def decode_async(self, job, signature):

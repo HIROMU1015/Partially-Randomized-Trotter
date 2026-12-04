@@ -1649,3 +1649,8 @@ H-chainの適応価格処理では、現在の非除外かつ未準備の候補�
 - 独立H-chainの同一RUN再開でも、既存のpart/worker所有を確認した起動時に、不足する準備資源クラスを同じ物理node・固定runtime・完了済み試行の計測で補う。原台帳を読み取るだけで履歴を再輸入せず、同一RUN再開では旧Q3のINCONCLUSIVE receiptを追加走査しない。現行workerの資源状態、原試行、結果、予算を保全する。
 - 物理nodeを変えた際はslot-stateおよびterminal indexの旧nodeの実測RSS/CPU classを現nodeの実測扱いにしない。所有index・結果・prefix参照は維持し、当該試行の実行時clockで確認できた成功計測のみを現nodeの実測に使う。controller保存の計測履歴はそのまま保持し、nodeが異なる/不明なRSSは現nodeの資源予約推定から除く。互換のある実測がなければ既存の初回単独試行で確認する。
 - 容量整理の順序には直近の詳細RUN別容量を既存の終了済みRUN巡回記録へ世代付きで保持する。次回の容量計測が分子合計しか返さない場合に限り、前回値を順序づけに使える。受付の容量判定や削除の許可には使わない。
+
+### PBS独立探索のノード間の暫定資源見積り・旧所有確認（2026-12-04）
+
+- 同じ独立H-chain RUNに複数packageを割り当てる場合のみ、各workerは固定PLANで選択された他packageの既存slot-stateから、物理hostが確認された成功終了済みcompile・count-DP計測を読み取れる。同じ固定runtime/profileと対象資源classを照合し、同class・同runtimeのより小さいshot classはRSSの2倍、近いcompile形状は従来の4倍推定（いずれも通常の1.5倍メモリ余裕を追加）で暫定予約する。別nodeの値は現nodeの実測・平均CPU・科学結果として登録しない。未計測classは同時1件ずつとし、既存のCPU/RAM・空き容量・所有・適格性を毎回照合する。実行中の予約はpeer receiptが読めなくなっても維持し、実測で増加を反映する。未計測のまま終了したclassのpeer借用は停止し、通常のローカル測定に戻る。
+- 旧Q3の終了・所有照合では、既に確認した成功終了・要求・結果receipt・必要なexport索引が変わっていない場合、同じcontroller invocation内の肯定的な終了確認だけを再利用する。新しいSTOP・holdは毎回確認し、科学route比較は通常どおり実行する。receiptまたはexport索引が変われば原本を完全に再照合する。未確定所有を解除する仕組みではない。

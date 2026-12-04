@@ -940,6 +940,58 @@ class Worker:
                 prefixes.add(assignment['prefix_key'])
         return sorted(prefixes)
 
+    def _peer_resource_samples(self):
+        """Read sibling worker terminal telemetry, not its queue or ownership."""
+        configured = os.environ.get('RPE_PBS_PEER_RESOURCE_PARTS')
+        host = getattr(self,'_resource_host',None)
+        if not configured or not host:
+            return {}
+        now = time.monotonic()
+        cached = getattr(self,'_peer_resource_cache',None)
+        if cached is not None and 0<=now-cached[0]<10:
+            return cached[1]
+        result = {}
+        try:
+            part=self.work.parent
+            if self.work.name!='worker' or part.parent.name!='parts':
+                return {}
+            peers=json.loads(configured)
+            if not isinstance(peers,list) or not all(type(k) is str and safe_id(k)==k for k in peers):
+                return {}
+            def profile(path):
+                doc=read(path/'ROUND.json')
+                local=doc['executor']['distributed']['local_worker']
+                if not doc.get('hchain') or Path(local['work_dir'])!=path/'worker':
+                    raise ValueError('Peer does not name the fixed independent part')
+                return local
+            current=profile(part)
+            for name in dict.fromkeys(peers):
+                if name==part.name:
+                    continue
+                try:
+                    sibling=part.parent/name
+                    if sibling.resolve()!=sibling:
+                        continue
+                    old=profile(sibling)
+                    path=sibling/'worker/SLOT_STATE.json'
+                    if path.resolve()!=path:
+                        continue
+                    state=read(path)
+                    remote=Resources.slot_resource_host(state)
+                    if (not remote or remote==host
+                            or state.get('task_resource_peak_scope')!='SUCCESSFUL_TERMINAL_ONLY'):
+                        continue
+                    for kind,sample in Resources.peer_resource_samples(old,current,state['task_resource_peaks']).items():
+                        entry=result.setdefault(kind,{})
+                        for key,value in sample.items():
+                            entry[key]=max(entry.get(key,0),value)
+                except (OSError,ValueError,TypeError,KeyError,AttributeError):
+                    continue
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):
+            pass
+        self._peer_resource_cache=(now,result)
+        return result
+
     def _resource_offer(self):
         if (self.profile.get('slot_policy') or {}).get('mode') != 'auto':
             jobs = []
@@ -1034,7 +1086,8 @@ class Worker:
         feedback['mixed_task_class_quotas'] = getattr(self, 'mixed_task_class_quotas', False)
         previous = read(state_path) if state_path.exists() else {}
         resources = self.resource_snapshot() if (self.profile.get('slot_policy') or {}).get('mode') == 'auto' else {}
-        state, report = Resources.decide_slots(self.profile, previous, resources, jobs, feedback)
+        state, report = Resources.decide_slots(self.profile, previous, resources, jobs, feedback,
+            peer_peaks=self._peer_resource_samples())
         if preparation_observations:report['preparation_observations'] = preparation_observations
         report['preparation_class_version'] = 3
         self.slots = report['capacity']

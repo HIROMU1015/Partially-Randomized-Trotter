@@ -2222,3 +2222,32 @@ def test_h4_large_shot_adapter_migrates_settled_round_at_normal_part_start(tmp_p
     assert read(part/'KAPPA_STATE.json')==checkpoint
     assert read(next((part/'technical-stop-history').glob('ROUND.before-transport-*.json')))==before
     assert after['executor']['distributed']['local_worker']['route_profiles'][0]['profile']['adapter_manifest']==O._H4_LARGE_SHOT_MANIFEST
+
+
+def test_independent_common_hchain_start_selects_only_sibling_peer_resources(tmp_path,monkeypatch):
+    from copy import deepcopy
+    from trottertracks import rpe_pbs_offline as O
+    plan=independent_fixture(tmp_path/'run')
+    units=O.pbs_units(plan)
+    assert len(units)>1
+    unit=units[0]
+    fixed=O.restrict_round(plan,O.unit_members(plan,unit))
+    fixed['hchain']={'case_ids':['fixed-case']}
+    plan['round']['hchain']={'case_ids':['fixed-case']}
+    monkeypatch.setattr(O,'restrict_round',lambda *_:deepcopy(fixed))
+    path=tmp_path/'independent-search/parts'/unit['id'];path.mkdir(parents=True)
+    profile=dict(host_id='pbs0',slots=4,dp_workers=2,root='/fixed',slot_policy={},
+                 pbs={'worker_root':str(ROOT),'worker_source':'a'*40})
+    O.select_common_controller(profile)
+    search=object.__new__(O.OfflineSearch)
+    search.plan=plan;search.profile=profile;search.independent=True;search.claim=None;search.slots=4
+    search._entry=lambda:tmp_path/'old/scripts/run_rpe_schedule_search.py'
+    search._recover_fixed_input_failure=lambda *_:None
+    search._controller_command=lambda _:['artificial']
+    search.environment={'RPE_PBS_PEER_RESOURCE_PARTS':'["unrelated"]'}
+    calls=[]
+    search.popen=lambda cmd,**kw:calls.append(kw['env']) or SimpleNamespace()
+    assert search._start_part(path,unit,4)
+    assert json.loads(calls[0]['RPE_PBS_PEER_RESOURCE_PARTS'])==[u['id'] for u in units[1:]]
+    assert calls[0]['RPE_PBS_INDEPENDENT_PREPARATION']=='1'
+    assert 'RPE_PBS_PEER_RESOURCE_PARTS' not in read(path/'ROUND.json')['executor']['distributed']['local_worker']

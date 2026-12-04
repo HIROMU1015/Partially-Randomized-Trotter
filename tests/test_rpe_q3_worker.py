@@ -1673,3 +1673,30 @@ def test_independent_mailbox_move_keeps_owner_index_but_discards_foreign_aggrega
             dict(job,measurement_host='node-b'),None,None)
         assert second._terminal_class_resources['fixture']['peak_rss_bytes']==10**8
     finally:second.close()
+
+
+def test_independent_peer_resource_reader_is_same_run_terminal_and_read_only(tmp_path, monkeypatch):
+    own=tmp_path/'independent-search/parts/own'; peer=own.parent/'peer'
+    kind='preparation:compile:HCHAIN_SCOPED:fixed:1:::HCHAIN_PRICE_LOAD_V1:shape:False:9:10:2:9'
+    profile=dict(interpreter='/fixed/python',preparation_profiles=[dict(stage='compile',
+        provider='HCHAIN_SCOPED',source_commit='fixed',profile=dict(task_cpu_count=1))])
+    for part in (own,peer):
+        (part/'worker').mkdir(parents=True)
+        W.atomic(part/'ROUND.json',dict(hchain={'fixed':True},executor={'distributed':{'local_worker':
+            dict(profile,work_dir=str(part/'worker'))}}))
+    path=peer/'worker/SLOT_STATE.json'
+    state=dict(resource_host='node-b',task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',
+               task_resource_peaks={kind:dict(peak_rss_bytes=100,dp_workers=1,observed_cpu_cores=.5)})
+    W.atomic(path,state)
+    worker=W.Worker.__new__(W.Worker);worker.work=own/'worker';worker._resource_host='node-a'
+    monkeypatch.setenv('RPE_PBS_PEER_RESOURCE_PARTS',json.dumps(['peer','own']))
+    original=path.read_bytes()
+    assert worker._peer_resource_samples()=={kind:dict(peak_rss_bytes=100,dp_workers=1)}
+    assert path.read_bytes()==original
+    for bad in (dict(state,resource_host='node-a'),dict(state,task_resource_peak_scope='RUNNING_OR_UNKNOWN'),
+                dict(state,resource_host=None)):
+        W.atomic(path,bad);worker._peer_resource_cache=None
+        assert worker._peer_resource_samples()=={}
+    W.atomic(path,state);worker._peer_resource_cache=None
+    monkeypatch.setenv('RPE_PBS_PEER_RESOURCE_PARTS',json.dumps(['../peer']))
+    assert worker._peer_resource_samples()=={}

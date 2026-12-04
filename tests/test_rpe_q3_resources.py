@@ -1333,3 +1333,65 @@ def test_physical_node_move_does_not_reuse_foreign_measured_slot_state(monkeypat
     state,offer=R.decide_slots(p,prior,limits,[],feedback)
     assert state['resource_host']=='old-node' and not state['task_resource_peaks']
     assert offer['slots']==1
+
+
+def test_peer_terminal_samples_admit_provisional_local_work_while_long_first_compile_runs():
+    # Mirrors the two H8 allocations, without any numerical work.
+    prefix='preparation:compile:HCHAIN_SCOPED:fixed:1:::HCHAIN_PRICE_LOAD_V1:'
+    cold=prefix+'shape-a:False:9:10:2:9'
+    exact=prefix+'shape-b:False:10:11:2:10'
+    q3='q3:count_dp:FULL_PF:fixed::7:26:5'
+    peer_q3='q3:count_dp:FULL_PF:fixed::7:26:7'
+    gib=1024**3
+    peers={exact:dict(peak_rss_bytes=7*gib,dp_workers=1),
+           peer_q3:dict(peak_rss_bytes=7*gib,dp_workers=8)}
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,
+              mixed_cold_preparation_trials=True,mixed_hchain_compile_shape_trials=True,max_slots=96)
+    f=feedback(0,1,ready_task_class_order=[q3]*3+[exact]*17+[cold]*43,
+               ready_task_classes=[cold,exact,q3],mixed_task_class_quotas=True,q3_headroom_class=q3)
+    job=dict(resource_class=cold,state='RUNNING',attempt_id='cold-attempt',dp_workers=1,
+             peak_rss_bytes=11*gib,current_rss_bytes=10*gib,observed_cpu_cores=1)
+    r=resources(96,350*gib,340*gib)
+    previous=dict(isolated_resource_class=cold,target_slots=1,cold_class_wait={'kind':q3,'since':0})
+    state,offer=R.decide_slots(p,previous,r,[job],f,now=1)
+    assert offer['slots']==0 and offer['stage']=='ISOLATED_RESOURCE_CLASS_TRIAL'
+    state,offer=R.decide_slots(p,state,r,[job],f,now=2,peer_peaks=peers)
+    assert offer['admitted_task_class_slots']=={q3:1,exact:1}
+    assert not state['task_resource_peaks']
+    assert state['peer_resource_trials'][cold]['active'] is True
+    assert state['peer_resource_trials'][cold]['peak_rss_bytes']==28*gib
+    assert state['peer_resource_trials'][exact]['peak_rss_bytes']==14*gib
+    # A peer receipt disappears after claim: preserve charged reservations
+    # for both local owners, do not offer another borrowed class.
+    claimed=dict(state='RUNNING',resource_class=exact,attempt_id='claimed',dp_workers=1,
+                 peak_rss_bytes=15*gib,current_rss_bytes=15*gib)
+    state,offer=R.decide_slots(p,state,r,[job,claimed],f,now=3,peer_peaks={})
+    assert offer['slots']==0
+    assert state['peer_resource_trials'][exact]['peak_rss_bytes']==15*gib
+    assert not state['task_resource_peaks']
+    # A successful local receipt becomes measured; the failed peer trial
+    # falls back to local isolation, rather than silently retrialing.
+    completed=dict(job,state='TRANSFERRED',terminal_success=True)
+    state,offer=R.decide_slots(p,state,r,[completed],f,now=4,peer_peaks=peers)
+    assert state['task_resource_peaks'][cold]['peak_rss_bytes']==11*gib
+    assert exact in state['peer_resource_fallback']
+    assert exact not in state['peer_resource_trials']
+    assert q3 not in state['task_resource_peaks']
+
+
+def test_peer_resource_samples_require_compatible_runtime_and_keep_only_memory_and_cpu_width():
+    prefix='preparation:compile:HCHAIN_SCOPED:fixed:1:::HCHAIN_PRICE_LOAD_V1:'
+    kind=prefix+'shape:False:9:10:2:9'
+    q3='q3:count_dp:FULL_PF:fixed::7:26:7'
+    runtime=dict(interpreter='/fixed/python',task_cpu_count=1)
+    base=dict(interpreter='/fixed/python',dp_workers=7,
+              preparation_profiles=[dict(stage='compile',provider='HCHAIN_SCOPED',
+                  source_commit='fixed',profile=runtime)])
+    peaks={kind:dict(peak_rss_bytes=100,dp_workers=1,observed_cpu_cores=.1),
+           q3:dict(peak_rss_bytes=200,dp_workers=8,average_cpu_cores=.5)}
+    assert R.peer_resource_samples(base,base,peaks)=={
+        kind:dict(peak_rss_bytes=100,dp_workers=1),q3:dict(peak_rss_bytes=200,dp_workers=8)}
+    import copy
+    changed=copy.deepcopy(base);changed['interpreter']='/different/python'
+    changed['preparation_profiles'][0]['profile']['task_cpu_count']=2
+    assert R.peer_resource_samples(base,changed,peaks)=={}
