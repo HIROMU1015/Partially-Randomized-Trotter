@@ -781,30 +781,30 @@ class HistoryCache:
                     break
                 if held and resolved_job(job) in held:
                     continue
-                # The lookahead only needs to identify large cold outcomes.
-                # The canonical reader below always checks every marker.
-                outcomes = {}
-                for name in ('OUTCOME.json', 'COLLECTED_OUTCOME.json'):
-                    try:
-                        info = (job / name).stat()
-                        outcomes[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
-                    except FileNotFoundError:
-                        outcomes[name] = None
-                if not any(value and value[2] >= 100_000 for value in outcomes.values()):
-                    continue
+                # The lookahead is speculative. A matching cached context
+                # needs neither an OUTCOME nor a COLLECTED_OUTCOME stat here:
+                # the canonical loop below still observes every marker twice
+                # and will fully validate any changed record.
                 header = headers.get(str(resolved_job(job)))
                 if header and header[1]:
                     try:
-                        saved_markers = dict(json.loads(header[0]))
                         old = json.loads(header[1])
                         cid = old['context']['expected']['configuration_id']
                         if cid in ready and cid not in contexts:
                             contexts[cid] = _json(dict(schema=SCHEMA, validator=validator, context=_context(executor, cid)))
-                        if (header[1] == contexts.get(cid) and
-                                all(saved_markers.get(k) == v for k,v in outcomes.items())):
+                        if header[1] == contexts.get(cid):
                             continue
                     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError):
                         pass  # A speculative miss still goes through full validation.
+                # Only large cold outcomes benefit from a separate decode.
+                large = False
+                for name in ('OUTCOME.json', 'COLLECTED_OUTCOME.json'):
+                    try:
+                        large |= (job/name).stat().st_size >= 100_000
+                    except FileNotFoundError:
+                        pass
+                if not large:
+                    continue
                 signature = current_signature(job)
                 try:
                     pending[job] = (signature, inventory.decode_async(job, signature))

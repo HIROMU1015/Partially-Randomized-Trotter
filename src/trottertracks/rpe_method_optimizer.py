@@ -1390,6 +1390,46 @@ def run_generator(root, g, items):
         return json.loads(out.read_text())
 
 
+def _read_price_registry_batch(reader, locators):
+    """Read small immutable metadata documents with one Git pack lookup.
+
+    This is a routing/metadata optimization; non-blob responses or an
+    unavailable object go through the existing canonical Reader.read.
+    """
+    locators = list(locators)
+    if not locators:
+        return []
+    try:
+        keys = [(reader.commit(loc['commit']), loc['path']) for loc in locators]
+        unique = list(dict.fromkeys(keys))
+        expressions = [commit + ':' + path for commit,path in unique]
+        if any('\n' in value or '\r' in value for value in expressions):
+            raise ValueError('Non-line Git blob locator')
+        raw = subprocess.check_output(['git','cat-file','--batch'], cwd=reader.root,
+            input=('\n'.join(expressions)+'\n').encode())
+        documents, offset = {}, 0
+        for key in unique:
+            end = raw.index(b'\n', offset)
+            header = raw[offset:end].split()
+            if len(header) != 3 or header[1] != b'blob':
+                raise ValueError('Git batch did not return a blob')
+            size = int(header[2]); start = end+1; offset = start+size+1
+            if size < 0 or raw[offset-1:offset] != b'\n':
+                raise ValueError('Git batch framing differs')
+            documents[key] = json.loads(raw[start:offset-1])
+        if offset != len(raw):
+            raise ValueError('Trailing Git batch data')
+        values = []
+        for key, locator in zip(keys, locators, strict=True):
+            value = documents[key]
+            for selector in locator.get('selector', []):
+                value = value[int(selector)] if isinstance(value, list) else value[selector]
+            values.append(value)
+        return values
+    except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.CalledProcessError):
+        return [reader.read(loc) for loc in locators]
+
+
 def _price_registry_names(root, pr):
     """Cheap routing hint only; the pinned quote process still validates all rules.
 
@@ -1407,7 +1447,8 @@ def _price_registry_names(root, pr):
             registry = Path(root)/registry
         reader = Reader(view)
         entries = json.loads(registry.read_text())['entries']
-        return {e['name']: dict(configuration_id=reader.read(e['configuration_source'])['id']) for e in entries}
+        documents = _read_price_registry_batch(reader, (e['configuration_source'] for e in entries))
+        return {e['name']: dict(configuration_id=c['id']) for e,c in zip(entries, documents, strict=True)}
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
         return None
 

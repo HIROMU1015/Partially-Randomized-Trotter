@@ -1632,6 +1632,9 @@ H-chainの適応価格処理では、現在の非除外かつ未準備の候補�
 
 - 先行H-chainの確定済みQ3 receiptは、従来の転送・原本・終了判定を一件ずつすべて実施しつつ、少数の読取りを並行させて共有FSの応答待ちを重ねる。結果は元の台帳順に受け取り、入力CAS、route、charge、HOLD、原試行の照合は元の逐次経路のまま。既存転送検証cacheの形式とvalidatorを変更しない。各読取りのcache更新を独立に保持し、結果確認後だけまとめる。原本変更や検証失敗では従来の保留・停止を維持し、先行RUNのcacheや結果を書き換えない。
 - H4の保存価格照会では、固定価格registryのconfiguration IDとentry名のみ先に取得できる場合、空の価格規則probeを省略し、そのまま固定版PriceRulesへの通常quoteを行う。固定quoteが返すregistryと順序・IDが完全一致した場合だけ採用する。取得失敗・不一致では従来のprobeとquoteへ戻す。固定価格規則、科学SOURCE、価格・候補の採否条件は変更しない。
+- H-chainの同一RUN再起動に限り、先行Q3の原本と台帳ADOPTのexact boundが一致して検証済みの場合は、既存転送署名cacheが現在の全identityと一致する範囲で、元台帳のADOPT値を再利用する。小さな補助indexには検証関係のhashだけを記録し、MSE値・原本は複製しない（最大32 MiB/package）。原本・要求・ADOPT・validatorの変更、範囲・route・identity不一致、旧台帳にADOPT値がない場合は通常の原本照合に戻る。入力CAS、予算、HOLD、試行所有は毎回確認し、差分cacheは最初の完全検証の代わりにしない。起動ログの採用済みreceipt hit数で効果を測定する。
+- H4では既存のhistory cacheがある候補で、先読み専用の重複statを省く。最終の二重marker照合と変更時の完全検証は維持する。固定価格registryの小さなconfiguration blobはGitのbatch読取でまとめ、元のlocator/selectorと固定quoteの最終照合を維持する。
+- 新keeperによる同一予約のrelease切替では、固定runtimeのimport確認と従来の終了・所有照合を並行実行し、両方の成功後だけ通常の登録を行う。既存稼働keeperを上書き・強制再起動せず、既に固定されたkeeperの動作は変更しない。
 - 実機での停止から実タスク開始までの短縮幅は、次回の許可された版切替で確認する。上記は保守の読取り最適化であり、科学計算の同時数や予算を変更しない。
 
 ### 最安コスト更新の波及効果を用いるQ3優先順位（任意設定）

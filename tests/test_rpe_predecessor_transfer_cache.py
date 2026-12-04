@@ -336,3 +336,45 @@ def test_parallel_receipts_borrow_cache_once_and_keep_ancestor_readonly(tmp_path
     b.save()
     assert len(H.TransferValidationCache(b.primary.path).entries)==len(rows)
     assert a.path.read_bytes()==saved
+
+
+def test_adopted_receipt_memo_does_not_replace_changed_source(tmp_path):
+    import json
+    import pytest
+    part=tmp_path/'part';jid='job';folder=part/'jobs/PR_DF'/jid
+    stage=part/'distributed/transfers'/jid/'attempt'
+    folder.mkdir(parents=True);stage.mkdir(parents=True)
+    request={'request_id':jid};sha=H.digest(request)
+    (folder/'REQUEST.json').write_text(json.dumps(request))
+    (stage/'PROCESS_RETURN.json').write_text('{"returncode":0}')
+    (stage/'OUTCOME.json').write_text(json.dumps(dict(request_id=jid,status=H.optimizer.PASS,
+        route='fixture',identity={'case':'fixed'},MSE_lower={'numerator':1,'denominator':7},
+        MSE_upper={'numerator':2,'denominator':7})))
+    for name in ('PROCESS_RETURN.json','OUTCOME.json'):
+        (folder/name).hardlink_to(stage/name)
+    completion=staged_result_digest({p.name:p for p in stage.iterdir()})
+    adoption=json.dumps({'accepted_summary':{'status':H.optimizer.PASS,
+        'MSE_lower':{'numerator':'1','denominator':'7'},'MSE_upper':{'numerator':'2','denominator':'7'}}})
+    rows=[('seed',request,folder,'ACCEPTED','attempt',completion,0,jid,adoption,sha)]
+    time.sleep(1.05)
+    (part/'ROUND.json').write_text('{}')
+    cache=H.predecessor_transfer_cache(part,[])
+    result=list(H._ordered_receipts(rows,part,{},cache))[0][1];cache.save()
+    proof=H.read(cache.adopted.path)
+    assert len(proof['entries'])==1 and 'MSE_lower' not in str(proof)
+    cached=H.predecessor_transfer_cache(part,[])
+    actual_read=H.read
+    def no_duplicate_original(path):
+        assert path not in (folder/'REQUEST.json', folder/'PROCESS_RETURN.json')
+        return actual_read(path)
+    with patch.object(H.optimizer,'job_outcome',side_effect=AssertionError('raw unchanged outcome reread')), \
+         patch.object(H,'read',side_effect=no_duplicate_original):
+        warm=list(H._ordered_receipts(rows,part,{},cached))[0][1]
+    assert warm['_identity_sha']==H.digest(result['identity'])
+    assert warm['MSE_lower']==result['MSE_lower'] and cached.adopted.hits==1
+    # Same bytes size, changed original published request: current signature
+    # invalidates the warm proof and the old exact request check still fails.
+    (folder/'REQUEST.json').write_text('{"request_id":"bad"}')
+    fresh=H.predecessor_transfer_cache(part,[])
+    with pytest.raises(ValueError,match='published request differs'):
+        list(H._ordered_receipts(rows,part,{},fresh))

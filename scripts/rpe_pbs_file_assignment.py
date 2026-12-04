@@ -227,6 +227,15 @@ def verify_assignment_runtime(spec, plan, launcher=None):
                            stdout=subprocess.DEVNULL)
 
 
+def verify_release_attachment(root, spec, plan, resume, launcher):
+    """Overlap independent import checks and the ordinary ownership fence."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='pbs-release-imports') as pool:
+        runtime = pool.submit(verify_assignment_runtime, spec, plan, launcher)
+        verify_interrupted_attachment(root, spec, plan, resume)
+        runtime.result()
+
+
 class StoppedResumeCancelled(ValueError):
     """A later user STOP fenced this selected resume before registration."""
 
@@ -301,9 +310,15 @@ def apply(directory, *, generation=None):
         # The ordinary attach/claim path owns the terminal receipt.
         control = root/'allocations'/spec['token']/'CONTROL.json'
         pilot.atomic(control, dict(pilot.read(control, {}), stop=True, release_when_idle=True))
-    if resume is not None and stopped_resume is None:
-        verify_interrupted_attachment(root, spec, plan, resume)
-    if stopped_resume is None:
+    if resume is not None and stopped_resume is None and update is not None:
+        # Runtime imports and ended-ownership validation are independent,
+        # read-only with respect to scientific execution. Overlap their
+        # latency, but register/launch nothing until BOTH checks succeed.
+        # The ownership check still owns the original recovery lock/fence.
+        verify_release_attachment(root, spec, plan, resume, launcher)
+    elif stopped_resume is None:
+        if resume is not None:
+            verify_interrupted_attachment(root, spec, plan, resume)
         verify_assignment_runtime(spec, plan, launcher)
     settings = plan['settings']
     code = Path(settings['code_root'])

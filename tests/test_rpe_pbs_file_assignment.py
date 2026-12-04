@@ -2291,3 +2291,24 @@ def test_stopped_resume_crash_then_new_local_stop_is_not_retired(tmp_path,monkey
     with pytest.raises(ValueError,match='new RUN STOP'):
         assignment.prepare_stopped_resume(*args,release_update=update)
     assert assignment.read(run/'invocations'/original['invocation_id']/'STOP_REQUESTED.json')==stop
+
+
+def test_release_runtime_probe_overlaps_inventory_and_both_must_pass(monkeypatch):
+    import threading
+    entered=threading.Event()
+    checked=threading.Event()
+    def runtime(*args):
+        entered.set()
+        assert checked.wait(2)
+    def inventory(*args):
+        assert entered.wait(2)
+        checked.set()
+    monkeypatch.setattr(assignment,'verify_assignment_runtime',runtime)
+    monkeypatch.setattr(assignment,'verify_interrupted_attachment',inventory)
+    assignment.verify_release_attachment(None,None,None,None,None)
+    def bad_runtime(*args):
+        raise ValueError('runtime refused')
+    monkeypatch.setattr(assignment,'verify_assignment_runtime',bad_runtime)
+    monkeypatch.setattr(assignment,'verify_interrupted_attachment',lambda *a:None)
+    with pytest.raises(ValueError,match='runtime refused'):
+        assignment.verify_release_attachment(None,None,None,None,None)

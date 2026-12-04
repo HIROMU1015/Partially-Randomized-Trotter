@@ -1110,6 +1110,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='q3', predecessors=len(pbs_history),
                               recovered=len(recovered), transfer_cache_hits=transfer_cache.hits,
                               transfer_cache_misses=transfer_cache.misses,
+                              adopted_receipt_hits=getattr(getattr(transfer_cache,'adopted',None),'hits',0),
                               seconds=round(time.monotonic()-recovery_started, 3))), flush=True)
     del history_inputs
     distributed = spec["executor"]["distributed"]
