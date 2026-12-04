@@ -99,12 +99,40 @@ def test_read_the_accepted_signal_failure_without_reopening_the_attempt(tmp_path
     assert bridge.df_closure_screening(directory, job_id, settings) == []
 
 
+@pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
+def test_raw_only_pr_df_keeps_plausible_allocations_for_separate_confirmation(system):
+    tau = Fraction(scaled.EPSILON)**2
+    policy = dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=4), compare_paper=False)
+    strict = dict(configuration_id='strict', name='strict', method='PR_DF', M=0,
+                  key=dict(system=system), ready=True, needs=[], prices=[20, 20],
+                  signal_closure={'0': closure.closure_observation(1e-9)})
+    cases = [strict, dict(strict, configuration_id='raw-only', prices=[2, 2], signal_closure={}),
+             dict(strict, configuration_id='boundary', prices=None, signal_closure={}),
+             dict(strict, configuration_id='failed', prices=[1, 1], signal_closure={})]
+    bounds = {'strict': (tau/4, tau/2), 'raw-only': (tau/4, tau/2),
+              'boundary': (tau/2, 2*tau), 'failed': (2*tau, 3*tau)}
+    knowledge = {}
+    backend = optimizer.FixtureBackend(lambda cid, _: bounds[cid], tau)
+    search = dict(scaled_shots=policy, exploratory_cost=True)
+    result = scaled.run('PR_DF', cases, knowledge, backend, search, tau, 4)
+    summary = result['scaled_shots']
+    assert summary['all_M_best']['configuration_id'] == 'raw-only'
+    confirmations = summary['closure_validation_candidates']
+    assert [row['configuration_id'] for row in confirmations] == ['raw-only', 'boundary']
+    assert all(row['rounds'] == {'0': closure.closure_observation()} for row in confirmations)
+    assert [row['allocation']['status'] for row in confirmations] == [optimizer.PASS, 'INCONCLUSIVE']
+    restored = scaled.run('PR_DF', cases, knowledge, None, search, tau, 0)
+    assert restored['scaled_shots']['closure_validation_candidates'] == confirmations
+    assert restored['new_calls'] == 0
+
+
 def test_provisional_q3_is_shortlisted_without_becoming_the_best(tmp_path):
     tau = Fraction(scaled.EPSILON)**2
     policy = dict(M=[12], grid=dict(min_k=0, max_k=0, divisor=4), compare_paper=False)
     search = dict(scaled_shots=policy, exploratory_cost=True)
     strict = dict(configuration_id='strict', name='strict', method='PR_DF', M=12,
-                  key={}, ready=True, needs=[], prices=[100]*26)
+                  key={}, ready=True, needs=[], prices=[100]*26,
+                  signal_closure={str(m): closure.closure_observation(0) for m in range(13)})
     signal = dict(commit='a'*40, path='candidate/DF_SCREENING_BUNDLE.json')
     provisional = dict(strict, configuration_id='provisional', name='provisional', prices=[1]*26,
                        signal_source=signal, closure_screening_rounds={'12': {'closure': 1e-8}})
@@ -115,7 +143,9 @@ def test_provisional_q3_is_shortlisted_without_becoming_the_best(tmp_path):
     assert summary['all_M_best']['configuration_id'] == 'strict'
     assert result['stop_reason'] == 'UNRESOLVED_SCALED_SCOPE'
     assert summary['all_M_minimum_status'] == 'PROVISIONAL_EVALUATED_MINIMUM'
-    assert [c['configuration_id'] for c in summary['closure_validation_candidates']] == ['provisional']
+    [confirmation] = summary['closure_validation_candidates']
+    assert confirmation['configuration_id'] == 'provisional'
+    assert confirmation['rounds']['12'] == provisional['closure_screening_rounds']['12']
     selection = dict(provisional)
     selection.pop('closure_screening_rounds')
     next_result = scaled.run('PR_DF', [selection], knowledge, None, search, tau, 0)

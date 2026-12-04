@@ -106,7 +106,8 @@ def declared_provider_contract(binding, contract):
     if contract is None:return None
     required={'system','rank','packages'}
     optional={'openblas_coretype','provider_directory','entry_module','worker_module','priority_function',
-              'startup_source_files','startup_asset_files','signal_phase_cache_policy','saved_preparation_export','startup_prefixes'}
+              'startup_source_files','startup_asset_files','signal_phase_cache_policy','saved_preparation_export','startup_prefixes',
+              'pr_df_signal_recipe'}
     if not isinstance(contract,dict) or not required<=contract.keys() or set(contract)-required-optional:
         raise ValueError('H-chain provider contract must declare system, rank and runtime packages')
     if (not isinstance(contract['system'],str) or not contract['system']
@@ -132,6 +133,9 @@ def declared_provider_contract(binding, contract):
                   or '..' in PurePosixPath(path).parts for path in paths):
                 raise ValueError('Invalid provider startup path')
         if key=='startup_prefixes' and type(value) is not bool:raise ValueError('Invalid prefix-scoped startup declaration')
+        if key == 'pr_df_signal_recipe':
+            if binding['system'] != 'H4' or value != EVALUATION.EXPLORATORY_RAW_RECIPE:
+                raise ValueError('Unsupported scoped PR-DF signal recipe')
         if key=='saved_preparation_export':
             if (not isinstance(value,dict) or set(value)!={'path','key_prefix','hash_field'}
                     or any(not isinstance(v,str) or not v for v in value.values())
@@ -185,11 +189,13 @@ def prepared_case(provider, directory, plan, case, models, *, interpreter, view=
 
 def prepared_signals(provider, run, plan, case, *, interpreter):
     """Publish the fixed signal receipt independently of price preparation."""
-    from trottertracks.rpe_df_closure_screening import recorded_closure
+    from trottertracks.rpe_df_closure_screening import closure_observation, recorded_closure
     from trottertracks.rpe_method_optimizer import enc
 
     cid, method = case['id'], case['method']
     horizon = case.get('M', plan['scope']['M'])
+    provider_contract = declared_provider_contract(plan['binding'], plan.get('provider_contract'))
+    recipe = (provider_contract or {}).get('pr_df_signal_recipe') if method == 'PR_DF' else None
     h = float(exact_price(plan['scope']['h']))
     signals, rounds, closure = [], [], {}
     for cell in case['rounds']:
@@ -197,6 +203,13 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
         if raw['owner'] != plan['owner'] or raw['candidate'] != cell:
             raise ValueError('Scoped signal belongs to a different physical schedule')
         validate_raw_mean(raw['signal']['raw'])
+        if EVALUATION.EXPLORATORY_RAW_RECIPE in (recipe, raw.get('recipe')):
+            if (recipe != raw.get('recipe') or raw.get('status') != 'EXPLORATORY_RAW_MEAN'
+                    or raw.get('m') != cell['m']
+                    or raw.get('raw_corrected_independent_propagation') is not False
+                    or raw.get('signal_closure') != closure_observation()
+                    or set(raw['signal']) != {'raw'}):
+                raise ValueError('Invalid H4 exploratory raw signal receipt')
         if method == 'PR_DF':
             closure[str(cell['m'])] = recorded_closure(raw)
             if closure[str(cell['m'])]['status'] not in ('UNMEASURED', 'WITHIN_STRICT_TOLERANCE'):
@@ -225,6 +238,9 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
 
 
 def same_prepared_inputs(cid, left, right):
+    if ((left.get('provider_contract') or {}).get('pr_df_signal_recipe')
+            != (right.get('provider_contract') or {}).get('pr_df_signal_recipe')):
+        return False
     current, previous = (route['configurations'][cid] for route in (left, right))
     # A validated price registry does not alter the scientific inputs.
     names = ('configuration', 'signal_packet') if any(
@@ -240,6 +256,9 @@ def install_history_route(cid, method, route, locator, row, routes, expected):
     selected = dict(route, interpreter=sys.executable, configuration_ids=[cid], configurations={cid: bundle})
     selected.pop('view', None)
     row.update(ready=True, needs=[], signal_source=locator)
+    if method == 'PR_DF' and (route.get('provider_contract') or {}).get('pr_df_signal_recipe') == EVALUATION.EXPLORATORY_RAW_RECIPE:
+        from trottertracks.rpe_df_closure_screening import closure_observation
+        row['signal_closure'] = {str(m): closure_observation() for m in range(row['M']+1)}
     if route.get('price_independent') is True:
         row.update(prices=None, price_status='WAITING_FOR_SCOPED_EXPLORATORY_PRICE')
     else:
@@ -359,6 +378,9 @@ def request_inputs(request, *, expected_compiler=None, read_inline_input=None):
             or request["expected"].get("M", M) != M or request.get("origin", {}).get("M", M) != M):
         raise ValueError("Scoped Q3 inputs disagree on the candidate, binding or evaluation horizon")
     method_rows = signals["methods"][name]
+    if (name == 'PR-DF' and (route.get('provider_contract') or {}).get('pr_df_signal_recipe')
+            == EVALUATION.EXPLORATORY_RAW_RECIPE and any(set(row['signal']) != {'raw'} for row in method_rows)):
+        raise ValueError('H4 exploratory Q3 packet must contain raw-only means')
     if [row["m"] for row in method_rows] != list(range(M + 1)):
         raise ValueError("Scoped Q3 requires all requested rounds")
     for config_round, row in zip(config["rounds"], method_rows, strict=True):
@@ -463,7 +485,7 @@ def compute(job):
     frontier = 8192
     options = dict(estimator=R.T.ESTIMATOR, probability_rule=D.EXACT_AFFINE,
         phase_radii=[1.] * len(shots), maximum_round_outcomes=max(cells),
-        maximum_verification_pairs=sum(a * b for a, b in zip(cells, cells[1:])),
+        maximum_verification_pairs=max(1, sum(a * b for a, b in zip(cells, cells[1:]))),
         model_loss_contract=dict(adopted=True, source=source, scope="H6_FIXED_ALLOCATION_DIAGNOSTIC"),
         total_state_refinement=dict(source=source, maximum_frontier_states=frontier,
                                     maximum_transition_pairs=cells[0] + frontier * sum(cells[1:])),

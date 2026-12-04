@@ -2,6 +2,7 @@
 
 ADAPTIVE = 'ADAPTIVE_COUNT_SUPPORT_V1'
 BOUNDED = 'ADAPTIVE_BOUNDED_COUNT_SUPPORT_V2'
+EXPLORATORY_RAW_RECIPE = 'H4_PR_DF_EXPLORATORY_RAW_V1'
 # Use the existing finite-support cell budget and adopted count evaluator's
 # pair budgets as switching points, not as scientific shot limits.
 ROUND_WORK = 16384

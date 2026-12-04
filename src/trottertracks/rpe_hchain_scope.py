@@ -79,6 +79,11 @@ def pbs_profiles(distributed, node_count):
 def verify_startup_contract(settings,plan,distributed):
     """Static declaration/placement check; no provider startup or leaf execution."""
     declaration=plan.get('provider_contract') or {}
+    if 'pr_df_signal_recipe' in declaration:
+        from .rpe_q3_evaluation import EXPLORATORY_RAW_RECIPE
+        if (declaration['pr_df_signal_recipe'] != EXPLORATORY_RAW_RECIPE or plan['binding'].get('system') != 'H4'
+                or settings.get('exploratory_cost') is not True or plan['scope']['M'] > 12):
+            raise ValueError('H4 raw PR-DF requires a scoped exploratory run with M at most 12')
     core=declaration.get('openblas_coretype',settings.get('openblas_coretype'))
     if plan['scope'].get('system')=='H8' and plan.get('verified_saved_preparations') and core is None:
         raise ValueError('Fixed H8 startup requires a declared OpenBLAS core')

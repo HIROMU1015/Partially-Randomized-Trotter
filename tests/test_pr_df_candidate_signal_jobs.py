@@ -1,4 +1,5 @@
 """Fake DF numerical provider only; checks real fork orchestration and resume."""
+import ast
 from contextlib import redirect_stdout
 import importlib.util
 import io
@@ -8,7 +9,7 @@ import os
 from pathlib import Path
 import tempfile
 import sys
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -186,6 +187,114 @@ class FiniteNormalizerTests(unittest.TestCase):
             with self.subTest(value=value, tau=tau):
                 with self.assertRaises(provider.NumericalFailure):
                     provider._normalizer_log(value, tau, 2)
+
+
+class ExploratoryRawSignalTests(unittest.TestCase):
+    @staticmethod
+    def artificial_context():
+        import numpy as np
+        from trottertracks import pr_rpe_signal_provider as provider
+
+        rng = np.random.default_rng(544)
+        matrices = []
+        for _ in range(3):
+            matrix = rng.random((7, 7)) + 1j * rng.random((7, 7))
+            matrices.append((matrix + matrix.conj().T) / 40)
+        state = rng.random(7) + 1j * rng.random(7)
+        state /= np.linalg.norm(state)
+        return provider.make_context(matrices, state, .37,
+            {1: dict(scalar=-.11, lambda_R=.9, source={'fixture': 'tail'})},
+            binding=dict(system='H4', rank=2), source={'fixture': 'input'})
+
+    @staticmethod
+    def artificial_job(ctx, q, formula):
+        from trottertracks import pr_rpe_signal_provider as provider
+
+        candidate = dict(system='H4', method='PR', formula=formula, prefix=1,
+                         T=.11*q, q=q, R_outer=19, K=2, delta=.11)
+        candidate['id'] = provider.common.candidate_id(candidate)
+        structure = provider.common.structure(candidate)
+        split = dict(L_D=1, randomized_scope='TAIL_AFTER_PREFIX', deterministic_scope='PREFIX',
+                     lambda_R=ctx.tails[1]['lambda_R'], lambda_source=ctx.tails[1]['source'])
+        law = dict(model='ideal_finite_RTE_law')
+        profile = {'fixture': 'profile'}
+        context = dict(physical_candidate=candidate, binding=ctx.binding, structure=structure,
+                       split=split, law=law, profile=profile,
+                       numerical_recipe=provider.numerical_recipe(E.IMPLEMENTATION))
+        identity = dict(candidate=candidate, binding=ctx.binding, structure=structure,
+                        profile=profile, m=0, q_PF=q, q_RPE=1,
+                        configuration=dict(configuration_id='fixture', spec=dict(split=split, law=law)))
+        return dict(m=0, q_RPE=1, B_configuration_id='fixture', B_candidate_id=candidate['id'],
+                    B_identity=identity, B_law_binding=law, physical_context=context)
+
+    @staticmethod
+    def fixed_evaluators(provider):
+        namespace = dict(vars(provider))
+        revisions = [(E.PROVIDER_COMMIT, {'_macros', 'evaluate'}),
+                     (E.NORMALIZER_REVISION, {'_macros', '_normalizer_log'})]
+        for revision, names in revisions:
+            tree = ast.parse(E.read_git(revision, E.PROVIDER_PATH))
+            functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+            assert {node.name for node in functions} == names
+            namespace = dict(namespace)
+            exec(compile(ast.Module(body=functions, type_ignores=[]), revision, 'exec'), namespace)
+            yield FunctionType(namespace['evaluate'].__code__, namespace)
+
+    def test_prototype_matches_both_fixed_revisions_without_other_propagations(self):
+        import numpy as np
+        from trottertracks import pr_rpe_signal_provider as provider
+
+        fixed = list(self.fixed_evaluators(provider))
+        for formula in ('2nd', '4th(m5_best)'):
+            for q in (1, 2, 17, 274):
+                with self.subTest(formula=formula, q=q):
+                    context = self.artificial_context()
+                    job = self.artificial_job(context, q, formula)
+                    mean = dict(real=.5, imag=.0)
+                    reference = dict(source={'fixture': 'reference'}, binding=context.binding, T=.11*q,
+                                     evidence=dict(reference=mean, independent_reference=mean, signal_difference=0.))
+                    with patch.object(np.linalg, 'matrix_power', wraps=np.linalg.matrix_power) as powers:
+                        raw = provider.evaluate_exploratory_raw(context, job)
+                    self.assertEqual(powers.call_count, len(job['physical_context']['structure']['allocation']) + 1)
+                    self.assertEqual(context.exact_tails, {})
+                    self.assertEqual(raw['signal_closure'], dict(status='UNMEASURED', residual=None))
+                    self.assertFalse(raw['raw_corrected_independent_propagation'])
+                    self.assertNotIn('allowance', raw)
+                    self.assertFalse(E.valid_record(raw, job))
+                    for full_evaluate in (*fixed, provider.evaluate):
+                        strict = full_evaluate(self.artificial_context(), job, reference, root=ROOT)
+                        self.assertEqual(strict['status'], E.LOCAL)
+                        self.assertEqual(raw['signal']['raw'], strict['signal']['raw'])
+
+    def test_raw_cache_checks_piece_times_and_preserves_fixed_input_checks(self):
+        from trottertracks import pr_rpe_signal_provider as provider
+
+        ctx = self.artificial_context()
+        first = self.artificial_job(ctx, 1, '4th(m5_best)')
+        second = self.artificial_job(ctx, 17, '4th(m5_best)')
+        left, right = (job['physical_context']['physical_candidate'] for job in (first, second))
+        self.assertEqual(left['T']/left['q'], right['T']/right['q'])
+        weights = first['physical_context']['structure']['signed_weights']
+        self.assertNotEqual([left['T']*w/left['q'] for w in weights],
+                            [right['T']*w/right['q'] for w in weights])
+        self.assertFalse(provider.evaluate_exploratory_raw(ctx, first)['macro_cache_hit'])
+        raw = provider.evaluate_exploratory_raw(ctx, second)
+        fresh = provider.evaluate_exploratory_raw(self.artificial_context(), second)
+        self.assertEqual(raw, fresh)
+        self.assertTrue(provider.evaluate_exploratory_raw(ctx, second)['macro_cache_hit'])
+        mismatched = dict(second, q_RPE=2)
+        with self.assertRaisesRegex(ValueError, 'Foreign B whole-schedule identity'):
+            provider.evaluate_exploratory_raw(ctx, mismatched)
+
+    def test_raw_prototype_rejects_a_nonphysical_measurement_mean(self):
+        import numpy as np
+        from trottertracks import pr_rpe_signal_provider as provider
+
+        ctx = self.artificial_context()
+        job = self.artificial_job(ctx, 1, '2nd')
+        with patch.object(np, 'vdot', return_value=.9 + .9j):
+            with self.assertRaisesRegex(ValueError, 'RAW_OUTCOME_RANGE'):
+                provider.evaluate_exploratory_raw(ctx, job)
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

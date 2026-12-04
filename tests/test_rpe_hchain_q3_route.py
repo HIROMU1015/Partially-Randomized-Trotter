@@ -92,6 +92,102 @@ def test_scoped_signal_admission_holds_bad_declared_closure(tmp_path, residual, 
         assert rows['case']['signal_closure']['0'] == dict(status=status, residual=residual)
 
 
+def test_h4_raw_signal_uses_normal_scoped_q3_and_resume(tmp_path):
+    from run_rpe_hchain_preparation import run as prepare
+    from run_rpe_hchain_round import candidate, install_signal_ready
+    from run_rpe_method_optimizer import resume_input
+    from test_pr_df_candidate_signal_jobs import ExploratoryRawSignalTests as fixture
+    from test_rpe_large_shot_bounds import FIXTURE
+    from trottertracks import pr_rpe_signal_provider as raw_provider, rpe_scaled_shots as scaled
+    from trottertracks.rpe_hchain_scope import verify_startup_contract
+    from trottertracks.rpe_q3_evaluation import BOUNDED, EXPLORATORY_RAW_RECIPE
+
+    context = fixture.artificial_context()
+    job = fixture.artificial_job(context, 1, '2nd')
+    physical = job['physical_context']['physical_candidate']
+    cell = dict(physical, m=0, actual_step=physical['delta'])
+    binding = context.binding
+    case = dict(id='case', method='PR_DF', formula='2nd', prefix=1, width_over_h=1,
+                rounds=[cell], kappa=1, K=2)
+    plan = dict(cases=[case], owner='fixture', binding=binding,
+                provider_contract=dict(system='H4', rank=binding['rank'],
+                                       packages=dict(numpy='1.26.4', qiskit='fixture'),
+                                       pr_df_signal_recipe=EXPLORATORY_RAW_RECIPE),
+                scope=dict(system='H4', M=0, h=.11), compiler='fixture', target=-1.0)
+    context.target, context.compiler, context.cases = plan['target'], plan['compiler'], plan['cases']
+    provider = SimpleNamespace(read=lambda p: json.loads(p.read_bytes()), retain=write, write=write,
+                               sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest(),
+                               startup=lambda *_: context,
+                               signal=lambda item: raw_provider.scoped_exploratory_signal(context, job, item))
+    spec = dict(methods=['PR_DF'], max_new_q3_per_method={'PR_DF': 'UNLIMITED'})
+    verify_startup_contract(dict(exploratory_cost=True), plan, {})
+    with pytest.raises(ValueError, match='requires a scoped exploratory run'):
+        verify_startup_contract({}, plan, {})
+    prepare(plan, 'signal', [(cell['id'], 0)], tmp_path, tmp_path, provider)
+    signal_path = tmp_path/'signals'/(cell['id']+'.json')
+    raw, signal_sha = provider.read(signal_path), provider.sha(signal_path)
+    with pytest.raises(ValueError, match='differs from the fixed scoped cell'):
+        raw_provider.scoped_exploratory_signal(context, job, dict(cell, actual_step=.12))
+
+    def install(selected_plan=plan):
+        rows, routes, expected = {'case': candidate(plan, case)}, {'PR_DF': []}, {}
+        changed = install_signal_ready(provider, selected_plan, tmp_path, rows, routes, expected, spec, (), final=False)
+        return changed, rows['case'], routes['PR_DF'], expected
+
+    changed, rejected, _, _ = install(dict(plan, provider_contract=None))
+    assert not changed and 'Invalid H4 exploratory raw signal receipt' in rejected['preparation_hold']
+    changed, row, [route], expected = install()
+    assert changed == {'PR_DF'}
+    assert row['signal_closure'] == {'0': dict(status='UNMEASURED', residual=None)}
+    request = dict(request_id='fixture', configuration_id='case', method='PR_DF', route=route,
+                   N_X=[1], N_Y=[1], cost=None, expected=dict(expected['case'], configuration_id='case'),
+                   origin=dict(kind=scaled.RULE, M=0),
+                   execution_profile=dict(q3_evaluation_policy=BOUNDED))
+    _, [retained], _, _, _, source, _ = hchain.request_inputs(request)
+    assert retained['signal'] == raw['signal']
+    assert source['signal_packet_sha256'] == route['configurations']['case']['signal_packet']['sha256']
+    if (FIXTURE/'src/trottertracks/rpe_total_risk.py').is_file():
+        request['route'] = dict(route, view=str(FIXTURE))
+        output = tmp_path/'q3'
+        output.mkdir()
+        request_file = tmp_path/'REQUEST.json'
+        write(request_file, request)
+        command = [sys.executable, '-B', str(ROOT/'scripts/run_rpe_optimizer_q3_job.py'),
+                   '--request', str(request_file), '--output', str(output), '--mode']
+        subprocess.run([*command, 'dry-check'], check=True, timeout=30)
+        assert json.loads((output/'DRY_CHECK.json').read_bytes())['status'] == 'DRY_CHECK_PASS'
+        subprocess.run([*command, 'execute'], check=True, timeout=30)
+        first_outcome = (output/'OUTCOME.json').read_bytes()
+        subprocess.run([*command, 'collect'], check=True, timeout=30)
+        assert (output/'OUTCOME.json').read_bytes() == first_outcome
+
+    # Independently exercise a qualifying MSE result so this fixture always
+    # verifies the final-confirmation output as well as adapter collection.
+    tau = Fraction(scaled.EPSILON)**2
+    search = dict(scaled_shots=dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1),
+                  compare_paper=False), exploratory_cost=True)
+    accepted = {}
+    result = scaled.run('PR_DF', [row], accepted, optimizer.FixtureBackend(lambda *_: (tau/4, tau/2), tau),
+                        search, tau, 1)
+    [confirmation] = result['scaled_shots']['closure_validation_candidates']
+    assert confirmation['rounds'] == row['signal_closure']
+    assert confirmation['configuration_id'] == 'case'
+    exported = tmp_path/'ROUND_RESULT.json'
+    summary = optimizer.summarize_method('PR_DF', [row], result, accepted, tau)
+    write(exported, dict(methods={'PR_DF': {'resume_records': summary['resume_records']}}))
+    _, resumed, [restored_route], _ = install()
+    assert restored_route == route
+    assert provider.sha(signal_path) == signal_sha
+    recovered = optimizer.ingest({}, [resumed], resume_input([exported]))
+    resumed_result = scaled.run('PR_DF', [resumed], recovered, None, search, tau, 0)
+    assert resumed_result['new_calls'] == 0
+    assert resumed_result['scaled_shots']['closure_validation_candidates'] == [confirmation]
+    restored = candidate(plan, case)
+    hchain.install_history_route('case', 'PR_DF', route, 'fixture/REQUEST.json#signal_packet',
+                                 restored, {'PR_DF': []}, {})
+    assert restored['signal_closure'] == resumed['signal_closure']
+
+
 @pytest.mark.parametrize(("shots", "evaluator"), [(2, "RPE_COUNT_DP"), (128, "RPE_FINITE_SUPPORT_MSE_V1")])
 def test_adaptive_scoped_q3_executes_and_collects_the_same_evaluator(tmp_path, shots, evaluator):
     from test_rpe_large_shot_bounds import FIXTURE
@@ -802,6 +898,6 @@ def test_history_seal_version_pins_the_elided_acceptance_rules():
              hchain.validate_raw_mean, hchain.EVALUATION.valid_raw_mean,
              hchain.INPUTS.hchain_q3_input_names, coordinator.verified_staged_result,
              optimizer.job_outcome)
-    pinned = {'hchain-pbs-history-seal-v2': '6d08cdac1ab7d4dcb8b3d644dc38581972ceffacabb988bfae743e1d5c4cd3d4'}
+    pinned = {'hchain-pbs-history-seal-v3': '13a85f9059eb60ff97b1d7b0bc31c5c450e9fc8f394f10f5aa510af13a2c5384'}
     source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
     assert pinned.get(history.HISTORY_SEAL_VERSION) == source

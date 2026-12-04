@@ -43,6 +43,20 @@ def recorded_closure(record):
     return closure_observation(observed)
 
 
+def confirmation_rounds(horizon, observations, screening):
+    """Identify rounds without a strict closure check, including old raw-only receipts."""
+    pending = {}
+    for m in range(horizon + 1):
+        key = str(m)
+        if key in screening:
+            pending[key] = screening[key]
+            continue
+        entry = observations.get(key) or closure_observation()
+        if entry['status'] != 'WITHIN_STRICT_TOLERANCE':
+            pending[key] = entry
+    return pending
+
+
 def screening_enabled(settings, plan):
     """The exploratory route can screen full packets under the H4 PR-DF contract."""
     rounds = plan.get('rounds', ())

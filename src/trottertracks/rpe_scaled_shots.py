@@ -1162,6 +1162,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             break
 
     def summarize():
+        from .rpe_df_closure_screening import confirmation_rounds
+
         cutoff.refresh(groups, force=True)
         if walk is not None:
             walk.refresh()
@@ -1256,23 +1258,28 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 row['signal_closure'] = c['signal_closure']
             if 'matched_pr_price' in c:
                 row['matched_pr_price'] = c['matched_pr_price']
-            if screening := c.get('closure_screening_rounds'):
+            screening = c.get('closure_screening_rounds') or {}
+            if screening:
                 row.update(best=None, comparison_best=None, comparison_delta_RZ=None,
                            closure_screening_rounds=screening, closure_screening_best=best,
                            minimum_status='CLOSURE_SCREENING_ONLY')
+            rounds = (confirmation_rounds(c['M'], c.get('signal_closure') or {}, screening)
+                      if exploratory and name == 'PR_DF' else {})
+            if rounds:
                 contenders = [r for r in group['rows'] if r['smallest_grid_k'] is not None
                               and r['status'] in (O.PASS, 'INCONCLUSIVE') and not cutoff.dominates(group, r)]
                 if contenders:
                     selected = min(contenders, key=lambda r: (r['cost'] is None, r['cost'] or 0,
                                                               r['status'] != O.PASS, r['smallest_grid_k']))
                     confirmation = dict(configuration_id=c['configuration_id'], M=c['M'],
-                        rounds=screening, allocation=selected, signal_source=c.get('signal_source'),
+                        rounds=rounds, allocation=selected, signal_source=c.get('signal_source'),
                         status='STRICT_CLOSURE_VALIDATION_REQUIRED')
                     if feasible is not None and selected['status'] != O.PASS:
                         confirmation['screened_feasible_allocation'] = best or feasible
                     closure_confirmations.append(confirmation)
-                    row['minimum_status'] = 'STRICT_CLOSURE_VALIDATION_REQUIRED'
-                    unresolved_rows = True
+                    if screening:
+                        row['minimum_status'] = 'STRICT_CLOSURE_VALIDATION_REQUIRED'
+                        unresolved_rows = True
             rows.append(row)
             if best is not None and not screening:
                 winners.append((best['cost'], c['M'], c['configuration_id'], best, c))

@@ -84,17 +84,22 @@ def _normalizer_log(b, tau, order):
                            dict(tau=tau, normalizer=b if math.isfinite(b) else None))
 
 
-def _macros(ctx,c,st):
+def _macros(ctx,c,st,*,raw_only=False):
     import numpy as np
     from scipy.linalg import expm
     from trotterlib.rte import finite_taylor_operator,finite_rte_distribution
     prefix=c['prefix'];tail=ctx.tails[prefix]
     key=(prefix,c['formula'],c['T']/c['q'],c['R_outer'],c['K'],tuple(st['signed_weights']),tuple(st['allocation']))
+    times=tuple(c['T']*w/c['q'] for w in st['signed_weights'])
+    if raw_only:
+        # T/q alone can alias different binary64 piece times. Keep raw-only
+        # operators separate from the fixed three-operator cache.
+        key=('EXPLORATORY_RAW',key,tuple(t.hex() for t in times))
     if key in ctx.macros:return ctx.macros[key],True
     identity=np.eye(len(ctx.state),dtype=np.complex128)
-    ops=[identity.copy() for _ in range(3)];logs=[];sensitivities=[];pieces=[];head_errors=[]
-    for w,count in zip(st['signed_weights'],st['allocation']):
-        time=c['T']*w/c['q'];dt=time/count;head=[]
+    ops=[identity.copy() for _ in range(1 if raw_only else 3)];logs=[];sensitivities=[];pieces=[];head_errors=[]
+    for time,count in zip(times,st['allocation']):
+        dt=time/count;head=[]
         for i in range(prefix+1):
             hkey=(i,time)
             if hkey not in ctx.heads:ctx.heads[hkey]=expm(-.5j*time*ctx.matrices[i])
@@ -120,11 +125,14 @@ def _macros(ctx,c,st):
         # Existing paired-Taylor primitive, with physical A and dt. The
         # polynomial depends on dt*A; lambda is used by its sampling law.
         polynomial=finite_taylor_operator(tail['matrix'],dt,c['K'])
-        corrected=np.linalg.matrix_power(polynomial,count)
+        corrected=None if raw_only else np.linalg.matrix_power(polynomial,count)
         raw=np.linalg.matrix_power(polynomial/b,count)
-        ekey=(prefix,time)
-        if ekey not in ctx.exact_tails:ctx.exact_tails[ekey]=expm(-1j*time*tail['matrix'])
-        for index,update in enumerate((ctx.exact_tails[ekey],corrected,raw)):
+        updates=(raw,)
+        if not raw_only:
+            ekey=(prefix,time)
+            if ekey not in ctx.exact_tails:ctx.exact_tails[ekey]=expm(-1j*time*tail['matrix'])
+            updates=(ctx.exact_tails[ekey],corrected,raw)
+        for index,update in enumerate(updates):
             for factor in head:ops[index]=factor@ops[index]
             ops[index]=update@ops[index]
             for factor in reversed(head):ops[index]=factor@ops[index]
@@ -137,11 +145,7 @@ def _macros(ctx,c,st):
     return packed,False
 
 
-def evaluate(ctx,job,reference,*,root):
-    """One explicit mean call. Numerical FAIL returns observed diagnostics."""
-    import numpy as np
-    from .pf_power_stability import power_diagnostics
-    from .h4_four_method_screen_mean import allowance_formula
+def _validated_job(ctx,job):
     context=job['physical_context'];c=context['physical_candidate'];st=context['structure']
     dictionary=context.get('dictionary_identity')
     if dictionary is not None:
@@ -185,6 +189,63 @@ def evaluate(ctx,job,reference,*,root):
     if (not common.same(tail['source'],split['lambda_source']) or
             tail['lambda_R']!=float(_scalar(split['lambda_R']))):
         raise ValueError('Prefix-specific tail lambda/SOURCE mismatch')
+    return context,c,st,tail
+
+
+def evaluate_exploratory_raw(ctx, job):
+    """Prototype for one bound H4 PR-DF round, with closure left unmeasured."""
+    import numpy as np
+    from .rpe_df_closure_screening import closure_observation
+    from .rpe_q3_evaluation import EXPLORATORY_RAW_RECIPE, valid_raw_mean
+
+    context, candidate, structure, tail = _validated_job(ctx, job)
+    if candidate['system'] != 'H4' or context.get('dictionary_identity') is not None:
+        raise ValueError('Exploratory raw prototype requires an H4 PR-DF candidate')
+    q = candidate['q']
+    with np.errstate(over='raise', invalid='raise', divide='raise'):
+        macro, cache_hit = _macros(ctx, candidate, structure, raw_only=True)
+        if not 0 <= macro['maximum_head_unitarity'] <= 1e-9:
+            raise ValueError('HEAD_UNITARITY_GATE')
+        log_B = q * macro['log_B_per_outer']
+        if not 0 <= log_B <= math.log(float.fromhex('0x1.fffffffffffffp+1023')):
+            raise ValueError('B_OVERFLOW')
+        [operator] = macro['operators']
+        # Keep the binary64 projection layout and scalar phase of the fixed
+        # provider while computing only the normalized branch.
+        columns = np.zeros((len(ctx.state), 3), dtype=np.complex128)
+        columns[:, 2] = np.linalg.matrix_power(operator, q) @ ctx.state
+        columns *= np.exp(-1j * candidate['T'] * (ctx.constant + tail['scalar']))
+        value = complex(np.vdot(ctx.state, columns[:, 2]))
+    raw = dict(real=value.real, imag=value.imag)
+    if not valid_raw_mean(raw) or abs(value) > 1 + 1e-9:
+        raise ValueError('RAW_OUTCOME_RANGE')
+    return dict(status='EXPLORATORY_RAW_MEAN', recipe=EXPLORATORY_RAW_RECIPE,
+                m=job['m'], B_configuration_id=job['B_configuration_id'],
+                B_candidate_id=job['B_candidate_id'], B_identity=deepcopy(job['B_identity']),
+                B_law_binding=deepcopy(job['B_law_binding']), physical_context=deepcopy(context),
+                input_source=deepcopy(ctx.source), signal=dict(raw=raw),
+                signal_closure=closure_observation(), macro_cache_hit=cache_hit,
+                scalar_once=True, raw_corrected_independent_propagation=False)
+
+
+def scoped_exploratory_signal(ctx, job, cell):
+    """Expose a fixed H4 job through the H-chain provider's signal(cell) interface."""
+    candidate = job['physical_context']['physical_candidate']
+    if (candidate['system'] != cell.get('system', ctx.binding['system'])
+            or cell['method'] != 'PR' or job['m'] != cell['m']
+            or any(candidate[key] != cell[key] for key in ('prefix', 'formula', 'q', 'R_outer', 'K'))
+            or _scalar(candidate['T']) != _scalar(cell['T'])
+            or _scalar(candidate['delta']) != _scalar(cell['actual_step'])):
+        raise ValueError('H4 exploratory signal differs from the fixed scoped cell')
+    return dict(evaluate_exploratory_raw(ctx, job), candidate=deepcopy(cell))
+
+
+def evaluate(ctx,job,reference,*,root):
+    """One explicit mean call. Numerical FAIL returns observed diagnostics."""
+    import numpy as np
+    from .pf_power_stability import power_diagnostics
+    from .h4_four_method_screen_mean import allowance_formula
+    context,c,st,tail=_validated_job(ctx,job)
     ref,pair=_reference(job,reference)
     observed={}
     try:
