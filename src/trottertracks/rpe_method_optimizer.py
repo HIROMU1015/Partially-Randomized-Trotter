@@ -40,7 +40,7 @@ import ast
 from collections import deque
 from copy import deepcopy
 from fractions import Fraction
-from functools import lru_cache
+from functools import lru_cache, partial
 import hashlib
 import inspect
 from itertools import islice
@@ -2096,6 +2096,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 await_dispatch = getattr(ex, 'await_dispatch', None) if executor is not None else None
                 if await_dispatch is not None:
                     ex.defer_probe_host_wait = True
+                    # Re-answer only the deferred heads whose state changed (P5).
+                    await_dispatch = partial(await_dispatch, selective=True)
                 if executor is not None and price_work_pending is not None:
                     candidate_ready = getattr(ex, 'ready_pending', lambda: False)
                     ex.ready_pending = lambda: price_work_pending() or candidate_ready()

@@ -243,6 +243,8 @@ def recovery_report(held, result, exclusions, executor=None):
     excluded = {r['configuration_id']:r['reason'] for r in exclusions}
     waiting = {(r['configuration_id'], r.get('job_id')):r for r in result.get('dispatch_wait', ())}
     records = []
+    lookahead = {}
+    from .rpe_scaled_shots_h4 import BoundaryWalk
     for h in held:
         cid = h['configuration_id']
         group = by_id.get(cid, {})
@@ -250,6 +252,14 @@ def recovery_report(held, result, exclusions, executor=None):
         row = next((r for r in group.get('allocations', ()) if tuple(r['vector']) == vector), {})
         status = row.get('status')
         reason = row.get('reason')
+        if (not row and group and group.get('adaptive_boundary_status') not in BoundaryWalk.WAITS
+                and 'adaptive_boundary_status' in group and BoundaryWalk.lookahead_origin(h, lookahead)):
+            # An early lower step that the priced boundary walk did not reach
+            # is not a candidate allocation. Its attempt is never adopted.
+            records.append(dict(job_id=h['job_id'], configuration_id=cid, N_X=h['N_X'], N_Y=h['N_Y'],
+                                status='NOT_SELECTED', reason='BOUNDARY_LOOKAHEAD_NOT_EXTENDED',
+                                current_job_id=None))
+            continue
         if row.get('conflicting_results'):
             records.append(dict(job_id=h['job_id'], configuration_id=cid, N_X=h['N_X'], N_Y=h['N_Y'],
                                 status='TECHNICAL_HOLD', reason=row['reason'], current_job_id=None,
@@ -574,20 +584,26 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     native_parents = set()
     series_dirty = True
 
-    def register_allocation(group, vector, aliases):
+    def allocation_row(group, vector, aliases):
         c = group['candidate']
-        cid, M, prices, ready = c['configuration_id'], c['M'], group['prices'], group['ready']
+        M, prices = c['M'], group['prices']
         grid = [a['k'] for a in aliases if a['kind'] == 'GRID']
         nx, ny = O.split(vector)
-        row = dict(configuration_id=cid, candidate=c['name'], method=name, M=M, vector=vector, N_X=nx, N_Y=ny,
-                   origin=dict(kind=RULE, M=M, aliases=aliases),
+        row = dict(configuration_id=c['configuration_id'], candidate=c['name'], method=name, M=M, vector=vector,
+                   N_X=nx, N_Y=ny, origin=dict(kind=RULE, M=M, aliases=aliases),
                    aliases=aliases, smallest_grid_k=min(grid) if grid else None,
                    cost=O.cost(vector, prices) if prices is not None else None,
-                   status='PENDING' if ready else 'INPUT_WAITING')
+                   status='PENDING' if group['ready'] else 'INPUT_WAITING')
         if balance_horizons:
             row['origin']['balance_horizon_q3'] = True
+        return row
+
+    def register_allocation(group, vector, aliases):
+        c = group['candidate']
+        cid, ready = c['configuration_id'], group['ready']
+        row = allocation_row(group, vector, aliases)
         saved = known.get((cid, vector))
-        if saved is not None and (prices is not None or exploratory):
+        if saved is not None and (group['prices'] is not None or exploratory):
             absorb(c, row, saved)
         elif (cid, vector) in held_keys and not held_keys[cid, vector].get('technical_recovery'):
             row.update(status='TECHNICAL_HOLD', reason='INHERITED_Q3_HOLD')
@@ -651,6 +667,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if (held_cid == cid and vector not in menu
                     and (hold.get('technical_recovery') or hold.get('recovery_blocker') == 'PREDECESSOR_RESULT_TO_VALIDATE')
                     and len(vector) == 2*(M+1) and all(type(n) is int and n >= 1 for n in vector)):
+                if walk is not None and walk.lookahead_origin(hold, lookahead_holds):
+                    # An early lower step joins this configuration only when
+                    # the priced boundary decision reaches the same vector.
+                    continue
                 register_allocation(group, vector, [dict(kind='TECHNICAL_RECOVERY', job_id=hold['job_id'])])
 
     def best_for(group, grid):
@@ -677,9 +697,22 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         return (row['configuration_id'], row['vector']) in yielded, free is None or not free(row)
 
     walk = None
+    lookahead_holds = {}
+    # Lower boundary steps offered as standby while their prices are pending
+    # (A-4), and those this invocation retired after a priced decision.
+    speculated, retired_lookaheads = set(), set()
+
+    def speculate(group, vector, aliases):
+        cid = group['candidate']['configuration_id']
+        if depth == 1 or not science_approved or (cid, vector) in known or (cid, vector) in held_keys:
+            return None
+        row = allocation_row(group, vector, aliases)
+        row['origin']['boundary_lookahead'] = BoundaryWalk.LOOKAHEAD
+        return row
+
     if walking:
         from .rpe_scaled_shots_h4 import BoundaryWalk
-        walk = BoundaryWalk(policy, groups, best_for, register_allocation)
+        walk = BoundaryWalk(policy, groups, best_for, register_allocation, speculate)
 
     def expand_grid(group):
         """Extend an evaluated endpoint by one distinct integer allocation.
@@ -894,6 +927,22 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             standby_pool = references, dense, endgame, ordered
         return standby_pool
 
+    lookaheads, offered_lookaheads, last_standby = [], set(), []
+    selective_wake = (budget is None and step_limit is None and (work_slice is None or (
+        search.get('ready_work_at_slice') == 'refill' and submit_standby is not None)))
+
+    def lookahead_key(row):
+        return row['configuration_id'], row['vector']
+
+    def offer_standby(choice, standby):
+        """Early lower steps always follow every ordinary standby row."""
+        nonlocal last_standby, offered_lookaheads
+        last_standby = standby
+        extra = [r for r in lookaheads if lookahead_key(r) not in registered] if science_approved else []
+        offered_lookaheads = {lookahead_key(r) for r in extra}
+        speculated.update(offered_lookaheads)
+        submit_standby(choice, standby + extra)
+
     for c in candidates:
         register(c)
     if refresh_completions is not None:
@@ -953,6 +1002,18 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     retired.update(terminal)
             heads = [rows[0] for rows in series]
             order_cache, standby_pool = {}, None
+            if walk is not None:
+                lookaheads = sorted((g['boundary_lookahead'] for g in groups.values() if g.get('boundary_lookahead')),
+                                    key=allocation_order)
+                declined = {g['boundary_declined'] for g in groups.values() if g.get('boundary_declined')}
+                # A queued early step is withdrawn exactly when the priced walk
+                # declines it. A running or finished one is never registered.
+                withdrawn = {key for key in declined & speculated
+                             if key not in retired_lookaheads and key not in registered}
+                if withdrawn and retire_allocations is not None:
+                    retire_allocations({key: dict(status='NOT_SELECTED', reason='BOUNDARY_LOOKAHEAD_NOT_EXTENDED')
+                                        for key in withdrawn})
+                retired_lookaheads.update(withdrawn)
             if leverage_evidence_sink is not None and balance_horizons:
                 leverage_evidence = incumbent_leverage_evidence(name, groups, cutoff, threshold)
                 published = leverage_evidence_sink(leverage_evidence)
@@ -961,13 +1022,26 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             series_dirty = False
         proposals = [row for row in heads if (row['configuration_id'], row['vector']) not in deferred]
         if not proposals and deferred:
-            if await_dispatch is not None and await_dispatch(tuple(deferred.values())):
+            if lookaheads and {lookahead_key(r) for r in lookaheads} - offered_lookaheads:
+                offer_standby(None, last_standby)
+            woke = await_dispatch(tuple(deferred.values())) if await_dispatch is not None else False
+            # Re-answering an unchanged deferral only matters where a choice
+            # itself can end this invocation: a finite budget, a step limit, a
+            # draining work slice or STOP. Those keep the full re-answer.
+            if isinstance(woke, frozenset) and selective_wake and not (
+                    flagged_stop is not None and flagged_stop()):
+                # Only these deferrals can answer differently (P5). An empty
+                # set rechecks completions, READY candidates and STOP above.
+                for key in [key for key, row in deferred.items() if row.get('job_id') in woke]:
+                    del deferred[key]
+                continue
+            if woke or isinstance(woke, frozenset):
                 deferred.clear()
                 continue
             break
         if not proposals:
             if depth > 1:
-                submit_standby(None, [])
+                offer_standby(None, [])
             if await_ready is not None and not (flagged_stop is not None and flagged_stop()) and await_ready():
                 continue
             break
@@ -1035,7 +1109,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 standby = list(merge(sorted(standby, key=dispatch_key), ordered, key=dispatch_key))
             else:
                 standby += references + dense
-            submit_standby(choice, standby + endgame)
+            offer_standby(choice, standby + endgame)
         if not early_answer:
             answer = answer_now(choice) if answer_now is not None else (
                 backend.answer(choice) if backend is not None else None)

@@ -7759,8 +7759,42 @@ class DistributedExecutor(ConcurrentExecutor):
         if not row:return False
         return row['state'] in ('QUEUED','ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER') or self._technical_q3_waiting(row,job)
 
-    def await_dispatch(self, pending):
-        """Wait for a publication or a host proof after checking independent work."""
+    def _dispatch_wait_stable(self, row):
+        """A re-answer of this deferral would be the same DISPATCH_PENDING.
+
+        answer_now returns an existing, uncancelled Q3 task before any other
+        check can resolve it, and that task alone ends the wait (its event).
+        """
+        if row.get('reason') != 'Q3_PREFLIGHT_OR_RESULT_PENDING' or not row.get('job_id'):
+            return False
+        task = self.state.tasks.get(self.run_dir/'jobs'/self.method/row['job_id'])
+        return task is not None and task.status != 'CANCELLED' and not task.event.is_set()
+
+    def await_dispatch(self, pending, *, selective=False):
+        """Wait for a publication or a host proof after checking independent work.
+
+        With ``selective`` the wake-up is the same, but a True result becomes
+        the job ids whose answer can have changed (P5). True still means
+        "answer every deferral again": a completion or new READY candidate is
+        pending, or a deferral has no job id. An unchanged deferral only gets
+        the probe revision its re-answer would record.
+        """
+        if selective:
+            with self.state.cv:
+                revision = getattr(self.state, 'probe_revision', 0)
+                for row in pending:
+                    if 'probe_revision' in row and self._dispatch_wait_stable(row):
+                        row['probe_revision'] = revision
+        woke = self._await_dispatch(pending)
+        if not selective or not woke:
+            return woke
+        with self.state.cv:
+            if (self.scaled_completion_pending() or getattr(self, 'ready_pending', lambda: False)()
+                    or any(not row.get('job_id') for row in pending)):
+                return True
+            return frozenset(row['job_id'] for row in pending if not self._dispatch_wait_stable(row))
+
+    def _await_dispatch(self, pending):
         with self.state.cv:
             if self.state.closed or self.state.failure or self._user_stop_requested():
                 return False

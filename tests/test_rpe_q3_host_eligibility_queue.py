@@ -342,6 +342,52 @@ class EligibilityQueue(unittest.TestCase):
             self.assertIsNone(ex.store.row(job.name))
             checker.assert_not_called()
 
+    def test_selective_dispatch_wait_returns_exactly_the_changed_deferrals(self):
+        """P5: re-answer only deferred heads whose answer can differ; never miss one."""
+        ex = self.executor()
+        view = ex.for_method('METHOD')
+        first, second = self.proposal('first'), self.proposal('second')
+        facts = self.policy(ex, [(first, ['local']), (second, ['local'])])
+        waiting = [view.answer_now(p) for p in (first, second)]
+        self.assertEqual([w['reason'] for w in waiting], ['Q3_PREFLIGHT_OR_RESULT_PENDING'] * 2)
+        jobs = [view.job_dir(p).name for p in (first, second)]
+        # Unfinished uncancelled tasks: the wake-up re-answers nothing, and a
+        # changed probe revision is recorded as a re-answer would record it.
+        with ex.state.cv:
+            ex.state.probe_revision = getattr(ex.state, 'probe_revision', 0) + 1
+        self.assertEqual(view.await_dispatch(waiting, selective=True), frozenset())
+        self.assertEqual({w['probe_revision'] for w in waiting}, {ex.state.probe_revision})
+        self.assertEqual([view.answer_now(p)['status'] for p in (first, second)], ['DISPATCH_PENDING'] * 2)
+        # The ordinary boolean protocol is unchanged.
+        self.assertIs(view.await_dispatch(waiting), True)
+
+        claimed, = self.poll(ex, 'local', {jobs[0]: facts[jobs[0]]['local']})['assignments']
+        self.assertEqual(claimed['job_id'], jobs[0])
+        self.assertEqual(view.await_dispatch(waiting, selective=True), frozenset())  # RUNNING
+        request = claimed['request']
+        allocation = [dict(m=m, N_X=x, N_Y=y) for m, (x, y) in enumerate(zip(request['N_X'], request['N_Y']))]
+        bound = O.enc(Fraction(1, 2))
+        outcome = dict(status=O.PASS, MSE_lower=bound, MSE_upper=bound, artificial=True,
+                       identity=dict(request['expected'], allocation=allocation, contract_matches=True))
+        files = {'OUTCOME.json': outcome, 'PROCESS_RETURN.json': dict(returncode=0, signal=None)}
+        self.assertFalse(ex.rpc('/v1/complete', dict(
+            host_id='local', job_id=jobs[0], attempt_id=claimed['attempt_id'],
+            request_sha256=claimed['request_sha256'],
+            files={name: base64.b64encode(json.dumps(value).encode()).decode()
+                   for name, value in files.items()}))['duplicate'])
+        self.assertEqual(view.await_dispatch(waiting, selective=True), frozenset({jobs[0]}))
+        self.assertEqual(view.answer_now(first)['status'], O.PASS)
+        self.assertEqual(view.answer_now(second)['status'], 'DISPATCH_PENDING')
+
+        # A retired reservation and an unidentified deferral are both re-answered.
+        with ex.state.cv:
+            ex._cancel(ex.state.tasks[view.job_dir(second)], cancellation=dict(reason='TEST'))
+        self.assertEqual(view.await_dispatch(waiting, selective=True), frozenset(jobs))
+        # With nothing left to wait for, both protocols end the wait.
+        self.assertIs(view.await_dispatch(waiting[1:], selective=True), False)
+        self.assertIs(view.await_dispatch(waiting[1:]), False)
+        self.assertIs(view.await_dispatch([waiting[0], dict(waiting[1], job_id=None)], selective=True), True)
+
     def test_standby_retries_after_host_admission_returns_without_a_new_offer(self):
         ex = self.executor(controller_parallel=True, live_q3_readiness=True,
                            local_worker=dict(host_id='local', slots=0))

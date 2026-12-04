@@ -269,3 +269,64 @@ STANDBY_DIGESTS = {
 @pytest.mark.parametrize('seed,historical', sorted(STANDBY_DIGESTS))
 def test_cached_standby_lists_match_the_rebuilt_lists(seed, historical):
     assert standby_digest(seed, historical) == STANDBY_DIGESTS[seed, historical]
+
+
+def run_with_dispatch_waits(seed, *, selective):
+    """Each first answer waits a few rounds for its worker; then it is final."""
+    search, candidates, late, thresholds, noise, _ = synthetic_scenario(seed)
+    rounds, answered, log = {}, [], dict(calls=0)
+
+    def verdict(cid, vector):
+        h = sum(vector) * 31 + int(cid[1:])
+        if noise and h % 7 == 0:
+            return 'INCONCLUSIVE'
+        return O.PASS if min(vector) >= thresholds[cid] else O.FAIL
+
+    def answer_now(row):
+        log['calls'] += 1
+        job = repr((row['configuration_id'], tuple(row['vector'])))
+        if rounds.setdefault(job, (sum(row['vector']) + int(row['configuration_id'][1:])) % 4) > 0:
+            return dict(status='DISPATCH_PENDING', reason='Q3_PREFLIGHT_OR_RESULT_PENDING', job_id=job,
+                        probe_revision=0, calls=0)
+        answered.append(job)
+        lo, up = {O.PASS: (0, TAU), O.FAIL: (2 * TAU, 3 * TAU), 'INCONCLUSIVE': (0, 2 * TAU)}[
+            verdict(row['configuration_id'], row['vector'])]
+        return dict(status=O.PASS if up <= TAU else O.FAIL if lo > TAU else 'INCONCLUSIVE',
+                    MSE_lower=Fraction(lo), MSE_upper=Fraction(up), calls=1, source='SYNTHETIC')
+
+    # The clock is the number of waits, not of selector loop turns.
+    clock = dict(now=0, seen=0)
+
+    def await_dispatch(pending):
+        # A worker round: every waiting job advances by one. Only finished
+        # jobs change their answer; the selective protocol names exactly them.
+        clock['now'] += 1
+        for job in rounds:
+            rounds[job] = max(0, rounds[job] - 1)
+        return frozenset(row['job_id'] for row in pending if rounds[row['job_id']] == 0) if selective else True
+
+    def await_ready():
+        clock['now'] += 1
+        return any(at > clock['seen'] for at, _ in late.values())
+
+    def refresh_ready():
+        arrived = [c for at, c in late.values() if clock['seen'] < at <= clock['now']]
+        clock['seen'] = clock['now']
+        return arrived, {}
+
+    result = S.run('FULL_PF', candidates, {}, None, search, TAU, None, answer_now=answer_now,
+                   submit_standby=(lambda choice, rest: None) if search.get('work_conserving_search') else None,
+                   retire_allocations=lambda keys: None, refresh_ready=refresh_ready, await_ready=await_ready,
+                   await_dispatch=await_dispatch, free=lambda row: False)
+    groups = [(g['configuration_id'], g['minimum_status'], g.get('adaptive_boundary_status'), repr(g['best']),
+               sorted((r['vector'], r['status'], r.get('reason')) for r in g['allocations']))
+              for g in result['by_configuration']]
+    return (answered, result['stop_reason'], groups, repr(result['scaled_shots']['all_M_best'])), log['calls']
+
+
+@pytest.mark.parametrize('seed', range(0, 400, 7))
+def test_selective_dispatch_wake_keeps_every_decision(seed):
+    selective, selective_calls = run_with_dispatch_waits(seed, selective=True)
+    everything, all_calls = run_with_dispatch_waits(seed, selective=False)
+    assert selective == everything
+    assert selective_calls <= all_calls

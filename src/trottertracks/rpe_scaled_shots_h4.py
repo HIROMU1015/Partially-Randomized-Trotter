@@ -45,9 +45,13 @@ class BoundaryWalk:
     # Waiting at an edge leaves the configuration's minimum unresolved.
     WAITS = ('BOUNDARY_PRICE_PENDING', 'BOUNDARY_INCUMBENT_PENDING')
 
-    def __init__(self, policy, groups, best_for, add_allocation):
+    # Origin marker of a lower step started before its configuration's prices.
+    LOOKAHEAD = 'PRICE_PENDING_LOWER_STEP'
+
+    def __init__(self, policy, groups, best_for, add_allocation, speculate=None):
         self.policy, self.groups = policy, groups
         self.best_for, self.add_allocation = best_for, add_allocation
+        self.speculate = speculate
         self.incumbents = {}
 
     @staticmethod
@@ -97,6 +101,8 @@ class BoundaryWalk:
         if not grid or not group['ready']:
             return []
         group.pop('boundary_status', None)
+        group.pop('boundary_lookahead', None)
+        group.pop('boundary_declined', None)
         first, last = grid[0], grid[-1]
         passed = [row for row in grid if row['status'] == O.PASS]
         direction = group.get('boundary_direction')
@@ -106,10 +112,19 @@ class BoundaryWalk:
             boundary, direction = last, 1
         else:
             return []
+        one_shot = direction == -1 and min(boundary['vector']) == max(boundary['vector']) == 1
         if group['prices'] is None:
             group['boundary_status'] = 'BOUNDARY_PRICE_PENDING'
+            if direction == -1 and not one_shot and self.speculate is not None:
+                # A lower step lowers every shot count, so it never costs more.
+                # Only the waiting order changes: the step can run as the
+                # lowest-priority standby. The decision below, with prices,
+                # still alone registers it (or retires it when declined).
+                k, vector = self.next_step(group, boundary, direction, grid)
+                if not any(r['vector'] == vector for r in group['rows']):
+                    group['boundary_lookahead'] = self.speculate(group, vector, [self.alias(k)])
             return []
-        if direction == -1 and min(boundary['vector']) == max(boundary['vector']) == 1:
+        if one_shot:
             group['boundary_status'] = 'ALL_AXES_ONE_SHOT'
             return []
         # An upper step compares only to a feasible, priced allocation of
@@ -118,10 +133,34 @@ class BoundaryWalk:
         if direction == 1 and incumbent is None:
             group['boundary_status'] = 'BOUNDARY_INCUMBENT_PENDING'
             return []
+        k, vector = self.next_step(group, boundary, direction, grid)
         if direction == -1 and incumbent is not None and sum(group['prices']) >= incumbent:
             group['boundary_status'] = 'LOWER_COST_FLOOR'
+            group['boundary_declined'] = (c['configuration_id'], vector)
             return []
-        bases = base_shots(c['M'])
+        cost = O.cost(vector, group['prices'])
+        if direction == 1 and cost >= incumbent or direction == -1 and cost >= boundary['cost']:
+            group['boundary_status'] = 'BOUNDARY_COST_LIMIT'
+            if direction == -1:
+                group['boundary_declined'] = (c['configuration_id'], vector)
+            return []
+        group['boundary_direction'] = direction
+        alias = self.alias(k)
+        existing = next((r for r in group['rows'] if r['vector'] == vector), None)
+        if existing is not None:
+            existing['aliases'].append(alias)
+            existing['smallest_grid_k'] = k
+            return [existing]
+        return [self.add_allocation(group, vector, [alias])]
+
+    def alias(self, k):
+        divisor = self.policy['grid']['divisor']
+        return dict(kind='GRID', k=k, divisor=divisor, value=f'2^({Fraction(k, divisor)})')
+
+    def next_step(self, group, boundary, direction, grid):
+        """The next distinct dyadic vector beyond a resolved grid edge."""
+        from . import rpe_method_optimizer as O
+        bases = base_shots(group['candidate']['M'])
         divisor = self.policy['grid']['divisor']
         vectors = {r['vector'] for r in grid}
         k = boundary['smallest_grid_k'] + direction
@@ -129,17 +168,26 @@ class BoundaryWalk:
             counts = [dyadic_count(b, k, divisor) for b in bases]
             vector = tuple(n for n in counts for _ in O.AXES)
             if vector not in vectors:
-                break
+                return k, vector
             k += direction
-        cost = O.cost(vector, group['prices'])
-        if direction == 1 and cost >= incumbent or direction == -1 and cost >= boundary['cost']:
-            group['boundary_status'] = 'BOUNDARY_COST_LIMIT'
-            return []
-        group['boundary_direction'] = direction
-        alias = dict(kind='GRID', k=k, divisor=divisor, value=f'2^({Fraction(k, divisor)})')
-        existing = next((r for r in group['rows'] if r['vector'] == vector), None)
-        if existing is not None:
-            existing['aliases'].append(alias)
-            existing['smallest_grid_k'] = k
-            return [existing]
-        return [self.add_allocation(group, vector, [alias])]
+
+    @classmethod
+    def lookahead_origin(cls, hold, cache):
+        """Whether an interrupted attempt was a lower step started before prices.
+
+        Its saved REQUEST origin identifies it. The walk registers it only when
+        the priced decision reaches the same vector.
+        """
+        from pathlib import Path
+        job = hold.get('job_id')
+        if not job or not hold.get('parent_directory') or not hold.get('method'):
+            return False
+        if job not in cache:
+            import json
+            try:
+                path = Path(hold['parent_directory'])/'jobs'/hold['method']/job/'REQUEST.json'
+                origin = json.loads(path.read_bytes()).get('origin') or {}
+                cache[job] = origin.get('boundary_lookahead') == cls.LOOKAHEAD
+            except (OSError, ValueError, AttributeError):
+                cache[job] = False
+        return cache[job]
