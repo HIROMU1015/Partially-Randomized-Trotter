@@ -15,6 +15,22 @@ from trottertracks import rpe_q3_timing as T
 
 
 class TimingTests(unittest.TestCase):
+    def test_priority_refresh_retries_after_thread_start_failure(self):
+        index = T.Q3PriorityTimings(Path('unused'), Path('unused'), class_only=True)
+        old, updated = {'old': {1: 2}}, {'new': {1: 3}}
+        index.observations = old
+        with patch.object(T.time, 'monotonic', return_value=100), \
+                patch.object(T.Thread, 'start', side_effect=RuntimeError("can't start new thread")) as start:
+            index.refresh(background=True)
+            index.refresh(background=True)
+            self.assertEqual(start.call_count, 1)
+        self.assertIs(index.observations, old)
+        self.assertFalse(index.refreshing)
+        with patch.object(T.time, 'monotonic', return_value=131), \
+                patch('trottertracks.rpe_host_profiles.q3_timing_seconds', return_value=updated):
+            index.refresh()
+        self.assertIs(index.observations, updated)
+
     def test_background_priority_refresh_keeps_previous_advice_available(self):
         entered, release, finished = (threading.Event() for _ in range(3))
         old = {'old': {1: 2}}

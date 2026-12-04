@@ -288,7 +288,14 @@ class Q3PriorityTimings:
                 return
             self.refreshing = True
         if background:
-            Thread(target=self._refresh, name='rpe-q3-timing-refresh', daemon=True).start()
+            try:
+                Thread(target=self._refresh, name='rpe-q3-timing-refresh', daemon=True).start()
+            except RuntimeError:
+                # A temporary thread limit should leave the last timing
+                # index usable and retry on the normal refresh cadence.
+                with self.lock:
+                    self.refreshed = time.monotonic()
+                    self.refreshing = False
         else:
             self._refresh()
 
