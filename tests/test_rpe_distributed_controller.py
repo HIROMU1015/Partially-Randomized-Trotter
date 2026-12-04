@@ -875,16 +875,66 @@ class ControllerFailures(unittest.TestCase):
             observed.append(ex.state.dispatch_wait_observations['local'][1].copy()
                             if hasattr(ex.state,'dispatch_wait_observations') else {})
         with patch.object(ex,'_fits_host_walltime',return_value=True):
-            with patch.object(ex.store,'claim',side_effect=error),patch.object(ex,'_timing_queue',side_effect=capture):
-                reply=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=1,capacity=2))
-            self.assertEqual(observed,[{task.job.name:'SQLITE_QUEUE_BUSY_WAIT'}])
-            self.assertEqual(reply['assignments'],[])
-            self.assertEqual(ex.store.row(task.job.name)['state'],'QUEUED')
-            self.assertEqual(task.status,'QUEUED')
-            self.assertEqual(ex.state.dispatch_wait_observations['local'][1][task.job.name],
-                             'SQLITE_QUEUE_BUSY_WAIT')
+            for operation in ('allocation_owner_inputs', 'claim'):
+                with (self.subTest(operation=operation), patch.object(ex.store,operation,side_effect=error),
+                      patch.object(ex,'_timing_queue',side_effect=capture)):
+                    reply=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=1,capacity=2))
+                    self.assertEqual(observed[-1],{task.job.name:'SQLITE_QUEUE_BUSY_WAIT'})
+                    self.assertEqual(reply['assignments'],[])
+                    self.assertEqual(ex.store.row(task.job.name)['state'],'QUEUED')
+                    self.assertEqual(task.status,'QUEUED')
+                    self.assertEqual(ex.state.dispatch_wait_observations['local'][1][task.job.name],
+                                     'SQLITE_QUEUE_BUSY_WAIT')
             assignment,=ex.rpc('/v1/poll',dict(host_id='local',source_sha=self.source,slots=1,capacity=2))['assignments']
         self.assertEqual(assignment['job_id'], task.job.name)
+
+    def test_independent_claim_reads_owner_inputs_outside_lock_and_defers_on_new_owner(self):
+        ex = self.executor(capacity=3, independent_local_search=True, execution_hosts=['local'])
+        first = self.enqueue(ex, 'first')
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=3)
+        original, = ex.rpc('/v1/poll', offer)['assignments']
+        self.assertEqual(original['job_id'], first.job.name)
+        next_owner = self.enqueue(ex, 'appears-during-planning')
+        candidate = self.enqueue(ex, 'waits-for-next-poll')
+        original_inputs = ex.store.allocation_owner_inputs
+        arrivals = []
+
+        def allocate_during_prefetch(owners):
+            self.assertFalse(ex.state.cv._is_owned())
+            inputs = original_inputs(owners)
+            arrivals.extend(ex.store.claim('local', 1, allowed_jobs=[next_owner.job.name]))
+            return inputs
+
+        with patch.object(ex.store, 'allocation_owner_inputs', side_effect=allocate_during_prefetch):
+            reply = ex.rpc('/v1/poll', dict(offer, durable_assignments=[
+                [original[key] for key in ('job_id','attempt_id','request_sha256')]]))
+        self.assertEqual(reply['assignments'], [])
+        arrived, = arrivals
+        self.assertEqual(ex.store.row(next_owner.job.name)['attempt_id'], arrived['attempt_id'])
+        self.assertEqual(ex.store.row(first.job.name)['attempt_id'], original['attempt_id'])
+        self.assertEqual(ex.store.row(candidate.job.name)['state'], 'QUEUED')
+        self.assertEqual(ex.state.dispatch_wait_observations['local'][1][candidate.job.name],
+                         'OWNERSHIP_SNAPSHOT_CHANGED')
+        durable = [[owner[key] for key in ('job_id','attempt_id','request_sha256')]
+                   for owner in (original, arrived)]
+        assigned, = ex.rpc('/v1/poll', dict(offer, slots=3, durable_assignments=durable))['assignments']
+        self.assertEqual(assigned['job_id'], candidate.job.name)
+
+    def test_independent_claim_checks_for_stop_after_resource_planning(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        task = self.enqueue(ex, 'stop-before-commit')
+        marker = self.run/'STOP_REQUESTED.json'
+
+        def request_stop(host, row):
+            marker.write_text(json.dumps({'reason':'USER_REQUESTED_STOP'}))
+            return {}
+
+        with patch.object(ex, '_preparation_forecast', side_effect=request_stop):
+            reply = ex.rpc('/v1/poll', dict(host_id='local', source_sha=self.source, slots=1, capacity=2))
+        self.assertTrue(marker.is_file())
+        self.assertEqual(reply['assignments'], [])
+        self.assertIsNone(ex.store.row(task.job.name)['attempt_id'])
+        self.assertFalse(any(e['event']=='ASSIGN' for e in ex.store.events()))
 
     def test_deferred_readiness_progress_writes_once_after_releasing_queue_lock(self):
         ex=self.executor()

@@ -138,6 +138,7 @@ class JobStore:
         self._read_jobs='jobs'
         self._owned_lock=threading.Lock()
         self._owned_snapshot=None
+        self._allocation_owner_inputs={}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as db:
             db.execute('PRAGMA journal_mode=WAL')
@@ -217,9 +218,11 @@ class JobStore:
             self._busy_timeout.milliseconds = old
 
     @contextmanager
-    def _connection(self, *, write=False, snapshot=False):
+    def _connection(self, *, write=False, snapshot=False, claim_timings=None):
         # Keep one idle connection per active PBS controller. Concurrent and
         # nested transactions always use separate handles and SQLite locking.
+        if claim_timings is not None:
+            opened = time.monotonic()
         reuse = self._connection_pid == os.getpid()
         busy = getattr(getattr(self, '_busy_timeout', None), 'milliseconds', None)
         db = None
@@ -233,12 +236,29 @@ class JobStore:
             if busy is not None:
                 db.execute('PRAGMA busy_timeout='+str(int(busy)))
             if write:
-                db.execute('BEGIN IMMEDIATE')
+                if claim_timings is None:
+                    db.execute('BEGIN IMMEDIATE')
+                else:
+                    beginning = time.monotonic()
+                    claim_timings['sqlite_connection'] = beginning - opened
+                    try:
+                        db.execute('BEGIN IMMEDIATE')
+                    finally:
+                        writing = time.monotonic()
+                        claim_timings['sqlite_begin'] = writing - beginning
             elif snapshot:
                 db.execute('BEGIN')
             yield db
             if write or snapshot:
-                db.commit()
+                if claim_timings is None:
+                    db.commit()
+                else:
+                    committing = time.monotonic()
+                    claim_timings['sqlite_transaction'] = committing - writing
+                    try:
+                        db.commit()
+                    finally:
+                        claim_timings['sqlite_commit'] = time.monotonic() - committing
             clean = not db.in_transaction
         finally:
             # Closing an unsuccessful handle rolls back its transaction.
@@ -454,6 +474,35 @@ class JobStore:
             if self._owned_snapshot is None or revision>=self._owned_snapshot[0]:
                 self._owned_snapshot=(revision,rows)
         return [dict(row) for row in rows]
+
+    @staticmethod
+    def allocation_owner_key(row):
+        return row['job_id'], row['host_id'], row['attempt_id'], row['request_sha256']
+
+    def allocation_owner_inputs(self, owners):
+        """Read immutable resource inputs by exact attempt before the poll takes its lock."""
+        wanted = {self.allocation_owner_key(row) for row in owners}
+        with self._owned_lock:
+            cached = self._allocation_owner_inputs
+        result = {key: cached[key] for key in wanted if key in cached}
+        missing = wanted - result.keys()
+        if missing:
+            with self._connection() as db:
+                for row in db.execute("""SELECT job_id,host_id,attempt_id,request_sha256,request,
+                    json_extract(eligibility,'$.execution_profiles') AS execution_profiles
+                    FROM jobs WHERE job_id IN (SELECT value FROM json_each(?))""",
+                    (json.dumps([key[0] for key in missing]),)):
+                    key = self.allocation_owner_key(row)
+                    if key in missing:
+                        result[key] = dict(request=json.loads(row['request']),
+                            eligibility=dict(execution_profiles=json.loads(row['execution_profiles'])
+                                             if row['execution_profiles'] is not None else {}))
+        # The request and execution profiles are fixed for the life of an
+        # attempt. Its current state, reservation detail and charge always
+        # come from the fresh compact owner snapshot, never from this cache.
+        with self._owned_lock:
+            self._allocation_owner_inputs = result
+        return result
 
     def queue_rows_delta(self, job_ids, revision, known):
         """Read only queue rows whose durable state changed since the last poll.
@@ -1194,14 +1243,15 @@ class JobStore:
             self._event(db, job_id, 'CANCEL_QUEUED', {'cancellation': cancellation})
             return True
 
-    def claim(self, host_id, slots, cached_prefixes=(), allowed_jobs=None, host_fingerprints=None, *, assignment_detail=None, assignment_details=None, expected=None):
+    def claim(self, host_id, slots, cached_prefixes=(), allowed_jobs=None, host_fingerprints=None, *,
+              assignment_detail=None, assignment_details=None, expected=None, timings=None):
         if not isinstance(host_id, str) or not host_id:
             raise ValueError('Nonempty host_id required')
         if type(slots) is not int or slots < 0:
             raise ValueError('Nonnegative free slots required')
         if slots == 0:
             return []
-        with self._connection(write=True) as db:
+        with self._connection(write=True, claim_timings=timings) as db:
             if allowed_jobs is None:
                 queued = {row['job_id']: row for row in db.execute(
                     f"SELECT * FROM {self._read_jobs} WHERE state='QUEUED' ORDER BY enqueued_epoch,job_id")}

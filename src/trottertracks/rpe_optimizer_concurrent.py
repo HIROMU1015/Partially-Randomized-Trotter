@@ -6595,7 +6595,7 @@ class DistributedExecutor(ConcurrentExecutor):
             s.last_queue_reasons = reasons
 
     @contextmanager
-    def _rpc_queue_lock(self, path, host):
+    def _rpc_queue_lock(self, path, host, *, claim_timings=None):
         waiting = time.monotonic()
         with self.state.cv:
             acquired = time.monotonic()
@@ -6603,24 +6603,26 @@ class DistributedExecutor(ConcurrentExecutor):
                 yield
             finally:
                 held = time.monotonic()-acquired
+                if claim_timings is not None:
+                    claim_timings['lock_wait'] = acquired - waiting
+                    claim_timings['lock_held'] = held
         if acquired-waiting >= 1:
             self.log(event='DISTRIBUTED_RPC_LOCK_WAIT', endpoint=path, host_id=host, seconds=acquired-waiting)
         if held >= 1:
             self.log(event='DISTRIBUTED_RPC_LOCK_HELD', endpoint=path, host_id=host, seconds=held)
 
     @contextmanager
-    def _claim_queue_lock(self, host):
+    def _advisory_claim_timeout(self, host):
         # Never let advisory allocation monopolize the controller for the
         # default 30-second SQLite busy wait. Existing owners are replayed
         # normally; no new owner exists if the claim transaction fails.
         status = dict(busy=False)
         bounded = getattr(self.store, 'bounded_busy_timeout', None)
         if not self._independent_local_host(host) or bounded is None:
-            with self._rpc_queue_lock('/v1/poll', host):
-                yield status
+            yield status
             return
         try:
-            with bounded(2000), self._rpc_queue_lock('/v1/poll', host):
+            with bounded(2000):
                 yield status
         except sqlite3.OperationalError as error:
             if (getattr(error, 'sqlite_errorcode', 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
@@ -6788,13 +6790,14 @@ class DistributedExecutor(ConcurrentExecutor):
         started = checkpoint = time.monotonic()
         cpu_started=time.thread_time()
         phases = {}
+        claim_timings = {}
         def mark(phase):
             nonlocal checkpoint
             now = time.monotonic()
             phases[phase] = now-checkpoint
             checkpoint = now
         try:
-            response = self._poll_prepared(host, value, mark)
+            response = self._poll_prepared(host, value, mark, claim_timings)
             if (host == 'local' and getattr(self, '_controller_rollover_part', None) is not None
                     and not getattr(self, '_controller_poll_ready', False)
                     and not value.get('observe_only') and not response.get('stop')):
@@ -6812,9 +6815,10 @@ class DistributedExecutor(ConcurrentExecutor):
                 mark('reply')
                 self.log(event='POLL_PHASE_TIMING', host_id=host, seconds=seconds, phases=phases,
                          thread_cpu_seconds=time.thread_time()-cpu_started,
-                         observe_only=value.get('observe_only') is True)
+                         observe_only=value.get('observe_only') is True,
+                         **({'claim_breakdown':claim_timings} if claim_timings else {}))
 
-    def _poll_prepared(self, host, value, mark):
+    def _poll_prepared(self, host, value, mark, claim_timings):
         """Plan against current offers, then commit only live claims."""
         from . import rpe_q3_coordinator as Q
         s = self.state
@@ -7226,13 +7230,43 @@ class DistributedExecutor(ConcurrentExecutor):
         publications = []
         standby_claimed = standby_cpu = standby_memory = 0
         latest_policy, latest_error = self._host_admission_policy()
-        with self._claim_queue_lock(host) as claim_status:
+        owner_inputs = None
+        if self._independent_local_host(host):
+            started = time.monotonic()
+            with self._advisory_claim_timeout(host) as prefetch:
+                owner_inputs = self.store.allocation_owner_inputs(row for row in owned if row['host_id'] == host)
+            claim_timings['owner_inputs'] = time.monotonic() - started
+            if prefetch['busy']:
+                for task in eligible:
+                    wait(task, 'SQLITE_QUEUE_BUSY_WAIT')
+                return reply(assignments=assignments, stop=False, probe_rows=challenges, host_admission=admission)
+        with self._advisory_claim_timeout(host) as claim_status, self._rpc_queue_lock(
+                '/v1/poll', host, claim_timings=claim_timings):
+            snapshot_started = time.monotonic()
             stopping = self._user_stop_requested() or s.failure or s.closed or getattr(self,'hchain_priority_pending',False)
             stopping = stopping or (self.pbs_manager and pool is not None
                 and self.pbs_manager.replacement_fenced(host,pbs_offer.get('job_id')))
             stale = self.hosts[host]['poll_started'] != poll_started
             admission_policy, admission_error = latest_policy, latest_error
-            owned_now = self._owned_attempts()
+            owned_now = self._owned_attempts() if not (stale or stopping) else []
+            host_owners = [row for row in owned_now if row['host_id'] == host]
+            if owner_inputs is None:
+                owner_rows = self.store.rows_for(row['job_id'] for row in host_owners)
+            else:
+                owner_rows = {}
+                for row in host_owners:
+                    payload = owner_inputs.get(self.store.allocation_owner_key(row))
+                    if payload is None:
+                        # The next poll can account for the new owner without
+                        # reading full REQUESTs under the allocation lock.
+                        for task in eligible:
+                            wait(task, 'OWNERSHIP_SNAPSHOT_CHANGED')
+                        stale = True
+                        owned_now, host_owners, owner_rows = [], [], {}
+                        break
+                    owner_rows[row['job_id']] = dict(row, detail=json.loads(row['detail']), **payload)
+            planning = time.monotonic()
+            claim_timings['owner_snapshot'] = planning - snapshot_started
             standby_owners = {}
             standby_active = 0
             for row in owned_now:
@@ -7245,7 +7279,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     standby_active += task is not None and task.status == 'RUNNING'
             unresolved = len(owned_now) - len(standby_owners)
             active = s.active - standby_active
-            new_slots = self._offer_free(host, admission_policy, admission_error, owned=owned_now, current_poll=poll_started)
+            new_slots = 0 if stale or stopping else self._offer_free(
+                host, admission_policy, admission_error, owned=owned_now, current_poll=poll_started)
             remaining = max(0, min(slots-len(assignments), new_slots,
                 self.capacity-max(active, unresolved)-len(reserved_for_preferred)))
             resource_pool = pool
@@ -7253,7 +7288,7 @@ class DistributedExecutor(ConcurrentExecutor):
             # Startable assignments keep the existing global capacity limit.
             # The bounded PBS delivery window is separate from running
             # capacity. Actual CPU and RAM are charged at launch.
-            extra = buffer_slots if (may_probe and self._offer_fresh(host)
+            extra = buffer_slots if (not (stale or stopping) and may_probe and self._offer_fresh(host)
                     and self._host_admission(host, admission_policy, admission_error)['accepting']
                     and self._host_admission(host, admission_policy, admission_error)['max_slots'] is None) else 0
             standby_cpu = standby_memory = 0
@@ -7261,11 +7296,10 @@ class DistributedExecutor(ConcurrentExecutor):
             # predicted writes conservatively until a terminal receipt arrives.
             reserved_storage = reserved_memory = new_memory = 0
             resource_owners = self._resource_owners(host, owned_now, value.get('resource_report'))
-            host_owners = [row for row in owned_now if row['host_id'] == host]
-            owner_rows = self.store.rows_for(row['job_id'] for row in host_owners)
             owned_grid = (row['request'] for row in owner_rows.values()
                           if row['state'] in ('ASSIGNED', 'STARTING', 'RUNNING'))
-            upper_grid, deferred_grid = self._upper_grid_backfill(host, queue, rows, owned_grid)
+            upper_grid, deferred_grid = ((set(), set()) if stale or stopping
+                                        else self._upper_grid_backfill(host, queue, rows, owned_grid))
             storage = (value.get('resource_report') or {}).get('storage') or {}
             excluded = {tuple(Path(path).parts[-2:]) for path in storage.get('excluded_paths', ())}
             current_owners = {row['attempt_id'] for row in resource_owners}
@@ -7313,9 +7347,11 @@ class DistributedExecutor(ConcurrentExecutor):
             claim_rows = rows
             class_quotas = (value.get('resource_report') or {}).get('admitted_task_class_slots')
             class_claimed = Counter()
-            cold_predecessors = self._cold_q3_predecessors(host, queue, rows, upper_grid, deferred_grid, value)
+            cold_predecessors = ({} if stale or stopping
+                                 else self._cold_q3_predecessors(host, queue, rows, upper_grid, deferred_grid, value))
             for task in (() if stale or stopping else eligible):
-                if (remaining <= 0 and (not extra or not spare_delivery)) or self._user_stop_requested(): break
+                if remaining <= 0 and (not extra or not spare_delivery):
+                    break
                 if task.status != 'QUEUED': continue
                 upper_probe = task.job.name in upper_grid
                 # Preserve the common version's work-conserving surplus
@@ -7432,9 +7468,12 @@ class DistributedExecutor(ConcurrentExecutor):
                         free_memory -= memory
                         if task.rule['kind'] in Q3_EXECUTION_ROUTE_KINDS:
                             q3_headroom = None
+            claim_timings['resource_plan'] = time.monotonic() - planning
+            # Planning has no durable side effects. Check STOP again before
+            # the single transaction, without reopening the marker per task.
             if planned and not self._user_stop_requested():
                 claimed = self.store.claim(host,len(planned),value.get('cached_prefixes', []),list(planned),
-                    host_fingerprints=fingerprints,assignment_details=details,expected=expected)
+                    host_fingerprints=fingerprints,assignment_details=details,expected=expected,timings=claim_timings)
             for row in claimed:
                 task, standby = planned[row['job_id']]
                 transition_task(s,task,'RUNNING'); task.started = True; task.speculative = not task.demand

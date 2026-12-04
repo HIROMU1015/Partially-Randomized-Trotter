@@ -511,6 +511,31 @@ def test_batched_worker_reports_rollback_whole_transaction_on_io_failure(tmp_pat
     assert sum(e['event']=='RUNNING' for e in store.events())==2
 
 
+def test_allocation_owner_inputs_reuse_exact_attempt_across_state_updates(tmp_path):
+    from unittest.mock import patch
+
+    store = JobStore(tmp_path/'QUEUE.sqlite3')
+    request = dict(request_id='fixture', route={'kind':'artificial'})
+    facts = {'fixed': True}
+    profiles = {'local': {'task_cpu_count': 3}}
+    eligibility = dict(request_sha256=digest(request), eligible_host_ids=['local'],
+                       host_fingerprints={'local':digest(facts)},
+                       execution_profiles=profiles)
+    assert store.reserve('M', 'fixture', request, 1, True, eligibility=eligibility)
+    timings = {}
+    owner, = store.claim('local', 1, host_fingerprints={'fixture':facts}, timings=timings)
+    assert set(timings) == {'sqlite_connection', 'sqlite_begin', 'sqlite_transaction', 'sqlite_commit'}
+    assert min(timings.values()) >= 0
+    key = store.allocation_owner_key(owner)
+    inputs = store.allocation_owner_inputs(store.owned_rows())
+    assert inputs == {key:dict(request=request, eligibility=dict(execution_profiles=profiles))}
+    store.update('local', 'fixture', owner['attempt_id'], 'RUNNING', {'changed':True})
+    running = store.owned_rows()
+    with patch.object(store, '_connection', side_effect=AssertionError('Cached REQUEST should not be read again')):
+        assert store.allocation_owner_inputs(running) == inputs
+    assert store.allocation_owner_inputs([dict(owner, attempt_id='another-attempt')]) == {}
+
+
 def test_controller_reuses_idle_connection_without_sharing_transactions(tmp_path):
     import sqlite3
     import pytest
