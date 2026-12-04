@@ -1093,3 +1093,47 @@ def test_ended_cas_sharing_without_delivery_index_is_lossless(tmp_path):
     assert shared.path(solo).read_bytes()==b'only copy'
     assert not (part/'preparation/BUNDLE_CACHE.jsonl').exists()
     assert delivery.compact(part,apply=True,preserve_referenced=True)['status']=='NO_UNREFERENCED_BUNDLES'
+
+
+def test_delivery_completed_only_and_closed_reference_does_not_pin_private_copy(tmp_path,monkeypatch):
+    import os,sqlite3,time
+    from trottertracks import rpe_pbs_delivery_retention as D, rpe_worker_storage as S
+    molecule=tmp_path/'molecules/H4'
+    current=molecule/('a'*20)/'independent-search/parts/p';old=molecule/('b'*20)/'independent-search/parts/p'
+    terminal='a'*64;orphan='b'*64
+    for part in (current,old):
+        db=part/'distributed/QUEUE.sqlite3';db.parent.mkdir(parents=True)
+        with sqlite3.connect(db) as cx:
+            cx.execute('CREATE TABLE jobs(job_id TEXT, method TEXT, state TEXT, request TEXT)')
+            cx.execute('INSERT INTO jobs VALUES(?,?,?,?)',('done','PREPARATION:signal','CANCELLED',terminal))
+    allocation=old.parents[2]/'allocations/done';allocation.mkdir(parents=True)
+    (allocation/'SESSION_START.json').write_text(json.dumps(dict(job_id='fixture',epoch=1)))
+    (allocation/'SESSION_END.json').write_text(json.dumps(dict(reason='WORKER_EXIT',returncode=0,epoch=2)))
+    (old/'STOP_REQUESTED.json').write_text(json.dumps(dict(reason='PBS_BLOCK_HANDOFF')))
+    (current/'preparation').mkdir();(current/'preparation/BUNDLE_CACHE.jsonl').write_text(''.join(json.dumps(dict(sha256=h))+'\n' for h in (terminal,orphan)))
+    root=current/'distributed/artifacts'
+    for h in (terminal,orphan):
+        p=root/h[:2]/h;p.parent.mkdir(parents=True);p.write_bytes(b'x'*1024**2)
+    monkeypatch.setattr(S,'filesystem_clock',lambda p:(p.stat().st_dev,time.time_ns()+7200*10**9))
+    monkeypatch.setattr(S,'_maintenance_output',lambda *a,**k:'a'*40+' refs/rpe-preparation/input-bundles/inputs-'+'a'*40+'\n')
+    assert {sha for sha,_ in D.candidates(current,True,active=True,completion_only=True)}=={terminal}
+    assert {sha for sha,_ in D.candidates(current,True,active=True)}=={terminal,orphan}
+    # A shared worker copy still has the old terminal locator: protect it.
+    shared=molecule/'cache/artifacts'/terminal[:2]/terminal;shared.parent.mkdir(parents=True)
+    os.link(root/terminal[:2]/terminal,shared)
+    assert D.candidates(current,True,active=True,completion_only=True)==[]
+    shared.unlink()
+    with sqlite3.connect(old/'distributed/QUEUE.sqlite3') as cx:
+        cx.execute("UPDATE jobs SET state='QUEUED'")
+    assert D.candidates(current,True,active=True,completion_only=True)==[]
+    with sqlite3.connect(old/'distributed/QUEUE.sqlite3') as cx:
+        cx.execute("DELETE FROM jobs")
+    with sqlite3.connect(current/'distributed/QUEUE.sqlite3') as cx:
+        cx.execute('ALTER TABLE jobs ADD COLUMN adopted_epoch REAL')
+        cx.execute("UPDATE jobs SET state='ACCEPTED'")
+    assert D.candidates(current,True,active=True,completion_only=True)==[]
+    leaf=current/'jobs/PREPARATION:signal/done';leaf.mkdir(parents=True)
+    (leaf/'OUTCOME.json').write_text(json.dumps(dict(artifacts={})))
+    with sqlite3.connect(current/'distributed/QUEUE.sqlite3') as cx:
+        cx.execute('UPDATE jobs SET adopted_epoch=1')
+    assert {sha for sha,_ in D.candidates(current,True,active=True,completion_only=True)}=={terminal}

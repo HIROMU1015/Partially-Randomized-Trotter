@@ -22,7 +22,7 @@ from collections import OrderedDict
 from weakref import WeakValueDictionary
 import runpy
 
-from .rpe_metadata_bundle import bundle_heads, git, unbundle_objects
+from .rpe_metadata_bundle import bundle_heads, git, unbundle_objects, compact_controller_import_packs
 from .rpe_preparation_artifacts import artifact_path, df_calibration_receipt, file_digest
 
 
@@ -2792,6 +2792,15 @@ class DistributedPreparationBridge:
                             unbundle_objects(repository, path, source=fixed)
                         git(repository, 'cat-file', '-e', bundle['head']+'^{commit}')
                     _set_bundle_ref(repository, result_ref, bundle['head'])
+                # Only the private independent controller is eligible. Never
+                # repack the frozen provider/source repositories. Count
+                # imports instead of listing the pack directory for every leaf.
+                part = Path(self.executor.run_dir)
+                if part.parent.name == 'parts' and part.parent.parent == self.root:
+                    imports = getattr(self, '_controller_pack_imports', 31) + 1
+                    self._controller_pack_imports = imports % 32
+                    if imports >= 32:
+                        compact_controller_import_packs(self.root)
         private = next((old for old,value in request['preparation'].get('path_bindings',{}).items()if value=='@WORK@/private'),None)
         if private:workspaces['private']=Path(private)
         paired_events = (paired_df_event_outputs(request['preparation'], artifacts)

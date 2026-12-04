@@ -5149,6 +5149,107 @@ class DistributedExecutor(ConcurrentExecutor):
                 self.log(event='Q3_TECHNICAL_RECOVERY_HELD', job=job_id, reason=str(error))
             finally:
                 lock.release()
+        self._recover_preparation_failures()
+
+    def _preparation_failure_retry_budget(self, row):
+        """Use the fixed PBS round's preparation budget, never a new grant."""
+        if (row.get('host_id')!='local' or self.run_dir.parent.name!='parts'
+                or self.run_dir.parent.parent.name!='independent-search'):
+            return None
+        try:
+            budgets=getattr(self,'_fixed_preparation_retry_budgets',None)
+            if budgets is None:
+                spec=json.loads((self.run_dir/'ROUND.json').read_bytes())
+                budgets=self._fixed_preparation_retry_budgets=spec['executor']['distributed']['preparation']['budgets']
+            return budgets[row['request']['preparation']['stage']]
+        except (OSError,ValueError,KeyError,TypeError):
+            return None
+
+    def _recover_preparation_failures(self):
+        """Requeue only drained, acknowledged, typed provider failures."""
+        if self.run_dir.parent.name!='parts' or self.run_dir.parent.parent.name!='independent-search':return
+        import fcntl
+        from .rpe_q3_recovery import (read, preparation_failure_retry_reason, evidence_version,
+                                    potential_scientific_evidence, IDENTITY,
+                                    interrupted_preparation_candidate, live_interrupted_preparation_proof)
+        from .rpe_worker_storage import filesystem_clock
+        s=self.state
+        for row in self.store.pending_preparation_failure_retries():
+            if self._user_stop_requested() or s.closed or s.failure or not s.approved:
+                return
+            job_id,method,attempt=(row[k] for k in ('job_id','method','attempt_id'))
+            job=self.run_dir/'jobs'/method/job_id
+            lock=self.transfer_locks[hash((job_id,attempt))%len(self.transfer_locks)]
+            if not lock.acquire(blocking=False):continue
+            try:
+                def hold(reason):
+                    with s.cv:
+                        if self.store.hold_preparation_failure_retry(job_id,attempt,reason):
+                            self.log(event='PREPARATION_RETRY_HELD',job=job_id,reason=reason)
+                            s.cv.notify_all()
+                budget=self._preparation_failure_retry_budget(row)
+                if budget!='UNLIMITED':
+                    hold('FIXED_PREPARATION_BUDGET_NOT_UNLIMITED');continue
+                worker=self.run_dir/'worker'/job_id/attempt
+                if worker.resolve()!=worker or not worker.is_dir() or not (worker/'WORKER_PROCESS.lock').is_file():
+                    hold('PREPARATION_ATTEMPT_UNAVAILABLE');continue
+                interrupted=row['state']=='UNKNOWN'
+                if interrupted and not interrupted_preparation_candidate(row):
+                    hold('PREPARATION_INTERRUPTION_PROOF_CHANGED');continue
+                marker=worker/'WORKER_STATE.json' if interrupted else job/'OUTCOME.json'
+                if not marker.is_file():continue  # acceptance may precede publication
+                count=self.store.preparation_retry_count(job_id)
+                info=marker.stat();clock=filesystem_clock(marker.parent)
+                if (clock is None or clock[0]!=info.st_dev or
+                        clock[1]-info.st_mtime_ns<min(1800,30*2**min(count,6))*10**9):continue
+                with (worker/'WORKER_PROCESS.lock').open('rb') as process_lock:
+                    fcntl.flock(process_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    if interrupted:
+                        versions={}
+                        proof=live_interrupted_preparation_proof(row,worker,job,
+                            self.run_dir/'distributed/transfers'/job_id/attempt,versions)
+                        if proof is None:
+                            hold('PREPARATION_INTERRUPTED_EVIDENCE_NOT_RETRYABLE');continue
+                        commit=self.store.commit_interrupted_preparation_retry
+                    else:
+                        reason=preparation_failure_retry_reason(row,job)
+                        if reason!=row['detail'].get('preparation_retry_reason'):
+                            hold('PREPARATION_FAILURE_PROOF_CHANGED');continue
+                        state=read(worker/'WORKER_STATE.json') or {}
+                        if state.get('state')!='TRANSFERRED':continue  # allow normal acknowledgement/resend
+                        assignment=read(worker/'ASSIGNMENT.json') or {}
+                        if (any(assignment.get(k)!=row[k] for k in IDENTITY)
+                                or assignment.get('host_id')!=row['host_id']
+                                or read(worker/'OUTCOME.json')!=read(marker)
+                                or any((worker/name).exists() for name in ('STOP','STOP.json','PBS_ATTEMPT_STOP_REQUEST.json',
+                                                                          'PBS_ATTEMPT_INTERRUPTED.json','RESULT.json'))):
+                            hold('PREPARATION_ATTEMPT_EVIDENCE_OR_OWNER_CHANGED');continue
+                        # The failed manifest is empty; retain uncollected output.
+                        if any(not (path:=worker/name).is_relative_to(worker) or path.resolve()!=path
+                               or path.is_file() or potential_scientific_evidence(path)
+                               for name in row['request']['preparation'].get('outputs',())):
+                            hold('PREPARATION_UNCOLLECTED_EVIDENCE');continue
+                        versions={p:evidence_version(p) for p in (job,marker,job/'PREPARATION_RECEIPT.json',
+                            job/'PROCESS_RETURN.json',worker/'WORKER_STATE.json',worker/'OUTCOME.json',worker/'ASSIGNMENT.json')}
+                        proof=dict(reason=reason,scientific_execution_started=True,operator_stop=False,
+                                   **{k:row[k] for k in IDENTITY})
+                        commit=self.store.commit_preparation_failure_retry
+                    with s.cv:
+                        if self._user_stop_requested() or s.closed or s.failure:return
+                        task=s.tasks.get(job)
+                        if task is not None and (task.status=='RUNNING' or not task.event.is_set()):continue
+                        if not commit((row,proof,count,versions),budget,job):continue
+                        s.tasks.pop(job,None);self.uncounted.discard(job)
+                        self.preparation_holds.pop(job_id,None)
+                        self._restore_task(self.store.row(job_id),demand=True)
+                        self.log(event='PREPARATION_TECHNICAL_REDISPATCH',job=job_id,original_attempt_id=attempt,
+                                 reason=proof.get('exit_reason',proof['reason']))
+                        s.cv.notify_all()
+            except BlockingIOError:
+                continue
+            except (OSError,ValueError,KeyError,TypeError,sqlite3.Error) as error:
+                self.log(event='PREPARATION_RETRY_DEFERRED',job=job_id,reason=str(error))
+            finally:lock.release()
 
     def _schedule_local_technical_q3_recovery(self):
         """One independent scan; ordinary local claims need not await it."""
@@ -5598,6 +5699,18 @@ class DistributedExecutor(ConcurrentExecutor):
                         return hold
             finally: self.for_method(row['method']).log(event='DEPENDENCY_WAIT_END',job=job_id)
             row = self.store.row(job_id)
+        from .rpe_q3_recovery import interrupted_preparation_candidate
+        def retry_pending(row):
+            return (row['state']=='ACCEPTED' and row['detail'].get('preparation_retry_reason') is not None
+                    or interrupted_preparation_candidate(row) and self._preparation_failure_retry_budget(row)=='UNLIMITED')
+        if retry_pending(row):
+            if not wait:return None
+            with self.state.cv:
+                while retry_pending(row):
+                    if self._user_stop_requested() or self.state.closed or self.state.failure is not None:
+                        return dict(status='PREPARATION_WAIT_INTERRUPTED',job_id=job_id,calls=0,preparation_calls=0)
+                    self.state.cv.wait(.2);row=self.store.row(job_id)
+            return self.preparation_result(job_id,wait=wait,adopt=adopt,materialize=materialize)
         if row['state'] == 'ACCEPTED':
             job = self.run_dir/'jobs'/row['method']/job_id
             try:
@@ -5622,6 +5735,8 @@ class DistributedExecutor(ConcurrentExecutor):
         row = self.store.row(job_id)
         if row is None or row['state'] != 'ACCEPTED' or self._preparation_request(row['request']) is None:
             raise ValueError('Only a received preparation result can be adopted')
+        if row['detail'].get('preparation_retry_reason') is not None:
+            raise ValueError('Preparation has a pending technical retry')
         job = self.run_dir/'jobs'/row['method']/job_id
         outcome = json.loads((job/'OUTCOME.json').read_text())
         if self.store.adopt(job_id):
@@ -7309,9 +7424,14 @@ class DistributedExecutor(ConcurrentExecutor):
             # write transaction. The per-attempt lock spans staging to publication.
             diagnostic = outcome.get('failure_diagnostic') if preparation else None
             failure_phase = diagnostic.get('phase') if isinstance(diagnostic, dict) else None
+            retry_options={}
+            if preparation and outcome['status']=='PREPARATION_FAILED' and self._preparation_failure_retry_budget(row)=='UNLIMITED':
+                from .rpe_q3_recovery import preparation_failure_retry_reason
+                if reason:=preparation_failure_retry_reason(row,transfer):
+                    retry_options['preparation_retry_reason']=reason
             accepted, duplicate = self.store.complete_hashed(
                 host, job_id, attempt, row['request_sha256'], completion_sha, outcome_status=outcome['status'],
-                failure_phase=failure_phase)
+                failure_phase=failure_phase,**retry_options)
             lock_wait = time.monotonic()-verified
             # Staging is durable and the attempt lock still owns this publication.
             # An unrelated poll or completion need not wait for file copies.

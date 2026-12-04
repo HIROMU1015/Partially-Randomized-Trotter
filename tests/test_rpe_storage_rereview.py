@@ -35,8 +35,32 @@ def test_active_shared_metadata_compacts_exact_pack_union(tmp_path):
     with lock.open('r+b') as owner:
         fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
         assert S._compact_metadata_root(root,tmp_path,(),None,live=True)==0
-    with patch.object(S,'_exchange_pack_directories',side_effect=AssertionError('live exchange forbidden')):
+    original_output=S._maintenance_output
+    staged=[]
+    before_names={p.name for p in pack.iterdir()}
+    def raced(command,**kw):
+        if 'pack-objects' in command:
+            with lock.open('rb') as owner:
+                fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                new=git('hash-object','-w','--stdin',input=b'new import during compaction').strip()
+                git('pack-objects',str(pack/'pack'),input=new+b'\n')
+        return original_output(command,**kw)
+    with patch.object(S,'_maintenance_output',side_effect=raced):
+        assert S._compact_metadata_root(root,tmp_path,(),None,live=True)==0
+    assert before_names<={p.name for p in pack.iterdir()}
+    original=S._packed_objects(pack)
+    def output(command,**kw):
+        if 'pack-objects' in command:
+            # An importer can acquire its ordinary lock during the costly
+            # pack build; it is held only at the publication boundary.
+            with lock.open('rb') as owner:
+                fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            staged.append(True)
+        return original_output(command,**kw)
+    with patch.object(S,'_exchange_pack_directories',side_effect=AssertionError('live exchange forbidden')), \
+         patch.object(S,'_maintenance_output',side_effect=output):
         assert S._compact_metadata_root(root,tmp_path,(),None,live=True)>0
+    assert staged
     assert S._packed_objects(pack)==original
     assert len(list(pack.glob('*.pack')))==1
     assert git('cat-file','blob',shared.decode())==b'fixed payload'*32768
@@ -215,9 +239,10 @@ def test_ended_subtotal_reuse_has_generation_and_time_bounds(tmp_path, monkeypat
     record=json.loads(cache.read_bytes())
     record['epoch']-=S.HISTORICAL_STORAGE_RECHECK+1
     cache.write_text(json.dumps(record))
-    assert measure()[0] is None
-    assert not cache.exists()
-    assert measure()[0] is not None
+    renewed,seen=measure()
+    assert renewed is not None and not seen[str(old)]['reused']
+    assert cache.exists() and len(scans)==5
+    assert measure()[1][str(old)]['reused'] and len(scans)==6
     (old/'allocations/new').mkdir()
     assert measure()[0] is None  # A new owner invalidates the ended scope.
 
@@ -354,3 +379,49 @@ def test_large_maintenance_input_remains_cancellable():
     finally:
         timer.cancel();timer.join()
     assert time.monotonic()-started<5
+
+
+def test_native_geometric_controller_repack_keeps_unreachable_and_kept_objects(tmp_path):
+    from trottertracks.rpe_metadata_bundle import compact_controller_import_packs
+    repo=tmp_path/'independent-search';repo.mkdir()
+    def git(*args,**kw):return subprocess.check_output(['git','-C',str(repo),*args],stderr=subprocess.PIPE,**kw)
+    git('init','-q');pack=repo/'.git/objects/pack'
+    oids=[];names=[]
+    for n in range(12):
+        oid=git('hash-object','-w','--stdin',input=bytes([n])*512).strip();oids.append(oid)
+        name=git('pack-objects',str(pack/'pack'),input=oid+b'\n').strip().decode();names.append(name)
+    git('prune-packed')
+    keep=pack/('pack-'+names[0]+'.keep');keep.touch()
+    original=S._packed_objects(pack)
+    with (repo/'.git/rpe-controller-repack.lock').open('a+b') as owner:
+        fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert not compact_controller_import_packs(repo,minimum=4)
+        assert len(list(pack.glob('*.pack')))==12
+    assert compact_controller_import_packs(repo,minimum=4)
+    assert len(list(pack.glob('*.pack')))<12 and keep.is_file()
+    assert S._packed_objects(pack)==original
+    for n,oid in enumerate(oids):assert git('cat-file','blob',oid.decode())==bytes([n])*512
+
+
+def test_ended_legacy_index_shares_native_base_and_preserves_stage(tmp_path):
+    src=tmp_path/'src';src.mkdir()
+    def git(repo,*args,**kw):return subprocess.check_output(['git','-C',str(repo),'-c','user.name=fixture','-c','user.email=f@example.invalid',*args],stderr=subprocess.PIPE,**kw)
+    git(src,'init','-q')
+    for n in range(500): (src/f'common-file-{n:04d}.txt').write_text(str(n))
+    git(src,'add','.');git(src,'commit','-qm','base');source=git(src,'rev-parse','HEAD').decode().strip()
+    bases=[];private=[];cache=tmp_path/'index-cache'
+    for n in range(2):
+        repo=tmp_path/f'candidate-{n}';git(src,'clone','-q','--no-hardlinks',str(src),str(repo))
+        (repo/'generated').write_text(str(n));git(repo,'add','generated');git(repo,'commit','-qm','candidate')
+        git(repo,'update-index','--index-version=4');index=repo/'.git/index';old=index.stat().st_size
+        expected=git(repo,'ls-files','--stage','-v','-z');head=git(repo,'rev-parse','HEAD')
+        amount=S.compact_legacy_provider_index(repo,source,cache,minimum=1)
+        assert index.stat().st_size<old//2 and git(repo,'ls-files','--stage','-v','-z')==expected
+        assert git(repo,'rev-parse','HEAD')==head and git(repo,'status','--porcelain')==b''
+        base,=list((repo/'.git').glob('sharedindex.*'));bases.append(base);private.append(index)
+        if n:assert amount>0
+    assert bases[0].samefile(bases[1]) and not private[0].samefile(private[1])
+    # A dirty staged index must be preserved, not silently rebuilt.
+    git(repo,'update-index','--no-split-index');(repo/'generated').write_text('dirty');git(repo,'add','generated')
+    original=index.read_bytes();assert S.compact_legacy_provider_index(repo,source,cache,minimum=1)==0
+    assert index.read_bytes()==original

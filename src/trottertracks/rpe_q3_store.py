@@ -732,6 +732,43 @@ class JobStore:
             return False
         return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
 
+    def pending_preparation_failure_retries(self):
+        with self._connection() as db:
+            return [self._decoded(row) for row in db.execute(f"""SELECT * FROM {self._read_jobs}
+                WHERE adopted_epoch IS NULL AND method LIKE 'PREPARATION:%' AND host_id='local'
+                  AND (state='ACCEPTED' AND json_extract(detail,'$.preparation_retry_reason') IS NOT NULL
+                    OR state='UNKNOWN' AND json_extract(detail,'$.resource_released')=1
+                       AND json_extract(detail,'$.pbs_attempt_exit.session_ended')=1
+                       AND json_extract(detail,'$.pbs_attempt_exit.operator_stop')=0
+                       AND json_extract(detail,'$.preparation_retry_hold') IS NULL)""")]
+
+    def preparation_retry_count(self, job_id):
+        with self._connection() as db:
+            return db.execute("SELECT count(*) FROM events WHERE job_id=? AND event='PREPARATION_RELEASE_REQUEUED'",
+                              (job_id,)).fetchone()[0]
+
+    def commit_preparation_failure_retry(self, plan, budget, directory):
+        row,proof,_,_=plan
+        if (row.get('state')!='ACCEPTED' or row.get('adopted_epoch') is not None
+                or not row.get('method','').startswith('PREPARATION:') or budget!='UNLIMITED'
+                or proof.get('reason')!=row.get('detail',{}).get('preparation_retry_reason')):
+            return False
+        return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
+
+    def hold_preparation_failure_retry(self, job_id, attempt_id, reason):
+        """Expose the original failure if an exact retry proof cannot be made."""
+        with self._connection(write=True) as db:
+            row=self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?',(job_id,)).fetchone())
+            if (not row or row['state'] not in ('ACCEPTED','UNKNOWN') or row['attempt_id']!=attempt_id
+                    or row['state']=='ACCEPTED' and 'preparation_retry_reason' not in row['detail']
+                    or row['detail'].get('preparation_retry_hold')):
+                return False
+            detail=dict(row['detail']);detail.pop('preparation_retry_reason',None)
+            detail['preparation_retry_hold']=reason
+            db.execute('UPDATE jobs SET detail=? WHERE job_id=?',(canonical(detail),job_id))
+            self._event(db,job_id,'PREPARATION_RETRY_HELD',dict(attempt_id=attempt_id,reason=reason))
+            return True
+
     def _commit_attempt_retry(self, plan, budget, directory, *, event):
         """Revalidate the exact observed owner and budget before retiring the attempt."""
         from .rpe_q3_recovery import archive_attempt, evidence_version
@@ -1201,6 +1238,8 @@ class JobStore:
         # Preserve the exact operational envelope while replay is still
         # possible. A worker's status detail is not a new assignment.
         detail = dict(detail or {})
+        if state==old['state']=='UNKNOWN' and 'preparation_retry_hold' in previous:
+            detail['preparation_retry_hold']=previous['preparation_retry_hold']
         if 'preparation_workload' in previous:
             # The controller and worker must account for the same immutable
             # workload class for the entire owned attempt, not only replay.
@@ -1227,7 +1266,7 @@ class JobStore:
         return self.complete_hashed(host_id, job_id, attempt_id, request_sha256, digest(files))
 
     def complete_hashed(self, host_id, job_id, attempt_id, request_sha256, completion_sha, *, outcome_status=None,
-                        failure_phase=None):
+                        failure_phase=None, preparation_retry_reason=None):
         """Commit a receipt whose bytes the controller already validated and hashed."""
         with self._connection(write=True) as db:
             old = self._owned(db, host_id, job_id, attempt_id)
@@ -1245,6 +1284,10 @@ class JobStore:
                 detail['outcome_status'] = outcome_status
             if failure_phase is not None:
                 detail['failure_phase'] = failure_phase
+            if preparation_retry_reason is not None:
+                if not old['method'].startswith('PREPARATION:') or outcome_status!='PREPARATION_FAILED':
+                    raise ValueError('Preparation retry requires a failed preparation receipt')
+                detail['preparation_retry_reason']=preparation_retry_reason
             db.execute("UPDATE jobs SET state='ACCEPTED',completion_sha256=?,completed_epoch=?,updated_epoch=?,detail=? WHERE job_id=?",
                        (completion_sha, now, now, canonical(detail), job_id))
             self._event(db, job_id, 'ACCEPT', dict(host_id=host_id, attempt_id=attempt_id))
@@ -1273,9 +1316,11 @@ class JobStore:
 
     def adopt(self, job_id, *, summary=None):
         with self._connection(write=True) as db:
-            old = db.execute('SELECT state,adopted_epoch FROM jobs WHERE job_id=?', (job_id,)).fetchone()
+            old = db.execute('SELECT state,adopted_epoch,detail FROM jobs WHERE job_id=?', (job_id,)).fetchone()
             if old is None or old['state'] != 'ACCEPTED':
                 raise ValueError('Only an accepted result can be adopted')
+            if json.loads(old['detail']).get('preparation_retry_reason') is not None:
+                raise ValueError('Preparation has a pending technical retry')
             if old['adopted_epoch'] is not None:
                 return False
             db.execute('UPDATE jobs SET adopted_epoch=? WHERE job_id=?', (time.time(), job_id))

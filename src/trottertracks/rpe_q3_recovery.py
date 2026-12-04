@@ -45,6 +45,80 @@ def terminal_log_reason(path):
         return None
 
 
+def preparation_failure_retry_reason(row, directory):
+    """A transferred, drained provider failure, not a scientific result.
+
+    Do not infer OOM from exit code 137 or from a generic PREPARATION_FAILED.
+    Partial outputs and any explicit STOP remain in the original path.
+    """
+    directory=Path(directory)
+    if (row.get('method') not in ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
+            or row.get('host_id')!='local' or not row.get('attempt_id')
+            or row.get('adopted_epoch') is not None or retry_blocked_by_detail(row.get('detail'))):
+        return None
+    outcome=read(directory/'OUTCOME.json') or {}
+    provider=read(directory/'PREPARATION_RECEIPT.json') or {}
+    receipt=read(directory/'PROCESS_RETURN.json') or {}
+    prep=row['request']['preparation']
+    diag=outcome.get('failure_diagnostic') or {}
+    if not isinstance(diag,dict):return None
+    if (outcome.get('status')!='PREPARATION_FAILED' or outcome.get('request_id')!=row['job_id']
+            or outcome.get('request_sha256')!=row['request_sha256'] or outcome.get('stage')!=prep['stage']
+            or outcome.get('source_manifest')!=prep['source'] or outcome.get('artifacts')!={}
+            or outcome.get('git_bundles')!=[] or diag.get('phase')!='PROVIDER_RETURN'
+            or diag.get('provider')!=prep.get('provider') or diag.get('scientific_body_started') is not True
+            or diag.get('returned_artifacts')!=0 or provider.get('provider_session_drained') is not True
+            or provider.get('source')!=prep['source'] or provider.get('automatic_retry') is not False
+            or receipt.get('automatic_retry') is not False
+            or (provider.get('returncode'),provider.get('signal')) != (diag.get('returncode'),diag.get('signal'))
+            or not retryable_reason(outcome.get('failure_summary')) or potential_scientific_evidence(directory)):
+        return None
+    if provider.get('returncode') is None and provider.get('signal')==9:
+        return 'WORKER_ABNORMAL_SIGNAL_9'
+    if type(provider.get('returncode')) is int and provider['returncode']!=0 and provider.get('signal') is None:
+        return technical_exception_reason(outcome.get('failure_summary'))
+    return None
+
+
+def interrupted_preparation_candidate(row):
+    detail=row.get('detail') or {};proof=detail.get('pbs_attempt_exit') or {}
+    return (isinstance(proof,dict) and row.get('state')=='UNKNOWN' and row.get('host_id')=='local' and row.get('attempt_id')
+            and row.get('method') in ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
+            and detail.get('resource_released') is True and not detail.get('preparation_retry_hold')
+            and proof.get('session_ended') is True and proof.get('operator_stop') is False
+            and all(proof.get(k)==row.get(k) for k in IDENTITY) and not retry_blocked_by_detail(detail))
+
+
+def live_interrupted_preparation_proof(row, worker, job, transfer, versions):
+    """Same ended-supervisor evidence as the release reconciler, without waiting for the keeper."""
+    if not interrupted_preparation_candidate(row):return None
+    worker,job,transfer=map(Path,(worker,job,transfer))
+    owner=read(worker/'PBS_ATTEMPT_OWNER.json') or {}
+    assignment=read(worker/'ASSIGNMENT.json') or {}
+    state=read(worker/'WORKER_STATE.json') or {}
+    proof=row['detail']['pbs_attempt_exit']
+    receipt=read(worker/'PROCESS_RETURN.json') or {}
+    exit_reason=interrupted_signal(receipt)
+    if (not exit_reason or receipt.get('automatic_retry') is not False
+            or state.get('state')!='UNKNOWN' or state.get('detail',{}).get('pbs_attempt_exit')!=proof
+            or state['detail'].get('resource_released') is not True
+            or any(owner.get(k)!=proof.get(k) or proof.get(k) is None for k in
+                   (*IDENTITY,'allocation_dir','token','pbs_job_id','clock_id','supervisor_pid'))
+            or any(assignment.get(k)!=row[k] for k in IDENTITY) or assignment.get('request')!=row['request']
+            or owner['supervisor_pid']!=(read(worker/'SUPERVISOR_STARTED.json') or {}).get('pid')
+            or any((worker/name).exists() for name in ('PBS_RELEASE_HANDOFF_RETRY.json','PBS_ATTEMPT_STOP_REQUEST.json',
+                                                       'PBS_ATTEMPT_INTERRUPTED.json'))):return None
+    if any(potential_scientific_evidence(p) or any((p/name).exists() for name in
+            ('OUTCOME.json','API_RETURN.json','PREPARATION_RECEIPT.json','COLLECTED_OUTCOME.json'))
+           for p in (worker,job,transfer)):return None
+    outputs=row['request']['preparation'].get('outputs') or []
+    if not outputs or any(not isinstance(n,str) or Path(n).is_absolute() or '..' in Path(n).parts
+                          or (worker/n).exists() for n in outputs):return None
+    if retry_blocked_by_saved_evidence((worker,job,transfer),versions=versions):return None
+    return dict(proof,reason='PBS_SAME_RUN_PREPARATION_INTERRUPTED',exit_reason=exit_reason,
+                scientific_execution_started=True)
+
+
 def potential_scientific_evidence(directory, *, allow_attempt_stop=False):
     """Never discard a result or STOP awaiting collection/validation."""
     import os

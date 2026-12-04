@@ -962,12 +962,15 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
             saved = {}
         if not isinstance(saved,dict):
             saved = {}
-        if saved.get('policy') == identity and saved.get('generation') == binding:
-            age=fixed_sample_age(cache,before,saved,max_age=HISTORICAL_STORAGE_RECHECK,
-                                 clock_field='clock',epoch_field='epoch')
-            if age is None:
-                cache.unlink(missing_ok=True)
-                return None  # Periodic exact joint reconciliation.
+        age = (fixed_sample_age(cache,before,saved,max_age=HISTORICAL_STORAGE_RECHECK,
+                               clock_field='clock',epoch_field='epoch')
+               if saved.get('policy') == identity and saved.get('generation') == binding else None)
+        if (age is None and saved.get('generation')==binding and report.get('reclaim_pending')):
+            # A separate-scope estimate can overcount hardlinks. A periodic
+            # exact joint measurement is still useful under cleanup pressure.
+            cache.unlink(missing_ok=True)
+            return None
+        if age is not None:
             historical_epoch=time.time()-age
             subtotal = saved['bytes']
             if type(subtotal) is not int or subtotal < 0:
@@ -975,8 +978,10 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
             historical_loss = max(0,saved['free_bytes']-free)
             reused = True
         else:
-            # First measurement of this closed generation. No extra scan of
-            # active trees: the two disjoint scans replace one joint walk.
+            # First measurement or expired lease. Renew in the two disjoint
+            # scans (conservative for cross-scope links) instead of a joint
+            # full walk now AND a second full walk on the next sample. The
+            # exact joint walk remains mandatory near the hard reserve.
             old = {}
             subtotal = _parallel_used_bytes(binding,timeout=timeout,excluded_paths=(),observations=old)
             if generation() != binding:
@@ -1252,6 +1257,92 @@ def compact_provider_source(workspace, source, *, metadata_cache=None):
         if stat_result.st_nlink == 1:
             reclaimed += stat_result.st_blocks*512
     return reclaimed
+
+
+def compact_legacy_provider_index(workspace, source, cache, *, minimum=1024**2):
+    """Convert an ended clean full index to Git's native shared split index.
+
+    The caller holds the ended part's owner lock. This changes only derived
+    Git index metadata, never HEAD, staged content, the worktree or objects.
+    Even old Git readers can open the same original index path.
+    """
+    workspace,cache=Path(workspace),Path(cache)
+    directory=workspace/'.git';index=directory/'index'
+    if (directory.resolve()!=directory or index.resolve()!=index or cache.resolve()!=cache
+            or not index.is_file() or (directory/'index.lock').exists()
+            or list(directory.glob('sharedindex.*'))):return 0
+    before=index.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink!=1 or before.st_size<minimum:return 0
+    def command(*args, index_path=index, data=None):
+        env=dict(os.environ,GIT_INDEX_FILE=str(index_path))
+        return _maintenance_output(['git','-c','core.splitIndex=true','-c','splitIndex.maxPercentChange=100',
+            '-c','splitIndex.sharedIndexExpire=never',*args],cwd=workspace,env=env,input=data,
+            stderr=subprocess.PIPE,timeout=60)
+    def rows(index_path):
+        values={}
+        for record in command('ls-files','--stage','-v','-z',index_path=index_path).split(b'\0'):
+            if not record:continue
+            meta,name=record.split(b'\t',1);flag,mode,oid,stage=meta.split()
+            if flag!=b'H' or stage!=b'0' or name in values:raise ValueError('Nonordinary provider index')
+            values[name]=(mode,oid)
+        return values
+    original=rows(index)
+    head={}
+    for record in command('ls-tree','-r','-z','HEAD').split(b'\0'):
+        if not record:continue
+        meta,name=record.split(b'\t',1);mode,_,oid=meta.split();head[name]=(mode,oid)
+    if original!=head or command('ls-files','--resolve-undo','-z'):return 0
+    cache.mkdir(parents=True,exist_ok=True)
+    if cache.resolve()!=cache or cache.stat().st_dev!=before.st_dev:return 0
+    temporary=directory/('.index-split-'+uuid.uuid4().hex)
+    published=False;created_base=None
+    try:
+        command('read-tree',source,index_path=temporary)
+        command('update-index','--split-index',index_path=temporary)
+        baseline=rows(temporary)
+        zero=b'0'*len(next(iter(original.values()))[1]) if original else b'0'*40
+        changes=[b'0 '+zero+b'\t'+name+b'\0' for name in baseline.keys()-original.keys()]
+        changes.extend(mode+b' '+oid+b'\t'+name+b'\0' for name,(mode,oid) in original.items()
+                       if baseline.get(name)!=(mode,oid))
+        if changes:command('update-index','-z','--index-info',index_path=temporary,data=b''.join(changes))
+        if rows(temporary)!=original:raise ValueError('Split index differs from original stage entries')
+        bases=list(directory.glob('sharedindex.*'))
+        if len(bases)!=1 or not re.fullmatch(r'sharedindex\.[0-9a-f]{40,64}',bases[0].name):return 0
+        base=bases[0];saved=cache/base.name
+        if base.is_symlink() or not base.is_file():return 0
+        if temporary.stat().st_size>=before.st_size//2:return 0
+        if not (saved.exists() or saved.is_symlink()):
+            if temporary.stat().st_blocks+base.stat().st_blocks>before.st_blocks+128:return 0
+            base.chmod(stat.S_IMODE(base.stat().st_mode)&~0o222)
+            try:os.link(base,saved);created_base=saved
+            except FileExistsError:pass
+            new_base=base.stat().st_blocks*512 if base.samefile(saved) else 0
+        else:new_base=0
+        if (saved.resolve()!=saved or not saved.is_file() or saved.stat().st_mode&0o222):return 0
+        if not base.samefile(saved):
+            with saved.open('rb') as a,base.open('rb') as b:
+                if hashlib.file_digest(a,'sha256').digest()!=hashlib.file_digest(b,'sha256').digest():return 0
+            link=base.with_name('.shared-index-'+uuid.uuid4().hex)
+            try:os.link(saved,link);os.replace(link,base)
+            finally:link.unlink(missing_ok=True)
+        def identity(info):return (info.st_dev,info.st_ino,info.st_size,info.st_mode,info.st_nlink,
+                                   info.st_mtime_ns,info.st_ctime_ns)
+        if (identity(index.lstat())!=identity(before) or (directory/'index.lock').exists() or storage_stopping()):return 0
+        temporary.chmod(stat.S_IMODE(before.st_mode))
+        with temporary.open('rb') as data:os.fsync(data.fileno())
+        # Publish after the shared base and its directory are durable.
+        _sync_directory(cache);_sync_directory(directory)
+        after=temporary.stat().st_blocks*512
+        os.replace(temporary,index);published=True;_sync_directory(directory)
+        return max(0,before.st_blocks*512-after-new_base)
+    finally:
+        temporary.unlink(missing_ok=True)
+        if not published:
+            for base in directory.glob('sharedindex.*'):
+                base.unlink(missing_ok=True)
+            if created_base is not None:
+                with suppress(FileNotFoundError):
+                    if created_base.stat().st_nlink==1:created_base.unlink()
 
 
 def _restore_shared_provider_files(workspace, record, missing):
@@ -2069,7 +2160,8 @@ def _compact_metadata_packs(policy, spools, pbs_runs):
     return 0, 0
 
 
-def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=False, diagnostics=None, live=False):
+def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=False, diagnostics=None, live=False,
+                            publish_lock=None):
     entries = list(directory.iterdir())
     if any(path.resolve() != path or not path.is_file() or path.suffix not in ('.pack', '.idx', '.rev')
            for path in entries):
@@ -2130,10 +2222,22 @@ def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=Fa
         # With the ended owner and IMPORT lock held, publish the verified
         # union before retiring ANY old pack. An interrupted publication
         # leaves the old objects or the verified new union, never a gap.
-        return _publish_compacted_pack_set(stage,directory,original_stats)
+        if publish_lock is not None:
+            for path in stage.iterdir():
+                with path.open('rb') as data:os.fsync(data.fileno())
+        with ExitStack() as ownership:
+            if publish_lock is not None:
+                owner=ownership.enter_context(publish_lock.open('r+b'))
+                fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                # The import lock is intentionally acquired only here. An
+                # additive import during staging invalidates the snapshot;
+                # no old pack is removed by that unsuccessful pass.
+                if not os.path.samestat(os.fstat(owner.fileno()),publish_lock.lstat()):
+                    return 0
+            return _publish_compacted_pack_set(stage,directory,original_stats,staged_synced=publish_lock is not None)
 
 
-def _publish_compacted_pack_set(stage,directory,original_stats):
+def _publish_compacted_pack_set(stage,directory,original_stats,*,staged_synced=False):
     def identity(info):
         return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_mode)
     existing={p.name:p.lstat() for p in directory.iterdir()}
@@ -2144,8 +2248,8 @@ def _publish_compacted_pack_set(stage,directory,original_stats):
     new_names={p.name for p in new}
     for path in new:
         destination=directory/path.name
-        with path.open('rb') as data:
-            os.fsync(data.fileno())
+        if not staged_synced:
+            with path.open('rb') as data:os.fsync(data.fileno())
         try:
             os.link(path,destination)
         except FileExistsError:
@@ -2805,10 +2909,23 @@ def _compact_metadata_root(root, scratch_root, excluded, stop, *, live=False):
                 except FileNotFoundError:
                     pass
                 details={}
-                amount=_compact_pack_directory(directory,scratch_root,allow_publish_replace=True,diagnostics=details,live=live)
-                reclaimed+=amount
-                if amount or details.get('no_savings'):
-                    atomic_json(marker,dict(inventory=inventory()))
+                if not live:
+                    amount=_compact_pack_directory(directory,scratch_root,allow_publish_replace=True,diagnostics=details)
+                    reclaimed+=amount
+                    if amount or details.get('no_savings'):
+                        atomic_json(marker,dict(inventory=inventory()))
+                    continue
+            # Imports are additive and old packs remain available while the
+            # verified union is built. Only publication needs IMPORT.lock.
+            # If another import wins the race, defer instead of blocking it.
+            amount=_compact_pack_directory(directory,scratch_root,allow_publish_replace=True,
+                diagnostics=details,live=True,publish_lock=lock)
+            reclaimed+=amount
+            if details.get('no_savings'):
+                with lock.open('r+b') as owner:
+                    fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    if inventory()==before:
+                        atomic_json(marker,dict(inventory=before))
         except (OSError,ValueError,subprocess.SubprocessError):
             continue
     return reclaimed
@@ -3117,14 +3234,20 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
                 for workspace in sorted(workspaces):
                     if reclaimed >= target or (stop is not None and stop.is_set()):
                         return compacted, reclaimed
-                    if (any(path.is_relative_to(workspace) or workspace.is_relative_to(path) for path in protected)
-                            or (workspace.parent/'RETAINED_PROVIDER_SOURCE.json').exists()):
+                    if any(path.is_relative_to(workspace) or workspace.is_relative_to(path) for path in protected):
                         continue
                     try:
                         source = read(workspace.parent/'PROVIDER_SOURCE.json')['source']
                         if not re.fullmatch(r'[a-f0-9]{40,64}', source):
                             continue
-                        freed = compact_provider_source(workspace, source, metadata_cache=cache)
+                        freed=0
+                        from .pf_candidate_space import PORT_SOURCE
+                        index_cache=part.parents[3]/'cache/pf-shared-index-v1'
+                        if (source==PORT_SOURCE and run_molecule(part.parents[2])
+                                and not _overlaps_exclusion(index_cache,excluded)):
+                            freed+=compact_legacy_provider_index(workspace,source,index_cache)
+                        if not (workspace.parent/'RETAINED_PROVIDER_SOURCE.json').exists():
+                            freed+=compact_provider_source(workspace, source, metadata_cache=cache)
                     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                         continue
                     if freed:
@@ -3227,7 +3350,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                         if storage_stopping():
                             break
                         archived = compact(part,max_bundles=24,apply=True,active=True,
-                                           reconcile_shared=bool(target_bytes),throttle_shared=True)
+                                           reconcile_shared=bool(target_bytes),throttle_shared=True,
+                                           completion_only=not actual_pressure)
                         net = max(0,archived.get('net_bytes',0))
                         extra['reclaimed_delivery_bytes'] += net
                         publish_progress('DELIVERY_CACHE')

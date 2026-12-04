@@ -109,8 +109,11 @@ def protected_delivery_hashes(part, *, immutable=False, terminal=None):
     db = part/'distributed/QUEUE.sqlite3'
     refs = set()
     with closing(sqlite3.connect(db.as_uri()+'?mode=ro'+('&immutable=1' if immutable else ''),uri=True,timeout=5)) as connection:
-        for job_id, method, state, request in connection.execute('SELECT job_id,method,state,request FROM jobs'):
-            if state not in ('ACCEPTED','CANCELLED'):
+        columns={row[1] for row in connection.execute('PRAGMA table_info(jobs)')}
+        adopted='adopted_epoch' if 'adopted_epoch' in columns else 'NULL'
+        for job_id, method, state, request, adopted_epoch in connection.execute(
+                'SELECT job_id,method,state,request,'+adopted+' FROM jobs'):
+            if state not in ('ACCEPTED','CANCELLED') or state=='ACCEPTED' and adopted_epoch is None:
                 refs.update(HASH.findall(request))
             elif terminal is not None:
                 terminal.update(HASH.findall(request))
@@ -143,11 +146,14 @@ def worker_duplicate(part, path, info):
     return None
 
 
-def delivery_hashes(part):
-    cache = part/'distributed/artifacts'
-    index = part/'preparation/BUNDLE_CACHE.jsonl'
-    if index.resolve() != index or cache.resolve() != cache:
-        raise ValueError('Unexpected delivery cache path')
+def _index_version(index):
+    info=index.lstat()
+    if not stat.S_ISREG(info.st_mode):raise ValueError('Unexpected delivery index')
+    return info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns
+
+
+@lru_cache(maxsize=64)
+def _delivery_index_hashes(index, version):
     hashes = set()
     with index.open() as stream:
         for line in stream:
@@ -159,16 +165,27 @@ def delivery_hashes(part):
                     hashes.add(sha)
             except (ValueError, KeyError, TypeError):
                 continue  # The existing cache index tolerates truncated records.
-    return hashes
+    if _index_version(index)!=version:raise ValueError('Delivery index changed during read')
+    return frozenset(hashes)
 
 
-def candidates(part, preserve_referenced=False, *, active=False, max_bundles=None, selected_hashes=None, shared_cache=False):
+def delivery_hashes(part):
+    cache = part/'distributed/artifacts'
+    index = part/'preparation/BUNDLE_CACHE.jsonl'
+    if index.resolve() != index or cache.resolve() != cache:
+        raise ValueError('Unexpected delivery cache path')
+    return set(_delivery_index_hashes(index,_index_version(index)))
+
+
+def candidates(part, preserve_referenced=False, *, active=False, max_bundles=None, selected_hashes=None, shared_cache=False,
+               completion_only=False):
     cache = part.parents[3]/'cache/artifacts' if shared_cache else part/'distributed/artifacts'
     if cache.resolve() != cache:
         raise ValueError('Unexpected delivery cache path')
     hashes = delivery_hashes(part)
     if selected_hashes is not None:
         hashes.intersection_update(selected_hashes)
+    if not hashes:return []
     terminal = set()
     if active:
         refs = protected_delivery_hashes(part,terminal=terminal)
@@ -176,13 +193,27 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
         refs = referenced_hashes(part, immutable=True)  # Checkpoint and ownership validation.
         if preserve_referenced:
             refs = protected_delivery_hashes(part, immutable=True)
+    if completion_only:hashes.intersection_update(terminal)
+    if not hashes-refs:return []
+    other_terminal=set()
     for database in sorted(part.parents[3].glob('*/independent-search/parts/*/distributed/QUEUE.sqlite3')):
         other = database.parent.parent
         if other != part:
-            if active:
-                refs.update(_cached_references(other,_reference_generation(other)))
-            else:
-                refs.update(referenced_hashes(other))
+            all_refs=_cached_references(other,_reference_generation(other))
+            if not ((hashes-refs)&all_refs):continue
+            # Other active or unproved RUNs retain every reference. Normal
+            # completed RUNs need not pin a separate private delivery file
+            # forever: its original locator remains losslessly archived.
+            # Shared worker roots, and duplicates that would delete a shared
+            # link, still retain those terminal references.
+            if preserve_referenced and not shared_cache:
+                try:
+                    require_ended(other)
+                    protected=protected_delivery_hashes(other,immutable=True)
+                    refs.update(protected);other_terminal.update(all_refs-protected)
+                except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):refs.update(all_refs)
+            else:refs.update(all_refs)
+            if not hashes-refs:return []
     results = []
     now = time.monotonic()
     if active:
@@ -193,7 +224,7 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
     # One witness per candidate pass, rather than one write per bundle.
     # A node's wall clock may be many minutes ahead of this shared FS.
     clock = filesystem_clock(cache) if (active or shared_cache) and hashes-refs else None
-    for sha in sorted(hashes-refs):
+    for sha in sorted(hashes-refs,key=lambda sha:(sha not in terminal,sha)):
         if storage_stopping():
             break
         if active and (str(cache),sha) in _NO_SAVINGS_UNTIL:
@@ -206,7 +237,8 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
         if (active or shared_cache) and (clock is None or clock[0]!=info.st_dev
                 or clock[1]-max(info.st_mtime_ns,info.st_ctime_ns) < (300 if sha in terminal else 3600)*10**9):
             continue  # Unreferenced generation can precede a durable queue row.
-        removable_links = info.st_nlink == 1 or (not shared_cache and preserve_referenced and worker_duplicate(part,path,info))
+        removable_links = info.st_nlink == 1 or (not shared_cache and preserve_referenced and sha not in other_terminal
+                                                and worker_duplicate(part,path,info))
         if (stat.S_ISREG(info.st_mode) and removable_links and path.resolve() == path
                 and info.st_size >= 1024**2):
             try:
@@ -340,7 +372,7 @@ def shared_repair_pending(part):
 
 
 def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, active=False,
-            reconcile_shared=True, throttle_shared=False):
+            reconcile_shared=True, throttle_shared=False, completion_only=False):
     part = Path(part).absolute()
     from .rpe_worker_storage import storage_stopping
     if active:
@@ -374,7 +406,7 @@ def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, act
         index=part/'preparation/BUNDLE_CACHE.jsonl'
         if not active and not index.exists() and not index.is_symlink():
             return dict(status='NO_UNREFERENCED_BUNDLES')
-        selected = candidates(part,preserve_referenced,active=active,max_bundles=max_bundles)
+        selected = candidates(part,preserve_referenced,active=active,max_bundles=max_bundles,completion_only=completion_only)
         if not selected:
             return dict(status='NO_UNREFERENCED_BUNDLES')
         expected = sum(info.st_blocks*512 for _,info in selected)

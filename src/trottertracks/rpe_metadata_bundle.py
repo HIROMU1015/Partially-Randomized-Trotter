@@ -1,9 +1,11 @@
 """Additive recovery of the derived preparation Git object cache."""
 from functools import lru_cache
+import fcntl
 import hashlib
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import tempfile
@@ -127,6 +129,56 @@ def unbundle_objects(repo, path, *, source=None):
         subprocess.run(['git', 'init', '--bare', '-q', scratch], check=True)
         git(scratch, 'bundle', 'verify', Path(path).resolve(), env=env)
         git(scratch, 'bundle', 'unbundle', Path(path).resolve(), env=env)
+
+
+def compact_controller_import_packs(repo, *, minimum=32):
+    """Incremental native Git repack of a private, live controller store.
+
+    The caller serializes imports. Geometric repack retains packed objects
+    (including objects not currently reachable via refs), keeps .keep packs,
+    and publishes replacements before removing superseded pack names. No GC,
+    prune, ref changes, or traversal of the fixed SOURCE are requested.
+    """
+    repo = Path(repo)
+    directory = repo/'.git/objects/pack'
+    if (repo.name != 'independent-search' or repo.resolve() != repo
+            or directory.resolve() != directory or not directory.is_dir()):
+        return False
+    try:
+        packs = [p for p in directory.glob('*.pack') if not p.with_suffix('.keep').exists()]
+        if len(packs) < minimum:
+            return False
+        if any(p.is_symlink() or not p.with_suffix('.idx').is_file() for p in packs):
+            return False
+        # Older Git installations may lack --geometric. Do not fall back to
+        # reachability-based gc/repack, which could discard old input objects.
+        command=['git','-C',str(repo),'-c','gc.auto=0',
+            '-c','maintenance.auto=false','-c','pack.threads=2',
+            'repack','-d','-l','--geometric=2','--no-write-bitmap-index','-q']
+        # H8 can have two controllers using the same private object store.
+        # Their native additive imports may continue, but two repacks must
+        # not retire each other's pack generation.
+        lock=repo/'.git/rpe-controller-repack.lock'
+        if lock.is_symlink():return False
+        with lock.open('a+b') as owner:
+            fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            if sum(not p.with_suffix('.keep').exists() for p in directory.glob('*.pack'))<minimum:return False
+            with subprocess.Popen(command,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,
+                                  start_new_session=True) as proc:
+                completed=False
+                try:
+                    proc.communicate(timeout=60)
+                    completed=True
+                    return proc.returncode==0
+                finally:
+                    if not completed:
+                        # Git may have started pack-objects; a timeout must
+                        # not leave a background writer after the import lock.
+                        try:os.killpg(proc.pid,signal.SIGKILL)
+                        except ProcessLookupError:pass
+                        proc.communicate()
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def metadata_ref_rows(repo):
