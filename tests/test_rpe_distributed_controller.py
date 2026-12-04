@@ -1920,6 +1920,46 @@ class ControllerFailures(unittest.TestCase):
         view.refresh_scaled_completions({'early'})
         self.assertEqual(list(view.read_scaled_completions(lambda key: proposal)), [])
 
+    def test_resume_adopted_scaled_history_before_standby_and_late_registration(self):
+        first=self.executor()
+        proposal=dict(self.proposal('early'),origin=dict(kind=S.RULE,M=1))
+        view=first.for_method('PR_PAULI')
+        task=view._enqueue(proposal,demand=True)
+        assignment,=self.poll(first)['assignments']
+        first.rpc('/v1/complete',self.completion(assignment))
+        answer=view.answer(proposal)
+        adoption=first.store.row(task.job.name)['adopted_epoch']
+        self.assertIsNotNone(adoption)
+        self.close_one(first)
+        resumed=self.executor()
+        view=resumed.for_method('PR_PAULI');view.q3_time_priority=True
+        view.recover_scaled_completions()
+        self.assertEqual(list(view.read_scaled_completions(lambda key:None)),[])
+        view.refresh_scaled_completions({'early'})
+        result,=view.read_scaled_completions(lambda key:proposal)
+        self.assertEqual(result[1]['MSE_upper'],answer['MSE_upper'])
+        self.assertEqual(result[1]['calls'],0)
+        self.assertEqual(resumed.store.row(task.job.name)['adopted_epoch'],adoption)
+        self.assertEqual(resumed.store.counts('PR_PAULI'),1)
+        # Next selector wave gets the exact same already adopted result.
+        view.recover_scaled_completions()
+        with patch.object(O.Executor,'ingest',side_effect=AssertionError('unchanged raw result reread')):
+            again,=view.read_scaled_completions(lambda key:proposal)
+        self.assertEqual(again,result)
+        request_path=task.job/'REQUEST.json';original=request_path.read_bytes()
+        document=json.loads(original);document['cost']={'numerator':9,'denominator':1}
+        request_path.write_text(json.dumps(document))
+        view.recover_scaled_completions()
+        self.assertEqual(list(view.read_scaled_completions(lambda key:proposal)),[])
+        request_path.write_bytes(original)
+        # Missing raw evidence follows the existing adopted-summary gate.
+        (task.job/'OUTCOME.json').unlink()
+        view.recover_scaled_completions()
+        restored,=view.read_scaled_completions(lambda key:proposal)
+        self.assertEqual(restored[1]['source'],'ACCEPTED_CENTRAL_SUMMARY')
+        self.assertEqual(restored[1]['calls'],0)
+        self.assertEqual(resumed.store.row(task.job.name)['adopted_epoch'],adoption)
+
     def test_resume_adopted_summary_without_original_transfer(self):
         import shutil
         first=self.executor(); task=self.enqueue(first,'summary-only')

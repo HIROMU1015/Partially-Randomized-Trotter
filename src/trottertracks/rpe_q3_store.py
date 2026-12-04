@@ -753,6 +753,19 @@ class JobStore:
                 "SELECT job_id FROM jobs WHERE method=? AND state='ACCEPTED' AND adopted_epoch IS NULL "
                 "ORDER BY completed_epoch,job_id", (method,))]
 
+    def adopted_scaled_results(self, method):
+        """Already adopted same-RUN Q3; never recreate an owner or charge."""
+        with self._connection() as db:
+            return {row['job_id']:dict(row) for row in db.execute("""
+                SELECT job_id,request_sha256,completion_sha256,
+                       json_extract(detail,'$.outcome_status') AS outcome_status
+                FROM jobs WHERE method=? AND state='ACCEPTED' AND adopted_epoch IS NOT NULL
+                AND attempt_id IS NOT NULL AND completion_sha256 IS NOT NULL
+                AND json_extract(request,'$.origin.kind')='RPE_SCALED_SHOTS_V1'
+                AND json_extract(detail,'$.outcome_status') IN (
+                    'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD','INCONCLUSIVE')
+                ORDER BY adopted_epoch,job_id""",(method,))}
+
     def unadopted_preparation_successes(self):
         """Compact, durable inbox of successful preparation receipts."""
         with self._connection() as db:

@@ -2282,7 +2282,8 @@ def save_observation_delta(path, updated, changed):
     if not path.is_file():
         atomic_json(path,list(updated.values()))
         return
-    if journal.is_file() and journal.stat().st_size > max(1024**2,2*path.stat().st_size):
+    fresh = not journal.is_file()
+    if not fresh and journal.stat().st_size > max(1024**2,2*path.stat().st_size):
         # The new checkpoint includes every old journal event. If interrupted
         # before unlink, replay of that same old journal must not undo the
         # current update: append the new batch first, then compact.
@@ -2305,9 +2306,12 @@ def save_observation_delta(path, updated, changed):
                     start=max(0,start-4096)
         stream.write(json.dumps(list(changed.values()),ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()+b'\n')
         stream.flush();os.fsync(stream.fileno())
-    fd=os.open(path.parent,os.O_RDONLY)
-    try:os.fsync(fd)
-    finally:os.close(fd)
+    # The single owner already fsyncs the appended file. Directory
+    # persistence is necessary only for creation/removal, not each append.
+    if fresh:
+        fd=os.open(path.parent,os.O_RDONLY)
+        try:os.fsync(fd)
+        finally:os.close(fd)
     if compact:
         atomic_json(path,list(updated.values()))
         journal.unlink()

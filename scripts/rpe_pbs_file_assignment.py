@@ -197,6 +197,11 @@ def pf_input_recovery(root):
     return runpy.run_path(str(path)) if path.is_file() else None
 
 
+def h4_saved_signal_repair(root):
+    path = Path(root)/'src/trottertracks/rpe_h4_saved_signal_repair.py'
+    return runpy.run_path(str(path)) if path.is_file() else None
+
+
 def verify_assignment_runtime(spec, plan, launcher=None):
     """Fixed runtime and launcher import checks; callers run on a compute node."""
     if launcher is not None:
@@ -342,6 +347,14 @@ def apply(directory, *, generation=None):
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 # A PF dependency shortage is local to that preparation path.
                 print('Fixed PF provider recovery held: '+str(error), file=sys.stderr, flush=True)
+    if (not cancelled and not (root/'independent-search/STOP_REQUESTED.json').exists()
+            and (repair := h4_saved_signal_repair(spec['transport_root']))
+            and repair['applies'](plan) and packet.get('h4_saved_signal_objects')):
+        try:
+            repair['restore_inputs'](root/'independent-search', packet['h4_saved_signal_objects'])
+        except (OSError,ValueError,TypeError,subprocess.SubprocessError) as error:
+            # The candidate remains held; unrelated exploration can proceed.
+            print('Saved H4 signal recovery held: '+str(error),file=sys.stderr,flush=True)
     reference = spec['profile']['pbs']['offline_plan']
     exact_file(reference['path'], encode(plan))
     if stopped_resume is None:
@@ -409,6 +422,13 @@ def write_delivery(local, packet, plan, parent, interpreter, remote_script, alia
                 inputs = recovery['delivery_inputs'](base, ROOT, (recovery['NATIVE_INPUT'],))
                 if inputs['blobs']:
                     packet = dict(packet, pf_base_provider_inputs=inputs)
+    if (not packet.get('h4_saved_signal_objects')
+            and (repair := h4_saved_signal_repair(ROOT)) and repair['applies'](plan)):
+        try:
+            if payload := repair['delivery_inputs'](ROOT):
+                packet = dict(packet,h4_saved_signal_objects=payload)
+        except (OSError,ValueError,subprocess.SubprocessError) as error:
+            print('Saved H4 signal delivery held: '+str(error),file=sys.stderr,flush=True)
     exact_file(local/'ASSIGNMENT.json', encode(packet))
     exact_file(local/'OFFLINE_PLAN.json', encode(plan))
     destination = str(Path(parent)/token)

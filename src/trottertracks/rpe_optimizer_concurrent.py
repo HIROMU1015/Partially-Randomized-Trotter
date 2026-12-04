@@ -466,6 +466,8 @@ class ConcurrentExecutor(O.Executor):
         self.state.scaled_completions = defaultdict(dict)
         self.state.unmatched_scaled_completions = defaultdict(dict)
         self.state.scaled_recovered = set()
+        self.state.scaled_adopted_history = defaultdict(dict)
+        self.state.scaled_adopted_answers = {}
         self.state.reuse_lock = threading.Lock()
         self.state.progress_local = threading.local()
         self.state.reused_jobs = set()
@@ -1225,42 +1227,92 @@ class ConcurrentExecutor(O.Executor):
                     self.state.scaled_completions[self.method][job] = None
 
     def read_scaled_completions(self, proposal_for):
-        """Read only published completions for the selector's current allocations."""
+        """Read published completions and validated same-RUN adopted history.
+
+        Already adopted results must reveal their next grid heads BEFORE
+        speculative allocation. Nothing here re-adopts or re-executes them.
+        """
         with self.state.cv:
             jobs = tuple(self.state.scaled_completions[self.method])
             self.state.scaled_completions[self.method].clear()
+            history = getattr(self.state,'scaled_adopted_history',{}).get(self.method,{})
+        restored=0
         for job in jobs:
-            if not (job/'OUTCOME.json').is_file():
+            replay=history.get(job)
+            raw=(job/'OUTCOME.json').is_file()
+            if not raw and replay is None:
                 continue
-            request = O.load_json(job/'REQUEST.json')
+            if replay is not None:
+                try:
+                    from .rpe_q3_store import digest
+                    request = O.load_json(job/'REQUEST.json')
+                    if digest(request)!=replay['request_sha256']:continue
+                except (OSError,ValueError,TypeError):
+                    continue
+            else:
+                request = O.load_json(job/'REQUEST.json')
             cid = request['configuration_id']
             key = cid, O.interleave(request['N_X'], request['N_Y'])
             proposal = proposal_for(key)
             if proposal is None:
                 with self.state.cv:
-                    if job not in self.state.adopted_jobs:
+                    if replay is not None or job not in self.state.adopted_jobs:
                         self.state.scaled_completions[self.method].pop(job, None)
                         self.state.unmatched_scaled_completions[self.method][job] = cid
                 continue
-            if (self.job_dir(proposal) != job or not self.same_route(job, cid)
+            if (self.job_dir(proposal) != job or not self.same_route(job, cid,request=request)
                     or (not getattr(self, 'exploratory_cost', False) and
                         (request.get('cost') is None or O.frac(request['cost']) != proposal['cost']))):
                 continue
-            receipt = O.load_json(job/'PROCESS_RETURN.json')
-            if receipt.get('returncode') != 0 or receipt.get('signal') is not None:
-                continue
-            cached = getattr(self, '_cached_transfer_answer', None)
-            answer = cached(job, proposal, 0) if cached is not None else None
-            if answer is None:
-                answer = O.Executor.ingest(self, job, proposal, calls=0)
+            if replay is not None:
+                if raw:
+                    try:
+                        marker=self._outcome_marker(job)
+                        receipt=O.load_json(job/'PROCESS_RETURN.json')
+                        if receipt.get('returncode')!=0 or receipt.get('signal') is not None:continue
+                        identity=(marker,replay['request_sha256'],replay['completion_sha256'],
+                                  self._transfer_validation_key(proposal,request))
+                        cache=self.state.scaled_adopted_answers
+                        old=cache.get(job)
+                        if old is not None and old[0]==identity:
+                            answer=dict(old[1])
+                        else:
+                            answer=O.Executor.ingest(self,job,proposal,calls=0)
+                            if marker!=self._outcome_marker(job):continue
+                            if (answer['status']==replay['outcome_status'] and
+                                    answer['MSE_lower'] is not None and answer['MSE_upper'] is not None
+                                    and 0<=answer['MSE_lower']<=answer['MSE_upper']):
+                                cache[job]=(identity,dict(answer))
+                    except (OSError,ValueError,KeyError,TypeError,ArithmeticError):
+                        continue
+                else:
+                    # Preserve the existing exact adopted-summary fallback
+                    # only for unavailable raw outcomes.
+                    answer=self.accepted_summary(job,proposal,request=request)
+                if answer is None or answer['status']!=replay['outcome_status']:continue
+                answer=dict(answer,calls=0,allocation_rule='RPE_SCALED_SHOTS_V1')
+            else:
+                receipt = O.load_json(job/'PROCESS_RETURN.json')
+                if receipt.get('returncode') != 0 or receipt.get('signal') is not None:
+                    continue
+                cached = getattr(self, '_cached_transfer_answer', None)
+                answer = cached(job, proposal, 0) if cached is not None else None
+                if answer is None:
+                    answer = O.Executor.ingest(self, job, proposal, calls=0)
             if answer['status'] not in (O.PASS, O.FAIL, 'INCONCLUSIVE'):
                 continue
             lower, upper = answer['MSE_lower'], answer['MSE_upper']
             if lower is None or upper is None or not 0 <= lower <= upper:
                 continue
-            answer['calls'] = self.take_count(job)
-            self._adopt_answer(job, proposal, answer)
+            if replay is None:
+                answer['calls'] = self.take_count(job)
+                self._adopt_answer(job, proposal, answer)
+            else:
+                restored+=1
             yield key, answer
+        if restored:
+            self.log(event='Q3_ADOPTED_HISTORY_RESTORED',restored=restored)
+
 
     def _monitor(self):
         s=self.state
@@ -1442,6 +1494,10 @@ class ConcurrentExecutor(O.Executor):
         self.dispatcher.join();self.monitor.join()
         for t in self.waiters:t.join()
         self.prior_history_inventory.close()
+        # Operational telemetry writes must finish before DRIVER ownership
+        # is released; a successor must never share a journal writer.
+        if drain_observations := getattr(self,'_finish_preparation_observations',None):
+            drain_observations()
         try:self.log(event='EXECUTOR_STOP')
         finally:fcntl.flock(s.driver,fcntl.LOCK_UN);s.driver.close()
 
@@ -2954,6 +3010,30 @@ class DistributedExecutor(ConcurrentExecutor):
             for future in tuple(checking):
                 future.add_done_callback(complete)
 
+    def _standby_priority_deadline(self, proposal, checking, now):
+        """A brief opportunity for an earlier, much cheaper grid head's check.
+
+        Never wait for an unavailable host or a missing scientific dependency.
+        Only actual in-flight metadata checks are passed in by the caller.
+        """
+        if not getattr(self,'q3_time_priority',False):
+            return None
+        horizon=q3_horizon_lane(proposal)
+        if horizon is None:return None
+        cells=q3_count_cells(tuple(proposal['vector']))
+        waits=getattr(self,'_standby_short_check_started',{})
+        deadlines=[]
+        for earlier in checking:
+            old_horizon=q3_horizon_lane(earlier)
+            if (old_horizon is None or old_horizon==horizon
+                    or 3*q3_count_cells(tuple(earlier['vector']))>=cells):
+                continue
+            key=(earlier['configuration_id'],tuple(earlier['vector']))
+            deadline=waits.setdefault(key,now)+2*LIVE_READINESS_RETRY_SECONDS
+            if now<deadline:deadlines.append(deadline)
+        self._standby_short_check_started=waits
+        return min(deadlines,default=None)
+
     def _fill_standby(self):
         if not (self.live_readiness_pool and (self.controller_parallel or
                 self.ready_queue_waves > 1 and self.distributed.get('work_conserving_search'))):
@@ -2961,6 +3041,7 @@ class DistributedExecutor(ConcurrentExecutor):
         # A selector must be able to adopt its demand result while later
         # requests are still in dry-check. Leave pending proposals unreserved.
         waiting = []
+        checking = []
         added = 0
         retry_at = None
         with self.state.cv:
@@ -2975,15 +3056,28 @@ class DistributedExecutor(ConcurrentExecutor):
                     waiting.clear()
                     break
                 proposal = self.standby.popleft()
+            now=time.monotonic()
+            deadline=self._standby_priority_deadline(proposal,checking,now)
+            if deadline is not None:
+                waiting.append(proposal)
+                retry_at=min(retry_at or deadline,deadline)
+                if len(waiting)>=self._live_readiness_window():break
+                continue
             task = self._enqueue(proposal, defer_readiness=True)
+            key=(proposal.get('configuration_id'),tuple(proposal.get('vector',())))
             if task is _CHECK_PENDING or task is _PROBE_HOST_PENDING:
                 waiting.append(proposal)
-                if task is _PROBE_HOST_PENDING:
-                    retry_at = time.monotonic() + LIVE_READINESS_RETRY_SECONDS
+                if task is _CHECK_PENDING:
+                    checking.append(proposal)
+                else:
+                    getattr(self,'_standby_short_check_started',{}).pop(key,None)
+                    deadline=now+LIVE_READINESS_RETRY_SECONDS
+                    retry_at=min(retry_at or deadline,deadline)
                 if len(waiting) >= self._live_readiness_window():
                     break
-            elif task:
-                added += 1
+            else:
+                getattr(self,'_standby_short_check_started',{}).pop(key,None)
+                if task:added += 1
         with self.state.cv:
             if waiting and self.standby is standby:
                 standby.extendleft(reversed(waiting))
@@ -3239,14 +3333,26 @@ class DistributedExecutor(ConcurrentExecutor):
         return upper, deferred
 
     def _cold_q3_predecessors(self, host, queue, rows, upper, deferred, poll):
-        """Keep a larger unmeasured trial behind proven, smaller queue heads."""
-        cold_classes = set((poll.get('resource_report') or {}).get('cold_q3_trial_classes', ()))
-        if host != 'local' or not getattr(self, 'q3_time_priority', False) or not cold_classes:
+        """Keep a larger unmeasured trial behind proven, smaller queue heads.
+
+        Isolated offers also need a bounded recheck: a previous poll can
+        offer the big class before a small class's fresh proof arrives.
+        A blocked/unavailable light candidate must not deadlock the host.
+        """
+        report=poll.get('resource_report') or {}
+        cold_classes=set(report.get('cold_q3_trial_classes',()))
+        isolated=report.get('isolated_resource_class')
+        if (host!='local' or not getattr(self,'q3_time_priority',False)
+                or not (cold_classes or isolated)):
             return {}
         fingerprints = poll.get('host_fingerprints') or {}
         rejected = poll.get('readiness_errors') or {}
         ahead = defaultdict(list)
         blocked_by = {}
+        now=time.monotonic()
+        queue_ids={task.job.name for task in queue}
+        waits={job:since for job,since in getattr(self.state,'isolated_q3_predecessor_wait',{}).items()
+               if job in queue_ids}
         for task in sorted(queue, key=lambda task: task.job.name in upper):
             job = task.job.name
             row = rows.get(job)
@@ -3266,10 +3372,18 @@ class DistributedExecutor(ConcurrentExecutor):
                 continue
             cells = q3_count_cells(tuple(task.proposal['vector']))
             earlier = ahead[row['method']]
-            if self._task_resource_class(row, host) in cold_classes:
-                blocked_by[job] = {other for other, M, size in earlier
-                                   if M != horizon and size < cells}
+            kind=self._task_resource_class(row,host)
+            smaller={other for other,M,size in earlier if M!=horizon and size<cells}
+            if kind in cold_classes:
+                blocked_by[job]=smaller
+            elif kind==isolated and smaller:
+                since=waits.setdefault(job,now)
+                if now-since<2*LIVE_READINESS_RETRY_SECONDS:
+                    blocked_by[job]=smaller
+            elif kind==isolated:
+                waits.pop(job,None)
             earlier.append((job, horizon, cells))
+        self.state.isolated_q3_predecessor_wait=waits
         return blocked_by
 
     @staticmethod
@@ -3426,6 +3540,55 @@ class DistributedExecutor(ConcurrentExecutor):
                 # per-attempt recovery, but not its foreign/local-unknown RSS.
                 return {k:v for k,v in item.items() if k not in ('peak_rss_bytes','peak_pss_bytes','peak_pss_charge_bytes','pss_samples')}
         return item
+
+    def _schedule_preparation_observations(self, host, report):
+        """Independent local polls never wait for advisory telemetry fsync.
+
+        Keep one writer and at most one pending report. Completed worker
+        samples are replayed until the existing durable ACK; intermediate
+        running maxima are advisory. Drain the latest report on shutdown.
+        """
+        samples=(report or {}).get('preparation_observations') or ()
+        if not samples:
+            return
+        if not self._independent_local_host(host):
+            self._learn_preparation_resources(host,report)
+            return
+        s=self.state
+        with s.cv:
+            if s.closed or s.failure:
+                return
+            s.preparation_observation_pending=(host, samples)
+            if getattr(s,'preparation_observation_writer_active',False):
+                return
+            pool=getattr(s,'preparation_observation_pool',None)
+            if pool is None:
+                pool=s.preparation_observation_pool=ThreadPoolExecutor(
+                    max_workers=1,thread_name_prefix='pbs-prep-observation')
+            s.preparation_observation_writer_active=True
+            def persist():
+                while True:
+                    with s.cv:
+                        pending=s.preparation_observation_pending
+                        if pending is None:
+                            s.preparation_observation_writer_active=False
+                            return
+                        s.preparation_observation_pending=None
+                    observed_host, observed_samples=pending
+                    try:
+                        self._learn_preparation_resources(observed_host,
+                            {'preparation_observations':observed_samples})
+                    except Exception as error:
+                        # Advisory resource telemetry cannot stop the search.
+                        # The worker replays any sample without a durable ACK.
+                        self.log(event='PREPARATION_RESOURCE_OBSERVATION_FAILED',
+                                 host_id=observed_host,reason=str(error))
+            s.preparation_observation_future=pool.submit(persist)
+
+    def _finish_preparation_observations(self):
+        pool=getattr(self.state,'preparation_observation_pool',None)
+        if pool is not None:
+            pool.shutdown(wait=True)
 
     def _learn_preparation_resources(self, host, report):
         from .rpe_q3_resources import preparation_workload, save_observation_delta
@@ -3635,7 +3798,8 @@ class DistributedExecutor(ConcurrentExecutor):
         q3_trial_memory = q3_trial_policy.get('q3_trial_memory_bytes')
         q3_trial_enabled = (type(q3_trial_memory) is int and q3_trial_memory > 0
                             or q3_trial_policy.get('adjacent_q3_trial_memory') is True)
-        growth_backfill = q3_trial_policy.get('dynamic_cold_q3_backfill') is True or report.get('memory_accounting') == 'PSS_WHEN_COMPLETE_ELSE_RSS'
+        growth_backfill = q3_trial_policy.get('dynamic_cold_q3_backfill',
+            report.get('memory_accounting') == 'PSS_WHEN_COMPLETE_ELSE_RSS') is True
         class_seconds = {}
         unknown_seconds = set()
         class_order = []
@@ -6273,7 +6437,7 @@ class DistributedExecutor(ConcurrentExecutor):
                                    host_fingerprints=fingerprints, readiness_errors=value.get('readiness_errors'))
             s.cv.notify_all()
         mark("record_offer")
-        try:self._learn_preparation_resources(host, value.get('resource_report'))
+        try:self._schedule_preparation_observations(host, value.get('resource_report'))
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             self.log(event='PREPARATION_RESOURCE_OBSERVATION_FAILED', host_id=host, reason=str(error))
         mark("learn_preparation_resources")
@@ -7171,12 +7335,22 @@ class DistributedExecutor(ConcurrentExecutor):
             except OSError:pass  # acceleration only
 
     def recover_scaled_completions(self):
+        # Reoffer already adopted results at every selector boundary for
+        # independent time-priority searches. The selector registers all
+        # currently visible series before it reads these results in bulk.
+        # Legacy/unrelated searches keep their existing unadopted-only mode.
+        replay=bool(getattr(self,'q3_time_priority',False))
+        adopted=self.store.adopted_scaled_results(self.method) if replay else {}
         with self.state.cv:
-            if self.method in self.state.scaled_recovered:
-                return
-            for job_id in self.store.unadopted_results(self.method):
-                self.state.scaled_completions[self.method][self.run_dir/'jobs'/self.method/job_id] = None
-            self.state.scaled_recovered.add(self.method)
+            if self.method not in self.state.scaled_recovered:
+                for job_id in self.store.unadopted_results(self.method):
+                    self.state.scaled_completions[self.method][self.run_dir/'jobs'/self.method/job_id] = None
+                self.state.scaled_recovered.add(self.method)
+            if replay:
+                jobs={self.run_dir/'jobs'/self.method/job_id:row for job_id,row in adopted.items()}
+                self.state.scaled_adopted_history[self.method]=jobs
+                self.state.scaled_completions[self.method].update(dict.fromkeys(jobs))
+
 
     def _adopt_answer(self, job, proposal, answer):
         current = self.store.row(job.name)

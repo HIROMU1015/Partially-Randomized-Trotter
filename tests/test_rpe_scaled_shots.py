@@ -321,6 +321,23 @@ class ScaleTests(unittest.TestCase):
             self.assertEqual(waves[0], ((6, 6), expected))
             self.assertEqual(result['by_configuration'][0]['best']['N_X'], [6])
 
+    def test_saved_light_head_reveals_next_head_before_expensive_standby(self):
+        light=self.candidate('light',[1]*4,M=1)
+        heavy=self.candidate('heavy',[1]*6,M=2)
+        policy=dict(M=[1,2],grid=dict(min_k=-2,max_k=0,divisor=1),compare_paper=False,
+                    balance_horizon_q3=True)
+        waves=[]
+        def complete(p):
+            status=O.FAIL if p['configuration_id']=='light' and p['smallest_grid_k']==-2 else O.PASS
+            return dict(status=status,MSE_lower=TAU*2 if status==O.FAIL else TAU/2,
+                        MSE_upper=TAU*3 if status==O.FAIL else TAU/2,calls=0,source='fixture')
+        S.run('PR_PAULI',[light,heavy],{},None,dict(scaled_shots=policy,work_conserving_search=True),
+              TAU,None,free=lambda p:p['configuration_id']=='light' and p['smallest_grid_k']==-2,
+              answer_now=complete,submit_standby=lambda head,rest:waves.append(
+                  (head['configuration_id'],head['smallest_grid_k']) if head else None),
+              proposal_estimator=lambda:lambda p: 1. if p['configuration_id']=='light' else 100.)
+        self.assertEqual(waves[0],('light',-1))
+
     def test_standby_visits_series_heads_before_deeper_points(self):
         policy = S.settings(dict(M=[0], grid=dict(min_k=-2, max_k=0, divisor=2), compare_paper=False))
         first, second = self.candidate('a', [1, 1]), self.candidate('b', [2, 2])
