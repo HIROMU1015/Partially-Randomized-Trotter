@@ -1141,10 +1141,10 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
 
 
 def validate_release_update(update):
-    """Only transport and node-local queue supply may change at a version handoff."""
+    """Only transport, queue supply and explicit storage watermarks may change."""
     if (not isinstance(update, dict)
             or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
-                              'q3_drain_grace_seconds','compile_drain_grace_seconds'}
+                              'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
@@ -1159,6 +1159,13 @@ def validate_release_update(update):
             raise ValueError('Release interruption grace must be a nonnegative integer: '+field)
     if 'share_peer_costs' in update and type(update['share_peer_costs']) is not bool:
         raise ValueError('Peer cost sharing must be explicitly boolean')
+    if 'storage_limit' in update:
+        quota = update['storage_limit']
+        fields = {'limit_bytes','reclaim_start_bytes','reclaim_target_bytes'}
+        if (not isinstance(quota,dict) or set(quota)!=fields
+                or any(type(quota[k]) is not int for k in fields)
+                or not 0 <= quota['reclaim_target_bytes'] < quota['reclaim_start_bytes'] < quota['limit_bytes']):
+            raise ValueError('Storage update requires explicit ordered integer byte watermarks')
     supply = update.get('controller_supply', {})
     flags = {'controller_parallel', 'controller_queue_first', 'live_ready_refill'}
     counts = {'ready_queue_waves', 'live_readiness_max_workers'}
@@ -1197,6 +1204,16 @@ def updated_worker_spec(before, token, update, *, peers=None):
     if pbs.get('offline_common_controller') is not True:
         raise ValueError('Release update requires an already selected common controller')
     pbs.update(worker_source=update['worker_source'], worker_root=update['worker_root'])
+    if 'storage_limit' in update:
+        quota = result['profile'].get('storage_limit')
+        if (not isinstance(quota,dict) or not quota.get('roots')
+                or quota.get('filesystem_only') is True or type(quota.get('limit_bytes')) is not int):
+            raise ValueError('Storage update requires existing directory-accounting policy')
+        # The original measurement roots, cache locations, filesystem-free
+        # enforcement and other settings remain unchanged. Both reclamation
+        # watermarks are explicit, so raising the limit does not raise them.
+        quota.update(deepcopy(update['storage_limit']))
+
     if 'controller_supply' in update:
         pbs['offline_controller_supply'] = deepcopy(update['controller_supply'])
     if 'share_peer_costs' in update and peers is not None:

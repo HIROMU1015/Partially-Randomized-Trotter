@@ -1546,7 +1546,8 @@ def test_ended_pf_signal_handoff_keeps_read_only_cache_failure(tmp_path, fault):
 
 
 @pytest.mark.parametrize('hosts', [('pbs-a',), HOSTS])
-def test_clean_release_update_reuses_fixed_run_and_named_reservations(tmp_path, monkeypatch, hosts):
+@pytest.mark.parametrize('change_storage',[False,True])
+def test_clean_release_update_reuses_fixed_run_and_named_reservations(tmp_path, monkeypatch, hosts, change_storage):
     run, old, _ = prepare(tmp_path, monkeypatch, hosts=hosts)
     plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
     _, multi, packets = assignment.selected_packets(old)
@@ -1581,6 +1582,8 @@ def test_clean_release_update_reuses_fixed_run_and_named_reservations(tmp_path, 
                   launcher=dict(path='/new/launcher',sha256='c'*64),
                   controller_supply=dict(live_readiness_max_workers=8,ready_queue_waves=2),
                   share_peer_costs=True)
+    if change_storage:
+        update['storage_limit']=dict(limit_bytes=100*2**30,reclaim_start_bytes=40*2**30,reclaim_target_bytes=35*2**30)
 
     # A permanent STOP in any session must not be overwritten, and a
     # rejected fleet request must not stop the other host.
@@ -1610,6 +1613,11 @@ def test_clean_release_update_reuses_fixed_run_and_named_reservations(tmp_path, 
     assert assignment.prepare_interrupted_resume(*args,release_update=update)==result
     assert assignment.read(run/'PBS_PARTITION_PLAN.json')==plan
     _,_,new = assignment.selected_packets(tmp_path/'new')
+    for (_,_,_,before,_),(_,_,_,after,_) in zip(packets,new):
+        prior_quota=before['profile']['storage_limit']
+        expected=dict(prior_quota,**update.get('storage_limit',{}))
+        assert after['profile']['storage_limit']==expected
+        assert after['resources']==before['resources']
     def live_physical(pool, token, **kw):
         receipt = next(row for row in physical.values() if row['token']==token)
         return dict(status='R',job_id=receipt['job_id'],
@@ -2515,3 +2523,15 @@ def test_release_runtime_probe_overlaps_inventory_and_both_must_pass(monkeypatch
     monkeypatch.setattr(assignment,'verify_interrupted_attachment',lambda *a,before_publish:before_publish())
     with pytest.raises(ValueError,match='runtime refused'):
         assignment.verify_release_attachment(None,None,None,None,None)
+
+
+@pytest.mark.parametrize('quota', [
+    None, {'limit_bytes':100},
+    {'limit_bytes':100,'reclaim_start_bytes':40,'reclaim_target_bytes':40},
+    {'limit_bytes':100,'reclaim_start_bytes':100,'reclaim_target_bytes':35},
+    {'limit_bytes':100,'reclaim_start_bytes':40,'reclaim_target_bytes':False},
+    {'limit_bytes':100,'reclaim_start_bytes':40,'reclaim_target_bytes':35,'roots':['/changed']},
+])
+def test_release_cannot_change_storage_roots_or_use_invalid_watermarks(quota):
+    with pytest.raises(ValueError,match='Storage update requires'):
+        assignment.validate_release_update(dict(worker_source='b'*40,worker_root='/fixed',storage_limit=quota))

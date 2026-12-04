@@ -1881,3 +1881,15 @@ worker受付枠は、成功で終わった試行の資源class別peakを `SLOT_S
 - 固定カタログ、候補・PF prefixの列挙は適応κの計画と並行して再構築する。計画が確定した後に初めて選択κを反映し、価格規則とPF証拠を適用する。選択κ以外のproblemまたは対象methodが一致しない場合は再構築する。PLAN_ENDの `base_context_wait_seconds` は計画終了後、固定メタデータ準備の完了を待った時間であり、`context_seconds` はその後の処理時間を表す。
 - 過去結果の初回marker照会とパス解決を、既存の16件窓で共有のread-only thread poolに任せる。追加の全走査は行わない。SQLite所有、結果採用、採用前の独立した最新marker照合は従来どおりで、未完了jobには通常の直前照会を行う。
 - 本変更は共通版の技術改善であり、固定SOURCE・既存結果・試行所有・数値条件は変更しない。実機での1〜3分の再開目標は、次回の正式な版切替時に開始から最初の実行までの時刻で確認する。
+
+#### 同一RUNの容量受付上限変更
+
+同一予約の通常のrelease updateには、必要に応じて `storage_limit` の
+`limit_bytes`・`reclaim_start_bytes`・`reclaim_target_bytes` を明示できる。
+現存するdirectory accounting profileの三つのbyte値だけを変更し、
+計測ルート・同一分子の共有上限・物理予約・科学入力・試行所有を維持する。
+例えば100 GiB、40 GiB、35 GiBは順に107374182400、42949672960、37580963840である。
+既存keeperが新しいupdate項目を知らない場合は、固定新版の通常apply入口を
+割当済み計算ノードから呼ぶ直接配送先を指定する。旧keeperの上書きや、
+稼働中のprofile・容量票の改変は行わない。新profileで実測が有効になるまで
+従来どおり受付を保留する。
