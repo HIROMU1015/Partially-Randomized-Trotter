@@ -14,6 +14,8 @@ python -B scripts/h2_df/h2_scope_backend.py --scope scripts/h2_df/scope.json
 
 ## 共通入口への登録
 
+H2・H4・H6・H8の既存RUNで使う価格検証条件は、[既存RUNの価格検証設定](../../docs/research/rpe_distributed_operations.md#既存runの価格検証設定)を参照する。
+
 実計算の範囲を許可した後、固定provider環境で同じコマンドに `--assets DIR --write-plan PLAN.json` を加える。PLANには候補、各ラウンドの物理刻み、κからRTE回数を求める値、各prefixの準備ハッシュ、価格校正用入力が入る。計算ノード側の環境には既存H-chain科学依存（NumPy 1.26.4、Qiskit 1.3.0等）が必要になる。
 
 ```sh

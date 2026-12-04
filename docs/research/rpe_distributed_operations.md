@@ -624,6 +624,24 @@ Q3のMSE上界が閾値以下の配分を合格とし、以下の条件でショ
 
 外挿価格は条件付き推定として扱い、独立検証の実測誤差を未評価の全範囲の厳密な誤差保証にしない。探索段階で全候補の独立価格検証を完了させる必要はなく、既存の価格モデルの適用範囲、価格省略基準、MSE判定、予算・所有・STOPを引き継ぐ。H4・H6・H8それぞれの固定版で使用できる形に実装・検証した上で、次の探索仕様から選択する。
 
+#### 既存RUNの価格検証設定
+
+2026-12-05 JSTに確認したRomuTailのH2 RUNとPBSのH4・H6・H8継続RUNの固定設定を示す。
+価格は、各ラウンドのX・Y測定を1ショット行うためのRZゲート数を指す。
+`q` はPF分割数、`R_outer` はPR-DFの外側の反復数、経路数は価格の平均やばらつきを調べるためにコンパイルする有限経路の数を指す。
+
+| 分子 | Full PF・B0I | PR-DF |
+| --- | --- | --- |
+| H2 | 実刻み0.2・1.6の検証対象では、`q=1,2` で単価を推定し、独立な `q=4` のコンパイルでX・Y各軸の相対誤差が5%以内なら採用する。 | `h2_price_stopping: true`。`R_outer > 2` では候補と同じ `R_outer` の `q=4` を較正に加える。予測を固定してから、同じ `R_outer` の `q=9` で独立に検証する。判定が保留なら8、16、32経路と累積し、`q=9` の固定予測が不合格のときは再較正して `q=14` へ進む。[H2の固定版の価格判定](https://github.com/HIROMU1015/Partially-Randomized-Trotter/blob/f51996e56fc1a505ae996bc4ed3b75cf181cf493/scripts/h2_df/h2_df_price_stopping.py) |
+| H4 | 保存したPF価格と較正・独立検証コンパイルおよび監査を使う。 | 固定の価格登録簿を使い、新規計測時は既存の固定runnerで較正点ごとに4経路、独立検証点に2経路を使う。[H4の固定runner](https://github.com/HIROMU1015/Partially-Randomized-Trotter/blob/1355ad65faffbfb9a03cff17df4091e7c8f1c93e/scripts/run_pr_df_candidate_prices.py#L445) |
+| H6・H8 | 各RUNの固定PLANに従って、直接コンパイル価格または同じ実刻みでの `a + bq` モデルを使う。 | 両方とも固定provider `9aa6d186b4` を使う。各価格点は `price_paths: 8` で、同じ実刻みで `q` と `q × R_outer` を使って単価を推定する。固定PLANに独立検証点が指定されている場合は、その点で照合する。[H6・H8の固定provider](https://github.com/HIROMU1015/Partially-Randomized-Trotter/blob/9aa6d186b45201fda02178edd62e2a5d89cc8d7c/scripts/h6_fixed_run/run_h6_scope.py#L89) |
+
+新規探索で上記の共通適応較正を選ぶ場合は、X・Y各軸の相対誤差5%以内を目安に、
+必要に応じて独立検証の `q` を4、6、9、14、21、32と増やす。
+H2固定RUNの8、16、32は、同じ検証点で追加する経路数を指す。
+既存RUNを再開するときは、そのRUNの `ROUND.json`、`PLAN.json`、固定providerで確認した条件を引き継ぐ。
+登録済みの単価から総RZを計算する処理は共通で、候補のMSE適合はQ3で判定する。
+
 #### 共通実装の選択と適用状況
 
 - 分子の指定と共通探索の選択を分離する。通常入口の `scope.system`、`scope.widths_to_two`（幅間隔の $h$ 倍率、通常1）、`scope.adaptive_kappa: true`、`scope.adaptive_shots: true` はH4の歴史的schedule入口と固定provider入口の両方で使える。H4の従来の `per_method.PR_DF.kappa.mode: adaptive_absolute`、`scaled_shots.adaptive_bounds` も互換性のため維持する。既存の明示的固定範囲と混在させない。
