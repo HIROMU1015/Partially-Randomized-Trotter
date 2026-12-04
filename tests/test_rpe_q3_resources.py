@@ -774,17 +774,25 @@ def test_failed_terminal_samples_do_not_establish_measured_class():
     assert state['task_resource_peaks'][kind]['peak_rss_bytes']==1000000
 
 
-def test_cross_release_cold_trial_can_run_alongside_measured_work_but_only_once():
+def test_cross_release_cold_trial_runs_alongside_measured_work_until_it_exceeds_the_estimate():
     old='q3:count_dp:PR_DF:old:old:1:26:16';new='q3:count_dp:PR_DF:new:new:1:26:15'
     p=profile(separate_task_resources=True,pack_measured_task_classes=True)
     prior=dict(task_resource_peaks={old:dict(peak_rss_bytes=1000000,dp_workers=1)})
     active=[dict(resource_class=old,state='RUNNING',peak_rss_bytes=1000000,current_rss_bytes=1000000,dp_workers=1)]
     f=feedback(0,1,ready_task_classes=[new],ready_task_class_order=[new]*10,mixed_task_class_quotas=True)
     state,offer=R.decide_slots(p,prior,resources(),active,f,now=1)
-    assert offer['admitted_task_class_slots']=={new:1} and new not in state['task_resource_peaks']
+    # The no-smaller same-shape estimate is an upper bound: several attempts
+    # may share the remaining CPU/RAM, never a measured local peak.
+    assert offer['admitted_task_class_slots']=={new:7} and new not in state['task_resource_peaks']
     active.append(dict(resource_class=new,state='RUNNING',peak_rss_bytes=500000,current_rss_bytes=500000,dp_workers=1))
     state,offer=R.decide_slots(p,state,resources(),active,f,now=2)
-    assert offer['slots']==0 and new not in state['task_resource_peaks']
+    assert offer['admitted_task_class_slots']=={new:6} and new not in state['task_resource_peaks']
+    # Once an owner exceeds the estimate, admit no further attempt of it;
+    # the running owners are kept and their reservation grows.
+    active[-1].update(peak_rss_bytes=1200000,current_rss_bytes=1200000)
+    state,offer=R.decide_slots(p,state,resources(),active,f,now=3)
+    assert offer['slots']==0 and offer['provisional_overrun_classes']==[new]
+    assert offer['occupied']==2 and new not in state['task_resource_peaks']
 
 
 def test_owned_sample_persists_only_material_changes_and_cpu_window():
@@ -1094,7 +1102,8 @@ def test_adjacent_price_trial_is_common_and_only_uses_matching_layout():
     f=feedback(1,10,ready_task_class_order=[nearby]*8,mixed_task_class_quotas=True)
     facts=resources(cpu=8,memory=40_000_000,free=30_000_000)
     state,offer=R.decide_slots(p,dict(task_resource_peaks=measured),facts,jobs,f,now=1)
-    assert offer['admitted_task_class_slots']=={nearby:1}
+    # Six CPUs remain beside the running Q3: three two-CPU attempts.
+    assert offer['admitted_task_class_slots']=={nearby:3}
     assert offer['cold_preparation_trial_classes']==[nearby]
     assert nearby not in state['task_resource_peaks']
     assert R._coarse_hchain_reservations(measured,[nearby,distant,other])=={}
@@ -1116,7 +1125,10 @@ def test_empirical_q3_trial_without_fixed_memory_reservation():
     p=profile(separate_task_resources=True,pack_measured_task_classes=True,adjacent_q3_trial_memory=True)
     peaks={measured:dict(peak_rss_bytes=1_000_000,dp_workers=8)}
     assert R._adjacent_q3_trial_memory(peaks,target,0)==6_000_000
-    assert R._adjacent_q3_trial_memory(peaks,far,0)==0
+    # Beyond the adjacent bin, a no-smaller width/horizon sample still bounds
+    # the class with fourfold growth per missing shot bit (not a horizon).
+    assert R._adjacent_q3_trial_memory(peaks,far,0)==24_000_000
+    assert R._adjacent_q3_trial_memory(peaks,far,20_000_000)==20_000_000
     assert R._adjacent_q3_trial_memory(peaks,longer,0)==0
     assert R._adjacent_q3_trial_memory(peaks,different,0)==0
     narrower=target.replace(':7:20:', ':3:20:')
@@ -1151,7 +1163,7 @@ def test_parallel_empirical_q3_trials_are_accounted_per_class_and_per_attempt():
                q3_trial_runtime_cpus={aa:3,bb:3,unknown:3},mixed_task_class_quotas=True)
     r=resources(cpu=24,memory=60_000_000,free=60_000_000)
     state,offer=R.decide_slots(p,dict(task_resource_peaks=measured),r,[],f,now=1)
-    assert offer['admitted_task_class_slots']=={aa:1,bb:1,a:1,b:1}
+    assert offer['admitted_task_class_slots']=={aa:2,bb:2,a:1,b:1}
     assert set(state['cold_q3_trial_offers'])=={aa,bb}
     # At a frontier all lower-bin work may already be complete. Prior
     # compatible samples still suffice to pack two distinct bounded trials.
@@ -1170,7 +1182,8 @@ def test_parallel_empirical_q3_trials_are_accounted_per_class_and_per_attempt():
     state,offer=R.decide_slots(p,state,r,jobs,f,now=3)
     assert state['cold_q3_trial_fallback']==[aa]
     assert set(state['cold_q3_trials'])=={bb}
-    assert offer['admitted_task_class_slots']=={a:1,b:1}
+    # The running bounded trial is within its estimate: another may join it.
+    assert offer['admitted_task_class_slots']=={bb:1,a:1,b:1}
 
 
 def test_pbs_compile_shape_trial_keeps_bounded_q3_and_other_work_running():
@@ -1316,14 +1329,20 @@ def test_due_unbounded_head_stops_replacing_mixed_trials():
     state,offer=R.decide_slots(p,state,r,jobs,f,now=41)
     assert offer['isolated_resource_class']==unbounded and offer['slots']==1
 
-def test_observation_derived_controller_declaration_is_a_single_trial_not_an_explicit_bound():
+def test_observation_derived_controller_declaration_is_provisional_not_an_explicit_bound():
     kind='preparation:audit:HCHAIN_SCOPED:fixed:1:::HCHAIN_PRICE_LOAD_V1:shape:False:10:10:2:10'
     p=profile(separate_task_resources=True,pack_measured_task_classes=True)
     f=feedback(0,1,ready_task_class_order=[kind]*10,mixed_task_class_quotas=True,
                declared_task_class_resources={kind:dict(cpu=1,memory_bytes=1_000_000,explicit_memory_bytes=0)})
     r=resources(cpu=8,memory=100_000_000,free=100_000_000)
-    _,offer=R.decide_slots(p,{},r,[],f,now=1)
-    assert offer['admitted_task_class_slots']=={kind:1}
+    state,offer=R.decide_slots(p,{},r,[],f,now=1)
+    assert offer['admitted_task_class_slots']=={kind:8}
+    assert offer['coarse_preparation_trial_classes']==[kind]
+    # A borrowed observation stops further admissions once exceeded.
+    hot=[dict(state='RUNNING',resource_class=kind,attempt_id='a',dp_workers=1,
+              peak_rss_bytes=2_000_000,current_rss_bytes=2_000_000)]
+    _,offer=R.decide_slots(p,state,r,hot,f,now=2)
+    assert offer['slots']==0 and offer['provisional_overrun_classes']==[kind]
     # An actual task-bound reservation, not an observation borrowed from
     # another class, retains the normal multiple-slot behavior.
     f['declared_task_class_resources'][kind]['explicit_memory_bytes']=1_000_000
@@ -1374,27 +1393,32 @@ def test_peer_terminal_samples_admit_provisional_local_work_while_long_first_com
     previous=dict(isolated_resource_class=cold,target_slots=1,cold_class_wait={'kind':q3,'since':0})
     state,offer=R.decide_slots(p,previous,r,[job],f,now=1)
     assert offer['slots']==0 and offer['stage']=='ISOLATED_RESOURCE_CLASS_TRIAL'
+    # Same-node-type sibling samples are provisional upper bounds with a
+    # 1.25 margin: whole classes are packed, not one attempt per class.
     state,offer=R.decide_slots(p,state,r,[job],f,now=2,peer_peaks=peers)
-    assert offer['admitted_task_class_slots']=={q3:1,exact:1}
+    assert offer['admitted_task_class_slots']=={q3:3,exact:17}
+    assert offer['same_node_type_resource_classes']==[exact,peer_q3]
+    assert offer['cold_preparation_trial_classes']==[cold]
     assert not state['task_resource_peaks']
-    assert state['peer_resource_trials'][cold]['active'] is True
-    assert state['peer_resource_trials'][cold]['peak_rss_bytes']==28*gib
-    assert state['peer_resource_trials'][exact]['peak_rss_bytes']==14*gib
-    # A peer receipt disappears after claim: preserve charged reservations
-    # for both local owners, do not offer another borrowed class.
+    assert state['inherited_resource_peaks'][exact]['peak_rss_bytes']==7*gib
+    # A peer receipt disappears after claim: keep the persisted bound for
+    # the owner. The owner exceeds 1.25x the peer sample: no new attempt.
     claimed=dict(state='RUNNING',resource_class=exact,attempt_id='claimed',dp_workers=1,
                  peak_rss_bytes=15*gib,current_rss_bytes=15*gib)
     state,offer=R.decide_slots(p,state,r,[job,claimed],f,now=3,peer_peaks={})
-    assert offer['slots']==0
-    assert state['peer_resource_trials'][exact]['peak_rss_bytes']==15*gib
+    assert offer['provisional_overrun_classes']==[exact]
+    assert exact not in offer['admitted_task_class_slots']
+    assert state['inherited_resource_peaks'][exact]['peak_rss_bytes']==7*gib
     assert not state['task_resource_peaks']
-    # A successful local receipt becomes measured; the failed peer trial
-    # falls back to local isolation, rather than silently retrialing.
+    # A successful local receipt becomes measured; the failed borrowed
+    # class is withdrawn and never borrowed again until measured locally.
     completed=dict(job,state='TRANSFERRED',terminal_success=True)
-    state,offer=R.decide_slots(p,state,r,[completed],f,now=4,peer_peaks=peers)
+    failed=dict(claimed,state='EXITED')
+    state,offer=R.decide_slots(p,state,r,[completed,failed],f,now=4,peer_peaks=peers)
     assert state['task_resource_peaks'][cold]['peak_rss_bytes']==11*gib
-    assert exact in state['peer_resource_fallback']
-    assert exact not in state['peer_resource_trials']
+    assert state['inherited_resource_fallback']==[exact]
+    assert exact not in state['inherited_resource_peaks']
+    assert exact not in offer['same_node_type_resource_classes']
     assert q3 not in state['task_resource_peaks']
 
 
@@ -1416,7 +1440,7 @@ def test_peer_resource_samples_require_compatible_runtime_and_keep_only_memory_a
     assert R.peer_resource_samples(base,changed,peaks)=={}
 
 
-def test_peer_reservations_and_failure_fallback_survive_worker_mixed_feedback_reconnect():
+def test_legacy_peer_trials_migrate_to_inherited_bounds_and_failure_fallback():
     gib=1024**3
     active='q3:count_dp:FULL_PF:fixed::7:26:7'
     failed='q3:count_dp:FULL_PF:fixed::7:26:8'
@@ -1427,47 +1451,170 @@ def test_peer_reservations_and_failure_fallback_survive_worker_mixed_feedback_re
     state=dict(task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',task_resource_peaks={},
                peer_resource_fallback=[failed],
                peer_resource_trials={active:dict(peak_rss_bytes=14*gib,dp_workers=8,active=False)})
-    job=dict(state='RUNNING',resource_class=active,attempt_id='claimed-before-reconnect',
+    job=dict(state='RUNNING',resource_class=active,attempt_id='claimed-before-upgrade',
              dp_workers=8,peak_rss_bytes=5*gib,current_rss_bytes=5*gib,observed_cpu_cores=4)
     f=feedback(0,1,ready_task_classes=[failed,other],ready_task_class_order=[failed,other],
                mixed_task_class_quotas=False)
     state,offer=R.decide_slots(p,state,limits,[job],f,now=1,peer_peaks=peers)
-    assert state['peer_resource_fallback']==[failed]
-    assert state['peer_resource_trials']=={active:dict(peak_rss_bytes=14*gib,dp_workers=8,active=True)}
+    assert not {'peer_resource_trials','peer_resource_fallback'}&state.keys()
+    assert state['inherited_resource_fallback']==[failed]
+    assert state['inherited_resource_peaks'][active]['peak_rss_bytes']==14*gib
+    assert set(state['inherited_resource_peaks'])=={active,other}
     assert not state['task_resource_peaks']
-    # Peer receipt is now unavailable, but mixed feedback has recovered.
-    mixed=dict(f,mixed_task_class_quotas=True)
-    state,offer=R.decide_slots(p,state,limits,[job],mixed,now=2,peer_peaks={})
-    assert state['peer_resource_trials'][active]['peak_rss_bytes']==14*gib
-    # A nonmeasured exit during the next disconnected poll must not
-    # erase either the earlier failure or the latest failed trial.
-    state,offer=R.decide_slots(p,state,limits,[],f,now=3,peer_peaks=peers)
-    assert set(state['peer_resource_fallback'])=={active,failed}
-    assert not state['peer_resource_trials']
-    mixed['ready_task_class_order']=[active,failed,other]
-    state,offer=R.decide_slots(p,state,limits,[],mixed,now=4,peer_peaks=peers)
-    assert not {active,failed}&set(offer.get('peer_resource_trial_classes',()))
-    assert set(state['peer_resource_fallback'])=={active,failed}
+    # The peer receipt is now unavailable: the owned bound is retained.
+    state,offer=R.decide_slots(p,state,limits,[job],dict(f,mixed_task_class_quotas=True),now=2,peer_peaks={})
+    assert state['inherited_resource_peaks'][active]['peak_rss_bytes']==14*gib
+    # A nonmeasured exit withdraws the class, keeping the earlier failure.
+    state,offer=R.decide_slots(p,state,limits,[dict(job,state='EXITED')],f,now=3,peer_peaks=peers)
+    assert state['inherited_resource_fallback']==[active,failed]
+    assert set(state['inherited_resource_peaks'])=={other}
 
 
-def test_peer_offer_detects_fast_failed_attempt_without_running_poll():
+def test_inherited_bound_detects_fast_failed_attempt_without_running_poll():
     gib=2**30;kind='q3:count_dp:FULL_PF:fixed::7:26:7'
     p=profile(separate_task_resources=True,pack_measured_task_classes=True)
     limits=resources(96,350*gib,330*gib)
     peers={kind:dict(peak_rss_bytes=7*gib,dp_workers=8)}
-    f=feedback(0,1,ready_task_classes=[kind],ready_task_class_order=[kind],
+    f=feedback(0,1,ready_task_classes=[kind],ready_task_class_order=[kind]*4,
                mixed_task_class_quotas=True)
     old=dict(state='EXITED',resource_class=kind,attempt_id='earlier-failure',
              dp_workers=8,peak_rss_bytes=0,terminal_success=False)
     state,offer=R.decide_slots(p,{},limits,[old],f,now=1,peer_peaks=peers)
-    assert offer['admitted_task_class_slots']=={kind:1}
-    assert state['peer_resource_trials'][kind]['active'] is False
-    assert state['peer_resource_trials'][kind]['seen_attempts']==['earlier-failure']
+    assert offer['admitted_task_class_slots']=={kind:4}
+    assert state['inherited_resource_peaks'][kind]['seen_exits']==['earlier-failure']
     state,offer=R.decide_slots(p,state,limits,[old],f,now=2,peer_peaks=peers)
-    assert offer['admitted_task_class_slots']=={kind:1}
-    assert not state.get('peer_resource_fallback')
+    assert offer['admitted_task_class_slots']=={kind:4}
+    assert not state.get('inherited_resource_fallback')
     failed=dict(old,attempt_id='claimed-and-failed-between-polls')
     state,offer=R.decide_slots(p,state,limits,[old,failed],f,now=3,peer_peaks=peers)
-    assert kind in state['peer_resource_fallback']
-    assert kind not in offer.get('peer_resource_trial_classes',())
+    assert state['inherited_resource_fallback']==[kind]
+    assert kind not in offer.get('same_node_type_resource_classes',())
     assert not state['task_resource_peaks']
+
+
+def node_resources(cpu=96,memory=350*1024**3,free=350*1024**3,model='Fixture CPU',mem_total=377*10**9):
+    return dict(resources(cpu=cpu,memory=memory,free=free),machine_cpu_count=96,machine_affinity_cpu_count=96,
+                machine_mem_total_bytes=mem_total,machine_cpu_model=model)
+
+
+def test_node_type_reads_cpu_model_count_and_memtotal(tmp_path):
+    proc=tmp_path/'proc'
+    write(proc/'meminfo','MemTotal: 1000 kB\nMemAvailable: 900 kB\n')
+    write(proc/'cpuinfo','processor\t: 0\nmodel name\t: Fixture CPU @ 2GHz\n\nprocessor\t: 1\nmodel name\t: Fixture CPU @ 2GHz\n')
+    snapshot=R.resource_snapshot({},proc_root=proc,cgroup_root=tmp_path/'none',affinity={0,1},environ={})
+    node=R.resource_node_type(snapshot)
+    assert node==dict(cpu_count=snapshot['machine_cpu_count'],affinity_cpu_count=2,
+                      mem_total_bytes=1024000,cpu_model='Fixture CPU @ 2GHz')
+    assert R.same_resource_node_type(node,dict(node,mem_total_bytes=1020000))
+    for change in (dict(cpu_model='Other CPU'),dict(affinity_cpu_count=1),dict(mem_total_bytes=900000),dict(cpu_count=None)):
+        assert not R.same_resource_node_type(node,dict(node,**change))
+    assert not R.same_resource_node_type(None,node)
+
+
+def test_same_node_type_move_keeps_provisional_peaks_and_confirms_locally(monkeypatch):
+    # H8: a recreated reservation lands on another node of the same type.
+    gib=1024**3
+    kind='preparation:compile:HCHAIN_SCOPED:fixture:1::'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,max_slots=96)
+    f=dict(ready_jobs=60,capacity_ready_jobs=60,ready_task_classes=[kind],ready_task_class_order=[kind]*60,
+           mixed_task_class_quotas=True)
+    old_node=R.resource_node_type(node_resources())
+    prior=dict(schema='RPE_Q3_SLOT_STATE_V1',task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',
+        task_resource_peaks={kind:dict(peak_rss_bytes=10*gib,dp_workers=1,observed_cpu_cores=1,terminal_samples=9)},
+        resource_host='old-node',resource_node_type=old_node,target_slots=40,isolated_resource_class='stale',
+        cold_q3_trials={'q3:stale':{'attempt_id':'old'}})
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1')
+    monkeypatch.setattr(R,'stamp',lambda:dict(clock_id='new-node:boot',monotonic=2,epoch=2))
+    state,offer=R.decide_slots(p,prior,node_resources(mem_total=376*10**9),[],f,now=1)
+    # Not one isolated attempt: 350 GiB // ceil(1.5*1.25*10 GiB) attempts at once.
+    assert offer['stage']!='ISOLATED_RESOURCE_CLASS_TRIAL'
+    assert offer['admitted_task_class_slots']=={kind:18}
+    assert offer['same_node_type_resource_classes']==[kind]
+    assert not state['task_resource_peaks'] and state['resource_host']=='new-node'
+    assert state['inherited_resource_peaks'][kind]['peak_rss_bytes']==10*gib
+    assert state['target_slots']==18 and 'isolated_resource_class' not in state
+    assert 'q3:stale' not in state.get('cold_q3_trials',{})
+    # The first local completion confirms the class without the margin,
+    # keeping the larger observation; local sample counts start afresh.
+    done=dict(state='TRANSFERRED',terminal_success=True,resource_class=kind,attempt_id='local',
+              dp_workers=1,peak_rss_bytes=8*gib,observed_cpu_cores=1)
+    state,offer=R.decide_slots(p,state,node_resources(),[done],f,now=2)
+    assert 'inherited_resource_peaks' not in state
+    assert state['task_resource_peaks'][kind]['peak_rss_bytes']==10*gib
+    assert state['task_resource_peaks'][kind]['terminal_samples']==1
+    assert offer['admitted_task_class_slots']=={kind:23}
+    # A different node type (or an unknown one) never supplies peaks.
+    for other in (node_resources(model='Other CPU'),resources(96,350*gib,350*gib)):
+        state,offer=R.decide_slots(p,prior,other,[],f,now=1)
+        assert not state.get('inherited_resource_peaks') and not state['task_resource_peaks']
+        assert offer['stage']=='ISOLATED_RESOURCE_CLASS_TRIAL' and offer['slots']==1
+
+
+def test_inherited_class_withdraws_after_local_failure_and_holds_when_exceeded(monkeypatch):
+    gib=1024**3
+    kind='q3:count_dp:FULL_PF:fixed::7:26:7'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,max_slots=96)
+    f=feedback(0,1,ready_task_classes=[kind],ready_task_class_order=[kind]*20,mixed_task_class_quotas=True)
+    prior=dict(task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',resource_host='old-node',
+               resource_node_type=R.resource_node_type(node_resources()),
+               task_resource_peaks={kind:dict(peak_rss_bytes=8*gib,dp_workers=8,average_cpu_cores=4.)})
+    monkeypatch.setattr(R,'stamp',lambda:dict(clock_id='new-node:boot',monotonic=2,epoch=2))
+    state,offer=R.decide_slots(p,prior,node_resources(),[],f,now=1)
+    assert offer['admitted_task_class_slots']=={kind:12}  # 96 CPUs // 8 (CPU bound)
+    running=[dict(state='RUNNING',resource_class=kind,attempt_id=str(n),dp_workers=8,
+                  peak_rss_bytes=9*gib,current_rss_bytes=9*gib) for n in range(2)]
+    state,offer=R.decide_slots(p,state,node_resources(),running,f,now=2)
+    assert offer['admitted_task_class_slots']=={kind:10}  # 9 GiB is within 1.25 x 8 GiB
+    running[0].update(peak_rss_bytes=11*gib,current_rss_bytes=11*gib)
+    state,offer=R.decide_slots(p,state,node_resources(),running,f,now=3)
+    assert offer['slots']==0 and offer['provisional_overrun_classes']==[kind]
+    state,offer=R.decide_slots(p,state,node_resources(),[dict(running[1],state='EXITED')],f,now=4)
+    assert state['inherited_resource_fallback']==[kind] and 'inherited_resource_peaks' not in state
+    assert offer['isolated_resource_class']==kind and offer['slots']==1
+
+
+def test_three_local_rss_samples_reduce_only_their_reservation_margin():
+    kind='preparation:compile:HCHAIN_SCOPED:fixed:1::'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,max_slots=96)
+    f=feedback(0,1,ready_task_classes=[kind],ready_task_class_order=[kind]*90,mixed_task_class_quotas=True)
+    gib=1024**3
+    def offer(samples,**extra):
+        state=dict(task_resource_peaks={kind:dict(peak_rss_bytes=10*gib,dp_workers=1,terminal_samples=samples,**extra)})
+        return R.decide_slots(p,state,resources(96,300*gib,300*gib),[],f,now=1)[1]['admitted_task_class_slots'][kind]
+    assert offer(2)==20 and offer(3)==25  # 300 GiB // 15 GiB, then // 12 GiB
+    # A worker summary counts its successful local attempts.
+    summary=dict(state='TRANSFERRED',terminal_success=True,resource_class=kind,dp_workers=1,
+                 peak_rss_bytes=10*gib,terminal_samples=3)
+    state,_=R.decide_slots(p,{},resources(96,300*gib,300*gib),[summary],f,now=1)
+    assert state['task_resource_peaks'][kind]['terminal_samples']==3
+    # A sparsely sampled PSS peak is never charged below 1.2 x the summed
+    # RSS peak: min(1.5 x 10 GiB PSS, 1.2 x RSS).
+    pss=profile(separate_task_resources=True,pack_measured_task_classes=True,max_slots=96,pss_memory_accounting=True)
+    for rss,slots in ((11*gib,22),(13*gib,20)):
+        state=dict(task_resource_peaks={kind:dict(peak_rss_bytes=rss,peak_pss_bytes=10*gib,
+            peak_pss_charge_bytes=10*gib,pss_samples=5,dp_workers=1,terminal_samples=9)})
+        _,result=R.decide_slots(pss,state,resources(96,300*gib,300*gib),[],f,now=1)
+        assert result['admitted_task_class_slots'][kind]==slots
+
+
+def test_unmeasured_q3_uses_same_method_bound_instead_of_configured_160_gib():
+    gib=1024**3
+    measured='q3:count_dp:TRUNCATED_PF:view:adapter:8:26:6'
+    target='q3:count_dp:TRUNCATED_PF:view:adapter:8:20:6'   # six rounds smaller: not adjacent
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,max_slots=96,
+              adjacent_q3_trial_memory=True,q3_trial_memory_bytes=160*gib)
+    peaks={measured:dict(peak_rss_bytes=26*gib,dp_workers=8)}
+    f=feedback(0,1,ready_task_classes=[target],ready_task_class_order=[target]*8,
+               mixed_task_class_quotas=True,q3_trial_runtime_cpus={target:8})
+    state,offer=R.decide_slots(p,dict(task_resource_peaks=peaks),resources(96,350*gib,341*gib),[],f,now=1)
+    assert offer['cold_q3_trial_classes']==[target]
+    # 1.5 x the no-smaller 26 GiB sample (39 GiB), several at once.
+    assert R._adjacent_q3_trial_memory(peaks,target,160*gib)==39*gib
+    assert offer['admitted_task_class_slots']=={target:8}
+    assert target not in state['task_resource_peaks']
+    # No same-method sample of no smaller width/horizon: the configured
+    # startup value remains, one attempt at a time.
+    wider='q3:count_dp:TRUNCATED_PF:view:adapter:8:30:6'
+    f.update(ready_task_classes=[wider],ready_task_class_order=[wider]*8,q3_trial_runtime_cpus={wider:8})
+    state,offer=R.decide_slots(p,dict(task_resource_peaks=peaks),resources(96,350*gib,341*gib),[],f,now=1)
+    assert R._adjacent_q3_trial_memory(peaks,wider,160*gib)==160*gib

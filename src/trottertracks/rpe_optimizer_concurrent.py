@@ -3568,11 +3568,17 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _runtime_preparation_observation(self, item):
         if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1' and item.get('host')=='local':
-            from .rpe_q3_resources import physical_resource_host
-            if not item.get('physical_host') or item['physical_host']!=physical_resource_host():
-                # Retain the original sample in the checkpoint for exact
-                # per-attempt recovery, but not its foreign/local-unknown RSS.
-                return {k:v for k,v in item.items() if k not in ('peak_rss_bytes','peak_pss_bytes','peak_pss_charge_bytes','pss_samples')}
+            from .rpe_q3_resources import (current_node_type, physical_resource_host,
+                                           provisional_peak_view, same_resource_node_type)
+            if item.get('physical_host') and item['physical_host']==physical_resource_host():
+                return item
+            if item.get('physical_host') and same_resource_node_type(item.get('resource_node_type'), current_node_type()):
+                # Another node of the same hardware type: an upper bound
+                # with the inherited-measurement margin, not a local peak.
+                return provisional_peak_view(item)
+            # Retain the original sample in the checkpoint for exact
+            # per-attempt recovery, but not its foreign/local-unknown RSS.
+            return {k:v for k,v in item.items() if k not in ('peak_rss_bytes','peak_pss_bytes','peak_pss_charge_bytes','pss_samples')}
         return item
 
     def _schedule_preparation_observations(self, host, report):
@@ -3682,8 +3688,12 @@ class DistributedExecutor(ConcurrentExecutor):
                     if isinstance(physical,str) and physical and not old.get('physical_host_conflict'):
                         if old.get('physical_host') not in (None,physical):
                             record.pop('physical_host',None)
+                            record.pop('resource_node_type',None)
                             record['physical_host_conflict']=True
-                        else:record['physical_host']=physical
+                        else:
+                            record['physical_host']=physical
+                            if isinstance(sample.get('resource_node_type'),dict):
+                                record['resource_node_type']=sample['resource_node_type']
                     duration = sample.get('elapsed_seconds')
                     if type(duration) in (int, float) and duration > 0 and duration < float('inf'):
                         record['elapsed_seconds'] = duration

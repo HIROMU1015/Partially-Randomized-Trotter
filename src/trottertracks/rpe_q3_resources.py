@@ -105,6 +105,15 @@ def preparation_readiness_limit(profile, report):
     return max(1, min(bound, spare, metadata))
 
 
+@lru_cache(maxsize=None)
+def _cpu_model(proc_root):
+    for line in (_read(Path(proc_root)/'cpuinfo') or '').splitlines():
+        key, _, value = line.partition(':')
+        if key.strip() in ('model name', 'Model', 'cpu model') and value.strip():
+            return value.strip()
+    return None
+
+
 def resource_snapshot(profile, *, proc_root='/proc', cgroup_root='/sys/fs/cgroup', affinity=None, environ=None):
     """Observe process/allocation bounds; do not equate idle host CPUs to a grant."""
     proc, groups = Path(proc_root), Path(cgroup_root)
@@ -246,6 +255,7 @@ def resource_snapshot(profile, *, proc_root='/proc', cgroup_root='/sys/fs/cgroup
         if amount: memory_bounds.append(dict(kind='ALLOCATION_ENV_'+name, value=int(amount*1024*1024)))
     return dict(schema='RPE_Q3_RESOURCE_SNAPSHOT_V1', clock=stamp(),
         machine_cpu_count=os.cpu_count(), machine_mem_total_bytes=meminfo.get('MemTotal'),
+        machine_cpu_model=_cpu_model(str(proc)), machine_affinity_cpu_count=len(affinity) if affinity else None,
         machine_mem_available_bytes=meminfo.get('MemAvailable'),
         allowed_cpu_count=min((x['value'] for x in cpu_bounds), default=None), cpu_bounds=cpu_bounds,
         allowed_memory_bytes=min((x['value'] for x in memory_bounds), default=meminfo.get('MemTotal')),
@@ -1247,12 +1257,47 @@ def _adjacent_q3_trial_memory(measured, kind, configured):
         else:
             (estimates if old_workers==workers else wider).append(estimate)
     estimate = max(physical or estimates or physical_wider or wider, default=0)
+    if not estimate:
+        # Before the configured startup reservation, bound the class by any
+        # sample of the same method/runtime with no smaller DP width and
+        # horizon (never extrapolated). Missing shot bits use the same
+        # fourfold growth per bit as above. Each bound is an upper bound
+        # under that monotone model, so use the tightest one.
+        bounds = []
+        for previous, sample in measured.items():
+            old = previous.split(':')
+            peak = sample.get('peak_rss_bytes', 0)
+            if (len(old) != 8 or old[:5] != fields[:5]
+                    or not all(x.isdigit() for x in old[5:]) or not peak > 0):
+                continue
+            old_workers, old_rounds, old_bits = map(int, old[5:])
+            if old_workers >= workers and old_rounds >= rounds:
+                bounds.append(math.ceil(peak * 1.5 * 4**max(0, bits - old_bits)))
+        estimate = min(bounds, default=0)
     if baseline and estimate:
         return min(baseline, estimate)  # retain existing configured policy
     return estimate or baseline
 
 
-def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False, single_trials=(), reserve_trial_headroom=(), q3_headroom=None):
+def class_memory_reservation(sample):
+    """Memory charged per attempt: 1.5 x the class peak (PSS when complete).
+
+    After three successful local samples, the same evidence is less uncertain:
+    charge min(1.5 x peak, 1.2 x the larger of that peak and the summed-RSS
+    peak). Summed RSS over-counts shared pages, so the result is never below
+    1.2 x either measured peak. Provisional estimates keep their reservation.
+    """
+    if sample.get('trial_reservation_bytes'):
+        return sample['trial_reservation_bytes']
+    peak = sample['peak_rss_bytes']
+    reservation = math.ceil(1.5*peak)
+    samples, raw = sample.get('terminal_samples', 0), sample.get('raw_peak_rss_bytes', peak)
+    if type(samples) is int and samples >= 3:
+        reservation = min(reservation, math.ceil(1.2*max(peak, raw if type(raw) is int else peak)))
+    return reservation
+
+
+def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False, hold=(), single_trials=(), reserve_trial_headroom=(), q3_headroom=None):
     """Pack measured demand in priority order, charging each class separately."""
     def footprint(kind):
         sample = peaks[kind]
@@ -1261,7 +1306,7 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
         # node. Sum the actual estimate while keeping the configured CPU
         # footprint as its lower bound.
         cpu_need = _class_cpu_charge(sample, cpu)
-        return cpu_need, sample.get('trial_reservation_bytes') or math.ceil(sample['peak_rss_bytes'] * 1.5)
+        return cpu_need, class_memory_reservation(sample)
 
     free_cpu, free_memory = cpu, memory
     unmaterialized = 0
@@ -1310,7 +1355,9 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
         cpu_slots = max(0, int(free_cpu // cpu_need))
         memory_slots = max(0, int(free_memory // rss))
         fits = min(cpu_slots, memory_slots, counts[kind])
-        if kind in single_trials:
+        if kind in hold:
+            fits = 0
+        elif kind in single_trials:
             fits=min(fits, 0 if quotas.get(kind) or any(job.get('resource_class')==kind for job in occupied) else 1)
         if explicit is not None:
             fits = min(fits, explicit-len(occupied)-total)
@@ -1378,7 +1425,10 @@ def _cold_hchain_preparation_trial(measured, known, waiting, occupied, resources
     cpu = resources.get('allowed_cpu_count')
     if not memory or not cpu or math.ceil(peak * 1.5) > memory or compatible[1] > cpu:
         return {}
-    return {candidate: dict(peak_rss_bytes=peak, dp_workers=compatible[1], declared_cpu=compatible[1])}
+    # Another stage's sample with the configured per-task floor is not an
+    # upper bound for this class: it remains a single attempt at a time.
+    return {candidate: dict(peak_rss_bytes=peak, dp_workers=compatible[1], declared_cpu=compatible[1],
+                            **({} if layout is not None else {'unbounded_estimate': True}))}
 
 
 def _detailed_hchain_price_class(kind):
@@ -1489,7 +1539,8 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
 
     A configured-only startup reservation still permits just one speculative
     class. Nearby compatible samples permit additional distinct classes; the
-    normal joint CPU/RAM packer admits at most one attempt from each.
+    normal joint CPU/RAM packer may admit several attempts of each, until one
+    exceeds its estimate.
     """
     if (not adjacent_memory and (type(memory) is not int or memory <= 0)
             or resources.get('allocation_bounds_complete') is False
@@ -1498,8 +1549,7 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
     occupied = [job for job in jobs if job['state'] in OCCUPIED]
     unknown = [job for job in occupied if (job.get('resource_class') or '').startswith('q3:')
                and not known.get(job.get('resource_class'), {}).get('peak_rss_bytes')]
-    counts = Counter(job['resource_class'] for job in unknown)
-    if any(count > 1 for count in counts.values()) or (len(unknown)>1 and not adjacent_memory):
+    if len({job['resource_class'] for job in unknown}) > 1 and not adjacent_memory:
         return {}
     measured_work = any(measured.get(k, {}).get('peak_rss_bytes') for k in
                         set(waiting) | {job.get('resource_class') for job in occupied})
@@ -1531,6 +1581,9 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
             continue
         result[kind] = dict(peak_rss_bytes=estimate, trial_reservation_bytes=estimate,
                             dp_workers=cpus, declared_cpu=cpus)
+        if not empirical:
+            # The configured startup value has no measured basis: one attempt.
+            result[kind]['unbounded_estimate'] = True
         configured_only = configured_only or not empirical
     return result
 
@@ -1585,56 +1638,132 @@ def _unsampled_terminal_attempts(jobs):
     return result
 
 
-def peer_trial_reservations(samples, waiting, known, jobs, previous, measured, resources):
-    """Foreign terminal observations propose one trial per class, never a local peak.
+INHERITED_PEAK_MARGIN = 1.25
+_INHERITED_FIELDS = ('peak_rss_bytes', 'dp_workers', 'observed_cpu_cores', 'average_cpu_cores',
+                     'peak_pss_bytes', 'peak_pss_charge_bytes', 'pss_samples', 'max_wall_seconds')
 
-    Persist reservations only for offers/owned attempts so losing a sibling
-    receipt cannot undercharge an already admitted job. After a nonmeasured
-    exit, stop borrowing that class until normal local measurement succeeds.
+
+def resource_node_type(snapshot):
+    """Hardware type of resource telemetry, never a host or scientific identity."""
+    snapshot = snapshot or {}
+    node = dict(cpu_count=snapshot.get('machine_cpu_count'),
+                affinity_cpu_count=snapshot.get('machine_affinity_cpu_count'),
+                mem_total_bytes=snapshot.get('machine_mem_total_bytes'),
+                cpu_model=snapshot.get('machine_cpu_model'))
+    if (all(type(node[k]) is int and node[k] > 0 for k in ('cpu_count', 'affinity_cpu_count', 'mem_total_bytes'))
+            and isinstance(node['cpu_model'], str) and node['cpu_model']):
+        return node
+    return None
+
+
+def same_resource_node_type(a, b):
+    """Same CPU model, CPU/affinity counts and MemTotal (firmware/kernel
+    reservations may differ by at most 2%). Unknown types never match."""
+    def valid(node):
+        return isinstance(node, dict) and resource_node_type(dict(
+            machine_cpu_count=node.get('cpu_count'), machine_affinity_cpu_count=node.get('affinity_cpu_count'),
+            machine_mem_total_bytes=node.get('mem_total_bytes'), machine_cpu_model=node.get('cpu_model'))) is not None
+    if not valid(a) or not valid(b):
+        return False
+    m, n = a['mem_total_bytes'], b['mem_total_bytes']
+    return (all(a[k] == b[k] for k in ('cpu_count', 'affinity_cpu_count', 'cpu_model'))
+            and abs(m-n) <= .02*max(m, n))
+
+
+@lru_cache(maxsize=1)
+def _current_node_type():
+    return resource_node_type(resource_snapshot({}, environ={}))
+
+
+def current_node_type():
+    node = _current_node_type()
+    return dict(node) if node else None
+
+
+def merge_resource_peaks(*sources):
+    """Class maxima of successful terminal samples (no counts, owners or trials)."""
+    result = {}
+    for source in sources:
+        for kind, sample in (source or {}).items():
+            if (not isinstance(kind, str) or not isinstance(sample, dict)
+                    or type(sample.get('peak_rss_bytes')) is not int or sample['peak_rss_bytes'] <= 0):
+                continue
+            entry = result.setdefault(kind, {})
+            for key in _INHERITED_FIELDS:
+                value = sample.get(key)
+                if type(value) in (int, float) and math.isfinite(value) and value > 0:
+                    entry[key] = max(entry.get(key, 0), value)
+    return result
+
+
+def relocated_slot_state(state, host, node_type, *, independent=False):
+    """Slot state for this physical host.
+
+    Another (or, in independent PBS, an unknown) host's measurements never
+    become local measured peaks, and its admission/trial state is dropped.
+    Measurements from the same node type remain provisional upper bounds
+    (``inherited_resource_peaks``) until this host completes the class.
+    A different or unknown node type starts with ordinary measurement.
     """
-    saved = previous.get('peer_resource_trials') or {}
-    fallback = {k for k in previous.get('peer_resource_fallback', ())
-                if not measured.get(k, {}).get('peak_rss_bytes')}
-    owners = {j['resource_class'] for j in jobs if j['state'] in OCCUPIED and j.get('resource_class')}
+    saved = slot_resource_host(state)
+    if host is None or saved == host or (saved is None and not independent):
+        return state
+    if (state.get('task_resource_peak_scope') != 'SUCCESSFUL_TERMINAL_ONLY'
+            or not same_resource_node_type(state.get('resource_node_type'), node_type)):
+        return {}
+    inherited = merge_resource_peaks(state.get('inherited_resource_peaks'), state.get('task_resource_peaks'))
+    return dict(inherited_resource_peaks=inherited) if inherited else {}
+
+
+def provisional_peak_view(sample, margin=INHERITED_PEAK_MARGIN):
+    """Arithmetic copy of another host's sample with an upper-bound margin."""
+    view = dict(sample)
+    for key in ('peak_rss_bytes', 'raw_peak_rss_bytes', 'peak_pss_bytes', 'peak_pss_charge_bytes'):
+        if type(view.get(key)) is int and view[key] > 0:
+            view[key] = math.ceil(margin*view[key])
+    for key in ('terminal_samples', 'seen_exits'):
+        view.pop(key, None)
+    return view
+
+
+def _update_inherited_peaks(state, peaks, jobs, peer_peaks):
+    """Confirm, extend or withdraw provisional same-node-type peaks.
+
+    A local successful completion confirms the class without the margin,
+    keeping the larger of the two observations. A local exit without a
+    successful sample (not already present when the class was inherited)
+    withdraws it, so the class returns to ordinary local measurement.
+    """
+    inherited = deepcopy(state.pop('inherited_resource_peaks', None) or {})
+    fallback = set(state.pop('inherited_resource_fallback', ()))
+    # One-time migration of the former single-trial peer reservations.
+    for kind, trial in (state.pop('peer_resource_trials', None) or {}).items():
+        if isinstance(trial, dict) and type(trial.get('peak_rss_bytes')) is int and kind not in inherited:
+            inherited[kind] = dict(peak_rss_bytes=trial['peak_rss_bytes'], dp_workers=trial.get('dp_workers', 0),
+                                   seen_exits=list(trial.get('seen_attempts', ())))
+    fallback.update(state.pop('peer_resource_fallback', ()))
     unsampled = _unsampled_terminal_attempts(jobs)
-    for kind, trial in saved.items():
-        # A short failed attempt can finish between two resource polls, so
-        # it was never observed as active. Only a newly observed exit counts
-        # against this offer; earlier exits already existed at admission.
-        new_exit = unsampled.get(kind,set()) - set(trial.get('seen_attempts',()))
-        if ((trial.get('active') or new_exit) and kind not in owners
-                and not measured.get(kind,{}).get('peak_rss_bytes')):
+    for kind, sample in merge_resource_peaks(peer_peaks).items():
+        if kind in fallback or peaks.get(kind, {}).get('peak_rss_bytes'):
+            continue
+        old = inherited.get(kind)
+        inherited[kind] = dict(merge_resource_peaks({kind: old or {}}, {kind: sample})[kind],
+            seen_exits=(old or {}).get('seen_exits', sorted(unsampled.get(kind, ()))))
+    for kind in list(inherited):
+        entry = inherited[kind]
+        if not isinstance(entry, dict) or not entry.get('peak_rss_bytes'):
+            inherited.pop(kind)
+        elif peaks.get(kind, {}).get('peak_rss_bytes'):
+            peaks[kind].update(merge_resource_peaks({kind: peaks[kind]}, {kind: inherited.pop(kind)})[kind])
+        elif unsampled.get(kind, set()) - set(entry.setdefault('seen_exits', sorted(unsampled.get(kind, ())))):
+            inherited.pop(kind)
             fallback.add(kind)
-    reservations = {}
-    if resources.get('allocation_bounds_complete') is False:
-        samples = {}
-    candidates = list(dict.fromkeys([*sorted(owners),*waiting]))
-    # An exact runtime's larger-shot receipt can reserve a smaller-shot
-    # count-DP trial. The peer CPU rate is still not a local measurement.
-    peer_q3 = comparable_q3_class_reservations(samples,candidates)
-    for kind in candidates:
-        old = saved.get(kind,{}) if kind in owners else {}
-        if (measured.get(kind,{}).get('peak_rss_bytes') or kind in fallback
-                or known.get(kind,{}).get('peak_rss_bytes') and not old):
-            continue
-        sample = samples.get(kind) or peer_q3.get(kind)
-        estimate = 2*sample['peak_rss_bytes'] if sample else 0
-        cpus = sample['dp_workers'] if sample else 0
-        if not estimate and (layout := _detailed_hchain_price_class(kind)) and layout[0][1]=='compile':
-            # The established nearby-shape 4x margin already includes
-            # workload growth; the ordinary packer adds its 1.5x headroom.
-            estimate = _nearby_compile_shape_peak(samples,layout) or 0
-            cpus = int(layout[0][4])
-        estimate = max(estimate,old.get('peak_rss_bytes',0),known.get(kind,{}).get('peak_rss_bytes',0))
-        cpus = max(cpus,old.get('dp_workers',0),known.get(kind,{}).get('dp_workers',0))
-        if not estimate or not cpus:
-            continue
-        # Keep a running reservation even if pressure subsequently increased.
-        if kind not in owners and (math.ceil(estimate*1.5)>(resources.get('allowed_memory_bytes') or 0)
-                                   or cpus>(resources.get('allowed_cpu_count') or 0)):
-            continue
-        reservations[kind]=dict(peak_rss_bytes=estimate,dp_workers=cpus,declared_cpu=cpus)
-    return reservations, fallback
+    fallback = {kind for kind in fallback if not peaks.get(kind, {}).get('peak_rss_bytes')}
+    if inherited:
+        state['inherited_resource_peaks'] = inherited
+    if fallback:
+        state['inherited_resource_fallback'] = sorted(fallback)
+    return inherited
 
 
 def physical_resource_host(clock=None):
@@ -1766,13 +1895,13 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
     state = deepcopy(previous or {})
     decision_clock=stamp()
     host=physical_resource_host(decision_clock)
-    saved_host=slot_resource_host(state)
-    if (policy.get('mode')=='auto' and policy.get('separate_task_resources')
-            and host is not None and saved_host!=host
-            and (saved_host is not None or os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1')):
+    node_type=resource_node_type(resources)
+    if policy.get('mode')=='auto' and policy.get('separate_task_resources'):
         # Slot-state telemetry belongs to the physical machine, not the
-        # logical 'local' identifier of a relocated PBS part.
-        state={}
+        # logical 'local' identifier of a relocated PBS part. Only peaks of
+        # the same node type remain, as provisional upper bounds.
+        state=relocated_slot_state(state,host,node_type,
+            independent=os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1')
     occupied = sum(job.get('state') in OCCUPIED for job in jobs)
     if policy.get('mode') != 'auto':
         occupied = sum(job.get('state') in ('ASSIGNED','STARTING','RUNNING') for job in jobs)
@@ -1792,8 +1921,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
     inferred_classes = set()
     cross_release_trials = set()
     preparation_trials = set()
-    peer_trials = set()
-    peer_fallback = set()
+    inherited_classes = set()
+    overrun = set()
     q3_trials = set()
     coarse_preparation = set()
     pack_classes = policy.get('pack_measured_task_classes') is True
@@ -1832,6 +1961,12 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                 average = _positive(job.get('average_cpu_cores'))
                 if average:
                     entry['average_cpu_cores'] = max(entry.get('average_cpu_cores', 0), average)
+                # Worker class summaries count their successful local
+                # attempts; an individual pending receipt is one sample.
+                samples = job.get('terminal_samples', 1)
+                entry['terminal_samples'] = max(entry.get('terminal_samples', 0),
+                                                samples if type(samples) is int and samples > 0 else 1)
+        inherited = _update_inherited_peaks(state, peaks, jobs, peer_peaks)
 
         # Explicit request-bound reservations can admit a trial without
         # claiming that it is a measured RSS sample. Keep them separate from
@@ -1859,6 +1994,16 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                 entry=running_lower.setdefault(job['resource_class'],{})
                 for key in ('peak_rss_bytes','observed_cpu_cores','dp_workers'):
                     entry[key]=max(entry.get(key,0),job.get(key,0))
+        if inherited:
+            # Same-node-type measurements of another host are upper bounds
+            # with a margin. They are packed like measured classes, never
+            # persisted as local peaks, and confirmed by a local completion.
+            view={k:provisional_peak_view(_allocation_memory_view(v) if use_pss else v) for k,v in inherited.items()}
+            seed_reduced_q3_cpu_classes(view, profile.get('q3_cpu_policy'))
+            _finite_support_cpu_reservations(profile, view)
+            view={k:v for k,v in view.items() if not measured_peaks.get(k,{}).get('peak_rss_bytes')}
+            inherited_classes.update(view)
+            measured_peaks=dict(measured_peaks,**view)
         peaks=deepcopy(measured_peaks)
         if pack_classes:
             # Both adjacent-shape and no-smaller-layout reservations are
@@ -1904,17 +2049,6 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
             if cpus>sample.get('dp_workers',0):declared_classes.add(kind)
             sample['declared_cpu']=cpus
             sample['dp_workers']=max(cpus,sample.get('dp_workers',0))
-        mixed_peer = feedback.get('mixed_task_class_quotas') is True
-        if (pack_classes and (mixed_peer and peer_peaks
-                or state.get('peer_resource_trials') or state.get('peer_resource_fallback'))):
-            # A freshly reconnected worker has not negotiated mixed quotas
-            # on its first poll. Preserve existing owners/failure fallback,
-            # but do not create new peer trials until mixed admission returns.
-            provisional,peer_fallback = peer_trial_reservations((peer_peaks or {}) if mixed_peer else {},
-                feedback.get('ready_task_class_order',()) if mixed_peer else (),peaks,
-                jobs,state,measured_peaks,resources)
-            peaks.update(provisional)
-            peer_trials.update(provisional)
         if pack_classes and (policy.get('q3_trial_memory_bytes') or policy.get('adjacent_q3_trial_memory') is True):
             fallback = {k for k in state.get('cold_q3_trial_fallback', ())
                         if not measured_peaks.get(k, {}).get('peak_rss_bytes')}
@@ -1980,8 +2114,15 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                 state['cold_preparation_trial_active'] = active_preparation[0]
         # Running observations increase an established/provisional
         # reservation, but cannot by themselves establish a measured class.
+        # Several attempts of a provisional class may run together; once
+        # one exceeds the estimate, admit no further attempt of that class
+        # until a local completion measures it (owners are never stopped).
+        provisional_classes = (inherited_classes | cross_release_trials | preparation_trials
+                               | q3_trials | coarse_preparation | inferred_classes)
         for kind, sample in running_lower.items():
             if peaks.get(kind, {}).get('peak_rss_bytes'):
+                if kind in provisional_classes and sample.get('peak_rss_bytes', 0) > peaks[kind]['peak_rss_bytes']:
+                    overrun.add(kind)
                 if 'trial_reservation_bytes' in peaks[kind]:
                     peaks[kind]['trial_reservation_bytes'] = max(peaks[kind]['trial_reservation_bytes'],
                         math.ceil(sample.get('peak_rss_bytes', 0)*1.5))
@@ -2059,15 +2200,20 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
             drain_due=bool(cold_head and cold_wait and now-cold_wait['since']>=drain_after)
             # A failed trial still measures alone. During its existing fairness
             # interval use the idle node for known work, then drain for the Q3.
-            mixed_trials = q3_trials | preparation_trials | coarse_preparation | peer_trials
+            mixed_trials = q3_trials | preparation_trials | coarse_preparation
             active_mixed_trials = mixed_trials & occupied_classes
             measured_first = (feedback.get('mixed_task_class_quotas') is True
                               and ((cold_head in state.get('cold_q3_trial_fallback', ())
                                     and any(measured_peaks.get(k, {}).get('peak_rss_bytes') for k in set(waiting)))
                                    or bool(mixed_trials & set(waiting)) or short_before_cold))
+            # An isolated first attempt keeps the node until it is measured,
+            # unless a bounded estimate (e.g. a same-node-type sibling's or a
+            # nearby local measurement) now covers its class.
+            bounded = (previous_trial in q3_trials or previous_trial in preparation_trials
+                       and not peaks[previous_trial].get('unbounded_estimate'))
             if (previous_trial is not None and previous_trial in occupied_classes
                     and not measured_peaks.get(previous_trial, {}).get('peak_rss_bytes')
-                    and previous_trial not in (q3_trials | peer_trials)):
+                    and not bounded):
                 isolated = previous_trial
             elif cold_running:
                 isolated = min(cold_running)
@@ -2179,8 +2325,9 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
         mixed = feedback.get('mixed_task_class_quotas') is True
         slots, offered_classes, cpu_limit, memory_limit, quotas = _measured_class_slots(
             waiting, offered_classes, peaks, jobs, resources, cpu, memory, explicit, mixed=mixed,
-            single_trials=cross_release_trials | preparation_trials | q3_trials | coarse_preparation | peer_trials,
-            reserve_trial_headroom=preparation_trials | q3_trials | coarse_preparation | peer_trials, q3_headroom=headroom)
+            hold=overrun, single_trials={k for k in preparation_trials | q3_trials if peaks[k].get('unbounded_estimate')},
+            reserve_trial_headroom=preparation_trials | q3_trials | coarse_preparation,
+            q3_headroom=headroom)
         if mixed:
             class_quotas = quotas
         target = occupied + slots
@@ -2213,27 +2360,13 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
         # Keep the exact offered classes across claim/feedback turnover.
         state['cold_q3_trial_offers'] = offered_trials
         state['cold_q3_trial_offer'] = offered_trials[0]
-    if policy.get('separate_task_resources') and pack_classes:
-        # Retain only admitted/owned provisional reservations. They are
-        # explicitly separate from task_resource_peaks and cannot become
-        # peer evidence on a third node.
-        retained = {}
-        unsampled = _unsampled_terminal_attempts(jobs) if peer_trials else {}
-        for kind in peer_trials:
-            active = kind in occupied_classes
-            if active or (class_quotas or {}).get(kind,0)>0:
-                retained[kind]=dict(peak_rss_bytes=peaks[kind]['peak_rss_bytes'],
-                    dp_workers=peaks[kind]['dp_workers'],active=active)
-                if not active and unsampled.get(kind):
-                    retained[kind]['seen_attempts']=sorted(unsampled[kind])
-        if retained or state.get('peer_resource_trials'):
-            state['peer_resource_trials']=retained
-        if peer_fallback or state.get('peer_resource_fallback'):
-            state['peer_resource_fallback']=sorted(peer_fallback)
-        if peer_trials:
-            reasons.append('Compatible peer terminal samples reserve provisional local trials, not measured capacity')
-    if (declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation or peer_trials) and stage=='MEASURED_TASK_HEADROOM':stage='DECLARED_OR_MEASURED_TASK_HEADROOM'
-    reported_peak = max((v.get('peak_rss_bytes',0) for v in measured_peaks.values()),default=0) if (declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation or peer_trials) else peak
+    if inherited_classes:
+        reasons.append('Same-node-type measurements of another host reserve provisional local work with a margin')
+    if overrun:
+        reasons.append('A running provisional class exceeded its estimate; admit no further attempt of it until measured')
+    provisional = declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation or inherited_classes
+    if provisional and stage=='MEASURED_TASK_HEADROOM':stage='DECLARED_OR_MEASURED_TASK_HEADROOM'
+    reported_peak = max((v.get('peak_rss_bytes',0) for v in measured_peaks.values()),default=0) if provisional else peak
     raw_reported_peak=reported_peak
     if use_pss and policy.get('separate_task_resources'):
         raw_reported_peak=max([0,*[v.get('peak_rss_bytes',0) for v in state['task_resource_peaks'].values()],
@@ -2241,6 +2374,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
     state.update(schema='RPE_Q3_SLOT_STATE_V1', target_slots=target, peak_job_rss_bytes=raw_reported_peak, peak_job_cpu_cores=observed_cpu,
                  stage=stage, feedback=feedback, decision_clock=decision_clock, monotonic=now)
     if host is not None:state['resource_host']=host
+    if node_type is not None:state['resource_node_type']=node_type
     report=dict(schema=SCHEMA, mode='AUTO', capacity=target, slots=max(0,target-occupied),
                 separate_task_resources=bool(policy.get('separate_task_resources')),
                 occupied=occupied, stage=stage, reasons=reasons, resources=resources,
@@ -2270,19 +2404,21 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
         report['memory_estimate_scope']='PROVISIONAL_SAME_RUNTIME_LARGER_SHOT_SAMPLE_WITH_HEADROOM'
     if cross_release_trials:
         report['cross_release_trial_classes']=sorted(cross_release_trials)
-        report['memory_estimate_scope']='PROVISIONAL_SAME_WORKLOAD_SHAPE_CROSS_SOURCE_SINGLE_TRIAL_WITH_HEADROOM'
+        report['memory_estimate_scope']='PROVISIONAL_SAME_WORKLOAD_SHAPE_CROSS_SOURCE_WITH_HEADROOM'
     if preparation_trials:
         report['cold_preparation_trial_classes']=sorted(preparation_trials)
-        report['memory_estimate_scope']='PROVISIONAL_HCHAIN_PREPARATION_SINGLE_TRIAL_WITH_HEADROOM'
+        report['memory_estimate_scope']='PROVISIONAL_HCHAIN_PREPARATION_WITH_HEADROOM'
     if coarse_preparation:
         report['coarse_preparation_trial_classes']=sorted(coarse_preparation)
         report['memory_estimate_scope']='PRIOR_BROAD_PREPARATION_CLASS_WITH_HEADROOM'
     if q3_trials:
         report['cold_q3_trial_classes']=sorted(q3_trials)
-        report['memory_estimate_scope']='CONFIGURED_Q3_STARTUP_RESERVATION_SINGLE_TRIAL_WITH_HEADROOM'
-    if peer_trials:
-        report['peer_resource_trial_classes']=sorted(peer_trials)
-        report['memory_estimate_scope']='PROVISIONAL_PEER_TERMINAL_SAMPLE_SINGLE_TRIAL_WITH_HEADROOM'
+        report['memory_estimate_scope']='PROVISIONAL_Q3_TRIAL_RESERVATION_WITH_HEADROOM'
+    if inherited_classes:
+        report['same_node_type_resource_classes']=sorted(inherited_classes)
+        report['memory_estimate_scope']='PROVISIONAL_SAME_NODE_TYPE_MEASUREMENT_WITH_MARGIN'
+    if overrun:
+        report['provisional_overrun_classes']=sorted(overrun)
     if use_pss:
         state['peak_job_memory_bytes']=reported_peak
         report['peak_job_memory_bytes']=reported_peak

@@ -2622,3 +2622,14 @@ def test_independent_controller_preserves_foreign_telemetry_but_never_offers_its
     assert filtered['elapsed_seconds']==2 and filtered['unique_event_bytes']==90
     assert 'peak_rss_bytes' not in executor._runtime_preparation_observation(dict(sample,physical_host=None))
     assert executor._runtime_preparation_observation(dict(sample,physical_host='node-a'))['peak_rss_bytes']==100
+    # Another node of the same hardware type supplies a 1.25x upper bound;
+    # a different or unrecorded type still supplies none.
+    node=dict(cpu_count=96,affinity_cpu_count=96,mem_total_bytes=377*10**9,cpu_model='Fixture CPU')
+    monkeypatch.setattr(R,'current_node_type',lambda:dict(node))
+    same=dict(sample,resource_node_type=node,peak_pss_bytes=80,peak_pss_charge_bytes=80,pss_samples=3)
+    bounded=executor._runtime_preparation_observation(same)
+    assert (bounded['peak_rss_bytes'],bounded['peak_pss_charge_bytes'],bounded['pss_samples'])==(125,100,3)
+    assert same['peak_rss_bytes']==100
+    for other in (dict(node,cpu_model='Other CPU'),None):
+        assert 'peak_rss_bytes' not in executor._runtime_preparation_observation(dict(same,resource_node_type=other))
+    assert 'peak_rss_bytes' not in executor._runtime_preparation_observation(dict(same,physical_host=None))

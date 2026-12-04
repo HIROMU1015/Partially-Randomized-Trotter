@@ -903,7 +903,7 @@ class Worker:
             observation = Resources.owned_preparation_observation(attempt, assignment, saved, job['peak_rss_bytes'], memory_sample=job)
             if observation is not None and observation.get('completed') is True:
                 if job.get('measurement_host'):
-                    observation['physical_host']=job['measurement_host']
+                    self._bind_observation_host(observation,job['measurement_host'])
                 marker=attempt/'PREPARATION_OBSERVATION_ACK.json'
                 try:ack=read(marker) if marker.is_file() else {}
                 except (OSError,ValueError):ack={}
@@ -916,6 +916,13 @@ class Worker:
             if persist_index:
                 self._save_indexed_spool(required=False)
 
+    def _bind_observation_host(self,observation,host):
+        observation['physical_host']=host
+        # A sample measured on this node also names its hardware type, so
+        # a later node of the same type may use it as a provisional bound.
+        if host==getattr(self,'_resource_host',None) and (node := Resources.current_node_type()):
+            observation['resource_node_type']=node
+
     def _cache_terminal_summary(self,attempt,job,prefix,observation):
         self._terminal_resources[attempt] = job
         if observation is not None:self._terminal_preparation_observations[attempt]=observation
@@ -925,6 +932,7 @@ class Worker:
         resource_host=getattr(self,'_resource_host',None)
         if job.get('terminal_success') is True and (resource_host is None or job.get('measurement_host')==resource_host):
             summary=classes.setdefault(kind,dict(state='TRANSFERRED',resource_class=kind,terminal_success=True))
+            summary['terminal_samples']=summary.get('terminal_samples',0)+1
             for key in ('peak_rss_bytes','observed_cpu_cores','dp_workers'):
                 summary[key]=max(summary.get(key,0),job.get(key,0))
             for key in ('peak_pss_bytes','peak_pss_charge_bytes','pss_samples','max_wall_seconds'):
@@ -990,13 +998,16 @@ class Worker:
                     if path.resolve()!=path:
                         continue
                     state=read(path)
-                    # Only the current physical-node-bound slot format
-                    # may supply peer hints. A legacy decision clock alone
-                    # does not prove the aggregate was kept on that node.
+                    # Only the current physical-node-bound slot format of a
+                    # node of this hardware type may supply peer bounds. A
+                    # legacy decision clock alone does not prove the
+                    # aggregate was kept on that node.
                     remote=state.get('resource_host')
                     clock_host=Resources.physical_resource_host(state.get('decision_clock') or {})
                     if (not isinstance(remote,str) or not remote or remote==host
                             or clock_host is not None and clock_host!=remote
+                            or not Resources.same_resource_node_type(state.get('resource_node_type'),
+                                                                     Resources.current_node_type())
                             or state.get('task_resource_peak_scope')!='SUCCESSFUL_TERMINAL_ONLY'
                             or signature(peer_round)!=peer_signature
                             or signature(current_round)!=current_signature):
@@ -1103,7 +1114,7 @@ class Worker:
             observation = Resources.owned_preparation_observation(attempt, assignment, saved, peak, memory_sample=job)
             if observation is not None:
                 if observation.get('completed') is True and job.get('measurement_host'):
-                    observation['physical_host']=job['measurement_host']
+                    self._bind_observation_host(observation,job['measurement_host'])
                 preparation_observations.append(observation)
         jobs.extend(getattr(self,'_terminal_class_resources',self._terminal_resources).values())
         preparation_observations.extend(self._terminal_preparation_observations.values())

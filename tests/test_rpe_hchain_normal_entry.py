@@ -914,7 +914,7 @@ def test_keeper_automatically_finds_earlier_ended_independent_sessions(tmp_path)
     central.write(current/'SESSION_START.json',{'job_id':'12.pbs','epoch':10})
     generation=session_pool(root,binding)/'allocations'/'pilot'
     (generation/'sessions').mkdir(parents=True)
-    for name, job, end in (('old','12.pbs',5),('wrong-job','13.pbs',5),('active','12.pbs',None),('later','12.pbs',20)):
+    for name, job, end in (('old','12.pbs',5),('earlier-job','11.pbs',5),('active','12.pbs',None),('later','12.pbs',20)):
         old=tmp_path/name/'allocations'/name; old.mkdir(parents=True)
         plan=old.parents[1]/'PLAN.json'; central.write(plan,{'packages':[{'id':'part'}]})
         central.write(old/'SPEC.json',{'profile':{'pbs':{'offline_plan':{'path':str(plan),'sha256':hashlib.sha256(plan.read_bytes()).hexdigest()}}}})
@@ -923,7 +923,10 @@ def test_keeper_automatically_finds_earlier_ended_independent_sessions(tmp_path)
             central.write(old/'SESSION_END.json',{'reason':'WORKER_EXIT','returncode':0,'epoch':end})
         central.write(generation/'sessions'/f'{name}.json',{'directory':str(old)})
     central.write(generation/'sessions/current.json',{'directory':str(current)})
+    # An earlier PBS job of the same keeper allocation is also a candidate;
+    # node binding is checked by the seeding node-type rule, not the job ID.
     assert keeper_resource_predecessors({'pbs':{'allocation_dir':str(current)}})==[
+        {'session_directory':str(tmp_path/'earlier-job/allocations/earlier-job'),'pbs_job':'11.pbs','package':'part'},
         {'session_directory':str(tmp_path/'old/allocations/old'),'pbs_job':'12.pbs','package':'part'}]
 
 
@@ -2258,3 +2261,63 @@ def test_new_independent_run_checks_inconclusive_resources_of_every_compatible_p
     assert reuse.seed_prior_worker_resources(run,settings,{'local_worker':profile},prior)==1
     assert calls==prior
     assert read(run/'worker/SLOT_STATE.json')['task_resource_peaks'][kind]['peak_rss_bytes']==200
+
+
+def test_successor_seeds_same_node_type_peaks_of_another_host_only_as_provisional_bounds(tmp_path,monkeypatch):
+    # A recreated reservation lands on another node of the same type (H8).
+    from rpe_hchain_preparation_reuse import seed_prior_worker_resources
+    from trottertracks import rpe_q3_resources as resources
+    from trottertracks.rpe_q3_worker import read
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1')
+    node=dict(cpu_count=96,affinity_cpu_count=96,mem_total_bytes=377*10**9,cpu_model='Fixture CPU')
+    monkeypatch.setattr(resources,'physical_resource_host',lambda clock=None:'node-new')
+    monkeypatch.setattr(resources,'current_node_type',lambda:dict(node))
+    commit='a'*40
+    compile=f'preparation:compile:HCHAIN_SCOPED:{commit}:1::'
+    q3='q3:count_dp:FULL_PF:fixed::7:26:4'
+    settings=dict(plan={'sha256':'fixed'},provider_source={'commit':commit})
+    prior=tmp_path/'old'; run=tmp_path/'new'
+    profile=dict(host_id='local',work_dir=str(prior/'worker'),slot_policy={'separate_task_resources':True},
+                 interpreter='/fixed/python',dp_workers=7,
+                 preparation_profiles=[dict(stage='compile',source_commit=commit,provider='HCHAIN_SCOPED',
+                     profile=dict(host_id='local',task_cpu_count=1,interpreter='/fixed/python'))])
+    current=dict(profile,work_dir=str(run/'worker'))
+    central.write(prior/'ROUND.json',{'hchain':settings,'executor':{'distributed':{'local_worker':profile}}})
+    central.write(prior/'LAUNCH.json',{'invocation_id':'ended'})
+    central.write(prior/'EXIT.json',{'invocation_id':'ended'})
+    state=dict(task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',resource_host='node-old',resource_node_type=node,
+               task_resource_peaks={compile:dict(peak_rss_bytes=200,dp_workers=1),q3:dict(peak_rss_bytes=300,dp_workers=8)})
+    central.write(prior/'worker/SLOT_STATE.json',state)
+    args=(run,settings,{'local_worker':current},[prior])
+    assert seed_prior_worker_resources(*args)==2
+    seeded=read(run/'worker/SLOT_STATE.json')
+    assert seeded['task_resource_peaks']=={}
+    assert seeded['inherited_resource_peaks']=={
+        compile:dict(peak_rss_bytes=200,dp_workers=1,observed_cpu_cores=0),
+        q3:dict(peak_rss_bytes=300,dp_workers=8,observed_cpu_cores=0)}
+    assert seeded['resource_host']=='node-new' and seeded['resource_node_type']==node
+    # The new worker's first offer packs the compile class at once instead
+    # of an isolated first measurement (100 MB at 1.5 x 1.25 x 200 B each).
+    policy=dict(mode='auto',initial_slots=1,separate_task_resources=True,pack_measured_task_classes=True)
+    snapshot=dict(allowed_cpu_count=96,allowed_memory_bytes=10**8,remaining_group_memory_bytes=10**8,
+                  machine_mem_available_bytes=10**8,machine_cpu_count=96,machine_affinity_cpu_count=96,
+                  machine_mem_total_bytes=node['mem_total_bytes'],machine_cpu_model=node['cpu_model'])
+    feedback=dict(ready_task_classes=[compile],ready_task_class_order=[compile]*60,mixed_task_class_quotas=True)
+    _,offer=resources.decide_slots(dict(current,slot_policy=policy),seeded,snapshot,[],feedback,now=1)
+    assert offer['stage']!='ISOLATED_RESOURCE_CLASS_TRIAL' and offer['admitted_task_class_slots']=={compile:60}
+    _,offer=resources.decide_slots(dict(current,slot_policy=policy),{},snapshot,[],feedback,now=1)
+    assert offer['stage']=='ISOLATED_RESOURCE_CLASS_TRIAL' and offer['slots']==1
+    # This host's own measurement is never replaced by a provisional bound.
+    central.write(run/'worker/SLOT_STATE.json',dict(task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',
+        resource_host='node-new',resource_node_type=node,task_resource_peaks={compile:dict(peak_rss_bytes=150,dp_workers=1)}))
+    assert seed_prior_worker_resources(*args)==1
+    seeded=read(run/'worker/SLOT_STATE.json')
+    assert seeded['task_resource_peaks']=={compile:dict(peak_rss_bytes=150,dp_workers=1)}
+    assert set(seeded['inherited_resource_peaks'])=={q3}
+    # Another hardware type, or an unrecorded one, supplies nothing.
+    for other in (dict(state,resource_node_type=dict(node,cpu_model='Other CPU')),
+                  {k:v for k,v in state.items() if k!='resource_node_type'}):
+        (run/'worker/SLOT_STATE.json').unlink(missing_ok=True)
+        central.write(prior/'worker/SLOT_STATE.json',other)
+        assert seed_prior_worker_resources(*args)==0
+        assert not (run/'worker/SLOT_STATE.json').exists()

@@ -277,7 +277,7 @@ def ended_pbs_preparation_part(reference):
 
 
 def keeper_resource_predecessors(profile):
-    """Find earlier ended sessions of the same live physical reservation.
+    """Find earlier ended sessions of the same keeper allocation.
 
     The existing keeper's session locators supply the references, so ordinary
     RUN switches need no extra operator configuration or PBS status queries.
@@ -297,8 +297,9 @@ def keeper_resource_predecessors(profile):
             if session == allocation or session.parents[1] == allocation.parents[1]:
                 continue
             start, end, spec = (_read(session/name) for name in ('SESSION_START.json', 'SESSION_END.json', 'SPEC.json'))
-            if (start['job_id'] != started['job_id'] or end['epoch'] > started['epoch']
-                    or end['reason'] not in ('WORKER_EXIT','WORKER_ERROR')):
+            # Earlier PBS jobs of the same keeper allocation qualify too:
+            # their peaks are node-bound by the seeding node-type check.
+            if end['epoch'] > started['epoch'] or end['reason'] not in ('WORKER_EXIT','WORKER_ERROR'):
                 continue
             fixed = spec['profile']['pbs']['offline_plan']
             raw = Path(fixed['path']).read_bytes()
@@ -502,11 +503,13 @@ def _recover_completed_preparation_classes(prior, profile, current, known, *, ph
 
 
 def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=(), *, resume_existing=False):
-    """Reuse successful terminal resource peaks from ended runs on this node.
+    """Reuse successful terminal resource peaks from ended runs.
 
     No scientific result, cost, owner, capacity decision or throughput state
-    is transferred. A changed fixed plan/runtime or a different physical host
-    starts with the ordinary measurement policy instead.
+    is transferred. Peaks of this physical host are measured peaks; those of
+    another host of the same node type are provisional bounds until this
+    host completes the class. A changed fixed plan/runtime or another (or
+    unknown) node type starts with the ordinary measurement policy instead.
     """
     run = Path(run).resolve()
     profile = distributed.get('local_worker') or {}
@@ -537,7 +540,8 @@ def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=(), *
 
 def _seed_prior_worker_resources(run,settings,distributed,prior_run_dirs,work,profile,*,existing):
     from trottertracks.rpe_q3_worker import atomic
-    from trottertracks.rpe_q3_resources import physical_resource_host, slot_resource_host
+    from trottertracks.rpe_q3_resources import (current_node_type, merge_resource_peaks, physical_resource_host,
+                                                relocated_slot_state, same_resource_node_type, slot_resource_host)
     predecessors = [Path(p).resolve() for p in prior_run_dirs if _positive_end(Path(p))]
     for reference in settings.get('pbs_preparation_predecessors', ()):
         try:
@@ -546,6 +550,7 @@ def _seed_prior_worker_resources(run,settings,distributed,prior_run_dirs,work,pr
             continue
     host = physical_resource_host()
     if host is None:return 0
+    node = current_node_type()
     path = work/'SLOT_STATE.json'
     try:
         current = _read(path) if path.is_file() else {}
@@ -553,14 +558,14 @@ def _seed_prior_worker_resources(run,settings,distributed,prior_run_dirs,work,pr
         return 0  # existing state handling remains the worker's responsibility
     if not isinstance(current,dict):
         return 0
-    saved_host=slot_resource_host(current)
     independent=os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1'
-    if saved_host!=host and (saved_host is not None or independent):
-        # Worker will cold-start on the new node; only verified local
-        # measurements recovered below may replace foreign state.
-        current={}
+    # Worker will start on this node: another host's peaks remain only as
+    # provisional bounds of the same node type; local measurements recovered
+    # below may still become measured peaks.
+    current=relocated_slot_state(current,host,node,independent=independent)
     merged = dict(current.get('task_resource_peaks') or {}) if (
         current.get('task_resource_peak_scope') == 'SUCCESSFUL_TERMINAL_ONLY' or not current.get('schema')) else {}
+    provisional = merge_resource_peaks(current.get('inherited_resource_peaks'))
     inherited = set()
     if existing:
         for kind,sample in _recover_completed_preparation_classes(run,profile,profile,merged,physical_host=host).items():
@@ -583,10 +588,16 @@ def _seed_prior_worker_resources(run,settings,distributed,prior_run_dirs,work,pr
             if not old_work.is_relative_to(prior) or old_work == work:
                 continue
             state = _read(old_work/'SLOT_STATE.json')
-            if (state.get('task_resource_peak_scope') != 'SUCCESSFUL_TERMINAL_ONLY' or
-                    slot_resource_host(state) != host):
+            # Local peaks need this physical host. Another host's peaks of
+            # the same node type (CPU model/count, MemTotal) are provisional
+            # bounds, verified per attempt against that measuring host.
+            measured_host = slot_resource_host(state)
+            local = measured_host == host
+            if (state.get('task_resource_peak_scope') != 'SUCCESSFUL_TERMINAL_ONLY' or measured_host is None
+                    or not local and not same_resource_node_type(state.get('resource_node_type'), node)):
                 continue
             peaks = deepcopy(state.get('task_resource_peaks', {}))
+            target = merged if local else provisional
             # Older workers excluded completed INCONCLUSIVE jobs. Recover
             # their bound resource receipts on this same ended allocation
             # before applying the existing fixed-runtime class checks.
@@ -595,32 +606,42 @@ def _seed_prior_worker_resources(run,settings,distributed,prior_run_dirs,work,pr
             if (not existing and _resource_runtime(previous) == _resource_runtime(profile)
                     and previous.get('route_profiles') == profile.get('route_profiles')):
                 for kind, measured in _recover_inconclusive_resource_classes(
-                        prior, old_work, previous, physical_host=host if independent else None).items():
+                        prior, old_work, previous,
+                        physical_host=measured_host if independent or not local else None).items():
                     entry = peaks.setdefault(kind, {})
                     for metric, value in measured.items():
                         entry[metric] = max(entry.get(metric, 0), value)
             known = {kind:dict(peak_rss_bytes=max(peaks.get(kind,{}).get('peak_rss_bytes',0),
-                                                merged.get(kind,{}).get('peak_rss_bytes',0)))
-                     for kind in peaks.keys() | merged.keys()}
-            for kind, measured in _recover_completed_preparation_classes(prior,previous,profile,known,physical_host=host).items():
+                                                target.get(kind,{}).get('peak_rss_bytes',0)))
+                     for kind in peaks.keys() | target.keys()}
+            for kind, measured in _recover_completed_preparation_classes(prior,previous,profile,known,
+                                                                         physical_host=measured_host).items():
                 entry=peaks.setdefault(kind,{})
                 for metric,value in measured.items():
                     entry[metric]=max(entry.get(metric,0),value)
+            if not local:
+                # An unconfirmed same-type bound of that host stays provisional.
+                peaks = merge_resource_peaks(state.get('inherited_resource_peaks'), peaks)
             samples = _compatible_resource_classes(previous, profile, peaks, settings['provider_source']['commit'])
             for kind, sample in samples.items():
-                combined = dict(merged.get(kind, {}))
+                if not local and merged.get(kind, {}).get('peak_rss_bytes'):
+                    continue  # this host's own measurement takes precedence
+                combined = dict(target.get(kind, {}))
                 for metric, value in sample.items():
                     combined[metric] = max(combined.get(metric, 0), value)
-                if combined != merged.get(kind):
-                    merged[kind] = combined
+                if combined != target.get(kind):
+                    target[kind] = combined
                     inherited.add(kind)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue  # missing optional telemetry is never a start fence
     if inherited:
+        provisional = {k:v for k,v in provisional.items() if not merged.get(k,{}).get('peak_rss_bytes')}
         try:
             work.mkdir(parents=True, exist_ok=True)
             atomic(path, dict(current, task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',
                               resource_host=host,task_resource_peaks=merged,
+                              **({'resource_node_type':node} if node else {}),
+                              **({'inherited_resource_peaks':provisional} if provisional else {}),
                               inherited_resource_classes=sorted(set(current.get('inherited_resource_classes', ())) | inherited)))
         except OSError:
             return 0
