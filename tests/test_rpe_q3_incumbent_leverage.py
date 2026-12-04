@@ -177,3 +177,65 @@ def test_distributed_queue_applies_bonus_without_changing_preparation_positions_
     ordered=DistributedExecutor._ready_queue(ex,tasks=queue,rows=rows,readiness={'prep':True})
     assert [t.job.name for t in ordered][:3]==['fast','prep','candidate']
     assert logs[-1]['decision']=='MISSING_OR_CONFLICTING_PREVIOUS_FAILURE' and not logs[-1]['promoted']
+
+
+def test_priority_readiness_grace_and_isolated_offer_are_bounded(monkeypatch):
+    from trottertracks import rpe_optimizer_concurrent as concurrent
+    from types import MethodType
+    light=row('light',40,m=3,k=0)
+    heavy=row('heavy',20,m=1,k=19);heavy['vector']=(100,100)*2
+    ex=SimpleNamespace(q3_time_priority=True,state=SimpleNamespace(),
+                       pbs_held_methods=set(),_host_supports_stage=lambda *_:True,
+                       _fits_host_walltime=lambda *_:True,
+                       _task_resource_class=lambda r,h:r['class'],
+                       store=SimpleNamespace(eligible=lambda *_,**__:True))
+    fn=MethodType(concurrent.DistributedExecutor._standby_priority_deadline,ex)
+    assert fn(heavy,[light],10)==30
+    assert fn(heavy,[light],29)==30
+    assert fn(heavy,[light],31) is None
+    assert fn(heavy,[],10) is None
+    tasks=[SimpleNamespace(proposal=r,job=SimpleNamespace(name=r['configuration_id'])) for r in [light,heavy]]
+    rows={r['configuration_id']:dict(state='QUEUED',method='FULL_PF',request={},request_sha256='fixture',
+          eligibility=dict(host_fingerprints={'local':1},eligible_host_ids=['local']),class_=r['configuration_id'])
+          for r in [light,heavy]}
+    for k,v in rows.items():v['class']=k
+    poll=dict(resource_report=dict(isolated_resource_class='heavy'))
+    predecessor=MethodType(concurrent.DistributedExecutor._cold_q3_predecessors,ex)
+    monkeypatch.setattr(concurrent.time,'monotonic',lambda:100.)
+    assert predecessor('local',tasks,rows,set(),set(),poll)=={'heavy':{'light'}}
+    monkeypatch.setattr(concurrent.time,'monotonic',lambda:121.)
+    assert predecessor('local',tasks,rows,set(),set(),poll)=={}
+    # An unavailable/rejected smaller task must not block the large owner.
+    monkeypatch.setattr(concurrent.time,'monotonic',lambda:122.)
+    poll['readiness_errors']={'light':'unavailable'}
+    assert predecessor('local',tasks,rows,set(),set(),poll)=={}
+
+
+def test_standby_refill_does_not_reserve_very_large_job_while_short_check_is_pending(monkeypatch):
+    from collections import deque
+    from types import MethodType
+    import threading
+    from trottertracks import rpe_optimizer_concurrent as concurrent
+    light=row('light',20,m=3,k=1)
+    heavy=row('heavy',10,m=1,k=19);heavy['vector']=(100,100)*2
+    another=row('other',20,m=3,k=1)
+    attempts=[]
+    def enqueue(p,**_):
+        attempts.append(p['configuration_id'])
+        return concurrent._CHECK_PENDING if p is light else True
+    ex=SimpleNamespace(q3_time_priority=True,live_readiness_pool=True,controller_parallel=True,
+        standby=deque([light,heavy,another]),state=SimpleNamespace(cv=threading.Condition()),
+        _enqueue=enqueue,_budget_reserved=lambda:False,_user_stop_requested=lambda:False,
+        _live_readiness_window=lambda:4,log=lambda **_:None)
+    ex._standby_can_fill=lambda:bool(ex.standby)
+    ex._standby_priority_deadline=MethodType(concurrent.DistributedExecutor._standby_priority_deadline,ex)
+    now=[100.];monkeypatch.setattr(concurrent.time,'monotonic',lambda:now[0])
+    refill=MethodType(concurrent.DistributedExecutor._fill_standby,ex)
+    refill()
+    assert attempts==['light','other']
+    assert list(ex.standby)==[light,heavy]
+    assert ex._standby_probe_retry_at==120.
+    now[0]=121.
+    refill()
+    assert attempts==['light','other','light','heavy']
+    assert list(ex.standby)==[light]

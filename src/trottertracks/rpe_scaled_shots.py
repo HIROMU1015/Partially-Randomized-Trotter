@@ -966,7 +966,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if not is_free and budget is not None and spent + used >= budget:
             pending = choice
             break
-        if submit_standby is not None and science_approved and not capped:
+        # A saved/free head can expose the next cheap allocation in its
+        # series. Do not fill the bounded standby queue with expensive work
+        # before reading that immediate result. Owned but still running
+        # heads keep the ordinary work-conserving standby path.
+        early_answer = balance_horizons and is_free and answer_now is not None
+        answer = answer_now(choice) if early_answer else None
+        revealed_head = (early_answer and answer is not None and
+                         answer.get('status') in evaluated)
+        if submit_standby is not None and science_approved and not capped and not revealed_head:
             standby = [r for r in proposals if r is not choice]
             if deferred and not draining:
                 standby.extend(r for r in heads if (r['configuration_id'], r['vector']) in deferred)
@@ -984,8 +992,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             elif progressive:
                 standby.sort(key=dispatch_order)
             submit_standby(choice, standby)
-        answer = answer_now(choice) if answer_now is not None else (
-            backend.answer(choice) if backend is not None else None)
+        if not early_answer:
+            answer = answer_now(choice) if answer_now is not None else (
+                backend.answer(choice) if backend is not None else None)
         if answer is not None and answer.get('status') == 'DISPATCH_PENDING':
             deferred[choice['configuration_id'], choice['vector']] = dict(answer, configuration_id=choice['configuration_id'])
             continue
