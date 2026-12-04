@@ -184,15 +184,37 @@ def delivery_hashes(part):
     return set(_delivery_index_hashes(index,_index_version(index)))
 
 
+def _large_delivery_file(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info if stat.S_ISREG(info.st_mode) and info.st_size >= 1024**2 else None
+
+
 def candidates(part, preserve_referenced=False, *, active=False, max_bundles=None, selected_hashes=None, shared_cache=False,
                completion_only=False):
+    from .rpe_worker_storage import storage_stopping, _maintenance_output, filesystem_clock
+
     cache = part.parents[3]/'cache/artifacts' if shared_cache else part/'distributed/artifacts'
     if cache.resolve() != cache:
         raise ValueError('Unexpected delivery cache path')
     hashes = delivery_hashes(part)
     if selected_hashes is not None:
         hashes.intersection_update(selected_hashes)
-    if not hashes:return []
+    # An index of small bundles or archived paths has nothing to retire.
+    # Only open the queues after finding a file that meets the size floor.
+    for sha in hashes:
+        if storage_stopping():
+            return []
+        try:
+            if _large_delivery_file(cache/sha[:2]/sha) is not None:
+                break
+        except OSError:
+            # A transient inspection failure still needs the usual checks.
+            break
+    else:
+        return []
     terminal = set()
     if active:
         refs = protected_delivery_hashes(part,terminal=terminal)
@@ -230,7 +252,6 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
         for key, expires in list(_NO_SAVINGS_UNTIL.items()):
             if expires <= now:
                 _NO_SAVINGS_UNTIL.pop(key,None)
-    from .rpe_worker_storage import storage_stopping, _maintenance_output, filesystem_clock
     # One witness per candidate pass, rather than one write per bundle.
     # A node's wall clock may be many minutes ahead of this shared FS.
     clock = filesystem_clock(cache) if (active or shared_cache) and hashes-refs else None
@@ -240,17 +261,15 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
         if active and (str(cache),sha) in _NO_SAVINGS_UNTIL:
             continue
         path = cache/sha[:2]/sha
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
+        info = _large_delivery_file(path)
+        if info is None:
             continue
         if (active or shared_cache) and (clock is None or clock[0]!=info.st_dev
                 or clock[1]-max(info.st_mtime_ns,info.st_ctime_ns) < (300 if sha in terminal else 3600)*10**9):
             continue  # Unreferenced generation can precede a durable queue row.
         removable_links = info.st_nlink == 1 or (not shared_cache and preserve_referenced and sha not in other_terminal
                                                 and worker_duplicate(part,path,info))
-        if (stat.S_ISREG(info.st_mode) and removable_links and path.resolve() == path
-                and info.st_size >= 1024**2):
+        if removable_links and path.resolve() == path:
             try:
                 heads = _maintenance_output(['git','bundle','list-heads',str(path)],
                                                 timeout=30, text=True, stderr=subprocess.PIPE).splitlines()

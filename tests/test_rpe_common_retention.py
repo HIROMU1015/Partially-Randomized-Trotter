@@ -1095,6 +1095,30 @@ def test_ended_cas_sharing_without_delivery_index_is_lossless(tmp_path):
     assert delivery.compact(part,apply=True,preserve_referenced=True)['status']=='NO_UNREFERENCED_BUNDLES'
 
 
+@pytest.mark.parametrize('mode', ['active', 'ended', 'shared'])
+def test_delivery_without_large_files_skips_queue_reads(tmp_path, monkeypatch, mode):
+    from trottertracks import rpe_pbs_delivery_retention as delivery
+
+    part = tmp_path/'molecules/H4'/('a'*20)/'independent-search/parts/package'
+    shared = mode == 'shared'
+    cache = part.parents[3]/'cache/artifacts' if shared else part/'distributed/artifacts'
+    small, missing = 'a'*64, 'b'*64
+    blob = cache/small[:2]/small
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b'x' * (1024**2-1))
+    index = part/'preparation/BUNDLE_CACHE.jsonl'
+    index.parent.mkdir(parents=True)
+    index.write_text(''.join(json.dumps({'sha256': sha})+'\n' for sha in (small, missing)))
+
+    def unexpected_queue_read(*args, **kwargs):
+        pytest.fail('Queue was read without a file meeting the size floor')
+
+    monkeypatch.setattr(delivery, 'protected_delivery_hashes', unexpected_queue_read)
+    monkeypatch.setattr(delivery, 'referenced_hashes', unexpected_queue_read)
+    assert delivery.candidates(part, active=mode == 'active', shared_cache=shared) == []
+    assert blob.is_file()
+
+
 def test_delivery_completed_only_and_closed_reference_does_not_pin_private_copy(tmp_path,monkeypatch):
     import os,sqlite3,time
     from trottertracks import rpe_pbs_delivery_retention as D, rpe_worker_storage as S

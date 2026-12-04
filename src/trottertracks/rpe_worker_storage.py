@@ -24,7 +24,7 @@ import uuid
 
 from .rpe_q3_coordinator import atomic_json, _sync_directory
 from .rpe_q3_timing import stamp
-from .rpe_preparation_artifacts import worker_cache
+from .rpe_preparation_artifacts import file_digest, worker_cache
 from .rpe_dp_prefix_reuse import PrefixStore
 from .rpe_pbs_paths import is_molecule_directory, run_molecule
 
@@ -33,6 +33,7 @@ SAMPLE_SECONDS = 5
 STALE_LOW_WATER_SECONDS = 30
 INDEPENDENT_LOW_WATER_SECONDS = 600
 PREPARATION_COPIES = ('inputs', 'workspace', 'workspaces')
+PF_SIGNAL_COPIES = ('pf-runtime-cache', 'private')
 GIT_TEMP_PACK_MIN_AGE = 300
 RECLAIM_WATERMARK_FIELDS = ('reclaim_start_bytes', 'reclaim_target_bytes')
 
@@ -1139,6 +1140,9 @@ def _attempt_copies(marker):
                 if all(cache.path(sha).is_file() for sha in set(artifacts.values())):
                     paths += [(1, attempt/name) for name in PREPARATION_COPIES]
                     paths += [(2, path) for path in attempt.glob('*-output.bundle') if path.name in artifacts]
+                    if assignment['request'].get('preparation', {}).get('provider') == 'PF_SIGNALS':
+                        output_roots = {name.partition('/')[0] for name in artifacts}
+                        paths += [(1, attempt/name) for name in PF_SIGNAL_COPIES if name not in output_roots]
             elif (matches and outcome['status'] == 'PREPARATION_FAILED'
                     and outcome.get('workspace_error', {}).get('scientific_body_started') is False
                     and outcome.get('artifacts') == {} and outcome.get('git_bundles') == []
@@ -1159,8 +1163,29 @@ def _acknowledged_copies(spools, roots):
             for marker in spool.glob('*/*/WORKER_STATE.json'):
                 if storage_stopping():
                     return
-                if any((marker.parent/name).exists() for name in ('_dry_check',*PREPARATION_COPIES)):
+                if any((marker.parent/name).exists() for name in ('_dry_check', *PREPARATION_COPIES, *PF_SIGNAL_COPIES)):
                     yield from _attempt_copies(marker)
+
+
+def _is_pf_snapshot_copy(private):
+    """Verify that every private file is a saved H4 snapshot input copy."""
+    snapshot = private/'df-snapshot'
+    if set(private.iterdir()) != {snapshot} or snapshot.is_symlink() or not snapshot.is_dir():
+        return False
+    attempt = private.parent
+    assignment = json.loads((attempt/'ASSIGNMENT.json').read_bytes())
+    inputs = assignment['request']['preparation']['inputs']
+    cache = worker_cache(json.loads((attempt/'WORKER_PROFILE.json').read_bytes()))
+    for path in snapshot.iterdir():
+        sha = inputs.get(path.relative_to(attempt).as_posix())
+        if not sha or path.is_symlink() or not path.is_file():
+            return False
+        saved = cache.path(sha)
+        if saved.is_relative_to(private) or saved.resolve() != saved or not saved.is_file():
+            return False
+        if file_digest(path) != sha or file_digest(saved) != sha:
+            return False
+    return True
 
 
 def _remove_copy(path):
@@ -1172,12 +1197,14 @@ def _remove_copy(path):
             fcntl.flock(process_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if path.is_symlink():
                 return False
+            if path.name == 'private' and not _is_pf_snapshot_copy(path):
+                return False
             if path.is_dir():
                 shutil.rmtree(path)
             else:
                 path.unlink()
         return True
-    except OSError:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
 
@@ -3162,14 +3189,80 @@ def _compact_ended_controller_packs(namespace, scratch_root, excluded):
         return 0
 
 
+def _ended_provider_protected_paths(part, queue, workspaces):
+    """Retain paths named by unresolved preparations or waiting Q3 requests."""
+    from .rpe_host_profiles import Q3_EXECUTION_ROUTE_KINDS
+    from .rpe_q3_coordinator import digest
+
+    def request_paths(value, *, git_relative=False):
+        if isinstance(value, str) and value.startswith('/'):
+            yield Path(value)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                yield from request_paths(key, git_relative=git_relative)
+                if git_relative and key == 'path' and isinstance(item, str) and item:
+                    yield Path(item)
+                else:
+                    yield from request_paths(item, git_relative=git_relative)
+        elif isinstance(value, list):
+            for item in value:
+                yield from request_paths(item, git_relative=git_relative)
+
+    pf = part/'pf_auto'
+    preparation_paths = set()
+    q3_paths = set()
+    protected = set()
+    with closing(sqlite3.connect(queue.as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
+        for state, raw, expected in db.execute(
+                "SELECT state,request,request_sha256 FROM jobs WHERE state NOT IN ('ACCEPTED','CANCELLED')"):
+            request = json.loads(raw)
+            if not isinstance(request, dict) or digest(request) != expected:
+                raise ValueError('Saved package contains an unverified request')
+            route = request.get('route')
+            if not isinstance(route, dict):
+                raise ValueError('Saved package is missing a valid request route')
+            if route['kind'] == 'preparation':
+                prep = request.get('preparation')
+                if not isinstance(prep, dict):
+                    raise ValueError('Saved package is missing a valid preparation request')
+                workspace = Path(prep.get('controller_root', '.'))
+                if state not in ('QUEUED', 'UNKNOWN') or prep.get('workspaces') or workspace not in workspaces:
+                    raise ValueError('Saved package has unresolved preparation ownership outside a single provider workspace')
+                protected.add(workspace)
+                preparation_paths.update(request_paths(request))
+                continue
+            if state != 'QUEUED' or route['kind'] not in Q3_EXECUTION_ROUTE_KINDS:
+                raise ValueError('Saved package has an unresolved or unrecognized Q3 request')
+            view = Path(route.get('view') or '.')
+            if not view.is_absolute():
+                raise ValueError('Saved Q3 request has no absolute source view')
+            for path in request_paths(request, git_relative=True):
+                if path.is_absolute():
+                    q3_paths.add(path)
+                else:
+                    # Git locators are view-relative. Some saved routes carry
+                    # the same relative names in the controller checkout.
+                    q3_paths.update(base/path for base in (view, part.parent.parent, part))
+    try:
+        for path in preparation_paths:
+            resolved = path.resolve()
+            if path.is_relative_to(pf):
+                protected.add(path)
+            if path.is_relative_to(pf) or resolved.is_relative_to(pf):
+                protected.add(resolved)
+        for path in q3_paths:
+            protected.update((path, path.resolve()))
+    except RuntimeError as error:
+        raise ValueError('Saved request path could not be resolved') from error
+    return protected
+
+
 def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=(), diagnostics=None, scratch_root=None, namespaces=None):
     """Recover clean checkout copies stranded before the normal PF cleanup."""
     try:
         from .rpe_saved_layout import provider_workspaces
     except ImportError:  # Old pinned worker packages lack the matching restore path.
         return 0, 0
-    from .rpe_q3_coordinator import digest
-
     monitored = [Path(root).resolve() for root in roots]
     excluded = set(map(Path, excluded_paths))
     if scratch_root is not None:
@@ -3183,17 +3276,6 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
         if path.is_symlink():
             raise ValueError('Unexpected symlink in saved package: ' + str(path))
         return json.loads(path.read_bytes())
-
-    def request_paths(value):
-        if isinstance(value, str) and value.startswith('/'):
-            yield Path(value)
-        elif isinstance(value, dict):
-            for key, item in value.items():
-                yield from request_paths(key)
-                yield from request_paths(item)
-        elif isinstance(value, list):
-            for item in value:
-                yield from request_paths(item)
 
     handoffs = (Path(pbs_runs).glob('*/independent-search/parts/*/STOP_REQUESTED.json')
                 if namespaces is None else (path for namespace in namespaces
@@ -3250,19 +3332,7 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
                 reclaimed += freed
                 if reclaimed >= target or stop is not None and stop.is_set():
                     return compacted, reclaimed
-                protected = set(excluded)
-                with closing(sqlite3.connect(queue.as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
-                    for state, raw, expected in db.execute(
-                            "SELECT state,request,request_sha256 FROM jobs WHERE state NOT IN ('ACCEPTED','CANCELLED')"):
-                        request = json.loads(raw)
-                        prep = request.get('preparation') or {}
-                        workspace = Path(prep.get('controller_root', '.'))
-                        if (state not in ('QUEUED', 'UNKNOWN') or request.get('route', {}).get('kind') != 'preparation'
-                                or prep.get('workspaces') or digest(request) != expected or workspace not in workspaces):
-                            raise ValueError('Saved package has unresolved ownership outside a single provider workspace')
-                        protected.add(workspace)
-                        protected.update(path.resolve() for path in request_paths(request)
-                                         if path.is_relative_to(part/'pf_auto'))
+                protected = excluded | _ended_provider_protected_paths(part, queue, workspaces)
                 cache_path = part/'pf_auto/cache/pf-metadata'
                 if (cache_path.resolve() != cache_path
                         or any(cache_path.is_relative_to(path) or path.is_relative_to(cache_path) for path in excluded)):
@@ -3271,7 +3341,7 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
                 for workspace in sorted(workspaces):
                     if reclaimed >= target or (stop is not None and stop.is_set()):
                         return compacted, reclaimed
-                    if any(path.is_relative_to(workspace) or workspace.is_relative_to(path) for path in protected):
+                    if _overlaps_exclusion(workspace, protected):
                         continue
                     try:
                         source = read(workspace.parent/'PROVIDER_SOURCE.json')['source']

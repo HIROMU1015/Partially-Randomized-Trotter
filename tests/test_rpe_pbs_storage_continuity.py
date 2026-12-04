@@ -1,4 +1,5 @@
 """Storage-only regressions; no scientific adapter or PBS submission."""
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -138,6 +139,61 @@ def test_romutail_preparation_cas_sharing_requires_matching_receipt(tmp_path):
     result = storage.reconcile_transferred_workspaces(policy, [spool])
     assert result['shared_files'] == 1 and copies[0].samefile(copies[1])
     assert copies[0].read_bytes() == raw
+
+
+@pytest.mark.parametrize('output', ['workspace/result.json', 'private/result.json', 'pf-runtime-cache/result.json'])
+def test_pf_signal_cleanup_preserves_originals_and_declared_outputs(tmp_path, output):
+    spool = tmp_path/'worker'
+    attempt = spool/'job'/'attempt'
+    original = b'fixed snapshot'
+    sha = hashlib.sha256(original).hexdigest()
+    result = b'saved result'
+    result_sha = hashlib.sha256(result).hexdigest()
+    cache = tmp_path/'artifacts'
+    for key, payload in ((sha, original), (result_sha, result)):
+        (cache/key[:2]).mkdir(parents=True, exist_ok=True)
+        (cache/key[:2]/key).write_bytes(payload)
+    relative = 'private/df-snapshot/context.json'
+    private = attempt/relative
+    private.parent.mkdir(parents=True)
+    private.write_bytes(original)
+    scratch = attempt/'pf-runtime-cache'
+    scratch.mkdir()
+    (scratch/'fontlist.json').write_bytes(b'rebuildable')
+    write(attempt/'ASSIGNMENT.json', dict(job_id='job', attempt_id='attempt', request_sha256='fixed',
+          request=dict(route=dict(kind='preparation'),
+                       preparation=dict(provider='PF_SIGNALS', inputs={relative:sha}))))
+    write(attempt/'WORKER_PROFILE.json', dict(artifact_cache_directory=str(cache)))
+    write(attempt/'PROCESS_RETURN.json', dict(returncode=0))
+    write(attempt/'OUTCOME.json', dict(status='PREPARATION_COMPLETE', request_id='job',
+                                     request_sha256='fixed', artifacts={output:result_sha}))
+    (attempt/'WORKER_PROCESS.lock').touch()
+    policy = dict(roots=[str(tmp_path)], sample_path=str(tmp_path/'usage.json'),
+                  limit_bytes=50*GIB, cleanup_on_completion=True)
+    write(attempt/'WORKER_STATE.json', dict(state='UNKNOWN'))
+    assert storage.reclaim_transferred_attempt(policy, attempt) == 0
+    assert private.is_file() and scratch.is_dir()
+
+    write(attempt/'WORKER_STATE.json', dict(state='TRANSFERRED'))
+    private.write_bytes(b'modified input')
+    storage.reclaim_transferred_attempt(policy, attempt)
+    assert private.read_bytes() == b'modified input'
+    assert scratch.is_dir() == output.startswith('pf-runtime-cache/')
+    private.write_bytes(original)
+    saved = cache/sha[:2]/sha
+    saved.unlink()
+    assert storage.reconcile_transferred_workspaces(policy, [spool])['copied_files'] == 0
+    assert private.read_bytes() == original
+
+    saved.write_bytes(original)
+    if output.startswith('workspace/'):
+        assert storage.reclaim_transferred_attempt(policy, attempt) == 1
+    else:
+        storage.reconcile_transferred_workspaces(policy, [spool])
+    assert private.is_file() == output.startswith('private/')
+    assert saved.read_bytes() == original
+    assert (cache/result_sha[:2]/result_sha).read_bytes() == result
+    assert (attempt/'OUTCOME.json').is_file()
 
 
 def test_independent_pressure_cleanup_includes_old_runs(tmp_path):
@@ -1022,6 +1078,79 @@ def test_old_ended_part_reclaims_only_disposable_history_cache(tmp_path):
     count,freed=storage._compact_ended_provider_copies(root,[root],GIB,diagnostics=stats)
     assert count==0 and freed>0 and stats['reclaimed_ended_history_bytes']==freed
     assert not cache.exists() and protected.exists() and queue.exists()
+
+
+def test_ended_provider_cleanup_respects_waiting_q3_and_preparation_references(tmp_path):
+    from trottertracks.rpe_q3_coordinator import digest
+
+    run = tmp_path/'runs'/'ended'
+    search = run/'independent-search'
+    part = search/'parts'/'package'
+    session = run/'allocations'/'session'
+    write(session/'SESSION_START.json', dict(job_id='job', epoch=1))
+    write(session/'SESSION_END.json', dict(reason='WORKER_EXIT', returncode=0, epoch=2))
+    write(part/'STOP_REQUESTED.json', dict(reason='PBS_BLOCK_HANDOFF'))
+    write(part/'ROUND.json', dict(executor=dict(distributed=dict(preparation=dict(compact_held_pf_source=True)))))
+    (part/'OWNER.lock').touch()
+
+    fixed = tmp_path/'fixed'
+    fixed.mkdir()
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(fixed), *map(str, args)], stderr=subprocess.PIPE, text=True).strip()
+    git('init', '-q')
+    (fixed/'scripts').mkdir()
+    copied_source = 'scripts/provider.py'
+    (fixed/copied_source).write_text('fixed SOURCE\n')
+    git('add', '.')
+    git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixed')
+    source = git('rev-parse', 'HEAD')
+    workspaces = {}
+    for name in ('unused', 'waiting-preparation', 'absolute-q3', 'relative-q3'):
+        workspace = part/'pf_auto/candidates'/name/'pf_auto/pf_completion/provider_workspace'
+        workspace.parent.mkdir(parents=True)
+        git('clone', '-q', '--shared', fixed, workspace)
+        write(workspace.parent/'PROVIDER_SOURCE.json', dict(root=str(fixed), source=source))
+        write(workspace/'result.json', dict(candidate=name))
+        workspaces[name] = workspace
+    alias = tmp_path/'view-of-provider'
+    alias.symlink_to(workspaces['absolute-q3'], target_is_directory=True)
+
+    queue = part/'distributed/QUEUE.sqlite3'
+    queue.parent.mkdir()
+    preparation = dict(route=dict(kind='preparation'),
+                       preparation=dict(controller_root=str(workspaces['waiting-preparation'])))
+    q3 = dict(route=dict(kind='pf_b_pf6', view=str(fixed)),
+              expected=dict(signal_source=dict(path=str(alias/copied_source))))
+    relative_q3 = dict(route=dict(kind='prdf_d2_common_entry', view=str(fixed),
+                                  contract_template=dict(path=(workspaces['relative-q3']/copied_source).relative_to(search).as_posix())))
+    with sqlite3.connect(queue) as db:
+        db.execute('CREATE TABLE jobs (state, request, request_sha256)')
+        db.executemany('INSERT INTO jobs VALUES (?, ?, ?)',
+                       [('QUEUED', json.dumps(row), digest(row)) for row in (preparation, q3, relative_q3)])
+    before = queue.read_bytes()
+    stats = {}
+    count, freed = storage._compact_ended_provider_copies(run.parent, [run.parent], GIB, diagnostics=stats)
+    assert count == 1 and freed > 0
+    assert not (workspaces['unused']/copied_source).exists()
+    assert (workspaces['unused']/'result.json').is_file()
+    for name in ('waiting-preparation', 'absolute-q3', 'relative-q3'):
+        assert (workspaces[name]/copied_source).read_text() == 'fixed SOURCE\n'
+    assert queue.read_bytes() == before
+    storage.restore_provider_source(workspaces['unused'])
+    assert (workspaces['unused']/copied_source).read_text() == 'fixed SOURCE\n'
+
+    for state, request, sha in (
+            ('UNKNOWN', q3, digest(q3)),
+            ('QUEUED', q3, 'wrong-digest'),
+            ('QUEUED', dict(route=dict(kind='unknown', view=str(fixed))), None),
+            ('QUEUED', dict(route=dict(kind='pf_b_pf6', view='relative')), None)):
+        with sqlite3.connect(queue) as db:
+            db.execute('DELETE FROM jobs')
+            db.execute('INSERT INTO jobs VALUES (?, ?, ?)', (state, json.dumps(request), sha or digest(request)))
+        stats = {}
+        assert storage._compact_ended_provider_copies(run.parent, [run.parent], GIB, diagnostics=stats) == (0, 0)
+        assert stats['ended_history_deferred']
+        assert (workspaces['unused']/copied_source).is_file()
 
 
 def test_terminal_pf_copies_share_fixed_input_docs_without_changing_unique_results(tmp_path):
