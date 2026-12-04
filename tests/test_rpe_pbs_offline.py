@@ -1847,7 +1847,10 @@ def test_partial_scope_and_compact_child_diagnostics_survive_parent_merge(tmp_pa
     reports, coverage = {}, {}
     for cid in ('a','b'):
         method_result = dict(stop_reason='SCALED_SHOT_GRID_COMPLETE',hchain_search_stop='INPUT_WAIT',
-            by_configuration=[dict(configuration_id=cid,adaptive_shots={'wait':False})])
+            by_configuration=[dict(configuration_id=cid,adaptive_shots={'wait':False})],
+            scaled_shots={'closure_validation_candidates': [dict(configuration_id=cid, M=12,
+                signal_source=cid+'/signal.json', allocation={'cost': None if cid == 'a' else 10},
+                status='STRICT_CLOSURE_VALIDATION_REQUIRED')]})
         child = tmp_path/cid
         child.mkdir()
         finish_block(child,{method:method_result},[method],selection=dict(selection,assigned_count=1))
@@ -1857,6 +1860,7 @@ def test_partial_scope_and_compact_child_diagnostics_survive_parent_merge(tmp_pa
         reports[cid] = compact_block_report(dict(methods={method:method_result},
             adaptive_kappa_frontier=[{'case':cid}],adaptive_case_ids=[cid],
             adaptive_kappa_aliases={cid+'-alias':cid},adaptive_price_calibration=[{'case':cid}],
+            matched_pr_price={cid:[{'status':'HOLD','path':cid+'/price.json'}]},
             held_tasks={cid:{'reason':'fixture'}}))
     manager = SimpleNamespace(independent_coverage=lambda:coverage)
     finish_parent_partition(tmp_path,manager,plan,selection=selection)
@@ -1869,6 +1873,11 @@ def test_partial_scope_and_compact_child_diagnostics_survive_parent_merge(tmp_pa
     assert merged['adaptive_kappa_aliases']=={'a-alias':'a','b-alias':'b'}
     assert [r['partition_owner'] for r in merged['adaptive_kappa_frontier']]==['a','b']
     assert len(merged['adaptive_price_calibration'])==2
+    assert merged['matched_pr_price'] == {cid:[dict(status='HOLD',path=cid+'/price.json',partition_owner=cid)]
+                                         for cid in ('a','b')}
+    confirmations = merged['methods'][method]['scaled_shots']['closure_validation_candidates']
+    assert [(row['configuration_id'],row['partition_owner'],row['signal_source']) for row in confirmations] == [
+        (cid,cid,cid+'/signal.json') for cid in ('b','a')]
     assert all(r['adaptive_shots']=={'wait':False} for r in merged['methods'][method]['by_configuration'])
     assert merged['methods'][method]['partition_hchain_search_stops']==['INPUT_WAIT','INPUT_WAIT']
 

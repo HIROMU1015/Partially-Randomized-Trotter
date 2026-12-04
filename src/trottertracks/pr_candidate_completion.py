@@ -1432,7 +1432,7 @@ class Completion:
             previous = record.get('shortlist_price_attempt', {})
             job = previous.get('job_id') or record.get('pending_preparation_job')
             row = store.row(job) if job else None
-            revision = ('SHORTLIST_MATCHED_COHORT_RESOLUTION_V2' if self.settings.get('matched_pr_price') is True
+            revision = ('SHORTLIST_MATCHED_CALIBRATION_REUSE_V3' if self.settings.get('matched_pr_price') is True
                         else 'SHORTLIST_DIRECT_RESOLUTION_V1')
             evidence = [self.price_registry_digest(), self.df_price_evidence_snapshot(record), row and row['state'],
                         revision]
@@ -2743,8 +2743,12 @@ class Completion:
         """Wake only when a registered receipt or observed owner's evidence changes."""
         files = set()
         groups = {a['group_id'] for a in record.get('price_actions', ()) if a.get('group_id')}
-        owners = {Path(a['original_marker']).parent for a in record.get('price_actions', ())
-                  if a.get('original_marker')}
+        originals = {Path(a['original_marker']).parent for a in record.get('price_actions', ())
+                     if a.get('original_marker')}
+        owners = set(originals)
+        for leaf in originals:
+            if leaf.name.startswith('probe-'):
+                files.update((leaf.parent/'PROBE_SOURCES.json', leaf/'df_prices/MEANS.json'))
         for root in [self.directory, *self.df_price_owner_roots()]:
             for gid in groups:
                 marker = root/'df-price-owners'/(gid+'.json')
@@ -2901,6 +2905,31 @@ class Completion:
                             if state.get('state') == 'CANCELLED' and state.get('attempt_id') is None:
                                 continue
                             return marker
+        return None
+
+    @staticmethod
+    def df_shared_calibration_sources(marker):
+        """Find the frozen calibration inputs and means of the original owner."""
+        leaf = marker.parent
+        if not leaf.name.startswith('probe-'):
+            return None
+        try:
+            returned = read(leaf/'DF_CALIBRATION.RETURN.json')
+            if returned['returncode'] != 0 or returned.get('signal') is not None:
+                return None
+            inputs = read(leaf/'df_prices/INPUTS.json')
+            if returned['source'] != inputs['source']:
+                return None
+            commits = read(leaf.parent/'PROBE_SOURCES.json')
+            output = Path(inputs['output_directory'])
+            if output.is_absolute() or '..' in output.parts:
+                return None
+            inputs_source = dict(commit=commits[leaf.name+':inputs'], path=(output/'INPUTS.json').as_posix())
+            means_source = dict(commit=commits[leaf.name+':means'], path=(output/'MEANS.json').as_posix())
+            if value(inputs_source) == inputs:
+                return dict(inputs_source=inputs_source, means_source=means_source)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError):
+            pass
         return None
 
     def df_price(self,cref,quote,d,registry,descriptor=None,*,shortlist=False):
@@ -3208,6 +3237,8 @@ class Completion:
         the existing owner locks, resource policies and Resume apply.
         """
         from . import rpe_h4_price_probe as adaptive
+        from .pr_price_rules import GitReader
+        from .pr_step_price_registry import verify_adaptive_df_probe
         d.mkdir(parents=True,exist_ok=True);source=self.stage_source('DF_PRICE_PREPARE')
         args=[self.path('PRICE'),'-B','-c',_DF_PRICE_BOOTSTRAP,
               str(ROOT/'scripts/run_pr_df_candidate_prices.py'),str(self.path('DF_VIEW'))]
@@ -3238,13 +3269,34 @@ class Completion:
         observations=[]
         new_probe_axes=0
         verified_initial_inputs = {}
+        reader = GitReader(ROOT)
+
+        def reused_calibration(point, sources):
+            observation = dict(point=point, role='CALIBRATION', cohort_step='',
+                               rows=value(sources['means_source'])['rows'], **sources)
+            verify_adaptive_df_probe(reader, str(ROOT), plan, cfg, observation, 'CALIBRATION', {})
+            return observation
 
         def acquire(point,models=None,*,cohort=''):
+            if models is None and not cohort:
+                pc = plan['template_request']['physical_context']
+                family = {k:pc[k] for k in ('binding','split','price_profile','implementation','expected_scalar')}
+                point_key = dict(stage='DF_PRICE_PROBE', family=family, point=point,
+                                 piece_times=adaptive.piece_times(pc['physical_candidate'],pc['structure']['signed_weights']))
+                with self.shared_preparation_lock(point_key):
+                    return acquire_owned(point,models,cohort=cohort)
+            return acquire_owned(point,models,cohort=cohort)
+
+        def acquire_owned(point,models=None,*,cohort=''):
             nonlocal new_probe_axes
             q,r=point
             suffix = '-' + cohort if cohort else ''
             leaf=d/f'probe-q{q}-r{r}{suffix}';base=leaf/'df_prices';inp=base/'INPUTS.json'
             role='CALIBRATION' if models is None else 'HOLDOUT';stage='DF_'+role
+            token = leaf.name
+            reused = token+':reused_calibration'
+            if reused in locators:
+                return reused_calibration(point, locators[reused])
             self.call(metadata_args+['prepare-probe','--source',source,'--probe-plan',str(plan_file),
                 '--probe-point',json.dumps(point),'--output',rel(base),'--cohort','D2_ADAPTIVE_'+group['group_id'][:20]+suffix]
                 + (['--price-quote',str(quote_file)] if not cohort else [])
@@ -3259,8 +3311,19 @@ class Completion:
                 # for this point. Other matching attempts retain ownership.
                 initial_input = verified_initial_inputs.get((q, r)) if cohort else None
                 previous=self.df_existing_price_attempt(inp,cell,missing,verified_initial_input=initial_input)
-                if previous is not None:raise DFOriginalPriceAttempt(previous)
-            token=leaf.name
+                if previous is not None:
+                    target = plan.get('matched_R')
+                    if target is not None and r != target and role == 'CALIBRATION' and not cohort:
+                        sources = Completion.df_shared_calibration_sources(previous)
+                        if sources is not None:
+                            try:
+                                observation = reused_calibration(point, sources)
+                            except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+                                raise DFOriginalPriceAttempt(previous) from None
+                            locators[reused] = sources
+                            put(locator_file, locators)
+                            return observation
+                    raise DFOriginalPriceAttempt(previous)
             initial=retain_source(token+':inputs',[inp],'Freeze H4 physical probe input')
             freeze_loc=None;price_loc=None
             command=args+['acquire','--input',str(inp),'--inputs-commit',initial,'--stage',role.lower(),'--source',source]

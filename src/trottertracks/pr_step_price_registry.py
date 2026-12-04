@@ -91,6 +91,84 @@ def df_validator(root):
     return module.validate_axis
 
 
+def verify_adaptive_df_probe(reader, root, plan, cfg, observation, role, seed_owners):
+    """Check the original raw paths and, if shared, the destination calibration point."""
+    from . import pf_pr_rpe_pipeline as candidates
+    from . import rpe_h4_price_probe as probe
+
+    inputs = reader.read(fixed_ref(observation['inputs_source']))
+    mean = reader.read(fixed_ref(observation['means_source']))
+    [cell] = inputs['cells']
+    point, original = observation['point'], inputs['same_step_probe_plan']
+    source_reader = reader.blob if hasattr(reader,'blob') else lambda c,p: subprocess.check_output(
+        ['git','show',c+':'+p],cwd=root)
+    require(role in ('CALIBRATION', 'HOLDOUT') and inputs['probe_point']==point
+            and observation['role']==cell['role']==role and mean['point']==point
+            and mean['rows']==observation['rows'], 'ADAPTIVE_PROBE_RECEIPT_SCOPE_DIFFERS')
+    template = original['template_request']
+    expected_request = probe.bind_probe(template, *point, candidate_api=candidates)
+    expected = expected_request['physical_context']
+    if original != plan:
+        matched_R = plan.get('matched_R')
+        original_anchors, _ = probe.coordinates(template, original.get('matched_R'))
+        require(matched_R is not None and role=='CALIBRATION' and observation.get('cohort_step')==''
+                and point in plan['anchors'] and point[1]!=matched_R and point in original['anchors']
+                and tuple(point) in original_anchors
+                and original['source']==inputs['source']
+                and same(original['actual_step'],plan['actual_step']), 'SHARED_DF_CALIBRATION_SCOPE_DIFFERS')
+        cfg = reader.read(fixed_ref(original['configuration']))
+        rounds = cfg['rounds']
+        template_round = rounds[template['m']]
+        pc = template['physical_context']
+        require(original['configuration_id']==cfg['id']==template['configuration_id']
+                and template['m'] in original['covered_rounds']
+                and same(pc['physical_candidate'],template_round['physical_candidate'])
+                and same(pc['structure'],template_round['structure'])
+                and same(pc['law'],template_round['law_binding']), 'SHARED_DF_CALIBRATION_ORIGINAL_TEMPLATE_DIFFERS')
+        target = probe.bind_probe(plan['template_request'], *point, candidate_api=candidates)['physical_context']
+        fields = ('physical_candidate','structure','binding','split','one_body_policy','price_profile',
+                  'implementation','expected_scalar','preparation_hash')
+        require(all(same(expected.get(k),target.get(k)) for k in fields)
+                and same(expected['law']['definition'],target['law']['definition']),
+                'SHARED_DF_CALIBRATION_PHYSICAL_CONTEXT_DIFFERS')
+        previous_source, target_source = expected['execution_source'], target['execution_source']
+        path = target_source['path']
+        require(previous_source['path']==path and previous_source['commit']==original['source']
+                and target_source['commit']==plan['source'], 'SHARED_DF_CALIBRATION_SOURCE_DIFFERS')
+        if previous_source != target_source:
+            require(source_reader(previous_source['commit'],path)==source_reader(target_source['commit'],path),
+                    'SHARED_DF_CALIBRATION_PROVIDER_DIFFERS')
+
+    actual = cell['request']
+    context = actual['physical_context']
+    candidate = context['physical_candidate']
+    if actual.get('price_probe'):
+        require(actual==expected_request, 'ADAPTIVE_SYNTHETIC_PROBE_REQUEST_DIFFERS')
+    else:
+        row = cfg['rounds'][actual['m']]
+        pc = template['physical_context']
+        require(actual['m'] in original['covered_rounds'] and candidate==row['physical_candidate']==expected['physical_candidate']
+                and same(context['structure'],row['structure']) and same(context['law'],row['law_binding'])
+                and all(same(context[k],pc[k]) for k in ('binding','split','price_profile','input_source',
+                    'execution_source','implementation','expected_scalar')), 'ADAPTIVE_REAL_PROBE_REQUEST_DIFFERS')
+        if original != plan:
+            require(same(context['law']['definition'],expected['law']['definition']),
+                    'SHARED_DF_CALIBRATION_LAW_DIFFERS')
+
+    validator = df_validator(root)
+    require({r['axis'] for r in mean['rows']}==set(AXES) and len(mean['rows'])==2, 'ADAPTIVE_PROBE_AXES_INCOMPLETE')
+    for row in mean['rows']:
+        checked = [validator(cell,p['index'],row['axis'],p,reader=reader.read,source_reader=source_reader) for p in row['paths']]
+        require(row['physical_id']==candidate['id'] and (row['q'],row['R'])==tuple(point)
+                and sorted(p['index'] for p in row['paths'])==cell['indices']
+                and len(checked)==row['n_paths']==(4 if role=='CALIBRATION' else 2)
+                and frac(row['mean_C'])==sum(frac(p['C']) for p in checked)/len(checked), 'ADAPTIVE_PROBE_MEAN_DIFFERS')
+        for path in checked:
+            owner = candidate['id'],cell.get('cohort'),path['index'],observation.get('cohort_step','')
+            for seed in path['seeds']:
+                require(seed_owners.setdefault(seed,owner)==owner,'ADAPTIVE_PROBE_SEED_OVERLAP')
+
+
 class StepPriceRegistry:
     def __init__(self, reader, registry=None, state=None, *, root=None, exploratory=False):
         self.reader = reader
@@ -193,7 +271,6 @@ class StepPriceRegistry:
     def ingest_adaptive_df(self,package):
         """Admit off-schedule probes without relabeling them as RPE rounds."""
         from . import rpe_h4_price_probe as probe
-        from . import pf_pr_rpe_pipeline as candidates
         cfg=self.configuration(package);s=cfg['spec'];imp=package['implementation']
         require(not s['split'].get('tail_dictionary') and s['formula']=='2nd' and s['finite_K']==2,
                 'DF_S2_K2_PRICE_CONTRACT_REQUIRED')
@@ -225,8 +302,6 @@ class StepPriceRegistry:
         if match is None:
             require(len(points)>len(anchors) and points==anchors+holdouts[:len(points)-len(anchors)],
                     'ADAPTIVE_PROBE_ORDER_DIFFERS')
-        validator=df_validator(self.root)
-        source_reader=(lambda c,p:self.reader.blob(c,p))if hasattr(self.reader,'blob')else lambda c,p:subprocess.check_output(['git','show',c+':'+p],cwd=self.root)
         seed_owners={};known=[];history=[];models=None;prices=None
 
         def validate_frozen(observation, expected_models):
@@ -235,33 +310,8 @@ class StepPriceRegistry:
                     and frozen['models']==expected_models,'ADAPTIVE_FROZEN_MODEL_DIFFERS')
 
         for index,observation in enumerate(observations):
-            point=observation['point']
             role = observation['role'] if match is not None else 'CALIBRATION' if index<len(anchors) else 'HOLDOUT'
-            require(role in ('CALIBRATION', 'HOLDOUT'), 'ADAPTIVE_PROBE_ROLE_DIFFERS')
-            inputs=self.read(observation['inputs_source']);mean=self.read(observation['means_source']);[cell]=inputs['cells']
-            require(inputs['same_step_probe_plan']==plan and inputs['probe_point']==point and observation['role']==cell['role']==role
-                    and mean['point']==point and mean['rows']==observation['rows'],'ADAPTIVE_PROBE_RECEIPT_SCOPE_DIFFERS')
-            actual=cell['request'];context=actual['physical_context'];candidate=context['physical_candidate']
-            expected=probe.bind_probe(template,*point,candidate_api=candidates)
-            if actual.get('price_probe'):
-                require(actual==expected,'ADAPTIVE_SYNTHETIC_PROBE_REQUEST_DIFFERS')
-            else:
-                row=cfg['rounds'][actual['m']]
-                require(actual['m'] in covered and candidate==row['physical_candidate']==expected['physical_context']['physical_candidate']
-                        and same(context['structure'],row['structure']) and same(context['law'],row['law_binding'])
-                        and all(same(context[k],pc[k])for k in ('binding','split','price_profile','input_source','execution_source','implementation','expected_scalar')),
-                        'ADAPTIVE_REAL_PROBE_REQUEST_DIFFERS')
-            require({r['axis']for r in mean['rows']}==set(AXES) and len(mean['rows'])==2,'ADAPTIVE_PROBE_AXES_INCOMPLETE')
-            for row in mean['rows']:
-                checked=[validator(cell,p['index'],row['axis'],p,reader=self.reader.read,source_reader=source_reader)for p in row['paths']]
-                require(row['physical_id']==candidate['id'] and (row['q'],row['R'])==tuple(point)
-                        and sorted(p['index']for p in row['paths'])==cell['indices']
-                        and len(checked)==row['n_paths']==(4 if role=='CALIBRATION' else 2)
-                        and frac(row['mean_C'])==sum(frac(p['C'])for p in checked)/len(checked),'ADAPTIVE_PROBE_MEAN_DIFFERS')
-                for path in checked:
-                    for seed in path['seeds']:
-                        owner=candidate['id'],cell.get('cohort'),path['index'],observation.get('cohort_step','')
-                        require(seed_owners.setdefault(seed,owner)==owner,'ADAPTIVE_PROBE_SEED_OVERLAP')
+            verify_adaptive_df_probe(self.reader, self.root, plan, cfg, observation, role, seed_owners)
             if role=='HOLDOUT' and match is None:
                 models=probe.fit_models(plan,known);prices=self.read(observation['price_source'])
                 validate_frozen(observation, models)

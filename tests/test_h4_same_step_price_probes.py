@@ -1,8 +1,10 @@
 """Artificial physical price-only probes and exact adaptive model intake."""
+from contextlib import nullcontext
 from copy import deepcopy
 from fractions import Fraction as F
 import json
 from pathlib import Path
+import shutil
 import sys
 from types import SimpleNamespace
 
@@ -154,57 +156,97 @@ def test_additional_cohort_preserves_unfinished_and_overlapping_price_owners(tmp
     assert check(new, extra, {'X'}, verified_initial_input=source) is None
 
 
-@pytest.mark.parametrize('extra', (None, 'extra-calibration', 'extra-validation'))
+@pytest.mark.parametrize('extra', (None, 'extra-calibration', 'extra-validation', 'shared'))
 def test_controller_probe_campaign_resumes_and_refits_without_duplicate_acquire(tmp_path,monkeypatch,extra):
     from trottertracks import pr_candidate_completion as controller
-    cfg,imp,cref,template,_=fixture()
-    matched_R = 30 if extra else None
-    anchors,holdouts=P.coordinates(template, matched_R)
-    plan=dict(covered_rounds=list(range(13)),template_request=template,actual_step=cfg['rounds'][0]['actual_delta_pf'],
-              anchors=[list(p)for p in anchors],holdouts=[list(p)for p in holdouts])
-    if matched_R:
-        plan['matched_R'] = matched_R
+    from trottertracks import pr_price_rules
+
+    cfg,imp,cref,template,from_b=fixture()
+    shared = extra == 'shared'
+    if shared:
+        extra = None
+
+    def make_plan(probe_template, rounds, matched_R=None, *, source='test-source'):
+        anchors,holdouts=P.coordinates(probe_template,matched_R)
+        result = dict(covered_rounds=rounds, template_request=probe_template,
+                      actual_step=cfg['rounds'][rounds[0]]['actual_delta_pf'], configuration=cref,
+                      configuration_id=cfg['id'], source=source,
+                      anchors=[list(p) for p in anchors], holdouts=[list(p) for p in holdouts])
+        if matched_R is not None:
+            result['matched_R'] = matched_R
+        return result
+
+    plan = make_plan(template,list(range(13)),30 if extra else None)
+    plans = {}
+    if shared:
+        for m, matched_R in enumerate((18,30)):
+            row = cfg['rounds'][m]
+            physical = dict(row['physical_candidate'],R_outer=matched_R)
+            physical['id'] = pipeline.candidate_id(physical)
+            row.update(R_outer=matched_R,physical_candidate=physical,structure=pipeline.structure(physical))
+            row['candidate'].update(R_outer=matched_R,event_count=row['q_PF']*matched_R)
+            source = 'later-source' if m else 'test-source'
+            selected = from_b(cfg,m,physical,input_source={'configuration':cref},
+                              execution_source=dict(commit=source,path=C.CALLER),expected_scalar=.2)
+            plans[matched_R] = make_plan(selected,[m],matched_R,source=source)
     monkeypatch.setattr(controller,'ROOT',tmp_path)
-    monkeypatch.setattr(controller,'value',lambda _:cfg)
     stored={};completed=[];commits=[];real_check=controller.subprocess.check_output
+    def fixed(loc):
+        return cfg if loc == cref else json.loads(stored[loc['commit']+':'+loc['path']])
+    monkeypatch.setattr(controller,'value',fixed)
+    def runner_bytes(commit, path):
+        assert commit in ('test-source','later-source') and path == C.CALLER
+        return b'same fixed price runner'
+    monkeypatch.setattr(pr_price_rules,'GitReader',lambda root:SimpleNamespace(root=root,read=fixed,blob=runner_bytes))
+    monkeypatch.setattr(registry,'df_validator',lambda _:lambda cell,index,axis,path,**kw:path)
     def publish(paths,message):
         files={controller.rel(f):f.read_bytes() for p in paths for f in ([p]if p.is_file()else p.rglob('*')) if f.is_file()}
         token='commit-'+str(len(commits));commits.append(token)
         stored.update({token+':'+p:raw for p,raw in files.items()});return token
     def checkout(cmd,**kw):
-        return stored[cmd[2]] if cmd[:2]==['git','show']else real_check(cmd,**kw)
+        if cmd[:2]==['git','show'] and cmd[2] in stored:
+            return stored[cmd[2]]
+        return real_check(cmd,**kw)
     monkeypatch.setattr(controller,'publish',publish);monkeypatch.setattr(controller.subprocess,'check_output',checkout)
     seeds_by_cohort = {}
     interrupted = set()
     def call(cmd,d,stage,output=None,**kw):
         if output is not None and output.exists():return controller.read(output)
-        if stage=='DF_PROBE_PLAN':value=plan
+        if stage=='DF_PROBE_PLAN':
+            value=plans[int(cmd[cmd.index('--matched-R')+1])] if shared else plan
         elif stage=='DF_PRICE_PREPARE':
-            q,r=json.loads(cmd[cmd.index('--probe-point')+1]);request=P.bind_probe(template,q,r,candidate_api=pipeline)
-            role='CALIBRATION' if [q,r] in plan['anchors'] else 'HOLDOUT'
+            active=controller.read(cmd[cmd.index('--probe-plan')+1])
+            q,r=json.loads(cmd[cmd.index('--probe-point')+1])
+            request=P.bind_probe(active['template_request'],q,r,candidate_api=pipeline)
+            role='CALIBRATION' if [q,r] in active['anchors'] else 'HOLDOUT'
             cohort=cmd[cmd.index('--cohort')+1]
             n=4 if role=='CALIBRATION' else 2
-            first=seeds_by_cohort.setdefault(cohort, 1+10*len(seeds_by_cohort))
+            first=seeds_by_cohort.setdefault((cohort,q,r), 1+10*len(seeds_by_cohort))
             value=dict(cells=[dict(request=request,role=role,cohort=cohort,seeds=[[first+i] for i in range(n)],
-                axis_evidence={'0':{'X':{'status':'MISSING'},'Y':{'status':'MISSING'}}})],max_wrapper_compiles=2*n)
+                indices=list(range(n)),axis_evidence={'0':{'X':{'status':'MISSING'},'Y':{'status':'MISSING'}}})],
+                max_wrapper_compiles=2*n, source=active['source'],output_directory=controller.rel(output.parent),
+                same_step_probe_plan=active,probe_point=[q,r])
         elif stage in ('DF_CALIBRATION','DF_HOLDOUT'):
             marker=d/(stage+'.RETURN.json')
             if extra and d.name.endswith(extra) and d.name not in interrupted:
                 interrupted.add(d.name)
                 controller.put(d/(stage+'.DISTRIBUTED.json'),dict(job_id='extra-probe'))
                 raise controller.PreparationWait('waiting for the additional probe')
-            if not marker.exists():completed.append((d.name,stage));controller.put(marker,dict(returncode=0))
+            if not marker.exists():
+                completed.append((d.name,stage))
+                controller.put(marker,dict(returncode=0,source=cmd[cmd.index('--source')+1]))
             return
         elif stage=='DF_PROBE_MEANS':
             [cell]=controller.read(d/'df_prices'/'INPUTS.json')['cells'];c=cell['request']['physical_context']['physical_candidate'];q,r=c['q'],c['R_outer']
             # Deliberately fail the first holdout, then match the subsequent fit.
-            n=4 if [q,r]in plan['anchors']else 2
-            if extra:
+            n=len(cell['indices'])
+            if extra or shared:
                 noise = ((extra == 'extra-calibration' and (q,r)==(4,30) and not d.name.endswith(extra))
                          or (extra == 'extra-validation' and (q,r)==(9,30) and not d.name.endswith(extra)))
                 amounts = [50+q*(5+r)+(30*(-1)**j if noise else 0) for j in range(n)]
-                value=dict(rows=[dict(axis=a,q=q,R=r,physical_id=c['id'],n_paths=n,
-                    mean_C=P.enc(F(sum(amounts), n)),paths=[dict(C=v) for v in amounts]) for a in ('X','Y')])
+                paths=[dict(C=v,index=j,seeds=cell['seeds'][j]) for j,v in enumerate(amounts)]
+                value=dict(point=[q,r],rows=[dict(axis=a,q=q,R=r,physical_id=c['id'],n_paths=n,
+                    mean_C=P.enc(F(sum(amounts), n)),paths=paths) for a in ('X','Y')])
                 controller.put(output,value)
                 return value
             if n==4:mean=10+20*q+3*q*r
@@ -213,13 +255,43 @@ def test_controller_probe_campaign_resumes_and_refits_without_duplicate_acquire(
             value=dict(rows=[dict(axis=a,q=q,R=r,physical_id=c['id'],n_paths=n,mean_C=P.enc(mean))for a in ('X','Y')])
         else:raise AssertionError(stage)
         controller.put(output,value);return value
-    worker=SimpleNamespace(settings={},stage_source=lambda _:'test-source',path=lambda p:p,call=call,
-        directory=tmp_path,df_price_owner_roots=lambda:(),df_attempt_observation=lambda p:{})
+    active_source='test-source'
+    worker=SimpleNamespace(settings={},stage_source=lambda _:active_source,path=lambda p:p,call=call,
+        directory=tmp_path,df_price_owner_roots=lambda:(),df_attempt_observation=lambda p:{},
+        shared_preparation_lock=lambda _:nullcontext())
     worker.df_existing_price_attempt = controller.Completion.df_existing_price_attempt.__get__(worker)
     reg=tmp_path/'registry.json';controller.put(reg,dict(entries=[dict(name='DF_LD7',implementation=imp)]))
     group=dict(covered_rounds=plan['covered_rounds'],group_id='fixture')
     run=tmp_path/'candidates'/'fixture'/'df_price_groups'/'campaign'
     function=controller.Completion.adaptive_df_price_group
+    if shared:
+        first=function(worker,cref,{},run,reg,dict(group,group_id='first',covered_rounds=[0],matched_R=18))
+        assert len(completed)==6
+        active_source='later-source'
+        second=run.with_name('second')
+        second_group=dict(group,group_id='second',covered_rounds=[1],matched_R=30)
+        original = run/'probe-q1-r1'
+        returned = original/'DF_CALIBRATION.RETURN.json'
+        receipt = controller.read(returned)
+        returned.unlink()
+        controller.put(original/'DF_CALIBRATION.DISTRIBUTED.json',dict(job_id='original'))
+        with pytest.raises(controller.DFOriginalPriceAttempt):
+            function(worker,cref,{},second,reg,second_group)
+        assert len(completed)==6
+        controller.put(returned,receipt)
+        package=function(worker,cref,{},second,reg,second_group)
+        assert completed[6:]==[('probe-q4-r30','DF_CALIBRATION'),('probe-q9-r30','DF_HOLDOUT')]
+        assert package['observations'][:4]==first['observations'][:4]
+        assert package['probe_compile_axes_planned']==12
+        reader=SimpleNamespace(root=ROOT,read=fixed,blob=runner_bytes)
+        assert registry.StepPriceRegistry(reader).ingest(package)['status']=='REGISTERED'
+        reader.blob=lambda commit,path:commit.encode()
+        with pytest.raises(ValueError,match='SHARED_DF_CALIBRATION_PROVIDER_DIFFERS'):
+            registry.StepPriceRegistry(reader).ingest(package)
+        shutil.rmtree(run)
+        assert function(worker,cref,{},second,reg,second_group)['observations']==package['observations']
+        assert len(completed)==8
+        return
     if extra:
         with pytest.raises(controller.PreparationWait, match='additional probe'):
             function(worker,cref,{},run,reg,dict(group, matched_R=30))

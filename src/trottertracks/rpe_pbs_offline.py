@@ -3131,7 +3131,7 @@ def compact_block_report(report):
                 'comparison_delta_RZ','paper_comparison_pending','promising','adaptive_shots')
     method_fields=('method','best','stop_reason','new_calls','evaluated_count','budget','evaluation_summary','hchain_search_stop')
     result={key:report[key] for key in ('schema','optimizer_source','scope_owner','ready','price_pruned','inherited','adaptive_kappa_frontier','adaptive_case_ids',
-        'adaptive_kappa_aliases','adaptive_price_calibration','held_tasks','fixed_case_selection') if key in report}
+        'adaptive_kappa_aliases','adaptive_price_calibration','matched_pr_price','held_tasks','fixed_case_selection') if key in report}
     result['resume_records_exported']=False
     if 'report_phase' in report:result['report_phase']=report['report_phase']
     if 'exact_result_source' in report:result['exact_result_source']=report['exact_result_source']
@@ -3237,13 +3237,14 @@ def merge_partition_reports(plan, central, remote, coverage, scope_map=None):
         rows = [row for row in rows if isinstance(row,dict) and row.get('cost') is not None]
         return min(rows,key=lambda row:_frac(row['cost'])) if rows else None
     for method in plan['round']['methods']:
-        items = []
+        owned = []
         if central and method in central.get('methods',{}):
-            items.append(central['methods'][method])
+            owned.append(('central', central['methods'][method]))
         parts = [unit for unit in pbs_units(plan)
                  if any(p['method']==method for p in unit_members(plan,unit))]
-        items += [remote[p['id']]['methods'][method] for p in parts
+        owned += [(p['id'], remote[p['id']]['methods'][method]) for p in parts
                   if p['id'] in remote and method in remote[p['id']].get('methods',{})]
+        items = [item for _, item in owned]
         if not items:
             methods[method] = dict(stop_reason='PBS_BLOCKS_PENDING',by_configuration=[],new_calls=0)
             continue
@@ -3308,6 +3309,14 @@ def merge_partition_reports(plan, central, remote, coverage, scope_map=None):
                         for row in entry.get('unpriced_feasible',[])}
             if unpriced:
                 merged['unpriced_feasible']=list(unpriced.values())
+            confirmations = [dict(row, partition_owner=owner)
+                             for owner, item in owned
+                             for row in (item.get('scaled_shots') or {}).get('closure_validation_candidates', ())]
+            if confirmations:
+                def confirmation_order(row):
+                    cost = (row.get('allocation') or {}).get('cost')
+                    return cost is None, _frac(cost) if cost is not None else 0, row['configuration_id'], row['M'], row['partition_owner']
+                merged['closure_validation_candidates'] = sorted(confirmations, key=confirmation_order)
             combined['scaled_shots']=merged
         methods[method]=combined
     result['methods']=methods
@@ -3340,6 +3349,12 @@ def merge_partition_reports(plan, central, remote, coverage, scope_map=None):
                 result[field] = [dict(row, partition_owner=owner)
                     for owner, report in [('central', central or {}), *remote.items()]
                     for row in report.get(field, [])]
+        if any('matched_pr_price' in report for report in reports):
+            matched = {}
+            for owner, report in [('central', central or {}), *remote.items()]:
+                for cid, checks in report.get('matched_pr_price', {}).items():
+                    matched.setdefault(cid, []).extend(dict(check, partition_owner=owner) for check in checks)
+            result['matched_pr_price'] = matched
         if any('adaptive_case_ids' in report for report in reports):
             result['adaptive_case_ids'] = sorted({cid for report in reports for cid in report.get('adaptive_case_ids', [])})
             aliases = {}
