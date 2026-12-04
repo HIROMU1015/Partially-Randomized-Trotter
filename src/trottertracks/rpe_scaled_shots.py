@@ -857,6 +857,43 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     def leverage(row):
         return leverage_evidence.get((row['configuration_id'], row['vector']))
 
+    # Between two series recomputations, rows, statuses and priorities are
+    # fixed. Each choice of a waiting cycle reuses the same dispatch keys,
+    # references and lookahead layers instead of rebuilding them (P5).
+    order_cache, standby_pool = {}, None
+
+    def dispatch_key(row):
+        key = order_cache.get(id(row))
+        if key is None:
+            key = order_cache[id(row)] = dispatch_order(row)
+        return key
+
+    def generation_pool():
+        nonlocal standby_pool
+        if standby_pool is None:
+            references = []
+            if submit_standby is not None and search.get('prefetch_independent_references') and budget is None:
+                head_ids = {id(row) for row in heads}
+                references = [row for group in groups.values() for row in group['rows']
+                              if row['status'] == 'PENDING' and row['smallest_grid_k'] is None
+                              and id(row) not in head_ids]
+                references.sort(key=allocation_order)
+            dense, endgame = [], []
+            if depth > 1:
+                # Give every series its next point before opening a deeper
+                # layer. Within a series the cheapest unresolved points lead.
+                # A deeper sparse (k > 0) point of the progressive order only
+                # takes capacity left after every head and dense point, so
+                # with S series and F free slots each series gets at most
+                # ceil(F/S) of them.
+                from itertools import zip_longest
+                for layer in zip_longest(*(rows[1:] for rows in series)):
+                    for r in sorted((r for r in layer if r is not None), key=dispatch_key):
+                        (endgame if progressive and (r['smallest_grid_k'] or 0) > 0 else dense).append(r)
+            ordered = sorted(references + dense, key=dispatch_key) if progressive else None
+            standby_pool = references, dense, endgame, ordered
+        return standby_pool
+
     for c in candidates:
         register(c)
     if refresh_completions is not None:
@@ -915,6 +952,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     } for key in terminal - retired})
                     retired.update(terminal)
             heads = [rows[0] for rows in series]
+            order_cache, standby_pool = {}, None
             if leverage_evidence_sink is not None and balance_horizons:
                 leverage_evidence = incumbent_leverage_evidence(name, groups, cutoff, threshold)
                 published = leverage_evidence_sink(leverage_evidence)
@@ -933,12 +971,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if await_ready is not None and not (flagged_stop is not None and flagged_stop()) and await_ready():
                 continue
             break
-        references = []
-        if submit_standby is not None and search.get('prefetch_independent_references') and budget is None:
-            head_ids = {id(row) for row in heads}
-            references = [row for group in groups.values() for row in group['rows']
-                          if row['status'] == 'PENDING' and row['smallest_grid_k'] is None and id(row) not in head_ids]
-            references.sort(key=allocation_order)
+        references = generation_pool()[0]
         if step_limit is not None and steps >= step_limit:
             requested_stop = 'STEP_LIMIT'
             break
@@ -966,7 +999,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                                                         leverage=leverage if leverage_evidence else None)]
         else:
             proposals.sort(key=lambda row: (*reservation_priority(row), *scaled_reservation_order(
-                row, dispatch_order(row), progressive=progressive)))
+                row, dispatch_key(row), progressive=progressive)))
         # A yielded job still owns its allocation and counts against the queue
         # budget. At the cap, keep collecting existing jobs ahead of new work.
         capped = budget is not None and spent + used >= budget
@@ -991,24 +1024,17 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             standby = [r for r in proposals if r is not choice]
             if deferred and not draining:
                 standby.extend(r for r in heads if (r['configuration_id'], r['vector']) in deferred)
-            standby += references
-            endgame = []
-            if depth > 1 and not draining:
-                # Give every series its next point before opening a deeper
-                # layer. Within a series the cheapest unresolved points lead.
-                # A deeper sparse (k > 0) point of the progressive order only
-                # takes capacity left after every head and dense point, so
-                # with S series and F free slots each series gets at most
-                # ceil(F/S) of them.
-                from itertools import zip_longest
-                for layer in zip_longest(*(rows[1:] for rows in series)):
-                    for r in sorted((r for r in layer if r is not None), key=dispatch_order):
-                        (endgame if progressive and (r['smallest_grid_k'] or 0) > 0 else standby).append(r)
+            # Draining has moved free references into the proposals and opens no layers.
+            _, dense, endgame, ordered = ([], [], [], []) if draining else generation_pool()
             if balance_horizons:
-                standby = list(balance_q3_horizons(standby, lambda row: row, estimate=estimate,
+                standby = list(balance_q3_horizons(standby + references + dense, lambda row: row, estimate=estimate,
                                                         leverage=leverage if leverage_evidence else None))
             elif progressive:
-                standby.sort(key=dispatch_order)
+                # Equal to a stable sort of heads + references + dense layers.
+                from heapq import merge
+                standby = list(merge(sorted(standby, key=dispatch_key), ordered, key=dispatch_key))
+            else:
+                standby += references + dense
             submit_standby(choice, standby + endgame)
         if not early_answer:
             answer = answer_now(choice) if answer_now is not None else (

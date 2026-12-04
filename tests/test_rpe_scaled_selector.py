@@ -228,3 +228,44 @@ def test_leverage_evidence_uses_the_real_method_cost_cutoff_through_the_selector
     assert result['incumbent_scope'] == 'METHOD_ACROSS_HORIZONS'
     assert published and all(fact['limit'] == 10**6 for evidence in published for fact in evidence.values())
     assert {key[0] for key in published[0]} == {'a', 'b'}
+
+
+def standby_digest(seed, historical):
+    log, _ = run_synthetic(seed, historical=historical)
+    return sha256(json.dumps(log, sort_keys=True, default=repr).encode()).hexdigest()[:16]
+
+
+# Recorded before the per-cycle caching of dispatch keys, references and
+# lookahead layers (5b61973225): every answer, standby list (order included)
+# and retirement is unchanged.
+STANDBY_DIGESTS = {
+    (1, True): '2add8e41937c022b',
+    (10, True): 'acbd2ab8d2d767fd',
+    (11, True): '23f41fc30149a7a0',
+    (15, True): 'f5ebc8ab0b6aa37b',
+    (17, True): '180145fcbb76757a',
+    (18, True): '8a095c61e9eb7459',
+    (19, True): '677bac77e8510fb3',
+    (23, True): '0379154645fb1f91',
+    (24, True): '5c4e192e15b134be',
+    (27, True): '5a70558b87c115e4',
+    (33, True): '9a68cb112df3e0f4',
+    (34, True): 'e35afc21a191fac3',
+    (3, False): '89842be25db412d4',
+    (6, False): '96329e2241416617',
+    (7, False): 'c822b84a25464c73',
+    (8, False): '1abc447bcb7cee27',
+    (15, False): 'bd520af1c988fd4d',
+    (16, False): 'aefef1866e4d2e60',
+    (17, False): '18bf82c85e8a1502',
+    (18, False): '42f3fa8774a3af02',
+    (19, False): 'e001d71a0fb58581',
+    (24, False): '5c4e192e15b134be',
+    (29, False): 'dcb0f97ce9ca684e',
+    (35, False): '76c7e3e4a12f76c8',
+}
+
+
+@pytest.mark.parametrize('seed,historical', sorted(STANDBY_DIGESTS))
+def test_cached_standby_lists_match_the_rebuilt_lists(seed, historical):
+    assert standby_digest(seed, historical) == STANDBY_DIGESTS[seed, historical]
