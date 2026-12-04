@@ -1,14 +1,15 @@
 """Additive recovery of the derived preparation Git object cache."""
 from functools import lru_cache
+from contextlib import nullcontext
 import fcntl
 import hashlib
 import os
 from pathlib import Path
 import re
-import signal
 import stat
 import subprocess
 import tempfile
+import threading
 
 
 def git(repo, *args, env=None):
@@ -119,25 +120,31 @@ def bundle_heads(path, repo):
 
 def unbundle_objects(repo, path, *, source=None):
     """Import into the receiver's object store without traversing its other refs."""
+    repo=Path(repo)
     objects = git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'objects').strip()
     env = dict(os.environ, GIT_OBJECT_DIRECTORY=objects)
     if source is not None:
         source_objects = git(source, 'rev-parse', '--path-format=absolute', '--git-path', 'objects').strip()
         inherited = env.get('GIT_ALTERNATE_OBJECT_DIRECTORIES')
         env['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = source_objects + (os.pathsep + inherited if inherited else '')
-    with tempfile.TemporaryDirectory(prefix='rpe-bundle-verify-') as scratch:
-        subprocess.run(['git', 'init', '--bare', '-q', scratch], check=True)
-        git(scratch, 'bundle', 'verify', Path(path).resolve(), env=env)
-        git(scratch, 'bundle', 'unbundle', Path(path).resolve(), env=env)
+    import_lock=(repo/'.git/rpe-controller-import.lock'
+                 if repo.name=='independent-search' and (repo/'.git/objects').is_dir() else None)
+    if import_lock is not None and import_lock.is_symlink():raise ValueError('Unexpected controller import lock alias')
+    with (import_lock.open('a+b') if import_lock is not None else nullcontext()) as owner:
+        if owner is not None:fcntl.flock(owner,fcntl.LOCK_SH)
+        with tempfile.TemporaryDirectory(prefix='rpe-bundle-verify-') as scratch:
+            subprocess.run(['git', 'init', '--bare', '-q', scratch], check=True)
+            git(scratch, 'bundle', 'verify', Path(path).resolve(), env=env)
+            git(scratch, 'bundle', 'unbundle', Path(path).resolve(), env=env)
 
 
 def compact_controller_import_packs(repo, *, minimum=32):
-    """Incremental native Git repack of a private, live controller store.
+    """Incremental exact pack consolidation of a private controller store.
 
-    The caller serializes imports. Geometric repack retains packed objects
-    (including objects not currently reachable via refs), keeps .keep packs,
-    and publishes replacements before removing superseded pack names. No GC,
-    prune, ref changes, or traversal of the fixed SOURCE are requested.
+    Reuse the ended-controller pack union implementation in a bounded batch.
+    A live repack with --local can silently drop objects also present in an
+    alternate; without --local it can copy the entire inherited SOURCE.
+    Neither is acceptable. The shadow contains only selected private packs.
     """
     repo = Path(repo)
     directory = repo/'.git/objects/pack'
@@ -150,11 +157,11 @@ def compact_controller_import_packs(repo, *, minimum=32):
             return False
         if any(p.is_symlink() or not p.with_suffix('.idx').is_file() for p in packs):
             return False
-        # Older Git installations may lack --geometric. Do not fall back to
-        # reachability-based gc/repack, which could discard old input objects.
-        command=['git','-C',str(repo),'-c','gc.auto=0',
-            '-c','maintenance.auto=false','-c','pack.threads=2',
-            'repack','-d','-l','--geometric=2','--no-write-bitmap-index','-q']
+        from . import rpe_worker_storage as storage
+        candidates=(os.environ.get('PBS_JOBFS'),os.environ.get('TMPDIR'),tempfile.gettempdir())
+        local_root=next((Path(p).resolve() for p in candidates if p and Path(p).is_dir()
+                         and storage._local_storage_roots([p]) and not Path(p).resolve().is_relative_to(repo)),None)
+        if local_root is None:return False
         # H8 can have two controllers using the same private object store.
         # Their native additive imports may continue, but two repacks must
         # not retire each other's pack generation.
@@ -162,22 +169,19 @@ def compact_controller_import_packs(repo, *, minimum=32):
         if lock.is_symlink():return False
         with lock.open('a+b') as owner:
             fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            if sum(not p.with_suffix('.keep').exists() for p in directory.glob('*.pack'))<minimum:return False
-            with subprocess.Popen(command,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,
-                                  start_new_session=True) as proc:
-                completed=False
-                try:
-                    proc.communicate(timeout=60)
-                    completed=True
-                    return proc.returncode==0
-                finally:
-                    if not completed:
-                        # Git may have started pack-objects; a timeout must
-                        # not leave a background writer after the import lock.
-                        try:os.killpg(proc.pid,signal.SIGKILL)
-                        except ProcessLookupError:pass
-                        proc.communicate()
-    except (OSError, subprocess.SubprocessError):
+            before=len(list(directory.glob('*.pack')))
+            # The existing maintenance runner kills the whole owned process
+            # group on timeout; enable it even on the controller import lane.
+            old_stop=getattr(storage._storage_thread,'stop',None)
+            if old_stop is None:storage._storage_thread.stop=threading.Event()
+            try:
+                saved=storage._compact_unkept_controller_packs(directory,repo/'.git',local_root,
+                    before_publish=lambda:not storage.storage_stopping(),minimum=minimum,
+                    max_packs=64,max_bytes=256*1024**2,publish_lock=repo/'.git/rpe-controller-import.lock')
+                return saved>0 or len(list(directory.glob('*.pack')))<before
+            finally:
+                if old_stop is None:del storage._storage_thread.stop
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 

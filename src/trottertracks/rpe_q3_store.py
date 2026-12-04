@@ -29,6 +29,16 @@ def digest(value):
 RESUME_READINESS_REASONS = frozenset(('NO_REQUEST_SPECIFIC_HOST_EVIDENCE',
     'HOST_ELIGIBILITY_CHANGED_REQUEST_SHA256','Q3_NO_ACCEPTING_PROBE_HOST'))
 
+# The result watcher must distinguish a possible retry from a settled
+# failure without decoding every successful preparation REQUEST.
+_PREPARATION_RETRY_CANDIDATE = """host_id='local' AND adopted_epoch IS NULL
+    AND method IN ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
+    AND (state='ACCEPTED' AND json_extract(detail,'$.preparation_retry_reason') IS NOT NULL
+        OR state='UNKNOWN' AND json_extract(detail,'$.resource_released')=1
+           AND json_extract(detail,'$.pbs_attempt_exit.session_ended')=1
+           AND json_extract(detail,'$.pbs_attempt_exit.operator_stop')=0
+           AND json_extract(detail,'$.preparation_retry_hold') IS NULL)"""
+
 
 def resume_readiness_pending(decision):
     """A missing current proof is not a scientific or permanently failed candidate."""
@@ -431,20 +441,23 @@ class JobStore:
         recovery/STOP policy, not repeatedly re-added by the ordinary watcher.
         """
         with self._connection() as db:
-            return [row[0] for row in db.execute("""
+            return [row[0] for row in db.execute(f"""
                 SELECT job_id FROM jobs
                 WHERE method IN ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
                   AND (state IN ('QUEUED','ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER')
                     OR (state='ACCEPTED' AND adopted_epoch IS NULL
-                        AND json_extract(detail,'$.outcome_status')='PREPARATION_COMPLETE'))
+                        AND json_extract(detail,'$.outcome_status')='PREPARATION_COMPLETE')
+                    OR ({_PREPARATION_RETRY_CANDIDATE}))
                 ORDER BY enqueued_epoch,job_id
             """)]
 
-    def preparation_states(self, job_ids):
+    def preparation_states(self, job_ids, *, with_retry_candidates=False):
         """Read scheduling states without deserializing preparation payloads."""
+        state_sql=(f"CASE WHEN {_PREPARATION_RETRY_CANDIDATE} THEN 'TECHNICAL_RETRY_CANDIDATE' ELSE state END"
+                   if with_retry_candidates else 'state')
         with self._connection() as db:
             return {job: (method, state) for job, method, state in db.execute(
-                "SELECT job_id, method, state FROM jobs WHERE job_id IN (SELECT value FROM json_each(?))",
+                f"SELECT job_id, method, {state_sql} FROM jobs WHERE job_id IN (SELECT value FROM json_each(?))",
                 (json.dumps(list(job_ids)),))}
 
     def rows(self):
@@ -735,12 +748,7 @@ class JobStore:
     def pending_preparation_failure_retries(self):
         with self._connection() as db:
             return [self._decoded(row) for row in db.execute(f"""SELECT * FROM {self._read_jobs}
-                WHERE adopted_epoch IS NULL AND method LIKE 'PREPARATION:%' AND host_id='local'
-                  AND (state='ACCEPTED' AND json_extract(detail,'$.preparation_retry_reason') IS NOT NULL
-                    OR state='UNKNOWN' AND json_extract(detail,'$.resource_released')=1
-                       AND json_extract(detail,'$.pbs_attempt_exit.session_ended')=1
-                       AND json_extract(detail,'$.pbs_attempt_exit.operator_stop')=0
-                       AND json_extract(detail,'$.preparation_retry_hold') IS NULL)""")]
+                WHERE {_PREPARATION_RETRY_CANDIDATE}""")]
 
     def preparation_retry_count(self, job_id):
         with self._connection() as db:
@@ -761,7 +769,7 @@ class JobStore:
             row=self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?',(job_id,)).fetchone())
             if (not row or row['state'] not in ('ACCEPTED','UNKNOWN') or row['attempt_id']!=attempt_id
                     or row['state']=='ACCEPTED' and 'preparation_retry_reason' not in row['detail']
-                    or row['detail'].get('preparation_retry_hold')):
+                    or row['state']=='UNKNOWN' and row['detail'].get('preparation_retry_hold')):
                 return False
             detail=dict(row['detail']);detail.pop('preparation_retry_reason',None)
             detail['preparation_retry_hold']=reason
@@ -852,7 +860,8 @@ class JobStore:
         # contention to the caller's next polling pass.
         uri = self.path.absolute().as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
-            row=db.execute("SELECT sequence FROM events WHERE event IN ('ACCEPT','ADOPT') AND job_id LIKE 'prep-%' ORDER BY sequence DESC LIMIT 1").fetchone()
+            row=db.execute("SELECT sequence FROM events WHERE event IN ('ACCEPT','ADOPT','PREPARATION_RELEASE_REQUEUED',"
+                           "'PREPARATION_RETRY_HELD') AND job_id LIKE 'prep-%' ORDER BY sequence DESC LIMIT 1").fetchone()
             return row[0] if row else 0
 
     def has_preparation_successor(self, job_id, provider):
@@ -1280,6 +1289,11 @@ class JobStore:
                 raise ValueError('Completion has no assigned attempt')
             now = time.time()
             detail = json.loads(old['detail'])
+            if old['method'].startswith('PREPARATION:'):
+                # A previously held UNKNOWN can still be collected later.
+                # Its new validated receipt supersedes the old hold, while
+                # the original diagnostic event remains in the ledger.
+                detail.pop('preparation_retry_hold',None)
             if outcome_status is not None:
                 detail['outcome_status'] = outcome_status
             if failure_phase is not None:

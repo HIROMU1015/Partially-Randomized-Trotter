@@ -1126,6 +1126,17 @@ def test_delivery_completed_only_and_closed_reference_does_not_pin_private_copy(
     with sqlite3.connect(old/'distributed/QUEUE.sqlite3') as cx:
         cx.execute("UPDATE jobs SET state='QUEUED'")
     assert D.candidates(current,True,active=True,completion_only=True)==[]
+    # A terminal input reference cannot mask another retained owner/detail
+    # locator to that same object, even inside a closed old namespace.
+    with sqlite3.connect(old/'distributed/QUEUE.sqlite3') as cx:
+        cx.execute("UPDATE jobs SET state='CANCELLED'")
+        cx.execute('ALTER TABLE jobs ADD COLUMN detail TEXT')
+        cx.execute('INSERT INTO jobs VALUES(?,?,?,?,?)',('unresolved','PREPARATION:signal','UNKNOWN','c'*64,
+                    json.dumps(dict(saved_input=terminal))))
+    assert D.candidates(current,True,active=True,completion_only=True)==[]
+    with sqlite3.connect(old/'distributed/QUEUE.sqlite3') as cx:
+        cx.execute("DELETE FROM jobs WHERE job_id='done'")
+    assert D.candidates(current,True,active=True,completion_only=True)==[]
     with sqlite3.connect(old/'distributed/QUEUE.sqlite3') as cx:
         cx.execute("DELETE FROM jobs")
     with sqlite3.connect(current/'distributed/QUEUE.sqlite3') as cx:
@@ -1137,3 +1148,8 @@ def test_delivery_completed_only_and_closed_reference_does_not_pin_private_copy(
     with sqlite3.connect(current/'distributed/QUEUE.sqlite3') as cx:
         cx.execute('UPDATE jobs SET adopted_epoch=1')
     assert {sha for sha,_ in D.candidates(current,True,active=True,completion_only=True)}=={terminal}
+    with sqlite3.connect(current/'distributed/QUEUE.sqlite3') as cx:
+        cx.execute('CREATE TABLE preparation_readiness(job_id TEXT,record TEXT)')
+        cx.execute('INSERT INTO jobs VALUES(?,?,?,?,?)',('not-adopted','PREPARATION:signal','ACCEPTED','c'*64,None))
+        cx.execute('INSERT INTO preparation_readiness VALUES(?,?)',('not-adopted',json.dumps(dict(input_hash=terminal))))
+    assert D.candidates(current,True,active=True,completion_only=True)==[]

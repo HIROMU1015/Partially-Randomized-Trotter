@@ -89,10 +89,33 @@ def interrupted_preparation_candidate(row):
             and all(proof.get(k)==row.get(k) for k in IDENTITY) and not retry_blocked_by_detail(detail))
 
 
+def preparation_output_paths(row, worker):
+    """The full declared output scope, including optional scientific evidence."""
+    worker=Path(worker);prep=row['request']['preparation']
+    names=[*prep['outputs'],*prep.get('optional_outputs',())]
+    paths=[]
+    for name in names:
+        if not isinstance(name,str) or not name or Path(name).is_absolute() or '..' in Path(name).parts:
+            raise ValueError('Unsafe preparation output')
+        path=worker/name
+        if path.resolve()!=path or path==worker:raise ValueError('Noncanonical preparation output')
+        paths.append(path)
+    if not paths:raise ValueError('Empty preparation output scope')
+    return paths
+
+
 def live_interrupted_preparation_proof(row, worker, job, transfer, versions):
     """Same ended-supervisor evidence as the release reconciler, without waiting for the keeper."""
+    from .rpe_q3_store import digest
     if not interrupted_preparation_candidate(row):return None
     worker,job,transfer=map(Path,(worker,job,transfer))
+    try:paths=preparation_output_paths(row,worker)
+    except (ValueError,KeyError,TypeError):return None
+    receipts=[worker/name for name in ('PBS_ATTEMPT_OWNER.json','ASSIGNMENT.json','WORKER_STATE.json',
+        'PROCESS_RETURN.json','SUPERVISOR_STARTED.json','PBS_RELEASE_HANDOFF_RETRY.json',
+        'PBS_ATTEMPT_STOP_REQUEST.json','PBS_ATTEMPT_INTERRUPTED.json')]
+    if any(p.is_symlink() for p in receipts):return None
+    initial={p:evidence_version(p) for p in (worker,job,transfer,*receipts,*paths)}
     owner=read(worker/'PBS_ATTEMPT_OWNER.json') or {}
     assignment=read(worker/'ASSIGNMENT.json') or {}
     state=read(worker/'WORKER_STATE.json') or {}
@@ -105,16 +128,16 @@ def live_interrupted_preparation_proof(row, worker, job, transfer, versions):
             or any(owner.get(k)!=proof.get(k) or proof.get(k) is None for k in
                    (*IDENTITY,'allocation_dir','token','pbs_job_id','clock_id','supervisor_pid'))
             or any(assignment.get(k)!=row[k] for k in IDENTITY) or assignment.get('request')!=row['request']
+            or digest(assignment.get('request'))!=row['request_sha256']
             or owner['supervisor_pid']!=(read(worker/'SUPERVISOR_STARTED.json') or {}).get('pid')
             or any((worker/name).exists() for name in ('PBS_RELEASE_HANDOFF_RETRY.json','PBS_ATTEMPT_STOP_REQUEST.json',
                                                        'PBS_ATTEMPT_INTERRUPTED.json'))):return None
     if any(potential_scientific_evidence(p) or any((p/name).exists() for name in
             ('OUTCOME.json','API_RETURN.json','PREPARATION_RECEIPT.json','COLLECTED_OUTCOME.json'))
            for p in (worker,job,transfer)):return None
-    outputs=row['request']['preparation'].get('outputs') or []
-    if not outputs or any(not isinstance(n,str) or Path(n).is_absolute() or '..' in Path(n).parts
-                          or (worker/n).exists() for n in outputs):return None
+    if any(p.exists() for p in paths):return None
     if retry_blocked_by_saved_evidence((worker,job,transfer),versions=versions):return None
+    versions.update(initial)  # Preserve stamps from before the proof reads.
     return dict(proof,reason='PBS_SAME_RUN_PREPARATION_INTERRUPTED',exit_reason=exit_reason,
                 scientific_execution_started=True)
 

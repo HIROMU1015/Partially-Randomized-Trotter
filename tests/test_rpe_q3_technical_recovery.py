@@ -971,14 +971,17 @@ def test_exact_retry_still_respects_fixed_pr_domain_without_kappa_selection():
         'OUTSIDE_REQUESTED_CONFIGURATION_IDS','OUTSIDE_REQUESTED_L_D_VALUES'}
 
 
-@pytest.mark.parametrize('failure,signal,expected',[
-    ('MemoryError: fixture',None,'TECHNICAL_MEMORY_ERROR'),
-    ('OSError: [Errno 11] temporarily unavailable',None,'TECHNICAL_ERRNO_11'),
-    ('Provider returned without diagnostic output',9,'WORKER_ABNORMAL_SIGNAL_9'),
-    ('ValueError: invalid scientific input',None,None),
-    ('SCIENTIFIC_STOP',9,None),
+@pytest.mark.parametrize('failure,signal,expected,extra',[
+    ('MemoryError: fixture',None,'TECHNICAL_MEMORY_ERROR',None),
+    ('OSError: [Errno 11] temporarily unavailable',None,'TECHNICAL_ERRNO_11',None),
+    ('Provider returned without diagnostic output',9,'WORKER_ABNORMAL_SIGNAL_9',None),
+    ('ValueError: invalid scientific input',None,None,None),
+    ('SCIENTIFIC_STOP',9,None,None),
+    ('MemoryError: fixture',None,'TECHNICAL_MEMORY_ERROR','optional'),
+    ('MemoryError: fixture',None,'TECHNICAL_MEMORY_ERROR','receipt'),
+    ('MemoryError: fixture',None,'TECHNICAL_MEMORY_ERROR','race'),
 ])
-def test_prep_failure_retry_classification_and_exact_live_requeue(tmp_path,monkeypatch,failure,signal,expected):
+def test_prep_failure_retry_classification_and_exact_live_requeue(tmp_path,monkeypatch,failure,signal,expected,extra):
     import threading
     from types import SimpleNamespace
     from trottertracks.rpe_q3_recovery import preparation_failure_retry_reason
@@ -986,7 +989,8 @@ def test_prep_failure_retry_classification_and_exact_live_requeue(tmp_path,monke
     from trottertracks import rpe_worker_storage as storage
     part=tmp_path/'independent-search/parts/fixture';part.mkdir(parents=True)
     store=JobStore(part/'distributed/QUEUE.sqlite3');method='PREPARATION:compile';job_id='prep-test'
-    source={'commit':'a'*40};spec=dict(stage='compile',provider='HCHAIN_SCOPED',source=source,outputs=['scientific/output.json'])
+    source={'commit':'a'*40};spec=dict(stage='compile',provider='HCHAIN_SCOPED',source=source,outputs=['scientific/output.json'],
+                                     optional_outputs=['scientific/optional.json'])
     request=dict(request_id=job_id,method='HCHAIN',route=dict(kind='preparation'),preparation=spec)
     from trottertracks.rpe_q3_store import digest
     fingerprint=dict(fixture=True)
@@ -1011,17 +1015,28 @@ def test_prep_failure_retry_classification_and_exact_live_requeue(tmp_path,monke
     (job/'STOP.json').touch();assert preparation_failure_retry_reason(owner,job) is None;(job/'STOP.json').unlink()
     if expected is None:return
     write(worker/'OUTCOME.json',outcome);write(worker/'WORKER_STATE.json',dict(state='TRANSFERRED'))
+    write(worker/'PREPARATION_RECEIPT.json',provider)
+    write(worker/'PROCESS_RETURN.json',dict(returncode=0,signal=None,automatic_retry=False))
     write(worker/'ASSIGNMENT.json',dict({k:owner[k] for k in ('job_id','attempt_id','request_sha256','host_id')},request=request))
     (worker/'WORKER_PROCESS.lock').touch()
     write(part/'ROUND.json',dict(executor=dict(distributed=dict(preparation=dict(budgets=dict(compile='UNLIMITED'))))))
+    # A late valid transfer supersedes an earlier UNKNOWN hold without
+    # losing its diagnostic event or blocking a new retry decision.
+    store.update('local',job_id,attempt,'UNKNOWN',dict(resource_released=True))
+    assert store.hold_preparation_failure_retry(job_id,attempt,'ORIGINAL_UNKNOWN_HOLD')
     store.complete_hashed('local',job_id,attempt,owner['request_sha256'],'b'*64,
                           outcome_status='PREPARATION_FAILED',preparation_retry_reason=expected)
+    assert 'preparation_retry_hold' not in store.row(job_id)['detail']
     with pytest.raises(ValueError,match='pending technical retry'):store.adopt(job_id)
     ctl=DistributedExecutor.__new__(DistributedExecutor);ctl.run_dir=part;ctl.store=store
     ctl.state=SimpleNamespace(approved=True,closed=False,failure=None,cv=threading.Condition(),tasks={})
     ctl.transfer_locks=[threading.Lock()];ctl.uncounted=set();ctl.preparation_holds={}
+    ctl.independent_hchain_preparations={job_id}
     ctl._user_stop_requested=lambda:False;ctl.log=lambda **kw:None;restored=[];ctl._restore_task=lambda row,**kw:restored.append(row)
     assert ctl.preparation_result(job_id,materialize=False) is None
+    assert not ctl.ready_preparations([job_id],wait=False,stop_requested=lambda:False)
+    assert store.unsettled_hchain_preparation_ids()==[job_id]
+    revision=store.preparation_completion_revision()
     assert not store.commit_preparation_failure_retry((store.row(job_id),dict(reason=expected),0,{}),1,job)
     monkeypatch.setattr(storage,'filesystem_clock',lambda p:(p.stat().st_dev,(job/'OUTCOME.json').stat().st_mtime_ns+31*10**9))
     # Active or unacknowledged worker must not be redispatched.
@@ -1032,7 +1047,23 @@ def test_prep_failure_retry_classification_and_exact_live_requeue(tmp_path,monke
     with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         ctl._recover_preparation_failures();assert store.row(job_id)['state']=='ACCEPTED'
+    if extra=='optional':write(worker/'scientific/optional.json',dict(saved=True))
+    if extra=='receipt':write(worker/'PREPARATION_RECEIPT.json',dict(provider,wall_seconds=10))
+    if extra=='race':
+        commit=store.commit_preparation_failure_retry
+        def late_stop(*args,**kw):
+            write(worker/'STOP.json',dict(outcome='late evidence'))
+            return commit(*args,**kw)
+        monkeypatch.setattr(store,'commit_preparation_failure_retry',late_stop)
     ctl._recover_preparation_failures()
+    if extra:
+        assert store.row(job_id)['state']=='ACCEPTED' and not restored
+        if extra=='race':ctl._recover_preparation_failures()  # now observe the late STOP
+        assert store.row(job_id)['detail']['preparation_retry_hold']
+        assert ctl.ready_preparations([job_id],wait=False,stop_requested=lambda:False)==[job_id]
+        assert store.preparation_completion_revision()>revision
+        assert (job/'OUTCOME.json').is_file()
+        return
     assert store.row(job_id)['state']=='QUEUED' and len(restored)==1
     assert store.technical_retry_charges(method)==1
     assert json.loads((job/'attempt-history'/attempt/'OUTCOME.json').read_bytes())==outcome
@@ -1041,7 +1072,7 @@ def test_prep_failure_retry_classification_and_exact_live_requeue(tmp_path,monke
     assert new['attempt_id']!=attempt and new['request_sha256']==owner['request_sha256']
 
 
-@pytest.mark.parametrize('evidence',[None,'STOP.json','OUTCOME.json','scientific/result.json'])
+@pytest.mark.parametrize('evidence',[None,'STOP.json','OUTCOME.json','scientific/result.json','scientific/optional.json'])
 def test_live_preparation_adapter_signal_retry_requires_no_saved_evidence(tmp_path,monkeypatch,evidence):
     import threading
     from types import SimpleNamespace
@@ -1050,7 +1081,8 @@ def test_live_preparation_adapter_signal_retry_requires_no_saved_evidence(tmp_pa
     from trottertracks import rpe_worker_storage as storage
     part=tmp_path/'independent-search/parts/fixture';part.mkdir(parents=True)
     store=JobStore(part/'distributed/QUEUE.sqlite3');method='PREPARATION:compile';job_id='prep-interrupted'
-    spec=dict(stage='compile',provider='HCHAIN_SCOPED',source={'commit':'a'*40},outputs=['scientific/result.json'])
+    spec=dict(stage='compile',provider='HCHAIN_SCOPED',source={'commit':'a'*40},outputs=['scientific/result.json'],
+              optional_outputs=['scientific/optional.json'])
     request=dict(request_id=job_id,method='HCHAIN',route=dict(kind='preparation'),preparation=spec)
     fp=dict(fixture=True);eligibility=dict(request_sha256=digest(request),eligible_host_ids=['local'],
                         host_fingerprints={'local':digest(fp)},execution_profiles={})
@@ -1072,6 +1104,8 @@ def test_live_preparation_adapter_signal_retry_requires_no_saved_evidence(tmp_pa
     ctl.state=SimpleNamespace(approved=True,closed=False,failure=None,cv=threading.Condition(),tasks={})
     ctl.transfer_locks=[threading.Lock()];ctl.uncounted=set();ctl.preparation_holds={}
     ctl._user_stop_requested=lambda:False;ctl.log=lambda **kw:None;ctl._restore_task=lambda *a,**kw:None
+    assert not ctl.ready_preparations([job_id],wait=False,stop_requested=lambda:False)
+    assert store.unsettled_hchain_preparation_ids()==[job_id]
     monkeypatch.setattr(storage,'filesystem_clock',lambda p:(p.stat().st_dev,(worker/'WORKER_STATE.json').stat().st_mtime_ns+31*10**9))
     ctl._recover_preparation_failures()
     if evidence:

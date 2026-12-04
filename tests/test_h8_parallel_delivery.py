@@ -102,6 +102,7 @@ def test_batch_queue_snapshot_preserves_hchain_candidate_priority(tmp_path):
         distributed={'controller_queue_first':True},hchain_preparation_priority={'slow':(2,), 'fast':(0,)},
         store=Mock(),pbs_manager=None,_task_ready=Mock(return_value=True))
     n.store.rows_for.return_value={s:{'state':'QUEUED','request':{}} for s in ('slow','fast')}
+    n._independent_local_host=lambda host:concurrent.DistributedExecutor._independent_local_host(n,host)
     n._ready_queue=lambda **kwargs:concurrent.DistributedExecutor._ready_queue(n,**kwargs)
     ready,rows=concurrent.DistributedExecutor._ready_queue_snapshot(n)
     assert [t.job.name for t in ready]==['fast','slow']

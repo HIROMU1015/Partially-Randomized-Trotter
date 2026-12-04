@@ -109,14 +109,20 @@ def protected_delivery_hashes(part, *, immutable=False, terminal=None):
     db = part/'distributed/QUEUE.sqlite3'
     refs = set()
     with closing(sqlite3.connect(db.as_uri()+'?mode=ro'+('&immutable=1' if immutable else ''),uri=True,timeout=5)) as connection:
-        columns={row[1] for row in connection.execute('PRAGMA table_info(jobs)')}
-        adopted='adopted_epoch' if 'adopted_epoch' in columns else 'NULL'
-        for job_id, method, state, request, adopted_epoch in connection.execute(
-                'SELECT job_id,method,state,request,'+adopted+' FROM jobs'):
+        connection.row_factory=sqlite3.Row
+        has_adopted=any(row[1]=='adopted_epoch' for row in connection.execute('PRAGMA table_info(jobs)'))
+        for row in connection.execute('SELECT * FROM jobs'):
+            job_id,method,state,request=(row[k] for k in ('job_id','method','state','request'))
+            adopted_epoch=row['adopted_epoch'] if has_adopted else None
             if state not in ('ACCEPTED','CANCELLED') or state=='ACCEPTED' and adopted_epoch is None:
                 refs.update(HASH.findall(request))
             elif terminal is not None:
                 terminal.update(HASH.findall(request))
+            # A terminal request is disposable input encoding, not a license
+            # to drop a hash also referenced by owner detail, receipt or
+            # other durable job fields. Preserve every non-request locator.
+            for field in row.keys():
+                if field!='request' and isinstance(row[field],str):refs.update(HASH.findall(row[field]))
             if state == 'ACCEPTED' and method.startswith('PREPARATION:'):
                 outcome = part/'jobs'/method/job_id/'OUTCOME.json'
                 try:
@@ -125,9 +131,10 @@ def protected_delivery_hashes(part, *, immutable=False, terminal=None):
                 except (OSError, ValueError, KeyError, TypeError):
                     refs.update(HASH.findall(request))  # Uncertain receipt; leave its inputs.
         if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='preparation_readiness'").fetchone():
+            unadopted='j.adopted_epoch IS NULL' if has_adopted else '1'
             for (raw,) in connection.execute(
                     "SELECT r.record FROM preparation_readiness r JOIN jobs j ON j.job_id=r.job_id "
-                    "WHERE j.state NOT IN ('ACCEPTED','CANCELLED')"):
+                    "WHERE j.state NOT IN ('ACCEPTED','CANCELLED') OR (j.state='ACCEPTED' AND "+unadopted+")"):
                 if isinstance(raw,str):
                     refs.update(HASH.findall(raw))
     pending = part/'distributed/PREPARATION_PENDING.json'
@@ -209,8 +216,11 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
             if preserve_referenced and not shared_cache:
                 try:
                     require_ended(other)
-                    protected=protected_delivery_hashes(other,immutable=True)
-                    refs.update(protected);other_terminal.update(all_refs-protected)
+                    terminal_inputs=set()
+                    protected=protected_delivery_hashes(other,immutable=True,terminal=terminal_inputs)
+                    releasable=(all_refs&terminal_inputs)-protected
+                    refs.update(all_refs-releasable);refs.update(protected)
+                    other_terminal.update(releasable)
                 except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):refs.update(all_refs)
             else:refs.update(all_refs)
             if not hashes-refs:return []

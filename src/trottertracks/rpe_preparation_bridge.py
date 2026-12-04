@@ -2768,6 +2768,7 @@ class DistributedPreparationBridge:
             namespace = 'refs/rpe-preparation/' + digest(str(self.executor.run_dir))[:16]
             result_ref = namespace + '/' + key
             source_ref = bundle.get('ref', 'HEAD')
+            compact_due=False
             with self.lock:
                 for repository in dict.fromkeys([destination,self.root]):
                     if path is not None and [oid for oid, ref in bundle_heads(path, repository)
@@ -2799,8 +2800,10 @@ class DistributedPreparationBridge:
                 if part.parent.name == 'parts' and part.parent.parent == self.root:
                     imports = getattr(self, '_controller_pack_imports', 31) + 1
                     self._controller_pack_imports = imports % 32
-                    if imports >= 32:
-                        compact_controller_import_packs(self.root)
+                    compact_due=imports>=32
+            # The shadow build must not serialize other preparation threads.
+            # Actual imports and pack publication use the shared repo lock.
+            if compact_due:compact_controller_import_packs(self.root)
         private = next((old for old,value in request['preparation'].get('path_bindings',{}).items()if value=='@WORK@/private'),None)
         if private:workspaces['private']=Path(private)
         paired_events = (paired_df_event_outputs(request['preparation'], artifacts)

@@ -5165,13 +5165,20 @@ class DistributedExecutor(ConcurrentExecutor):
         except (OSError,ValueError,KeyError,TypeError):
             return None
 
+    def _preparation_retry_pending(self, row):
+        from .rpe_q3_recovery import interrupted_preparation_candidate
+        return bool(row and (row['state']=='ACCEPTED' and row['detail'].get('preparation_retry_reason') is not None
+                    or interrupted_preparation_candidate(row) and self._preparation_failure_retry_budget(row)=='UNLIMITED'))
+
     def _recover_preparation_failures(self):
         """Requeue only drained, acknowledged, typed provider failures."""
         if self.run_dir.parent.name!='parts' or self.run_dir.parent.parent.name!='independent-search':return
         import fcntl
         from .rpe_q3_recovery import (read, preparation_failure_retry_reason, evidence_version,
                                     potential_scientific_evidence, IDENTITY,
-                                    interrupted_preparation_candidate, live_interrupted_preparation_proof)
+                                    interrupted_preparation_candidate, live_interrupted_preparation_proof,
+                                    preparation_output_paths)
+        from .rpe_q3_store import digest
         from .rpe_worker_storage import filesystem_clock
         s=self.state
         for row in self.store.pending_preparation_failure_retries():
@@ -5191,7 +5198,9 @@ class DistributedExecutor(ConcurrentExecutor):
                 if budget!='UNLIMITED':
                     hold('FIXED_PREPARATION_BUDGET_NOT_UNLIMITED');continue
                 worker=self.run_dir/'worker'/job_id/attempt
-                if worker.resolve()!=worker or not worker.is_dir() or not (worker/'WORKER_PROCESS.lock').is_file():
+                process_lock_path=worker/'WORKER_PROCESS.lock'
+                if (worker.resolve()!=worker or not worker.is_dir() or process_lock_path.is_symlink()
+                        or not process_lock_path.is_file()):
                     hold('PREPARATION_ATTEMPT_UNAVAILABLE');continue
                 interrupted=row['state']=='UNKNOWN'
                 if interrupted and not interrupted_preparation_candidate(row):
@@ -5202,7 +5211,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 info=marker.stat();clock=filesystem_clock(marker.parent)
                 if (clock is None or clock[0]!=info.st_dev or
                         clock[1]-info.st_mtime_ns<min(1800,30*2**min(count,6))*10**9):continue
-                with (worker/'WORKER_PROCESS.lock').open('rb') as process_lock:
+                with process_lock_path.open('rb') as process_lock:
                     fcntl.flock(process_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
                     if interrupted:
                         versions={}
@@ -5212,6 +5221,16 @@ class DistributedExecutor(ConcurrentExecutor):
                             hold('PREPARATION_INTERRUPTED_EVIDENCE_NOT_RETRYABLE');continue
                         commit=self.store.commit_interrupted_preparation_retry
                     else:
+                        try:paths=preparation_output_paths(row,worker)
+                        except (ValueError,KeyError,TypeError):
+                            hold('PREPARATION_OUTPUT_SCOPE_INVALID');continue
+                        receipts=[job/name for name in ('OUTCOME.json','PREPARATION_RECEIPT.json','PROCESS_RETURN.json')]
+                        receipts.extend(worker/name for name in ('OUTCOME.json','PREPARATION_RECEIPT.json','PROCESS_RETURN.json',
+                            'WORKER_STATE.json','ASSIGNMENT.json','STOP','STOP.json','PBS_ATTEMPT_STOP_REQUEST.json',
+                            'PBS_ATTEMPT_INTERRUPTED.json','RESULT.json'))
+                        if any(p.is_symlink() for p in receipts):
+                            hold('PREPARATION_RECEIPT_ALIAS');continue
+                        versions={p:evidence_version(p) for p in (job,worker,*receipts,*paths)}
                         reason=preparation_failure_retry_reason(row,job)
                         if reason!=row['detail'].get('preparation_retry_reason'):
                             hold('PREPARATION_FAILURE_PROOF_CHANGED');continue
@@ -5220,17 +5239,16 @@ class DistributedExecutor(ConcurrentExecutor):
                         assignment=read(worker/'ASSIGNMENT.json') or {}
                         if (any(assignment.get(k)!=row[k] for k in IDENTITY)
                                 or assignment.get('host_id')!=row['host_id']
+                                or assignment.get('request')!=row['request']
+                                or digest(assignment.get('request'))!=row['request_sha256']
                                 or read(worker/'OUTCOME.json')!=read(marker)
+                                or any(read(worker/name)!=read(job/name) for name in ('PREPARATION_RECEIPT.json','PROCESS_RETURN.json'))
                                 or any((worker/name).exists() for name in ('STOP','STOP.json','PBS_ATTEMPT_STOP_REQUEST.json',
                                                                           'PBS_ATTEMPT_INTERRUPTED.json','RESULT.json'))):
                             hold('PREPARATION_ATTEMPT_EVIDENCE_OR_OWNER_CHANGED');continue
                         # The failed manifest is empty; retain uncollected output.
-                        if any(not (path:=worker/name).is_relative_to(worker) or path.resolve()!=path
-                               or path.is_file() or potential_scientific_evidence(path)
-                               for name in row['request']['preparation'].get('outputs',())):
+                        if any(path.is_file() or potential_scientific_evidence(path) for path in paths):
                             hold('PREPARATION_UNCOLLECTED_EVIDENCE');continue
-                        versions={p:evidence_version(p) for p in (job,marker,job/'PREPARATION_RECEIPT.json',
-                            job/'PROCESS_RETURN.json',worker/'WORKER_STATE.json',worker/'OUTCOME.json',worker/'ASSIGNMENT.json')}
                         proof=dict(reason=reason,scientific_execution_started=True,operator_stop=False,
                                    **{k:row[k] for k in IDENTITY})
                         commit=self.store.commit_preparation_failure_retry
@@ -5583,7 +5601,12 @@ class DistributedExecutor(ConcurrentExecutor):
         if not job_ids:
             return []
         while not (self.state.closed or self.state.failure or stop_requested()):
-            states = self.store.preparation_states(job_ids)
+            states = self.store.preparation_states(job_ids,with_retry_candidates=True)
+            for job, (method,state) in tuple(states.items()):
+                if state=='TECHNICAL_RETRY_CANDIDATE':
+                    row=self.store.row(job)
+                    states[job]=(method,'TECHNICAL_RETRY_PENDING' if self._preparation_retry_pending(row)
+                                 else row['state'] if row else None)
             # In a large independent H-chain graph, a result already in the
             # central store does not have to wait for readiness/hold checks on
             # thousands of other as-yet unreserved leaves. Preserve the same
@@ -5598,6 +5621,11 @@ class DistributedExecutor(ConcurrentExecutor):
             can_progress = False
             for job in job_ids:
                 method, state = states.get(job, (None, None))
+                if state=='TECHNICAL_RETRY_PENDING':
+                    # Do not publish this as UNKNOWN/FAILED or spin on an
+                    # already-set task event while recovery cools down.
+                    can_progress |= getattr(self.state,'approved',True)
+                    continue
                 task = self.state.tasks.get(self.run_dir/'jobs'/method/job) if method else None
                 if state == 'UNKNOWN' or (state == 'ACCEPTED' and
                         (self.run_dir/'jobs'/method/job/'OUTCOME.json').is_file()) or (task and task.error):
@@ -5699,15 +5727,12 @@ class DistributedExecutor(ConcurrentExecutor):
                         return hold
             finally: self.for_method(row['method']).log(event='DEPENDENCY_WAIT_END',job=job_id)
             row = self.store.row(job_id)
-        from .rpe_q3_recovery import interrupted_preparation_candidate
-        def retry_pending(row):
-            return (row['state']=='ACCEPTED' and row['detail'].get('preparation_retry_reason') is not None
-                    or interrupted_preparation_candidate(row) and self._preparation_failure_retry_budget(row)=='UNLIMITED')
-        if retry_pending(row):
+        if DistributedExecutor._preparation_retry_pending(self,row):
             if not wait:return None
             with self.state.cv:
-                while retry_pending(row):
-                    if self._user_stop_requested() or self.state.closed or self.state.failure is not None:
+                while DistributedExecutor._preparation_retry_pending(self,row):
+                    if (self._user_stop_requested() or self.state.closed or self.state.failure is not None
+                            or not getattr(self.state,'approved',True)):
                         return dict(status='PREPARATION_WAIT_INTERRUPTED',job_id=job_id,calls=0,preparation_calls=0)
                     self.state.cv.wait(.2);row=self.store.row(job_id)
             return self.preparation_result(job_id,wait=wait,adopt=adopt,materialize=materialize)

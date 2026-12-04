@@ -1330,6 +1330,7 @@ def compact_legacy_provider_index(workspace, source, cache, *, minimum=1024**2):
         if (identity(index.lstat())!=identity(before) or (directory/'index.lock').exists() or storage_stopping()):return 0
         temporary.chmod(stat.S_IMODE(before.st_mode))
         with temporary.open('rb') as data:os.fsync(data.fileno())
+        with base.open('rb') as data:os.fsync(data.fileno())
         # Publish after the shared base and its directory are durable.
         _sync_directory(cache);_sync_directory(directory)
         after=temporary.stat().st_blocks*512
@@ -2160,6 +2161,13 @@ def _compact_metadata_packs(policy, spools, pbs_runs):
     return 0, 0
 
 
+def _pack_git_environment():
+    env={k:v for k,v in os.environ.items() if k not in ('GIT_DIR','GIT_COMMON_DIR','GIT_WORK_TREE',
+        'GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES')}
+    env.update(GIT_NO_REPLACE_OBJECTS='1',GIT_NO_LAZY_FETCH='1')
+    return env
+
+
 def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=False, diagnostics=None, live=False,
                             publish_lock=None):
     entries = list(directory.iterdir())
@@ -2175,7 +2183,7 @@ def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=Fa
         return 0
     for path in reverse_indexes:
         _maintenance_output(['git', '-C', str(directory.parent.parent), 'index-pack', '--verify', '--rev-index',
-                        str(path.with_suffix('.pack'))], stderr=subprocess.PIPE, timeout=60)
+                        str(path.with_suffix('.pack'))], stderr=subprocess.PIPE, timeout=60,env=_pack_git_environment())
     if directory.stat().st_dev != scratch_root.stat().st_dev:
         return 0
     original_stats = {path.name:path.lstat() for path in entries}
@@ -2190,7 +2198,7 @@ def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=Fa
         scratch = Path(temp)/'objects'
         stage = scratch/'pack'
         stage.mkdir(parents=True, mode=directory.stat().st_mode & 0o777)
-        env = dict(os.environ, GIT_OBJECT_DIRECTORY=str(scratch),
+        env = dict(_pack_git_environment(), GIT_OBJECT_DIRECTORY=str(scratch),
                    GIT_ALTERNATE_OBJECT_DIRECTORIES=str(repo/'objects'))
         git = ['git', '-C', str(repo)]
         name = _maintenance_output([*git, '-c', 'pack.threads=2', 'pack-objects',
@@ -2198,7 +2206,7 @@ def _compact_pack_directory(directory, scratch_root, *, allow_publish_replace=Fa
             input=b'\n'.join(sorted(originals)) + b'\n',
             env=env, stderr=subprocess.PIPE, timeout=180).decode().strip()
         _maintenance_output([*git, 'index-pack', '--verify', str(stage/f'pack-{name}.pack')],
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=60,env=_pack_git_environment())
         if _packed_objects(stage) != originals:
             raise ValueError('Compacted metadata pack has a different object set')
         after = sum(path.stat().st_blocks * 512 for path in stage.iterdir())
@@ -2255,9 +2263,12 @@ def _publish_compacted_pack_set(stage,directory,original_stats,*,staged_synced=F
         except FileExistsError:
             if destination.is_symlink() or not destination.is_file():
                 raise ValueError('Unexpected replacement Git pack')
-            with path.open('rb') as a,destination.open('rb') as b:
-                if hashlib.file_digest(a,'sha256').digest()!=hashlib.file_digest(b,'sha256').digest():
-                    raise ValueError('Existing replacement Git pack differs')
+            # Protected keep/hardlinked pack components are staged as the
+            # exact original inode, not as a second copy to hash repeatedly.
+            if not path.samefile(destination):
+                with path.open('rb') as a,destination.open('rb') as b:
+                    if hashlib.file_digest(a,'sha256').digest()!=hashlib.file_digest(b,'sha256').digest():
+                        raise ValueError('Existing replacement Git pack differs')
     _sync_directory(directory)
     # Detect a changed old pack or import before deleting anything. A new
     # valid union may stay behind on a failed attempt, which is safe.
@@ -3002,8 +3013,9 @@ def _ended_namespace_generation(run, *, measurement=False):
         return None
 
 
-def _compact_unkept_controller_packs(directory, scratch_root, local_root, *, before_publish):
-    """Losslessly compact only private unkept pack pairs in a closed repo.
+def _compact_unkept_controller_packs(directory, scratch_root, local_root, *, before_publish,
+                                      max_packs=None,max_bytes=None,minimum=2,publish_lock=None):
+    """Losslessly compact private unkept pack pairs in an isolated shadow.
 
     A local shadow makes the expensive random pack reads local. The original
     Git objects and every keep/linked pack inode survive failed publication.
@@ -3013,7 +3025,7 @@ def _compact_unkept_controller_packs(directory, scratch_root, local_root, *, bef
             or not local_root.is_dir()):
         return 0
     entries={p.name:p.lstat() for p in directory.iterdir()}
-    selected=set()
+    groups=[]
     for name,info in entries.items():
         p=Path(name)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
@@ -3025,8 +3037,13 @@ def _compact_unkept_controller_packs(directory, scratch_root, local_root, *, bef
         group={p.with_suffix(suffix).name for suffix in ('.pack','.idx','.rev')
                if p.with_suffix(suffix).name in entries}
         if all(entries[n].st_nlink==1 for n in group):
-            selected.update(group)
-    if sum(name.endswith('.pack') for name in selected)<2:
+            groups.append((sum(entries[n].st_size for n in group),name,group))
+    selected=set();selected_bytes=0;num_packs=0
+    for size,_,group in sorted(groups):
+        if max_packs is not None and num_packs>=max_packs or max_bytes is not None and selected_bytes+size>max_bytes:
+            break
+        selected.update(group);selected_bytes+=size;num_packs+=1
+    if num_packs<minimum:
         return 0
     old_bytes=sum(entries[name].st_blocks*512 for name in selected)
     if shutil.disk_usage(local_root).free < 2*old_bytes+1024**3:
@@ -3054,7 +3071,8 @@ def _compact_unkept_controller_packs(directory, scratch_root, local_root, *, bef
     with tempfile.TemporaryDirectory(prefix='rpe-ended-controller-',dir=local_root) as temp:
         local=Path(temp)
         shadow=local/'shadow.git'
-        _maintenance_output(['git','init','--bare','-q',str(shadow)],timeout=30,stderr=subprocess.PIPE)
+        _maintenance_output(['git','init','--bare','-q',str(shadow)],timeout=30,stderr=subprocess.PIPE,
+                            env=_pack_git_environment())
         stage=shadow/'objects/pack'
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(lambda n:verified_copy(directory/n,stage/n,entries[n]),sorted(selected)))
@@ -3081,9 +3099,21 @@ def _compact_unkept_controller_packs(directory, scratch_root, local_root, *, bef
                             raise ValueError('Compacted pack collides with a protected component')
                     target.unlink()
                 os.link(directory/name,target)
-            if storage_stopping() or not before_publish() or not unchanged_private_subset():
-                return 0
-            return max(0,_publish_compacted_pack_set(publish,directory,entries))
+            if publish_lock is not None:
+                for path in publish.iterdir():
+                    if (stage/path.name).is_file():
+                        with path.open('rb') as data:os.fsync(data.fileno())
+                _sync_directory(publish)
+            with ExitStack() as ownership:
+                if publish_lock is not None:
+                    if publish_lock.is_symlink():return 0
+                    owner=ownership.enter_context(publish_lock.open('a+b'))
+                    fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    if not os.path.samestat(os.fstat(owner.fileno()),publish_lock.lstat()):return 0
+                if storage_stopping() or not before_publish() or not unchanged_private_subset():
+                    return 0
+                return max(0,_publish_compacted_pack_set(publish,directory,entries,
+                    staged_synced=publish_lock is not None))
 
 
 def _compact_ended_controller_packs(namespace, scratch_root, excluded):

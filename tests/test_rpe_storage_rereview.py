@@ -381,25 +381,44 @@ def test_large_maintenance_input_remains_cancellable():
     assert time.monotonic()-started<5
 
 
-def test_native_geometric_controller_repack_keeps_unreachable_and_kept_objects(tmp_path):
+def test_live_controller_pack_union_keeps_private_objects_without_copying_alternates(tmp_path,monkeypatch):
     from trottertracks.rpe_metadata_bundle import compact_controller_import_packs
     repo=tmp_path/'independent-search';repo.mkdir()
+    alternate=tmp_path/'alternate';alternate.mkdir()
+    def alt_git(*args,**kw):return subprocess.check_output(['git','-C',str(alternate),*args],stderr=subprocess.PIPE,**kw)
+    alt_git('init','-q');shared=alt_git('hash-object','-w','--stdin',input=b'also in the fixed alternate').strip()
+    borrowed=alt_git('hash-object','-w','--stdin',input=b'only in the fixed alternate').strip()
+    alt_git('pack-objects',str(alternate/'.git/objects/pack/pack'),input=shared+b'\n'+borrowed+b'\n')
+    alt_git('prune-packed')
     def git(*args,**kw):return subprocess.check_output(['git','-C',str(repo),*args],stderr=subprocess.PIPE,**kw)
     git('init','-q');pack=repo/'.git/objects/pack'
+    (repo/'.git/objects/info/alternates').write_text(str(alternate/'.git/objects')+'\n')
     oids=[];names=[]
     for n in range(12):
         oid=git('hash-object','-w','--stdin',input=bytes([n])*512).strip();oids.append(oid)
-        name=git('pack-objects',str(pack/'pack'),input=oid+b'\n').strip().decode();names.append(name)
+        # The unkept private packs include an object also present in the
+        # alternate. Native --geometric --local drops this private copy.
+        name=git('pack-objects',str(pack/'pack'),input=oid+b'\n'+(shared+b'\n' if n else b'')).strip().decode();names.append(name)
     git('prune-packed')
     keep=pack/('pack-'+names[0]+'.keep');keep.touch()
     original=S._packed_objects(pack)
+    assert shared in original and borrowed not in original
+    scratch=tmp_path/'scratch';scratch.mkdir()
+    monkeypatch.setenv('PBS_JOBFS',str(scratch));monkeypatch.setattr(S,'_local_storage_roots',lambda roots:True)
+    monkeypatch.setenv('GIT_ALTERNATE_OBJECT_DIRECTORIES',str(alternate/'.git/objects'))
     with (repo/'.git/rpe-controller-repack.lock').open('a+b') as owner:
         fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
         assert not compact_controller_import_packs(repo,minimum=4)
         assert len(list(pack.glob('*.pack')))==12
+    with (repo/'.git/rpe-controller-import.lock').open('a+b') as importer:
+        fcntl.flock(importer,fcntl.LOCK_SH)
+        assert not compact_controller_import_packs(repo,minimum=4)
+        assert S._packed_objects(pack)==original and len(list(pack.glob('*.pack')))==12
     assert compact_controller_import_packs(repo,minimum=4)
     assert len(list(pack.glob('*.pack')))<12 and keep.is_file()
     assert S._packed_objects(pack)==original
+    monkeypatch.delenv('GIT_ALTERNATE_OBJECT_DIRECTORIES');(repo/'.git/objects/info/alternates').unlink()
+    assert git('cat-file','blob',shared.decode())==b'also in the fixed alternate'
     for n,oid in enumerate(oids):assert git('cat-file','blob',oid.decode())==bytes([n])*512
 
 
