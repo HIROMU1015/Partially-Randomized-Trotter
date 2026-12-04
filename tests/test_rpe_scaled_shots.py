@@ -302,6 +302,24 @@ class ScaleTests(unittest.TestCase):
                   (head['configuration_id'],head['smallest_grid_k']) if head else None),
               proposal_estimator=lambda:lambda p: 1. if p['configuration_id']=='light' else 100.)
         self.assertEqual(waves[0],('light',-1))
+        # A bulk-restored point reveals the same next head, without adding a
+        # second copy of its exact bound to this invocation's trace.
+        waves.clear();sent=False
+        def read_completed(proposal_for):
+            nonlocal sent
+            if sent:return []
+            sent=True
+            vector=next(v for v,aliases in S.allocation_menu(1,S.settings(policy)).items()
+                         if any(a.get('k')==-2 for a in aliases))
+            key=('light',vector); row=proposal_for(key)
+            assert row is not None
+            return [(key,dict(complete(row),same_run_adopted_history=True))]
+        result=S.run('PR_PAULI',[light,heavy],{},None,dict(scaled_shots=policy,work_conserving_search=True),
+              TAU,None,answer_now=complete,read_completed=read_completed,
+              submit_standby=lambda head,rest:waves.append((head['configuration_id'],head['smallest_grid_k']) if head else None),
+              proposal_estimator=lambda:lambda p: 1. if p['configuration_id']=='light' else 100.)
+        self.assertEqual(waves[0],('light',-1))
+        self.assertFalse(any(r['configuration_id']=='light' and r['smallest_grid_k']==-2 for r in result['trace']))
 
     def test_standby_visits_series_heads_before_deeper_points(self):
         policy = S.settings(dict(M=[0], grid=dict(min_k=-2, max_k=0, divisor=2), compare_paper=False))

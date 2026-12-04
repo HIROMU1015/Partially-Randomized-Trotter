@@ -1290,7 +1290,7 @@ class ConcurrentExecutor(O.Executor):
                     # only for unavailable raw outcomes.
                     answer=self.accepted_summary(job,proposal,request=request)
                 if answer is None or answer['status']!=replay['outcome_status']:continue
-                answer=dict(answer,calls=0,allocation_rule='RPE_SCALED_SHOTS_V1')
+                answer=dict(answer,calls=0,allocation_rule='RPE_SCALED_SHOTS_V1',same_run_adopted_history=True)
             else:
                 receipt = O.load_json(job/'PROCESS_RETURN.json')
                 if receipt.get('returncode') != 0 or receipt.get('signal') is not None:
