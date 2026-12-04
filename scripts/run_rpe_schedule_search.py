@@ -1825,8 +1825,17 @@ class WidthDriver:
                 prepare_family(family)
 
     def families(self):
-        return {key:W.Family(key,rows['rows'])for key,rows in self.state['families'].items()
-                if rows['status']=='READY_METADATA'}
+        result={}
+        for key, rows in self.state['families'].items():
+            if rows['status']!='READY_METADATA':
+                continue
+            policy=self.wide_for(rows['method'])
+            keys_only=(policy.get('adaptive_kappa') is not True and
+                       (policy.get('adaptive_absolute_kappa') is True or W.kappa_values(policy) is not None))
+            # Absolute-kappa and explicit-grid selectors use only family keys.
+            # Physical mapping still happens during verified preparation.
+            result[key]=None if keys_only else W.Family(key,rows['rows'])
+        return result
 
     def wide_for(self,method):
         overrides=getattr(self,'spec',{}).get('search_overrides',{}).get('schedule_wide_by_method',{})
@@ -1877,8 +1886,9 @@ class WidthDriver:
         return lambda key,R:sum(prices(key,R)) if key in terms else None,min(feasible)
 
     def plan(self):
-        families=self.families();points=[]
+        families=self.families();points=[];point_index={}
         for p in self.state['points']:
+            point_index.setdefault((p['family'],Fraction(p['kappa'])),p)
             costs=[O.frac(v)for v in(p.get('best'),p.get('confirmed_all_best'))if v is not None]
             best=min(costs)if costs else None
             status=('FEASIBLE'if best is not None else 'NO_FEASIBLE_FOUND'if p['status']=='EVALUATED'
@@ -1897,8 +1907,10 @@ class WidthDriver:
         for method in methods:
             scoped={key:f for key,f in families.items()if self.state['families'][key]['method']==method}
             scaled = getattr(self, 'scaled_shots', False)
-            floor,verified_best=self.model_floor(scoped) if method=='PR_PAULI' and not scaled else (None,None)
             selection = self.wide_for(method)
+            uses_floor=(selection.get('adaptive_kappa') is not True and
+                        selection.get('adaptive_absolute_kappa') is not True and W.kappa_values(selection) is None)
+            floor,verified_best=self.model_floor(scoped) if method=='PR_PAULI' and not scaled and uses_floor else (None,None)
             if scaled:
                 selection = dict(selection, stop_by_observed_trend=False)
             grid = W.kappa_values(selection)
@@ -1919,9 +1931,10 @@ class WidthDriver:
                 'WAIT_FOR_PENDING'if any(r['stop']=='WAIT_FOR_PENDING'for r in reports.values())else'RULE_EXHAUSTED')
         for proposal in proposals:
             family=proposal['family']
-            if self.point(family,proposal['kappa'])is not None:continue
+            point_key=family,Fraction(proposal['kappa'])
+            if point_key in point_index:continue
             if 'alias_kappa' in proposal:
-                source=self.point(family, proposal['alias_kappa'])
+                source=point_index.get((family,Fraction(proposal['alias_kappa'])))
                 # Same exact event schedule within the same physical family.
                 # Preserve a logical point but reuse its completed Q3/price.
                 point=deepcopy(source)
@@ -1929,6 +1942,7 @@ class WidthDriver:
                 point.update(kappa=str(proposal['kappa']), request_reason=proposal['reason'],
                              adaptive_alias_kappa=str(proposal['alias_kappa']))
                 self.state['points'].append(point)
+                point_index[point_key]=point
                 continue
             f=self.state['families'][family]
             request=dict(method=f['method'],selection=dict(rule=W.RULE,family=family,reason=proposal['reason']),
@@ -1938,9 +1952,11 @@ class WidthDriver:
                 request['df_max_width_source']=f['mapper_source']
                 if f.get('template_source'):request['template_source']=f['template_source']
                 if f.get('tail_descriptor'):request['tail_descriptor']=f['tail_descriptor']
-            self.state['points'].append(dict(family=family,method=f['method'],L_D=f['L_D'],
+            point=dict(family=family,method=f['method'],L_D=f['L_D'],
                 requested_delta_pf=f['requested_delta_pf'],kappa=str(proposal['kappa']),
-                status='COMPLETION',completion_request=request,request_reason=proposal['reason']))
+                status='COMPLETION',completion_request=request,request_reason=proposal['reason'])
+            self.state['points'].append(point)
+            point_index[point_key]=point
         self.state['history'].append(dict(cycle=self.state['cycle'],decisions=decisions,report=report,
             proposals=[dict(family=p['family'],kappa=str(p['kappa']),reason=p['reason'])for p in proposals]))
         return proposals,report
@@ -2322,10 +2338,10 @@ class WidthDriver:
                 continue
             raise ValueError('DIFFERENT_SPLIT_'+field.upper())
 
-    def context(self, problem):
+    def context(self, problem, *, pre_scope=None):
         started=time.monotonic()
         context=O.prepare(ROOT,problem,methods=self.methods,generate_configurations=False,
-                          preparation_dir=self.run/'preparation',saved_catalog=self.saved_catalog(problem))
+                          preparation_dir=self.run/'preparation',saved_catalog=self.saved_catalog(problem),pre_scope=pre_scope)
         self.log(event='CONTEXT_READY',wall_seconds=round(time.monotonic()-started,3),
                  candidates=len(context['candidates']),stages=context.get('stage_seconds'))
         return context
@@ -2611,16 +2627,24 @@ class WidthDriver:
         """
         from concurrent.futures import ThreadPoolExecutor
         if any(self.wide_for(method).get('adaptive_absolute_kappa') is True for method in self.widths):
-            # The plan changes the exact selected-family filter. Prepare once
-            # with that filter instead of reconstructing and discarding the
-            # pre-proposal catalog context on every decision wave.
-            started=time.monotonic()
-            proposals, report = self.plan()
-            self.plan_timing=dict(plan_seconds=round(time.monotonic()-started,3),base_context_overlapped=False)
-            problem = self.batch_problem()
-            started=time.monotonic()
-            self._prepared_base_context = (problem, self.context(problem))
-            self.plan_timing['context_seconds']=round(time.monotonic()-started,3)
+            # Only the selected-family filter is determined by planning.
+            # Build the fixed metadata concurrently; apply the filter, prices
+            # and registry on the owner after the exact proposals are known.
+            before = self.batch_problem()
+            saved = self.saved_catalog(before)
+            self._prepared_base_context = None
+            started = time.monotonic()
+            with ThreadPoolExecutor(max_workers=1,thread_name_prefix='rpe-base-context') as pool:
+                pending = pool.submit(O.prepare_base_context, ROOT, before, self.methods, saved_catalog=saved)
+                proposals, report = self.plan()
+                plan_end = time.monotonic()
+                problem = self.batch_problem()
+                base = pending.result()
+            context_start = time.monotonic()
+            self._prepared_base_context = (problem, self.context(problem, pre_scope=base))
+            self.plan_timing = dict(plan_seconds=round(plan_end-started,3),base_context_overlapped=True,
+                                    base_context_wait_seconds=round(context_start-plan_end,3),
+                                    context_seconds=round(time.monotonic()-context_start,3))
             return proposals, report
         problem=self.batch_problem()
         self._prepared_base_context=None

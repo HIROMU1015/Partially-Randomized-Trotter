@@ -168,3 +168,34 @@ def test_width_plan_reconstructs_base_context_in_background_without_second_selec
     fixture.context=context;fixture.plan=plan
     assert E.WidthDriver.plan_with_base_context(fixture)==(['one'],{'report':1})
     assert fixture._prepared_base_context==({'fixed':'problem'},{'context':{'fixed':'problem'}})
+
+
+def test_adaptive_plan_overlaps_only_fixed_metadata_and_finishes_after_selection():
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from threading import Event
+    started=Event();planned=Event()
+    problem={'methods':{'FULL_PF':{'adaptive_kappa_selected':{}}}}
+    base={'fixed':'context'}
+    fixture=SimpleNamespace(widths={'FULL_PF':[]},methods=['FULL_PF'],
+                            wide_for=lambda m:{'adaptive_absolute_kappa':True},
+                            batch_problem=lambda:deepcopy(problem),saved_catalog=lambda p:'catalog')
+    def prepare(root, before, methods, *, saved_catalog):
+        assert before['methods']['FULL_PF']['adaptive_kappa_selected']=={}
+        assert methods==['FULL_PF'] and saved_catalog=='catalog'
+        started.set();assert planned.wait(5)
+        return base
+    def plan():
+        assert started.wait(5)
+        problem['methods']['FULL_PF']['adaptive_kappa_selected']={'new':['1']}
+        planned.set()
+        return ['one'],{'report':1}
+    def context(after, *, pre_scope):
+        assert after==problem and pre_scope is base and planned.is_set()
+        return {'context':after}
+    fixture.context=context;fixture.plan=plan
+    with patch.object(E.O,'prepare_base_context',side_effect=prepare) as build:
+        assert E.WidthDriver.plan_with_base_context(fixture)==(['one'],{'report':1})
+        assert build.call_count==1
+    assert fixture._prepared_base_context==(problem,{'context':problem})
+    assert fixture.plan_timing['base_context_overlapped']

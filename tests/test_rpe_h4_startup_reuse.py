@@ -146,3 +146,38 @@ class SavedCatalogCacheTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_pre_scope_only_reused_for_same_fixed_problem(tmp_path, monkeypatch):
+    from trottertracks import pf_optimizer_connection as PF
+    problem = dict(methods={'PR_DF':dict(adaptive_kappa_selected={},width=1)},
+                   evidence={},generator={})
+    methods = ['PR_DF']
+    seen = []
+    candidate = dict(configuration_id='cfg',prices=None)
+    monkeypatch.setattr(O,'hamiltonian_facts',lambda p:{})
+    monkeypatch.setattr(O,'load_catalog',lambda r,p:(object(),{'comparison':{}},{'candidates':[]}))
+    monkeypatch.setattr(O,'check_comparison',lambda *a:None)
+    def enumerate_candidates(r,p,f,c):
+        assert 'adaptive_kappa_selected' not in p['methods']['PR_DF']
+        seen.append(p['methods']['PR_DF']['width'])
+        return [deepcopy(candidate)]
+    monkeypatch.setattr(O,'enumerate_candidates',enumerate_candidates)
+    monkeypatch.setattr(PF,'enumerate_prefixes',lambda *a:None)
+    monkeypatch.setattr(PF,'load_registry',lambda *a,**k:{})
+    monkeypatch.setattr(PF,'hydrate',lambda *a,**k:{})
+    monkeypatch.setattr(O,'tau',lambda p:1)
+    monkeypatch.setattr(O,'pinned_function',lambda *a:None)
+    # Use a deliberately scope-dependent result to check the final call sees
+    # the post-plan filter, while metadata is reconstructed only once.
+    def scope(context,p):
+        return dict(context,candidates=context['candidates'] if
+                    p['methods']['PR_DF'].get('adaptive_kappa_selected') else [])
+    monkeypatch.setattr(O,'scope_absolute_kappa',scope)
+    base=O.prepare_base_context(tmp_path,problem,methods)
+    problem['methods']['PR_DF']['adaptive_kappa_selected']={'family':['1']}
+    context=O.prepare(tmp_path,problem,False,methods,pre_scope=base)
+    assert context['candidates']==[candidate] and seen==[1]
+    problem['methods']['PR_DF']['width']=2
+    context=O.prepare(tmp_path,problem,False,methods,pre_scope=base)
+    assert context['candidates']==[candidate] and seen==[1,2]

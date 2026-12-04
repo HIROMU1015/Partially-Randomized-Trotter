@@ -6,7 +6,7 @@ queue or scientific API is called. A local cache is disposable and is never
 substituted for its original evidence locator or hashes.
 """
 from collections import OrderedDict, defaultdict
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 import ast
 import multiprocessing
 from dataclasses import dataclass
@@ -522,6 +522,7 @@ class HistoryInventory:
         self.route_equivalence = {}
         self.prior_finished = OrderedDict()
         self.decode_pool = None
+        self.metadata_pool = None
         self.seed_paths = {}
 
     def index_seeds(self, history, executor):
@@ -558,11 +559,33 @@ class HistoryInventory:
                         mp_context=multiprocessing.get_context('spawn'), initializer=exec, initargs=(bootstrap,))
             return self.decode_pool.submit(_decode_outcome, job, signature)
 
+    def observe_jobs(self, jobs):
+        """Read one bounded window of marker signatures and resolved paths.
+
+        The cache/SQLite owner still validates and adopts serially, including
+        the independent final fresh signature. Share one I/O pool across
+        concurrent history lanes instead of creating a pool per candidate.
+        """
+        def observe(job):
+            return job.resolve(), _signature(job)
+
+        if len(jobs) < 2:
+            return list(map(observe, jobs))
+        with self.lock:
+            if self.metadata_pool is None:
+                from .rpe_q3_resources import controller_metadata_workers
+                workers = min(16, controller_metadata_workers(concurrent_producers=3, lane_bytes=16*1024**2))
+                self.metadata_pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='rpe-history-metadata')
+            pool = self.metadata_pool
+        return list(pool.map(observe, jobs))
+
     def close(self):
         with self.lock:
-            pool, self.decode_pool = self.decode_pool, None
-        if pool is not None:
-            pool.shutdown(wait=True, cancel_futures=True)
+            pools = self.decode_pool, self.metadata_pool
+            self.decode_pool = self.metadata_pool = None
+        for pool in pools:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
 
     def index(self, directory, history, *, stopped=None, seeds=()):
         version = _directory_version(directory)
@@ -911,7 +934,18 @@ class HistoryCache:
             timings['header_seconds'] += time.monotonic() - began
             return headers
 
-        def prefetch(batch, headers):
+        def observe_batch(batch):
+            began = time.monotonic()
+            jobs = [job for job, _ in batch]
+            observations = inventory.observe_jobs(jobs)
+            signatures = {}
+            for job, (resolved, signature) in zip(jobs, observations):
+                resolved_paths[job] = resolved
+                signatures[job] = signature
+            timings['marker_seconds'] += time.monotonic() - began
+            return signatures
+
+        def prefetch(batch, headers, signatures):
             pending = {}
             if details or inventory is None:
                 return pending
@@ -923,9 +957,8 @@ class HistoryCache:
                 if held and resolved_job(job) in held:
                     continue
                 # The lookahead is speculative. A matching cached context
-                # needs neither an OUTCOME nor a COLLECTED_OUTCOME stat here:
-                # the canonical loop below still observes every marker twice
-                # and will fully validate any changed record.
+                # needs no separate outcome decode; the canonical loop still
+                # checks the complete signature again before adoption.
                 header = headers.get(str(resolved_job(job)))
                 if header and header[1]:
                     try:
@@ -937,16 +970,12 @@ class HistoryCache:
                             continue
                     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError):
                         pass  # A speculative miss still goes through full validation.
-                # Only large cold outcomes benefit from a separate decode.
-                large = False
-                for name in ('OUTCOME.json', 'COLLECTED_OUTCOME.json'):
-                    try:
-                        large |= (job/name).stat().st_size >= 100_000
-                    except FileNotFoundError:
-                        pass
-                if not large:
+                # Reuse the first observation for lookahead, avoiding an
+                # extra size check and repeated signature for this job.
+                signature = signatures[job]
+                if not any(value is not None and value[2] >= 100_000
+                           for name, value in signature if name in ('OUTCOME.json','COLLECTED_OUTCOME.json')):
                     continue
-                signature = current_signature(job)
                 try:
                     pending[job] = (signature, inventory.decode_async(job, signature))
                 except (OSError, RuntimeError):
@@ -983,8 +1012,9 @@ class HistoryCache:
                         future.cancel()
                     resolved_paths.clear()
                     batch = jobs[offset:offset+16]
+                    signatures = observe_batch(batch) if inventory is not None else {}
                     headers = read_headers(batch) if inventory is not None else {}
-                    pending = prefetch(batch, headers)
+                    pending = prefetch(batch, headers, signatures)
                 if stopped is not None and stopped():
                     stats['interrupted'] = True
                     break
@@ -1004,7 +1034,11 @@ class HistoryCache:
                         stats['unrelated_request_hits'] += 1
                         refused.append(dict(job=str(job), reason=unavailable_reason(previous[1])))
                         continue
-                signature = current_signature(job)
+                signature = signatures.get(job)
+                # An unfinished/absent job is not a reusable outcome. Read
+                # its current markers at the normal processing point.
+                if signature is None or dict(signature)['OUTCOME.json'] is None:
+                    signature = current_signature(job)
                 present = {name for name, value in signature if value is not None}
                 if not present.intersection(('REQUEST.json', 'LAUNCH.json', 'OUTCOME.json')):
                     continue

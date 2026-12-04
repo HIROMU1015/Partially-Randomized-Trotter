@@ -310,6 +310,28 @@ class SavedHistoryDeltas(unittest.TestCase):
         self.assertEqual(stats['validated_jobs'],1)
         self.assertEqual(known['cfg',(3,3)]['status'],O.FAIL)
 
+    def test_window_observation_never_adopts_changed_outcome(self):
+        job = self.evidence(1)
+        self.evidence(2)
+        inventory = self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(inventory.close)
+        self.cache.prior_records(self.executor, self.candidates, details=False)
+        original = inventory.observe_jobs
+
+        def mutate_after_observation(jobs):
+            observed = original(jobs)
+            if job in jobs:
+                self.write_outcome(job, 1, O.FAIL)
+            return observed
+
+        with patch.object(inventory, 'observe_jobs', side_effect=mutate_after_observation):
+            known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertNotIn(('cfg', (1, 1)), known)
+        self.assertIn(('cfg', (2, 2)), known)
+        self.assertIn('HISTORY_CHANGED_DURING_VALIDATION', [r['reason'] for r in refused])
+        known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual(known['cfg',(1,1)]['status'], O.FAIL)
+
     def test_persistent_warm_results_exact_and_current_prices(self):
         self.evidence(4)
         self.evidence(5, O.FAIL)

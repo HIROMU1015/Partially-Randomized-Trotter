@@ -37,15 +37,35 @@ def simplest_between(a, b, closed_right=True):
     a, b = Fraction(a), Fraction(b)
     if not a < b:
         raise ValueError('empty interval')
-    q = 1
+    # The old denominator-by-denominator loop can make millions of exact
+    # Fraction operations on a narrow high-kappa interval. Translate to a
+    # unit interval (denominators and numerator ordering are unchanged).
+    whole = math.floor(a)
+    integer = whole + 1
+    if integer < b or (closed_right and integer == b):
+        return Fraction(integer)
+    lower, upper = a - whole, b - whole
+    an, ad, bn, bd = lower.numerator, lower.denominator, upper.numerator, upper.denominator
+    ln, ld, rn, rd = 0, 1, 1, 1
     while True:
-        p = math.floor(a * q) + 1  # smallest p with p/q > a
-        x = Fraction(p, q)
-        if x < b or (closed_right and x == b):
-            return x
-        q += 1
+        p, q = ln + rn, ld + rd
+        # A fraction strictly between Farey neighbours has denominator at
+        # least ld+rd, with equality uniquely at their mediant. Preserve the
+        # historical >10**7 fallback exactly, not a different approximation.
         if q > 10 ** 7:
             return b if closed_right else (a + b) / 2
+        if p * ad <= an * q:
+            # Jump over all consecutive mediants on/below the open left edge.
+            k = (an * ld - ad * ln) // (ad * rn - an * rd)
+            ln, ld = ln + k * rn, ld + k * rd
+        elif p * bd > bn * q or (not closed_right and p * bd == bn * q):
+            # Symmetric jump above the right edge; skip equality only for
+            # an open right endpoint.
+            excess = bd * rn - bn * rd
+            k = (excess - int(closed_right)) // (bn * ld - bd * ln)
+            rn, rd = rn + k * ln, rd + k * ld
+        else:
+            return Fraction(p + whole * q, q)
 
 
 def next_distinct(rows, kappa0, direction, bounds=None):

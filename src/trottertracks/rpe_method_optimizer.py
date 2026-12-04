@@ -2316,30 +2316,59 @@ def run_by_configuration(name, candidates, knowledge, backend, search, threshold
                 incumbent=incumbent, not_ready_in_range=missing, by_configuration=by, incumbent_scope='CONFIGURATION')
 
 
-def prepare(root, problem, generate_configurations=True, methods=None, preparation_dir=None, *, saved_catalog=None):
-    # Wall seconds per metadata stage, for startup diagnosis only.
-    stage_seconds, clock = {}, [time.monotonic()]
+def _base_context_problem(problem):
+    """Only the final adaptive selection filter is deferred by the planner."""
+    base = deepcopy(problem)
+    for setting in base['methods'].values():
+        setting.pop('adaptive_kappa_selected', None)
+    return base
+
+
+def prepare_base_context(root, problem, methods=None, *, saved_catalog=None):
+    """Reconstruct fixed candidate metadata before the adaptive plan finishes.
+
+    No price preparation, signal generation, or registry adoption happens here.
+    The caller transfers sole ownership of the mutable rows to prepare().
+    """
+    problem = _base_context_problem(problem)
+    stage_seconds, clock = {}, time.monotonic()
+    facts = hamiltonian_facts(problem)
+    if saved_catalog is None:
+        reader, inputs, catalog = load_catalog(root, problem)
+    else:
+        _, inputs, raw = saved_catalog
+        reader, catalog = Reader(Path(root)), deepcopy(raw)
+    now = time.monotonic()
+    stage_seconds['catalog'] = round(now - clock, 3); clock = now
+    check_comparison(problem, facts, inputs['comparison'])
+    candidates = enumerate_candidates(reader, problem, facts, catalog)
+    now = time.monotonic()
+    stage_seconds['enumerate_candidates'] = round(now - clock, 3); clock = now
+    from . import pf_optimizer_connection as PF
+    PF.enumerate_prefixes(root, reader, problem, candidates, methods)
+    stage_seconds['enumerate_prefixes'] = round(time.monotonic() - clock, 3)
+    return dict(root=Path(root).resolve(), problem=problem, methods=None if methods is None else tuple(methods),
+                facts=facts, reader=reader, catalog=catalog, candidates=candidates, stage_seconds=stage_seconds)
+
+
+def prepare(root, problem, generate_configurations=True, methods=None, preparation_dir=None, *,
+            saved_catalog=None, pre_scope=None):
+    # Reuse only the exact same fixed metadata scope. A width/condition change
+    # during planning causes a fresh reconstruction, not stale candidate adoption.
+    if (pre_scope is None or generate_configurations
+            or pre_scope['root'] != Path(root).resolve()
+            or pre_scope['methods'] != (None if methods is None else tuple(methods))
+            or pre_scope['problem'] != _base_context_problem(problem)):
+        pre_scope = prepare_base_context(root, problem, methods, saved_catalog=saved_catalog)
+    facts, reader, catalog, candidates = (pre_scope[k] for k in ('facts', 'reader', 'catalog', 'candidates'))
+    stage_seconds, clock = dict(pre_scope['stage_seconds']), [time.monotonic()]
 
     def lap(stage):
         now = time.monotonic()
         stage_seconds[stage] = round(now - clock[0], 3)
         clock[0] = now
 
-    facts = hamiltonian_facts(problem)
-    if saved_catalog is None:
-        reader, inputs, catalog = load_catalog(root, problem)
-    else:
-        # Same invocation, same committed catalog input. Consumers may
-        # annotate their own candidate rows without touching the snapshot.
-        _, inputs, raw = saved_catalog
-        reader, catalog = Reader(Path(root)), deepcopy(raw)
-    lap('catalog')
-    check_comparison(problem, facts, inputs['comparison'])
-    candidates = enumerate_candidates(reader, problem, facts, catalog)
-    lap('enumerate_candidates')
     from . import pf_optimizer_connection as PF
-    PF.enumerate_prefixes(root, reader, problem, candidates, methods)
-    lap('enumerate_prefixes')
     generation = generate_variants(root, problem, reader, catalog, candidates, methods, preparation_dir) if generate_configurations else {}
     lap('generate_variants')
     scope = scope_absolute_kappa(dict(candidates=candidates, catalog=catalog), problem)
