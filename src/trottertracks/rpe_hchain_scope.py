@@ -334,9 +334,9 @@ def resolve(config, requested):
         if settings.get('exploratory_cost') is True:
             problem['search']['exploratory_cost'] = True
             canonical['adaptive_price_calibration'] = True
-        if "q3_evaluation_policy" in scope:
-            from .rpe_q3_evaluation import policy as evaluation_policy
-            selected_evaluation = evaluation_policy(scope['q3_evaluation_policy'])
+        if "q3_evaluation_policy" in scope or settings.get('exploratory_cost') is True:
+            from .rpe_q3_evaluation import BOUNDED, policy as evaluation_policy
+            selected_evaluation = evaluation_policy(scope.get('q3_evaluation_policy', BOUNDED))
             spec['executor']['q3_evaluation_policy'] = selected_evaluation
             canonical['q3_evaluation_policy'] = selected_evaluation
         if "adaptive_shots" in scope:

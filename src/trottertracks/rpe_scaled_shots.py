@@ -722,7 +722,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     if walking:
         from .rpe_scaled_shots_h4 import BoundaryWalk
-        walk = BoundaryWalk(policy, groups, best_for, register_allocation, speculate)
+        walk = BoundaryWalk(policy, groups, best_for, register_allocation, speculate, provisional_prices=exploratory)
 
     def expand_grid(group):
         """Extend an evaluated endpoint by one distinct integer allocation.
@@ -1252,6 +1252,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 row['adaptive_boundary_status'] = boundary_status
             if 'horizon_preparation' in c:
                 row['horizon_preparation'] = c['horizon_preparation']
+            if 'signal_closure' in c:
+                row['signal_closure'] = c['signal_closure']
             if screening := c.get('closure_screening_rounds'):
                 row.update(best=None, comparison_best=None, comparison_delta_RZ=None,
                            closure_screening_rounds=screening, closure_screening_best=best,

@@ -12,6 +12,31 @@ BUNDLE_TAG = 'DF_SCREENING_BUNDLE'
 LOCAL_MEAN = 'LOCAL_FINITE_MEAN_NOT_RMSE_QUALIFIED'
 
 
+def closure_observation(residual=None):
+    """Classify an independently measured vector residual for exploration."""
+    if residual is None:
+        return dict(status='UNMEASURED', residual=None)
+    if type(residual) not in (float, int) or not math.isfinite(residual) or residual < 0:
+        raise ValueError('Invalid independently measured signal closure')
+    if residual <= CONFIRM_TOLERANCE:
+        status = 'WITHIN_STRICT_TOLERANCE'
+    elif residual <= SCREEN_TOLERANCE:
+        status = 'WITHIN_EXPLORATORY_TOLERANCE'
+    else:
+        status = 'OUTSIDE_TOLERANCE'
+    return dict(status=status, residual=residual)
+
+
+def recorded_closure(record):
+    """Use a residual with independent propagation and matching allowance evidence."""
+    observed = (record.get('numerical') or {}).get('closure')
+    allowance = (record.get('signal') or {}).get('allowance_evidence') or {}
+    if record.get('raw_corrected_independent_propagation') is not True or observed != allowance.get(
+            'raw_corrected_vector_closure'):
+        return closure_observation()
+    return closure_observation(observed)
+
+
 def screening_enabled(settings, plan):
     """The exploratory route can screen full packets under the H4 PR-DF contract."""
     rounds = plan.get('rounds', ())

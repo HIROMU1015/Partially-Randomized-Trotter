@@ -55,6 +55,10 @@ def kappa_frontier(cases, results, aliases=None):
                         reason='INCONCLUSIVE_COMPETITOR', count=len(blockers)) if blockers and not settled else None)
         point = dict(blocker=pending, kappa=_frac(case['kappa']), status=status, physical_id=physical_id,
                      best=_frac(best['cost']) if status == 'FEASIBLE' else None)
+        if status == 'FEASIBLE' and verdict == 'PROVISIONAL_GRID_MINIMUM':
+            point.update(status='PROVISIONAL_FEASIBLE', closure_screening_cost=point['best'], best=None)
+        elif complete and (screened := row.get('closure_screening_best')):
+            point.update(status='CLOSURE_SCREENING_FEASIBLE', closure_screening_cost=_frac(screened['cost']), best=None)
         lower = row.get('adaptive_cost_lower_bound')
         if complete and verdict == 'METHOD_COST_DOMINATED_CONFIGURATION_UNRESOLVED' and lower is not None:
             cost = None if best is None else _frac(best['cost'])

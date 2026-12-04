@@ -543,6 +543,16 @@ class ScaleTests(unittest.TestCase):
         second = next(row for row in result['by_configuration'] if row['configuration_id'] == 'provisional')
         self.assertIsNone(second['adaptive_shots']['stop'])
 
+    def test_historical_exploration_continues_lower_shots_with_estimated_prices(self):
+        policy = dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False, adaptive_boundaries=True)
+        candidates = [dict(self.candidate(cid, [price, price]), method='FULL_PF')
+                      for cid, price in [('cheap', 1), ('provisional', 100)]]
+        result = S.run('FULL_PF', candidates, {}, O.FixtureBackend(lambda *_: self.bounds(True), TAU),
+                       dict(scaled_shots=policy, exploratory_cost=True), TAU, None)
+        second = next(row for row in result['by_configuration'] if row['configuration_id'] == 'provisional')
+        self.assertEqual(second['best']['vector'], (1, 1))
+        self.assertEqual(second['adaptive_boundary_status'], 'ALL_AXES_ONE_SHOT')
+
     def test_scoped_upper_price_work_uses_a_local_same_horizon_comparison(self):
         from run_rpe_hchain_round import exploratory_price_candidates
 

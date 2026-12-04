@@ -1082,6 +1082,8 @@ def test_q3_evaluation_policy_is_fixed_on_the_normal_scope(tmp_path):
 
 
 def test_exploratory_cost_pins_the_q3_first_policy(tmp_path):
+    from trottertracks.rpe_q3_evaluation import BOUNDED
+
     _, options = fixed_scope(tmp_path)
     options['pbs_nodes'] = 0
     path = tmp_path/'template.json'
@@ -1091,6 +1093,7 @@ def test_exploratory_cost_pins_the_q3_first_policy(tmp_path):
     request = dict(action='preview', scope=dict(system='H8', exploratory_cost=True))
     problem, spec, canonical = scope.resolve(config, request)
     assert problem['search']['exploratory_cost'] is True
+    assert canonical['q3_evaluation_policy'] == spec['executor']['q3_evaluation_policy'] == BOUNDED
     for declaration in (spec['hchain'], canonical):
         assert declaration['exploratory_cost'] is True and declaration['adaptive_price_calibration'] is True
     with pytest.raises(central.RequestError, match='without a legacy price screen'):

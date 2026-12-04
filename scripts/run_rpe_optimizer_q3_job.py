@@ -336,14 +336,16 @@ def select_evaluator(request, case, inputs, bounds):
     """Build the same evaluator selection for readiness, execution and collection."""
     options = inputs['options']
     old_scope = in_scope(bounds, options)
-    if not EVALUATION.request_policy(request):
+    selected = EVALUATION.request_policy(request)
+    if selected is None:
         return old_scope, not old_scope and finite_support_requested(request, case)
     if request.get('origin', {}).get('kind') != 'RPE_SCALED_SHOTS_V1':
         raise ValueError('Adaptive Q3 evaluation requires scaled-shot inputs')
     shots = case['allocation']['shots']
-    workload = count_bounds(shots, options['total_state_refinement']['maximum_frontier_states'])
+    workload = (EVALUATION.count_bounds(shots) if selected == EVALUATION.BOUNDED
+                else count_bounds(shots, options['total_state_refinement']['maximum_frontier_states']))
     if EVALUATION.large_workload(workload):
-        return old_scope, finite_support_kernel().supports(shots)
+        return old_scope and selected != EVALUATION.BOUNDED, finite_support_kernel().supports(shots)
     inputs['options'] = EVALUATION.count_options(options, workload)
     return True, False
 

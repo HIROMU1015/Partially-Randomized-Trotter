@@ -275,10 +275,10 @@ def resolve(config, request):
     if 'max_new_q3_per_method' in spec:
         spec['max_new_q3_per_method'] = {m: spec['max_new_q3_per_method'].get(m, 0) for m in methods}
     canonical = dict(methods=methods, per_method={}, shots=scope.get('shots', 'auto'), stop=scope.get('stop', {}))
-    if 'q3_evaluation_policy' in scope:
-        from .rpe_q3_evaluation import policy as evaluation_policy
+    if 'q3_evaluation_policy' in scope or scope.get('exploratory_cost') is True:
+        from .rpe_q3_evaluation import BOUNDED, policy as evaluation_policy
         try:
-            selected_evaluation = evaluation_policy(scope['q3_evaluation_policy'])
+            selected_evaluation = evaluation_policy(scope.get('q3_evaluation_policy', BOUNDED))
         except ValueError as error:
             raise RequestError('scope.q3_evaluation_policy', str(error)) from error
         spec.setdefault('executor', {})['q3_evaluation_policy'] = selected_evaluation

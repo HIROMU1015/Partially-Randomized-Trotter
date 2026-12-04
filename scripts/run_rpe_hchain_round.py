@@ -677,6 +677,8 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
             row = rows[cid]
             row.update(ready=True, needs=[], signal_source=entry['signal_packet'],
                        price_status='WAITING_FOR_SCOPED_EXPLORATORY_PRICE')
+            if 'signal_closure' in entry:
+                row['signal_closure'] = entry['signal_closure']
             row.pop('preparation_hold', None)
             expected[cid] = dict(M=row['M'], signal_source=row['signal_source'])
             routes[method].append(route)

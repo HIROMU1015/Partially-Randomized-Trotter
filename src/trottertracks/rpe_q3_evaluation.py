@@ -1,6 +1,7 @@
 """Select a Q3 evaluator by allocation workload, independently of molecule."""
 
 ADAPTIVE = 'ADAPTIVE_COUNT_SUPPORT_V1'
+BOUNDED = 'ADAPTIVE_BOUNDED_COUNT_SUPPORT_V2'
 # Use the existing finite-support cell budget and adopted count evaluator's
 # pair budgets as switching points, not as scientific shot limits.
 ROUND_WORK = 16384
@@ -15,7 +16,7 @@ def valid_raw_mean(mean):
 
 
 def policy(value):
-    if value not in (None, ADAPTIVE):
+    if value not in (None, ADAPTIVE, BOUNDED):
         raise ValueError('Unknown Q3 evaluation policy')
     return value
 

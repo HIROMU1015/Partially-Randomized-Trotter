@@ -1905,9 +1905,12 @@ class WidthDriver:
                 status = W.adaptive_point_status(best, settled, unavailable=p['status'] in ('HELD','PRUNED'))
             if self.wide_for(p.get('method', self.state['families'].get(p['family'], {}).get('method'))).get('adaptive_absolute_kappa') is True:
                 status = p.get('adaptive_grid_status', 'UNAVAILABLE' if status == 'UNAVAILABLE' else 'PENDING')
+            provisional = p.get('closure_screening_cost') if status == 'CLOSURE_SCREENING_FEASIBLE' else None
+            if status == 'FEASIBLE' and p.get('provisional_price_cost') is not None:
+                status, provisional, best = 'PROVISIONAL_FEASIBLE', p['provisional_price_cost'], None
             points.append(dict(family=p['family'],kappa=Fraction(p['kappa']),status=status,
                 best=best,min_lower_over_tau=p.get('min_lower_over_tau'),
-                closure_screening_cost=p.get('closure_screening_cost') if status=='CLOSURE_SCREENING_FEASIBLE' else None))
+                closure_screening_cost=provisional))
         # The existing rule chooses schedules within each method. An incumbent
         # from another method must not close this method's refinement window.
         proposals=[];decisions=[];reports={};family_reports={}
@@ -3580,6 +3583,9 @@ class WidthDriver:
                 b = next(iter(matches), None)
             if b:
                 adopted=b.get('best');best=b.get('confirmed_all_best')or adopted
+                p.pop('provisional_price_cost', None)
+                if best is not None and b.get('cost_status') == 'PROVISIONAL':
+                    p['provisional_price_cost'] = best['cost']
                 p.update(status='EVALUATED',best=None if best is None else best['cost'],
                     rule_adopted_best=None if adopted is None else adopted['cost'],
                     confirmed_all_best=None if b.get('cost_status') or best is None else best['cost'],
@@ -3593,7 +3599,8 @@ class WidthDriver:
                             'OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN'))
                 if self.wide_for(p['method']).get('adaptive_absolute_kappa') is True:
                     boundary = b.get('adaptive_boundary_status')
-                    waiting = boundary in ('BOUNDARY_PRICE_PENDING', 'BOUNDARY_INCUMBENT_PENDING')
+                    from trottertracks.rpe_scaled_shots_h4 import BoundaryWalk
+                    waiting = boundary in BoundaryWalk.WAITS
                     p.pop('closure_screening_cost',None)
                     if best is not None and not b.get('promising') and not waiting:
                         p['adaptive_grid_status'] = 'FEASIBLE'

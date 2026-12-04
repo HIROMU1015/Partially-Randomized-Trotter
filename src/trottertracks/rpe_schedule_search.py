@@ -38,6 +38,7 @@ DEFAULTS = dict(ladder_ratio='4', explore_ratio='2', refine_ratio='33/32', explo
                 upper_stop_steps=2, upper_stop_margin='1/20', max_kappa='65536', per_decision=8)
 TINY = Fraction(1, 10 ** 12)
 INITIAL_ABSOLUTE_KAPPA = tuple(map(Fraction, (1, 2, 4)))
+PROVISIONAL_KAPPA_STATUSES = ('CLOSURE_SCREENING_FEASIBLE', 'PROVISIONAL_FEASIBLE')
 
 
 def width_ratios_to_two(h, increment=1):
@@ -155,7 +156,7 @@ def adaptive_point_status(best, settled, *, unavailable=False):
     return 'FEASIBLE' if best is not None else 'NO_FEASIBLE_FOUND'
 
 
-def adaptive_kappa_points(points):
+def adaptive_kappa_points(points, *, historical=False):
     """Endpoint expansion and local refinement on the exact 0.1 grid.
 
     Points belong to a single fixed width/formula/split and carry the
@@ -167,27 +168,42 @@ def adaptive_kappa_points(points):
     missing = [k for k in INITIAL_ABSOLUTE_KAPPA if k not in by_kappa]
     if missing:
         return [(k, 'ADAPTIVE_INITIAL') for k in missing], 'OPEN'
-    if any(p['status'] not in ('FEASIBLE', 'NO_FEASIBLE_FOUND', 'COST_LIMITED') for p in points):
+    if any(p['status'] not in ('FEASIBLE', 'NO_FEASIBLE_FOUND', 'COST_LIMITED', *PROVISIONAL_KAPPA_STATUSES)
+           for p in points):
         return [], 'WAITING_FOR_POINT'
     ordered = sorted(by_kappa)
+    def neighbours(kappa):
+        if historical:
+            return absolute_kappa_steps(kappa, ordered, by_kappa)
+        return _adaptive_kappa_steps(ordered.index(kappa), ordered, by_kappa)
+
     known = min(((KS._frac(p['best']), k) for k, p in by_kappa.items()
                  if p['status'] in ('FEASIBLE', 'COST_LIMITED') and p.get('best') is not None), default=None)
-    if not any(p['status'] == 'COST_LIMITED' for p in points):
-        if known is None:
-            return [], 'NO_FEASIBLE_OBSERVED'
-        choices = _adaptive_kappa_steps(ordered.index(known[1]), ordered, by_kappa)
-        return choices, 'OPEN' if choices else 'REFINED_TO_TENTHS'
+    provisional = min(((KS._frac(p['closure_screening_cost']), k) for k, p in by_kappa.items()
+                      if p['status'] in PROVISIONAL_KAPPA_STATUSES
+                      and p.get('closure_screening_cost') is not None), default=None)
     choices = {}
-    seen_schedules = set()
-    for index, k in enumerate(ordered):
-        point = by_kappa[k]
-        lower = point.get('cost_lower', point.get('best'))
-        physical_id = point.get('physical_id', k)
-        if physical_id in seen_schedules or point['status'] == 'NO_FEASIBLE_FOUND' or lower is None:
-            continue
-        seen_schedules.add(physical_id)  # Identical schedules tie in favour of smaller κ.
-        if known is None or (KS._frac(lower), k) <= known:
-            choices.update(_adaptive_kappa_steps(index, ordered, by_kappa))
+    if not any(p['status'] == 'COST_LIMITED' for p in points):
+        if known is not None:
+            choices.update(neighbours(known[1]))
+    else:
+        seen_schedules = set()
+        for k in ordered:
+            point = by_kappa[k]
+            lower = point.get('cost_lower', point.get('best'))
+            physical_id = point.get('physical_id', k)
+            if physical_id in seen_schedules or point['status'] not in ('FEASIBLE', 'COST_LIMITED') or lower is None:
+                continue
+            seen_schedules.add(physical_id)  # Identical schedules tie in favour of smaller κ.
+            if known is None or (KS._frac(lower), k) <= known:
+                choices.update(neighbours(k))
+    if provisional is not None and (known is None or provisional[0] < known[0]):
+        reason = ('REFINE_CLOSURE_SCREENING_KAPPA' if by_kappa[provisional[1]]['status'] == 'CLOSURE_SCREENING_FEASIBLE'
+                  else 'ADAPTIVE_PROVISIONAL_REFINEMENT')
+        for k, _ in neighbours(provisional[1]):
+            choices.setdefault(k, reason)
+    if known is None and provisional is None and not choices:
+        return [], 'NO_FEASIBLE_OBSERVED'
     return list(choices.items()), 'OPEN' if choices else 'REFINED_TO_TENTHS'
 
 
@@ -295,20 +311,10 @@ def plan_adaptive_kappa(families, points, policy):
         best = min(feasible, key=lambda p: (p['best'], p['kappa']), default=None)
         if best is not None:
             costs.append(best['best'])
-        screened = min(((KS._frac(p['closure_screening_cost']), p['kappa']) for p in sampled.values()
-                        if p.get('closure_screening_cost') is not None), default=None)
-        proposals = []
-        unresolved = any(p['status'] in ('PENDING', 'IN_PROGRESS', 'UNAVAILABLE') for p in sampled.values())
-        if missing := [k for k in INITIAL_ABSOLUTE_KAPPA if k not in sampled]:
-            proposals = [(k, 'INITIAL_ABSOLUTE_KAPPA') for k in missing]
-        elif not unresolved:
-            if best is not None:
-                proposals.extend(absolute_kappa_steps(best['kappa'], ordered, sampled))
-            if screened is not None and (best is None or screened[0] < best['best']):
-                selected = {k for k, _ in proposals}
-                proposals.extend((k, 'REFINE_CLOSURE_SCREENING_KAPPA')
-                                 for k, _ in absolute_kappa_steps(screened[1], ordered, sampled)
-                                 if k not in selected)
+        proposals, status = adaptive_kappa_points(list(sampled.values()), historical=True)
+        proposals = [(k, 'INITIAL_ABSOLUTE_KAPPA' if reason == 'ADAPTIVE_INITIAL' else reason)
+                     for k, reason in proposals]
+        unresolved = status == 'WAITING_FOR_POINT'
         scheduled.append([dict(family=key, kappa=k, reason=reason) for k, reason in proposals])
         reports[key] = dict(family=key, selected_kappa_values=ordered,
                             evaluated_kappa_values=[k for k in ordered if sampled[k]['status'] in

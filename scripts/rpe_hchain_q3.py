@@ -185,17 +185,20 @@ def prepared_case(provider, directory, plan, case, models, *, interpreter, view=
 
 def prepared_signals(provider, run, plan, case, *, interpreter):
     """Publish the fixed signal receipt independently of price preparation."""
+    from trottertracks.rpe_df_closure_screening import recorded_closure
     from trottertracks.rpe_method_optimizer import enc
 
     cid, method = case['id'], case['method']
     horizon = case.get('M', plan['scope']['M'])
     h = float(exact_price(plan['scope']['h']))
-    signals, rounds = [], []
+    signals, rounds, closure = [], [], {}
     for cell in case['rounds']:
         raw = provider.read(run / 'signals' / (cell['id'] + '.json'))
         if raw['owner'] != plan['owner'] or raw['candidate'] != cell:
             raise ValueError('Scoped signal belongs to a different physical schedule')
         validate_raw_mean(raw['signal']['raw'])
+        if method == 'PR_DF':
+            closure[str(cell['m'])] = recorded_closure(raw)
         signals.append(dict(m=cell['m'], candidate=cell, signal=raw['signal']))
         rounds.append(dict(m=cell['m'], q_PF=cell['q'], R_outer=cell['R_outer'],
                            actual_delta_pf=cell['actual_step']))
@@ -214,6 +217,8 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
                  signal_packet=str(packet), signal_packet_sha256=provider.sha(packet))
     route = prepared_route(entry, None, owner=plan['owner'], target=plan['target'], binding=plan['binding'],
                            interpreter=interpreter, provider_contract=plan.get('provider_contract'))
+    if closure:
+        entry['signal_closure'] = closure
     return entry, route
 
 
@@ -544,19 +549,36 @@ def run(request, output, mode):
     name, rows, shots, h, target, source, identity = request_inputs(request)
     kernel = None
     risk_loaded = False
-    if (request.get('execution_profile') or {}).get('q3_evaluation_policy') is not None:
-        selected_policy = EVALUATION.request_policy(request)
+    selected_policy = EVALUATION.request_policy(request)
+    if selected_policy is not None:
         if request.get('origin', {}).get('kind') != 'RPE_SCALED_SHOTS_V1':
             raise ValueError('Adaptive Q3 evaluation requires scaled-shot inputs')
         raw_rows = [dict(m=row['m'], N_X=n, N_Y=n, raw=row['signal']['raw'])
                     for row, n in zip(rows, shots, strict=True)]
         candidate_kernel = load_q3_helper('rpe_large_shot_bounds')
-        if EVALUATION.use_finite_support(raw_rows, candidate_kernel):
+        bounds = EVALUATION.count_bounds(raw_rows)
+        large = EVALUATION.large_workload(bounds)
+        supported = large and candidate_kernel.supports(raw_rows)
+        if supported:
             fixed_risk_imports(request)
             risk_loaded = True
             from trottertracks import rpe_deterministic_risk as D
             if candidate_kernel.supports_integer_scope(raw_rows, D, D.EXACT_AFFINE):
                 kernel = candidate_kernel
+        if selected_policy == EVALUATION.BOUNDED and large and kernel is None:
+            reason = 'FINITE_SUPPORT_INTEGER_SCOPE_EXCEEDED' if supported else 'COUNT_ONLY_SCOPE_EXCEEDED'
+            record = dict(request_id=request['request_id'], route=KIND, status='UNKNOWN', reason=reason,
+                          bounds=bounds, MSE_lower=None, MSE_upper=None, identity=None,
+                          scientific_evaluation_calls=0, q3_evaluation_policy=selected_policy)
+            path = output / ('DRY_CHECK.json' if mode == 'dry-check' else 'OUTCOME.json')
+            if mode == 'collect' and not path.is_file():
+                return 3
+            if path.is_file():
+                if read(path) != record:
+                    raise ValueError('Scoped Q3 input hold differs from its original receipt')
+            else:
+                write(path, record)
+            return 2
         source.update(q3_evaluation_policy=selected_policy,
                       evaluator=kernel.SCHEMA if kernel else 'RPE_COUNT_DP')
     format=request.get('hchain_proof_storage')

@@ -112,9 +112,10 @@ def test_historical_q3_uses_the_shared_workload_in_an_adaptive_request():
 
 
 @pytest.mark.parametrize(('shots','evaluator'), [(1024,'RPE_FINITE_SUPPORT_MSE_V1'),(1025,'RPE_COUNT_DP')])
-def test_scoped_dry_check_uses_integer_size_before_selecting_evaluator(tmp_path, shots, evaluator):
+@pytest.mark.parametrize('bounded',[False, True])
+def test_scoped_dry_check_uses_integer_size_before_selecting_evaluator(tmp_path, shots, evaluator, bounded):
     from test_rpe_large_shot_bounds import FIXTURE
-    from trottertracks.rpe_q3_evaluation import ADAPTIVE
+    from trottertracks.rpe_q3_evaluation import ADAPTIVE, BOUNDED
 
     if not (FIXTURE/'src/trottertracks/rpe_total_risk.py').is_file():
         pytest.skip('requires the fixed risk SOURCE')
@@ -123,18 +124,28 @@ def test_scoped_dry_check_uses_integer_size_before_selecting_evaluator(tmp_path,
     request_path, output = tmp_path/'request.json', tmp_path/'output'
     write(request_path, dict(request_id='synthetic', method='PR_DF', configuration_id='case', route=route,
         N_X=[shots]*2, N_Y=[shots]*2, cost=40*shots, expected=dict(configuration_id='case', M=1),
-        origin=dict(kind='RPE_SCALED_SHOTS_V1', M=1), execution_profile=dict(q3_evaluation_policy=ADAPTIVE)))
+        origin=dict(kind='RPE_SCALED_SHOTS_V1', M=1), execution_profile=dict(
+            q3_evaluation_policy=BOUNDED if bounded else ADAPTIVE)))
     output.mkdir()
-    subprocess.run([sys.executable,'-B',str(ROOT/'scripts/run_rpe_optimizer_q3_job.py'),
-                    '--request',str(request_path),'--output',str(output),'--mode','dry-check'], check=True, timeout=30)
+    command = [sys.executable,'-B',str(ROOT/'scripts/run_rpe_optimizer_q3_job.py'),
+               '--request',str(request_path),'--output',str(output),'--mode']
+    held = bounded and evaluator == 'RPE_COUNT_DP'
+    assert subprocess.run([*command,'dry-check'], timeout=30).returncode == (2 if held else 0)
     dry = json.loads((output/'DRY_CHECK.json').read_bytes())
-    assert dry['evaluator'] == evaluator
+    if held:
+        assert dry['reason'] == 'FINITE_SUPPORT_INTEGER_SCOPE_EXCEEDED'
+        assert subprocess.run([*command,'execute'], timeout=30).returncode == 2
+        assert subprocess.run([*command,'collect'], timeout=30).returncode == 2
+        assert not (output/'HCHAIN_STARTED.json').exists()
+    else:
+        assert dry['evaluator'] == evaluator
     assert dry['scientific_evaluation_calls'] == 0
 
 
 @pytest.mark.parametrize('count_allowed',[True,False])
-def test_historical_dry_check_handles_finite_support_integer_limit(tmp_path, monkeypatch, count_allowed):
-    from trottertracks.rpe_q3_evaluation import ADAPTIVE
+@pytest.mark.parametrize('bounded',[False, True])
+def test_historical_dry_check_handles_finite_support_integer_limit(tmp_path, monkeypatch, count_allowed, bounded):
+    from trottertracks.rpe_q3_evaluation import ADAPTIVE, BOUNDED
 
     adapter = runpy.run_path(str(ROOT/'scripts/run_rpe_optimizer_q3_job.py'))['main']
     globals_ = adapter.__globals__
@@ -156,8 +167,10 @@ def test_historical_dry_check_handles_finite_support_integer_limit(tmp_path, mon
     request_path, output = tmp_path/'request.json', tmp_path/'output'
     write(request_path, dict(request_id='synthetic',method='FULL_PF',N_X=[1025]*2,N_Y=[1025]*2,
         route=dict(kind='pf_b_pf6',view=str(tmp_path),view_commit='fixture'),
-        origin=dict(kind='RPE_SCALED_SHOTS_V1',M=1),execution_profile=dict(q3_evaluation_policy=ADAPTIVE)))
+        origin=dict(kind='RPE_SCALED_SHOTS_V1',M=1),execution_profile=dict(
+            q3_evaluation_policy=BOUNDED if bounded else ADAPTIVE)))
     monkeypatch.setattr(sys,'argv',['worker','--request',str(request_path),'--output',str(output),'--mode','dry-check'])
+    count_allowed = count_allowed and not bounded
     assert adapter() == (0 if count_allowed else 2)
     dry=json.loads((output/'DRY_CHECK.json').read_bytes())
     assert dry['status'] == ('DRY_CHECK_PASS' if count_allowed else 'UNKNOWN')

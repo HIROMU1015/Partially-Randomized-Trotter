@@ -2256,7 +2256,7 @@ class Completion:
             return None
 
     def df_signals(self,config,cref,d,descriptor,*,plan,bundles,horizon_parent=None,saved_repair=None):
-        from .rpe_df_closure_screening import BUNDLE_TAG, screening_copy, screening_enabled
+        from .rpe_df_closure_screening import BUNDLE_TAG, recorded_closure, screening_copy, screening_enabled
 
         result=dict(rows=[],new_provider_calls=0);obtained={}
         obtained_request = None
@@ -2350,6 +2350,14 @@ class Completion:
         signals = dict(status='SIGNALS_READY', configuration_source=configref,
                        packet_source=dict(commit=pub,path=rel(d/(bundle_tag+'.json'))),
                        new_signal_calls=0 if repair else result.get('new_provider_calls'))
+        closure = {}
+        for row in config['rounds']:
+            m = row['m']
+            try:
+                closure[str(m)] = recorded_closure(read(staged/'raw'/f'm{m}.json'))
+            except (OSError, ValueError, TypeError):
+                continue  # Existing routes can still use already accepted bundles.
+        signals['signal_closure'] = closure
         if screening:
             signals['closure_screening_rounds']=screening
         if repair:
@@ -3569,7 +3577,7 @@ class Completion:
 
     def install(self,context,problem,records):
         from . import rpe_method_optimizer as O,rpe_candidate_preparation as R
-        from .rpe_df_closure_screening import packet_screening, screening_locator
+        from .rpe_df_closure_screening import closure_observation, packet_screening, screening_locator
         routes=deepcopy(problem['execution_routes'])
         own={rec['key']:json.dumps(rec,sort_keys=True,default=str) for rec in records
              if rec.get('key') and getattr(self,'state',{}).get('records',{}).get(rec['key']) is rec}
@@ -3711,6 +3719,9 @@ class Completion:
                 rule['closure_screening_rounds']=screening
             else:
                 cand.pop('closure_screening_rounds',None)
+            if method == 'PR_DF':
+                cand['signal_closure'] = rec['signal'].get('signal_closure') or {str(row['m']): closure_observation(
+                    screening.get(str(row['m']), {}).get('closure')) for row in config['rounds']}
             parent = rec.get('request',{}).get('horizon_parent')
             if parent:
                 from run_rpe_optimizer_q3_job import M13_RISK

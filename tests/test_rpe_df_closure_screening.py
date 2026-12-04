@@ -140,3 +140,28 @@ def test_provisional_point_guides_kappa_without_replacing_the_strict_bracket():
     assert [p['kappa'] for p in proposals] == [Fraction(3, 2), Fraction(3), Fraction(8)]
     assert proposals[-1]['reason'] == 'REFINE_CLOSURE_SCREENING_KAPPA'
     assert report['global_best'] == 20
+
+
+def test_closure_observation_requires_matching_independent_evidence():
+    from trottertracks.rpe_df_closure_screening import recorded_closure
+
+    def record(residual):
+        return dict(raw_corrected_independent_propagation=True, numerical={'closure': residual},
+                    signal={'allowance_evidence': {'raw_corrected_vector_closure': residual}})
+
+    assert recorded_closure({}) == {'status': 'UNMEASURED', 'residual': None}
+    for residual, status in [(1e-9, 'WITHIN_STRICT_TOLERANCE'), (1e-8, 'WITHIN_EXPLORATORY_TOLERANCE'),
+                             (2e-8, 'OUTSIDE_TOLERANCE')]:
+        assert recorded_closure(record(residual)) == {'status': status, 'residual': residual}
+    assert recorded_closure(dict(record(1e-9), raw_corrected_independent_propagation=False))['status'] == 'UNMEASURED'
+
+
+def test_common_kappa_uses_estimates_for_refinement_without_a_confirmed_minimum():
+    from trottertracks.rpe_schedule_search import adaptive_kappa_points
+
+    points = [dict(family='family', kappa=Fraction(k), status='PROVISIONAL_FEASIBLE',
+                   closure_screening_cost=unit_cost) for k, unit_cost in [(1, 20), (2, 10), (4, 5)]]
+    assert adaptive_kappa_points(points) == ([(Fraction(8), 'ADAPTIVE_PROVISIONAL_REFINEMENT')], 'OPEN')
+    proposals, _, report = plan_adaptive_kappa({'family': None}, points, {'per_decision': 8})
+    assert [p['kappa'] for p in proposals] == [Fraction(8)]
+    assert report['global_best'] is None

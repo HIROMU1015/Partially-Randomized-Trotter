@@ -43,15 +43,16 @@ class BoundaryWalk:
     feasible priced incumbent of the same horizon and price policy.
     """
     # Waiting at an edge leaves the configuration's minimum unresolved.
-    WAITS = ('BOUNDARY_PRICE_PENDING', 'BOUNDARY_INCUMBENT_PENDING')
+    WAITS = ('BOUNDARY_PRICE_PENDING', 'BOUNDARY_INCUMBENT_PENDING', 'BOUNDARY_PROVISIONAL_COST_PENDING')
 
     # Origin marker of a lower step started before its configuration's prices.
     LOOKAHEAD = 'PRICE_PENDING_LOWER_STEP'
 
-    def __init__(self, policy, groups, best_for, add_allocation, speculate=None):
+    def __init__(self, policy, groups, best_for, add_allocation, speculate=None, *, provisional_prices=False):
         self.policy, self.groups = policy, groups
         self.best_for, self.add_allocation = best_for, add_allocation
         self.speculate = speculate
+        self.provisional_prices = provisional_prices
         self.incumbents = {}
 
     @staticmethod
@@ -78,7 +79,8 @@ class BoundaryWalk:
 
     def prune_upper(self, group, row):
         """An extension above the fixed grid stops at the comparable incumbent."""
-        if (row['smallest_grid_k'] > self.policy['grid']['max_k'] and row['cost'] is not None
+        if (not self.provisional_prices
+                and row['smallest_grid_k'] > self.policy['grid']['max_k'] and row['cost'] is not None
                 and (incumbent := self.incumbents.get(self.comparison_key(group))) is not None
                 and row['cost'] >= incumbent):
             row.update(status='COST_PRUNED', reason='ADAPTIVE_UPPER_INCUMBENT_COST_LIMIT')
@@ -136,13 +138,15 @@ class BoundaryWalk:
             group['boundary_status'] = 'BOUNDARY_INCUMBENT_PENDING'
             return []
         k, vector = self.next_step(group, boundary, direction, grid)
-        if direction == -1 and incumbent is not None and sum(group['prices']) >= incumbent:
+        if (direction == -1 and not self.provisional_prices
+                and incumbent is not None and sum(group['prices']) >= incumbent):
             group['boundary_status'] = 'LOWER_COST_FLOOR'
             group['boundary_declined'] = (c['configuration_id'], vector)
             return []
         cost = O.cost(vector, group['prices'])
         if direction == 1 and cost >= incumbent or direction == -1 and cost >= boundary['cost']:
-            group['boundary_status'] = 'BOUNDARY_COST_LIMIT'
+            group['boundary_status'] = ('BOUNDARY_PROVISIONAL_COST_PENDING'
+                                        if direction == 1 and self.provisional_prices else 'BOUNDARY_COST_LIMIT')
             if direction == -1:
                 group['boundary_declined'] = (c['configuration_id'], vector)
             return []
