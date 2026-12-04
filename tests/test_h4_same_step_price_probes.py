@@ -156,13 +156,44 @@ def test_additional_cohort_preserves_unfinished_and_overlapping_price_owners(tmp
     assert check(new, extra, {'X'}, verified_initial_input=source) is None
 
 
-@pytest.mark.parametrize('extra', (None, 'extra-calibration', 'extra-validation', 'shared'))
+@pytest.mark.parametrize(('old_role','new_role'), [('HOLDOUT','CALIBRATION'), ('CALIBRATION','HOLDOUT')])
+def test_cross_role_probe_requires_an_accepted_disjoint_owner(tmp_path, old_role, new_role):
+    from trottertracks import pr_candidate_completion as controller
+
+    _, _, _, template, _ = fixture()
+    request = P.bind_probe(template,4,2,candidate_api=pipeline)
+    original = tmp_path/'candidates'/'fixture'/'df_price_groups'/'original'/'probe-q4-r2'
+    prior = dict(request=request,role=old_role,cohort='original',seeds=[[1],[2]])
+    controller.put(original/'df_prices/INPUTS.json',dict(cells=[prior],source='fixed',
+                                                        same_step_probe_plan={'fixture':True}))
+    marker = original/f'DF_{old_role}.DISTRIBUTED.json'
+    controller.put(marker,dict(job_id='owner'))
+    returned = original/f'DF_{old_role}.RETURN.json'
+    controller.put(returned,dict(returncode=0,source='fixed',job_id='owner',transport='distributed'))
+    status = dict(state='COMPLETED_PENDING_TRANSFER',job_id='owner',completion_sha256='receipt')
+    worker = SimpleNamespace(directory=tmp_path,df_price_owner_roots=lambda:(),
+                             df_attempt_observation=lambda _:status)
+    worker.df_completed_price_probe = controller.Completion.df_completed_price_probe.__get__(worker)
+    check = controller.Completion.df_existing_price_attempt.__get__(worker)
+    new = original.parent.with_name('new')/'probe-q4-r2'/'df_prices/INPUTS.json'
+    cohort = dict(prior,role=new_role,cohort='new',seeds=[[3],[4]])
+    assert check(new,cohort,{'X'},independent_probe=True)==marker
+    status.update(state='ACCEPTED',job_id='foreign')
+    assert check(new,cohort,{'X'},independent_probe=True)==marker
+    status['job_id']='owner'
+    assert check(new,dict(cohort,seeds=[[2],[4]]),{'X'},independent_probe=True)==marker
+    assert check(new,cohort,{'X'})==marker
+    assert check(new,cohort,{'X'},independent_probe=True) is None
+
+
+@pytest.mark.parametrize('extra', (None, 'extra-calibration', 'extra-validation', 'shared', 'legacy-holdout'))
 def test_controller_probe_campaign_resumes_and_refits_without_duplicate_acquire(tmp_path,monkeypatch,extra):
     from trottertracks import pr_candidate_completion as controller
     from trottertracks import pr_price_rules
 
     cfg,imp,cref,template,from_b=fixture()
-    shared = extra == 'shared'
+    legacy_holdout = extra == 'legacy-holdout'
+    shared = extra == 'shared' or legacy_holdout
     if shared:
         extra = None
 
@@ -178,8 +209,9 @@ def test_controller_probe_campaign_resumes_and_refits_without_duplicate_acquire(
 
     plan = make_plan(template,list(range(13)),30 if extra else None)
     plans = {}
+    first_R = 1 if legacy_holdout else 18
     if shared:
-        for m, matched_R in enumerate((18,30)):
+        for m, matched_R in enumerate((first_R,30)):
             row = cfg['rounds'][m]
             physical = dict(row['physical_candidate'],R_outer=matched_R)
             physical['id'] = pipeline.candidate_id(physical)
@@ -188,7 +220,7 @@ def test_controller_probe_campaign_resumes_and_refits_without_duplicate_acquire(
             source = 'later-source' if m else 'test-source'
             selected = from_b(cfg,m,physical,input_source={'configuration':cref},
                               execution_source=dict(commit=source,path=C.CALLER),expected_scalar=.2)
-            plans[matched_R] = make_plan(selected,[m],matched_R,source=source)
+            plans[matched_R] = make_plan(selected,[m],matched_R if matched_R>2 else None,source=source)
     monkeypatch.setattr(controller,'ROOT',tmp_path)
     stored={};completed=[];commits=[];real_check=controller.subprocess.check_output
     def fixed(loc):
@@ -213,7 +245,8 @@ def test_controller_probe_campaign_resumes_and_refits_without_duplicate_acquire(
     def call(cmd,d,stage,output=None,**kw):
         if output is not None and output.exists():return controller.read(output)
         if stage=='DF_PROBE_PLAN':
-            value=plans[int(cmd[cmd.index('--matched-R')+1])] if shared else plan
+            match = int(cmd[cmd.index('--matched-R')+1]) if '--matched-R' in cmd else first_R
+            value=plans[match] if shared else plan
         elif stage=='DF_PRICE_PREPARE':
             active=controller.read(cmd[cmd.index('--probe-plan')+1])
             q,r=json.loads(cmd[cmd.index('--probe-point')+1])
@@ -260,13 +293,18 @@ def test_controller_probe_campaign_resumes_and_refits_without_duplicate_acquire(
         directory=tmp_path,df_price_owner_roots=lambda:(),df_attempt_observation=lambda p:{},
         shared_preparation_lock=lambda _:nullcontext())
     worker.df_existing_price_attempt = controller.Completion.df_existing_price_attempt.__get__(worker)
+    worker.df_completed_price_probe = controller.Completion.df_completed_price_probe.__get__(worker)
     reg=tmp_path/'registry.json';controller.put(reg,dict(entries=[dict(name='DF_LD7',implementation=imp)]))
     group=dict(covered_rounds=plan['covered_rounds'],group_id='fixture')
     run=tmp_path/'candidates'/'fixture'/'df_price_groups'/'campaign'
     function=controller.Completion.adaptive_df_price_group
     if shared:
-        first=function(worker,cref,{},run,reg,dict(group,group_id='first',covered_rounds=[0],matched_R=18))
-        assert len(completed)==6
+        first_group = dict(group,group_id='first',covered_rounds=[0])
+        if not legacy_holdout:
+            first_group['matched_R'] = first_R
+        first=function(worker,cref,{},run,reg,first_group)
+        first_count = 4 if legacy_holdout else 6
+        assert len(completed)==first_count
         active_source='later-source'
         second=run.with_name('second')
         second_group=dict(group,group_id='second',covered_rounds=[1],matched_R=30)
@@ -277,12 +315,19 @@ def test_controller_probe_campaign_resumes_and_refits_without_duplicate_acquire(
         controller.put(original/'DF_CALIBRATION.DISTRIBUTED.json',dict(job_id='original'))
         with pytest.raises(controller.DFOriginalPriceAttempt):
             function(worker,cref,{},second,reg,second_group)
-        assert len(completed)==6
+        assert len(completed)==first_count
         controller.put(returned,receipt)
         package=function(worker,cref,{},second,reg,second_group)
-        assert completed[6:]==[('probe-q4-r30','DF_CALIBRATION'),('probe-q9-r30','DF_HOLDOUT')]
-        assert package['observations'][:4]==first['observations'][:4]
-        assert package['probe_compile_axes_planned']==12
+        new_work = [('probe-q4-r30','DF_CALIBRATION'),('probe-q9-r30','DF_HOLDOUT')]
+        shared_count = 4
+        if legacy_holdout:
+            new_work.insert(0,('probe-q4-r2','DF_CALIBRATION'))
+            shared_count = 3
+            assert first['observations'][3]['role']=='HOLDOUT'
+            assert package['observations'][3]['role']=='CALIBRATION'
+        assert completed[first_count:]==new_work
+        assert package['observations'][:shared_count]==[dict(obs,cohort_step='') for obs in first['observations'][:shared_count]]
+        assert package['probe_compile_axes_planned']==(20 if legacy_holdout else 12)
         reader=SimpleNamespace(root=ROOT,read=fixed,blob=runner_bytes)
         assert registry.StepPriceRegistry(reader).ingest(package)['status']=='REGISTERED'
         reader.blob=lambda commit,path:commit.encode()
@@ -290,7 +335,7 @@ def test_controller_probe_campaign_resumes_and_refits_without_duplicate_acquire(
             registry.StepPriceRegistry(reader).ingest(package)
         shutil.rmtree(run)
         assert function(worker,cref,{},second,reg,second_group)['observations']==package['observations']
-        assert len(completed)==8
+        assert len(completed)==first_count+len(new_work)
         return
     if extra:
         with pytest.raises(controller.PreparationWait, match='additional probe'):

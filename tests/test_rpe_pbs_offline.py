@@ -1900,6 +1900,89 @@ def test_partition_method_stop_is_order_independent_and_waits_for_missing_report
         assert merged({'a': reports['a']})['stop_reason'] == 'PBS_BLOCKS_PENDING'
 
 
+def test_saved_partition_reports_refresh_after_format_upgrade(tmp_path, monkeypatch):
+    from trottertracks import rpe_pbs_offline as offline, rpe_search_view
+
+    monkeypatch.setattr(rpe_search_view,'publish_search_view',lambda *args:None)
+    method = 'PR_DF'
+    parts = [dict(id=key,method=method,owner='pbs') for key in ('a','b')]
+    plan = dict(schema='RPE_PBS_OFFLINE_PLAN_V2',round={'methods':[method],'hchain':{'fixture':True}},parts=parts)
+    search = OfflineSearch.__new__(OfflineSearch)
+    search.plan, search.parts, search.independent = plan, parts, True
+    search.directory = tmp_path/'worker'
+    search.parts_dir = search.directory/'parts'
+    search.process, search.revision, search._refresh_saved_reports = None, 0, True
+    worker = SimpleNamespace(directory=search.directory,offline_search=search)
+    run = tmp_path/'run'
+    run.mkdir()
+    atomic(run/'PBS_PARTITION_PLAN.json',plan)
+    history = run/'distributed/pbs/offline-history'
+    coverage_file = history/'coverage/worker.json'
+    coverage_file.parent.mkdir(parents=True)
+
+    coverage = {}
+    original_stats = {}
+    for unit in parts:
+        key = unit['id']
+        part = search.parts_dir/key
+        part.mkdir(parents=True)
+        termination = {'reason':'HCHAIN_SCOPE_COMPLETE'}
+        atomic(part/'SEARCH_TERMINATION.json',termination)
+        atomic(part/'ROUND_RESULT.json',dict(methods={method:dict(stop_reason='EXPLORATORY_GRID_COMPLETE',
+            scaled_shots={'closure_validation_candidates':[dict(configuration_id=key,M=12,allocation={'cost':10})]})},
+            matched_pr_price={key:[dict(status='HOLD')]}))
+        source = part/'ROUND_RESULT.json'
+        original_stats[key] = source.stat().st_mtime_ns,source.read_bytes()
+        target = search.directory/'reports'/key/'ROUND_RESULT.json'
+        target.parent.mkdir(parents=True)
+        compact = offline.compact_block_report(read(source))
+        compact.pop('matched_pr_price')
+        atomic(target,compact)
+        os.utime(target,ns=(source.stat().st_atime_ns,source.stat().st_mtime_ns))
+        coverage[key] = dict(counts={method:{'ACCEPTED':1}},termination=termination,export_owner_reconciled=True,
+                             reports={target.name:target.stat().st_size},report_revision=source.stat().st_mtime_ns)
+        incoming = history/'reports'/key/target.name
+        incoming.parent.mkdir(parents=True)
+        atomic(incoming,compact)
+
+    atomic(search.directory/'COVERAGE.json',dict(parts=coverage,changes=1))
+    atomic(coverage_file,dict(parts=coverage))
+    offline.publish_partition_view(run)
+    result_path = run/'ROUND_RESULT.json'
+    stale = read(result_path)
+    rows = stale['methods'][method]['scaled_shots']['closure_validation_candidates']
+    del rows[1:]
+    atomic(result_path,stale)
+    status_file = run/'PBS_PARTITION_STATUS.json'
+    status = read(status_file)
+    status['publication_revision'] = [item for item in status['publication_revision']
+                                      if item[0]!='partition_report_format']
+    atomic(status_file,status)
+
+    offline.publish_partition_view(run)
+    result = read(result_path)
+    assert [row['configuration_id'] for row in result['methods'][method]['scaled_shots']['closure_validation_candidates']]==['a','b']
+    assert not offline.advance_independent(worker,{})
+    current = read(search.directory/'COVERAGE.json')
+    assert current['changes']==2
+    for key, row in current['parts'].items():
+        assert row['report_revision']>coverage[key]['report_revision']
+        assert row['block_report_format']==offline.BLOCK_REPORT_FORMAT
+        assert row['termination']==coverage[key]['termination'] and row['counts']==coverage[key]['counts']
+        source = search.parts_dir/key/'ROUND_RESULT.json'
+        assert (source.stat().st_mtime_ns,source.read_bytes())==original_stats[key]
+        report = read(search.directory/'reports'/key/'ROUND_RESULT.json')
+        assert report['matched_pr_price']=={key:[dict(status='HOLD')]}
+        atomic(history/'reports'/key/'ROUND_RESULT.json',report)
+    atomic(coverage_file,dict(parts=current['parts']))
+    offline.publish_partition_view(run)
+    assert set(read(result_path)['matched_pr_price'])=={'a','b'}
+    result_mtime = result_path.stat().st_mtime_ns
+    assert not offline.advance_independent(worker,{})
+    offline.publish_partition_view(run)
+    assert read(search.directory/'COVERAGE.json')==current and result_path.stat().st_mtime_ns==result_mtime
+
+
 def test_common_controller_imports_whole_release_with_separate_fixed_root(tmp_path):
     """Both normal optimizer entries import from one release and retain evidence root."""
     from trottertracks import rpe_pbs_offline as offline

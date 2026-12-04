@@ -1432,7 +1432,7 @@ class Completion:
             previous = record.get('shortlist_price_attempt', {})
             job = previous.get('job_id') or record.get('pending_preparation_job')
             row = store.row(job) if job else None
-            revision = ('SHORTLIST_MATCHED_CALIBRATION_REUSE_V3' if self.settings.get('matched_pr_price') is True
+            revision = ('SHORTLIST_ADAPTIVE_PRICE_ROLE_V4' if self.settings.get('adaptive_price_calibration') is True
                         else 'SHORTLIST_DIRECT_RESOLUTION_V1')
             evidence = [self.price_registry_digest(), self.df_price_evidence_snapshot(record), row and row['state'],
                         revision]
@@ -2865,7 +2865,24 @@ class Completion:
                 continue
         return dict(schema='PR_DF_PARTIAL_AXIS_QUOTES_V1', rows=rows) if rows else None
 
-    def df_existing_price_attempt(self, own_input, cell, missing_axes, *, verified_initial_input=None):
+    def df_completed_price_probe(self, directory, stage, source):
+        """Check the successful return and, for distributed work, its accepted owner."""
+        try:
+            receipt = read(directory/(stage+'.RETURN.json'))
+            if (not source or not isinstance(receipt,dict) or receipt.get('returncode')!=0
+                    or receipt.get('signal') is not None or receipt.get('source')!=source):
+                return False
+            distributed = directory/(stage+'.DISTRIBUTED.json')
+            if distributed.is_file():
+                owner = self.df_attempt_observation(distributed)
+                return bool(owner.get('state')=='ACCEPTED' and owner.get('completion_sha256')
+                            and owner.get('job_id') and receipt.get('job_id')==owner['job_id'])
+            return receipt.get('transport')!='distributed' and 'job_id' not in receipt
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def df_existing_price_attempt(self, own_input, cell, missing_axes, *, verified_initial_input=None,
+                                  independent_probe=False):
         """Read scientific ownership of a matching circuit in known run trees."""
         patterns = ('*/df_prices/INPUTS.json',
                     '*/df_price_groups/*/df_prices/INPUTS.json',
@@ -2882,7 +2899,8 @@ class Completion:
                         for stage in ('DF_CALIBRATION','DF_HOLDOUT')
                         for suffix in ('.DISTRIBUTED.json','.STARTED.json','.RETURN.json')):
                     continue
-                for previous in read(path)['cells']:
+                inputs = read(path)
+                for previous in inputs['cells']:
                     old=previous['request']['physical_context']
                     now=cell['request']['physical_context']
                     fields=('physical_candidate','structure','binding','split','price_profile',
@@ -2890,14 +2908,19 @@ class Completion:
                     if not all(now.get(k)==old.get(k) for k in fields):
                         continue
                     stage='DF_CALIBRATION' if previous['role']=='CALIBRATION' else 'DF_HOLDOUT'
-                    if (path == verified_initial_input and previous['role'] == cell['role']
-                            and previous.get('cohort') != cell.get('cohort')
+                    initial = path==verified_initial_input and previous['role']==cell['role']
+                    other_role = (independent_probe and inputs.get('same_step_probe_plan')
+                                  and {previous['role'],cell['role']}=={'CALIBRATION','HOLDOUT'})
+                    if ((initial or other_role) and previous.get('cohort') != cell.get('cohort')
                             and previous.get('seeds') and cell.get('seeds')):
                         initial_seeds = {seed for row in previous['seeds'] for seed in row}
-                        returned = directory/(stage+'.RETURN.json')
-                        if (initial_seeds.isdisjoint(seed for row in cell['seeds'] for seed in row)
-                                and returned.is_file() and read(returned).get('returncode') == 0):
-                            continue
+                        if initial_seeds.isdisjoint(seed for row in cell['seeds'] for seed in row):
+                            if initial:
+                                returned = directory/(stage+'.RETURN.json')
+                                if returned.is_file() and read(returned).get('returncode') == 0:
+                                    continue
+                            elif self.df_completed_price_probe(directory,stage,inputs.get('source')):
+                                continue
                     for suffix in ('.DISTRIBUTED.json','.STARTED.json','.RETURN.json'):
                         marker=directory/(stage+suffix)
                         if marker.exists() and missing_axes.intersection(previous['request']['axes']):
@@ -3278,14 +3301,12 @@ class Completion:
             return observation
 
         def acquire(point,models=None,*,cohort=''):
-            if models is None and not cohort:
-                pc = plan['template_request']['physical_context']
-                family = {k:pc[k] for k in ('binding','split','price_profile','implementation','expected_scalar')}
-                point_key = dict(stage='DF_PRICE_PROBE', family=family, point=point,
-                                 piece_times=adaptive.piece_times(pc['physical_candidate'],pc['structure']['signed_weights']))
-                with self.shared_preparation_lock(point_key):
-                    return acquire_owned(point,models,cohort=cohort)
-            return acquire_owned(point,models,cohort=cohort)
+            pc = plan['template_request']['physical_context']
+            family = {k:pc[k] for k in ('binding','split','price_profile','implementation','expected_scalar')}
+            point_key = dict(stage='DF_PRICE_PROBE', family=family, point=point,
+                             piece_times=adaptive.piece_times(pc['physical_candidate'],pc['structure']['signed_weights']))
+            with self.shared_preparation_lock(point_key):
+                return acquire_owned(point,models,cohort=cohort)
 
         def acquire_owned(point,models=None,*,cohort=''):
             nonlocal new_probe_axes
@@ -3310,7 +3331,8 @@ class Completion:
                 # An additional cohort can follow the verified first cohort
                 # for this point. Other matching attempts retain ownership.
                 initial_input = verified_initial_inputs.get((q, r)) if cohort else None
-                previous=self.df_existing_price_attempt(inp,cell,missing,verified_initial_input=initial_input)
+                previous=self.df_existing_price_attempt(inp,cell,missing,verified_initial_input=initial_input,
+                                                        independent_probe=True)
                 if previous is not None:
                     target = plan.get('matched_R')
                     if target is not None and r != target and role == 'CALIBRATION' and not cohort:

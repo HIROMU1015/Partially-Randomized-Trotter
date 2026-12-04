@@ -21,6 +21,10 @@ import time
 from .rpe_q3_worker import atomic, digest, read
 
 
+BLOCK_REPORT_FORMAT = 2
+PARTITION_REPORT_FORMAT = 2
+
+
 def delta_export_enabled(plan):
     return (plan.get('round', {}).get('executor', {}).get('distributed') or {}).get('offline_export_delta') is True
 
@@ -1310,6 +1314,7 @@ class OfflineSearch:
 
         self.plan, self.profile = plan, deepcopy(profile)
         self.independent = independent_plan(plan)
+        self._refresh_saved_reports = self.independent
         if self.independent and profile['pbs'].get('compute_storage_sampling'):
             self.profile['pbs']['independent_storage_sample'] = str(Path(directory)/'STORAGE_USAGE_GATEWAY.json')
         self.parts = pbs_units(plan)
@@ -1794,7 +1799,7 @@ class OfflineSearch:
                 previous = status['parts'].get(part.name,{})
                 observed = dict(counts=counts,termination=None,
                     export_hold='SAME_RUN_RELEASE_EXPORT_DEFERRED')
-                for name in ('reports','report_revision','block_status'):
+                for name in ('reports','report_revision','block_report_format','block_status'):
                     if name in previous:
                         observed[name]=previous[name]
                 if previous != observed:
@@ -2955,6 +2960,73 @@ class OfflineSearch:
                 return self._record_coverage(part)
         return self._record_coverage(part)
 
+    def _block_reports(self, part, previous):
+        """Refresh derived reports under EXPORT.lock, without examining the work ledger."""
+        reports = self.directory/'reports'/part.name
+        reports.mkdir(parents=True, exist_ok=True)
+        observed = {}
+        changed = False
+        names = ('SCOPE_MAP.json','ROUND_RESULT.json')
+        for name in names:
+            source, target = part/name, reports/name
+            if not source.is_file():
+                continue
+            source_mtime = source.stat().st_mtime_ns
+            current_format = name != 'ROUND_RESULT.json' or previous.get('block_report_format')==BLOCK_REPORT_FORMAT
+            if target.is_file() and target.stat().st_mtime_ns==source_mtime and current_format:
+                continue
+            temporary = target.with_suffix('.tmp')
+            if name == 'ROUND_RESULT.json':
+                atomic(temporary,compact_block_report(read(source)))
+                os.utime(temporary,ns=(source_mtime,source_mtime))
+            else:
+                try:
+                    temporary.unlink(missing_ok=True)
+                    os.link(source,temporary)
+                except OSError:
+                    shutil.copy2(source,temporary)
+            temporary.replace(target)
+            changed = True
+        stats = {name:(reports/name).stat() for name in names if (reports/name).is_file()}
+        observed['reports'] = {name:info.st_size for name,info in stats.items()}
+        # A format upgrade can change the transferred report at the same source mtime.
+        observed['report_revision'] = max(max((info.st_mtime_ns for info in stats.values()),default=0),
+                                          previous.get('report_revision',0)+int(changed))
+        if 'ROUND_RESULT.json' in stats:
+            if (part/'ROUND_RESULT.json').is_file():
+                observed['block_report_format'] = BLOCK_REPORT_FORMAT
+            elif 'block_report_format' in previous:
+                observed['block_report_format'] = previous['block_report_format']
+        return observed
+
+    def refresh_saved_block_reports(self):
+        """Refresh known blocks on restart, including blocks that have already finished."""
+        coverage = self.directory/'COVERAGE.json'
+        if not coverage.is_file():
+            self._refresh_saved_reports = False
+            return
+        with (self.directory/'EXPORT.lock').open('a+b') as lock:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            status = read(coverage)
+            changed = False
+            for unit in self.parts:
+                key = unit['id']
+                previous = status['parts'].get(key)
+                part = self.parts_dir/key
+                if (previous is None or previous.get('block_report_format')==BLOCK_REPORT_FORMAT
+                        or not (part/'ROUND_RESULT.json').is_file()):
+                    continue
+                status['parts'][key] = dict(previous,**self._block_reports(part,previous))
+                changed = True
+            if changed:
+                status['changes'] += 1
+                atomic(coverage,status)
+                self.revision += 1
+        self._refresh_saved_reports = False
+
     def _record_coverage(self, part):
         path = self.directory/'COVERAGE.json'
         status = read(path) if path.exists() else dict(changes=0, parts={})
@@ -3007,33 +3079,7 @@ class OfflineSearch:
             status_path=part/'BLOCK_STATUS.json'
             if status_path.is_file():
                 observed['block_status']=read(status_path)
-            reports = self.directory/'reports'/part.name
-            reports.mkdir(parents=True, exist_ok=True)
-            # A compact per-block map / summary is sufficient for fleet
-            # status. Original results remain available by exact job identity.
-            for name in ('SCOPE_MAP.json','ROUND_RESULT.json'):
-                source = part/name
-                if not source.is_file():
-                    continue
-                target = reports/name
-                if target.exists() and target.stat().st_mtime_ns == source.stat().st_mtime_ns:
-                    continue
-                temporary = target.with_suffix('.tmp')
-                if name == 'ROUND_RESULT.json':
-                    source_mtime=source.stat().st_mtime_ns
-                    atomic(temporary,compact_block_report(read(source)))
-                    os.utime(temporary,ns=(source_mtime,source_mtime))
-                else:
-                    try:
-                        temporary.unlink(missing_ok=True)
-                        os.link(source,temporary)
-                    except OSError:
-                        shutil.copy2(source,temporary)
-                temporary.replace(target)
-            observed['reports'] = {name: (reports/name).stat().st_size
-                                   for name in ('SCOPE_MAP.json','ROUND_RESULT.json') if (reports/name).is_file()}
-            observed['report_revision'] = max(((reports/name).stat().st_mtime_ns
-                                               for name in observed['reports']), default=0)
+            observed.update(self._block_reports(part,status['parts'].get(part.name,{})))
         if status['parts'].get(part.name) != observed:
             status['parts'][part.name] = observed
             status['changes'] += 1
@@ -3050,6 +3096,13 @@ def advance_independent(worker, control):
     marker = worker.directory/'INDEPENDENT_ACTIVE'
     active = False
     coverage = search.directory/'COVERAGE.json'
+    if getattr(search,'_refresh_saved_reports',False) and time.monotonic()>=getattr(search,'_report_refresh_after',0):
+        try:
+            search.refresh_saved_block_reports()
+        except (OSError,ValueError,KeyError,TypeError) as error:
+            from .rpe_q3_worker import event
+            search._report_refresh_after = time.monotonic()+30
+            event(worker.profile, 'PBS_INDEPENDENT_REPORT_REFRESH_PENDING', reason=str(error))
     if search.process is None and not search.pending() and coverage.is_file():
         saved = read(coverage).get('parts', {})
         if (all_parts_finished(search.plan, saved)
@@ -3394,7 +3447,8 @@ def publish_partition_view(run, *, locked=False):
                     for part in pbs_units(plan)]
     files=[run/'SCOPE_MAP_CENTRAL.json',run/'ROUND_RESULT_CENTRAL.json']
     files.extend(root/name for _,root in report_paths for name in ('SCOPE_MAP.json','ROUND_RESULT.json'))
-    revision = [[str(path),path.stat().st_mtime_ns,path.stat().st_size] for path in files if path.is_file()]
+    revision = [['partition_report_format',PARTITION_REPORT_FORMAT]]
+    revision += [[str(path),path.stat().st_mtime_ns,path.stat().st_size] for path in files if path.is_file()]
     revision += [[key,row.get('termination')] for key,row in sorted(coverage.items()) if row.get('termination')]
     status=optional(run/'PBS_PARTITION_STATUS.json') or {}
     result_path = run/'ROUND_RESULT.json'
