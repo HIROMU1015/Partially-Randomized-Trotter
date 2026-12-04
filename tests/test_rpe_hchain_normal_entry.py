@@ -1065,6 +1065,22 @@ def test_new_local_only_scope_needs_no_pbs_gateway(tmp_path):
     assert 'pbs_offline_search' not in spec['hchain']
 
 
+def test_q3_evaluation_policy_is_fixed_on_the_normal_scope(tmp_path):
+    from trottertracks.rpe_q3_evaluation import ADAPTIVE
+
+    _, options = fixed_scope(tmp_path)
+    options['pbs_nodes'] = 0
+    round_path = tmp_path/'template.json'
+    central.write(round_path, dict(max_new_q3_per_method={'FULL_PF': 0}, executor=dict(
+        scheduler='concurrent', distributed=dict(local_worker=dict(host_id='local', slots=1)))))
+    config = dict(hchain=options, round=str(round_path))
+    _, spec, canonical = scope.resolve(config, dict(action='preview',
+        scope=dict(system='H8', q3_evaluation_policy=ADAPTIVE)))
+    assert canonical['q3_evaluation_policy'] == spec['executor']['q3_evaluation_policy'] == ADAPTIVE
+    assert 'q3_evaluation_policy' not in scope.resolve(config, dict(action='preview',
+        scope=dict(system='H8')))[1]['executor']
+
+
 def test_new_non_pbs_scope_selects_only_explicit_relay_hosts(tmp_path):
     _, options = fixed_scope(tmp_path)
     options['pbs_nodes'] = 0

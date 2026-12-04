@@ -152,7 +152,8 @@ def resolve(config, request):
     scope = deepcopy(request.get('scope') or {})
     keys(scope, {'system', 'methods', 'per_method', 'shots', 'stop', 'preparation_budgets', 'scaled_shots', 'widths_to_two',
                  'adaptive_kappa', 'adaptive_shots', 'adaptive_price_calibration', 'adaptive_price_validation',
-                 'pbs_walltime_overrides', 'execution_hosts', 'exploration_order', 'pbs_reservations', 'optimization_rule'}, 'scope')
+                 'pbs_walltime_overrides', 'execution_hosts', 'exploration_order', 'pbs_reservations', 'optimization_rule',
+                 'q3_evaluation_policy'}, 'scope')
     problem = load(config['problem']); spec = load(config['round'])
     if config.get('release_worker_policy'):
         from .rpe_release_registry import common_worker_policy
@@ -274,6 +275,14 @@ def resolve(config, request):
     if 'max_new_q3_per_method' in spec:
         spec['max_new_q3_per_method'] = {m: spec['max_new_q3_per_method'].get(m, 0) for m in methods}
     canonical = dict(methods=methods, per_method={}, shots=scope.get('shots', 'auto'), stop=scope.get('stop', {}))
+    if 'q3_evaluation_policy' in scope:
+        from .rpe_q3_evaluation import policy as evaluation_policy
+        try:
+            selected_evaluation = evaluation_policy(scope['q3_evaluation_policy'])
+        except ValueError as error:
+            raise RequestError('scope.q3_evaluation_policy', str(error)) from error
+        spec.setdefault('executor', {})['q3_evaluation_policy'] = selected_evaluation
+        canonical['q3_evaluation_policy'] = selected_evaluation
     for flag in ('adaptive_kappa','adaptive_shots','adaptive_price_calibration','adaptive_price_validation'):
         if flag in scope:
             canonical[flag] = scope[flag]
@@ -595,6 +604,10 @@ def resolve(config, request):
         spec['science_approved'] = True
     if 'pbs_walltime_overrides' in scope:
         canonical['pbs_walltime_overrides'] = overrides
+    if spec.get('executor', {}).get('q3_evaluation_policy'):
+        rule = spec.get('search_overrides', {}).get('rule', problem['search'].get('rule'))
+        if rule != 'RPE_SCALED_SHOTS_V1':
+            raise RequestError('scope.q3_evaluation_policy', 'the selected search must use scaled shots')
     return problem, spec, canonical
 
 @contextmanager

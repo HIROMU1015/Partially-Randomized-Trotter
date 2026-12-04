@@ -125,6 +125,9 @@ def main():
         dry = adapter_output / 'DRY_CHECK.json'
         if dry.is_file():
             result['adapter_result'] = json.loads(dry.read_text())
+        policy = (request.get('execution_profile') or {}).get('q3_evaluation_policy')
+        if policy and process.returncode == 0 and result.get('adapter_result', {}).get('q3_evaluation_policy') != policy:
+            raise ValueError('Worker adapter did not recognize the selected Q3 evaluation policy')
         if process.returncode == 0 and result.get('adapter_result', {}).get('status') == 'DRY_CHECK_PASS':
             result['status'] = 'REAL_HOST_DRY_CHECK_PASS'
         else:

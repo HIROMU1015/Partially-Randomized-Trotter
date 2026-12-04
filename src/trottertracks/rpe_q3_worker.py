@@ -514,6 +514,9 @@ def validate_completed(profile, assignment, attempt):
         raise ValueError('Nonzero adapter exit cannot authorize a successful outcome')
     if observed.get('request_id') != assignment['job_id'] or observed.get('route') != assignment['request']['route']['kind']:
         raise ValueError('Outcome job/route differs')
+    evaluation_policy = (assignment['request'].get('execution_profile') or {}).get('q3_evaluation_policy')
+    if evaluation_policy and observed.get('q3_evaluation_policy') != evaluation_policy:
+        raise ValueError('Outcome differs from the requested Q3 evaluation policy')
     # Identity and numerical contract are checked again by the controller's ingest.
     if observed.get('status') not in ('MODEL_BOUND_MEETS_ADOPTED_THRESHOLD', 'MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD', 'INCONCLUSIVE', 'UNKNOWN'):
         raise ValueError('Unsupported outcome status')
@@ -545,8 +548,14 @@ def supervise(attempt):
         resolved = validate_assignment(profile, assignment, **({'runtime_cache':runtime_cache} if runtime_cache is not None else {}))
         exclusive(attempt / 'RESOLVED_REQUEST.json', resolved)
         dry = attempt / '_dry_check'; dry.mkdir()
-        if _run_adapter(profile, attempt, 'dry-check', dry) != 0 or read(dry / 'DRY_CHECK.json').get('status') != 'DRY_CHECK_PASS':
+        if _run_adapter(profile, attempt, 'dry-check', dry) != 0:
             raise ValueError('Existing adapter dry-check failed')
+        checked = read(dry / 'DRY_CHECK.json')
+        if checked.get('status') != 'DRY_CHECK_PASS':
+            raise ValueError('Existing adapter dry-check failed')
+        evaluation_policy = (resolved.get('execution_profile') or {}).get('q3_evaluation_policy')
+        if evaluation_policy and checked.get('q3_evaluation_policy') != evaluation_policy:
+            raise ValueError('Worker adapter did not recognize the selected Q3 evaluation policy')
         # Recheck the supplied fixed bytes immediately before the scientific launch.
         validate_assignment(profile, assignment, **({'runtime_cache':runtime_cache} if runtime_cache is not None else {}))
         PBSAttempt.before_launch(attempt, PBSAttempt.local_supervisor(attempt), exclusive)

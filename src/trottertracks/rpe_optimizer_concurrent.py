@@ -416,9 +416,12 @@ class ConcurrentExecutor(O.Executor):
     def __init__(self,*args,budgets=None,science_approved=True,dp_workers=None,prefix_cache_directory=None,
                  prefix_checkpoint_rounds=None,prefix_cache_max_bytes=None,prefix_selective_checkpoint_rounds=(),
                  prefix_selective_window_seconds=None,compact_q3_evidence=False,parallel_dp_residual=False,
-                 profile_dp_residual=False,persistent_dp_residual_pool=False,large_shot_bounds=False,**kwargs):
+                 profile_dp_residual=False,persistent_dp_residual_pool=False,large_shot_bounds=False,
+                 q3_evaluation_policy=None,**kwargs):
         super().__init__(*args,**kwargs)
         from .rpe_plan_history_cache import HistoryInventory
+        from .rpe_q3_evaluation import policy
+        self.q3_evaluation_policy=policy(q3_evaluation_policy)
         self.prior_history_inventory = HistoryInventory()
         if dp_workers is not None and (type(dp_workers)is not int or dp_workers<1):
             raise ValueError('Positive integer dp_workers required')
@@ -922,6 +925,8 @@ class ConcurrentExecutor(O.Executor):
             execution['compact_q3_evidence'] = True
         if self.large_shot_bounds and req.get('origin', {}).get('kind') == 'RPE_SCALED_SHOTS_V1':
             execution['large_shot_bounds'] = True
+        if getattr(self,'q3_evaluation_policy',None) and req.get('origin', {}).get('kind') == 'RPE_SCALED_SHOTS_V1':
+            execution['q3_evaluation_policy'] = self.q3_evaluation_policy
         return req
 
     def prefetch_state(self):

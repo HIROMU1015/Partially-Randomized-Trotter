@@ -37,6 +37,10 @@ import sys
 import time
 from types import SimpleNamespace as NS
 
+_evaluation_path=Path(__file__).resolve().parents[1]/'src/trottertracks/rpe_q3_evaluation.py'
+_evaluation_spec=importlib.util.spec_from_file_location('_q3_evaluation_policy',_evaluation_path)
+EVALUATION=importlib.util.module_from_spec(_evaluation_spec);_evaluation_spec.loader.exec_module(EVALUATION)
+
 _timing_path=Path(__file__).resolve().parents[1]/'src/trottertracks/rpe_q3_timing.py'
 _timing_spec=importlib.util.spec_from_file_location('_q3_operational_timing',_timing_path)
 TIMING=importlib.util.module_from_spec(_timing_spec);_timing_spec.loader.exec_module(TIMING)
@@ -304,13 +308,7 @@ def build(view, request):
 
 
 def count_bounds(shots, frontier=8192):
-    cells = [(r['N_X'] + 1) * (r['N_Y'] + 1) for r in shots]
-    states, pairs = min(cells[0], frontier), cells[0]
-    for c in cells[1:]:
-        pairs += states * c
-        states = min(frontier, states * c)
-    return dict(maximum_round_outcomes=max(cells), verification_pairs_upper=sum(a * b for a, b in zip(cells, cells[1:])),
-                transition_pairs_upper=pairs)
+    return EVALUATION.count_bounds(shots, frontier)
 
 
 def in_scope(bounds, options):
@@ -332,6 +330,22 @@ def finite_support_requested(request, case):
             and request.get('origin', {}).get('kind') == 'RPE_SCALED_SHOTS_V1'
             and request['origin'].get('M') in (11, 12, 13)
             and finite_support_kernel().supports(case['allocation']['shots']))
+
+
+def select_evaluator(request, case, inputs, bounds):
+    """Build the same evaluator selection for readiness, execution and collection."""
+    options = inputs['options']
+    old_scope = in_scope(bounds, options)
+    if not EVALUATION.request_policy(request):
+        return old_scope, not old_scope and finite_support_requested(request, case)
+    if request.get('origin', {}).get('kind') != 'RPE_SCALED_SHOTS_V1':
+        raise ValueError('Adaptive Q3 evaluation requires scaled-shot inputs')
+    shots = case['allocation']['shots']
+    workload = count_bounds(shots, options['total_state_refinement']['maximum_frontier_states'])
+    if EVALUATION.large_workload(workload):
+        return old_scope, finite_support_kernel().supports(shots)
+    inputs['options'] = EVALUATION.count_options(options, workload)
+    return True, False
 
 
 def finite_support_input(case, inputs, route, binding, packet_view, source):
@@ -556,7 +570,8 @@ def extend_prdf_intake(module):
     module.U.metadata = scope['metadata']
 
 
-def route(view, kind, route_views=None, *, extended_horizon=False, max_width_source=None):
+def route(view, kind, route_views=None, *, extended_horizon=False, max_width_source=None,
+          adaptive_evaluation=False):
     """(metadata, installed-context, supervise, validate, bounds) of an existing route, loaded unchanged."""
     if kind == 'pf_b_pf6':
         F = load(view, '_rpe_opt_pf6', 'scripts/run_pf6_cost_budget_q3_fixed.py');F.check_source()
@@ -588,14 +603,22 @@ def route(view, kind, route_views=None, *, extended_horizon=False, max_width_sou
             package='_rpe_max_width_q3'
             if package not in sys.modules:
                 module=types.ModuleType(package);module.__path__=[str(dirname)];sys.modules[package]=module
-            maximum=importlib.import_module(package+'.pr_df_max_width')
             root=Path(__file__).resolve().parents[1]
             for name in ('scripts/run_rpe_optimizer_q3_job.py','src/trottertracks/pr_df_max_width.py',
                          'src/trottertracks/pr_rpe_rmse.py','src/trottertracks/pr_rpe_signal_plan.py',
                          'src/trottertracks/rpe_scope_map.py','src/trottertracks/pf_pr_rpe_pipeline.py',
                          'src/trottertracks/h4_df10_rpe_connection.py','src/trottertracks/c1_stage3_accuracy.py'):
-                if subprocess.check_output(['git','show',max_width_source+':'+name],cwd=root)!=(root/name).read_bytes():
+                if adaptive_evaluation and name == 'scripts/run_rpe_optimizer_q3_job.py':
+                    continue  # The current evaluation adapter is fixed by its own worker manifest.
+                source_bytes = subprocess.check_output(['git','show',max_width_source+':'+name],cwd=root)
+                if adaptive_evaluation and name == 'src/trottertracks/rpe_scope_map.py':
+                    # The mapper imports these exact arithmetic helpers from its original SOURCE.
+                    frozen_scope = types.ModuleType(package+'.rpe_scope_map')
+                    exec(compile(source_bytes, max_width_source+':'+name, 'exec'), frozen_scope.__dict__)
+                    sys.modules[frozen_scope.__name__] = frozen_scope
+                elif source_bytes!=(root/name).read_bytes():
                     raise ValueError('Fixed max-width Q3 caller differs: '+name)
+            maximum=importlib.import_module(package+'.pr_df_max_width')
             maximum.install_q3(W,(view,))
         if extended_horizon:
             extend_prdf_intake(W)
@@ -866,7 +889,11 @@ def main():
             for key in loc.get('selector',[]):cfg=cfg[key]
             if cfg['spec'].get('A_release')!=maximum_source or cfg['spec'].get('schedule_adapter')!='A_PR_DF_REQUESTED_MAX_WIDTH_V1':
                 raise ValueError('Q3 configuration differs from selected max-width mapper')
-        r = route(view, kind, route_views, extended_horizon=df_extension, max_width_source=maximum_source)
+        adaptive_evaluation = EVALUATION.request_policy(request) is not None
+        route_options = dict(extended_horizon=df_extension, max_width_source=maximum_source)
+        if adaptive_evaluation:
+            route_options['adaptive_evaluation'] = True
+        r = route(view, kind, route_views, **route_options)
         extension = None
         if M == 13:
             if len(inputs['options']['phase_radii']) != 14:
@@ -874,9 +901,8 @@ def main():
             extension = extended_risk_bound(r, route_views)
         stage(out, 'CASE_BUILT', template=inputs['template_source'])
         bounds = r.bounds(case['allocation']['shots'])
-        old_scope = in_scope(bounds, inputs['options'])
-        finite_support = not old_scope and finite_support_requested(request, case)
-        if not (old_scope or finite_support):
+        count_scope, finite_support = select_evaluator(request, case, inputs, bounds)
+        if not (count_scope or finite_support):
             outcome = dict(status='UNKNOWN', reason='COUNT_ONLY_SCOPE_EXCEEDED', bounds=bounds, MSE_lower=None, MSE_upper=None,
                            scientific_evaluation_calls=0, identity=None)
         else:
@@ -953,6 +979,8 @@ def main():
             if extension is not None:
                 outcome['horizon_risk_source'] = M13_RISK
     outcome.update(request_id=request['request_id'], route=kind, mode=a.mode, finished_UTC=utc())
+    if evaluation_policy := EVALUATION.request_policy(request):
+        outcome['q3_evaluation_policy'] = evaluation_policy
     if a.mode == 'collect' and outcome.get('reason') == 'NO_WORKER_ARTIFACT_TO_COLLECT':
         # Nothing to validate: leave no OUTCOME so the executor reports the job for review (no automatic retry).
         (out / 'COLLECT_ATTEMPT.json').write_text(json.dumps(outcome) + '\n');stage(out, 'JOB_END', status='NO_ARTIFACT')

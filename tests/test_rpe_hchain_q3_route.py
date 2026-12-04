@@ -4,6 +4,7 @@ from fractions import Fraction
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -26,27 +27,86 @@ def write(path, data):
     return hashlib.sha256(raw).hexdigest()
 
 
-def prepared(tmp_path, cid, *, owner="fixture"):
+def prepared(tmp_path, cid, *, owner="fixture", horizon=0):
     inputs = tmp_path / cid
     inputs.mkdir()
     config, signals, prices = (inputs / name for name in ("configuration", "signals", "prices"))
     binding = dict(system="H8", rank=28, hamiltonian="synthetic")
-    config_sha = write(config, dict(id=cid, spec=dict(binding=binding, M=0, formula="S2", L_D=4),
-                                   rounds=[dict(m=0, q_PF=1, R_outer=1, actual_delta_pf=0.1)]))
-    signals_sha = write(signals, dict(M=0, h=0.1, target=-1.0, status="SIGNAL_PACKETS_READY",
+    config_sha = write(config, dict(id=cid, spec=dict(binding=binding, M=horizon, formula="S2", L_D=4),
+                                   rounds=[dict(m=m, q_PF=1, R_outer=1, actual_delta_pf=0.1)
+                                           for m in range(horizon + 1)]))
+    signals_sha = write(signals, dict(M=horizon, h=0.1, target=-1.0, status="SIGNAL_PACKETS_READY",
                                     scope_owner=owner, run_id=owner, compiler="test",
-                                    methods={"PR-DF": [dict(m=0, candidate=dict(q=1, R_outer=1,
-                                        formula="S2", prefix=4), signal=dict(raw=dict(real=1.0, imag=0.0)))]}))
+                                    methods={"PR-DF": [dict(m=m, candidate=dict(q=1, R_outer=1,
+                                        formula="S2", prefix=4), signal=dict(raw=dict(real=1.0, imag=0.0)))
+                                        for m in range(horizon + 1)]}))
     entry = dict(configuration=str(config), configuration_sha256=config_sha,
                  configuration_id=cid, signal_packet=str(signals), signal_packet_sha256=signals_sha)
-    axes = [dict(m=0, axis=axis, kind="DIRECT_COMPILED_RZ", price_evidence={"fixture": True},
-                 status="ADMITTED", unit_price_RZ=10) for axis in ("X", "Y")]
+    axes = [dict(m=m, axis=axis, kind="DIRECT_COMPILED_RZ", price_evidence={"fixture": True},
+                 status="ADMITTED", unit_price_RZ=10) for m in range(horizon + 1) for axis in ("X", "Y")]
     write(prices, dict(compiler="test", signal_packet_sha256=signals_sha,
                        methods={"PR-DF": dict(entry, axes=axes)}))
     route = hchain.prepared_route(entry, prices, owner=owner, target=-1.0, binding=binding,
                                   interpreter=sys.executable)
     shutil.rmtree(inputs)
     return route
+
+
+@pytest.mark.parametrize(("shots", "evaluator"), [(2, "RPE_COUNT_DP"), (128, "RPE_FINITE_SUPPORT_MSE_V1")])
+def test_adaptive_scoped_q3_executes_and_collects_the_same_evaluator(tmp_path, shots, evaluator):
+    from test_rpe_large_shot_bounds import FIXTURE
+    from trottertracks.rpe_q3_evaluation import ADAPTIVE
+
+    if not (FIXTURE/'src/trottertracks/rpe_total_risk.py').is_file():
+        pytest.skip('requires the fixed risk SOURCE')
+    route = dict(prepared(tmp_path, "case", horizon=1), view=str(FIXTURE))
+    request = dict(request_id="synthetic", method="PR_DF", configuration_id="case", route=route,
+                   N_X=[shots]*2, N_Y=[shots]*2, cost=40*shots, expected=dict(configuration_id="case", M=1),
+                   origin=dict(kind="RPE_SCALED_SHOTS_V1", M=1),
+                   execution_profile=dict(q3_evaluation_policy=ADAPTIVE))
+    request_path, output = tmp_path/'request.json', tmp_path/'output'
+    write(request_path,request)
+    output.mkdir()
+    command = [sys.executable, '-B', str(ROOT/'scripts/run_rpe_optimizer_q3_job.py'),
+               '--request', str(request_path), '--output', str(output), '--mode']
+    subprocess.run([*command,'dry-check'], check=True, timeout=30)
+    dry = json.loads((output/'DRY_CHECK.json').read_bytes())
+    assert dry['scientific_evaluation_calls'] == 0
+    assert (dry['q3_evaluation_policy'], dry['evaluator']) == (ADAPTIVE, evaluator)
+    subprocess.run([*command,'execute'], check=True, timeout=60)
+    outcome = (output/'OUTCOME.json').read_bytes()
+    assert json.loads(outcome)['evaluator'] == evaluator
+    subprocess.run([*command,'collect'], check=True, timeout=30)
+    assert (output/'OUTCOME.json').read_bytes() == outcome
+    if shots == 128:
+        proof_path = output/'HCHAIN_RESULT.json'
+        proof = json.loads(proof_path.read_bytes())
+        proof['result']['MSE_upper'] = 0
+        write(proof_path,proof)
+        failed = subprocess.run([*command,'collect'], capture_output=True, text=True, timeout=30)
+        assert failed.returncode != 0
+        assert 'Collected scoped Q3 finite-support proof differs' in failed.stderr
+
+
+def test_historical_q3_uses_the_shared_workload_in_an_adaptive_request():
+    from trottertracks.rpe_q3_evaluation import ADAPTIVE
+
+    adapter = runpy.run_path(str(ROOT/'scripts/run_rpe_optimizer_q3_job.py'))
+    options = dict(maximum_round_outcomes=4225, maximum_verification_pairs=55043173,
+                   total_state_refinement=dict(maximum_frontier_states=8192,
+                                               maximum_transition_pairs=141559036))
+    request = dict(origin=dict(kind='RPE_SCALED_SHOTS_V1', M=1),
+                   execution_profile=dict(q3_evaluation_policy=ADAPTIVE))
+    for n, expected in ((65,(True,False)),(128,(False,True))):
+        shots = [dict(m=m,N_X=n,N_Y=n) for m in range(2)]
+        case = dict(allocation=dict(shots=shots))
+        bounds = adapter['count_bounds'](shots)
+        inputs = dict(options=options)
+        assert adapter['select_evaluator'](request,case,inputs,bounds) == expected
+        if n == 65:
+            assert inputs['options']['maximum_round_outcomes'] == 4356
+            assert options['maximum_round_outcomes'] == 4225
+            assert adapter['select_evaluator']({},case,dict(options=options),bounds) == (False,False)
 
 
 @pytest.mark.parametrize("cas", [False, True])

@@ -438,10 +438,20 @@ if not (supported_horizon(request, horizon) if supported_horizon else horizon is
     print(json.dumps(dict(reason='OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN', M=horizon)))
 else:
     case, inputs = adapter['scoped_case'](view, request)
-    implementation = adapter['route'](view, route['kind'], views)
+    select = adapter.get('select_evaluator')
+    policy = request.get('execution_profile', {}).get('q3_evaluation_policy')
+    options = (dict(adaptive_evaluation=True, max_width_source=route.get('max_width_source'),
+                    extended_horizon=horizon == 13 and route['kind'] in ('prdf_d2_split','prdf_d2_common_entry'))
+               if select and policy else {})
+    implementation = adapter['route'](view, route['kind'], views, **options)
     bounds = implementation.bounds(case['allocation']['shots'])
     supported = adapter.get('finite_support_requested')
-    if not adapter['in_scope'](bounds, inputs['options']) and not (supported and supported(request, case)):
+    if select is None:
+        count_ok = adapter['in_scope'](bounds, inputs['options'])
+        finite_ok = not count_ok and bool(supported and supported(request, case))
+    else:
+        count_ok, finite_ok = select(request, case, inputs, bounds)
+    if not (count_ok or finite_ok):
         print(json.dumps(dict(reason='COUNT_ONLY_SCOPE_EXCEEDED', bounds=bounds,
                               limits={key: inputs['options'][key] for key in
                                       ('maximum_round_outcomes', 'maximum_verification_pairs')},

@@ -161,7 +161,8 @@ def resolve(config, requested):
     keys(requested, {"scope", "instruction", "action", "release", "run_id"}, "request")
     scope = requested["scope"]
     keys(scope, {"system", "methods", "stop", "preparation_budgets", "execution_hosts", "pbs_reservations",
-                 "adaptive_shots", "adaptive_price_calibration", "adaptive_kappa_planning", "adaptive_kappa", "widths_to_two"}, "scope")
+                 "adaptive_shots", "adaptive_price_calibration", "adaptive_kappa_planning", "adaptive_kappa", "widths_to_two",
+                 "q3_evaluation_policy"}, "scope")
     try:
         settings = deepcopy(config["hchain"])
         if "adaptive_price_calibration" in scope:
@@ -319,6 +320,11 @@ def resolve(config, requested):
             raise ValueError('Declare batch_sizes for the fixed preparation stages')
         canonical = dict(system=system, methods=methods, hchain_scope=frozen, execution_hosts=host_ids,
                          preparation_budgets=prep, stop=stop)
+        if "q3_evaluation_policy" in scope:
+            from .rpe_q3_evaluation import policy as evaluation_policy
+            selected_evaluation = evaluation_policy(scope['q3_evaluation_policy'])
+            spec['executor']['q3_evaluation_policy'] = selected_evaluation
+            canonical['q3_evaluation_policy'] = selected_evaluation
         if "adaptive_shots" in scope:
             canonical["adaptive_shots"] = scope["adaptive_shots"]
         if "adaptive_price_calibration" in scope:

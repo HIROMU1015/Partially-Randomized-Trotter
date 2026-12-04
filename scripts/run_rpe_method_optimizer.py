@@ -191,6 +191,9 @@ def make_executor(root, run, routes, expected, problem, spec):
         prior_q3_holds = [partition_recovery(hold) for hold in prior_q3_holds]
     scheduler=options.get('scheduler','legacy')
     if scheduler not in('legacy','concurrent'):raise ValueError('Unknown executor.scheduler')
+    evaluation_policy = options.get('q3_evaluation_policy')
+    if evaluation_policy is not None and scheduler != 'concurrent':
+        raise ValueError('Adaptive Q3 evaluation requires the concurrent executor')
     budgets=spec['max_new_q3_per_method']
     approved=spec.get('science_approved',any(v not in(0,None)for v in budgets.values()))
     if any(v=='UNLIMITED'for v in budgets.values())and spec.get('science_approved')is not True:
@@ -215,6 +218,8 @@ def make_executor(root, run, routes, expected, problem, spec):
         if cache is not None and not Path(cache).is_absolute():cache=str(run/cache)
         executor_class=C.DistributedExecutor if options.get('distributed') is not None else C.ConcurrentExecutor
         extra = {}
+        if evaluation_policy is not None:
+            extra['q3_evaluation_policy'] = evaluation_policy
         if executor_class is C.DistributedExecutor:
             distributed = options['distributed']
             if distributed.get('pbs_held_methods') and not getattr(executor_class, 'supports_pbs_method_holds', False):

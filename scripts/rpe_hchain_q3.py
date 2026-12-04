@@ -27,6 +27,14 @@ METHODS = {"Full PF": "deterministic", "B0I": "deterministic", "PR-DF": "ideal_f
 EPSILON = "0.00159360010199040"
 
 
+def load_q3_helper(name):
+    path = Path(__file__).resolve().parents[1] / 'src' / 'trottertracks' / (name + '.py')
+    spec = importlib.util.spec_from_file_location('_hchain_' + name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def read(path):
     return json.loads(path.read_bytes())
 
@@ -417,12 +425,52 @@ def outcome(request, proof):
             wanted = "INCONCLUSIVE"
     if status != wanted:
         raise ValueError("Scoped Q3 verdict differs from the fixed MSE threshold")
+    result_meta = {}
+    if evaluation_policy := proof.get('source', {}).get('q3_evaluation_policy'):
+        result_meta.update(q3_evaluation_policy=evaluation_policy, evaluator=proof['source']['evaluator'])
     return dict(request_id=request["request_id"], route=KIND, identity=proof["identity"],
-                status=status, MSE_lower=lower, MSE_upper=upper, scientific_evaluation_calls=1)
+                status=status, MSE_lower=lower, MSE_upper=upper, scientific_evaluation_calls=1,
+                **result_meta)
+
+
+def fixed_risk_imports(request):
+    view = Path(request["route"]["view"]).resolve()
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=view, text=True).strip()
+    if (head != RISK_COMMIT
+            or subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "src"], cwd=view).returncode):
+        raise ValueError("Scoped Q3 risk source differs from the fixed checkout")
+    sys.path.insert(0, str(view / "src"))
+
+
+def finite_support_result(kernel, name, rows, h, target, certificates=None):
+    from trottertracks import rpe_deterministic_risk as D, rpe_total_risk as R
+
+    threshold = Fraction(EPSILON) ** 2
+    if certificates is None:
+        certificates = kernel.evaluate_certificates(
+            rows, h=h, target=target, probability_rule=D.EXACT_AFFINE, threshold=threshold, risk=D, total=R)
+    cap, _ = R.loss_range(h, target)
+    if any(exact_price(cert['loss_cap']) != cap for cert in certificates):
+        raise ValueError('Scoped Q3 finite-support loss cap differs from the fixed input')
+    report = kernel.combine(certificates, threshold, expected_rounds=len(rows))
+    return dict(report, method=name, certificates=certificates)
 
 
 def run(request, output, mode):
     name, rows, shots, h, target, source, identity = request_inputs(request)
+    kernel = None
+    if (request.get('execution_profile') or {}).get('q3_evaluation_policy') is not None:
+        evaluation = load_q3_helper('rpe_q3_evaluation')
+        selected_policy = evaluation.request_policy(request)
+        if request.get('origin', {}).get('kind') != 'RPE_SCALED_SHOTS_V1':
+            raise ValueError('Adaptive Q3 evaluation requires scaled-shot inputs')
+        raw_rows = [dict(m=row['m'], N_X=n, N_Y=n, raw=row['signal']['raw'])
+                    for row, n in zip(rows, shots, strict=True)]
+        candidate_kernel = load_q3_helper('rpe_large_shot_bounds')
+        if evaluation.use_finite_support(raw_rows, candidate_kernel):
+            kernel = candidate_kernel
+        source.update(q3_evaluation_policy=selected_policy,
+                      evaluator=kernel.SCHEMA if kernel else 'RPE_COUNT_DP')
     format=request.get('hchain_proof_storage')
     if format not in (None,'GZIP_JSON_V1'):
         raise ValueError('Unknown H-chain proof storage format')
@@ -435,6 +483,11 @@ def run(request, output, mode):
         if (proof["identity"] != identity or proof["source"] != source
                 or proof["request_id"] != request["request_id"] or proof["result"]["method"] != name):
             raise ValueError("Collected Q3 result does not match its request")
+        if kernel is not None:
+            fixed_risk_imports(request)
+            expected = finite_support_result(kernel, name, raw_rows, h, target, proof['result']['certificates'])
+            if expected != proof['result']:
+                raise ValueError('Collected scoped Q3 finite-support proof differs')
         record = outcome(request, proof)
         if outcome_path.exists():
             if read(outcome_path) != record:
@@ -443,18 +496,15 @@ def run(request, output, mode):
             write(outcome_path, record)
         return 2 if record["status"] == "UNKNOWN" else 0
 
-    view = Path(request["route"]["view"]).resolve()
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=view, text=True).strip()
-    if (head != RISK_COMMIT
-            or subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "src"], cwd=view).returncode):
-        raise ValueError("Scoped Q3 risk source differs from the fixed checkout")
-    sys.path.insert(0, str(view / "src"))
+    fixed_risk_imports(request)
     if mode == "dry-check":
         from trottertracks.rpe_total_dp_parallel import Accelerator
 
         Accelerator(workers=1)
-        write(output / "DRY_CHECK.json", dict(status="DRY_CHECK_PASS", source=source, identity=identity,
-                                             scientific_evaluation_calls=0))
+        report = dict(status="DRY_CHECK_PASS", source=source, identity=identity, scientific_evaluation_calls=0)
+        if 'q3_evaluation_policy' in source:
+            report.update(q3_evaluation_policy=source['q3_evaluation_policy'], evaluator=source['evaluator'])
+        write(output / "DRY_CHECK.json", report)
         return 0
     affinity = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     workers = request.get("execution_profile", {}).get("dp_workers")
@@ -464,7 +514,8 @@ def run(request, output, mode):
         raise ValueError("Scoped Q3 requires a positive DP worker count")
     receipt = dict(request_id=request["request_id"], source=source, identity=identity)
     write(output / "HCHAIN_STARTED.json", receipt)
-    result = compute((name, rows, shots, source, min(workers, affinity), h, target))
+    result = (compute((name, rows, shots, source, min(workers, affinity), h, target)) if kernel is None
+              else finite_support_result(kernel, name, raw_rows, h, target))
     proof = dict(receipt, result=result)
     if format:
         write_compressed_proof(proof_path,proof)
