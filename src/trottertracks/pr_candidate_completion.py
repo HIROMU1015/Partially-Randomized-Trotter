@@ -777,7 +777,7 @@ class Completion:
         return self.directory/'candidates'/record['key']/('metadata-revision-'+revision[:20])
 
     def saved_df_signal_repair(self, record):
-        """Recognize only the exact accepted H4 signal stranded by metadata."""
+        """Match a metadata hold to its exact accepted historical H4 signal."""
         from . import rpe_h4_saved_signal_repair as repair
         if not record or getattr(self,'stop_requested',lambda:False)():
             return None
@@ -787,32 +787,38 @@ class Completion:
                 or record.get('method')!='PR_DF' or record.get('scientific_failure')
                 or str(record.get('status','')).startswith('STOP')):
             return None
-        reason=record.get('reason')
-        alias=(record.get('status')=='HELD_WITH_REASON'
-               and reason=='PRIOR_PHYSICAL_PREPARATION_FAILED_NO_AUTOMATIC_RETRY:'+repair.KEY)
-        continuation=(record.get('saved_df_signal_repair_from')==repair.KEY
+        reason=record.get('reason') or ''
+        alias_prefix='PRIOR_PHYSICAL_PREPARATION_FAILED_NO_AUTOMATIC_RETRY:'
+        alias=(record.get('status')=='HELD_WITH_REASON' and reason.startswith(alias_prefix))
+        continuation=(record.get('saved_df_signal_repair_from')
                       and (not preparation_retry_protected(record)
                            or reason=='SAVED_DF_SIGNAL_RECOVERY_EVIDENCE_UNAVAILABLE_NO_AUTOMATIC_RETRY'))
-        if not (repair.original_record(record) or alias or continuation):
+        candidate=(record['saved_df_signal_repair_from'] if continuation else
+                   reason.removeprefix(alias_prefix) if alias else record.get('key'))
+        if (candidate not in (repair.KEY,*repair.ARCHIVED_SIGNALS)
+                or not (alias or continuation or repair.original_record(record,candidate))):
             return None
         try:
-            old=value(repair.STATE)['records'][repair.KEY]
-            if not repair.original_record(old):
-                return None
-            old_config=value(old['configuration'])
-            if physical_evaluation_contract(value(record['configuration']))!=physical_evaluation_contract(old_config):
-                return None
-            # Exact frozen refs are immutable; memoize successful validation only.
-            evidence=getattr(self,'_saved_h4_signal_evidence',None)
+            cache=self.__dict__.setdefault('_saved_h4_signal_evidence_by_candidate',{})
+            evidence=cache.get(candidate)
             if evidence is None:
-                evidence=repair.evidence(ROOT)
-                if evidence is not None:self._saved_h4_signal_evidence=evidence
+                old=value(repair.STATE)['records'][candidate]
+                if not repair.original_record(old,candidate):
+                    return None
+                evidence=repair.evidence(ROOT,candidate)
+                if evidence is None:
+                    return None
+                cache[candidate]=evidence
+            if (physical_evaluation_contract(value(record['configuration']))
+                    != physical_evaluation_contract(evidence['configuration'])):
+                return None
             return evidence
         except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
             return None
 
     def recoverable_transport(self, record):
-        if self.metadata_retry_path(record) is not None or self.saved_df_signal_repair(record) is not None:
+        if (self.metadata_retry_path(record) is not None or self.saved_df_signal_repair(record) is not None
+                or self.archived_df_plan_repair(record) is not None):
             return True
         check = getattr(getattr(self, 'stage_executor', None), 'recoverable_transport', None)
         if (check is None or not record.get('directory')
@@ -822,6 +828,40 @@ class Completion:
         if directory.is_relative_to(self.directory.resolve()):
             return self.metadata_path_failure(record, directory) or check(directory, record.get('reason') or '')
         return self.inherited_metadata_repair(record) is not None
+
+    def archived_df_plan_repair(self, record):
+        """Reopen the two verified pre-signal planning holds through normal selection."""
+        from . import rpe_h4_saved_signal_repair as repair
+        if (not record or record.get('method')!='PR_DF' or record.get('status')!='HELD_WITH_REASON'
+                or record.get('scientific_failure') or getattr(self,'stop_requested',lambda:False)()
+                or not self.settings.get('exploratory_cost')
+                or repair.STATE not in self.settings.get('protected_stops_from',())):
+            return None
+        reason=record.get('reason') or ''
+        alias_prefix='PRIOR_PHYSICAL_PREPARATION_FAILED_NO_AUTOMATIC_RETRY:'
+        candidate=reason.removeprefix(alias_prefix) if reason.startswith(alias_prefix) else record.get('key')
+        if candidate not in repair.ARCHIVED_PLANS:
+            return None
+        try:
+            if candidate == record['key'] and not repair.original_record(record,candidate):
+                return None
+            directory=self.directory/'candidates'/record['key']
+            if any(next(directory.rglob(pattern),None) is not None for pattern in
+                   ('*.DISTRIBUTED.json','DF_SIGNAL_REQUEST.json','*STOP*.json')):
+                return None
+            cache=self.__dict__.setdefault('_archived_h4_plans',{})
+            evidence=cache.get(candidate)
+            if evidence is None:
+                original=value(repair.STATE)['records'][candidate]
+                if not repair.original_record(original,candidate):
+                    return None
+                evidence=repair.archived_plan_evidence(ROOT,candidate)
+                cache[candidate]=evidence
+            if (physical_evaluation_contract(value(record['configuration']))
+                    == physical_evaluation_contract(evidence['configuration'])):
+                return evidence
+        except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+            return None
 
     def selected_signal_recovery_requests(self):
         """Scheduling priority for selected old signal owners, not a retry grant."""
@@ -847,6 +887,19 @@ class Completion:
             if record and record.get('status') != 'READY_FOR_SEARCH' and record.get('request'):
                 requests.append(record['request'])
         return requests
+
+    def archived_df_recovery_records(self):
+        from . import rpe_h4_saved_signal_repair as repair
+        if repair.STATE not in self.settings.get('protected_stops_from',()):
+            return []
+        records=[]
+        for candidate in (repair.KEY,*repair.ARCHIVED_SIGNALS,*repair.ARCHIVED_PLANS):
+            record=self.state['records'].get(candidate)
+            if (record and record.get('status')=='HELD_WITH_REASON' and record.get('request')
+                    and (self.saved_df_signal_repair(record)
+                    or self.archived_df_plan_repair(record))):
+                records.append(record)
+        return records
 
     def inherited_metadata_repair(self, record):
         """Replan a proved metadata failure in this run, keeping the old owner intact."""
@@ -1578,6 +1631,7 @@ class Completion:
                                         and not old['status'].startswith('STOP')
                                         and self.recoverable_transport(old))
             saved_df_repair=self.saved_df_signal_repair(old)
+            archived_plan_repair=self.archived_df_plan_repair(old)
             if (old and old.get('saved_df_signal_repair_from') and saved_df_repair is None
                     and not preparation_retry_protected(old) and not old['status'].startswith('STOP')):
                 # Losing the restored objects after a controller interruption
@@ -1591,6 +1645,8 @@ class Completion:
             if saved_df_repair is not None:
                 metadata_repair=self.directory/'candidates'/identifier/'saved-df-signal-repair'
                 existing_signal_only=True
+            elif archived_plan_repair is not None:
+                metadata_repair=self.directory/'candidates'/identifier/'archived-df-plan-recheck'
             if received_preparation and metadata_repair is None and self.metadata_path_failure(old, d):
                 metadata_repair = d/'metadata-recheck'
             if metadata_repair is not None:
@@ -1667,8 +1723,7 @@ class Completion:
             if metadata_repair is not None:
                 rec.update(directory=rel(d))
                 if saved_df_repair is not None:
-                    from .rpe_h4_saved_signal_repair import KEY
-                    rec['saved_df_signal_repair_from']=KEY
+                    rec['saved_df_signal_repair_from']=saved_df_repair['key']
                 if old.get('configuration'):
                     rec['deferred_configuration']=old['configuration']
             if recovered_input or recheck:
@@ -1733,11 +1788,13 @@ class Completion:
                     schedule=deepcopy(twin.get('schedule',[])))
                 self.save_record(rec);return rec
             def repaired_twin(twin):
-                if saved_df_repair is None:return False
-                from .rpe_h4_saved_signal_repair import KEY, original_record
-                return (original_record(twin) or
+                original=saved_df_repair or archived_plan_repair
+                if original is None:return False
+                from .rpe_h4_saved_signal_repair import original_record
+                original_key=original['key']
+                return (original_record(twin,original_key) or
                         (twin.get('status')=='HELD_WITH_REASON' and not twin.get('scientific_failure')
-                         and twin.get('reason')=='PRIOR_PHYSICAL_PREPARATION_FAILED_NO_AUTOMATIC_RETRY:'+KEY))
+                         and twin.get('reason')=='PRIOR_PHYSICAL_PREPARATION_FAILED_NO_AUTOMATIC_RETRY:'+original_key))
             failed_twin=next((old for old in records
                 if old is not rec and old.get('method')==request['method']and preparation_retry_protected(old)
                 and not repaired_twin(old)
@@ -1776,16 +1833,14 @@ class Completion:
                     if saved_df_repair is not None:
                         if any((d/name).exists() for name in ('DF_SIGNALS.DISTRIBUTED.json','DF_SIGNALS.STARTED.json')):
                             raise Held('SAVED_DF_SIGNAL_REPAIR_HAS_EXISTING_OWNER_NO_AUTOMATIC_RETRY')
-                        from .rpe_h4_saved_signal_repair import COMMIT,CANDIDATE,KEY
                         original_config=saved_df_repair['configuration']
-                        original_ref=dict(commit=COMMIT,path=CANDIDATE+'/CONFIGURATION.json')
                         original_descriptor=original_config['spec']['split']['lambda_source']
                         # Rebuild only the metadata packet from its accepted
                         # raw rounds. An alias uses the normal saved-packet
                         # planner and must not start a missing signal round.
-                        original_directory=self.directory/'candidates'/KEY/'accepted-signal-reuse'
-                        original=self.df_signals(original_config,original_ref,original_directory,
-                            original_descriptor,plan=saved_df_repair['plan'],bundles=[],
+                        original_directory=self.directory/'candidates'/saved_df_repair['key']/'accepted-signal-reuse'
+                        original=self.df_signals(original_config,saved_df_repair['configuration_ref'],original_directory,
+                            original_descriptor,plan=saved_df_repair['plan'],bundles=saved_df_repair.get('bundles',[]),
                             saved_repair=saved_df_repair)
                         if original['packet_source'] not in df_bundles:
                             df_bundles=[*df_bundles,original['packet_source']]

@@ -14,6 +14,29 @@ import check_pr_width_search as W
 import run_rpe_schedule_search as E
 
 
+def test_archived_preparation_returns_only_to_its_fixed_scope(monkeypatch):
+    driver=E.WidthDriver.__new__(E.WidthDriver)
+    width='1/2'
+    family=E.W.width_family_key('PR_DF',0,'2nd',width,2)
+    driver.state=dict(points=[],families={family:dict(status='READY_METADATA',requested_delta_pf=width)})
+    driver.methods=['PR_DF']
+    driver.wide=dict(adaptive_absolute_kappa=True,max_kappa='32')
+    saved=[]
+    monkeypatch.setattr(driver,'save',lambda:saved.append(True))
+    monkeypatch.setattr(driver,'log',lambda **row:None)
+    monkeypatch.setattr(driver,'check_completed_configuration',lambda point,record:None)
+
+    def record(kappa, delta=width):
+        return dict(key=kappa,request=dict(method='PR_DF',design=dict(
+            L_D=0,formula='2nd',K=2,delta_pf=delta,kappa=kappa)))
+
+    records=[record('16'),record('64'),record('4','1')]
+    driver.restore_archived_preparation_points(records)
+    driver.restore_archived_preparation_points(records)
+    assert [(p['kappa'],p['status']) for p in driver.state['points']]==[('16','COMPLETION')]
+    assert saved==[True]
+
+
 class FailureContinuity(unittest.TestCase):
     def scope_fixture(self,root):
         problem,context,routes=F.fixture(methods=['PR_DF'],configurations=1,lookahead=0,steps=2)

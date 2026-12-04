@@ -428,10 +428,11 @@ def write_delivery(local, packet, plan, parent, interpreter, remote_script, alia
                 inputs = recovery['delivery_inputs'](base, ROOT, (recovery['NATIVE_INPUT'],))
                 if inputs['blobs']:
                     packet = dict(packet, pf_base_provider_inputs=inputs)
-    if (not packet.get('h4_saved_signal_objects')
-            and (repair := h4_saved_signal_repair(ROOT)) and repair['applies'](plan)):
+    saved_h4 = packet.get('h4_saved_signal_objects')
+    if ((repair := h4_saved_signal_repair(ROOT)) and repair['applies'](plan)
+            and repair['needs_delivery'](saved_h4)):
         try:
-            if payload := repair['delivery_inputs'](ROOT):
+            if payload := repair['delivery_inputs'](ROOT, saved_h4):
                 packet = dict(packet,h4_saved_signal_objects=payload)
         except (OSError,ValueError,subprocess.SubprocessError) as error:
             print('Saved H4 signal delivery held: '+str(error),file=sys.stderr,flush=True)

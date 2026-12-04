@@ -1973,11 +1973,46 @@ class WidthDriver:
             self.completion=Completion(self.run/'completion',settings)
         return self.completion
 
+    def restore_archived_preparation_points(self, records):
+        """Resume verified old preparations inside the current width and kappa scope."""
+        added=[]
+        for record in records:
+            request=record['request']
+            design=request['design']
+            method=request['method']
+            family=W.width_family_key(method,design['L_D'],design['formula'],design['delta_pf'],design['K'])
+            current=self.state['families'].get(family)
+            kappa=KS._frac(design['kappa'])
+            policy=self.wide_for(method)
+            bounds=W.kappa_bounds(policy)
+            maximum=bounds[1] if bounds else W.settings(policy)['max_kappa']
+            if (not current or current['status']!='READY_METADATA' or method not in self.methods
+                    or kappa>maximum or not W.kappa_allowed(policy,kappa) or self.point(family,kappa) is not None):
+                continue
+            point=dict(family=family,method=method,L_D=design['L_D'],kappa=str(kappa),
+                       requested_delta_pf=current['requested_delta_pf'],status='COMPLETION',
+                       completion_request=request,request_reason='ARCHIVED_PREPARATION_RECOVERY')
+            try:
+                self.check_completed_configuration(point,record)
+            except (KeyError,ValueError,TypeError,OSError,subprocess.CalledProcessError) as error:
+                self.log(event='ARCHIVED_PREPARATION_OUTSIDE_CURRENT_SCOPE',key=record['key'],reason=str(error))
+                continue
+            self.state['points'].append(point)
+            added.append(record['key'])
+        if added:
+            # Point deltas can only replay coordinates in the full snapshot.
+            self.save()
+            self.log(event='ARCHIVED_PREPARATION_POINTS_RESTORED',keys=added)
+
     def complete_points(self, stop_requested=None, announce_ready=None, stop_on_error=None,
                         wait_for_preparation=None, *, continuous=False):
         comp=self.completion_api()
         comp.nonblocking_distributed_preparation = bool(announce_ready is not None and
             self.spec.get('search_overrides',{}).get('controller_parallel') is True)
+        if (not self.a.plan_only and self.spec.get('science_approved') is True
+                and not (stop_requested is not None and stop_requested())
+                and (archived := getattr(comp,'archived_df_recovery_records',None))):
+            self.restore_archived_preparation_points(archived())
         if hasattr(comp,'ingest_price_results'):comp.ingest_price_results()
         if hasattr(comp,'reconcile_committed_df_holdout'):
             from trottertracks.pr_candidate_completion import Held

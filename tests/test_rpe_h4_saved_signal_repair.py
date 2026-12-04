@@ -84,6 +84,39 @@ def test_only_verified_matching_technical_hold_is_reopened(tmp_path,monkeypatch)
     assert c.saved_df_signal_repair(alias) is None
 
 
+def test_resume_adds_archive_objects_to_existing_delivery(tmp_path,monkeypatch):
+    (tmp_path/'.rpe-central/releases/romutail-h4-coarse-3ea3427947').mkdir(parents=True)
+    previous=dict(commit=R.COMMIT,objects={'old':'original bytes'})
+    monkeypatch.setattr(R,'archived_delivery',lambda repo,candidate:{candidate:'new bytes'})
+    assert R.needs_delivery(previous)
+    extended=R.delivery_inputs(tmp_path,previous)
+    assert extended['objects']==previous['objects']
+    assert 'archived' not in previous
+    assert set(extended['archived'])==set(R.ARCHIVED_SIGNALS)|set(R.ARCHIVED_PLANS)
+    assert not R.needs_delivery(extended)
+
+
+def test_archived_plan_repair_keeps_new_owner_and_science_holds(tmp_path,monkeypatch):
+    key,commit=next(iter(R.ARCHIVED_PLANS.items()))
+    config_ref=dict(commit=commit,path=str(Path(R.CANDIDATE).parent/key/'CONFIGURATION.json'))
+    held=dict(key=key,method='PR_DF',status='HELD_WITH_REASON',configuration=config_ref,
+              reason='IN_PROGRESS_OR_AMBIGUOUS_NO_DUPLICATE:df-plan',
+              failure_class='TECHNICAL_INPUT_OR_TOOL_FAILURE',scientific_failure=False,retry_protected=True)
+    c=object.__new__(C.Completion)
+    c.directory=tmp_path
+    c.settings=dict(exploratory_cost=True,protected_stops_from=[R.STATE])
+    config={'id':'fixed'}
+    monkeypatch.setattr(C,'value',lambda ref: {'records':{key:held}} if ref==R.STATE else config)
+    monkeypatch.setattr(C,'physical_evaluation_contract',lambda document:document)
+    monkeypatch.setattr(R,'archived_plan_evidence',lambda root,key:dict(key=key,configuration=config))
+    assert c.archived_df_plan_repair(held)['key']==key
+    assert c.archived_df_plan_repair(dict(held,scientific_failure=True)) is None
+    d=tmp_path/'candidates'/key
+    d.mkdir(parents=True)
+    (d/'DF_SIGNALS.DISTRIBUTED.json').write_text('{}')
+    assert c.archived_df_plan_repair(held) is None
+
+
 def test_df_repair_invokes_metadata_only_and_refuses_existing_owner(tmp_path,monkeypatch):
     c=object.__new__(C.Completion)
     d=tmp_path/'repair';d.mkdir()
