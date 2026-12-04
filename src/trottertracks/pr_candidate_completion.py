@@ -1432,8 +1432,10 @@ class Completion:
             previous = record.get('shortlist_price_attempt', {})
             job = previous.get('job_id') or record.get('pending_preparation_job')
             row = store.row(job) if job else None
+            revision = ('SHORTLIST_MATCHED_COHORT_RESOLUTION_V2' if self.settings.get('matched_pr_price') is True
+                        else 'SHORTLIST_DIRECT_RESOLUTION_V1')
             evidence = [self.price_registry_digest(), self.df_price_evidence_snapshot(record), row and row['state'],
-                        'SHORTLIST_DIRECT_RESOLUTION_V1']
+                        revision]
             if previous.get('evidence') == evidence:
                 return
             attempt = dict(evidence=evidence, job_id=job)
@@ -2691,7 +2693,8 @@ class Completion:
         if not marker.is_file():
             return owner
         name = read(marker)['name']
-        if Path(name).name != name or not (name.startswith('evidence-') or re.fullmatch(r'probe-q[1-9][0-9]*-r[1-9][0-9]*',name)):
+        probe = r'probe-q[1-9][0-9]*-r[1-9][0-9]*(?:-extra-calibration|-fresh-validation|-extra-validation)?'
+        if Path(name).name != name or not (name.startswith('evidence-') or re.fullmatch(probe, name)):
             raise ValueError('Malformed DF price owner leaf')
         return owner/name
 
@@ -2858,7 +2861,7 @@ class Completion:
                 continue
         return dict(schema='PR_DF_PARTIAL_AXIS_QUOTES_V1', rows=rows) if rows else None
 
-    def df_existing_price_attempt(self, own_input, cell, missing_axes):
+    def df_existing_price_attempt(self, own_input, cell, missing_axes, *, verified_initial_input=None):
         """Read scientific ownership of a matching circuit in known run trees."""
         patterns = ('*/df_prices/INPUTS.json',
                     '*/df_price_groups/*/df_prices/INPUTS.json',
@@ -2883,6 +2886,14 @@ class Completion:
                     if not all(now.get(k)==old.get(k) for k in fields):
                         continue
                     stage='DF_CALIBRATION' if previous['role']=='CALIBRATION' else 'DF_HOLDOUT'
+                    if (path == verified_initial_input and previous['role'] == cell['role']
+                            and previous.get('cohort') != cell.get('cohort')
+                            and previous.get('seeds') and cell.get('seeds')):
+                        initial_seeds = {seed for row in previous['seeds'] for seed in row}
+                        returned = directory/(stage+'.RETURN.json')
+                        if (initial_seeds.isdisjoint(seed for row in cell['seeds'] for seed in row)
+                                and returned.is_file() and read(returned).get('returncode') == 0):
+                            continue
                     for suffix in ('.DISTRIBUTED.json','.STARTED.json','.RETURN.json'):
                         marker=directory/(stage+suffix)
                         if marker.exists() and missing_axes.intersection(previous['request']['axes']):
@@ -3226,6 +3237,7 @@ class Completion:
         cfg=value(cref)
         observations=[]
         new_probe_axes=0
+        verified_initial_inputs = {}
 
         def acquire(point,models=None,*,cohort=''):
             nonlocal new_probe_axes
@@ -3243,7 +3255,10 @@ class Completion:
                 raise Held(DF_PRICE_UNAVAILABLE+' ADAPTIVE_PROBE_SAVED_OWNER_UNRESOLVED')
             missing={axis for row in cell['axis_evidence'].values() for axis,item in row.items() if item['status']=='MISSING'}
             if missing and not any((leaf/(stage+suffix)).exists() for suffix in ('.DISTRIBUTED.json','.STARTED.json','.RETURN.json')):
-                previous=self.df_existing_price_attempt(inp,cell,missing)
+                # An additional cohort can follow the verified first cohort
+                # for this point. Other matching attempts retain ownership.
+                initial_input = verified_initial_inputs.get((q, r)) if cohort else None
+                previous=self.df_existing_price_attempt(inp,cell,missing,verified_initial_input=initial_input)
                 if previous is not None:raise DFOriginalPriceAttempt(previous)
             token=leaf.name
             initial=retain_source(token+':inputs',[inp],'Freeze H4 physical probe input')
@@ -3279,6 +3294,8 @@ class Completion:
             self.call(args+['probe-means','--input',str(inp),'--inputs-commit',initial,'--stage',role.lower(),
                 '--source',source,'--raw-commit',raw,'--output',rel(means_file)],leaf,'DF_PROBE_MEANS',means_file)
             mean_commit=retain_source(token+':means',[means_file],'Record verified H4 finite-cohort probe means')
+            if not cohort:
+                verified_initial_inputs[q, r] = inp
             record=dict(point=point,role=role,inputs_source=dict(commit=initial,path=rel(inp)),
                         means_source=dict(commit=mean_commit,path=rel(means_file)),rows=read(means_file)['rows'])
             if 'matched_R' in plan:

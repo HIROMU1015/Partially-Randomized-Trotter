@@ -54,6 +54,44 @@ def prepared(tmp_path, cid, *, owner="fixture", horizon=0, raw_real=1.0, price_i
     return route
 
 
+@pytest.mark.parametrize(('residual','allowance','reason'), [
+    (None, None, None),
+    (1e-9, 1e-9, None),
+    (2e-8, None, 'Missing independently measured signal closure'),
+    (2e-8, 1e-11, 'Inconsistent independently measured signal closure'),
+    (2e-8, 2e-8, 'Scoped Q3 requires a provider-bound allowance'),
+])
+def test_scoped_signal_admission_holds_bad_declared_closure(tmp_path, residual, allowance, reason):
+    from run_rpe_hchain_round import install_signal_ready
+
+    method = 'PR_DF'
+    cell = dict(id='cell', m=0, q=1, R_outer=30, actual_step=0.1)
+    case = dict(id='case', method=method, formula='2nd', prefix=4, width_over_h=1, rounds=[cell])
+    plan = dict(cases=[case], owner='fixture', binding=dict(system='H8', rank=28),
+                scope=dict(M=0, h=0.1), compiler='test', target=-1.0)
+    raw = dict(owner=plan['owner'], candidate=cell, signal=dict(raw=dict(real=0.2, imag=0.3)))
+    if residual is not None:
+        raw.update(raw_corrected_independent_propagation=True, numerical=dict(closure=residual))
+    if allowance is not None:
+        raw['signal']['allowance_evidence'] = dict(raw_corrected_vector_closure=allowance)
+    folder = tmp_path/'signals'
+    folder.mkdir()
+    write(folder/'cell.json', raw)
+    provider = SimpleNamespace(read=lambda p: json.loads(p.read_bytes()), retain=write,
+                               sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
+    rows, routes, expected = {'case': dict(ready=False, M=0)}, {method: []}, {}
+    spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
+    changed = install_signal_ready(provider, plan, tmp_path, rows, routes, expected, spec, (), final=False)
+    if reason:
+        assert not changed and not routes[method] and not expected
+        assert not rows['case']['ready'] and reason in rows['case']['preparation_hold']
+        assert not (tmp_path/'cases').exists()
+    else:
+        status = 'UNMEASURED' if residual is None else 'WITHIN_STRICT_TOLERANCE'
+        assert changed == {method} and rows['case']['ready'] and len(routes[method]) == 1
+        assert rows['case']['signal_closure']['0'] == dict(status=status, residual=residual)
+
+
 @pytest.mark.parametrize(("shots", "evaluator"), [(2, "RPE_COUNT_DP"), (128, "RPE_FINITE_SUPPORT_MSE_V1")])
 def test_adaptive_scoped_q3_executes_and_collects_the_same_evaluator(tmp_path, shots, evaluator):
     from test_rpe_large_shot_bounds import FIXTURE

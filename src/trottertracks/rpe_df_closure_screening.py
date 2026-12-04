@@ -29,11 +29,17 @@ def closure_observation(residual=None):
 
 def recorded_closure(record):
     """Use a residual with independent propagation and matching allowance evidence."""
-    observed = (record.get('numerical') or {}).get('closure')
-    allowance = (record.get('signal') or {}).get('allowance_evidence') or {}
-    if record.get('raw_corrected_independent_propagation') is not True or observed != allowance.get(
-            'raw_corrected_vector_closure'):
+    if record.get('raw_corrected_independent_propagation') is not True:
         return closure_observation()
+    numerical = record.get('numerical')
+    signal = record.get('signal')
+    allowance = signal.get('allowance_evidence') if isinstance(signal, dict) else None
+    observed = numerical.get('closure') if isinstance(numerical, dict) else None
+    recorded = allowance.get('raw_corrected_vector_closure') if isinstance(allowance, dict) else None
+    if observed is None or recorded is None:
+        raise ValueError('Missing independently measured signal closure evidence')
+    if type(recorded) not in (int, float) or observed != recorded:
+        raise ValueError('Inconsistent independently measured signal closure evidence')
     return closure_observation(observed)
 
 
