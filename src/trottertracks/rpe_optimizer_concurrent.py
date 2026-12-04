@@ -1418,6 +1418,13 @@ class ConcurrentExecutor(O.Executor):
     def _ingest_current_answer(self, job, proposal, calls):
         return self.ingest(job, proposal, calls)
 
+    def _unstarted_cancelled_by_stop(self, task):
+        # A retained handoff reservation wakes its waiting selector by setting
+        # the task event, just like a completed adapter. It was never started.
+        # Do not convert that wakeup into an UNKNOWN numerical result.
+        return (task is not None and task.status=='CANCELLED' and not task.started
+                and not task.error and not self.state.failure and self._user_stop_requested())
+
     def answer(self,proposal,allow_new=True):
         job=self.job_dir(proposal);s=self.state
         with s.cv:
@@ -1426,6 +1433,7 @@ class ConcurrentExecutor(O.Executor):
             if task:set_task_demand(s,task,True);s.cv.notify_all()
         if task and not task.event.is_set() and not self._wait_for_task(task):
             return dict(status='RESELECT_READY', job=str(job), calls=0)
+        if self._unstarted_cancelled_by_stop(task):return None
         if task and task.error == 'HOST_ELIGIBILITY_HOLD':
             return self._held_answer(proposal)
         if task and task.error:
@@ -1455,6 +1463,7 @@ class ConcurrentExecutor(O.Executor):
                 if task is None:return dict(status='NO_ROUTE',job=None)
                 if not self._wait_for_task(task):
                     return dict(status='RESELECT_READY', job=str(job), calls=0)
+                if self._unstarted_cancelled_by_stop(task):return None
                 if task.error == 'HOST_ELIGIBILITY_HOLD':
                     return self._held_answer(proposal)
                 if(job/'OUTCOME.json').exists():answer=self._ingest_current_answer(job,proposal,calls=self.take_count(job))
@@ -7583,6 +7592,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 return self._held_answer(proposal, wait_for_probe_host=True)
             return dict(status='BUDGET_EXHAUSTED', calls=0)
         result = self.answer(proposal, allow_new=False)
+        if result is None and self._user_stop_requested():
+            return dict(status='STOP_REQUESTED', calls=0)
         return result if result is not None else dict(status='TECHNICAL_HOLD', reason='Q3_NOT_AVAILABLE', calls=0)
 
     def _technical_q3_waiting(self, row, job):

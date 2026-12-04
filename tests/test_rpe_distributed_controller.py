@@ -71,6 +71,25 @@ class ControllerFailures(unittest.TestCase):
         resumed=self.executor()
         self.assertEqual(resumed.store.row(job)['state'],'QUEUED')
 
+    def test_handoff_waking_unstarted_demand_is_not_an_unknown_result(self):
+        executor=self.executor()
+        view=executor.for_method('PR_PAULI');proposal=self.proposal('waiting-before-handoff')
+        def handoff(task):
+            self.assertEqual(task.status,'QUEUED')
+            (self.run/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF'}))
+            self.assertTrue(executor._user_stop_requested())
+            self.assertTrue(task.event.is_set())
+            self.assertEqual(task.status,'CANCELLED')
+            return True
+        with patch.object(view,'_wait_for_task',side_effect=handoff):
+            self.assertIsNone(view.answer(proposal))
+        job=view.job_dir(proposal)
+        row=executor.store.row(job.name)
+        self.assertEqual(row['state'],'QUEUED')
+        self.assertIsNone(row['attempt_id'])
+        self.assertNotIn(job,executor.state.adopted_jobs)
+        self.assertEqual(view.answer_now(proposal),dict(status='STOP_REQUESTED',calls=0))
+
     def test_independent_unreadable_stop_preserves_unclaimed_reservation(self):
         first=self.executor()
         task=self.enqueue(first,'unreadable-stop')
