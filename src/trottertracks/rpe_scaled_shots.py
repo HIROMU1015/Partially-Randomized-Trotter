@@ -863,8 +863,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             # upper-endpoint wait, or tighten its cost stopping point.
             for competing in groups.values():
                 competing.pop('pending_cache', None)
-        trace.append(dict(row, calls=answer.get('calls', 0), answer_source=answer.get('source'),
-                          cls='SCALED_SHOTS', selected_by_rule=selected))
+        if not answer.get('same_run_adopted_history'):
+            trace.append(dict(row, calls=answer.get('calls', 0), answer_source=answer.get('source'),
+                              cls='SCALED_SHOTS', selected_by_rule=selected))
         if row['status'] in ('TECHNICAL_HOLD', 'IN_PROGRESS', 'UNKNOWN'):
             holds.append(dict(row))
         if row['status'] == 'UNKNOWN' and answer.get('failure_scope') == 'GLOBAL':
