@@ -165,15 +165,24 @@ class PredecessorTransferValidationCache:
     """
     def __init__(self, path, previous=()):
         self.primary = TransferValidationCache(path)
-        self.previous = []
-        for candidate in dict.fromkeys(map(Path, previous)):
-            try:
-                if candidate != self.primary.path and candidate.is_file():
-                    cache = TransferValidationCache(candidate)
-                    if cache.entries and cache.validator == self.primary.validator:
-                        self.previous.append(cache)
-            except OSError:
-                continue  # optional prior cache, never a start fence
+        self._previous_paths = tuple(dict.fromkeys(map(Path, previous)))
+        self._previous = None
+
+    @property
+    def previous(self):
+        # A warm same-RUN restart already has the exact checks in primary;
+        # do not reopen every ancestor cache unless an entry is missing.
+        if self._previous is None:
+            self._previous = []
+            for candidate in self._previous_paths:
+                try:
+                    if candidate != self.primary.path and candidate.is_file():
+                        cache = TransferValidationCache(candidate)
+                        if cache.entries and cache.validator == self.primary.validator:
+                            self._previous.append(cache)
+                except OSError:
+                    continue  # optional prior cache, never a start fence
+        return self._previous
 
     @property
     def hits(self):
@@ -186,6 +195,8 @@ class PredecessorTransferValidationCache:
     def verify(self, stage, job, completion):
         primary = self.primary
         key = str(stage)
+        if key in primary.entries:
+            return primary.verify(stage, job, completion)
         candidates = [cache for cache in self.previous if key in cache.entries]
         if candidates:
             signature = primary._signature(stage, job) if primary.validator else None
@@ -195,12 +206,15 @@ class PredecessorTransferValidationCache:
                     if (cache.entries[key] == expected and
                             cache.cache_device == signature[2] and cache.cache_mtime is not None
                             and cache.cache_mtime-signature[1] >= 1_000_000_000):
+                        # An observed identity change during the recheck
+                        # invalidates the hit, not just cache persistence.
+                        if primary._signature(stage,job) != signature:
+                            break
                         # Only persist entries older than the receiver's own
                         # fixed ROUND, with the same stability check as a miss.
                         if (primary.reference_device == signature[2] and
                                 primary.reference_time is not None and
-                                primary.reference_time-signature[1] >= 1_000_000_000
-                                and primary._signature(stage,job) == signature):
+                                primary.reference_time-signature[1] >= 1_000_000_000):
                             if primary.entries.get(key) != expected:
                                 primary.entries[key] = expected
                                 primary.dirty = True

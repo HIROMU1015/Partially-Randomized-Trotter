@@ -2031,7 +2031,7 @@ def test_ended_preparation_telemetry_restores_missing_exact_resource_class(tmp_p
     import json,sqlite3
     from copy import deepcopy
     from rpe_hchain_preparation_reuse import _recover_completed_preparation_classes
-    from trottertracks.rpe_preparation_worker import digest as profile_digest
+    from trottertracks.rpe_preparation_worker import digest as profile_digest, select_preparation_profile, preparation_profile_core
     from trottertracks.rpe_q3_resources import measured_resource_class
     source='a'*40
     runtime=dict(host_id='local',task_cpu_count=1,interpreter='/fixed/python')
@@ -2049,6 +2049,16 @@ def test_ended_preparation_telemetry_restores_missing_exact_resource_class(tmp_p
     request=dict(preparation=dict(stage='compile',provider='HCHAIN_SCOPED',source={'commit':source},
         inputs={'PLAN.json':packet},command=['fixture','--targets',json.dumps([['cell',0]])]))
     workload=hchain_price_workload_from_cells(plan,'compile',source,[cell])
+    runtime=preparation_profile_core(select_preparation_profile(profile,request))
+    timing=tmp_path/'distributed/transfers/job/attempt/TRANSPORT_TIMING.jsonl'
+    timing.parent.mkdir(parents=True)
+    def write_timing(path,job,attempt,host):
+        path.parent.mkdir(parents=True,exist_ok=True)
+        rows=[dict(event='WORKER_ASSIGNMENT_DURABLE',job_id=job,attempt_id=attempt),
+              dict(event='ADAPTER_PROCESS_START',mode='execute',clock_id=host+':boot'),
+              dict(event='ADAPTER_PROCESS_END',mode='execute',clock_id=host+':boot',returncode=0)]
+        path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+    write_timing(timing,'job','attempt','node-a')
     sample=dict(job_id='job',attempt_id='attempt',host='local',cpu_count=1,workload=workload,
                 peak_rss_bytes=2*1024**3,completed=True,request_sha256=digest(request),
                 runtime_profile_sha256=profile_digest(runtime))
@@ -2061,14 +2071,44 @@ def test_ended_preparation_telemetry_restores_missing_exact_resource_class(tmp_p
             json.dumps({'execution_profiles':{'local':runtime}}),'PREPARATION:compile',
             json.dumps(request),'ACCEPTED','receipt'))
     kind=measured_resource_class(request,runtime=runtime,preparation_detail=True,workload=workload)
-    assert _recover_completed_preparation_classes(tmp_path,profile,profile,{})=={
+    assert _recover_completed_preparation_classes(tmp_path,profile,profile,{},physical_host='node-a')=={
         kind:dict(peak_rss_bytes=sample['peak_rss_bytes'],dp_workers=1,observed_cpu_cores=0)}
-    assert not _recover_completed_preparation_classes(tmp_path,profile,profile,{kind:{'peak_rss_bytes':3*1024**3}})
+    assert not _recover_completed_preparation_classes(tmp_path,profile,profile,{kind:{'peak_rss_bytes':3*1024**3}},physical_host='node-a')
     changed=deepcopy(profile);changed['preparation_profiles'][0]['profile']['task_cpu_count']=2
-    assert not _recover_completed_preparation_classes(tmp_path,profile,changed,{})
+    assert not _recover_completed_preparation_classes(tmp_path,profile,changed,{},physical_host='node-a')
     for change in (dict(attempt_id='other'),dict(completed=False),dict(runtime_profile_sha256='wrong')):
         central.write(path,[dict(sample,**change)])
-        assert not _recover_completed_preparation_classes(tmp_path,profile,profile,{})
+        assert not _recover_completed_preparation_classes(tmp_path,profile,profile,{},physical_host='node-a')
+    # A prior RUN could have moved between physical machines while retaining
+    # its logical "local" host and final SLOT_STATE. Do not inherit those
+    # measurements just because the last slot state belongs to node-a.
+    central.write(path,[sample])
+    assert not _recover_completed_preparation_classes(tmp_path,profile,profile,{},physical_host='node-b')
+    # A verified but different bound runtime within the same resource class
+    # must not be used, even if the declared old/current base profiles match.
+    bad_runtime=dict(runtime,interpreter='/different/python')
+    with sqlite3.connect(queue) as db:
+        db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)',('bad-job','bad-attempt','local',digest(request),
+            json.dumps({'execution_profiles':{'local':bad_runtime}}),'PREPARATION:compile',
+            json.dumps(request),'ACCEPTED','receipt'))
+        db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)',('other-job','other-attempt','local',digest(request),
+            json.dumps({'execution_profiles':{'local':runtime}}),'PREPARATION:compile',
+            json.dumps(request),'ACCEPTED','receipt'))
+    write_timing(tmp_path/'distributed/transfers/bad-job/bad-attempt/TRANSPORT_TIMING.jsonl','bad-job','bad-attempt','node-a')
+    write_timing(tmp_path/'distributed/transfers/other-job/other-attempt/TRANSPORT_TIMING.jsonl','other-job','other-attempt','node-b')
+    bad=dict(sample,job_id='bad-job',attempt_id='bad-attempt',peak_rss_bytes=9*1024**3,
+             runtime_profile_sha256=profile_digest(bad_runtime))
+    other=dict(sample,job_id='other-job',attempt_id='other-attempt',peak_rss_bytes=8*1024**3)
+    central.write(path,[bad,other])
+    assert not _recover_completed_preparation_classes(tmp_path,profile,profile,{},physical_host='node-a')
+    central.write(path,[bad,other,sample])
+    result=_recover_completed_preparation_classes(tmp_path,profile,profile,{},physical_host='node-a')
+    assert result[kind]['peak_rss_bytes']==sample['peak_rss_bytes']
+    # Transfer diagnostics may have been retained at the published job path.
+    published=tmp_path/'jobs/PREPARATION:compile/job/TRANSPORT_TIMING.jsonl'
+    published.parent.mkdir(parents=True)
+    timing.rename(published)
+    assert _recover_completed_preparation_classes(tmp_path,profile,profile,{},physical_host='node-a')==result
 
 
 def test_missing_saved_commit_is_candidate_local_and_retried(monkeypatch,tmp_path):

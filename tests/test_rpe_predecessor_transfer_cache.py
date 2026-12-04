@@ -151,6 +151,17 @@ def test_successor_reuses_ancestor_transfer_cache_without_mutating_ancestor(tmp_
     second.save()
     assert first.path.read_bytes()==original
     assert H.TransferValidationCache(second.primary.path).entries
+    # A warm same-RUN restart should not reopen any older cache.
+    from pathlib import Path
+    opening=Path.open
+    def no_ancestor(path,*args,**kwargs):
+        if path==first.path:
+            raise AssertionError('warm restart read ancestor cache')
+        return opening(path,*args,**kwargs)
+    with patch.object(Path,'open',no_ancestor):
+        warm=H.PredecessorTransferValidationCache(second.primary.path,[first.path])
+        assert warm.verify(stage,job,completion) and warm.hits==1
+        assert warm._previous is None
     # A changed transfer must not be trusted by either cache.
     (stage/'OUTCOME.json').write_bytes(b'altered')
     assert not second.verify(stage,job,completion)
@@ -164,6 +175,7 @@ def test_successor_reuses_ancestor_transfer_cache_without_mutating_ancestor(tmp_
 
 def test_large_bulk_ended_queue_uses_temporary_local_snapshot(tmp_path,monkeypatch):
     import sqlite3
+    import shutil
     from pathlib import Path
     from types import SimpleNamespace
     from rpe_hchain_preparation_reuse import read_ended_pbs_queue
@@ -195,3 +207,38 @@ def test_large_bulk_ended_queue_uses_temporary_local_snapshot(tmp_path,monkeypat
         assert len(copies)==1
     assert not list(scratch.iterdir())
     assert queue.read_bytes()==original
+    def partial_copy(source,destination):
+        destination.write_bytes(b'partial')
+        raise OSError('fixture scratch full')
+    monkeypatch.setattr(shutil,'copyfile',partial_copy)
+    with read_ended_pbs_queue(queue,bulk=True) as db:
+        assert db.execute('SELECT value FROM fixture').fetchone()==(42,)
+        assert not list(scratch.iterdir())  # partial copy removed before fallback
+    assert queue.read_bytes()==original
+
+
+def test_borrowed_transfer_rejects_change_observed_during_recheck(tmp_path,monkeypatch):
+    stage=tmp_path/'transfer';stage.mkdir();job=tmp_path/'job';job.mkdir()
+    for name in ('OUTCOME.json','PROCESS_RETURN.json'):
+        (stage/name).write_bytes(b'fixture');(job/name).write_bytes(b'fixture')
+    completion=staged_result_digest({p.name:p for p in stage.iterdir()})
+    ancestor=tmp_path/'ancestor';ancestor.mkdir()
+    successor=tmp_path/'successor';successor.mkdir()
+    time.sleep(1.05)
+    for part in (ancestor,successor):
+        (part/'ROUND.json').write_text('{}')
+    first=H.TransferValidationCache(ancestor/'cache.json')
+    assert first.verify(stage,job,completion)
+    first.save()
+    second=H.PredecessorTransferValidationCache(successor/'cache.json',[first.path])
+    signature=second.primary._signature
+    reads=[]
+    def changed_stage(stage,job):
+        current=signature(stage,job)
+        if not reads:
+            (stage/'OUTCOME.json').write_bytes(b'changed')
+        reads.append(current)
+        return current
+    monkeypatch.setattr(second.primary,'_signature',changed_stage)
+    assert not second.verify(stage,job,completion)
+    assert second.hits==0 and second.misses==1

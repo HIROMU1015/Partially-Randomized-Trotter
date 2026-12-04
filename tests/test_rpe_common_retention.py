@@ -1054,3 +1054,34 @@ def test_ended_nonindexed_cas_duplicates_are_shared_not_deleted(tmp_path):
     assert delivery._reconcile_shared_delivery(part,active=False,max_bundles=24)>0
     assert cache.path(sha).samefile(shared.path(sha))
     assert another.read_bytes()==cache.path(sha).read_bytes()==payload
+
+
+def test_ended_cas_sharing_without_delivery_index_is_lossless(tmp_path):
+    import hashlib
+    from trottertracks import rpe_pbs_delivery_retention as delivery
+    part=tmp_path/'molecules/H4'/('a'*20)/'independent-search/parts/package'
+    cache=ArtifactCache(part/'distributed/artifacts')
+    shared=ArtifactCache(part.parents[3]/'cache/artifacts')
+    payload=b'fixture bytes'*(100*1024)
+    sha=hashlib.sha256(payload).hexdigest()
+    for path in (cache.path(sha),shared.path(sha)):
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_bytes(payload)
+    solo=hashlib.sha256(b'only copy').hexdigest()
+    shared.path(solo).parent.mkdir(parents=True,exist_ok=True)
+    shared.path(solo).write_bytes(b'only copy')
+    (part/'OWNER.lock').touch()
+    (part/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF'}))
+    session=part.parents[2]/'allocations/old'
+    session.mkdir(parents=True)
+    (session/'SESSION_START.json').write_text(json.dumps({'job_id':'fixture','epoch':1}))
+    with pytest.raises((ValueError,FileNotFoundError)):
+        delivery.compact(part,apply=True,preserve_referenced=True)
+    (session/'SESSION_END.json').write_text(json.dumps({'reason':'WORKER_EXIT','returncode':0,'epoch':2}))
+    result=delivery.compact(part,apply=True,preserve_referenced=True)
+    assert result['status']=='SHARED_CACHE_RECONCILED' and result['net_bytes']>0
+    assert cache.path(sha).samefile(shared.path(sha))
+    assert cache.path(sha).read_bytes()==payload
+    assert shared.path(solo).read_bytes()==b'only copy'
+    assert not (part/'preparation/BUNDLE_CACHE.jsonl').exists()
+    assert delivery.compact(part,apply=True,preserve_referenced=True)['status']=='NO_UNREFERENCED_BUNDLES'

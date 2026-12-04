@@ -111,17 +111,22 @@ def read_ended_pbs_queue(queue, *, bulk=False):
                 except OSError:
                     continue
         if scratch is not None:
-            try:
-                directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='rpe-queue-', dir=scratch)))
-                for path, version in zip(files, before):
-                    if version is not None:
-                        shutil.copyfile(path, directory/path.name)
-                verify_source()
-                db = (sqlite3.connect(directory/queue.name) if has_journal else
-                      sqlite3.connect((directory/queue.name).as_uri()+'?mode=ro&immutable=1',uri=True))
-            except OSError:
-                # Scratch exhaustion/unavailability must not lose history.
-                scratch = None
+            # If a partial copy fills scratch, discard it before the direct
+            # read fallback, not after another potentially long NFS scan.
+            with ExitStack() as snapshot:
+                try:
+                    directory = Path(snapshot.enter_context(tempfile.TemporaryDirectory(prefix='rpe-queue-', dir=scratch)))
+                    for path, version in zip(files, before):
+                        if version is not None:
+                            shutil.copyfile(path, directory/path.name)
+                    verify_source()
+                    db = (sqlite3.connect(directory/queue.name) if has_journal else
+                          sqlite3.connect((directory/queue.name).as_uri()+'?mode=ro&immutable=1',uri=True))
+                except (OSError,sqlite3.OperationalError):
+                    # Scratch exhaustion/unavailability must not lose history.
+                    scratch = None
+                else:
+                    stack.enter_context(snapshot.pop_all())
         if scratch is None:
             suffix = '?mode=ro' if has_journal else '?mode=ro&immutable=1'
             db = sqlite3.connect(queue.as_uri()+suffix, uri=True)
@@ -402,7 +407,36 @@ def _recover_inconclusive_resource_classes(prior, work, profile):
     return result
 
 
-def _recover_completed_preparation_classes(prior, profile, current, known):
+def _preparation_attempt_on_host(prior, method, job, attempt, physical_host):
+    """Use the completed attempt's own timing, not the last slot-state host."""
+    from trottertracks.rpe_q3_worker import safe_id
+    job, attempt = safe_id(job), safe_id(attempt)
+    paths = (prior/'distributed/transfers'/job/attempt/'TRANSPORT_TIMING.jsonl',
+             prior/'jobs'/method/job/'TRANSPORT_TIMING.jsonl')
+    for path in paths:
+        try:
+            if not path.is_file():
+                continue
+            if path.resolve() != path:
+                return False
+            with path.open() as stream:
+                rows = [json.loads(line) for line in stream]
+            assignments = [r for r in rows if r.get('event')=='WORKER_ASSIGNMENT_DURABLE']
+            starts = [r for r in rows if r.get('event')=='ADAPTER_PROCESS_START' and r.get('mode')=='execute']
+            ends = [r for r in rows if r.get('event')=='ADAPTER_PROCESS_END' and r.get('mode')=='execute']
+            if (len(assignments)!=1 or assignments[0].get('job_id')!=job
+                    or assignments[0].get('attempt_id')!=attempt
+                    or len(starts)!=1 or len(ends)!=1 or ends[0].get('returncode')!=0):
+                return False
+            clock=starts[0].get('clock_id')
+            return (isinstance(clock,str) and ':' in clock and clock.split(':',1)[0]==physical_host
+                    and ends[0].get('clock_id')==clock)
+        except (OSError,ValueError,TypeError,AttributeError):
+            return False
+    return False
+
+
+def _recover_completed_preparation_classes(prior, profile, current, known, *, physical_host):
     """Recover measured peaks from existing request-bound controller telemetry.
 
     Older workers can retain only the trailing slot classes. Select the
@@ -411,7 +445,7 @@ def _recover_completed_preparation_classes(prior, profile, current, known):
     This is operational telemetry, never a scientific result import.
     """
     from trottertracks import rpe_q3_resources as resources
-    from trottertracks.rpe_preparation_worker import digest as profile_digest
+    from trottertracks.rpe_preparation_worker import digest as profile_digest, select_preparation_profile
     rules = {(r['stage'],r.get('source_commit')):r['profile']
              for r in profile.get('preparation_profiles',()) if r.get('provider')=='HCHAIN_SCOPED'}
     current_rules = {(r['stage'],r.get('source_commit')):_resource_runtime(r['profile'])
@@ -427,7 +461,7 @@ def _recover_completed_preparation_classes(prior, profile, current, known):
                 samples[o['attempt_id']] = o
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         return {}
-    winners = {}
+    candidates = {}
     for o in samples.values():
         try:
             workload = o['workload']
@@ -445,37 +479,44 @@ def _recover_completed_preparation_classes(prior, profile, current, known):
             request = {'preparation':dict(stage=stage, provider='HCHAIN_SCOPED',source={'commit':source})}
             kind = resources.measured_resource_class(request, runtime=dict(runtime,task_cpu_count=cpu),
                                                      preparation_detail=True,workload=workload)
-            if peak <= max(known.get(kind,{}).get('peak_rss_bytes',0),
-                           winners.get(kind,{}).get('peak_rss_bytes',0)):
-                continue
-            winners[kind] = o
+            if peak > known.get(kind,{}).get('peak_rss_bytes',0):
+                candidates.setdefault(kind,[]).append(o)
         except (KeyError,TypeError,ValueError,AttributeError):
             continue
-    if not winners:
+    if not candidates:
         return {}
     result = {}
     try:
         cache=ArtifactCache(prior/'distributed/artifacts')
         with read_ended_pbs_queue(prior/'distributed/QUEUE.sqlite3') as db:
-            for kind,o in winners.items():
-                row = db.execute("""SELECT attempt_id,host_id,request_sha256,eligibility,method,request
-                        FROM jobs WHERE job_id=? AND state='ACCEPTED' AND completion_sha256 IS NOT NULL""",
-                        (o['job_id'],)).fetchone()
-                if not row:
-                    continue
-                attempt,host,sha,eligibility,method,raw = row
-                workload=o['workload']
-                runtime=(json.loads(eligibility or '{}').get('execution_profiles') or {}).get(host)
-                request=json.loads(raw)
-                if (attempt != o['attempt_id'] or host != o['host'] or sha != o['request_sha256']
-                        or method != 'PREPARATION:'+workload['stage'] or digest(request)!=sha
-                        or not runtime or profile_digest(runtime) != o.get('runtime_profile_sha256')
-                        or resources.runtime_cpu_footprint(runtime,request=request) != o['cpu_count']
-                        or resources.preparation_workload(request,artifact_cache=cache)!=workload):
-                    continue
-                actual=resources.measured_resource_class(request,runtime=runtime,preparation_detail=True,workload=workload)
-                if actual == kind:
-                    result[kind]=dict(peak_rss_bytes=o['peak_rss_bytes'],dp_workers=o['cpu_count'],observed_cpu_cores=0)
+            for kind, group in candidates.items():
+                # A stale/missing largest sample must not discard smaller
+                # valid samples of the same class. Use the maximum valid one.
+                for o in sorted(group,key=lambda o:o['peak_rss_bytes'],reverse=True):
+                    try:
+                        row = db.execute("""SELECT attempt_id,host_id,request_sha256,eligibility,method,request
+                                FROM jobs WHERE job_id=? AND state='ACCEPTED' AND completion_sha256 IS NOT NULL""",
+                                (o['job_id'],)).fetchone()
+                        if not row:
+                            continue
+                        attempt,host,sha,eligibility,method,raw = row
+                        workload=o['workload']
+                        runtime=(json.loads(eligibility or '{}').get('execution_profiles') or {}).get(host)
+                        request=json.loads(raw)
+                        if (attempt != o['attempt_id'] or host != o['host'] or sha != o['request_sha256']
+                                or method != 'PREPARATION:'+workload['stage'] or digest(request)!=sha
+                                or not runtime or profile_digest(runtime) != o.get('runtime_profile_sha256')
+                                or _resource_runtime(runtime)!=_resource_runtime(select_preparation_profile(profile,request))
+                                or resources.runtime_cpu_footprint(runtime,request=request) != o['cpu_count']
+                                or resources.preparation_workload(request,artifact_cache=cache)!=workload
+                                or not _preparation_attempt_on_host(prior,method,o['job_id'],attempt,physical_host)):
+                            continue
+                        actual=resources.measured_resource_class(request,runtime=runtime,preparation_detail=True,workload=workload)
+                        if actual == kind:
+                            result[kind]=dict(peak_rss_bytes=o['peak_rss_bytes'],dp_workers=o['cpu_count'],observed_cpu_cores=0)
+                            break
+                    except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                        continue
     except (OSError,sqlite3.Error,ValueError,KeyError,TypeError,AttributeError):
         return {}
     return result
@@ -545,7 +586,7 @@ def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=()):
             known = {kind:dict(peak_rss_bytes=max(peaks.get(kind,{}).get('peak_rss_bytes',0),
                                                 merged.get(kind,{}).get('peak_rss_bytes',0)))
                      for kind in peaks.keys() | merged.keys()}
-            for kind, measured in _recover_completed_preparation_classes(prior,previous,profile,known).items():
+            for kind, measured in _recover_completed_preparation_classes(prior,previous,profile,known,physical_host=host).items():
                 entry=peaks.setdefault(kind,{})
                 for metric,value in measured.items():
                     entry[metric]=max(entry.get(metric,0),value)

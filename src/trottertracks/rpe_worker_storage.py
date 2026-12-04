@@ -2981,7 +2981,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     for part in sorted(selected_ended.glob('independent-search/parts/*')):
                         if storage_stopping():
                             break
-                        if (not (part/'preparation/BUNDLE_CACHE.jsonl').is_file()
+                        if (not ((part/'preparation/BUNDLE_CACHE.jsonl').is_file() or
+                                 (part/'distributed/artifacts').is_dir())
                                 or _overlaps_exclusion(part,exclusions)
                                 or _overlaps_exclusion(molecule/'cache/artifacts',exclusions)
                                 or _overlaps_exclusion(molecule/'archives/delivery-cache',exclusions)):

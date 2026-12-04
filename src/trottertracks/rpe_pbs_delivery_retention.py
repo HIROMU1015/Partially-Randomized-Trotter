@@ -240,7 +240,12 @@ def _reconcile_shared_delivery(part, *, active, max_bundles):
     archived = {}
     saved = 0
     examined = 0
-    indexed = delivery_hashes(part)
+    try:
+        indexed = delivery_hashes(part)
+    except FileNotFoundError:
+        if active:
+            raise
+        indexed = set()  # no archive/deletion authorisation, only exact CAS sharing
     # Ended packages may contain CAS objects copied before delivery-index
     # creation (or retained for other preparation/Q3 inputs). Share their
     # exact live duplicates too, but never archive/delete unindexed objects.
@@ -362,6 +367,9 @@ def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, act
                     for key,expiry in list(_SHARED_REPAIR_AFTER.items()):
                         if expiry <= now:
                             _SHARED_REPAIR_AFTER.pop(key,None)
+        index=part/'preparation/BUNDLE_CACHE.jsonl'
+        if not active and not index.exists() and not index.is_symlink():
+            return dict(status='NO_UNREFERENCED_BUNDLES')
         selected = candidates(part,preserve_referenced,active=active,max_bundles=max_bundles)
         if not selected:
             return dict(status='NO_UNREFERENCED_BUNDLES')
