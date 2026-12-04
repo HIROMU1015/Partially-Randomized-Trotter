@@ -123,16 +123,15 @@ def test_prepared_q3_uses_shared_assignment_and_completion_on_two_workers(tmp_pa
         incumbent_job = method.job_dir(proposals[0])
         scoped_problem = dict(problem, search={'scaled_shots': {'M': [0]}})
         settings = dict(method_cost_incumbent_jobs=[str(incumbent_job)], adaptive_kappa=True)
-        plan = dict(binding=routes['PR_DF'][0]['binding'], compiler='test', target=-1.0, scope={'h': '0.1'})
-        incumbent = method_cost_incumbents(ROOT, settings, plan, scoped_problem, ['PR_DF'])['PR_DF']
-        assert incumbent['cost'] == 20 and incumbent['retain_adaptive_frontier']
+        plan = dict(binding=routes['PR_DF'][0]['binding'], compiler='test', target=-1.0,
+                    scope={'h': '0.1', 'system': 'H8'})
+        # The H2 fixed branch retains its pre-existing qualified incumbent
+        # contract; this synthetic H8 PASS may not seed an H2 cost ceiling.
+        with pytest.raises(ValueError, match='H2 registered-price search'):
+            method_cost_incumbents(ROOT, settings, plan, scoped_problem, ['PR_DF'])
         peers = dict(adaptive_kappa=True,offline_peer_cost_incumbent_jobs=[
             str(incumbent_job.parent/'unavailable'),str(incumbent_job)])
-        assert method_cost_incumbents_with_peers(ROOT,peers,plan,scoped_problem,['PR_DF'])['PR_DF']==incumbent
-        assert method_cost_incumbents_with_peers(ROOT,peers,dict(plan,compiler='another'),
-                                                scoped_problem,['PR_DF'])=={}
-        with pytest.raises(ValueError, match='compiler'):
-            method_cost_incumbents(ROOT, settings, dict(plan, compiler='another'), scoped_problem, ['PR_DF'])
+        assert method_cost_incumbents_with_peers(ROOT,peers,plan,scoped_problem,['PR_DF'])=={}
     finally:
         with executor.state.cv:
             for task in executor.state.tasks.values():
