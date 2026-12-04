@@ -28,6 +28,16 @@ from trottertracks import rpe_scaled_shots as S
 from test_rpe_optimizer_concurrent import fixture
 
 
+def test_rollover_report_reduction_preserves_unresolved_and_terminal_stops():
+    from trottertracks.rpe_pbs_attempt_control import defer_rollover_reports
+
+    assert defer_rollover_reports({'PR_DF': {'stop_reason':'USER_REQUESTED_STOP'}})
+    assert not defer_rollover_reports({'PR_DF': {'stop_reason':'Q3_BUDGET_EXHAUSTED'}})
+    assert not defer_rollover_reports({'PR_DF': {'stop_reason':'STALE_JOB_NEEDS_REVIEW'}})
+    assert not defer_rollover_reports({'PR_DF': {'stop_reason':'USER_REQUESTED_STOP',
+                                                    'execution_holds':[{'status':'UNKNOWN'}]}})
+
+
 class ControllerFailures(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -84,6 +94,10 @@ class ControllerFailures(unittest.TestCase):
             reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=1))))
         with patch('trottertracks.rpe_optimizer_concurrent.time.time', return_value=time.time()+600):
             first._check_worker_contact()
+        with patch.object(first.store, 'row', side_effect=AssertionError('rollover read a queued row')):
+            self.assertTrue(first._user_stop_requested())
+        self.assertTrue(queued.event.is_set())
+        self.assertEqual(first.state.metrics['queued_retained'], 1)
         self.assertFalse(old.event.is_set())
         self.assertIsNone(first.for_method('PR_PAULI').answer(self.proposal('running-on-old-controller')))
         self.assertEqual(self.poll(first)['assignments'], [])

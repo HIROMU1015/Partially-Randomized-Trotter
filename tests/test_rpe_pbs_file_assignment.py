@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1949,9 +1950,18 @@ def test_live_rollout_uses_original_packets_and_checks_each_controller(tmp_path,
     requests = []
     start_probes = []
     incompatible = {HOSTS[-1]}
+    warming, released = Event(), Event()
 
     def compute(_, alias, binding, *command, timeout):
         host = next(host for host,node in nodes.items() if node == binding)
+        if any(str(arg).endswith('/rpe_pbs_rollover_warmup.py') for arg in command):
+            assert command[-3:] == (binding[0], host, update['worker_source'])
+            assert timeout == 25
+            warming.set()
+            assert released.wait(5)
+            if getattr(args, 'start_jobs', None):
+                raise subprocess.TimeoutExpired(command, timeout)
+            return json.dumps(dict(status='WARMED', history_bytes=32))
         if '-c' in command:
             assert command[5] == rows[host][3]['token']
             assert '--apply' not in command
@@ -1969,10 +1979,13 @@ def test_live_rollout_uses_original_packets_and_checks_each_controller(tmp_path,
                     assert '--start-jobs' not in command
             return json.dumps(dict(start=dict(job_id=binding[0]),fresh_heartbeat=True,
                 local_clock_confirmed=True,staged_release_ready=True,controller_rollover=status,
+                rollover_warmup_ready=host==HOSTS[0],
                 state=dict(independent_active=True,host_id=host,clock_id=host+':boot')))
         assert '--drain-for-release-update' in command
         assert all(h+'='+r[3]['token'] in command for h,r in rows.items())
+        assert warming.wait(5)
         requests.append(host)
+        released.set()
         return json.dumps(dict(status='CONTROLLER_RELEASE_REQUESTED'))
 
     monkeypatch.setattr(rollout, 'compute', compute)
@@ -1984,14 +1997,83 @@ def test_live_rollout_uses_original_packets_and_checks_each_controller(tmp_path,
     summary = rollout.rollout(args)
     assert summary['status'] == 'INDEPENDENT_ACTIVE'
     assert set(summary['sessions']) == set(HOSTS)
+    assert summary['warmup'][HOSTS[0]]['history_bytes'] == 32
     assert len(requests) == 1
     assert assignment.read(run/'LAUNCH.json') == original
     assert not args.output.exists()
     args.start_jobs=['retained']
     summary=rollout.rollout(args)
     assert summary['status']=='INDEPENDENT_ACTIVE'
+    assert summary['warmup'][HOSTS[0]]['status'] == 'FALLBACK'
     assert summary['job_start_verification']['started']['retained']['host_id']==HOSTS[-1]
     assert len(start_probes)==1
+
+
+def test_rollover_history_warmup_reads_only_ended_sealed_paths(tmp_path, monkeypatch):
+    import rpe_hchain_pbs_history as history
+    import rpe_hchain_preparation_reuse as reuse
+    import rpe_pbs_rollover_warmup as warmup
+
+    old, other = tmp_path/'ended', tmp_path/'not-sealed'
+    path = tmp_path/'PBS_PREDECESSOR_HISTORY_SEAL.json'
+    put(path, dict(version=history.HISTORY_SEAL_VERSION, entries={str(old):'digest'}))
+    monkeypatch.setattr(reuse, 'ended_pbs_preparation_part', lambda ref: ref['path'])
+    paths = list(warmup.history_files(tmp_path, dict(pbs_q3_predecessors=[
+        dict(path=old), dict(path=other), dict(path=old)])))
+    assert [p for p in paths if p.name == 'QUEUE.sqlite3'] == [old/'distributed/QUEUE.sqlite3']
+    sealed = paths[-1]
+    sealed.parent.mkdir(parents=True)
+    sealed.write_bytes(b'test' * 16)
+    paths[0].parent.mkdir(parents=True)
+    paths[0].symlink_to(sealed)  # no reads through disposable-cache links
+    assert warmup.warm_history_files(paths, limit=48, file_limit=32) == 32
+    assert sealed.read_bytes() == b'test' * 16
+
+
+def test_rollover_warmup_requires_the_original_live_allocation(tmp_path, monkeypatch):
+    import rpe_pbs_rollover_warmup as warmup
+
+    allocation = tmp_path/'allocations'/'session'
+    allocation.mkdir(parents=True)
+    put(allocation/'SESSION_START.json', {'job_id':'original'})
+    monkeypatch.setattr(assignment, 'on_compute_node', lambda: None)
+    monkeypatch.setenv('PBS_JOBID', 'original')
+    monkeypatch.setattr(warmup.subprocess, 'check_output', lambda *a, **k: 'expected\n')
+    with pytest.raises(ValueError, match='Warmup allocation or release differs'):
+        warmup.warmup(allocation, 'different', 'host', 'expected')
+    put(allocation/'SESSION_END.json', {'reason':'WORKER_EXIT'})
+    with pytest.raises(ValueError, match='Warmup allocation or release differs'):
+        warmup.warmup(allocation, 'original', 'host', 'expected')
+
+
+def test_rollover_warmup_uses_original_h4_catalog_cache(tmp_path, monkeypatch):
+    import rpe_pbs_rollover_warmup as warmup
+    from trottertracks import rpe_controller_context, rpe_method_optimizer, rpe_pbs_offline
+
+    root, _, _, _, spec, plan, observed = fixture(tmp_path)
+    profile = spec['profile']
+    allocation = root/'allocations'/spec['token']
+    search = Path(profile['pbs']['independent_root'])
+    part = search/'parts'/'package'
+    job, host, source = observed['job_id'], profile['host_id'], 'f'*40
+    put(allocation/'SESSION_START.json', {'job_id':job})
+    put(allocation/'SPEC.json', spec)
+    put(Path(profile['pbs']['offline_plan']['path']), plan)
+    put(part/'BLOCK_STATUS.json', {'status':'RUNNING', 'host_id':host})
+    put(part/'ROUND.json', {})
+    problem = {'evidence':{'saved_catalog_inputs':{'commit':'a'*40, 'path':'inputs.json'}}}
+    put(part/'PROBLEM.json', problem)
+    monkeypatch.setenv('PBS_JOBID', job)
+    monkeypatch.setenv('RPE_PBS_FIXED_PATH_MAP', '{}')
+    monkeypatch.setattr(assignment, 'on_compute_node', lambda: None)
+    monkeypatch.setattr(warmup.subprocess, 'check_output', lambda *a, **k: source+'\n')
+    monkeypatch.setattr(rpe_controller_context, 'bind', lambda *a: None)
+    monkeypatch.setattr(rpe_pbs_offline, 'input_environment', lambda repositories: {})
+    with patch.object(rpe_method_optimizer, 'load_catalog_cached') as load:
+        assert warmup.warmup(allocation, job, host, source) == dict(
+            status='WARMED', part='package', catalog=True)
+        load.assert_called_once_with(search, problem, part/'preparation/saved-catalog')
+    assert sorted(p.name for p in part.iterdir()) == ['BLOCK_STATUS.json', 'PROBLEM.json', 'ROUND.json']
 
 
 @pytest.mark.parametrize('hosts',[('pbs-a',),('pbs-a','pbs-b')])

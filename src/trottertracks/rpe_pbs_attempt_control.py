@@ -46,6 +46,18 @@ def controller_rollover_requested(part):
             and release.get('protocol') == CONTROLLER_ROLLOVER_PROTOCOL)
 
 
+def controller_rollover_for_run(run):
+    part = controller_rollover_part()
+    return part == Path(run) and controller_rollover_requested(part)
+
+
+def defer_rollover_reports(results):
+    """Keep normal reporting for terminal decisions and unresolved evidence."""
+    return all(result.get('stop_reason') in ('USER_REQUESTED_STOP', 'WAITING_FOR_INPUTS', 'JOB_IN_PROGRESS')
+               and not any(row.get('status') == 'UNKNOWN' for row in result.get('execution_holds', ()))
+               for result in results.values())
+
+
 def unreleased_unknown(attempt, state):
     return (state['state'] == 'UNKNOWN' and (attempt/OWNER).is_file()
             and state['detail'].get('resource_released') is not True)

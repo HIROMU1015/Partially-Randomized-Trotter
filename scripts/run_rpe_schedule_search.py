@@ -3434,18 +3434,22 @@ class WidthDriver:
         return result
 
     def finish_report(self, *, include_deferred=True):
+        from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run
+
+        rollover = controller_rollover_for_run(self.run)
         report = getattr(self, '_report', None)
         if report is not None:
             self._report = None
             process, snapshot = report
             with snapshot:
-                if process.wait():
+                if process.wait() and not rollover:
                     self.render_snapshot(snapshot)
         deferred = getattr(self, '_deferred_report', None)
-        if include_deferred and deferred is not None:
+        if (include_deferred or rollover) and deferred is not None:
             self._deferred_report = None
             with deferred:
-                self.render_snapshot(deferred)
+                if not rollover:
+                    self.render_snapshot(deferred)
 
     def render_snapshot(self, snapshot):
         from trottertracks.rpe_plan_history_cache import read_local_exact_snapshot

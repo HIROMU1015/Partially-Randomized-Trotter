@@ -23,6 +23,7 @@ from trottertracks import rpe_hchain_scope as scope
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks import rpe_scaled_shots as scaled
 from trottertracks.rpe_local0_search import write
+from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run, defer_rollover_reports
 from trottertracks.rpe_search_view import publish_search_view
 
 
@@ -1702,6 +1703,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                                     seen_adaptive_signals, pending, requests, dynamic_ranks=dynamic_ranks)
                             install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
                             refresh = True
+                    if controller_rollover_for_run(run):
+                        break  # the ordinary final stop check still publishes real holds
                     report()
                     if live_source is not None:
                         if screen is not None:
@@ -1829,6 +1832,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             if streaming:
                                 live_source = HChainReadySource(executor, rows)
                                 options['ready_source'] = live_source
+                            if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
+                                options['defer_rollover_report'] = True
                             future = pool.submit(optimize, root, problem, context=context, executor=executor,
                                                  methods=methods, extra_results=extra,
                                                  max_new=spec["max_new_q3_per_method"], science_approved=True, **options)
@@ -1860,6 +1865,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     executor.state.cv.wait(.25)
             if future is not None:
                 results.update(future.result())
+        if (controller_rollover_for_run(run)
+                and not executor.state.failure and defer_rollover_reports(results)):
+            # Preparation receipts and Q3 owners are in the original ledger.
+            # Keep the last published report until the new controller can
+            # summarize both that history and the still-running attempts.
+            executor.log(event='PBS_ROLLOVER_FINAL_REPORT_DEFERRED')
+            return
         for method, result in results.items():
             if result["stop_reason"] not in HCHAIN_LIMIT_STOPS | {"UNKNOWN_RESULT"} and any(
                     row["method"] == method and not row["ready"] and cid not in excluded for cid, row in rows.items()):

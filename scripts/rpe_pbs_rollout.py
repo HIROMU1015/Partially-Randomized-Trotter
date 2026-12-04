@@ -125,6 +125,10 @@ def observe():
         applied=read(Path(destination)/'APPLIED.json'),hold=hold)
     if rolling:
         report['controller_rollover']=rollout
+        report['rollover_warmup_ready']=bool(staged_ready and not hold
+            and control.get('controller_release_update')!=update
+            and (rollout or {}).get('source')!=update['worker_source']
+            and (Path(update['worker_root'])/'scripts/rpe_pbs_rollover_warmup.py').is_file())
     return report
 def active(report):
     if rolling:
@@ -511,10 +515,18 @@ def rollout(args):
                     for row in probes.values()):
                 return dict(status='ATTACH_HOLD',sessions=probes,timings_seconds=timings)
             session_args = [value for h in hosts for value in ('--session',h+'='+sessions[h])]
-            request = timed('controller_release', lambda: json.loads(at(hosts[0],interpreter,'-B',entry,
-                '--drain-for-release-update',remote_plan,'--release-file',args.remote_release_file,*session_args)))
-            if request.get('status') != 'CONTROLLER_RELEASE_REQUESTED':
-                raise ValueError('Live controller release was not selected')
+
+            def warm_controller(host):
+                began = time.monotonic()
+                try:
+                    program = entry.with_name('rpe_pbs_rollover_warmup.py')
+                    allocation = rows[host][4]/'allocations'/sessions[host]
+                    report = json.loads(at(host, '/usr/bin/timeout', '-k', '2s', '20s',
+                                           interpreter, '-B', program, allocation,
+                                           nodes[host][0], host, update['worker_source'], timeout=25))
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    report = dict(status='FALLBACK', error=type(error).__name__)
+                return dict(report, seconds=round(time.monotonic()-began, 3))
 
             def observe_controller(host):
                 try:
@@ -522,7 +534,17 @@ def rollout(args):
                 except (OSError,ValueError,subprocess.SubprocessError) as error:
                     return dict(error=str(error))
 
-            reports = timed('controller_probe',lambda:parallel(observe_controller,hosts))
+            warm_hosts = [h for h in hosts if probes[h].get('rollover_warmup_ready')]
+            with ThreadPoolExecutor(max_workers=max(1, len(warm_hosts))) as pool:
+                warmups = {h:pool.submit(warm_controller,h) for h in warm_hosts}
+                # Preload beside the mandatory predecessor/release checks.
+                # The keeper can attach the successor even if warmup fails.
+                request = timed('controller_release', lambda: json.loads(at(hosts[0],interpreter,'-B',entry,
+                    '--drain-for-release-update',remote_plan,'--release-file',args.remote_release_file,*session_args)))
+                if request.get('status') != 'CONTROLLER_RELEASE_REQUESTED':
+                    raise ValueError('Live controller release was not selected')
+                reports = timed('controller_probe',lambda:parallel(observe_controller,hosts))
+                warmed = {h:future.result() for h,future in warmups.items()}
             status = 'ATTACH_PENDING'
             if any(row.get('error') or row.get('hold') or row.get('end') for row in reports.values()):
                 status = 'ATTACH_HOLD'
@@ -531,7 +553,8 @@ def rollout(args):
                     and current.get('status') == 'ACTIVE' and current.get('update') == update
                     and current.get('source') == update['worker_source'] for row in reports.values()):
                 status = 'INDEPENDENT_ACTIVE'
-            return dict(verify_starts(status,reports),sessions=reports,timings_seconds=timings)
+            return dict(verify_starts(status,reports),sessions=reports,timings_seconds=timings,
+                        **({'warmup': warmed} if warmed else {}))
         if inventory_path.is_file():
             # Resume a stopped local orchestration without discarding the
             # already verified final inventory. The original start/end

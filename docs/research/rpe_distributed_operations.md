@@ -1814,6 +1814,14 @@ worker受付枠は、成功で終わった試行の資源class別peakを `SLOT_S
   - keeperは、旧sessionの全processが終わってから新sessionを接続する。
   - `SESSION_END` を、試行が終わった証拠として再試行の判定に使っている。
 
+#### 実行中の試行を引き継ぐ版切替（H4・H6・H8）
+
+後から追加された同一sessionの版切替では、更新JSONの `keep_running_attempts=true` で旧コントローラのキュー待ちをメモリ内で一括解除する。既存の未割当行と稼働中のattempt IDを台帳に保持し、pollerの終了、保存済み成果、排他および所有の引継ぎには従来の照合を使う。H6・H8では旧版の終了用集計を保留し、H4では未起動の表示用レポートを保留する。確定済みのSTOPやH4の探索checkpointは通常どおり保存する。
+
+最新版の `rpe_pbs_rollout.py` は、各割当済み計算ノードで新版の固定入力と既存履歴を先読みする。H4では固定Git入力のカタログを通常の復元キャッシュに載せる。H6・H8では固定PLANを確認し、準備graph、既存索引、封印済み前段RUNの台帳を計32 MiBまで先読みする。先読みの失敗は `warmup` に記録し、通常の切替を続ける。新版は従来の所有・結果・履歴の照合を通してから受付を開く。ログインノードはSSH中継に使う。
+
+先読みはこの変更を含む版への切替から、旧版の終了短縮はこの変更を含む版からの切替で利用できる。切替時の `PBS_ROLLOVER_WAITERS_RELEASED` と `PBS_ROLLOVER_FINAL_REPORT_DEFERRED`、rolloutの `timings_seconds` と最初の試行開始を確認する。
+
 #### H6・H8の起動（D-03・D-05）
 
 - **前段RUNの履歴の封印（seal）**

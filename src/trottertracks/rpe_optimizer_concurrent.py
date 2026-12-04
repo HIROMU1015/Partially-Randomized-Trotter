@@ -6286,6 +6286,9 @@ class DistributedExecutor(ConcurrentExecutor):
         if not self._pbs_handoff_requested():
             return super()._user_stop_requested()
         with self.state.cv:
+            if self._controller_rollover_requested():
+                self._release_rollover_waiters()
+                return True
             for task in tasks_with_status(self.state,'QUEUED'):
                 if task.status != 'QUEUED':
                     continue
@@ -6296,6 +6299,22 @@ class DistributedExecutor(ConcurrentExecutor):
                     self._cancel(task)
             self.state.cv.notify_all()
         return True
+
+    def _release_rollover_waiters(self):
+        # The queue, including rows the poller may already have claimed, is
+        # authoritative across this handoff. Release only this controller's
+        # waits in memory while the same attempt owners finish independently.
+        state = self.state
+        count = 0
+        for task in tasks_with_status(state, 'QUEUED'):
+            transition_task(state, task, 'CANCELLED')
+            state.reserved[task.view.method] -= 1
+            task.event.set()
+            count += 1
+        if count:
+            state.metrics['queued_retained'] += count
+            state.cv.notify_all()
+            self.log(event='PBS_ROLLOVER_WAITERS_RELEASED', tasks=count)
 
     def _cancel(self, task, *, cancellation=None):
         row = self.store.row(task.job.name)
@@ -8182,6 +8201,10 @@ class DistributedExecutor(ConcurrentExecutor):
         return result
 
     def finish(self):
+        rollover = self._controller_rollover_requested()
+        if rollover:
+            with self.state.cv:
+                self._release_rollover_waiters()
         if self.method is not None: return super().finish()
         if self.state.driver.closed: return
         # Optional diagnostics never extend search shutdown. The durable queue
@@ -8190,7 +8213,7 @@ class DistributedExecutor(ConcurrentExecutor):
         # stopping a polling daemon below never signals scientific children.
         # A subsequent controller reconciles the same rows, without retry.
         with self.state.cv:
-            if self.state.failure or self._user_stop_requested():
+            if self.state.failure or rollover or self._user_stop_requested():
                 self.state.retain_queued_preparation = False
             for job, task in list(self.state.tasks.items()):
                 if not getattr(task, 'optional_price_validation', False): continue
@@ -8319,7 +8342,7 @@ class DistributedExecutor(ConcurrentExecutor):
                       dict(pid=worker.pid, returncode=worker.returncode, reason=reason))
 
 
-def optimize(root,problem,*,executor,methods=None,close_executor=True,**kwargs):
+def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_rollover_report=False,**kwargs):
     """Parallel methods; each retains O.optimize/run_method's own adoption order."""
     methods=list(methods or problem['methods'])
     finalizers = {}
@@ -8397,6 +8420,11 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,**kwargs):
         if close_executor:executor.finish()
         elif not keep_active or executor.state.failure or executor._user_stop_requested():
             for method in methods:executor.for_method(method).finish()
+    if defer_rollover_report and executor._controller_rollover_requested() and not executor.state.failure:
+        from .rpe_pbs_attempt_control import defer_rollover_reports
+
+        if defer_rollover_reports(out):
+            return out  # the independent H-chain driver keeps the last complete view
     for method, finalize in finalizers.items():
         finalize(out[method])
     metrics=executor.metrics()

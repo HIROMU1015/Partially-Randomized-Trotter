@@ -67,6 +67,29 @@ def test_width_report_reuses_exact_display_bounds_across_renderers(tmp_path):
     assert (tmp_path/'ROUND_RESULT.json').read_bytes() == expected
 
 
+def test_width_report_defers_only_pending_display_on_live_rollover(tmp_path, monkeypatch):
+    from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_ENV
+
+    monkeypatch.setenv(CONTROLLER_ROLLOVER_ENV, str(tmp_path))
+    driver = entry.WidthDriver.__new__(entry.WidthDriver)
+    driver.run = tmp_path
+    driver._deferred_report = io.BytesIO(b'display')
+    snapshot = driver._deferred_report
+    write(tmp_path/'STOP_REQUESTED.json', dict(reason='PBS_BLOCK_HANDOFF',
+          controller_rollover=dict(protocol=1)))
+    with patch.object(driver, 'render_snapshot') as render:
+        driver.finish_report()
+        render.assert_not_called()
+    assert snapshot.closed
+    assert driver._deferred_report is None
+
+    driver._deferred_report = io.BytesIO(b'display')
+    write(tmp_path/'STOP_REQUESTED.json', dict(reason='USER_REQUESTED_STOP'))
+    with patch.object(driver, 'render_snapshot') as render:
+        driver.finish_report()
+        render.assert_called_once()
+
+
 def test_report_cache_keeps_working_set_above_old_limit():
     cli = entry.K.CLI
     # The synthetic values exercise a working set larger than the old FIFO.
