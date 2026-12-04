@@ -2290,3 +2290,19 @@ def test_common_independent_pss_policy_reaches_fresh_and_resumed_round(tmp_path,
     assert search._start_part(part,unit,4)
     assert read(part/'ROUND.json')==after
     assert read(part/'PROBLEM.json')==problem and len(commands)==1
+
+
+def test_full_directory_measurement_starts_with_longer_deadline_not_longer_lease():
+    import run_rpe_pbs_storage_worker as launcher
+    policy={'limit_bytes':100*2**30,'roots':['/fixture']}
+    # The previous 150/330 second timeouts would discard the first scan.
+    # A long deadline allows completion immediately when du returns.
+    for estimated in (150,278,330):
+        assert launcher.full_storage_sweep_timeout(estimated,policy)==360
+    assert launcher.full_storage_sweep_timeout(600,policy)==600
+    assert launcher.full_storage_sweep_timeout(1800,policy)==1800
+    assert launcher.full_storage_sweep_timeout(150,dict(policy,filesystem_only=True))==150
+    # Existing adaptive timeout remains the admission-lease input, not
+    # automatically extended to the longer full measurement deadline.
+    assert launcher.scan_timeout(10)==150
+    assert launcher.scan_timeout(124)==278

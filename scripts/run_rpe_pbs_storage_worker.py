@@ -17,6 +17,9 @@ import zipfile
 
 COMPUTE_DU_TIMEOUT = 150
 PARALLEL_SCAN_INITIAL_TIMEOUT = 360
+# A complete directory measurement may legitimately need several minutes.
+# This is not a maintenance timeout or an admission-sample lease.
+FULL_STORAGE_SWEEP_MIN_TIMEOUT = 360
 MAX_COMPUTE_DU_TIMEOUT = 600
 MAX_STORAGE_SWEEP_SECONDS = 1800
 MAINTENANCE_PASS_SECONDS = 600
@@ -28,6 +31,14 @@ def scan_timeout(seconds, *, failed=False):
         return COMPUTE_DU_TIMEOUT
     cap = MAX_STORAGE_SWEEP_SECONDS if failed or seconds > MAX_COMPUTE_DU_TIMEOUT else MAX_COMPUTE_DU_TIMEOUT
     return max(COMPUTE_DU_TIMEOUT, int(min(cap, 2*seconds+30)))
+
+
+
+def full_storage_sweep_timeout(timeout, policy):
+    """Allow one full scan to finish without repeatedly discarding its work."""
+    if policy.get('filesystem_only') is True:
+        return timeout
+    return max(FULL_STORAGE_SWEEP_MIN_TIMEOUT, timeout)
 
 
 def storage_retry_delay(report):
@@ -817,13 +828,17 @@ def main():
                                     and (record is None or not 0 <= time.time()-record['sampled_epoch'] < due
                                          or storage_retry_delay(record['report']))):
                                 rescan_due.clear()
+                                # Keep the existing adaptive admission lease
+                                # bound separate from the actual scan deadline.
+                                sweep_timeout = full_storage_sweep_timeout(timeout, policy)
                                 active = dict(policy=observer.policy_fingerprint(policy),
                                               base_generation=observation.generation,
-                                              scan_clock=stamp(), timeout_seconds=timeout)
+                                              scan_clock=stamp(), timeout_seconds=timeout,
+                                              sweep_timeout_seconds=sweep_timeout)
                                 storage.atomic_json(shared_active, active)
                                 local_active = dict(policy=active['policy'],started_epoch=time.time(),
                                                     timeout_seconds=min(timeout, MAX_COMPUTE_DU_TIMEOUT),
-                                                    sweep_timeout_seconds=timeout)
+                                                    sweep_timeout_seconds=sweep_timeout)
                                 if first_scan:
                                     epoch=initial_scan_sample_epoch(record,active['scan_clock'],low_water_seconds,time.time())
                                     if epoch is not None:local_active['initial_sampled_epoch']=epoch
@@ -832,14 +847,14 @@ def main():
                                 try:
                                     started = time.monotonic()
                                     result = sample_report(shared_policy, refresh=True, proactive=True,
-                                                           measurement_only=True, du_timeout=timeout)
+                                                           measurement_only=True, du_timeout=sweep_timeout)
                                     if stop_sampling.is_set():
                                         break
                                     if result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
                                         local_retry_at = time.monotonic()+storage_retry_delay(result)
-                                        if time.monotonic()-started >= timeout or result.get('measurement_error') == 'TimeoutExpired':
-                                            print('PBS storage measurement unavailable after %ds' % timeout, file=sys.stderr, flush=True)
-                                            timeout = min(MAX_STORAGE_SWEEP_SECONDS, 2*timeout)
+                                        if time.monotonic()-started >= sweep_timeout or result.get('measurement_error') == 'TimeoutExpired':
+                                            print('PBS storage measurement unavailable after %ds' % sweep_timeout, file=sys.stderr, flush=True)
+                                            timeout = min(MAX_STORAGE_SWEEP_SECONDS, 2*sweep_timeout)
                                     else:
                                         local_retry_at = 0
                                         timeout = scan_timeout(result.get('measurement_seconds'))
@@ -858,7 +873,7 @@ def main():
                         break
                     local_retry_at = max(local_retry_at, time.monotonic()+60)
                     if isinstance(error, subprocess.TimeoutExpired):
-                        timeout = min(MAX_STORAGE_SWEEP_SECONDS, 2*timeout)
+                        timeout = min(MAX_STORAGE_SWEEP_SECONDS, 2*full_storage_sweep_timeout(timeout, policy))
                     try:
                         unavailable()
                         marker.unlink(missing_ok=True)
