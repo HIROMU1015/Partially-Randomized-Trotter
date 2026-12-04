@@ -1442,6 +1442,10 @@ class ConcurrentExecutor(O.Executor):
         self.dispatcher.join();self.monitor.join()
         for t in self.waiters:t.join()
         self.prior_history_inventory.close()
+        # Operational telemetry writes must finish before DRIVER ownership
+        # is released; a successor must never share a journal writer.
+        if drain_observations := getattr(self,'_finish_preparation_observations',None):
+            drain_observations()
         try:self.log(event='EXECUTOR_STOP')
         finally:fcntl.flock(s.driver,fcntl.LOCK_UN);s.driver.close()
 
@@ -3427,6 +3431,55 @@ class DistributedExecutor(ConcurrentExecutor):
                 return {k:v for k,v in item.items() if k not in ('peak_rss_bytes','peak_pss_bytes','peak_pss_charge_bytes','pss_samples')}
         return item
 
+    def _schedule_preparation_observations(self, host, report):
+        """Independent local polls never wait for advisory telemetry fsync.
+
+        Keep one writer and at most one pending report. Completed worker
+        samples are replayed until the existing durable ACK; intermediate
+        running maxima are advisory. Drain the latest report on shutdown.
+        """
+        samples=(report or {}).get('preparation_observations') or ()
+        if not samples:
+            return
+        if not self._independent_local_host(host):
+            self._learn_preparation_resources(host,report)
+            return
+        s=self.state
+        with s.cv:
+            if s.closed or s.failure:
+                return
+            s.preparation_observation_pending=(host, samples)
+            if getattr(s,'preparation_observation_writer_active',False):
+                return
+            pool=getattr(s,'preparation_observation_pool',None)
+            if pool is None:
+                pool=s.preparation_observation_pool=ThreadPoolExecutor(
+                    max_workers=1,thread_name_prefix='pbs-prep-observation')
+            s.preparation_observation_writer_active=True
+            def persist():
+                while True:
+                    with s.cv:
+                        pending=s.preparation_observation_pending
+                        if pending is None:
+                            s.preparation_observation_writer_active=False
+                            return
+                        s.preparation_observation_pending=None
+                    observed_host, observed_samples=pending
+                    try:
+                        self._learn_preparation_resources(observed_host,
+                            {'preparation_observations':observed_samples})
+                    except Exception as error:
+                        # Advisory resource telemetry cannot stop the search.
+                        # The worker replays any sample without a durable ACK.
+                        self.log(event='PREPARATION_RESOURCE_OBSERVATION_FAILED',
+                                 host_id=observed_host,reason=str(error))
+            s.preparation_observation_future=pool.submit(persist)
+
+    def _finish_preparation_observations(self):
+        pool=getattr(self.state,'preparation_observation_pool',None)
+        if pool is not None:
+            pool.shutdown(wait=True)
+
     def _learn_preparation_resources(self, host, report):
         from .rpe_q3_resources import preparation_workload, save_observation_delta
         samples = (report or {}).get('preparation_observations') or ()
@@ -3635,7 +3688,8 @@ class DistributedExecutor(ConcurrentExecutor):
         q3_trial_memory = q3_trial_policy.get('q3_trial_memory_bytes')
         q3_trial_enabled = (type(q3_trial_memory) is int and q3_trial_memory > 0
                             or q3_trial_policy.get('adjacent_q3_trial_memory') is True)
-        growth_backfill = q3_trial_policy.get('dynamic_cold_q3_backfill') is True or report.get('memory_accounting') == 'PSS_WHEN_COMPLETE_ELSE_RSS'
+        growth_backfill = q3_trial_policy.get('dynamic_cold_q3_backfill',
+            report.get('memory_accounting') == 'PSS_WHEN_COMPLETE_ELSE_RSS') is True
         class_seconds = {}
         unknown_seconds = set()
         class_order = []
@@ -6273,7 +6327,7 @@ class DistributedExecutor(ConcurrentExecutor):
                                    host_fingerprints=fingerprints, readiness_errors=value.get('readiness_errors'))
             s.cv.notify_all()
         mark("record_offer")
-        try:self._learn_preparation_resources(host, value.get('resource_report'))
+        try:self._schedule_preparation_observations(host, value.get('resource_report'))
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             self.log(event='PREPARATION_RESOURCE_OBSERVATION_FAILED', host_id=host, reason=str(error))
         mark("learn_preparation_resources")

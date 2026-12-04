@@ -1227,6 +1227,17 @@ class OfflineSearch:
                 separate_task_resources=True, pack_measured_task_classes=True)
             if profile['pbs'].get('library_threads', 1) == 1:
                 self.profile['slot_policy'].update(measured_q3_cpu=True, adjacent_q3_trial_memory=True)
+            if common_controller_root(plan,profile):
+                # The independent launch reconstructs slot_policy from the
+                # allocation. Connect the supported PSS/backfill options here
+                # instead of silently losing them during that reconstruction.
+                configured = profile.get('slot_policy') or {}
+                pss=configured.get('pss_memory_accounting',True)
+                backfill=configured.get('dynamic_cold_q3_backfill',True)
+                if type(pss) is not bool or type(backfill) is not bool:
+                    raise ValueError('Invalid PSS/backfill resource policy')
+                self.profile['slot_policy'].update(pss_memory_accounting=pss,
+                    dynamic_cold_q3_backfill=pss and backfill)
             sizing = (plan['round'].get('executor', {}).get('distributed', {}).get('pbs') or {}).get('allocation_sizing', {})
             q3_memory = sizing.get('q3_startup_memory_bytes_per_task')
             if type(q3_memory) is int and q3_memory > 0:
@@ -2051,10 +2062,11 @@ class OfflineSearch:
                             old_profile['slot_policy'] = deepcopy(new_profile['slot_policy'])
                         else:
                             for key in ('initial_slots','max_slots','resource_limits','measured_q3_cpu',
-                                        'adjacent_q3_trial_memory','mixed_hchain_compile_shape_trials'):
+                                        'adjacent_q3_trial_memory','mixed_hchain_compile_shape_trials',
+                                        'pss_memory_accounting','dynamic_cold_q3_backfill'):
                                 if key in new_profile['slot_policy']:
                                     old_profile.setdefault('slot_policy', {})[key] = new_profile['slot_policy'][key]
-                                elif key == 'mixed_hchain_compile_shape_trials':
+                                elif key in ('mixed_hchain_compile_shape_trials','pss_memory_accounting','dynamic_cold_q3_backfill'):
                                     old_profile.get('slot_policy', {}).pop(key, None)
                         old_quota = old_profile.get('storage_limit') or {}
                         new_quota = new_profile.get('storage_limit') or {}

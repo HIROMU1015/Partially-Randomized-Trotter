@@ -334,3 +334,66 @@ def test_acknowledge_foreign_terminal_telemetry_without_adopting_result():
         'live':{'host_id':'host','attempt_id':'live-attempt'}}))
     assert DistributedExecutor._preparation_observation_ack(executor,'host',{'preparation_observations':[completed,owner]})=={'old-attempt':digest(completed)}
     assert executor.preparation_observations=={}
+
+
+def test_independent_observation_writer_does_not_wait_for_fsync_and_drains_latest(tmp_path, monkeypatch):
+    import threading
+    from trottertracks import rpe_q3_coordinator as Q
+    ex=object.__new__(DistributedExecutor)
+    ex.state=SimpleNamespace(cv=threading.Condition(), closed=False, failure=None)
+    ex.distributed={'independent_local_search':True,'execution_hosts':['local']}
+    ex.pbs_manager=None
+    ex.preparation_observation_lock=threading.Lock()
+    ex.preparation_observations={}
+    ex.preparation_observations_path=tmp_path/'observations.json'
+    ex.log=lambda **kw: None
+    row=dict(job_id='job',attempt_id='attempt',host_id='local',request_sha256='fixed',
+             request=request(tmp_path))
+    ex.store=SimpleNamespace(rows_for=lambda jobs:{'job':row})
+    first=dict(job_id='job',attempt_id='attempt',request_sha256='fixed',
+               completed=False,peak_rss_bytes=100)
+    final=dict(first,completed=True,elapsed_seconds=1.,peak_rss_bytes=200)
+    entered,release=threading.Event(),threading.Event()
+    save=R.save_observation_delta
+    calls=[]
+    def delayed(*args):
+        calls.append(args[2])
+        if len(calls)==1:
+            entered.set()
+            assert release.wait(5)
+        save(*args)
+    monkeypatch.setattr(R,'save_observation_delta',delayed)
+    report=lambda sample:dict(preparation_observations=[sample])
+    try:
+        ex._schedule_preparation_observations('local',report(first))
+        assert entered.wait(5)
+        ex._schedule_preparation_observations('local',report(dict(first,peak_rss_bytes=150)))
+        ex._schedule_preparation_observations('local',report(final))
+        assert ex._preparation_observation_ack('local',report(final))=={}
+        assert len(calls)==1
+        with ex.state.cv: ex.state.closed=True
+    finally:
+        release.set()
+        ex._finish_preparation_observations()
+    assert len(calls)==2
+    assert ex._preparation_observation_ack('local',report(final))=={'attempt':Q.digest(final)}
+    assert list(R.load_observation_deltas(ex.preparation_observations_path))[-1]['peak_rss_bytes']==200
+
+
+def test_observation_journal_fsyncs_directory_only_on_creation(tmp_path, monkeypatch):
+    import os
+    import stat
+    path=tmp_path/'observations.json'
+    base={'a':{'attempt_id':'a','peak_rss_bytes':1}}
+    R.save_observation_delta(path,base,base)
+    sync=os.fsync
+    calls=[]
+    def observe(fd):
+        calls.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        sync(fd)
+    monkeypatch.setattr(os,'fsync',observe)
+    for peak,expected in [(2,[False,True]),(3,[False])]:
+        data={'a':dict(base['a'],peak_rss_bytes=peak)}
+        calls.clear()
+        R.save_observation_delta(path,data,data)
+        assert calls==expected

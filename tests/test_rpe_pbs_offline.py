@@ -2251,3 +2251,37 @@ def test_independent_common_hchain_start_selects_only_sibling_peer_resources(tmp
     assert json.loads(calls[0]['RPE_PBS_PEER_RESOURCE_PARTS'])==[u['id'] for u in units[1:]]
     assert calls[0]['RPE_PBS_INDEPENDENT_PREPARATION']=='1'
     assert 'RPE_PBS_PEER_RESOURCE_PARTS' not in read(path/'ROUND.json')['executor']['distributed']['local_worker']
+
+
+@pytest.mark.parametrize('configured,expected',[
+    ({},(True,True)),({'pss_memory_accounting':False},(False,False)),
+    ({'dynamic_cold_q3_backfill':False},(True,False))])
+def test_common_independent_pss_policy_reaches_fresh_and_resumed_round(tmp_path,configured,expected):
+    from trottertracks import rpe_pbs_offline as O
+    plan=independent_fixture(tmp_path/'run')
+    unit=O.pbs_units(plan)[0]
+    allocation=tmp_path/'allocation'
+    part=tmp_path/'independent-search/parts'/unit['id']
+    part.mkdir(parents=True)
+    profile=dict(host_id='pbs0',slots=4,dp_workers=2,root='/fixed-provider',
+        slot_policy=configured,pbs={'worker_root':str(ROOT),'worker_source':'a'*40,
+        'independent_root':str(part.parent.parent),'library_threads':1})
+    resources=dict(cpu_count=4,maximum_slots=4,memory_bytes=12*rpe_pbs.GIB)
+    legacy=O.OfflineSearch(plan,profile,allocation,resources)
+    problem,before=O.part_documents(plan,unit,legacy.profile,part)
+    atomic(part/'ROUND.json',before);atomic(part/'PROBLEM.json',problem)
+    O.select_common_controller(profile)
+    commands=[]
+    search=O.OfflineSearch(plan,profile,allocation,resources,
+        popen=lambda cmd,**kw:commands.append(cmd) or SimpleNamespace())
+    search._entry=lambda:tmp_path/'old/scripts/run_rpe_schedule_search.py'
+    search._recover_fixed_input_failure=lambda *_:None
+    search.environment={}
+    _,after=O.part_documents(plan,unit,search.profile,part)
+    for worker in (after['executor']['distributed']['local_worker'],
+                   after['executor']['distributed']['preparation_profiles']['local']):
+        policy=worker['slot_policy']
+        assert (policy['pss_memory_accounting'],policy['dynamic_cold_q3_backfill'])==expected
+    assert search._start_part(part,unit,4)
+    assert read(part/'ROUND.json')==after
+    assert read(part/'PROBLEM.json')==problem and len(commands)==1

@@ -1671,3 +1671,6 @@ H-chainの適応価格処理では、現在の非除外かつ未準備の候補�
 ### 独立PBSの準備readiness受付と旧結果照合（2026-12-04）
 
 - 新規準備要求のreadiness受付では、旧partitionの原本receipt・CAS照合を共有queue条件lockの外で行う。独立nodeの同じ受付batch内では最大4件の異なる照合を重ね、確定済み結果の取込だけ通常の所有lock・SQLite transactionで行う。取込時に現poll・pending要求とcontract、STOP、未割当所有を再確認する。fresh予約の元順序、一括commit、予算・適格性・数値保留は維持し、同じ受付で旧履歴を再検索しない。遅い照合の時間は PREPARATION_HISTORY_LOOKUP_TIMING に、資源観測保存時間は通常のpoll timingの独立項目に記録する。
+
+- 共通版の独立PBS起動では割当から再構築する `slot_policy` にPSS・動的backfillを接続する。同一RUNの通常handoffでもworker・準備profileへ反映し、個別の明示的な無効化を維持する。準備の資源観測は独立ローカルpollから単一の保存処理に渡し、未保存の中間reportを最新にまとめる。完了観測はdurable ACKまでworker側で再送し、終了時は保存処理をdrainしてからDRIVER所有を解放する。
+- H4の旧候補 `3bcf336f2660c19baef4` は13ラウンドすべてを元の受理済み信号試行から復元できるが、旧metadata段階が終了票を失って保留された。通常の版切替配送で同じ固定Git treeの不足objectのみを復元し、受理記録のhashと整合する場合に限って既存信号packetを再構築する。同じ物理条件の保留候補に対しても既存packetで充足できる場合だけ準備を進める。科学的失敗、未確定所有、別条件の候補、保持中のSTOP、原本と元の保留記録は変更しない。実際の復元は次回通常版切替で確認する。
