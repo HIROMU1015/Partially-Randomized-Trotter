@@ -1644,3 +1644,93 @@ def test_unmeasured_q3_uses_same_method_bound_instead_of_configured_160_gib():
     f.update(ready_task_classes=[wider],ready_task_class_order=[wider]*8,q3_trial_runtime_cpus={wider:8})
     state,offer=R.decide_slots(p,dict(task_resource_peaks=peaks),resources(96,350*gib,341*gib),[],f,now=1)
     assert R._adjacent_q3_trial_memory(peaks,wider,160*gib)==160*gib
+
+
+def test_hchain_mixed_packing_keeps_compile_lane_without_reserving_all_ram_for_compile():
+    gib=2**30
+    compile='preparation:compile:HCHAIN_SCOPED:fixed:2:::HCHAIN_PRICE_LOAD_V1:shape:False:9:10:2:9'
+    q3='q3:count_dp:PR_DF:view:adapter:2:26:5'
+    peaks={compile:dict(peak_rss_bytes=32*gib,dp_workers=2),
+           q3:dict(peak_rss_bytes=gib,dp_workers=2)}
+    waiting=[compile]*40+[q3]*80
+    resources_=dict(machine_mem_available_bytes=350*gib)
+    args=(waiting,[compile,q3],peaks,[],resources_,96,350*gib,96)
+    old=R._measured_class_slots(*args,mixed=True)
+    new=R._measured_class_slots(*args,mixed=True,prefer_hchain_mix=True)
+    quota=new[-1]
+    assert old[-1][compile]>quota[compile]>=1
+    assert quota[q3]>old[-1].get(q3,0)
+    assert sum(n*R.class_memory_reservation(peaks[k]) for k,n in quota.items())<=350*gib
+    assert sum(n*R._class_cpu_charge(peaks[k],96) for k,n in quota.items())<=96
+    assert sum(n*R._class_cpu_charge(peaks[k],96) for k,n in quota.items()) >= 90
+
+
+def test_multiple_detailed_compile_classes_keep_independent_bounded_reservations():
+    gib=2**30
+    base='preparation:compile:HCHAIN_SCOPED:fixed:2:::HCHAIN_PRICE_LOAD_V1:'
+    small=base+'same:False:9:10:2:9'
+    bigger=base+'observed:False:10:11:2:10'
+    active=base+'same:False:10:11:2:10'
+    ready=base+'new:False:10:11:2:10'
+    measured={small:dict(peak_rss_bytes=38*gib,dp_workers=2),
+              bigger:dict(peak_rss_bytes=12*gib,dp_workers=2)}
+    bounds=resources(cpu=96,memory=350*gib,free=346*gib)
+    # Exact-shape upward trial still charges fourfold growth.
+    assert R._adjacent_hchain_price_peak(measured,R._detailed_hchain_price_class(active))==152*gib
+    # A different shape has comparable no-smaller work, retains 4x that
+    # peak AND 2x the largest compatible peak as the floor.
+    assert R._nearby_compile_shape_peak(measured,R._detailed_hchain_price_class(ready))==76*gib
+    assert R._nearby_compile_shape_peak({small:measured[small]},R._detailed_hchain_price_class(ready))==152*gib
+    admitted=R._cold_hchain_preparation_trial(measured,measured,[ready,active],{active},bounds,
+                                                2*gib,compile_shape_trials=True)
+    assert set(admitted)=={active,ready}
+    owner=dict(state='RUNNING',resource_class=active,current_rss_bytes=4*gib)
+    quota=R._measured_class_slots([ready]*10,[ready],admitted,[owner],bounds,96,350*gib,96,mixed=True)[-1]
+    assert quota=={ready:1}
+    assert sum(R.class_memory_reservation(admitted[k]) for k in (ready,active))<=350*gib
+    # On later polls keep both owned reservations; no fallback to an
+    # unconstrained unknown class simply because two trials are now active.
+    assert set(R._cold_hchain_preparation_trial(measured,measured,[ready],{active,ready},bounds,
+                                                2*gib,compile_shape_trials=True))=={active,ready}
+    assert not R._cold_hchain_preparation_trial(measured,measured,[ready],{active,ready},bounds,
+                                                2*gib,compile_shape_trials=False)
+
+
+def test_compile_reservation_uses_tighter_compatible_serial_bound_and_two_axes():
+    gib=2**30
+    base='preparation:compile:HCHAIN_SCOPED:fixed:'
+    detail=':::HCHAIN_PRICE_LOAD_V1:'
+    serial=lambda s,b:base+'1'+detail+s+':False:'+b
+    parallel=lambda s,b:base+'2'+detail+s+':False:'+b
+    same=parallel('same','10:11:2:10')
+    new=parallel('new','10:11:2:10')
+    measured={
+        parallel('same','9:10:2:9'):dict(peak_rss_bytes=38*gib,dp_workers=2),
+        serial('same','9:10:2:9'):dict(peak_rss_bytes=16*gib,dp_workers=1),
+        serial('comparable','10:11:2:10'):dict(peak_rss_bytes=12*gib,dp_workers=1),
+    }
+    r=resources(cpu=96,memory=350*gib,free=346*gib)
+    trials=R._cold_hchain_preparation_trial(measured,measured,[same,new],{same},r,
+                                           2*gib,compile_shape_trials=True)
+    assert trials[same]['peak_rss_bytes']==128*gib  # 8x same-shape smaller serial
+    assert trials[new]['peak_rss_bytes']==96*gib   # 2 axes x 4 shape margin
+    assert sum(R.class_memory_reservation(v) for v in trials.values())==336*gib
+    # Wrong source, smaller serial bins, or unrelated stages cannot provide
+    # a cross-axis/cross-shape bound.
+    target=R._detailed_hchain_price_class(new)
+    assert R._parallel_axis_compile_shape_peak({serial('same','9:10:2:9'):measured[serial('same','9:10:2:9')]},target) is None
+    assert R._parallel_axis_compile_shape_peak({serial('comparable','10:11:2:10').replace(':fixed:',':other:'):dict(peak_rss_bytes=gib)},target) is None
+
+
+def test_serial_surrogate_cannot_erase_large_observed_parallel_peak():
+    gib=2**30
+    prefix='preparation:compile:HCHAIN_SCOPED:fixed:'
+    shape=':::HCHAIN_PRICE_LOAD_V1:same:False:'
+    target=prefix+'2'+shape+'10:11:2:10'
+    observed=prefix+'2'+shape+'9:10:2:9'
+    serial=prefix+'1'+shape+'9:10:2:9'
+    samples={observed:dict(peak_rss_bytes=30*gib),serial:dict(peak_rss_bytes=gib)}
+    r=resources(cpu=96,memory=350*gib,free=350*gib)
+    trial=R._cold_hchain_preparation_trial(samples,samples,[target],set(),r,
+                                           2*gib,compile_shape_trials=True)
+    assert trial[target]['peak_rss_bytes']==60*gib  # retain 2x actual parallel floor

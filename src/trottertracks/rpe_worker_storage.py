@@ -947,10 +947,18 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
     try:
         previous = json.loads(sample.read_bytes())
         report = previous['report']
-        if (previous['policy'] != identity or report.get('accepting_new_jobs') is not True
-                or type(report.get('used_bytes')) is not int
-                or report['used_bytes'] >= independent_reserve_boundary(policy['limit_bytes'],report)):
+        if previous['policy'] != identity:
             return None
+        retrying_timeout = (report.get('reason') == 'STORAGE_USAGE_UNAVAILABLE'
+                            and report.get('measurement_error') in ('TimeoutExpired','TimeoutError'))
+        if (not retrying_timeout and (report.get('accepting_new_jobs') is not True
+                or type(report.get('used_bytes')) is not int
+                or report['used_bytes'] >= independent_reserve_boundary(policy['limit_bytes'],report))):
+            return None
+        # A timeout is not evidence of quota pressure. Re-establish a fresh
+        # bounded measurement using the existing generation-checked split
+        # path; a hard quota/free-space hold still requires a joint walk.
+        # The failed receipt itself never authorizes an offer.
         binding = generation()
         if not binding:
             return None
@@ -965,11 +973,10 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
         age = (fixed_sample_age(cache,before,saved,max_age=HISTORICAL_STORAGE_RECHECK,
                                clock_field='clock',epoch_field='epoch')
                if saved.get('policy') == identity and saved.get('generation') == binding else None)
-        if (age is None and saved.get('generation')==binding and report.get('reclaim_pending')):
-            # A separate-scope estimate can overcount hardlinks. A periodic
-            # exact joint measurement is still useful under cleanup pressure.
-            cache.unlink(missing_ok=True)
-            return None
+        # Soft cleanup pressure alone is not hard-quota pressure. Renew
+        # the historical subtotal without throwing away the split path.
+        # Cross-scope hardlinks can overcount; the reserve check below
+        # still selects a joint walk if that conservative sum is too high.
         if age is not None:
             historical_epoch=time.time()-age
             subtotal = saved['bytes']

@@ -1297,7 +1297,7 @@ def class_memory_reservation(sample):
     return reservation
 
 
-def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False, hold=(), single_trials=(), reserve_trial_headroom=(), q3_headroom=None):
+def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory, explicit, *, mixed=False, hold=(), single_trials=(), reserve_trial_headroom=(), q3_headroom=None, prefer_hchain_mix=False):
     """Pack measured demand in priority order, charging each class separately."""
     def footprint(kind):
         sample = peaks[kind]
@@ -1348,7 +1348,43 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
             free_cpu -= need
             free_memory -= rss
             counts[q3_headroom] -= 1
-    for kind in counts:
+    order = list(counts)
+    if mixed and prefer_hchain_mix:
+        compile_classes = [k for k in order if k.startswith('preparation:compile:HCHAIN_SCOPED:')
+                           and k in offered and k not in hold and counts[k]]
+        q3_classes = [k for k in order if k.startswith('q3:') and k in offered
+                      and k not in hold and counts[k]]
+        if compile_classes and q3_classes:
+            def bytes_per_cpu(k):
+                cpus, rss = footprint(k)
+                return rss/cpus
+            # Filling the first compile class can exhaust RAM while using
+            # very few cores. Keep a preparation lane and any first cold
+            # trial, then prefer ready Q3 work that uses less reserved RAM
+            # per CPU than compile. Every job keeps its full reservation.
+            cheap = [k for k in q3_classes if bytes_per_cpu(k) < min(map(bytes_per_cpu,compile_classes))]
+            if cheap:
+                head = waiting[0]
+                cold_due = (head in reserve_trial_headroom and head in offered
+                            and head not in hold and counts[head] and not quotas.get(head)
+                            and not any(j.get('resource_class')==head for j in occupied))
+                lead = head if cold_due else (compile_classes[0] if not any(
+                    (j.get('resource_class') or '').startswith('preparation:compile:HCHAIN_SCOPED:')
+                    for j in occupied) and not any(k in quotas for k in compile_classes) else None)
+                if lead is not None:
+                    need, rss = footprint(lead)
+                    if (free_cpu >= need and free_memory >= rss
+                            and (explicit is None or len(occupied)+total < explicit)):
+                        quotas[lead] = quotas.get(lead, 0)+1
+                        total += 1
+                        counts[lead] -= 1
+                        free_cpu -= need
+                        free_memory -= rss
+                    elif cold_due:
+                        # Preserve the existing first-trial drain rule.
+                        return total, list(quotas), cpu_bound, memory_bound, quotas
+                order = cheap + [k for k in order if k not in cheap]
+    for kind in order:
         if kind not in offered:
             continue
         cpu_need, rss = footprint(kind)
@@ -1377,12 +1413,12 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
 
 
 def _cold_hchain_preparation_trial(measured, known, waiting, occupied, resources, minimum_memory, *, compile_shape_trials=False):
-    """Reserve one provisional preparation trial alongside measured work.
+    """Reserve compatible provisional preparation classes alongside measured work.
 
-    Use the existing allocation's per-task memory estimate and the largest
-    successful sample of this provider/CPU footprint. This is an operational
-    estimate, not a measured peak for the new stage. If there is no comparable
-    provider sample, retain the ordinary isolated first measurement.
+    Detailed compile classes may have independent empirical bounds; broad
+    or unrelated preparation estimates retain the single-trial rule. The
+    joint packer charges the complete bounds, not the running low-water
+    RSS. Without comparable evidence retain isolated measurement.
     """
     def key(kind):
         items = kind.split(':') if isinstance(kind, str) else []
@@ -1391,44 +1427,65 @@ def _cold_hchain_preparation_trial(measured, known, waiting, occupied, resources
             return items[3], int(items[4])
         return None
 
-    cold = [k for k in occupied if k and k.startswith('preparation:')
-            and not known.get(k, {}).get('peak_rss_bytes')]
-    if len(cold) > 1 or (cold and key(cold[0]) is None):
+    def detailed_compile(kind):
+        layout = _detailed_hchain_price_class(kind)
+        return layout is not None and layout[0][1] == 'compile'
+
+    cold = sorted(k for k in occupied if k and k.startswith('preparation:')
+                  and not known.get(k, {}).get('peak_rss_bytes'))
+    if (cold and any(key(k) is None for k in cold)
+            or len(cold)>1 and (not compile_shape_trials or not all(map(detailed_compile,cold)))):
         return {}
-    # Keep the same provisional reservation until its running trial ends;
-    # otherwise a change of queue order could abandon its memory accounting.
-    candidate = cold[0] if cold else next((k for k in waiting if key(k) is not None
+    # Preserve every existing bounded compile reservation. A different
+    # compatible compile shape can also be offered if the joint packer can
+    # afford its complete reservation. Broad/other-stage trials stay single.
+    primary = cold[0] if cold else next((k for k in waiting if key(k) is not None
                    and not known.get(k, {}).get('peak_rss_bytes')), None)
-    if candidate is None:
+    if primary is None:
         return {}
-    compatible = key(candidate)
-    layout = _detailed_hchain_price_class(candidate)
-    if layout is not None:
-        # Estimate one adjacent workload bucket using only completed samples of
-        # the same source, layout, stage and CPU footprint. The worst ratio
-        # between the two power-of-two buckets is four, not two; retain the
-        # ordinary 1.5 memory margin and the configured trial floor.
-        adjacent = _adjacent_hchain_price_peak(measured, layout)
-        if adjacent is None and compile_shape_trials:
-            adjacent = _nearby_compile_shape_peak(measured, layout)
-            if adjacent is None:
-                adjacent = _parallel_axis_compile_peak(measured,layout)
-        if adjacent is None:
-            return {}
-        peak = max(minimum_memory or 0, adjacent)
-    else:
-        samples = [s for k, s in measured.items() if key(k) == compatible and s.get('peak_rss_bytes', 0) > 0]
-        if not samples:
-            return {}
-        peak = max(minimum_memory or 0, *(s['peak_rss_bytes'] for s in samples))
+    candidates = [primary]
+    if compile_shape_trials and detailed_compile(primary):
+        candidates = list(dict.fromkeys(k for k in [*cold,*waiting]
+            if detailed_compile(k) and not known.get(k,{}).get('peak_rss_bytes')))
     memory = resources.get('allowed_memory_bytes')
     cpu = resources.get('allowed_cpu_count')
-    if not memory or not cpu or math.ceil(peak * 1.5) > memory or compatible[1] > cpu:
-        return {}
-    # Another stage's sample with the configured per-task floor is not an
-    # upper bound for this class: it remains a single attempt at a time.
-    return {candidate: dict(peak_rss_bytes=peak, dp_workers=compatible[1], declared_cpu=compatible[1],
-                            **({} if layout is not None else {'unbounded_estimate': True}))}
+    result = {}
+    if not memory or not cpu:
+        return result
+    for candidate in candidates:
+        compatible = key(candidate)
+        layout = _detailed_hchain_price_class(candidate)
+        if layout is not None:
+            adjacent = _adjacent_hchain_price_peak(measured, layout)
+            if compile_shape_trials and layout[0][1] == 'compile':
+                # Compare independent evidence for this exact shape before
+                # borrowing a different shape. Serial data retain the full
+                # two-axis charge; never use a one-axis peak as two-axis RSS.
+                serial = _parallel_axis_compile_peak(measured,layout)
+                if adjacent is not None:
+                    # Do not let a low serial peak undercut already observed
+                    # parallel memory. Retain >=2x its compatible actual
+                    # peak (adjacent is the existing 4x estimate).
+                    bounds = [adjacent, max(serial,math.ceil(adjacent/2)) if serial is not None else None]
+                else:
+                    nearby = _nearby_compile_shape_peak(measured,layout)
+                    if serial is not None and nearby is not None:
+                        serial = max(serial,math.ceil(nearby/2))
+                    bounds = [nearby, serial,_parallel_axis_compile_shape_peak(measured,layout)]
+                adjacent = min((v for v in bounds if v is not None),default=None)
+            if adjacent is None:
+                continue
+            peak = max(minimum_memory or 0, adjacent)
+        else:
+            samples = [s for k, s in measured.items() if key(k) == compatible and s.get('peak_rss_bytes', 0) > 0]
+            if not samples:
+                continue
+            peak = max(minimum_memory or 0, *(s['peak_rss_bytes'] for s in samples))
+        if math.ceil(peak * 1.5) > memory or compatible[1] > cpu:
+            continue
+        result[candidate] = dict(peak_rss_bytes=peak, dp_workers=compatible[1], declared_cpu=compatible[1],
+                                 **({} if layout is not None else {'unbounded_estimate': True}))
+    return result
 
 
 def _detailed_hchain_price_class(kind):
@@ -1461,15 +1518,16 @@ def _nearby_compile_shape_peak(measured, target):
     """One PBS compile trial for a new shape within the same fixed runtime.
 
     Match source, stage, CPU, parallel-axis policy and event layout. Use
-    only nearby workload bins and the largest completed compatible peak
-    with a 4x growth margin. Do not borrow this estimate for audits
+    only nearby workload bins and completed compatible peaks. A no-smaller
+    bin supports a 4x shape margin with a 2x floor over all comparable peaks;
+    smaller-only evidence retains the 4x growth margin. Do not borrow this estimate for audits
     (especially the long-path H2 audit), or for a distant workload.
     """
     layout, units = target
     if layout[1] != 'compile':
         return None
     compatible = lambda value: value[:8] + value[9:]
-    estimates = []
+    peaks, no_smaller = [], []
     for kind, sample in measured.items():
         old = _detailed_hchain_price_class(kind)
         if (old is None or compatible(old[0]) != compatible(layout)
@@ -1478,8 +1536,21 @@ def _nearby_compile_shape_peak(measured, target):
         previous = old[1]
         if previous[2] != units[2] or not all(a <= b + 1 for a,b in zip(units, previous)):
             continue
-        estimates.append(4 * sample['peak_rss_bytes'])
-    return max(estimates, default=None)
+        peak = sample['peak_rss_bytes']
+        peaks.append(peak)
+        if all(a <= b for a,b in zip(units,previous)):
+            no_smaller.append(peak)
+    if not peaks:
+        return None
+    if no_smaller:
+        # Same or larger workload bins avoid an extra, redundant fourfold
+        # scaling of an unrelated smaller shape. Still retain four times
+        # the comparable no-smaller peak and twice EVERY compatible peak
+        # as a floor, before the normal 1.5x reservation margin.
+        # Exact-shape upward-bin estimates use _adjacent_hchain_price_peak
+        # first, and no-smaller evidence is required for this refinement.
+        return max(4*max(no_smaller),2*max(peaks))
+    return 4*max(peaks)
 
 
 def _parallel_axis_compile_peak(measured, target):
@@ -1510,6 +1581,43 @@ def _parallel_axis_compile_peak(measured, target):
             continue
         estimates.append(multiplier*peak)
     return max(estimates,default=None)
+
+
+
+def _parallel_axis_compile_shape_peak(measured, target):
+    """Bound a new two-axis shape using no-smaller serial compile evidence.
+
+    Same fixed source, stage and other workload properties are mandatory.
+    Charge two serial axes and the existing fourfold cross-shape margin
+    (then the normal 1.5 reservation). No borrowing from smaller bins.
+    These remain empirical provisional bounds, not local peak measurements.
+    """
+    layout,units=target
+    if layout[1]!='compile' or layout[4]!='2':
+        return None
+    serial=(*layout[:4],'1',*layout[5:])
+    compatible=lambda value:value[:8]+value[9:]
+    estimates=[];parallel_peaks=[]
+    for kind,sample in measured.items():
+        old=_detailed_hchain_price_class(kind)
+        if old is None or not sample.get('peak_rss_bytes',0)>0:
+            continue
+        previous=old[1]
+        if previous[2]!=units[2]:
+            continue
+        if (compatible(old[0])==compatible(layout)
+                and all(a<=b+1 for a,b in zip(units,previous))):
+            parallel_peaks.append(sample['peak_rss_bytes'])
+        if compatible(old[0])!=compatible(serial) or not all(a<=b for a,b in zip(units,previous)):
+            continue
+        if sample.get('memory_basis')=='PSS' and not sample.get('raw_peak_rss_bytes'):
+            continue
+        estimates.append(8*sample.get('raw_peak_rss_bytes',sample['peak_rss_bytes']))
+    if not estimates:
+        return None
+    # A larger observed parallel shape must not disappear merely because
+    # there was a cheap serial surrogate. Retain the same cross-shape floor.
+    return max(max(estimates),2*max(parallel_peaks,default=0))
 
 
 def _coarse_hchain_reservations(measured, waiting):
@@ -2336,7 +2444,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
             waiting, offered_classes, peaks, jobs, resources, cpu, memory, explicit, mixed=mixed,
             hold=overrun, single_trials={k for k in preparation_trials | q3_trials if peaks[k].get('unbounded_estimate')},
             reserve_trial_headroom=preparation_trials | q3_trials | coarse_preparation,
-            q3_headroom=headroom)
+            q3_headroom=headroom,
+            prefer_hchain_mix=policy.get('mixed_hchain_compile_shape_trials') is True)
         if mixed:
             class_quotas = quotas
         target = occupied + slots

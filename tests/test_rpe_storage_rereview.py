@@ -444,3 +444,56 @@ def test_ended_legacy_index_shares_native_base_and_preserves_stage(tmp_path):
     git(repo,'update-index','--no-split-index');(repo/'generated').write_text('dirty');git(repo,'add','generated')
     original=index.read_bytes();assert S.compact_legacy_provider_index(repo,source,cache,minimum=1)==0
     assert index.read_bytes()==original
+
+
+def test_soft_watermark_expiry_and_timeout_keep_split_measurement(tmp_path,monkeypatch):
+    molecule=tmp_path/'molecules/H4';old=molecule/('a'*20);active=molecule/('b'*20)
+    ends(old);active.mkdir()
+    (old/'payload').write_bytes(b'x'*4096)
+    (active/'current').write_bytes(b'y'*8192)
+    sample=tmp_path/'usage.json'
+    policy=dict(limit_bytes=100*GIB,roots=[str(molecule)],sample_path=str(sample),
+                cleanup_on_completion=True,reclaim_start_bytes=40*GIB,reclaim_target_bytes=35*GIB)
+    identity=S.policy_identity(policy)
+    def receipt(report):
+        sample.write_text(json.dumps(dict(policy=identity,sampled_epoch=time.time(),report=report)))
+    healthy=dict(used_bytes=65*GIB,accepting_new_jobs=True,reclaim_pending=True)
+    receipt(healthy)
+    actual=S._parallel_used_bytes
+    scans=[]
+    def scan(roots,**kw):
+        scans.append((tuple(roots),tuple(kw['excluded_paths'])))
+        return actual(roots,**kw)
+    monkeypatch.setattr(S,'_parallel_used_bytes',scan)
+    def measure():
+        return S._historical_storage_measure(policy,identity,sample,timeout=10,observations={})
+    assert measure() is not None and len(scans)==2
+    cache=sample.with_suffix('.ended-subtotals.json')
+    # Force expiry. Pressure at the *soft* watermark must not discard the
+    # historical path in favor of a much longer joint walk.
+    data=json.loads(cache.read_bytes());data['epoch']-=S.HISTORICAL_STORAGE_RECHECK+1
+    cache.write_text(json.dumps(data))
+    assert measure() is not None and len(scans)==4
+    assert scans[-1]==((str(molecule),),(str(old),))
+    receipt(dict(used_bytes=None,accepting_new_jobs=False,reason='STORAGE_USAGE_UNAVAILABLE',
+                 measurement_error='TimeoutExpired'))
+    # Retry uses the still-valid completed historical measurement, but
+    # measures active data again; no offer can be based on the failure alone.
+    assert measure() is not None and len(scans)==5
+    assert scans[-1]==((str(molecule),),(str(old),))
+    receipt(dict(used_bytes=101*GIB,accepting_new_jobs=False,reason='STORAGE_LIMIT_REACHED'))
+    assert measure() is None and len(scans)==5  # hard pressure still needs joint measurement
+    receipt(dict(used_bytes=None,accepting_new_jobs=False,reason='STORAGE_USAGE_UNAVAILABLE',
+                 measurement_error='PermissionError'))
+    assert measure() is None and len(scans)==5
+
+
+def test_long_successful_capacity_scan_does_not_immediately_repeat():
+    report=dict(limit_bytes=100*GIB,used_bytes=61*GIB,accepting_new_jobs=True,reason=None,
+                independent_reserve_lease=True,reclaim_pending=True,measurement_seconds=356)
+    kw=dict(max_age=30,sample_seconds=5,low_water_seconds=600)
+    assert launcher.next_storage_scan_age(dict(report=report),**kw)==199
+    # The next sweep has the observed duration plus an explicit margin
+    # before the same 600-second lease expires.
+    assert 199+356+45==600
+    assert launcher.next_storage_scan_age(dict(report=dict(report,used_bytes=95*GIB)),**kw)==20

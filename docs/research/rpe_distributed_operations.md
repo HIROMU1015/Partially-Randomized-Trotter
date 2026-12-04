@@ -1900,3 +1900,28 @@ worker受付枠は、成功で終わった試行の資源class別peakを `SLOT_S
 実際のtimeoutが続けば従来の上限1800秒まで拡張する。
 容量票の有効期限・計測中の受付延長は従来の適応値を使い、
 整理passのtimeoutも変更しない。実測不明や実空き不足で受付を許可しない。
+
+#### 長時間容量計測とH-chainのcompile/Q3混在受付（2026-12-04）
+
+- H4実機では期限切れの旧RUN小計がsoft cleanup水位（40 GiB）を超えた
+  という理由だけで全領域のjoint walkに戻り、そのtimeout receiptで次の
+  split measurementも無効にしていた。soft水位での旧RUN小計更新も
+  generation・期限を確認したsplit measurementで行う。timeoutの後は
+  同一policyの有効な小計と新しいactive計測から再構築し、失敗票だけで
+  受付を許可しない。硬い容量圧迫・実空き不足・reserve超過は全領域の
+  計測/停止経路を維持する。
+- 356秒の成功計測直後に、従来の2倍所要時間の前倒しで5秒後の全走査が
+  発生していた。reserve付きの有効票については実測一回分+45秒の余裕を
+  残して次回計測する（例199秒後）。容量票の有効期限600秒は延長しない。
+- H-chain混在でcompileの巨大な暫定RAM予約が先着順に全容量を使う場合、
+  必要なcold trialとcompileの供給を残し、メモリ/CPU効率のよいready Q3を
+  追加compileより先にpackする。全attemptの完全な予約、既存のCPU/RAM
+  境界、readiness、overrun holdを維持する。
+- 詳細なcompile形状は独立に互換証拠を評価する。既存の実測/暫定予約を
+  保持しつつ、複数の適合classについてjoint packingで余裕を判断する。
+  同規模以上の互換形状の実測は4倍かつ全互換実測の2倍を下限とする。
+  2軸compileへの1軸同規模以上・異形状の流用は両軸分×4、安全余裕1.5倍
+  を課す。固定source・stage・軸数・形状/規模条件を照合し、同形状の
+  独立したserial/parallel見積りが揃う場合は実測parallelの下限を保持して
+  小さい方を使う。これらは暫定的な資源見積りであり成功したlocal測定と
+  混同しない。見積り超過時の新規受付停止と既存所有保全は従来どおり。

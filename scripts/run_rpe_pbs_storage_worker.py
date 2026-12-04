@@ -71,7 +71,11 @@ def next_storage_scan_age(record, *, max_age, sample_seconds, low_water_seconds=
         if used < independent_reserve_boundary(limit,report):
             measured = report.get('measurement_seconds', 0)
             measured = measured if type(measured) in (int,float) and 0 <= measured < float('inf') else 0
-            return max(sample_seconds,min(low_water_seconds//2,low_water_seconds-max(60,2*measured+30)))
+            # Leave one observed sweep duration plus a scheduling margin
+            # before the unchanged lease expires. Doubling the measured
+            # duration made a >285s sweep start again after only five
+            # seconds (even when plenty of hard-quota reserve remained).
+            return max(sample_seconds,min(low_water_seconds//2,low_water_seconds-max(60,measured+45)))
         # Close to the hard quota, do not lease a stale positive sample.
         # Space pressure remains a hold until the next real observation.
         return max(sample_seconds,max_age-2*sample_seconds)
