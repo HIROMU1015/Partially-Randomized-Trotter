@@ -23,6 +23,9 @@ RELEASE_LOG = 'RELEASE_INTERRUPTIONS.jsonl'
 # A settled old controller has nothing left to report; its export is
 # deferred to the successor session (D-08).
 FAST_IDLE_GRACE_SECONDS = 5
+# Keep attempts only within the rollout's default drain wait
+# (scripts/rpe_pbs_rollout.py --drain-wait-seconds), so one rollout ends.
+RELEASE_PROTECTION_LIMIT_SECONDS = 600
 
 
 def optional(path):
@@ -146,9 +149,12 @@ def release_protections(part, candidates, freed, clock):
     had run at least half of its class's measured maximum wall time, but
     only while the drain has waited less than the attempt had already run
     before the drain, and only if their elapsed time exceeds the slot time
-    the interrupted attempts leave idle until the last expected end. All
-    times are epochs of this node's clock; any other evidence keeps the
-    previous behaviour (interrupt).
+    the interrupted attempts leave idle until the last expected end. The
+    wait never exceeds RELEASE_PROTECTION_LIMIT_SECONDS (the rollout's
+    default drain wait), and a measured attempt is kept only if its class
+    maximum lets it end within that window. All times are epochs of this
+    node's clock; any other evidence keeps the previous behaviour
+    (interrupt).
     """
     stop = optional(part/'STOP_REQUESTED.json') or {}
     slot = optional(part/'worker/SLOT_STATE.json') or {}
@@ -166,19 +172,23 @@ def release_protections(part, candidates, freed, clock):
         if start is None or not isinstance(kind, str) or requested-start <= waited:
             continue
         before = requested-start
+        window = min(before, RELEASE_PROTECTION_LIMIT_SECONDS)
+        if waited >= window:
+            continue
         peak = peaks.get(kind) or {}
         wall = _seconds(peak.get('max_wall_seconds'))
         if kind == slot.get('isolated_resource_class') and not peak.get('peak_rss_bytes'):
-            reason, remaining = 'ISOLATED_UNMEASURED_CLASS', before-waited
-        elif wall and wall > 0 and 2*before >= wall:
-            reason = 'MEASURED_WALL_HALF_ELAPSED'
-            remaining = wall-(now-start) if now-start < wall else before-waited
+            reason, remaining = 'ISOLATED_UNMEASURED_CLASS', window-waited
+        elif wall and wall > 0 and 2*before >= wall and wall-(now-start) <= window-waited:
+            # Waiting for an attempt that cannot end in the window would
+            # only add the wait to the discarded work.
+            reason, remaining = 'MEASURED_WALL_HALF_ELAPSED', max(0, wall-(now-start))
         else:
             continue
         kept[(row['job_id'], row['attempt_id'])] = dict(
             job_id=row['job_id'], attempt_id=row['attempt_id'], method=row['method'],
             resource_class=kind, reason=reason, elapsed_seconds=round(now-start, 3),
-            remaining_bound_seconds=round(remaining, 3), protect_until_epoch=requested+before)
+            remaining_bound_seconds=round(remaining, 3), protect_until_epoch=requested+window)
     if kept and sum(v['elapsed_seconds'] for v in kept.values()) < (
             (len(candidates)-len(kept)+freed)*max(v['remaining_bound_seconds'] for v in kept.values())):
         return {}

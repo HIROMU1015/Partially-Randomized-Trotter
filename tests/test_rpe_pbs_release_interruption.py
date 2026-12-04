@@ -310,21 +310,25 @@ def test_release_keeps_isolated_unmeasured_trial_only_while_bounded(tmp_path,mon
     # An unchanged kept set is not logged again.
     assert release.request_interruptions(path,sessions,update,include_compile=compile)==[]
     assert len(log_rows(part))==1
-    # Never wait longer than the attempt had run before the drain.
-    timed(f,before=2700,waited=2700,slot=dict(isolated_resource_class='q3:A'))
+    # Never wait longer than the rollout's drain window (nor than the
+    # attempt had run before the drain).
+    timed(f,before=2700,waited=local_release.RELEASE_PROTECTION_LIMIT_SECONDS,
+          slot=dict(isolated_resource_class='q3:A'))
     requested=release.request_interruptions(path,sessions,update,include_compile=compile)
     assert len(requested)==1
     assert release.read(worker/'PBS_ATTEMPT_STOP_REQUEST.json')==owner
     last=log_rows(part)[-1]
     assert last['interrupted_count']==1 and last['kept_count']==0
-    assert last['interrupted_elapsed_seconds']>=5400
+    assert last['interrupted_elapsed_seconds']>=2700+local_release.RELEASE_PROTECTION_LIMIT_SECONDS
 
-@pytest.mark.parametrize('case',['half','short','measured_isolated','other_clock','no_class'])
+@pytest.mark.parametrize('case',['half','short','beyond_window','measured_isolated','other_clock','no_class'])
 def test_release_keeps_measured_attempt_past_half_of_class_wall(tmp_path,monkeypatch,case):
     f=fixture(tmp_path,monkeypatch)
     path,sessions,update,root,allocation,part,store,worker,job,owner=f
     peaks={'q3:A':dict(peak_rss_bytes=1,max_wall_seconds=3000)}
-    before=1000 if case=='short' else 2000
+    # 'beyond_window' ran over half of the class maximum but cannot end
+    # within the drain window, so waiting would only add to the loss.
+    before=dict(short=1000,beyond_window=1600).get(case,2600)
     clock=timed(f,before=before,waited=20,slot=dict(task_resource_peaks=peaks,
         isolated_resource_class='q3:A' if case=='measured_isolated' else None))
     if case=='other_clock':
@@ -338,14 +342,14 @@ def test_release_keeps_measured_attempt_past_half_of_class_wall(tmp_path,monkeyp
     if kept:
         value,=log_rows(part)[-1]['kept']
         assert value['reason']=='MEASURED_WALL_HALF_ELAPSED'
-        assert 950<=value['remaining_bound_seconds']<=1000
+        assert 350<=value['remaining_bound_seconds']<=400
 
-@pytest.mark.parametrize('others,kept',[(1,True),(3,False)])
+@pytest.mark.parametrize('others,kept',[(1,True),(8,False)])
 def test_release_keeps_long_attempt_only_if_discarded_work_exceeds_idle_wait(tmp_path,monkeypatch,others,kept):
     f=fixture(tmp_path,monkeypatch)
     path,sessions,update,root,allocation,part,store,worker,job,owner=f
     peaks={'q3:A':dict(peak_rss_bytes=1,max_wall_seconds=3000),'q3:B':dict(peak_rss_bytes=1,max_wall_seconds=3000)}
-    clock=timed(f,before=2000,waited=20,slot=dict(task_resource_peaks=peaks))
+    clock=timed(f,before=2600,waited=20,slot=dict(task_resource_peaks=peaks))
     extra=[]
     for index in range(others):
         name='short%d'%index
@@ -366,7 +370,7 @@ def test_release_keeps_long_attempt_only_if_discarded_work_exceeds_idle_wait(tmp
         put(other/'OWNED_RESOURCES.json',dict(resource_class='q3:B'))
         extra.append(name)
     requested={r['job_id'] for r in release.request_interruptions(path,sessions,update)}
-    # 2000 s already run vs. about 1000 s of each freed slot left idle.
+    # 2620 s already run vs. about 380 s of each freed slot left idle.
     assert requested==(set(extra) if kept else {'job',*extra})
     record=log_rows(part)[-1]
     assert record['interrupted_count']==len(requested) and record['kept_count']==(1 if kept else 0)
