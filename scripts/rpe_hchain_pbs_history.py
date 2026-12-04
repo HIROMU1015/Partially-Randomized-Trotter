@@ -631,10 +631,18 @@ def _ordered_receipts(rows, part, holds, transfer_cache):
                 memo.dirty = True
         return row, outcome
 
-    # Small, bounded I/O overlap: avoid issuing thousands of parallel NFS
-    # requests or materializing all historical outcomes in RAM.
+    # Independent PBS startup is dominated by serial shared-filesystem
+    # latency. Use the existing controller metadata resource estimate, with
+    # a bounded NFS read window rather than one lane per historical receipt.
+    lanes=getattr(transfer_cache,'reader_lanes',None)
+    if lanes is None:
+        lanes=4
+        if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1':
+            from trottertracks.rpe_q3_resources import controller_metadata_workers
+            lanes=min(16,controller_metadata_workers(concurrent_producers=4))
+        transfer_cache.reader_lanes=lanes
     window = deque()
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix='pbs-history-read') as pool:
+    with ThreadPoolExecutor(max_workers=lanes, thread_name_prefix='pbs-history-read') as pool:
         try:
             for row in rows:
                 args = arguments(row)
@@ -647,7 +655,7 @@ def _ordered_receipts(rows, part, holds, transfer_cache):
                     window.append((row, pool.submit(_accepted_receipt, *args, private, **options), private, key))
                 else:
                     window.append((row, None, None, None))
-                if len(window) >= 8:
+                if len(window) >= 2*lanes:
                     yield collect(window.popleft())
             while window:
                 yield collect(window.popleft())

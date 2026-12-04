@@ -27,6 +27,7 @@ def test_restore_missing_host_evidence_preserves_exact_unowned_reservations(tmp_
     assert not s.claim('local',1,host_fingerprints={'pending':facts})
     legacy=add('legacy'); original=s.row('legacy')
     assert not s.set_eligibility('legacy',legacy)
+    assert s.row('legacy')['detail']['cancellation']['reason']=='HOST_ELIGIBILITY_HOLD'
     add('cost');assert s.cancel('PR_DF','cost',cancellation={'reason':'METHOD_INCUMBENT_COST_LIMIT'})
     for job,method,sha in [('held','FULL_PF',source),('different','PR_DF','wrong-source'),('owned','PR_DF',source)]:
         check=add(job,method,source_sha=sha);assert not s.set_eligibility(job,check)
@@ -42,6 +43,7 @@ def test_restore_missing_host_evidence_preserves_exact_unowned_reservations(tmp_
     restored=s.row('legacy')
     assert restored['request']==original['request'] and restored['contract']==original['contract']
     assert restored['enqueued_epoch']==original['enqueued_epoch'] and restored['attempt_id'] is None
+    assert 'cancellation' not in restored['detail']
     assert s.counts('PR_DF')==2 and not s.claim('local',2,host_fingerprints={'legacy':facts,'pending':facts})
     assert all(s.row(j)['state']=='CANCELLED' for j in ('cost','held','different','owned','historical'))
     assert not s.restore_resume_eligibility_holds(tmp_path,{'PR_DF':2},True,evaluation,source)
@@ -51,6 +53,12 @@ def test_restore_missing_host_evidence_preserves_exact_unowned_reservations(tmp_
     assert not s.claim('local',1,host_fingerprints={'legacy':facts})
     assert s.claim('local',1,host_fingerprints={'legacy':current})[0]['job_id']=='legacy'
 
+def test_unclaimed_speculative_cancellation_records_explicit_reason(tmp_path):
+    store=JobStore(tmp_path/'queue.sqlite3')
+    assert store.reserve('PR_DF','fixture',{'request_id':'fixture','method':'PR_DF','route':{'kind':'artificial'}},1,True)
+    assert store.cancel('PR_DF','fixture')
+    assert store.row('fixture')['detail']['cancellation']=={'reason':'SPECULATION_RETIRED'}
+    assert store.events()[-1]['detail']['cancellation']=={'reason':'SPECULATION_RETIRED'}
 
 class StoreTests(unittest.TestCase):
     def setUp(self):

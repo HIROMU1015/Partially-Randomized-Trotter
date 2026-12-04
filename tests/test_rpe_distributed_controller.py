@@ -49,6 +49,8 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(queued.status,'CANCELLED')  # only invocation-local
         self.assertEqual(first.store.row(job)['state'],'QUEUED')
         self.assertIsNone(first.store.row(job)['attempt_id'])
+        self.assertEqual(first.state.metrics['queued_retained'],1)
+        self.assertEqual(first.state.metrics['queued_cancelled'],0)
         self.close_one(first)
         (self.run/'STOP_REQUESTED.json').unlink()
         resumed = self.executor()

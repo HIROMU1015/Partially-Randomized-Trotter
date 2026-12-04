@@ -538,7 +538,8 @@ class JobStore:
                 AND host_id IS NULL AND attempt_id IS NULL AND assigned_epoch IS NULL
                 AND started_epoch IS NULL AND completed_epoch IS NULL
                 AND adopted_epoch IS NULL AND completion_sha256 IS NULL
-                AND json_extract(detail,'$.cancellation') IS NULL
+                AND (json_extract(detail,'$.cancellation') IS NULL
+                     OR json_extract(detail,'$.cancellation.reason')='HOST_ELIGIBILITY_HOLD')
                 AND json_extract(request,'$.route.kind')='hchain_scoped_q3'
                 AND json_array_length(eligibility,'$.reasons')=1
                 ORDER BY enqueued_epoch,job_id""")]
@@ -577,7 +578,7 @@ class JobStore:
                     if method not in used:used[method]=self._counts(db,method)
                     if used[method]>=budget:continue
                     used[method]+=1
-                db.execute("UPDATE jobs SET state='QUEUED',updated_epoch=? WHERE job_id=?",(time.time(),job))
+                db.execute("UPDATE jobs SET state='QUEUED',updated_epoch=?,detail=json_remove(detail,'$.cancellation') WHERE job_id=?",(time.time(),job))
                 self._event(db,job,'HOST_ELIGIBILITY_RESERVATION_RESTORED',dict(reason=row['eligibility']['reasons'][0]))
                 restored.append(job)
         return restored
@@ -1008,6 +1009,9 @@ class JobStore:
             if not same(raw) or raw['state']!=state:
                 if raw['eligibility']!=persistent or raw['state']!=state:
                     db.execute('UPDATE jobs SET eligibility=?,state=?,updated_epoch=? WHERE job_id=?',(persistent,state,time.time(),job_id))
+                    if state=='CANCELLED':
+                        db.execute("UPDATE jobs SET detail=json_set(detail,'$.cancellation',json(?)) WHERE job_id=?",
+                                   (canonical(dict(reason='HOST_ELIGIBILITY_HOLD')),job_id))
                 if self.split_eligibility and raw['eligibility_ephemeral']!=transient:
                     self._write_eligibility_ephemeral(db,job_id,transient)
                 data=encoded.encode();key=hashlib.sha256(data).hexdigest()
@@ -1048,14 +1052,13 @@ class JobStore:
                 raise ValueError('Job method changed')
             if old['state'] != 'QUEUED':
                 return False
-            if cancellation is None:
-                db.execute("UPDATE jobs SET state='CANCELLED',updated_epoch=? WHERE job_id=?", (time.time(), job_id))
-            else:
-                detail = json.loads(old['detail'])
-                detail['cancellation'] = cancellation
-                db.execute("UPDATE jobs SET state='CANCELLED',updated_epoch=?,detail=? WHERE job_id=?",
-                           (time.time(), canonical(detail), job_id))
-            self._event(db, job_id, 'CANCEL_QUEUED', {'cancellation': cancellation} if cancellation else None)
+            cancellation=dict(cancellation or {})
+            cancellation.setdefault('reason','SPECULATION_RETIRED')
+            detail = json.loads(old['detail'])
+            detail['cancellation'] = cancellation
+            db.execute("UPDATE jobs SET state='CANCELLED',updated_epoch=?,detail=? WHERE job_id=?",
+                       (time.time(), canonical(detail), job_id))
+            self._event(db, job_id, 'CANCEL_QUEUED', {'cancellation': cancellation})
             return True
 
     def claim(self, host_id, slots, cached_prefixes=(), allowed_jobs=None, host_fingerprints=None, *, assignment_detail=None, assignment_details=None, expected=None):

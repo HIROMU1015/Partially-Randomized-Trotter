@@ -209,7 +209,8 @@ class ProgressMetrics:
                 elif kind == 'LAUNCH':
                     self.queued.discard(job)
                     self.active.add(job)
-                elif kind == 'CANCEL_QUEUED': self.queued.discard(job)
+                elif kind in ('CANCEL_QUEUED','PBS_HANDOFF_QUEUE_RETAINED','PRELAUNCH_QUEUE_RETAINED'):
+                    self.queued.discard(job)
                 elif kind in ('EXIT','RESUME_EXIT'): self.active.discard(job)
                 elif kind == 'RESUME_RUNNING': self.active.add(job)
                 elif kind == 'ADOPT': self.adopted.add(job)
@@ -1104,11 +1105,16 @@ class ConcurrentExecutor(O.Executor):
         with self.state.cv:
             return list(self.state.observations.get(self.method, ()))
 
-    def _cancel(self,t, *, cancellation=None):
+    def _cancel(self,t, *, cancellation=None, retained=None):
         transition_task(self.state,t,'CANCELLED');self.state.reserved[t.view.method]-=1
-        self.state.metrics['queued_cancelled']+=1;t.event.set()
+        self.state.metrics['queued_retained' if retained else 'queued_cancelled']+=1;t.event.set()
         self.state.cv.notify_all()
-        t.view.log(event='CANCEL_QUEUED',job=t.job.name, **({'cancellation': cancellation} if cancellation else {}))
+        if retained:
+            t.view.log(event=retained,job=t.job.name)
+        else:
+            cancellation=dict(cancellation or {})
+            cancellation.setdefault('reason','SPECULATION_RETIRED')
+            t.view.log(event='CANCEL_QUEUED',job=t.job.name,cancellation=cancellation)
 
     def hold_configuration(self,proposal,answer):
         super().hold_configuration(proposal,answer)
@@ -1515,7 +1521,7 @@ class ConcurrentExecutor(O.Executor):
                 adopted.update(job.name for job in s.adopted_jobs)
             real=s.metrics.get('archived_real_route_launches',0)+sum(
                 t.rule['kind'] not in ('artificial','preparation') and t.started for t in s.tasks.values())
-            counts={k:s.metrics[k]for k in ('submitted','queued_cancelled','launched','finished','adopted','speculative_launched','speculative_adopted')}
+            counts={k:s.metrics[k]for k in ('submitted','queued_cancelled','queued_retained','launched','finished','adopted','speculative_launched','speculative_adopted')}
             return dict(**counts,peak_active=s.peak_active,sampled_owned_tree_peak_RSS_KiB=s.peak_RSS_KiB,
                 completed_not_adopted=sum(Path(j).name not in adopted for j in launched),
                 by_method={m:dict(c)for m,c in s.by_method.items()},max_concurrent_jobs=self.capacity,
@@ -5978,8 +5984,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     continue
                 row = self.store.row(task.job.name)
                 if row and row['state'] == 'QUEUED' and row.get('attempt_id') is None:
-                    ConcurrentExecutor._cancel(self, task)  # invocation only; retain durable row
-                    task.view.log(event='PBS_HANDOFF_QUEUE_RETAINED', job=task.job.name)
+                    ConcurrentExecutor._cancel(self, task, retained='PBS_HANDOFF_QUEUE_RETAINED')
                 else:
                     self._cancel(task)
             self.state.cv.notify_all()
@@ -5993,11 +5998,10 @@ class DistributedExecutor(ConcurrentExecutor):
             # finish() may run before the next stop poll, for example when
             # the preparation producer has already set its stop event.
             # Closing that invocation must not cancel durable reservations.
-            ConcurrentExecutor._cancel(self,task,cancellation=cancellation)
-            task.view.log(event='PBS_HANDOFF_QUEUE_RETAINED',job=task.job.name)
+            ConcurrentExecutor._cancel(self,task,retained='PBS_HANDOFF_QUEUE_RETAINED')
             return
         if row and row['state'] == 'QUEUED' and row['detail'].get('prelaunch_recovery') is True:
-            super()._cancel(task, cancellation=cancellation)  # preserve the original reservation for the next Resume
+            super()._cancel(task, retained='PRELAUNCH_QUEUE_RETAINED')  # preserve the original reservation for the next Resume
             return
         if self.store.cancel(task.view.method, task.job.name, cancellation=cancellation):
             super()._cancel(task, cancellation=cancellation)

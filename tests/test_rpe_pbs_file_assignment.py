@@ -2083,6 +2083,64 @@ def test_rollout_probe_checks_actual_heartbeat_freshness(tmp_path,age,matching_j
     assert report['fresh_heartbeat'] is expected
 
 
+def test_rollout_probe_observes_only_new_session_task_on_its_clock(tmp_path):
+    import os, socket, sqlite3, time
+    from rpe_pbs_rollout import PROBE
+    root=tmp_path/'run';token='a'*32;job='123.fixture';node=socket.gethostname()
+    clock=node+':'+Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    directory=root/'allocations'/token;directory.mkdir(parents=True)
+    start=time.time()-30
+    put(directory/'SESSION_START.json',dict(epoch=start,job_id=job))
+    update=dict(worker_source='b'*40)
+    put(directory/'STATE.json',dict(state='READY',ready=True,independent_active=True,
+        source_sha=update['worker_source'],clock_id=clock,monotonic=time.monotonic(),
+        host_id='pbs-a',job_id=job,hostname=node))
+    plan=root/'plan.json';put(plan,dict(packages=[dict(id='part')]))
+    put(directory/'PROFILE.json',dict(pbs=dict(offline_plan=dict(path=str(plan)))))
+    packet=tmp_path/'packet';put(packet/'APPLIED.json',dict(token=token))
+    part=root/'independent-search/parts/part'
+    put(part/'BLOCK_STATUS.json',dict(host_id='pbs-a'))
+    database=part/'distributed/QUEUE.sqlite3';database.parent.mkdir()
+    with sqlite3.connect(database) as db:
+        db.executescript('CREATE TABLE jobs(job_id TEXT,method TEXT);'
+                         'CREATE TABLE events(sequence INTEGER,job_id TEXT,event TEXT,epoch REAL,detail TEXT);')
+        db.execute('INSERT INTO jobs VALUES (?,?)',('fixture','PREPARATION:signal'))
+        for seq,t,c in ((1,start-5,clock),(2,start+1,'foreign'),(3,start+7,clock),(4,start+9,clock)):
+            db.execute('INSERT INTO events VALUES (?,?,?,?,?)',(seq,'fixture','STARTING',t,json.dumps({'clock_id':c})))
+    nodefile=tmp_path/'nodes';nodefile.write_text(node+'\n')
+    env=dict(os.environ,PBS_JOBID=job,PBS_NODEFILE=str(nodefile))
+    report=json.loads(subprocess.check_output([sys.executable,'-B','-c',PROBE,
+        str(root),token,'',json.dumps(update),job,node,str(packet),
+        '--wait-attach','0','--wait-task','.1'],env=env))
+    assert report['fresh_heartbeat'] is True
+    assert report['first_task']['seconds_from_session_start']==7
+    assert report['first_task']['method']=='PREPARATION:signal'
+
+
+def test_fleet_rollout_plans_once_and_runs_distinct_groups(tmp_path,monkeypatch):
+    import rpe_pbs_rollout as R
+    manifest=tmp_path/'fleet.json'
+    put(manifest,{'H4':{'prior':'a','output':'new-a','node':['local=1.test@node1']},
+                  'H6':{'prior':'b','output':'new-b','node':['local=2.test@node2']}})
+    calls=[]
+    def rollout(args):
+        calls.append((args.prior.name,args.execute,args.stage_runtime))
+        return dict(status='INDEPENDENT_ACTIVE' if args.execute else 'PLAN_ONLY',
+            run=str(args.prior),nodes={'local':(args.node[0].split('=')[1].split('@')[0], 'node')},
+            prepared=False)
+    monkeypatch.setattr(R,'rollout',rollout)
+    args=SimpleNamespace(fleet_plan=manifest,execute=False,stage_runtime=False)
+    assert R.fleet_rollout(args)['status']=='FLEET_PLAN_ONLY'
+    assert calls==[('a',False,False),('b',False,False)]
+    calls.clear();args.execute=True
+    assert R.fleet_rollout(args)['status']=='FLEET_INDEPENDENT_ACTIVE'
+    assert sorted(calls)==[('a',False,False),('a',True,False),('b',False,False),('b',True,False)]
+    put(manifest,{'H4':{'prior':'a','output':'new-a','node':['local=1.test@node']},
+                  'H6':{'prior':'b','output':'new-b','node':['local=1.test@node']}})
+    with pytest.raises(ValueError,match='distinct RUNs'):
+        R.fleet_rollout(args)
+
+
 def test_rollout_stage_cleans_only_its_private_input(tmp_path):
     import os
     import socket

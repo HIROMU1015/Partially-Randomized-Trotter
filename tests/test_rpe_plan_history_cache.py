@@ -256,6 +256,28 @@ class SavedHistoryDeltas(unittest.TestCase):
         self.assertNotEqual(digest, _validation_digest_bytes(filename,
                             before.replace(b'PRIOR_FIXED_INPUT_DIFFERS', b'PRIOR_FIXED_INPUT_DIFFERS_V2')))
 
+    def test_catalog_and_blob_validator_ignore_unrelated_reporting_but_keep_reader(self):
+        from trottertracks.rpe_plan_history_cache import _same_validator
+        import hashlib
+        filename='saved_rpe_cost_catalog.py'
+        old=b'def frac(v):\n    return v\nclass Reader:\n    def read(self, x):\n        return frac(x)\ndef display(x):\n    return str(x)\n'
+        new=old.replace(b'return str(x)',b'return repr(x)')
+        digest=_validation_digest_bytes(filename,old)
+        self.assertEqual(digest,_validation_digest_bytes(filename,new))
+        self.assertNotEqual(digest,_validation_digest_bytes(filename,old.replace(b'return frac(x)',b'return x')))
+        original=self.root/'old/trottertracks'/filename;original.parent.mkdir(parents=True)
+        current=self.root/'new/trottertracks'/filename;current.parent.mkdir(parents=True)
+        original.write_bytes(old);current.write_bytes(new)
+        legacy={str(original):hashlib.sha256(old).hexdigest()}
+        self.assertTrue(_same_validator(legacy,{str(current):digest}))
+        original.write_bytes(new)
+        self.assertFalse(_same_validator(legacy,{str(current):digest}))
+        filename='baseline_signal_pipeline.py'
+        old=b'def decode(x):\n    return x\ndef blob(x):\n    return decode(x)\ndef report(x):\n    return x\n'
+        digest=_validation_digest_bytes(filename,old)
+        self.assertEqual(digest,_validation_digest_bytes(filename,old.replace(b'def report(x):\n    return x',b'def report(x):\n    return 0')))
+        self.assertNotEqual(digest,_validation_digest_bytes(filename,old.replace(b'def decode(x):\n    return x',b'def decode(x):\n    return 0')))
+
     def test_cold_large_outcomes_decoded_in_processes_exactly(self):
         job = self.evidence(4)
         path = job/'OUTCOME.json'

@@ -7,6 +7,7 @@ background polling.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 import json
 import math
 from pathlib import Path
@@ -26,9 +27,16 @@ sys.path.insert(0, str(ROOT/'src'))
 # Verify the actual allocation and fixed update before the drain modifies
 # any session. The same bounded probe distinguishes attachment from startup.
 PROBE = r"""
-import hashlib,json,os,socket,subprocess,sys,time
+import hashlib,json,math,os,socket,sqlite3,subprocess,sys,time
+from contextlib import closing
 from pathlib import Path
 root,token,update_file,expected,job,node,destination,*optional=sys.argv[1:]
+attach_wait=task_wait=0.
+if len(optional)>=4 and optional[-4]=='--wait-attach' and optional[-2]=='--wait-task':
+    attach_wait,task_wait=float(optional[-3]),float(optional[-1])
+    optional=optional[:-4]
+    if not all(math.isfinite(v) and v>=0 for v in (attach_wait,task_wait)):
+        raise ValueError('Invalid observation wait')
 if optional and optional!=['allow-missing-release'] and not (len(optional)==2 and optional[0]=='--apply'):
     raise ValueError('Invalid attached apply/probe request')
 if (os.environ.get('PBS_JOBID') != job or
@@ -73,28 +81,77 @@ if optional[:1]==['--apply']:
 directory=Path(root)/'allocations'/token
 def read(path):
     return json.loads(path.read_bytes()) if path.is_file() else None
-start=read(directory/'SESSION_START.json')
-if start is not None and start.get('job_id')!=job:
-    raise ValueError('Session belongs to another PBS reservation')
-state=read(directory/'STATE.json') or {}
 # A recorded attachment and an old READY marker are not evidence that a
 # controller is currently active. Prefer the allocation-local monotonic clock.
-age=None
 try:
     clock=socket.gethostname()+':'+Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 except OSError:
     clock=None
-if clock and state.get('clock_id')==clock and type(state.get('monotonic')) in (int,float):
-    age=time.monotonic()-state['monotonic']
-elif type(state.get('epoch')) in (int,float):
-    age=time.time()-state['epoch']
-fresh=bool(age is not None and 0<=age<=60 and state.get('job_id')==job
-    and isinstance(state.get('hostname'),str) and state['hostname'].split('.')[0].lower()==node.split('.')[0].lower()
-    and state.get('ready') is True and state.get('state')!='EXITED')
-print(json.dumps(dict(start=start,end=read(directory/'SESSION_END.json'),
-    state={k:state.get(k) for k in ('state','source_sha','ready','independent_active')},
-    fresh_heartbeat=fresh,heartbeat_age_seconds=age,staged_release_ready=staged_ready,
-    applied=read(Path(destination)/'APPLIED.json'),hold=read(Path(destination)/'HOLD.json'))))
+def observe():
+    start=read(directory/'SESSION_START.json')
+    if start is not None and start.get('job_id')!=job:
+        raise ValueError('Session belongs to another PBS reservation')
+    state=read(directory/'STATE.json') or {}
+    age=None
+    if clock and state.get('clock_id')==clock and type(state.get('monotonic')) in (int,float):
+        age=time.monotonic()-state['monotonic']
+    elif type(state.get('epoch')) in (int,float):
+        age=time.time()-state['epoch']
+    fresh=bool(age is not None and 0<=age<=60 and state.get('job_id')==job
+        and isinstance(state.get('hostname'),str) and state['hostname'].split('.')[0].lower()==node.split('.')[0].lower()
+        and state.get('ready') is True and state.get('state')!='EXITED')
+    return dict(start=start,end=read(directory/'SESSION_END.json'),
+        state={k:state.get(k) for k in ('state','source_sha','ready','independent_active','clock_id','host_id')},
+        fresh_heartbeat=fresh,heartbeat_age_seconds=age,staged_release_ready=staged_ready,
+        applied=read(Path(destination)/'APPLIED.json'),hold=read(Path(destination)/'HOLD.json'))
+def active(report):
+    return (report.get('applied',{}).get('token')==token if report.get('applied') else False) and (
+        report['start'] and report['fresh_heartbeat'] and report['state'].get('independent_active') is True
+        and report['state'].get('source_sha')==update.get('worker_source'))
+report=observe()
+deadline=time.monotonic()+attach_wait
+while not (active(report) or report['end'] or report['hold']) and time.monotonic()<deadline:
+    time.sleep(min(1.,max(0.,deadline-time.monotonic())))
+    report=observe()
+if task_wait and active(report) and not report['end'] and not report['hold']:
+    # Observe the original queue, read-only, within this one attached
+    # compute process. The session clock fences out all old RUN events.
+    # Keep a per-queue high-water sequence after the initial indexed scan.
+    first=None;seen={};host=report['state']['host_id'];start=report['start']
+    profile=read(directory/'PROFILE.json') or {}
+    plan=read(Path(profile.get('pbs',{}).get('offline_plan',{}).get('path','/nonexistent'))) or {}
+    deadline=time.monotonic()+task_wait
+    while True:
+        for pkg in plan.get('packages',[]):
+            part=Path(root)/'independent-search/parts'/pkg['id']
+            if (read(part/'BLOCK_STATUS.json') or {}).get('host_id')!=host:
+                continue
+            path=part/'distributed/QUEUE.sqlite3'
+            if not path.is_file() or not clock or report['state']['clock_id']!=clock:
+                continue
+            try:
+                with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
+                    db.execute('BEGIN')
+                    high=db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
+                    row=db.execute("SELECT e.epoch,e.job_id,j.method FROM events e "
+                        "JOIN jobs j ON j.job_id=e.job_id "
+                        "WHERE e.sequence>? AND e.sequence<=? AND e.event='STARTING' "
+                        "AND e.epoch>=? AND json_extract(e.detail,'$.clock_id')=? "
+                        "ORDER BY e.epoch LIMIT 1",(seen.get(path,0),high,start['epoch'],clock)).fetchone()
+                    seen[path]=high
+                if row and (first is None or row[0]<first['epoch']):
+                    first=dict(event='STARTING',epoch=row[0],job_id=row[1],method=row[2],package=pkg['id'],
+                               seconds_from_session_start=round(row[0]-start['epoch'],3))
+            except (OSError,sqlite3.Error,KeyError,TypeError):
+                continue  # Optional observation never changes an attachment.
+        if first or time.monotonic()>=deadline:
+            break
+        time.sleep(min(2.,max(0.,deadline-time.monotonic())))
+        report=observe()
+        if report['end'] or report['hold'] or not active(report):
+            break
+    report['first_task']=first
+print(json.dumps(report))
 """
 
 
@@ -182,8 +239,10 @@ def compute(args, alias, binding, *command, timeout=1800):
            '-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3']
     if args.identity:
         ssh += ['-i',str(args.identity),'-o','IdentitiesOnly=yes']
-    if args.known_hosts:
-        ssh += ['-o','UserKnownHostsFile='+json.dumps(str(args.known_hosts.resolve()))]
+    managed_hosts=Path.home()/'.ssh/rpe-pbs-compute-known-hosts'
+    known_hosts=args.known_hosts or (managed_hosts if managed_hosts.is_file() else None)
+    if known_hosts:
+        ssh += ['-o','UserKnownHostsFile='+json.dumps(str(known_hosts.resolve()))]
     target = (args.ssh_user+'@' if args.ssh_user else '') + node
     attached = ['/opt/pbs/bin/pbs_attach','-j',job,'/usr/bin/env',
                 'PBS_JOBID='+job,'PBS_NODEFILE=/var/spool/pbs/aux/'+job,*map(str,command)]
@@ -216,7 +275,9 @@ def rollout(args):
     hosts = list(rows)
     nodes = named_nodes(list(args.node or ()) + status_node_values(
         getattr(args,'status_file',()) or (),rows,prior,prepared),hosts)
-    parents = assignment.remote_parents(args.remote_packet,hosts)
+    remote_packet=list(getattr(args,'remote_packet',None) or ()) or [
+        h+'='+str(Path(rows[h][2]['destination']).parent) for h in hosts]
+    parents = assignment.remote_parents(remote_packet,hosts)
     entry = Path(update['worker_root'])/'scripts/rpe_pbs_file_assignment.py'
     if not args.remote_release_file.is_absolute():
         raise ValueError('Use an absolute staged release file')
@@ -252,11 +313,15 @@ def rollout(args):
             return operation()
         finally:
             timings[name] = round(time.monotonic()-began,3)
-    def probe(host,row,*,staged=True,apply=False):
+    def probe(host,row,*,staged=True,apply=False,wait=False):
         action = ('--apply',str(entry)) if apply else (() if staged else ('allow-missing-release',))
+        attach_wait=getattr(args,'attach_wait_seconds',0) if wait else 0
+        task_wait=getattr(args,'first_task_wait_seconds',0) if wait else 0
+        if attach_wait or task_wait:
+            action+=('--wait-attach',str(attach_wait),'--wait-task',str(task_wait))
         return json.loads(at(host,interpreter,'-B','-c',PROBE,row[4],row[3]['token'],
             args.remote_release_file,assignment.encode(update).decode(),*nodes[host],
-            row[2]['destination'],*action,timeout=1800 if apply else 120))
+            row[2]['destination'],*action,timeout=max(1800 if apply else 120,attach_wait+task_wait+60)))
 
     def parallel(operation, selected):
         with ThreadPoolExecutor(max_workers=len(selected)) as pool:
@@ -294,7 +359,7 @@ def rollout(args):
         if any(inventory['sessions'][h]['session_start']['job_id']!=nodes[h][0] for h in hosts):
             raise ValueError('Final inventory differs from original physical reservations')
         assignment.exact_file(inventory_path,assignment.encode(inventory))
-        timed('prepare_successor',lambda:assignment.prepare_interrupted_resume(prior,output,inventory,None,args.remote_packet,
+        timed('prepare_successor',lambda:assignment.prepare_interrupted_resume(prior,output,inventory,None,remote_packet,
                                               str(entry),release_update=update))
         rows = packet_rows(output)
     def applied(h,report):
@@ -310,10 +375,14 @@ def rollout(args):
         row = rows[host]
         if prepared:
             previous = probes[host]
-            if applied(host,previous) or previous.get('hold') or previous.get('end'):
+            if previous.get('hold') or previous.get('end'):
                 return previous  # Never retry an already attached/ended session.
+            if applied(host,previous):
+                if getattr(args,'attach_wait_seconds',0) or getattr(args,'first_task_wait_seconds',0):
+                    return probe(host,row,wait=True)
+                return previous
         try:
-            return probe(host,row,apply=True)
+            return probe(host,row,apply=True,wait=True)
         except (OSError,ValueError,subprocess.SubprocessError) as error:
             return dict(error=str(error))
     reports = timed('attach_and_probe',lambda:parallel(apply_one,hosts))
@@ -332,13 +401,77 @@ def rollout(args):
     return dict(status=status,publication=publication,sessions=reports,timings_seconds=timings)
 
 
+def fleet_rollout(args):
+    """One local invocation for independent molecules sharing a fixed release."""
+    path=args.fleet_plan.resolve()
+    entries=assignment.read(path)
+    if not isinstance(entries,dict) or not entries:
+        raise ValueError('Fleet plan must map names to selected rollout packets')
+    groups={};plans={};runs=set();jobs=set();outputs=set()
+    for name,spec in entries.items():
+        if (not isinstance(spec,dict) or set(spec)-{'prior','output','node','status_file','remote_packet'}
+                or not {'prior','output'} <= set(spec)):
+            raise ValueError('Invalid fleet rollout entry: '+name)
+        group=copy(args)
+        group.prior=(path.parent/spec['prior']).resolve()
+        group.output=(path.parent/spec['output']).resolve()
+        group.node=spec.get('node',[])
+        group.status_file=[host+'='+str((path.parent/file).resolve()) for value in spec.get('status_file',[])
+                           for host,sep,file in (value.partition('='),) if sep]
+        if len(group.status_file)!=len(spec.get('status_file',[])):
+            raise ValueError('Invalid fleet saved status: '+name)
+        group.remote_packet=spec.get('remote_packet')
+        group.execute=False
+        plan=rollout(group)
+        selected_jobs={j for j,n in plan['nodes'].values()}
+        if plan['run'] in runs or group.output in outputs or jobs & selected_jobs:
+            raise ValueError('Fleet entries must own distinct RUNs, packets and physical reservations')
+        runs.add(plan['run']);outputs.add(group.output);jobs.update(selected_jobs)
+        groups[name]=group;plans[name]=plan
+    if not args.execute:
+        return dict(status='FLEET_PLAN_ONLY',groups=plans)
+    staging=None
+    if args.stage_runtime and any(not plan['prepared'] for plan in plans.values()):
+        # All groups using one staged runtime must share the same PBS
+        # delivery host. Stage once, before any group requests a drain.
+        rows={name:packet_rows(g.output if plans[name]['prepared'] else g.prior) for name,g in groups.items()}
+        aliases={row[2]['ssh_alias'] for group in rows.values() for row in group.values()}
+        if len(aliases)!=1:
+            raise ValueError('Shared fleet runtime requires one PBS delivery host')
+        name=next(name for name,plan in plans.items() if not plan['prepared'])
+        g=groups[name];host,row=next(iter(rows[name].items()))
+        interpreter=assignment.read(row[1]/'OFFLINE_PLAN.json')['settings']['interpreter']
+        update=assignment.read(args.release_file);alias=row[2]['ssh_alias'];binding=plans[name]['nodes'][host]
+        report=json.loads(compute(g,alias,binding,interpreter,'-B','-c',PROBE,row[4],row[3]['token'],
+            args.remote_release_file,assignment.encode(update).decode(),*binding,row[2]['destination'],
+            'allow-missing-release',timeout=120))
+        if not report.get('start'):
+            raise ValueError('Fleet staging requires an existing reserved session')
+        if report.get('staged_release_ready') is not True:
+            staging=stage_runtime(g,update,alias,binding,interpreter)
+    def run_group(name):
+        group=groups[name];group.execute=True;group.stage_runtime=False
+        try:
+            return rollout(group)
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
+            return dict(status='ERROR',error=str(error))
+    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        results=dict(zip(groups,pool.map(run_group,groups)))
+    return dict(status='FLEET_INDEPENDENT_ACTIVE' if all(
+        result.get('status')=='INDEPENDENT_ACTIVE' for result in results.values()) else 'FLEET_PARTIAL',
+        groups=results,staging=staging)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--prior',type=Path,required=True)
-    parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--prior',type=Path)
+    parser.add_argument('--output',type=Path)
+    parser.add_argument('--fleet-plan',type=Path,
+                        help='JSON mapping molecule names to prior/output and saved node/inbox references')
     parser.add_argument('--release-file',type=Path,required=True)
     parser.add_argument('--remote-release-file',type=Path,required=True)
-    parser.add_argument('--remote-packet',action='append',required=True)
+    parser.add_argument('--remote-packet',action='append',
+                        help='Override the original same-reservation inbox; otherwise reuse it')
     parser.add_argument('--node',action='append',metavar='HOST=JOB_ID@COMPUTE_NODE')
     parser.add_argument('--status-file',action='append',metavar='HOST=STATUS_JSON',
                         help='Reuse saved current-session status instead of typing job/node IDs')
@@ -349,13 +482,22 @@ def main():
     parser.add_argument('--identity',type=Path)
     parser.add_argument('--known-hosts',type=Path)
     parser.add_argument('--drain-wait-seconds',type=float,default=600)
+    parser.add_argument('--attach-wait-seconds',type=float,default=30,
+                        help='One bounded attached-node observation for a fresh controller heartbeat')
+    parser.add_argument('--first-task-wait-seconds',type=float,default=0,
+                        help='Optional bounded observation of first STARTING after the new session')
     parser.add_argument('--execute',action='store_true',help='Perform an explicitly authorized same-RUN update; otherwise plan only')
     args = parser.parse_args()
-    if not math.isfinite(args.drain_wait_seconds) or args.drain_wait_seconds < 0:
-        parser.error('Use a finite nonnegative technical drain wait')
+    if args.fleet_plan:
+        if any((args.prior,args.output,args.remote_packet,args.node,args.status_file)):
+            parser.error('Fleet packet and node inputs belong in --fleet-plan')
+    elif not args.prior or not args.output:
+        parser.error('Select --prior and --output, or --fleet-plan')
+    if not all(math.isfinite(v) and v>=0 for v in (args.drain_wait_seconds,args.attach_wait_seconds,args.first_task_wait_seconds)):
+        parser.error('Use finite nonnegative technical waits')
     if args.ssh_user and not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*',args.ssh_user):
         parser.error('Invalid SSH user')
-    print(json.dumps(rollout(args),ensure_ascii=False))
+    print(json.dumps(fleet_rollout(args) if args.fleet_plan else rollout(args),ensure_ascii=False))
 
 
 if __name__ == '__main__':

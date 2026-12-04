@@ -163,8 +163,9 @@ def _validation_digest(path):
     """Fingerprint validation code, not unrelated scheduling function bodies.
 
     Keep module constants/imports and follow referenced local functions and
-    methods conservatively. Other modules (including exact parsing and Git
-    readers) retain whole-file fingerprints.
+    methods conservatively. The shared catalog's display/aggregation and
+    the signal pipeline's unrelated calculation functions are not readers
+    of saved Q3 evidence; include the actual reader/parser and its closure.
     """
     return _validation_digest_bytes(path.name, path.read_bytes())
 
@@ -172,13 +173,20 @@ def _validation_digest(path):
 @lru_cache(maxsize=16)
 def _validation_digest_bytes(filename, raw, *, prune_imports=True):
     classes = {'rpe_method_optimizer.py': {'Executor'},
-               'rpe_optimizer_concurrent.py': {'ConcurrentExecutor', 'DistributedExecutor'}}
+               'rpe_optimizer_concurrent.py': {'ConcurrentExecutor', 'DistributedExecutor'},
+               'saved_rpe_cost_catalog.py': set(),
+               'baseline_signal_pipeline.py': set()}
     if filename not in classes:
         return hashlib.sha256(raw).hexdigest()
     tree = ast.parse(raw)
     funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
-    roots = set(REUSE_HOOKS) | {'_same_fixed_data', 'job_outcome', 'for_method',
-                               'route_supports_configuration', 'split', 'interleave', 'load_json'}
+    if filename=='saved_rpe_cost_catalog.py':
+        roots={'Reader','frac'}
+    elif filename=='baseline_signal_pipeline.py':
+        roots={'blob'}
+    else:
+        roots = set(REUSE_HOOKS) | {'_same_fixed_data', 'job_outcome', 'for_method',
+                                   'route_supports_configuration', 'split', 'interleave', 'load_json'}
     definitions = defaultdict(list)
     global_names = set()
     selected = []
@@ -240,8 +248,8 @@ def _validation_digest_bytes(filename, raw, *, prune_imports=True):
 
 
 def _validator(executor):
-    # Whole-file hashes also cover the canonical exact parser and the fixed
-    # Git-blob reader used by route/template validation.
+    # The canonical exact parser and fixed Git-blob reader remain part of
+    # validator identity, not the unrelated catalog/reporting code.
     paths = {Path(inspect.getfile(value)).resolve() for value in (O, O.Reader, O.frac, O.blob)}
     for cls in type(executor).__mro__:
         try:
@@ -336,8 +344,11 @@ def _legacy_validator_digests(path, signature):
     info = Path(path).stat()
     if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != signature:
         raise ValueError('Validator source changed while reading')
-    return (_validation_digest_bytes(Path(path).name,raw,prune_imports=False),
-            _validation_digest_bytes(Path(path).name,raw))
+    name=Path(path).name
+    legacy={_validation_digest_bytes(name,raw,prune_imports=False)}
+    if name in ('saved_rpe_cost_catalog.py','baseline_signal_pipeline.py'):
+        legacy.add(hashlib.sha256(raw).hexdigest())
+    return legacy,_validation_digest_bytes(name,raw)
 
 
 def _same_validator(old, new):
@@ -357,7 +368,8 @@ def _same_validator(old, new):
         expected = current[key(path)]
         if sha == expected:
             continue
-        if Path(path).name not in ('rpe_optimizer_concurrent.py','rpe_method_optimizer.py'):
+        if Path(path).name not in ('rpe_optimizer_concurrent.py','rpe_method_optimizer.py',
+                                   'saved_rpe_cost_catalog.py','baseline_signal_pipeline.py'):
             return False
         try:
             info = Path(path).stat()
@@ -365,7 +377,7 @@ def _same_validator(old, new):
             legacy, normalized = _legacy_validator_digests(path,signature)
         except (OSError, ValueError, SyntaxError):
             return False
-        if legacy != sha or normalized != expected:
+        if sha not in legacy or normalized != expected:
             return False
     return True
 

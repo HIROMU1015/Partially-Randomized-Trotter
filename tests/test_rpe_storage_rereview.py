@@ -49,6 +49,83 @@ def ends(run):
     (session/'SESSION_END.json').write_text(json.dumps({'reason':'WORKER_EXIT','returncode':0,'epoch':2}))
 
 
+def test_ended_measurement_accepts_exact_abnormal_exit_without_permitting_cleanup(tmp_path):
+    run=tmp_path/'run';ends(run)
+    session=run/'allocations/old';end=session/'SESSION_END.json'
+    end.write_text(json.dumps({'reason':'WORKER_ERROR','returncode':1,'epoch':2}))
+    assert S._ended_namespace_generation(run) is None
+    assert S._ended_namespace_generation(run,measurement=True)
+    end.unlink()
+    physical='a'*32
+    (session/'PILOT.json').write_text(json.dumps({'token':physical}))
+    proof=dict(token='old',physical_token=physical,job_id='fixture',job_state='F',job_name='RPE'+physical[:12])
+    (session/'ALLOCATION_END.json').write_text(json.dumps(proof))
+    assert S._ended_namespace_generation(run) is None
+    assert S._ended_namespace_generation(run,measurement=True)
+    (session/'ALLOCATION_END.json').write_text(json.dumps(dict(proof,job_id='other')))
+    assert S._ended_namespace_generation(run,measurement=True) is None
+
+
+def test_ended_controller_pack_subset_preserves_keep_and_linked_pack(tmp_path):
+    import hashlib
+    repo=tmp_path/'repo.git'
+    subprocess.run(['git','init','--bare','-q',str(repo)],check=True)
+    def git(*args,**kw):return subprocess.check_output(['git','-C',str(repo),*args],**kw)
+    shared=git('hash-object','-w','--stdin',input=b'shared payload'*10000).strip()
+    pack=repo/'objects/pack';hashes=[]
+    for n in range(5):
+        unique=git('hash-object','-w','--stdin',input=hashlib.sha256(str(n).encode()).digest()).strip()
+        name=git('-c','pack.writeReverseIndex=false','pack-objects','--compression=0',
+            '--no-reuse-object',str(pack/'pack'),input=shared+b'\n'+unique+b'\n').decode().strip()
+        hashes.append('pack-'+name)
+    (pack/(hashes[0]+'.keep')).touch()
+    os.link(pack/(hashes[1]+'.pack'),tmp_path/'linked.pack')
+    protected={p.name:p.stat().st_ino for p in pack.iterdir() if p.stem in hashes[:2]}
+    original=S._packed_objects(pack)
+    assert S._compact_unkept_controller_packs(pack,tmp_path,tmp_path,before_publish=lambda:False)==0
+    assert len(list(pack.glob('*.pack')))==5
+    assert S._compact_unkept_controller_packs(pack,tmp_path,tmp_path,before_publish=lambda:True)>0
+    assert S._packed_objects(pack)==original
+    assert len(list(pack.glob('*.pack')))==3
+    assert {p.name:p.stat().st_ino for p in pack.iterdir() if p.stem in hashes[:2]}==protected
+    assert git('cat-file','blob',shared.decode())==b'shared payload'*10000
+
+
+def test_impossible_proactive_watermark_preserves_dp_cache_until_actual_pressure(tmp_path,monkeypatch):
+    molecule=tmp_path/'molecules/H4';active=molecule/('a'*20)
+    spool=active/'independent-search/parts/p/worker';spool.mkdir(parents=True)
+    cache=molecule/'cache/dp';cache.mkdir(parents=True)
+    bundle_index=spool.parent/'preparation/BUNDLE_CACHE.jsonl'
+    bundle_index.parent.mkdir();bundle_index.touch()
+    control=tmp_path/'control';control.mkdir()
+    policy=dict(roots=[str(molecule)],limit_bytes=100*GIB,sample_path=str(control/'usage.json'),
+                cleanup_on_completion=True,reclaim_start_bytes=40*GIB,reclaim_target_bytes=35*GIB)
+    measured=dict(reason=None,used_bytes=60*GIB,limit_bytes=100*GIB,reclaim_pending=True,
+                  reclaim_start_bytes=40*GIB,reclaim_target_bytes=35*GIB,reclaim_watermarks_explicit=True)
+    monkeypatch.setattr(S,'_compact_metadata_root',lambda *a,**kw:0)
+    monkeypatch.setattr(S,'_reconcile_transferred_workspaces',lambda *a,**kw:dict(status='CHECKED',copied_files=0,shared_files=0,shared_bytes=0))
+    monkeypatch.setattr(S,'share_independent_q3_copies',lambda *a,**kw:dict(files=0,bytes=0))
+    monkeypatch.setattr(S,'_reclaim',lambda spools,roots,used,goal,**kw:(used,0))
+    monkeypatch.setattr(S,'_share_transferred_git_packs',lambda *a,**kw:0)
+    monkeypatch.setattr(S,'_used_bytes',lambda *a,**kw:GIB)
+    calls=[]
+    from trottertracks import rpe_pbs_delivery_retention as delivery
+    archives=[]
+    monkeypatch.setattr(delivery,'compact',lambda part,**kw:archives.append(part) or {'net_bytes':0})
+    class Cache:
+        def __init__(self,path):self.last_evicted_bytes=GIB
+        def reclaim(self,target):calls.append(target);return 1
+    monkeypatch.setattr(S,'PrefixStore',Cache)
+    kwargs=dict(spools=[spool],pbs_runs=str(molecule),active_namespace=active)
+    assert S.reclaim_from_measurement(policy,measured,**kwargs)['evicted_prefix_checkpoints']==0
+    assert not calls
+    assert S.reclaim_from_measurement(policy,measured,**kwargs)['evicted_prefix_checkpoints']==0
+    assert archives==[spool.parent]  # no repeated zero-saving active scans
+    assert S.reclaim_from_measurement(policy,dict(measured,used_bytes=95*GIB),**kwargs)['evicted_prefix_checkpoints']==1
+    assert len(calls)==1
+    assert archives==[spool.parent,spool.parent]  # real admission pressure still permits work
+
+
 def test_ended_subtotal_reuse_has_generation_and_time_bounds(tmp_path, monkeypatch):
     molecule = tmp_path/'molecules/H4'
     old, active = molecule/('a'*20), molecule/('b'*20)
