@@ -1117,6 +1117,10 @@ def part_documents(plan, part, profile, path):
             if overlay.get('worker_script'):
                 worker_script = Path(overlay['worker_script'])
     distributed.update(placement)
+    if independent_plan(plan) and common_controller_root(plan,profile) is not None:
+        # The readiness pool is provider-independent despite its historic
+        # flag name. H4 PF signals also need multiple independent checks.
+        selected['parallel_hchain_readiness'] = True
     if spec.get('hchain'):
         spec['hchain'].pop('pbs_offline_search', None)
         distributed.pop('auto_allocation', None)
@@ -2058,6 +2062,8 @@ class OfflineSearch:
                         if common_controller_root(self.plan,self.profile):
                             migrate_h4_large_shot_pf_adapter(old_profile,new_profile)
                             migrate_h8_parallel_compile_profile(old_profile,new_profile)
+                            if new_profile.get('parallel_hchain_readiness') is True:
+                                old_profile['parallel_hchain_readiness'] = True
                         memory = (new_profile.get('slot_policy') or {}).get('q3_trial_memory_bytes')
                         if type(memory) is int and memory>0:
                             old_profile.setdefault('slot_policy', {})['q3_trial_memory_bytes'] = memory

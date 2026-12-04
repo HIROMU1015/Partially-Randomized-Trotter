@@ -240,6 +240,31 @@ def test_preparation_telemetry_ack_only_after_durable_write(tmp_path, monkeypatc
     assert ex._preparation_observation_ack('other',report)=={}
     assert ex._preparation_observation_ack('host',dict(preparation_observations=[dict(sample,peak_rss_bytes=101)]))=={}
 
+def test_unmodelled_completed_pf_observation_is_acknowledged_without_rescanning(tmp_path, monkeypatch):
+    import threading
+    from trottertracks import rpe_q3_coordinator as Q, rpe_q3_resources as R
+    ex=object.__new__(DistributedExecutor)
+    ex.preparation_observation_lock=threading.Lock()
+    ex.preparation_observations={}
+    ex.preparation_observations_path=tmp_path/'observations.json'
+    ex.distributed={};ex.pbs_manager=None
+    row=dict(job_id='job',attempt_id='attempt',host_id='host',request_sha256='fixed',
+             request={'preparation':{'provider':'PF_SIGNALS','stage':'signal'}})
+    seen=[]
+    ex.store=SimpleNamespace(rows_for=lambda jobs:seen.append(list(jobs)) or {'job':row})
+    monkeypatch.setattr(R,'preparation_workload',lambda *a,**k:None)
+    sample=dict(job_id='job',attempt_id='attempt',request_sha256='fixed',completed=True,
+                elapsed_seconds=5.,peak_rss_bytes=100,physical_host='node')
+    report=dict(preparation_observations=[sample])
+    assert ex._preparation_observation_ack('host',report)=={}
+    ex._learn_preparation_resources('host',report)
+    assert ex.preparation_observations['attempt']['workload']=={}
+    assert ex._preparation_observation_ack('host',report)=={'attempt':Q.digest(sample)}
+    seen.clear()
+    ex._learn_preparation_resources('host',report)
+    assert ex._preparation_observation_ack('host',report)=={'attempt':Q.digest(sample)}
+    assert not seen
+
 
 def test_observation_delta_replays_without_full_snapshot_rewrite(tmp_path):
     from trottertracks.rpe_q3_resources import save_observation_delta, load_observation_deltas

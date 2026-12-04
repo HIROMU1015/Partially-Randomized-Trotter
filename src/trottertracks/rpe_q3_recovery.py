@@ -614,7 +614,8 @@ def coverage_holds(directory, db):
 PREPARATION_OPERATOR_STOP = 'OPERATOR_PBS_ATTEMPT_STOP'
 
 
-def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stopped_preparation=(), held_attempt=None):
+def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stopped_preparation=(), held_attempt=None,
+                            same_run_interrupted_only=False):
     """Classify strictly proved, uncollected H-chain preparation exits.
 
     The old record stays UNKNOWN and its evidence stays intact. Only a
@@ -631,9 +632,14 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
     terminal = {r['session']:r for r in sessions.values()
                 if (r.get('session_end') or {}).get('reason') == 'WORKER_EXIT'
                 and r['session_end'].get('returncode') == 0}
-    for jid, method, attempt, sha, raw, detail_raw, completion in db.execute(
+    query=(
             "SELECT job_id,method,attempt_id,request_sha256,request,detail,completion_sha256 "
-            "FROM jobs WHERE state='UNKNOWN' AND method LIKE 'PREPARATION:%'"):
+            "FROM jobs WHERE state='UNKNOWN' AND method LIKE 'PREPARATION:%'")
+    args=()
+    if held_attempt is not None:
+        query += ' AND job_id=? AND attempt_id=?'
+        args=(held_attempt.parent.name,held_attempt.name)
+    for jid, method, attempt, sha, raw, detail_raw, completion in db.execute(query,args):
         try:
             if held_attempt is not None and part/'worker'/str(jid)/str(attempt) != held_attempt:
                 continue
@@ -670,7 +676,7 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
             if (session is None or owner.get('pbs_job_id') != session['session_start']['job_id']
                     or Path(owner['allocation_dir']) != root/'allocations'/session['session']):
                 continue
-            if legacy_pf:
+            if legacy_pf and not same_run_interrupted_only:
                 prelaunch = dry_check_rejection(worker, assignment)
                 if (not prelaunch or prelaunch['kind'] != 'FAILED_DRY_CHECK_BEFORE_EXECUTION'
                         or prelaunch != detail.get('prelaunch_rejection')
@@ -685,6 +691,8 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                     continue
                 reason = PF_CACHE_READ_ONLY_HOLD
             elif detail.get('reason') == SUPERVISOR_HORIZON_REASON:
+                if same_run_interrupted_only:
+                    continue
                 prelaunch = supervisor_prelaunch_rejection(worker, assignment)
                 if (not prelaunch or prelaunch != detail.get('prelaunch_rejection')
                         or prelaunch != state['detail'].get('prelaunch_rejection')
@@ -702,6 +710,8 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                         or state['detail'].get('pbs_attempt_exit') != proof):
                     continue
                 if proof.get('operator_stop') is True:
+                    if same_run_interrupted_only:
+                        continue
                     if (method != 'PREPARATION:compile'
                             or (jid, attempt) not in retry_stopped_preparation
                             or detail.get('reason') != PREPARATION_OPERATOR_STOP
@@ -715,6 +725,12 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                     operator_interruption = True
                     reason = PREPARATION_OPERATOR_STOP
                 elif proof.get('operator_stop') is not False:
+                    continue
+                if same_run_interrupted_only and (
+                        owner.get('supervisor_pid') != (read(worker/'SUPERVISOR_STARTED.json') or {}).get('pid')
+                        or (worker/'PBS_ATTEMPT_STOP_REQUEST.json').exists()
+                        or retry_blocked_by_detail(detail)
+                        or retry_blocked_by_detail(state['detail'])):
                     continue
             if reason in (PREPARATION_HORIZON_HOLD, PF_CACHE_READ_ONLY_HOLD) and any(
                     (d/name).exists() for d in (job,transfer)

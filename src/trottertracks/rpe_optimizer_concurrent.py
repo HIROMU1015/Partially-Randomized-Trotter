@@ -3631,10 +3631,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 if (not row or row['host_id'] != host or row['attempt_id'] != sample.get('attempt_id')
                         or row['request_sha256'] != sample.get('request_sha256')):continue
                 workload = preparation_workload(row['request'], artifact_cache=getattr(self,'artifact_cache',None))
-                if workload is None:continue
+                # A completed PF signal may have no modelled workload. Its
+                # exact owned telemetry still needs a durable ACK; without
+                # this record the worker replays every old observation on
+                # every poll. An empty shape cannot feed a real forecast.
+                if workload is None and sample.get('completed') is not True:continue
                 identity = row['attempt_id']
                 old = updated.get(identity, {})
-                record = dict(old, job_id=row['job_id'], attempt_id=identity, host=host, workload=workload,
+                record = dict(old, job_id=row['job_id'], attempt_id=identity, host=host, workload=workload or {},
                               request_sha256=row['request_sha256'])
                 runtime = ((row.get('eligibility') or {}).get('execution_profiles') or {}).get(host)
                 if runtime:

@@ -164,6 +164,75 @@ def reconcile_stopped_attempts(plan_path,sessions,inventory):
     return reconcile_owned_interruptions(root,plan,sessions,None,inventory,user_resume=True)
 
 
+def marked_attempt_sessions(root,sessions,inventory,marker):
+    """A release marker may outlive its original normal session."""
+    token=marker['owner']['token']
+    if token in sessions.values():
+        return sessions,inventory
+    if not re.fullmatch(r'[0-9a-f]{32}',token):
+        raise ValueError('Invalid original release session')
+    allocation=root/'allocations'/token
+    if allocation.resolve()!=allocation:
+        raise ValueError('Noncanonical original release session')
+    start=read(allocation/'SESSION_START.json')
+    end=read(allocation/'SESSION_END.json')
+    if (end.get('reason')!='WORKER_EXIT' or end.get('returncode')!=0
+            or marker['owner']['allocation_dir']!=str(allocation)
+            or marker['owner']['pbs_job_id']!=start['job_id']):
+        raise ValueError('Original release session has no normal end proof')
+    key='released:'+token
+    return (dict(sessions,**{key:token}),
+            dict(inventory,sessions=dict(inventory['sessions'],**{key:dict(
+                session=token,session_start=start,session_end=end)})))
+
+
+def preparation_interruption_paths(part,row):
+    prep=row['request'].get('preparation') or {}
+    method=row['method']
+    if (method not in ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
+            or method != 'PREPARATION:'+str(prep.get('stage'))
+            or row['request'].get('route',{}).get('kind') != 'preparation'
+            or not (prep.get('provider')=='HCHAIN_SCOPED' and row['request'].get('method')=='HCHAIN'
+                    or prep.get('provider')=='PF_SIGNALS' and method=='PREPARATION:signal')
+            or not all(isinstance(row.get(k),str) and re.fullmatch(r'[A-Za-z0-9_-]+',row[k])
+                       for k in ('job_id','attempt_id'))):
+        raise ValueError('Unsupported interrupted preparation')
+    jid,attempt=row['job_id'],row['attempt_id']
+    paths=(part/'worker'/jid/attempt,part/'jobs'/method/jid,part/'distributed/transfers'/jid/attempt)
+    if any(p.resolve()!=p for p in paths):
+        raise ValueError('Noncanonical preparation attempt')
+    return paths
+
+
+def retry_interrupted_preparation(store,part,row,inventory,round_spec):
+    """Reuse the ended-preparation classifier, then the ordinary charged transaction."""
+    worker,job,transfer=preparation_interruption_paths(part,row)
+    with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if (worker/RELEASE_RETRY).exists() or (worker/attempt_control.REQUEST).exists():
+            return False
+        with store._connection() as db:
+            holds=list(ended_preparation_holds(part,db,inventory['sessions'],
+                legacy_pf=row['request']['preparation']['provider']=='PF_SIGNALS',
+                held_attempt=worker,same_run_interrupted_only=True))
+            count=db.execute("SELECT count(*) FROM events WHERE job_id=? AND event='PREPARATION_RELEASE_REQUEUED'",
+                             (row['job_id'],)).fetchone()[0]
+        if len(holds)!=1 or any(holds[0].get(k)!=row[k] for k in attempt_control.IDENTITY):
+            return False
+        versions={}
+        if retry_blocked_by_saved_evidence((worker,job,transfer),versions=versions):
+            return False
+        proof=dict(row['detail']['pbs_attempt_exit'],reason='PBS_SAME_RUN_PREPARATION_INTERRUPTED',
+                   exit_reason=holds[0]['reason'],scientific_execution_started=True)
+        budget=round_spec['executor']['distributed']['preparation']['budgets'][row['request']['preparation']['stage']]
+        return store.commit_interrupted_preparation_retry((row,proof,count,versions),budget,job)
+
+
+def reconciliation_needed(inventory):
+    return inventory.get('status')=='HOLD' or any(
+        package.get('technical_preparation_holds') for package in inventory.get('packages',{}).values())
+
+
 def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_resume=False):
     if (inventory.get('namespace')!=root.name or set(inventory['sessions'])!=set(sessions)
             or inventory.get('plan_sha256')!=hashlib.sha256(encode(plan)).hexdigest()
@@ -175,7 +244,12 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
         raise ValueError('Release interruption still has a live session')
     restored=[]
     for package in plan['packages']:
-        unresolved=inventory['packages'][package['id']]['unresolved']
+        record=inventory['packages'][package['id']]
+        unresolved=list(record['unresolved'])
+        # Previously these known, ended preparations were left for a
+        # different RUN to regenerate. The same-RUN successor needs to
+        # retire a proved technical interruption in the original queue.
+        unresolved.extend(record.get('technical_preparation_holds',()))
         if not unresolved:
             continue
         part=root/'independent-search/parts'/package['id']
@@ -192,17 +266,39 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                 if row is None or any(row[k]!=entry[k] for k in ('method','state',*attempt_control.IDENTITY)):
                     continue
                 try:
-                    if row['method'].startswith('PREPARATION:') and not release_compile(row):
-                        continue
+                    if row['method'].startswith('PREPARATION:'):
+                        if (row['detail'].get('pbs_attempt_exit') or {}).get('operator_stop') is False:
+                            if retry_interrupted_preparation(store,part,row,inventory,round_spec):
+                                restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
+                            continue
+                        if not release_compile(row):
+                            continue
                     worker,job,_=locations(part,row)
-                    if (worker/RELEASE_RETRY).is_file()==user_resume:
-                        continue
                     with (worker/'WORKER_PROCESS.lock').open('rb') as owner_lock:
                         fcntl.flock(owner_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                        # The original release-only marker belongs to this
+                        # exact attempt, not to the latest transport update.
+                        # A failed drain/reissued update or explicit user
+                        # resume must not strand an already ended attempt.
+                        # The existing owner, exit, no-evidence and budget
+                        # checks below still apply; no ordinary STOP is
+                        # converted to a release interruption.
+                        marker=optional(worker/RELEASE_RETRY)
+                        if marker is not None:
+                            original_update=marker['release_update']
+                            validate_release_update(original_update)
+                            attempt_user_resume=False
+                            attempt_sessions,attempt_inventory=marked_attempt_sessions(root,sessions,inventory,marker)
+                        elif user_resume:
+                            original_update=None
+                            attempt_user_resume=True
+                            attempt_sessions,attempt_inventory=sessions,inventory
+                        else:
+                            continue
                         compile_retry=release_compile(row)
-                        retry=(release_compile_retry_plan(store,part,row,root,sessions,update,inventory,user_resume=user_resume)
-                               if compile_retry else release_retry_plan(store,part,row,root,sessions,update,user_resume=user_resume))
-                        commit=((store.commit_stopped_compile_retry if user_resume else store.commit_release_compile_retry)
+                        retry=(release_compile_retry_plan(store,part,row,root,attempt_sessions,original_update,attempt_inventory,user_resume=attempt_user_resume)
+                               if compile_retry else release_retry_plan(store,part,row,root,attempt_sessions,original_update,user_resume=attempt_user_resume))
+                        commit=((store.commit_stopped_compile_retry if attempt_user_resume else store.commit_release_compile_retry)
                                 if compile_retry else store.commit_technical_q3_retry)
                         if retry and commit(retry,release_budget(round_spec,row),job):
                             restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
@@ -229,7 +325,7 @@ def run(plan_path,sessions,update,*,wait_seconds=600):
         time.sleep(min(2,max(0,deadline-time.monotonic())))
     inventory=drain_and_inventory(plan_path,sessions,update,wait_seconds=wait_seconds)
     restored=[]
-    if inventory['status']=='HOLD':
+    if reconciliation_needed(inventory):
         restored=reconcile_interruptions(plan_path,sessions,update,inventory)
         if restored:
             inventory=ended_inventory(plan_path,sessions)
@@ -257,7 +353,7 @@ def main():
         result=dict(requested=request_interruptions(args.plan,sessions,update,include_compile=args.include_compile))
     elif args.reconcile_only:
         inventory=ended_inventory(args.plan,sessions)
-        restored=reconcile_interruptions(args.plan,sessions,update,inventory) if inventory['status']=='HOLD' else []
+        restored=reconcile_interruptions(args.plan,sessions,update,inventory) if reconciliation_needed(inventory) else []
         if restored:
             inventory=ended_inventory(args.plan,sessions)
         result=dict(inventory=inventory,restored=restored)

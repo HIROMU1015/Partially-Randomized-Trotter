@@ -1320,12 +1320,16 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
     grace = update.get('q3_drain_grace_seconds')
     compile_grace = update.get('compile_drain_grace_seconds')
     graces = [v for v in (grace,compile_grace) if v is not None]
+    # Reconciliation is also needed for already ended technical preparation
+    # interruptions, even if this release uses ordinary (non-interrupting)
+    # drain. It does not launch any new work.
+    sys.path[:0]=[str(Path(update['worker_root'])/'src'),str(Path(update['worker_root'])/'scripts')]
+    from rpe_pbs_release_interruption import reconcile_interruptions, reconciliation_needed
     if graces:
         # The current entry also supports an older pinned worker. New
         # allocation parents independently make requests on their own node.
         # The helper serializes exact per-package request publication.
-        sys.path[:0]=[str(Path(update['worker_root'])/'src'),str(Path(update['worker_root'])/'scripts')]
-        from rpe_pbs_release_interruption import request_interruptions, reconcile_interruptions
+        from rpe_pbs_release_interruption import request_interruptions
         next_interrupt = started+min(graces)
     pending = set(sessions)
     while True:
@@ -1348,7 +1352,7 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
             pending.remove(host)
         if not pending:
             inventory=ended_inventory(plan_path,sessions)
-            if graces and inventory['status']=='HOLD':
+            if reconciliation_needed(inventory):
                 restored=reconcile_interruptions(plan_path,sessions,update,inventory)
                 if restored:
                     inventory=ended_inventory(plan_path,sessions)
@@ -1742,7 +1746,7 @@ def verify_stopped_attachment(root,spec,plan,resume,generation):
             # checked, but accepted Q3 and price history stays in its original
             # queue: no predecessor import/rehashing or new scientific call.
             sys.path[:0]=[str(Path(update['worker_root'])/'src'),str(Path(update['worker_root'])/'scripts')]
-            from rpe_pbs_release_interruption import reconcile_stopped_attempts
+            from rpe_pbs_release_interruption import reconcile_stopped_attempts, reconciliation_needed
             plan_path=Path(spec['profile']['pbs']['offline_plan']['path'])
             inventory=ended_inventory(plan_path,previous,ownership_only=True)
             for h,row in inventory['sessions'].items():
@@ -1784,7 +1788,7 @@ def verify_stopped_attachment(root,spec,plan,resume,generation):
                             and value.get('job_name')=='RPE'+binding['token'][:12]):
                         continue
                 raise ValueError('Another RUN session has no end evidence')
-            if inventory['status']=='HOLD':
+            if reconciliation_needed(inventory):
                 reconcile_stopped_attempts(plan_path,previous,inventory)
                 inventory=ended_inventory(plan_path,previous,ownership_only=True)
             if inventory['status']!='PASS':

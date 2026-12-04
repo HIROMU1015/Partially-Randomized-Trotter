@@ -1223,6 +1223,25 @@ def test_preparation_cpu_charge_uses_complete_adapter_cpu_time_not_short_peak():
     assert R.preparation_average_cpu(dict(returncode=0,signal=None,wall_seconds=1)) is None
 
 
+def test_completed_pf_signal_cpu_charge_uses_measured_exact_class_not_declared_width():
+    kind='preparation:signal:PF_SIGNALS:fixed:8::'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True)
+    f=feedback(0,1,ready_task_class_order=[kind]*100,mixed_task_class_quotas=True,
+               declared_task_class_resources={kind:dict(cpu=8,memory_bytes=100_000)})
+    sample=dict(state='TRANSFERRED',terminal_success=True,resource_class=kind,dp_workers=1,
+                peak_rss_bytes=100_000,observed_cpu_cores=8.,average_cpu_cores=1.)
+    r=resources(cpu=96,memory=100_000_000,free=100_000_000)
+    state,offer=R.decide_slots(p,{},r,[sample],f,now=1)
+    assert offer['capacity']==76
+    assert offer['measured_preparation_cpu_classes']==[kind]
+    _,offer=R.decide_slots(p,state,r,[],f,now=2)
+    assert offer['capacity']==76
+    # A different fixed signal provider footprint must not borrow that CPU
+    # observation and fall below its own declared allowance.
+    other=kind.replace('fixed','other')
+    assert other not in offer['measured_preparation_cpu_classes']
+
+
 def test_q3_measured_average_cpu_replaces_high_water_for_same_class_only():
     kind='q3:count_dp:TRUNCATED_PF:view:adapter:7:22:6'
     p=profile(separate_task_resources=True,pack_measured_task_classes=True,measured_q3_cpu=True)

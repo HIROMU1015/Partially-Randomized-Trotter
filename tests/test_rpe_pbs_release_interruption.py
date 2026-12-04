@@ -11,7 +11,7 @@ def put(path,value):
     path.parent.mkdir(parents=True,exist_ok=True)
     path.write_bytes(encode(value))
 
-def fixture(tmp_path,monkeypatch,budget='UNLIMITED',compile=False):
+def fixture(tmp_path,monkeypatch,budget='UNLIMITED',compile=False,preparation=None):
     monkeypatch.setattr(release,'on_compute_node',lambda:None)
     monkeypatch.setattr(local_release,'live_supervisor',lambda *a:True)
     root=tmp_path/'run';token='a'*32;host='pbs'
@@ -28,18 +28,19 @@ def fixture(tmp_path,monkeypatch,budget='UNLIMITED',compile=False):
     part=root/'independent-search/parts'/package
     put(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF'))
     put(part/'ROUND.json',dict(max_new_q3_per_method=dict(PR_DF=budget),
-        executor=dict(distributed=dict(preparation=dict(budgets=dict(compile=budget))))))
+        executor=dict(distributed=dict(preparation=dict(budgets=dict(compile=budget,signal=budget,audit=budget))))))
     (part/'OWNER.lock').touch()
     store=JobStore(part/'distributed/QUEUE.sqlite3')
-    method='PREPARATION:compile' if compile else 'PR_DF'
-    request=(dict(request_id='job',method='HCHAIN',route=dict(kind='preparation'),
-                  preparation=dict(provider='HCHAIN_SCOPED',stage='compile',artificial=True,outputs=['compile-output.json']))
-             if compile else dict(request_id='job',method='PR_DF',route=dict(kind='artificial')))
+    stage,provider=preparation or (('compile','HCHAIN_SCOPED') if compile else (None,None))
+    method='PREPARATION:'+stage if stage else 'PR_DF'
+    request=(dict(request_id='job',method='HCHAIN' if provider=='HCHAIN_SCOPED' else 'FULL_PF',route=dict(kind='preparation'),
+                  preparation=dict(provider=provider,stage=stage,artificial=True,outputs=['compile-output.json']))
+             if stage else dict(request_id='job',method='PR_DF',route=dict(kind='artificial')))
     assert store.reserve(method,'job',request,budget,True)
     row,=store.claim('local',1)
     store.update('local','job',row['attempt_id'],'RUNNING')
     row=store.row('job')
-    worker,job,_=release.locations(part,row)
+    worker,job,_=(release.preparation_interruption_paths(part,row) if stage else release.locations(part,row))
     owner=dict({k:row[k] for k in release.attempt_control.IDENTITY},
                token=token,allocation_dir=str(allocation),pbs_job_id='1.fixture',
                supervisor_pid=123,clock_id='fixture')
@@ -215,3 +216,66 @@ def test_user_resume_retires_only_ended_selected_operator_attempt(tmp_path,monke
         assert not release.reconcile_stopped_attempts(path,sessions,inventory)
     assert (worker/'PROCESS_RETURN.json').exists()
     assert (root/'independent-search/STOP_REQUESTED.json').exists()
+
+
+@pytest.mark.parametrize('compile',[False,True])
+@pytest.mark.parametrize('successor',['new_update','user_resume','older_session'])
+def test_original_release_marker_survives_reissued_update_or_stopped_resume(tmp_path,monkeypatch,compile,successor):
+    f=fixture(tmp_path,monkeypatch,compile=compile)
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    assert release.request_interruptions(path,sessions,update,include_compile=compile)
+    inventory=ended(f)
+    revised=dict(update,worker_source='c'*40,worker_root='/release/later')
+    if successor=='user_resume':
+        put(allocation/'CONTROL.json',dict(stop=True,release_when_idle=True))
+        put(root/'independent-search/STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',sessions=sessions))
+        restored=release.reconcile_stopped_attempts(path,sessions,inventory)
+    else:
+        if successor=='older_session':
+            token='d'*32
+            sessions={'pbs':token}
+            newer=root/'allocations'/token
+            put(newer/'SESSION_START.json',dict(job_id='2.fixture'))
+            put(newer/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0))
+            inventory['sessions']={'pbs':dict(session=token,session_start=release.read(newer/'SESSION_START.json'),
+                session_end=release.read(newer/'SESSION_END.json'))}
+            allocation=newer
+        put(allocation/'CONTROL.json',dict(stop=True,transport_release_update=revised))
+        restored=release.reconcile_interruptions(path,sessions,revised,inventory)
+    assert len(restored)==1 and store.row('job')['state']=='QUEUED'
+    assert store.technical_retry_charges(store.row('job')['method'])==1
+    assert store.events()[-1]['detail']['retry']['release_update']==update
+
+
+@pytest.mark.parametrize('stage,provider',[('compile','HCHAIN_SCOPED'),('signal','HCHAIN_SCOPED'),
+    ('audit','HCHAIN_SCOPED'),('signal','PF_SIGNALS')])
+@pytest.mark.parametrize('fault',[None,'output','stop','budget','unproved'])
+def test_ended_technical_preparation_retries_in_same_run(tmp_path,monkeypatch,stage,provider,fault):
+    f=fixture(tmp_path,monkeypatch,budget=1 if fault=='budget' else 'UNLIMITED',preparation=(stage,provider))
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    inventory=ended(f)
+    (worker/'PBS_ATTEMPT_INTERRUPTED.json').unlink()
+    put(worker/'PROCESS_RETURN.json',dict(returncode=None,signal=9,automatic_retry=False))
+    proof=dict(owner,session_ended=True,operator_stop=False)
+    detail=dict(reason='WORKER_ABNORMAL_SIGNAL_9',resource_released=True,pbs_attempt_exit=proof,automatic_retry=False)
+    put(worker/'WORKER_STATE.json',dict(state='UNKNOWN',detail=detail))
+    store.update('local','job',owner['attempt_id'],'UNKNOWN',detail)
+    record=inventory['packages'][part.name]
+    if provider=='HCHAIN_SCOPED':
+        # A technical preparation hold had been omitted from unresolved
+        # inventory for consumption by a different RUN.
+        record['technical_preparation_holds']=record['unresolved']
+        record['unresolved']=[]
+        inventory['status']='PASS'
+    assert release.reconciliation_needed(inventory)
+    if fault=='output': (worker/'compile-output.json').write_text('existing')
+    if fault=='stop': put(job/'STOP.json',dict(reason='SCIENTIFIC_STOP'))
+    if fault=='unproved': (worker/'SUPERVISOR_STARTED.json').unlink()
+    restored=release.reconcile_interruptions(path,sessions,update,inventory)
+    if fault:
+        assert not restored and store.row('job')['state']=='UNKNOWN'
+        return
+    assert len(restored)==1 and store.row('job')['state']=='QUEUED'
+    assert store.technical_retry_charges('PREPARATION:'+stage)==1
+    assert store.events()[-1]['detail']['reason']=='PBS_SAME_RUN_PREPARATION_INTERRUPTED'
+    assert not release.reconcile_interruptions(path,sessions,update,inventory)

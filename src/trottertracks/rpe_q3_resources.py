@@ -1181,6 +1181,10 @@ def preparation_average_cpu(receipt):
 
 
 def _class_cpu_charge(sample, cpu):
+    if sample.get('measured_pf_signal_cpu') is True:
+        # The exact source/task footprint has a completed CPU-time sample;
+        # declared task width is an allowance, not simultaneous consumption.
+        return min(cpu, max(1., 1.25 * sample['average_cpu_cores']))
     if sample.get('measured_preparation_cpu') is True:
         return max(sample.get('declared_cpu', 0), sample.get('dp_workers', 0),
                    min(cpu, max(1., 1.25 * sample['average_cpu_cores'])))
@@ -2000,7 +2004,11 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
         if pack_classes:
             for kind, sample in peaks.items():
                 completed = measured_peaks.get(kind, {})
-                if (kind.startswith('preparation:') and ':HCHAIN_SCOPED:' in kind
+                if (kind.startswith('preparation:signal:PF_SIGNALS:')
+                        and completed.get('peak_rss_bytes') and _positive(completed.get('average_cpu_cores'))):
+                    sample['measured_pf_signal_cpu'] = True
+                    measured_cpu_classes.add(kind)
+                elif (kind.startswith('preparation:') and ':HCHAIN_SCOPED:' in kind
                         and completed.get('peak_rss_bytes') and _positive(completed.get('average_cpu_cores'))):
                     sample['measured_preparation_cpu'] = True
                     measured_cpu_classes.add(kind)

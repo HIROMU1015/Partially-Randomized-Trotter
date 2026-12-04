@@ -721,6 +721,16 @@ class JobStore:
             return False
         return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
 
+    def commit_interrupted_preparation_retry(self, plan, budget, directory):
+        row,proof,_,_=plan
+        if (row.get('method') not in ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
+                or proof.get('reason') != 'PBS_SAME_RUN_PREPARATION_INTERRUPTED'
+                or proof.get('exit_reason') not in ('WORKER_ABNORMAL_SIGNAL_2','WORKER_ABNORMAL_SIGNAL_9',
+                                                    'WORKER_ABNORMAL_SIGNAL_15')
+                or proof.get('operator_stop') is not False):
+            return False
+        return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
+
     def _commit_attempt_retry(self, plan, budget, directory, *, event):
         """Revalidate the exact observed owner and budget before retiring the attempt."""
         from .rpe_q3_recovery import archive_attempt, evidence_version
