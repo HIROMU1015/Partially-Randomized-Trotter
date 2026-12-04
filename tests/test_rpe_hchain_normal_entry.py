@@ -1097,7 +1097,9 @@ def test_exploratory_cost_pins_the_q3_first_policy(tmp_path):
         scope.resolve(dict(config, hchain=dict(options, saved_price_screen=True)), request)
 
 
-def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('q3_budget', 'signal_state'),
+                         [('UNLIMITED', 'ready'), (2, 'ready'), (2, 'missing'), (2, 'invalid')])
+def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monkeypatch, q3_budget, signal_state):
     from trottertracks import rpe_hchain_adaptive_price as calibration
     import rpe_hchain_preparation_reuse as reuse
 
@@ -1111,7 +1113,7 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
     problem = dict(accuracy=dict(epsilon_E_decimal='0.00159360010199040'),
                    search=dict(exploratory_cost=True, scaled_shots={}))
     spec = dict(hchain=options, methods=['FULL_PF'], science_approved=True,
-                max_new_q3_per_method={'FULL_PF': 'UNLIMITED'}, executor=dict(
+                max_new_q3_per_method={'FULL_PF': q3_budget}, executor=dict(
                     distributed=dict(preparation={'budgets': {'signal': 'UNLIMITED', 'compile': 1}})))
     run = tmp_path/'run'
     run.mkdir()
@@ -1151,7 +1153,7 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
     monkeypatch.setattr(calibration, 'designs', lambda cases, _: [
         dict(mode='DIRECT', anchors=case['rounds'], holdout=None, adaptive_holdouts=[]) for case in cases])
 
-    submitted, science_routes, priced = [], {}, []
+    submitted, science_routes, priced, settled_signals = [], {}, [], set()
 
     def register(graph, **_):
         initial = {task['name']: task['request']['preparation']['outputs'][0] for task in graph['tasks']}
@@ -1166,8 +1168,13 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
 
     def receive(executor, job, run):
         if job.startswith('signals/'):
+            settled_signals.add(job)
+            second = Path(job).stem == HOSTS[1] + '-physical'
+            if second and signal_state == 'missing':
+                return {'status': 'PREPARATION_BUDGET_OR_PERMISSION_HOLD'}
+            real = 1.1 if second and signal_state == 'invalid' else 0.9
             central.write(run/job, dict(owner=plan['owner'], candidate=cells[Path(job).stem],
-                                       signal=dict(raw=dict(real=0.9, imag=0.1))))
+                                       signal=dict(raw=dict(real=real, imag=0.1))))
         else:
             central.write(run/job, {'fixture': True})
         return {'status': 'PREPARATION_COMPLETE'}
@@ -1176,7 +1183,7 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
         artifact_cache=ArtifactCache(run/'cas'), source_manifest=dict(commit='fixture', files={}),
         store=SimpleNamespace(failed_preparation_imports=lambda: [], rows_for=lambda _: {}),
         configure_preparation_graph=register, submit_preparation=submit,
-        ready_preparations=lambda jobs, **_: sorted(jobs), finish=lambda: None)
+        ready_preparations=lambda jobs, **_: sorted(jobs)[:1], finish=lambda: None)
     monkeypatch.setattr(hchain, 'publish_preparation', receive)
 
     def optimize(root, problem, *, context, **_):
@@ -1185,6 +1192,8 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
             cid = row['configuration_id']
             if not row['ready']:
                 continue
+            if q3_budget != 'UNLIMITED':
+                assert len(settled_signals) == 2
             rule = next(rule for rule in executor.routes['FULL_PF'] if cid in rule['configuration_ids'])
             assert rule['price_independent'] is True
             science_routes.setdefault(cid, rule)
@@ -1193,7 +1202,7 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
                 priced.append(cid)
                 assert row['prices'] == [7, 7]
             status = optimizer.PASS if cid == HOSTS[0] else optimizer.FAIL
-            outcomes.append(dict(configuration_id=cid, prices=row['prices'],
+            outcomes.append(dict(configuration_id=cid, M=row['M'], prices=row['prices'],
                                  allocations=[dict(status=status, smallest_grid_k=0)]))
         return {'FULL_PF': dict(by_configuration=outcomes, stop_reason='EXPLORATORY_GRID_COMPLETE')}
 
@@ -1202,7 +1211,7 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
         return executor, optimize
 
     hchain.run_round(ROOT, run, problem, spec, [], make_executor=factory)
-    assert set(science_routes) == set(HOSTS)
+    assert set(science_routes) == (set(HOSTS) if signal_state == 'ready' else {HOSTS[0]})
     assert submitted == [f'prices/{HOSTS[0]}-physical-0.json']
     assert priced == [HOSTS[0]]
 

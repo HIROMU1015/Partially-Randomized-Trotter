@@ -275,7 +275,7 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
     }
     if settings.get('exploratory_cost') is True:
         required['compile'].extend(c for d in plan['designs']
-            if d.get('adaptive_status') == 'WAITING_FOR_VALIDATION' for c in d['anchors'])
+            if d.get('adaptive_status') == 'WAITING_FOR_CALIBRATION' for c in d['anchors'])
     for stage, cells in required.items():
         if not budgets.get(stage):
             continue
@@ -650,17 +650,18 @@ def preparation_priorities(graph, executor, plan, run, worker, screen=None, *, s
         ranks[job] = rank
     return ranks
 
-def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded):
+def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, *, final):
     changed = set()
     try:
         signals = {path.stem for path in (run / 'signals').glob('*.json')}
     except OSError:
         return changed
     for method in spec['methods']:
+        require_all = not final and spec['max_new_q3_per_method'][method] != 'UNLIMITED'
         candidates = [case for case in plan['cases'] if case['method'] == method
                       and case['id'] not in excluded and not rows[case['id']]['ready']]
         ready = [case for case in candidates if all(cell['id'] in signals for cell in case['rounds'])]
-        if spec['max_new_q3_per_method'][method] != 'UNLIMITED' and len(ready) != len(candidates):
+        if require_all and len(ready) != len(candidates):
             continue
         prepared = []
         for case in ready:
@@ -669,7 +670,7 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
                 prepared.append((entry, route))
             except (OSError, ValueError, KeyError, TypeError) as error:
                 rows[case['id']]['preparation_hold'] = str(error)
-        if spec['max_new_q3_per_method'][method] != 'UNLIMITED' and len(prepared) != len(ready):
+        if require_all and len(prepared) != len(ready):
             continue
         for entry, route in prepared:
             cid = entry['configuration_id']
@@ -683,20 +684,22 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
     return changed
 
 
-def exploratory_price_candidates(results, *, adaptive, incumbents):
+def exploratory_price_candidates(results, *, adaptive):
     """Price only candidates where observed Q3 can affect exploratory selection."""
     eligible = set()
-    for method, result in results.items():
+    for result in results.values():
         rows = result.get('by_configuration', ())
-        has_incumbent = (method in incumbents or any(
-            row.get('best') is not None and row.get('prices') is not None for row in rows))
+        # The exploratory upper edge uses priced feasible points from this
+        # method and horizon. Peer hints are outside that comparison.
+        priced_horizons = {row['M'] for row in rows
+                           if row.get('best') is not None and row.get('prices') is not None}
         for row in rows:
             if row.get('prices') is not None:
                 continue
             statuses = {point['status'] for point in row.get('allocations', ())
                         if point.get('smallest_grid_k') is not None}
             if statuses & {optimizer.PASS, 'INCONCLUSIVE'} or (
-                    adaptive and has_incumbent and statuses == {optimizer.FAIL}
+                    adaptive and row.get('M') in priced_horizons and statuses == {optimizer.FAIL}
                     and result['stop_reason'] not in HCHAIN_LIMIT_STOPS):
                 eligible.add(row['configuration_id'])
     return eligible
@@ -710,7 +713,7 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     changed = set()
     price_cases = plan.get('exploratory_price_cases')
     if price_cases is not None:
-        changed = install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded)
+        changed = install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, final=final)
         installed = {cid for cid in price_cases if rows[cid]['prices'] is not None or not rows[cid]['ready']} | set(excluded)
         plan = provider.select_cases(plan, [case for case in plan['cases'] if case['id'] in price_cases])
         finite = []  # Signal admission, above, already owns finite-method ordering.
@@ -1840,13 +1843,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 if initial_price_plan is not None and refresh:
                     from trottertracks.rpe_hchain_adaptive_price import progress
                     if exploratory:
-                        eligible = exploratory_price_candidates(results, incumbents=cost_incumbents or {},
+                        eligible = exploratory_price_candidates(results,
                             adaptive=problem['search']['scaled_shots'].get('adaptive_bounds') is True)
                         price_cases = {c['id'] for c in initial_price_plan['cases'] if c['id'] in eligible
                                        and c['id'] not in excluded and rows[c['id']]['prices'] is None}
                         price_plan = provider.select_cases(initial_price_plan,
                                      [c for c in initial_price_plan['cases'] if c['id'] in price_cases])
-                        active = progress(provider, price_plan, run, cache=adaptive_price_cache)
+                        active = progress(provider, price_plan, run, cache=adaptive_price_cache, wait_for_calibration=True)
                         plan = dict(initial_price_plan, designs=active['designs'], exploratory_price_cases=price_cases)
                     else:
                         selected = provider.select_cases(initial_price_plan, [c for c in initial_price_plan['cases']

@@ -525,6 +525,40 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(result['scaled_shots']['method_cost_incumbent']['job'], 'adopted')
         self.assertEqual(result['scaled_shots']['all_M_best']['cost'], 2)
 
+    def test_scoped_estimate_does_not_retire_lower_shots(self):
+        policy = dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False, adaptive_bounds=True)
+        candidates = [dict(self.candidate(cid, [price, price]), method='FULL_PF',
+                           price_status='SOURCE_BOUND_HCHAIN_PRICES')
+                      for cid, price in [('cheap', 1), ('provisional', 100)]]
+        calls = []
+
+        def evaluate(cid, vector):
+            calls.append((cid, vector[0]))
+            return self.bounds(True)
+
+        result = S.run('FULL_PF', candidates, {}, O.FixtureBackend(evaluate, TAU),
+                       dict(scaled_shots=policy, exploratory_cost=True), TAU, None)
+        self.assertIn(('provisional', 6), calls)
+        self.assertIn(('provisional', 1), calls)
+        second = next(row for row in result['by_configuration'] if row['configuration_id'] == 'provisional')
+        self.assertIsNone(second['adaptive_shots']['stop'])
+
+    def test_scoped_upper_price_work_uses_a_local_same_horizon_comparison(self):
+        from run_rpe_hchain_round import exploratory_price_candidates
+
+        method = 'FULL_PF'
+        policy = dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False, adaptive_bounds=True)
+        candidate = dict(self.candidate('unpriced', None), method=method,
+                         price_status='WAITING_FOR_SCOPED_EXPLORATORY_PRICE')
+        peer = dict(cost=10000, M=0, configuration_id='peer', job='adopted-peer')
+        result = S.run(method, [candidate], {}, O.FixtureBackend(lambda *_: self.bounds(False), TAU),
+                       dict(scaled_shots=policy, exploratory_cost=True), TAU, None, external_incumbent=peer)
+        self.assertEqual(exploratory_price_candidates({method: result}, adaptive=True), set())
+        result['by_configuration'].append(dict(configuration_id='local', M=1, prices=[1] * 4, best={'cost': 10}))
+        self.assertEqual(exploratory_price_candidates({method: result}, adaptive=True), set())
+        result['by_configuration'][-1].update(M=0, prices=[1, 1])
+        self.assertEqual(exploratory_price_candidates({method: result}, adaptive=True), {'unpriced'})
+
     def test_pr_cost_limited_endpoint_can_still_propose_next_kappa(self):
         from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
 

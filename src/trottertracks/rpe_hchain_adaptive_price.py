@@ -64,12 +64,16 @@ def allowed_designs(cases, worker):
     return result
 
 
-def progress(provider, plan, run, *, cache=None):
+def progress(provider, plan, run, *, cache=None, wait_for_calibration=False):
     """Reconstruct the active design solely from validated saved receipts.
 
     A failed independent check becomes a calibration point for the next fit.
     The next check uses a different point, up to the explicit q ceiling.
     """
+    def complete(cell):
+        return all((run/'prices'/f"{cell['id']}-{i}.json").is_file()
+                   for i in range(provider.path_count(plan, cell)))
+
     active = deepcopy(plan['designs'])
     for index, design in enumerate(active):
         identity = tuple(cell['id'] for cell in design['anchors'] + design['adaptive_holdouts'])
@@ -83,12 +87,12 @@ def progress(provider, plan, run, *, cache=None):
             continue
         for holdout in design['adaptive_holdouts']:
             design['holdout'] = holdout
-            if run is not None and any(
-                    not (run/'prices'/f"{cell['id']}-{i}.json").is_file()
-                    for cell in (*design['anchors'], holdout)
-                    for i in range(provider.path_count(plan, cell))):
-                design['adaptive_status'] = 'WAITING_FOR_VALIDATION'
-                break
+            if run is not None:
+                missing_anchors = not all(complete(cell) for cell in design['anchors'])
+                if missing_anchors or not complete(holdout):
+                    design['adaptive_status'] = ('WAITING_FOR_CALIBRATION' if wait_for_calibration and missing_anchors
+                                                 else 'WAITING_FOR_VALIDATION')
+                    break
             fitted, errors = provider.price_models(dict(plan, designs=[design]), run, require_holdout=True)
             checks = [model.get('holdout') for model in fitted.values()]
             if len(checks) != 2 or any(not check or check.get('relative_error') is None for check in checks):

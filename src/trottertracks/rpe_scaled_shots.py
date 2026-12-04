@@ -745,6 +745,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if (not c.get('ready') or c.get('execution_needs') or prices is None
                 or len(prices) != 2 * (c['M'] + 1) or any(p < 0 for p in prices) or not any(prices)):
             return None
+        scoped_provisional_price = exploratory and c.get('price_status') == 'SOURCE_BOUND_HCHAIN_PRICES'
         divisor = policy['grid']['divisor']
         bases = base_shots(c['M'])
         while True:
@@ -758,6 +759,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if incumbent is None and not cutoff.retain_adaptive_frontier:
                 incumbent = min((r['cost'] for g in groups.values() if g is not group
                                  and not g['candidate'].get('closure_screening_rounds')
+                                 and (not scoped_provisional_price or g['candidate']['M'] == c['M'])
                                  if (r := best_for(g, True)) is not None), default=None)
             open_cheaper_tail = False
             if shared_limit is not None and sum(prices) < shared_limit:
@@ -791,14 +793,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                         group['adaptive_wait'] = 'NO_COMPARABLE_FEASIBLE_INCUMBENT'
                         return None
                     if cost >= incumbent:
-                        if exploratory and c.get('price_status') == 'SOURCE_BOUND_HCHAIN_PRICES':
+                        if scoped_provisional_price:
                             group['adaptive_wait'] = 'SCOPED_UPPER_GRID_PROVISIONAL_COST'
                             return None
                         group['adaptive_stop'] = dict(reason='METHOD_INCUMBENT_COST', next_k=k, cost=cost)
                         return None
                 elif best is not None and cost >= best['cost']:
                     return None
-                elif incumbent is not None and O.cost((1,) * len(vector), prices) >= incumbent:
+                elif (not scoped_provisional_price and incumbent is not None
+                      and O.cost((1,) * len(vector), prices) >= incumbent):
                     group['adaptive_stop'] = dict(reason='METHOD_INCUMBENT_SHOT_FLOOR', next_k=k, cost=cost)
                     return None
             alias = dict(kind='GRID', k=k, divisor=divisor, value=f'2^({Fraction(k, divisor)})')

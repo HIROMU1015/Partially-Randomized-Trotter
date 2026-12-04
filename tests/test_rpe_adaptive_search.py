@@ -274,3 +274,46 @@ def test_missing_direct_price_anchor_is_recovered_without_duplicate_or_pruned_wo
     executor._user_stop_requested=lambda:True
     R.adaptive_price_audits(executor,plan,tmp_path,provider,settings,{'compile':3},set(),pending,requests)
     assert len(queued)==1
+
+
+def test_exploratory_audit_waits_for_calibration_receipts(tmp_path):
+    import run_rpe_hchain_round as R
+    from trottertracks import rpe_hchain_adaptive_price as A
+
+    q1, q2, q4 = [dict(id=f'q{q}', method='FULL', formula='2nd', prefix=1, q=q, R_outer=None)
+                  for q in (1, 2, 4)]
+    plan = dict(owner='fixture', scope=dict(system='H6', price_paths=1), target=-1., compiler='fixture',
+                binding={'fixed': True}, cases=[], adaptive_price_calibration=True,
+                designs=[dict(mode='AFFINE_Q', anchors=[q1, q2], holdout=q4, adaptive_holdouts=[q4])])
+    provider = SimpleNamespace(path_count=lambda *_: 1)
+    settings = dict(exploratory_cost=True, provider_source={'commit': 'fixture'}, assets={},
+                    plan={'sha256': 'fixture-plan'})
+    queued, seen, pending, requests = [], set(), set(), {}
+
+    def submit(request, **_):
+        prep = request['preparation']
+        queued.append((prep['stage'], *prep['outputs']))
+        return str(len(queued))
+
+    executor = SimpleNamespace(_user_stop_requested=lambda: False, artifact_cache=SimpleNamespace(put=lambda _: None),
+                               submit_preparation=submit)
+
+    def refresh(compile_budget):
+        active = A.progress(provider, plan, tmp_path, wait_for_calibration=True)
+        R.adaptive_price_audits(executor, active, tmp_path, provider, settings,
+                                dict(compile=compile_budget, audit=1), seen, pending, requests)
+        return active['designs'][0]['adaptive_status']
+
+    assert refresh(0) == 'WAITING_FOR_CALIBRATION'
+    assert queued == []
+    assert refresh(2) == 'WAITING_FOR_CALIBRATION'
+    assert queued == [('compile', 'prices/q1-0.json'), ('compile', 'prices/q2-0.json')]
+    prices = tmp_path/'prices'
+    prices.mkdir()
+    (prices/'q1-0.json').write_text('{}')
+    assert refresh(0) == 'WAITING_FOR_CALIBRATION'
+    assert len(queued) == 2
+    (prices/'q2-0.json').write_text('{}')
+    assert refresh(0) == 'WAITING_FOR_VALIDATION'
+    assert refresh(0) == 'WAITING_FOR_VALIDATION'
+    assert queued[-1] == ('audit', 'prices/q4-0.json') and len(queued) == 3
