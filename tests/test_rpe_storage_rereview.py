@@ -186,3 +186,40 @@ def test_zombie_reaper_does_not_take_tracked_child_status():
             os.waitpid(zombie,0)
         except ChildProcessError:
             pass
+
+
+def test_large_maintenance_input_survives_repeated_wait_timeout():
+    """A delayed consumer must receive all stdin, not stall on a partial pipe."""
+    import sys
+    import threading
+    from trottertracks import rpe_worker_storage as storage
+    from unittest.mock import patch
+    data=b'fixture\n'*(256*1024)
+    with patch.object(storage._storage_thread,'stop',threading.Event(),create=True):
+        out=storage._maintenance_output([sys.executable,'-c',
+            'import time,sys;time.sleep(.6);print(len(sys.stdin.buffer.read()))'],
+            input=data,timeout=4)
+        assert int(out)==len(data)
+        assert storage._maintenance_output([sys.executable,'-c',
+            'import time,sys;time.sleep(.3);print(sys.stdin.read())'],
+            input='fixture',text=True,timeout=3)=='fixture\n'
+
+
+def test_large_maintenance_input_remains_cancellable():
+    import sys
+    import time
+    import threading
+    import subprocess
+    import pytest
+    from unittest.mock import patch
+    from trottertracks import rpe_worker_storage as storage
+    stop=threading.Event()
+    timer=threading.Timer(.5,stop.set);timer.start();started=time.monotonic()
+    try:
+        with patch.object(storage._storage_thread,'stop',stop,create=True):
+            with pytest.raises(subprocess.TimeoutExpired):
+                storage._maintenance_output([sys.executable,'-c','import time;time.sleep(30)'],
+                    input=b'x'*(2*1024**2),timeout=20)
+    finally:
+        timer.cancel();timer.join()
+    assert time.monotonic()-started<5
