@@ -3,7 +3,9 @@
 Raw receipts and CAS bytes stay on PBS shared storage; no gateway or scientific
 evaluation is needed. A successor may repartition whole fixed seed families.
 """
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 import inspect
 import json
 import os
@@ -401,6 +403,115 @@ def restore_adaptive(plan, seeds, worker, path, settings, sources, *, protected_
     return result, all(c['id'] in inherited_ids for wave in result.waves for c in wave)
 
 
+def _accepted_receipt(stage, folder, request, jid, completion, transfer_cache):
+    """The original exact receipt checks, independent of the SQLite cursor."""
+    if read(folder/'REQUEST.json') != request:
+        raise ValueError('Previous PBS Q3 published request differs')
+    if transfer_cache is None:
+        for name in ('OUTCOME.json','PROCESS_RETURN.json'):
+            if not (stage/name).is_file() or not _same_artifact(stage/name, folder/name):
+                raise ValueError('Previous PBS Q3 accepted transfer is missing: '+jid)
+        valid = verified_staged_result(stage, folder, completion)
+    else:
+        valid = transfer_cache.verify(stage, folder, completion)
+    if not valid:
+        raise ValueError('Previous PBS Q3 accepted transfer digest differs')
+    process = read(folder/'PROCESS_RETURN.json')
+    outcome, _ = optimizer.job_outcome(folder)
+    if (process.get('returncode') != 0 or process.get('signal') is not None
+            or outcome.get('request_id') != jid or outcome.get('status') not in
+            (optimizer.PASS, optimizer.FAIL, 'INCONCLUSIVE') or outcome.get('MSE_lower') is None
+            or outcome.get('MSE_upper') is None):
+        raise ValueError('Previous PBS Q3 has a non-reusable outcome: '+jid)
+    return outcome
+
+
+def _private_receipt_cache(cache, key):
+    """Share only immutable snapshots; each concurrent check owns its entry.
+
+    Keep the existing TransferValidationCache validator and on-disk format
+    intact, so installing this release does not invalidate warm caches.
+    """
+    primary = cache.primary if type(cache) is PredecessorTransferValidationCache else cache
+    private = copy(primary)
+    private.entries = {key: primary.entries[key]} if key in primary.entries else {}
+    private.hits = private.misses = 0
+    private.dirty = False
+    if type(cache) is PredecessorTransferValidationCache:
+        wrapped = copy(cache)
+        wrapped.primary = private
+        # Read older cache files at most once, on the caller thread. The
+        # borrowed snapshots are read-only during the receipt checks.
+        if key not in private.entries:
+            wrapped._previous = cache.previous
+        return wrapped
+    return private
+
+
+def _merge_receipt_cache(cache, private, key):
+    primary = cache.primary if type(cache) is PredecessorTransferValidationCache else cache
+    checked = private.primary if type(private) is PredecessorTransferValidationCache else private
+    primary.hits += checked.hits
+    primary.misses += checked.misses
+    if checked.dirty:
+        if key in checked.entries:
+            primary.entries[key] = checked.entries[key]
+        else:
+            primary.entries.pop(key, None)
+        primary.dirty = True
+
+
+def _ordered_receipts(rows, part, holds, transfer_cache):
+    """Overlap independent shared-FS reads; return in the exact ledger order.
+
+    The SQLite cursor, charge/hold handling, CAS input cache and route
+    installation remain on the caller thread. The small read-ahead window is
+    for metadata latency, not a scientific worker allocation. A failed
+    check still raises before any later receipt is used or cache saved.
+    """
+    def arguments(row):
+        seed_id, request, folder, state, attempt, completion, charge, jid = row
+        if state == 'ACCEPTED' and attempt and completion and jid not in holds:
+            return (part/'distributed/transfers'/jid/attempt, folder, request, jid, completion)
+        return None
+
+    if type(transfer_cache) not in (TransferValidationCache, PredecessorTransferValidationCache):
+        for row in rows:
+            args = arguments(row)
+            yield row, _accepted_receipt(*args, transfer_cache) if args else None
+        return
+
+    def collect(pending):
+        row, future, private, key = pending
+        if future is None:
+            return row, None
+        outcome = future.result()
+        _merge_receipt_cache(transfer_cache, private, key)
+        return row, outcome
+
+    # Small, bounded I/O overlap: avoid issuing thousands of parallel NFS
+    # requests or materializing all historical outcomes in RAM.
+    window = deque()
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix='pbs-history-read') as pool:
+        try:
+            for row in rows:
+                args = arguments(row)
+                if args:
+                    key = str(args[0])
+                    private = _private_receipt_cache(transfer_cache, key)
+                    window.append((row, pool.submit(_accepted_receipt, *args, private), private, key))
+                else:
+                    window.append((row, None, None, None))
+                if len(window) >= 8:
+                    yield collect(window.popleft())
+            while window:
+                yield collect(window.popleft())
+        finally:
+            for _, future, _, _ in window:
+                if future is not None:
+                    future.cancel()
+
+
 def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=None, transfer_cache=None):
     """Read the authoritative queue and original published receipts, not exports."""
     cases = adaptive.physical_cases if adaptive else seeds
@@ -433,19 +544,24 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
             if (not held or not validation_hold(held['reason']) or
                     requested != {k: held[k] for k in ('attempt_id','request_sha256','reason')}):
                 raise ValueError('Repaired validation does not match the held attempt: '+jid)
-        for method, jid, state, data, sha, attempt, completion in db.execute(
-                "SELECT method,job_id,state,request,request_sha256,attempt_id,completion_sha256 FROM jobs "
-                f"WHERE rowid IN (SELECT rowid FROM jobs WHERE method IN ({Q3_LEDGER_METHODS})) ORDER BY rowid"):
-            charge = retry.get(jid, 0)
-            if state in ('QUEUED','CANCELLED') and not charge and not attempt:
-                continue
-            request = json.loads(data)
+        def rows():
+            for method, jid, state, data, sha, attempt, completion in db.execute(
+                    "SELECT method,job_id,state,request,request_sha256,attempt_id,completion_sha256 FROM jobs "
+                    f"WHERE rowid IN (SELECT rowid FROM jobs WHERE method IN ({Q3_LEDGER_METHODS})) ORDER BY rowid"):
+                charge = retry.get(jid, 0)
+                if state in ('QUEUED','CANCELLED') and not charge and not attempt:
+                    continue
+                request = json.loads(data)
+                cid = request['configuration_id']
+                if (cid not in by_id or by_id[cid]['method'] != method or request['method'] != method
+                        or digest(request) != sha or request['request_id'] != jid or Path(jid).name != jid):
+                    raise ValueError('Previous PBS Q3 request outside its exact package')
+                seed_id = cid if cid in seed_ids else seed_by_family[family_key(by_id[cid])]
+                folder = part/'jobs'/method/jid
+                yield seed_id, request, folder, state, attempt, completion, charge, jid
+        for row, outcome in _ordered_receipts(rows(), part, holds, transfer_cache):
+            seed_id, request, folder, state, attempt, completion, charge, jid = row
             cid = request['configuration_id']
-            if (cid not in by_id or by_id[cid]['method'] != method or request['method'] != method
-                    or digest(request) != sha or request['request_id'] != jid or Path(jid).name != jid):
-                raise ValueError('Previous PBS Q3 request outside its exact package')
-            seed_id = cid if cid in seed_ids else seed_by_family[family_key(by_id[cid])]
-            folder = part/'jobs'/method/jid
             if state in ('QUEUED', 'CANCELLED') and attempt is None and completion is None:
                 if read(folder/'REQUEST.json') != request:
                     raise ValueError('Previous PBS Q3 published request differs')
@@ -471,25 +587,6 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
                 continue
             if state != 'ACCEPTED' or not attempt or not completion:
                 raise ValueError('Previous PBS Q3 still has unsettled or non-reusable evidence: '+jid)
-            if read(folder/'REQUEST.json') != request:
-                raise ValueError('Previous PBS Q3 published request differs')
-            stage = part/'distributed/transfers'/jid/attempt
-            if transfer_cache is None:
-                for name in ('OUTCOME.json','PROCESS_RETURN.json'):
-                    if not (stage/name).is_file() or not _same_artifact(stage/name, folder/name):
-                        raise ValueError('Previous PBS Q3 accepted transfer is missing: '+jid)
-                valid = verified_staged_result(stage, folder, completion)
-            else:
-                valid = transfer_cache.verify(stage, folder, completion)
-            if not valid:
-                raise ValueError('Previous PBS Q3 accepted transfer digest differs')
-            process = read(folder/'PROCESS_RETURN.json')
-            outcome, _ = optimizer.job_outcome(folder)
-            if (process.get('returncode') != 0 or process.get('signal') is not None
-                    or outcome.get('request_id') != jid or outcome.get('status') not in
-                    (optimizer.PASS, optimizer.FAIL, 'INCONCLUSIVE') or outcome.get('MSE_lower') is None
-                    or outcome.get('MSE_upper') is None):
-                raise ValueError('Previous PBS Q3 has a non-reusable outcome: '+jid)
             # CAS references are transport-only; install the exact original JSON.
             route = dict(request['route'])
             read_inline = inputs.inline

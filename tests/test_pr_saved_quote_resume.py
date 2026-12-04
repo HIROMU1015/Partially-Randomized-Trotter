@@ -17,7 +17,7 @@ class SavedQuotes(unittest.TestCase):
             with self.subTest(bad=bad):
                 config=dict(id='ARTIFICIAL_VARIANT',spec=dict(kappa='17'))
                 c=dict(name='own',family='PR',method='PR_PAULI',key=dict(L_D=5),configuration_id=config['id'],
-                    generated=False,prices=None,price_status='CONFLICTING_SAVED_UNIT_PRICES'if bad=='conflict'else'NO_SAVED_26_AXIS_PRICE',needs=['PRICE_26AXIS'],ready=False)
+                    generated=False,caps=[None]*13,prices=None,price_status='CONFLICTING_SAVED_UNIT_PRICES'if bad=='conflict'else'NO_SAVED_26_AXIS_PRICE',needs=['PRICE_26AXIS'],ready=False)
                 p=dict(configuration_id=config['id'],configuration_source={'commit':'fixed','path':'own.json'},price_axes=[],N_X=[2]*13,N_Y=[3]*13,conditional_cost=130 if bad!='total'else 131)
                 problem=dict(price_rules=dict(policy='MODEL',implementation_source='fixed'))
                 def quotes(root,pr,request,output):
@@ -257,3 +257,30 @@ class SavedQuotes(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main(verbosity=2)
+
+
+def test_registry_hint_avoids_probe_and_reconciles_with_fixed_quote(tmp_path):
+    """Only the fixed D2 entry decides availability/price, including stale hints."""
+    config=dict(id='OWN',spec={})
+    registry={'PAULI_LD5':{'configuration_id':'BASE'}}
+    for wrong in (False,True):
+        d=tmp_path/str(wrong);d.mkdir()
+        f=d/'registry.json';f.write_text(json.dumps({'entries':[
+            {'name':'PAULI_LD5' if not wrong else 'OLD_NAME',
+             'configuration_source':{'commit':'fixed','path':'base.json'}}]}))
+        pr=dict(policy='MODEL',implementation_source='fixed',view=str(d),registry_file=str(f))
+        target=dict(name='own',family='PR',method='PR_PAULI',key=dict(L_D=5),
+                    configuration_id='OWN',generated=True,generated_configuration=config,
+                    needs=['PRICE_AXES'],prices=None,ready=False)
+        calls=[]
+        def quotes(root,pr,request,output):
+            req=json.loads(request.read_text());calls.append(req)
+            rows=[dict(m=0,axis=a,unit_price_RZ=2,classification='MODEL_REFERENCE') for a in O.AXES]
+            output.write_text(json.dumps(dict(registry=registry,items=[
+                dict(item_id=item['item_id'],registry=item['registry'],configuration_id='OWN',
+                    status='QUOTED',complete=True,rows=rows) for item in req['items']])))
+        with patch.object(O.Reader,'read',return_value={'id':'BASE'}),patch.object(O,'run_quotes',side_effect=quotes):
+            O.quote_prices(d,dict(price_rules=pr),[target],dict(candidates=[]))
+        assert len(calls)==(3 if wrong else 1)
+        assert calls[-1]['items'][0]['registry']=='PAULI_LD5'
+        assert target['ready'] and target['prices']==[2,2]
