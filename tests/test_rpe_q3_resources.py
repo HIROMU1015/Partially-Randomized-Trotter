@@ -953,6 +953,17 @@ def test_hchain_price_workload_classes_use_exact_cas_and_never_borrow_broad_peak
     broken=json.loads(json.dumps(small))
     broken['preparation']['inputs']['PLAN.json']='0'*64
     assert R.preparation_workload(broken,artifact_cache=cache) is None
+    # The priority/dynamic-backfill forecast can reuse the exact H-chain PLAN
+    # workload rather than treating every compile as an unknown duration.
+    from types import SimpleNamespace
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    ex=SimpleNamespace(artifact_cache=cache,hosts={},distributed={'preparation_resource_observations':[
+        dict(workload=a,host='local',completed=True,cpu_count=1,elapsed_seconds=12.,
+             peak_rss_bytes=1000)]})
+    row={'request':small,'eligibility':{'execution_profiles':{'local':{'task_cpu_count':1}}}}
+    assert not DistributedExecutor._preparation_forecast(ex,'local',row)
+    assert DistributedExecutor._preparation_forecast(ex,'local',row,include_hchain=True)['seconds']==12.
+    assert not DistributedExecutor._preparation_forecast(ex,'local',dict(row,request=broken),include_hchain=True)
     runtime={'task_cpu_count':1}
     broad=R.measured_resource_class(small,runtime=runtime,preparation_detail=True)
     light=R.measured_resource_class(small,runtime=runtime,preparation_detail=True,workload=a)

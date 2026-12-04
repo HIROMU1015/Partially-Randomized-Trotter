@@ -409,7 +409,7 @@ class ControllerFailures(unittest.TestCase):
         # PSS dynamic backfill must compute the actual numeric forecast,
         # including pending Q3 profiles, without breaking the queue observer.
         ex.distributed['local_worker']['slot_policy']['dynamic_cold_q3_backfill']=True
-        ex._preparation_forecast=lambda host,row: {'seconds': 12.5}
+        ex._preparation_forecast=lambda host,row,**kw: {'seconds': 12.5}
         for jid in ('q','r'):
             rows[jid]['eligibility']['execution_profiles']={'local':dict(dp_workers=1,task_cpu_count=2)}
         ex.q3_priority_timings=SimpleNamespace(estimate=lambda request,runtime: (

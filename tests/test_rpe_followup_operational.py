@@ -354,3 +354,35 @@ def test_timeout_fallback_cannot_renew_old_good_storage_sample(tmp_path,monkeypa
     current['last_good']['local_observation_clock']['monotonic']=700.
     sample.write_text(json.dumps(current))
     assert S.allocation_storage_report(policy,sample)['accepting_new_jobs']
+
+
+@pytest.mark.parametrize('hchain',[False,True])
+def test_measured_preparation_time_priority_retains_dispatch_lanes(hchain):
+    from types import MethodType
+    def task(job, kind, rank):
+        return SimpleNamespace(job=SimpleNamespace(name=job),proposal={},rule={'kind':kind},
+            demand=True,status='QUEUED',owner=job,enqueue=rank,
+            view=SimpleNamespace(method='PREPARATION:compile' if kind=='preparation' else 'FULL_PF'))
+    tasks=[task('q3','q3',0),task('signal','preparation',1),task('slow','preparation',2),
+           task('unknown','preparation',3),task('fast','preparation',4),task('deferred','preparation',5)]
+    rows={t.job.name:{'request':{'preparation':{'stage':'signal' if t.job.name=='signal' else 'compile'}},
+                       'job_id':t.job.name} for t in tasks if t.rule['kind']=='preparation'}
+    rows['q3']={'request':{},'job_id':'q3'}
+    seconds={'signal':0.1,'slow':20,'fast':2,'deferred':1}
+    # An optional price-validation lane must not overtake mandatory work.
+    if not hchain:tasks[-1].optional_price_validation=True
+    ex=SimpleNamespace(distributed=dict(independent_local_search=True,execution_hosts=['local'],
+                                      preparation_time_priority=True,preparation_resource_observations=[{}]),
+        local_pbs_horizon=False,state=SimpleNamespace(owner_clock={}),
+        hchain_preparation_priority=({'signal':(0,), 'slow':(1,1), 'unknown':(1,2),
+              'fast':(1,3), 'deferred':(3,)} if hchain else None),
+        _preparation_forecast=lambda host,row,**kw:{'seconds':seconds.get(row['job_id'])},
+        _task_ready=lambda *_,**kw:True)
+    ex._independent_local_host=MethodType(O.DistributedExecutor._independent_local_host,ex)
+    queue=O.DistributedExecutor._ready_queue(ex,tasks=tasks,rows=rows,
+        readiness={t.job.name:True for t in tasks})
+    assert [t.job.name for t in queue]==['q3','signal','fast','unknown','slow','deferred']
+    ex.distributed['preparation_time_priority']=False
+    queue=O.DistributedExecutor._ready_queue(ex,tasks=tasks,rows=rows,
+        readiness={t.job.name:True for t in tasks})
+    assert [t.job.name for t in queue]==['q3','signal','slow','unknown','fast','deferred']

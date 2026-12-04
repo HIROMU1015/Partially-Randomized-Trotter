@@ -1128,6 +1128,8 @@ def part_documents(plan, part, profile, path):
                 worker_script = Path(overlay['worker_script'])
     distributed.update(placement)
     if independent_plan(plan) and common_controller_root(plan,profile) is not None:
+        if problem.get('problem', {}).get('system') in ('H4','H6','H8'):
+            distributed.setdefault('preparation_time_priority', True)
         # The readiness pool is provider-independent despite its historic
         # flag name. H4 PF signals also need multiple independent checks.
         selected['parallel_hchain_readiness'] = True
@@ -1154,6 +1156,7 @@ def part_documents(plan, part, profile, path):
                 # from saved operational evidence without changing their requests.
                 if all(v == 'UNLIMITED' for v in spec['max_new_q3_per_method'].values()):
                     distributed.setdefault('saved_price_ordering', True)
+                    distributed.setdefault('fixed_pf_receipt_pruning', True)
                     distributed.setdefault('q3_time_priority', True)
                     distributed.setdefault('q3_incumbent_leverage_methods',
                                            [m for m in spec['methods'] if m in ('PR_DF','FULL_PF','TRUNCATED_PF')])
@@ -2069,6 +2072,7 @@ class OfflineSearch:
                     # eligible work is fed to workers, not its science.
                     for key in ('controller_parallel', 'controller_queue_first', 'live_ready_refill',
                                 'ready_queue_waves', 'live_readiness_max_workers', 'saved_price_ordering',
+                                'fixed_pf_receipt_pruning', 'preparation_time_priority',
                                 'q3_time_priority', 'q3_incumbent_leverage_methods'):
                         if key in current:
                             settings[key] = deepcopy(current[key])

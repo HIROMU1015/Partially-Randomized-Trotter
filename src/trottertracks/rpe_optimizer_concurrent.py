@@ -2566,6 +2566,38 @@ class DistributedExecutor(ConcurrentExecutor):
                        and (task.rule['kind'] != 'preparation' or include_preparation and (rows is None or task.job.name in rows)
                             and (readiness.get(task.job.name,False) if readiness is not None else
                                  self._task_ready(task, None if rows is None else rows[task.job.name], verify=False)))), key=priority)
+        if (rows is not None and self.distributed.get('preparation_time_priority') is True
+                and self._independent_local_host('local')
+                and self.distributed.get('preparation_resource_observations')):
+            # Re-rank already-ready price work, never change the dispatch
+            # lanes, shared cost deferrals, Q3 positions, or an owned attempt.
+            # A limited lookahead scales with the actual local worker pool;
+            # remaining work stays in the queue and is considered as it drains.
+            local = self.distributed.get('local_worker') or {}
+            cpus = ((local.get('slot_policy') or {}).get('resource_limits') or {}).get('cpu_count')
+            slots = local.get('slots', 1)
+            window = 4 * max(1, cpus if type(cpus) is int else slots if type(slots) is int else 1)
+            by_lane = defaultdict(list)
+            examined = defaultdict(int)
+            for index, task in enumerate(queue):
+                if task.rule['kind'] != 'preparation':
+                    continue
+                row = rows.get(task.job.name) or {}
+                stage = (row.get('request', {}).get('preparation') or {}).get('stage')
+                if stage not in ('compile', 'audit'):
+                    continue
+                base = priority(task)
+                tier = base[3][:2] if base[3][0] == 2 else base[3][:1]
+                lane = (*base[:3], stage, tier)
+                if examined[lane] >= window:
+                    continue
+                examined[lane] += 1
+                value = self._preparation_forecast('local', row, include_hchain=True).get('seconds')
+                if type(value) in (int, float) and math.isfinite(value) and value > 0:
+                    by_lane[lane].append((index, value, task))
+            for measured in by_lane.values():
+                for (index, _, _), (_, _, task) in zip(measured, sorted(measured, key=lambda item:(item[1],item[0]))):
+                    queue[index] = task
         if self._independent_local_host('local'):
             from .rpe_q3_timing import (balance_q3_horizons, q3_grid_level,
                                         reorder_measured_q3, short_q3_order)
@@ -3776,7 +3808,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     ack[sample['attempt_id']]=digest(sample)
         return ack
 
-    def _preparation_forecast(self, host, row):
+    def _preparation_forecast(self, host, row, *, include_hchain=False):
         from .rpe_q3_resources import PreparationForecastIndex
         observations = self.distributed.get('preparation_resource_observations')
         if not observations or not row['request'].get('preparation'):return {}
@@ -3788,6 +3820,11 @@ class DistributedExecutor(ConcurrentExecutor):
             self._preparation_forecast_index = cached
         runtime = ((row.get('eligibility') or {}).get('execution_profiles') or {}).get(host) or {}
         prefer_pss=(self.hosts.get(host,{}).get('resource_report') or {}).get('memory_accounting')=='PSS_WHEN_COMPLETE_ELSE_RSS'
+        if include_hchain and row['request']['preparation'].get('provider')=='HCHAIN_SCOPED':
+            from .rpe_q3_resources import preparation_workload
+            workload = preparation_workload(row['request'], artifact_cache=getattr(self,'artifact_cache',None))
+            return cached[1].forecast_workload(workload, cpu_count=runtime.get('task_cpu_count'),
+                                               host=host, prefer_pss=prefer_pss)
         return cached[1].forecast(row['request'], cpu_count=runtime.get('task_cpu_count'), host=host,
                                   prefer_pss=prefer_pss)
 
@@ -3942,7 +3979,7 @@ class DistributedExecutor(ConcurrentExecutor):
             if growth_backfill:
                 predicted=None
                 if row['request'].get('preparation'):
-                    predicted=self._preparation_forecast(host,row).get('seconds')
+                    predicted=self._preparation_forecast(host,row,include_hchain=True).get('seconds')
                 elif runtime and host==local.get('host_id') and getattr(self,'q3_priority_timings',None) is not None:
                     predicted=self.q3_priority_timings.estimate(row['request'], runtime)
                 if type(predicted) in (int,float) and math.isfinite(predicted) and predicted>0:

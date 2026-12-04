@@ -260,6 +260,18 @@ class JobStore:
             if values:database.executemany('INSERT OR REPLACE INTO preparation_readiness VALUES (?, ?)', values)
             if removed:database.executemany('DELETE FROM preparation_readiness WHERE job_id=?', removed)
 
+    def registered_q3_configurations(self, candidates):
+        """Protect historical/owned Q3 identities before retiring price leaves."""
+        candidates = sorted(set(candidates))
+        if not candidates:
+            return set()
+        with self._connection() as db:
+            return {row[0] for row in db.execute("""
+                SELECT DISTINCT json_extract(request, '$.configuration_id') FROM jobs
+                WHERE method IN ('FULL_PF','TRUNCATED_PF')
+                    AND json_extract(request, '$.configuration_id') IN (SELECT value FROM json_each(?))
+                """, (json.dumps(candidates),))}
+
     def attempt_owner(self, job_id):
         return self.attempt_owners([job_id]).get(job_id)
 

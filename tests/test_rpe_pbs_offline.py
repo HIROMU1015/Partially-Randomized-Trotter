@@ -769,6 +769,8 @@ def test_common_independent_priority_defaults_upgrade_old_round_only(tmp_path, m
     assert flags['live_readiness_max_workers']==8
     assert flags['q3_time_priority'] is True
     assert flags['saved_price_ordering'] is True
+    assert flags['fixed_pf_receipt_pruning'] is True
+    assert flags['preparation_time_priority'] is True
     assert flags['q3_incumbent_leverage_methods']==['PR_DF','FULL_PF']
     assert flags['hchain_cas_inputs'] is False  # keep separately pinned inline transport
     assert new['hchain']==old['hchain']
@@ -2258,6 +2260,7 @@ def test_h4_large_shot_adapter_migrates_settled_round_at_normal_part_start(tmp_p
     expected=deepcopy(before)
     d=expected['executor']['distributed']
     d['worker_script']=str(ROOT/'scripts/run_rpe_q3_worker.py')
+    d['preparation_time_priority']=True
     for pr in (d['local_worker'],d['preparation_profiles']['local']):
         O.migrate_h4_large_shot_pf_adapter(pr,after['executor']['distributed']['local_worker'])
         pr['parallel_hchain_readiness']=True

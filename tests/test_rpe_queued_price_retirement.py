@@ -123,3 +123,75 @@ def test_restored_readiness_and_durable_reservation_reopen_same_identity(tmp_pat
     assert store.row('durable')['attempt_id'] is None
     assert ('audit','old',0) not in seen and ('compile','old',1) not in seen
     assert ('compile','old',2) in seen and ('audit','old',3) in seen
+
+
+def test_verified_fixed_pf_floor_excludes_only_unowned_consumers(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore
+    worker = SimpleNamespace(group_key=lambda c:c['id'], design_key=lambda d:d['anchors'][0]['id'])
+    def cell(cid):
+        return dict(id=cid,m=0)
+    measured, obsolete, shared, old, adaptive, ready, cheap = map(cell,
+        ('measured','obsolete','shared','old','adaptive','ready','cheap'))
+    cases=[
+        dict(id='dominated',method='FULL_PF',rounds=[measured,obsolete,shared]),
+        dict(id='prior',method='FULL_PF',rounds=[measured,old]),
+        dict(id='pr',method='PR_DF',rounds=[measured,adaptive]),
+        dict(id='ready',method='FULL_PF',rounds=[measured,ready]),
+        dict(id='competitive',method='TRUNCATED_PF',rounds=[cheap,shared]),
+    ]
+    plan=dict(scope={'M':12},cases=cases,designs=[
+        dict(mode='DIRECT',anchors=[c],holdout=None)
+        for c in (measured,obsolete,shared,old,adaptive,ready,cheap)])
+    rows={c['id']:dict(ready=c['id']=='ready') for c in cases}
+    ordering=SimpleNamespace(partial_prices={'measured':Fraction(101),'cheap':Fraction(4)})
+    ceilings=dict(FULL_PF=Fraction(100),PR_DF=Fraction(1),TRUNCATED_PF=Fraction(4))
+    store=JobStore(tmp_path/'QUEUE.sqlite3')
+    prior=dict(request_id='job',configuration_id='prior',artificial=True)
+    assert store.reserve('FULL_PF','job',prior,'UNLIMITED',True)
+    protected=store.registered_q3_configurations({'prior','dominated'})
+    assert protected=={'prior'}
+    proofs=runner.fixed_pf_price_pruning(plan,worker,ordering,ceilings,rows,protected)
+    assert set(proofs)=={'dominated'}
+    assert proofs['dominated']['lower_bound_RZ']==101
+    assert proofs['dominated']['minimum_shots_per_axis']==1
+    assert runner.exclusively_pruned_price_cells(plan,worker,proofs)=={'obsolete'}
+    ceilings['FULL_PF']=101
+    assert runner.fixed_pf_price_pruning(plan,worker,ordering,ceilings,rows,protected)=={}
+
+
+def test_fixed_pf_price_pruning_reopens_exact_original_graph_request(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore
+    store=JobStore(tmp_path/'QUEUE.sqlite3')
+    requests={job:request('compile',*targets) for job,targets in {
+        'only': [('old',0)], 'mixed':[('old',1),('needed',0)], 'dynamic':[('old',2)]}.items()}
+    for job,req in requests.items():
+        req.update(request_id=job, artificial=True, original_contract={'scope_owner':'owner'})
+        assert store.reserve('PREPARATION:compile',job,req,'UNLIMITED',True,contract='fixed')
+    graph={job:dict(name=job,request=requests[job],budget='UNLIMITED',approved=True,contract='fixed')
+           for job in ('only','mixed')}
+    def submit(req,*,budget,approved,contract,eligibility):
+        assert store.reserve('PREPARATION:compile',req['request_id'],req,budget,approved,contract=contract)
+        return req['request_id']
+    executor=SimpleNamespace(store=store,run_dir=tmp_path,state=SimpleNamespace(cv=nullcontext(),tasks={}),
+        discard_pending_preparation=lambda job:None,log=lambda **_:None,submit_preparation=submit)
+    pending=set(requests);retired=set();withheld={}
+    cancelled,reopened=runner.reconcile_fixed_price_pruning(
+        executor,graph,retired,pending,requests,withheld,{'old'})
+    assert cancelled==retired=={'only'} and not reopened
+    assert pending=={'mixed','dynamic'}
+    assert store.row('only')['state']=='CANCELLED'
+    cancelled,reopened=runner.reconcile_fixed_price_pruning(
+        executor,graph,retired,pending,requests,withheld,set())
+    assert reopened=={'only'} and not cancelled and not retired
+    assert pending==set(requests)
+    assert store.row('only')['state']=='QUEUED' and store.row('only')['request']==requests['only']
+
+
+def test_receipt_price_cutoff_accepts_only_feasible_same_horizon():
+    plan=dict(scope={'M':12})
+    def best(cost,m=12,lo=Fraction(1,10),hi=Fraction(1,5)):
+        return dict(scaled_shots=dict(all_M_best=dict(M=m,cost=cost,MSE_lower=lo,MSE_upper=hi)))
+    result=runner.accepted_price_ceilings(plan,{'FULL_PF':dict(cost=10,M=12)},
+        {'FULL_PF':best(5), 'TRUNCATED_PF':best(3,m=11), 'PR_DF':best(2,hi=Fraction(3,10))},
+        Fraction(1,4))
+    assert result=={'FULL_PF':Fraction(5)}
