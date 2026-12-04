@@ -95,6 +95,146 @@ class PreparationQueue(Base.ControllerFailures):
         self.assertEqual(ex.state.metrics['preparation_reservation_batch_commits'],1)
         self.assertEqual(len(ex.state.tasks),3)
 
+    def pending_history_fixture(self, ex, host, *, count=1, missing=0):
+        from trottertracks.rpe_preparation_queue import normalize_preparation_request
+        from trottertracks.rpe_q3_coordinator import digest
+        history=Path(self.tmp.name)/'offline-history'
+        ex.prior_run_dirs=[history]
+        ex.hosts[host]={'poll_started':1}
+        reports={}
+        for i in range(count+missing):
+            raw=self.request('compile','history-'+str(i))
+            raw['preparation']['provider']='HCHAIN_SCOPED'
+            request=normalize_preparation_request(raw,source_manifest=ex.source_manifest)
+            job=request['request_id']
+            decision=dict(request_sha256=digest(request),eligible_host_ids=[],
+                          host_fingerprints={},execution_profiles={},reasons=[])
+            record=dict(request=request,budget=8,approved=True,contract={'fixed':True},
+                        decision=decision,reports={},failures={})
+            ex.preparation_pending[job]=record
+            ex.preparation_holds[job]={'reason':'awaiting readiness'}
+            reports[job]=(record,({'fixture':i},{'profile':i},'fingerprint-'+str(i)),None)
+            if i<count:
+                directory=history/'jobs/PREPARATION-compile'/job;directory.mkdir(parents=True)
+                origin=dict(contract=dict(evaluation=record['contract'],dependencies=[]),
+                    request_sha256=digest(request),attempt_id='old-'+str(i),host_id='old-host',
+                    completion_sha256='a'*64)
+                outcome=dict(request_id=job,request_sha256=digest(request),status='PREPARATION_COMPLETE',artifacts={})
+                for name,value in [('REQUEST.json',request),('PROCESS_RETURN.json',dict(returncode=0,signal=None)),
+                                   ('ORIGIN.json',origin),('OUTCOME.json',outcome)]:
+                    (directory/name).write_text(json.dumps(value))
+        return reports
+
+    def test_readiness_history_import_and_fresh_batch_do_not_hold_lock_during_cas(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from unittest.mock import patch
+        ex=self.executor();host='local'
+        reports=self.pending_history_fixture(ex,host,count=2,missing=1)
+        ids=list(reports)
+        both=threading.Barrier(2);entered=threading.Event();release=threading.Event()
+        calls=[];first=set();guard=threading.Lock()
+        def missing(refs):
+            self.assertFalse(ex.state.cv._is_owned())
+            ident=threading.get_ident()
+            with guard:
+                calls.append(ident)
+                fresh=ident not in first
+                first.add(ident)
+            if fresh:
+                both.wait(timeout=5)
+                entered.set()
+                assert release.wait(5)
+            return []
+        with patch.object(ex,'_preparation_probe_targets',return_value=[host]), \
+             patch.object(ex,'_independent_local_host',return_value=True), \
+             patch.object(ex.artifact_cache,'missing',side_effect=missing), \
+             patch.object(ex,'_reuse_partition_preparation',wraps=ex._reuse_partition_preparation) as reuse, \
+             patch.object(ex.store,'reserve_many',wraps=ex.store.reserve_many) as batch, \
+             ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(ex._refresh_pending_preparation,host,reports,poll_started=1)
+            try:
+                assert entered.wait(5)
+                # The main queue remains available while both shared-FS reads
+                # are deliberately stalled. Old code kept this lock held.
+                assert ex.state.cv.acquire(timeout=1)
+                ex.state.cv.release()
+                assert not future.done()
+            finally:
+                release.set()
+            future.result(timeout=5)
+            self.assertEqual(reuse.call_count,3)
+            self.assertEqual(batch.call_count,1)
+            self.assertEqual([r['job_id'] for r in batch.call_args.args[0]],[ids[2]])
+        self.assertEqual(len(set(calls)),2)
+        for job in ids[:2]:
+            self.assertEqual(ex.store.row(job)['state'],'ACCEPTED')
+            self.assertNotIn(job,ex.preparation_holds)
+        self.assertEqual(ex.store.row(ids[2])['state'],'QUEUED')
+        self.assertEqual(ex.store.preparation_reservations(),{'compile':1})
+
+    def test_readiness_history_import_fences_new_poll_stop_and_other_owner(self):
+        from unittest.mock import patch
+        from trottertracks.rpe_q3_coordinator import digest
+        for reason in ('new-poll','stop','new-record','owner'):
+            with self.subTest(reason=reason):
+                ex=self.executor();host='server1'
+                history=Path(self.tmp.name)/'offline-history'
+                # Each fixture has its own exact records, while the queue
+                # remains the same controller's authoritative store.
+                import shutil
+                if history.exists():shutil.rmtree(history)
+                reports=self.pending_history_fixture(ex,host,count=1)
+                job,=reports
+                record=reports[job][0]
+                stopped=[False];changed=[False]
+                def missing(refs):
+                    self.assertFalse(ex.state.cv._is_owned())
+                    if not changed[0]:
+                        changed[0]=True
+                        with ex.state.cv:
+                            if reason=='new-poll':
+                                ex.hosts[host]['poll_started']=2
+                            elif reason=='stop':
+                                stopped[0]=True
+                            elif reason=='new-record':
+                                ex.preparation_pending[job]=dict(record)
+                            else:
+                                request=record['request']
+                                eligibility=dict(request_sha256=digest(request),eligible_host_ids=[host],
+                                    host_fingerprints={host:'another-owner'},execution_profiles={})
+                                assert ex.store.reserve('PREPARATION:compile',job,request,8,True,
+                                    contract=dict(evaluation=record['contract'],dependencies=[]),eligibility=eligibility)
+                    return []
+                with patch.object(ex,'_preparation_probe_targets',return_value=[host]), \
+                     patch.object(ex,'_user_stop_requested',side_effect=lambda:stopped[0]), \
+                     patch.object(ex.artifact_cache,'missing',side_effect=missing):
+                    ex._refresh_pending_preparation(host,reports,poll_started=1)
+                assert changed[0]
+                row=ex.store.row(job)
+                if reason=='owner':
+                    assert row['state']=='QUEUED' and ex.store.preparation_reservations()=={'compile':1}
+                else:
+                    assert row is None
+                assert not (ex.run_dir/'jobs/PREPARATION:compile'/job/'OUTCOME.json').exists()
+                self.close_one(ex)
+
+    def test_failed_off_lock_history_publication_does_not_make_fresh_reservation(self):
+        from unittest.mock import patch
+        ex=self.executor();host='server1'
+        reports=self.pending_history_fixture(ex,host,count=1)
+        job,=reports
+        def failed(*args,**kwargs):
+            assert not ex.state.cv._is_owned()
+            raise OSError('artificial publication failure')
+        with patch.object(ex,'_preparation_probe_targets',return_value=[host]), \
+             patch.object(ex,'_reuse_partition_preparation',side_effect=failed) as reuse, \
+             patch.object(ex.store,'reserve_many',wraps=ex.store.reserve_many) as batch:
+            ex._refresh_pending_preparation(host,reports,poll_started=1)
+            assert reuse.call_count==1 and batch.call_count==0
+        assert ex.store.row(job) is None
+        assert reports[job][0]['failures'][host]=='artificial publication failure'
+
     def test_prior_ended_pbs_failed_preparation_is_not_dispatched(self):
         from trottertracks.rpe_preparation_queue import normalize_preparation_request
         from trottertracks.rpe_q3_coordinator import digest
