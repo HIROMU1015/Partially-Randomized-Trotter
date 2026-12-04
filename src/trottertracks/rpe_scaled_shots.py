@@ -417,12 +417,64 @@ class MethodCostCutoff:
         return any(r['smallest_grid_k'] is not None and self.is_pruned(r) for r in group['rows'])
 
 
+def incumbent_leverage_evidence(name, groups, cutoff, threshold):
+    """Only a saved immediate-neighbour MSE failure justifies a priority bonus.
+
+    Include comparable pending grid allocations as possible savings even if
+    their own prior MSE is absent. Keep exact recovery requests out of the
+    hypothetical saving/boost pool; their ordinary route remains unchanged.
+    """
+    from . import rpe_method_optimizer as O
+    evidence = {}
+    for group in groups.values():
+        if group['candidate'].get('technical_recovery_only'):
+            continue
+        limit = cutoff.shared_limit(group)
+        if limit is None:
+            continue
+        pending = group.get('pending_cache') or ()
+        if not pending:
+            continue
+        previous = {}
+        for row in group['rows']:
+            if row['status'] != O.FAIL or row.get('conflicting_results') or row.get('MSE_lower') is None:
+                continue
+            for a in row.get('aliases', ()):
+                if a.get('kind') == 'GRID':
+                    previous[a['divisor'], a['k']] = row
+        for row in pending:
+            if ('recovery_job_id' in row or row['status'] != 'PENDING'
+                    or row.get('cost') is None or row['cost'] >= limit or row.get('smallest_grid_k') is None):
+                continue
+            fact = dict(method=name, limit=limit, weight=0.)
+            # Only a series head may be promoted; do not leapfrog an
+            # unresolved cheaper k belonging to the same configuration.
+            if row is pending[0]:
+                grid = min((a for a in row['aliases'] if a.get('kind') == 'GRID'),
+                           key=lambda a: (a['k'], -a['divisor']), default=None)
+                prior = previous.get((grid['divisor'], grid['k']-1)) if grid is not None else None
+                if prior is not None:
+                    lower = prior['MSE_lower']
+                    if not isinstance(lower, Fraction):
+                        try:
+                            lower = O.frac(lower)
+                        except (TypeError, ValueError, ZeroDivisionError):
+                            lower = None
+                    if lower is not None and lower > threshold > 0:
+                        weight = float(threshold/lower)
+                        if weight > 0:
+                            fact.update(weight=weight, mse_ratio=1./weight if weight >= 1e-300 else None,
+                                        previous_k=grid['k']-1)
+            evidence[row['configuration_id'], row['vector']] = fact
+    return evidence
+
+
 def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spent=0, free=None,
         science_approved=True, refresh_ready=None, submit_standby=None, held=(), flagged_stop=None,
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
         refresh_completions=None, answer_now=None, await_dispatch=None,
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
-        proposal_estimator=None, on_method_cost_limit=None):
+        proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -773,6 +825,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 changed = True
         return changed
 
+    leverage_evidence = {}
+    def leverage(row):
+        return leverage_evidence.get((row['configuration_id'], row['vector']))
+
     for c in candidates:
         register(c)
     if refresh_completions is not None:
@@ -829,6 +885,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     } for key in terminal - retired})
                     retired.update(terminal)
             heads = [rows[0] for rows in series]
+            if leverage_evidence_sink is not None and balance_horizons:
+                leverage_evidence = incumbent_leverage_evidence(name, groups, cutoff, threshold)
+                published = leverage_evidence_sink(leverage_evidence)
+                if published is not None:
+                    leverage_evidence = published
             series_dirty = False
         proposals = [row for row in heads if (row['configuration_id'], row['vector']) not in deferred]
         if not proposals and deferred:
@@ -871,7 +932,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             from operator import itemgetter
             ranked = sorted(((reservation_priority(row), row) for row in proposals), key=itemgetter(0))
             proposals = [row for _, batch in groupby(ranked, key=itemgetter(0))
-                         for row in balance_q3_horizons((row for _, row in batch), lambda row: row, estimate=estimate)]
+                         for row in balance_q3_horizons((row for _, row in batch), lambda row: row, estimate=estimate,
+                                                        leverage=leverage if leverage_evidence else None)]
         else:
             proposals.sort(key=lambda row: (*reservation_priority(row), *scaled_reservation_order(
                 row, dispatch_order(row), progressive=progressive)))
@@ -900,7 +962,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     standby.extend(sorted((r for r in layer if r is not None),
                                           key=dispatch_order))
             if balance_horizons:
-                standby = list(balance_q3_horizons(standby, lambda row: row, estimate=estimate))
+                standby = list(balance_q3_horizons(standby, lambda row: row, estimate=estimate,
+                                                        leverage=leverage if leverage_evidence else None))
             elif progressive:
                 standby.sort(key=dispatch_order)
             submit_standby(choice, standby)

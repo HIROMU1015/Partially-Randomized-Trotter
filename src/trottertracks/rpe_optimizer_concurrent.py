@@ -2321,6 +2321,25 @@ class DistributedExecutor(ConcurrentExecutor):
             self.hchain_priority_pending = False
             self.state.cv.notify_all()
 
+    def q3_incumbent_leverage_sink(self):
+        """Share only operational ranking evidence, never alter a Q3 request."""
+        if (not getattr(self, 'q3_time_priority', False)
+                or self.method not in self.distributed.get('q3_incumbent_leverage_methods', ())):
+            return None
+
+        def publish(evidence):
+            with self.state.cv:
+                active = {(t.proposal.get('configuration_id'), tuple(t.proposal.get('vector', ())))
+                          for t in tasks_with_status(self.state, 'RUNNING') if t.view.method == self.method}
+                evidence = {key: value for key, value in evidence.items() if key not in active}
+                current = getattr(self.state, 'q3_incumbent_leverage_evidence', {})
+                if current.get(self.method) != evidence:
+                    self.state.q3_incumbent_leverage_evidence = dict(current, **{self.method: evidence})
+                    self.state.cv.notify_all()
+                return evidence
+
+        return publish
+
     def q3_proposal_estimator(self):
         """Estimate unreserved candidates without pinning a new CPU width."""
         if not self.q3_time_priority:
@@ -2415,9 +2434,30 @@ class DistributedExecutor(ConcurrentExecutor):
                         profile = _q3_forecast_profile(row.get('eligibility') or {}, 'local')
                         return timing.estimate(row['request'], profile)
 
+            evidence = getattr(self.state, 'q3_incumbent_leverage_evidence', {})
+            diagnostics = {}
+            def candidate_evidence(task):
+                return evidence.get(task.view.method, {}).get(
+                    (task.proposal.get('configuration_id'), tuple(task.proposal['vector'])))
+
             for index, task in zip(balanced, balance_q3_horizons(
-                    (queue[index] for index in balanced), lambda task: task.proposal, estimate=estimate), strict=True):
+                    (queue[index] for index in balanced), lambda task: task.proposal, estimate=estimate,
+                    leverage=candidate_evidence if evidence else None,
+                    on_leverage=diagnostics.update if evidence else None), strict=True):
                 queue[index] = task
+            if evidence and balanced:
+                scored = [(index, queue[index], diagnostics[id(queue[index])])
+                          for index in balanced if id(queue[index]) in diagnostics]
+                if scored:
+                    promoted = [entry for entry in scored if entry[2]['score'] >= 1.]
+                    index, task, fact = (promoted[0] if promoted else max(scored, key=lambda x: x[2]['score']))
+                    signature = (task.job.name, bool(promoted), round(fact['score'], 1), fact['competitors'])
+                    old, last = getattr(self.state, 'q3_incumbent_leverage_log', (None, float('-inf')))
+                    now = time.monotonic()
+                    if (signature != old and now-last >= 15) or now-last >= 300:
+                        self.state.q3_incumbent_leverage_log = (signature, now)
+                        self.log(event='Q3_INCUMBENT_LEVERAGE_PRIORITY', job=task.job.name,
+                                 queue_position=index, promoted=bool(promoted), **fact)
             ordered = sorted((queue[index] for index in positions),
                              key=lambda task: short_q3_order(task.proposal))
             for index, task in zip(positions, ordered):

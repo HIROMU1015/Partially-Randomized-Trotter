@@ -1988,6 +1988,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 with (ThreadPoolExecutor(max_workers=1 + history_lanes if stream_initial else 1, thread_name_prefix='rpe-ready-history')
                       if parallel_history else nullcontext()) as history_pool:
                     from .rpe_q3_recovery import recovery_result_check
+                    leverage_sink = (getattr(ex, 'q3_incumbent_leverage_sink', lambda: None)()
+                                     if executor is not None else None)
                     result = scaled.run(name, cands, knowledge, answer, search, threshold, budget,
                                         spent=spent, free=free, science_approved=science_approved,
                                         method_scope=method_scope, refresh_ready=refresh_ready, submit_standby=submit_standby,
@@ -2000,8 +2002,11 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         read_completed=read_completed, refresh_completions=refresh_completions,
                                         after_drain=after_drain if scaled_finalizers is not None else None,
                                         proposal_estimator=getattr(ex, 'q3_proposal_estimator', None) if executor is not None else None,
+                                        leverage_evidence_sink=leverage_sink,
                                         held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),
                                         flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None)
+                    if leverage_sink is not None:
+                        leverage_sink({})
                     track_recovery(result)
                     if executor is not None and (ex.run_dir/'STOP_REQUESTED.json').exists():
                         for future in ready_history.values():

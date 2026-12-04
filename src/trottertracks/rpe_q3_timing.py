@@ -76,10 +76,54 @@ def q3_horizon_lane(proposal):
         return horizon
 
 
-def balance_q3_horizons(items, proposal, *, estimate=None):
+def q3_incumbent_leverage_scores(items, proposal, seconds, evidence):
+    """Estimate work a feasible candidate could spare, only in its own cutoff scope.
+
+    Evidence is a scheduling heuristic, never a PASS prediction or pruning rule.
+    Inputs are the current unassigned pool, not speculative future allocations.
+    The same cost tier is counted inclusively (existing cutoff uses >=).
+    """
+    scopes = defaultdict(list)
+    adjusted = dict(seconds)
+    diagnostics = {}
+    for item in items:
+        fact = evidence(item)
+        cost = proposal(item).get('cost')
+        t = seconds.get(id(item))
+        if (not fact or cost is None or t is None or not math.isfinite(t) or t <= 0
+                or not 0 <= cost < fact['limit']):
+            continue
+        scopes[fact['method'], fact['limit']].append((cost, t, item, fact))
+    from itertools import groupby
+    for entries in scopes.values():
+        cumulative = 0.
+        count = 0
+        for _, same_cost in groupby(sorted(entries, key=lambda e: e[0], reverse=True), key=lambda e: e[0]):
+            tier = list(same_cost)
+            cumulative += sum(e[1] for e in tier)
+            count += len(tier)
+            for _, t, item, fact in tier:
+                weight = fact.get('weight', 0.)
+                if not 0 < weight <= 1:
+                    continue
+                saved = max(0., cumulative-t)
+                bonus = weight * saved/t
+                diagnostics[id(item)] = dict(score=bonus, own_seconds=t, saved_seconds=saved,
+                    competitors=count-1, mse_ratio=fact.get('mse_ratio'), previous_k=fact.get('previous_k'),
+                    candidate_method=fact['method'])
+                if bonus >= 1.:
+                    # A modest temporary priority adjustment, not a resource
+                    # cap. Retain ordinary k lanes and the time-based fallback.
+                    adjusted[id(item)] = t / (1. + min(bonus, 2.))
+    return adjusted, diagnostics
+
+
+def balance_q3_horizons(items, proposal, *, estimate=None, leverage=None, on_leverage=None):
     """Keep the k order inside a horizon and compare the work of its next Q3."""
     items = list(items)
     scores = {}
+    if leverage is not None and estimate is None:
+        estimate = lambda item: None
     if estimate is not None:
         for item in items:
             row = proposal(item)
@@ -91,6 +135,12 @@ def balance_q3_horizons(items, proposal, *, estimate=None):
         fallback_rate = statistics.median(rates) if rates else 1.
         scores = {key: seconds if seconds is not None else cells * fallback_rate
                   for key, (cells, seconds) in scores.items()}
+        if leverage is not None:
+            scores, diagnostics = q3_incumbent_leverage_scores(items, proposal, scores, leverage)
+            if on_leverage is not None:
+                for fact in diagnostics.values():
+                    fact['time_basis'] = 'SECONDS_ESTIMATE' if rates else 'COUNT_TABLE_PROXY'
+                on_leverage(diagnostics)
 
     lanes = defaultdict(deque)
     def within_horizon(item):
