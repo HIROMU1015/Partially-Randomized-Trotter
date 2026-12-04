@@ -1851,3 +1851,26 @@ worker受付枠は、成功で終わった試行の資源class別peakを `SLOT_S
   - 次の場合は、従来どおり全部を答え直す。
     - 有限の予算、ステップ上限、drainのwork slice、STOPがある。
     - 完了の通知や新しいREADY候補が待っている。
+
+#### H4の最初の選択waveと履歴照会
+
+- **採用済みの結果**：選択器の再開時、既に採用済みの結果については、キューの書込みtransactionを開かない。採用の判定とADOPTの記録は従来どおりである。
+- **停止markerの確認**：履歴照会の先読みでは、16件ごとに1回確認する。本体のloopは、従来どおり1件ごとに確認する。
+- **記録**
+  - `PRIOR_HISTORY_LOOKUP_TIMING` に次の項目を加えた：`cache_hits`、`validated`、`invalidated`、`parsed`、`process_decodes`、`known`、`refused`、`context_changes`、`interrupted`、`validation_seconds`、`reuse_seconds`。
+  - 選択器の開始時に、未採用の受理済み結果を取り込んだ場合は、`Q3_ADOPTED_HISTORY_RESTORED` に `adopted`・`offered`・`seconds` を記録する。
+- **残っている課題**
+  - 版切替直後の最初のwave（133秒）で何に時間がかかったかは、記録からは特定できていない。
+  - 2回目（84秒）は、PR_DFの履歴照会（1回3〜61秒）が大半だった。
+  - 次の切替で、上の記録の内訳を確認する。
+
+#### 履歴照会cacheの検証digestを変えないこと
+
+- `rpe_plan_history_cache._validation_digest` は、次のものから作る。
+  - `rpe_method_optimizer.py`・`rpe_optimizer_concurrent.py`・`saved_rpe_cost_catalog.py`・`baseline_signal_pipeline.py` のmodule直下の文（import・定数）。
+  - 検証に関わる関数・class（`Reader` など）。
+- これらが変わると、配備後の最初の起動で、H4の全履歴を再検証する（warm cacheが使えない）。
+- 起動の高速化では、これらを変えていない。共通版の最新 `bd014683fc` と同じdigestであることを確かめた。
+  - catalog cacheの定数は、関数の中に置いた。
+  - 再構築で辿ったrevisionの記録は、`Reader` の派生classで行う。
+- 検証に関係しない変更でも、module直下に定数やimportを足す場合は、このdigestが変わらないかを確かめる。
