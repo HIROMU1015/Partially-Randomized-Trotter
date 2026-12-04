@@ -31,10 +31,16 @@ import hashlib,json,math,os,socket,sqlite3,subprocess,sys,time
 from contextlib import closing
 from pathlib import Path
 root,token,update_file,expected,job,node,destination,*optional=sys.argv[1:]
+target_sessions={}
+if len(optional)>=2 and optional[-2]=='--start-sessions':
+    target_sessions=json.loads(optional[-1])
+    optional=optional[:-2]
 target_jobs=set()
 if len(optional)>=2 and optional[-2]=='--start-jobs':
     target_jobs=set(json.loads(optional[-1]))
     optional=optional[:-2]
+if target_sessions and not target_jobs:
+    raise ValueError('Shared observation requires target jobs')
 attach_wait=task_wait=0.
 if len(optional)>=4 and optional[-4]=='--wait-attach' and optional[-2]=='--wait-task':
     attach_wait,task_wait=float(optional[-3]),float(optional[-1])
@@ -115,6 +121,7 @@ def observe():
     report=dict(start=start,end=read(directory/'SESSION_END.json'),
         state={k:state.get(k) for k in ('state','source_sha','ready','independent_active','clock_id','host_id')},
         fresh_heartbeat=fresh,heartbeat_age_seconds=age,staged_release_ready=staged_ready,
+        local_clock_confirmed=bool(clock and state.get('clock_id')==clock),
         applied=read(Path(destination)/'APPLIED.json'),hold=hold)
     if rolling:
         report['controller_rollover']=rollout
@@ -128,6 +135,41 @@ def active(report):
     return (report.get('applied',{}).get('token')==token if report.get('applied') else False) and (
         report['start'] and report['fresh_heartbeat'] and report['state'].get('independent_active') is True
         and report['state'].get('source_sha')==update.get('worker_source'))
+def selected_clocks(report):
+    host=report['state']['host_id']
+    stamp=report['controller_rollover']['started_epoch'] if rolling else report['start']['epoch']
+    if not report['local_clock_confirmed']:
+        return {}
+    if not target_sessions:
+        return {clock:(host,stamp)}
+    if target_sessions.get(host)!=[token,job,clock,stamp]:
+        return {}
+    selected={clock:(host,stamp)}
+    # The caller verified each heartbeat in its own reservation. Recheck the
+    # shared session boundaries here without comparing clocks between nodes.
+    for peer,(peer_token,peer_job,peer_clock,peer_stamp) in target_sessions.items():
+        if peer==host:
+            continue
+        session=Path(root)/'allocations'/peer_token
+        try:
+            start=read(session/'SESSION_START.json') or {}
+            state=read(session/'STATE.json') or {}
+            if ((session/'SESSION_END.json').exists() or start.get('job_id')!=peer_job
+                    or state.get('job_id')!=peer_job or state.get('host_id')!=peer
+                    or state.get('clock_id')!=peer_clock or state.get('independent_active') is not True
+                    or state.get('state')=='EXITED'):
+                continue
+            if rolling:
+                release=read(session/'CONTROLLER_ROLLOVER.json') or {}
+                if (release.get('status')!='ACTIVE' or release.get('update')!=update
+                        or release.get('started_epoch')!=peer_stamp):
+                    continue
+            elif start.get('epoch')!=peer_stamp or state.get('source_sha')!=update['worker_source']:
+                continue
+            selected[peer_clock]=(peer,peer_stamp)
+        except (OSError,ValueError):
+            continue
+    return selected
 report=observe()
 deadline=time.monotonic()+attach_wait
 while not (active(report) or report['end'] or report['hold']) and time.monotonic()<deadline:
@@ -139,11 +181,15 @@ if (task_wait or target_jobs) and active(report) and not report['end'] and not r
     # compute process. The session clock fences out all old RUN events.
     # Keep a per-queue high-water sequence after the initial indexed scan.
     first=None;seen={};host=report['state']['host_id']
-    start_epoch=report['controller_rollover']['started_epoch'] if rolling else report['start']['epoch']
+    previous_clocks={}
     profile=read(directory/'PROFILE.json') or {}
     plan=read(Path(profile.get('pbs',{}).get('offline_plan',{}).get('path','/nonexistent'))) or {}
     deadline=time.monotonic()+task_wait
     while True:
+        clocks=selected_clocks(report)
+        if clocks!=previous_clocks:
+            seen.clear()  # A peer's session records can become visible later.
+            previous_clocks=clocks
         for pkg in plan.get('packages',[]):
             missing=sorted(target_jobs-target_starts.keys())
             if target_jobs and not missing:
@@ -152,31 +198,33 @@ if (task_wait or target_jobs) and active(report) and not report['end'] and not r
             if not target_jobs and (read(part/'BLOCK_STATUS.json') or {}).get('host_id')!=host:
                 continue
             path=part/'distributed/QUEUE.sqlite3'
-            if not path.is_file() or not clock or report['state']['clock_id']!=clock:
+            if not clocks or not path.is_file():
                 continue
             try:
                 with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
                     db.execute('BEGIN')
                     high=db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
-                    query=("SELECT e.epoch,e.job_id,j.method FROM events e "
+                    bounds=",".join("(?,?)" for _ in clocks)
+                    query=("WITH clocks(clock_id,start_epoch) AS (VALUES "+bounds+") "
+                           "SELECT e.epoch,e.job_id,j.method,c.clock_id FROM events e "
                            "JOIN jobs j ON j.job_id=e.job_id "
-                           "WHERE e.sequence>? AND e.sequence<=? AND e.event='STARTING' "
-                           "AND e.epoch>=? AND json_extract(e.detail,'$.clock_id')=?")
-                    params=(seen.get(path,0),high,start_epoch,clock)
+                           "JOIN clocks c ON c.clock_id=json_extract(e.detail,'$.clock_id') AND e.epoch>=c.start_epoch "
+                           "WHERE e.sequence>? AND e.sequence<=? AND e.event='STARTING'")
+                    params=tuple(value for ident,(_,epoch) in clocks.items() for value in (ident,epoch))
+                    params+=(seen.get(path,0),high)
                     if missing:
                         query+=" AND e.job_id IN ("+",".join("?" for _ in missing)+")"
                         params+=tuple(missing)
-                    query+=" ORDER BY e.epoch,e.sequence"
-                    if not target_jobs:
-                        query+=" LIMIT 1"
+                    query+=" ORDER BY e.sequence" if target_jobs else " ORDER BY e.epoch,e.sequence LIMIT 1"
                     events=db.execute(query,params).fetchall()
                     seen[path]=high
-                for epoch,jid,method in events:
+                for epoch,jid,method,event_clock in events:
+                    event_host,start_epoch=clocks[event_clock]
                     started=dict(event='STARTING',epoch=epoch,job_id=jid,method=method,package=pkg['id'])
                     key='seconds_from_controller_start' if rolling else 'seconds_from_session_start'
                     started[key]=round(epoch-start_epoch,3)
                     if target_jobs:
-                        started['host_id']=host
+                        started['host_id']=event_host
                         target_starts.setdefault(jid,started)
                     elif first is None or epoch<first['epoch']:
                         first=started
@@ -394,17 +442,41 @@ def rollout(args):
             return operation()
         finally:
             timings[name] = round(time.monotonic()-began,3)
-    def probe(host,row,*,staged=True,apply=False,wait=False):
+    def probe(host,row,*,staged=True,apply=False,wait=False,start_sessions=None):
         action = ('--apply',str(entry)) if apply else (() if staged else ('allow-missing-release',))
-        attach_wait=getattr(args,'attach_wait_seconds',0) if wait else 0
-        task_wait=getattr(args,'first_task_wait_seconds',0) if wait else 0
+        attach_wait=getattr(args,'attach_wait_seconds',0) if wait and not start_sessions else 0
+        observe_targets=wait and start_jobs and (len(hosts)==1 or start_sessions)
+        task_wait=getattr(args,'first_task_wait_seconds',0) if wait and (not start_jobs or observe_targets) else 0
         if attach_wait or task_wait:
             action+=('--wait-attach',str(attach_wait),'--wait-task',str(task_wait))
-        if wait and start_jobs:
+        if observe_targets:
             action+=('--start-jobs',json.dumps(start_jobs))
+        if start_sessions:
+            action+=('--start-sessions',json.dumps(start_sessions))
         return json.loads(at(host,interpreter,'-B','-c',PROBE,row[4],row[3]['token'],
             args.remote_release_file,assignment.encode(update).decode(),*nodes[host],
             row[2]['destination'],*action,timeout=max(1800 if apply else 120,attach_wait+task_wait+60)))
+
+    def verify_starts(status,reports):
+        if status!='INDEPENDENT_ACTIVE' or not start_jobs or len(hosts)==1:
+            return job_start_result(status,reports,start_jobs)
+        selected={}
+        for host,report in reports.items():
+            start=report.get('start') or {}
+            state=report['state']
+            boundary=(report['controller_rollover'].get('started_epoch') if rolling else start.get('epoch'))
+            if (report.get('local_clock_confirmed') is True and state.get('host_id')==host
+                    and start.get('job_id')==nodes[host][0] and type(boundary) in (int,float)
+                    and math.isfinite(boundary) and state.get('clock_id')):
+                selected[host]=[rows[host][3]['token'],nodes[host][0],state['clock_id'],boundary]
+        if selected:
+            observer=next(iter(selected))
+            try:
+                observed=timed('job_start_probe',lambda:probe(observer,rows[observer],wait=True,start_sessions=selected))
+            except (OSError,ValueError,subprocess.SubprocessError) as error:
+                return dict(job_start_result(status,reports,start_jobs),job_start_observation_error=str(error))
+            return job_start_result(status,{observer:observed},start_jobs)
+        return job_start_result(status,reports,start_jobs)
 
     def parallel(operation, selected):
         with ThreadPoolExecutor(max_workers=len(selected)) as pool:
@@ -459,7 +531,7 @@ def rollout(args):
                     and current.get('status') == 'ACTIVE' and current.get('update') == update
                     and current.get('source') == update['worker_source'] for row in reports.values()):
                 status = 'INDEPENDENT_ACTIVE'
-            return dict(job_start_result(status,reports,start_jobs),sessions=reports,timings_seconds=timings)
+            return dict(verify_starts(status,reports),sessions=reports,timings_seconds=timings)
         if inventory_path.is_file():
             # Resume a stopped local orchestration without discarding the
             # already verified final inventory. The original start/end
@@ -523,7 +595,7 @@ def rollout(args):
         status = 'ATTACH_HOLD'
     elif all(started(h,row) for h,row in reports.items()):
         status = 'INDEPENDENT_ACTIVE'
-    return dict(job_start_result(status,reports,start_jobs),publication=publication,sessions=reports,timings_seconds=timings)
+    return dict(verify_starts(status,reports),publication=publication,sessions=reports,timings_seconds=timings)
 
 
 def fleet_rollout(args):

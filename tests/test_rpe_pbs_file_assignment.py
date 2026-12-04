@@ -1945,8 +1945,9 @@ def test_live_rollout_uses_original_packets_and_checks_each_controller(tmp_path,
     args = SimpleNamespace(prior=prior,output=tmp_path/'unused',release_file=release_file,
         remote_release_file=Path('/fixed/update.json'),remote_packet=['/fixed/inbox'],
         node=[h+'='+j+'@'+n for h,(j,n) in nodes.items()],execute=False,
-        drain_wait_seconds=30,attach_wait_seconds=30,stage_runtime=False)
+        drain_wait_seconds=30,attach_wait_seconds=30,first_task_wait_seconds=60,stage_runtime=False)
     requests = []
+    start_probes = []
     incompatible = {HOSTS[-1]}
 
     def compute(_, alias, binding, *command, timeout):
@@ -1954,12 +1955,21 @@ def test_live_rollout_uses_original_packets_and_checks_each_controller(tmp_path,
         if '-c' in command:
             assert command[5] == rows[host][3]['token']
             assert '--apply' not in command
+            if '--start-sessions' in command:
+                start_probes.append(host)
+                selected=json.loads(command[command.index('--start-sessions')+1])
+                assert selected=={h:[rows[h][3]['token'],nodes[h][0],h+':boot',2] for h in HOSTS}
+                return json.dumps(dict(target_task_starts={'retained':{'host_id':HOSTS[-1]}}))
             status = None if host in incompatible else dict(protocol=1,status='READY',source='a'*40)
             if '--wait-attach' in command:
                 assert requests
-                status = dict(protocol=1,status='ACTIVE',source=update['worker_source'],update=update)
+                status = dict(protocol=1,status='ACTIVE',source=update['worker_source'],update=update,started_epoch=2)
+                if getattr(args,'start_jobs',None):
+                    assert command[command.index('--wait-task')+1]=='0'
+                    assert '--start-jobs' not in command
             return json.dumps(dict(start=dict(job_id=binding[0]),fresh_heartbeat=True,
-                staged_release_ready=True,controller_rollover=status,state=dict(independent_active=True)))
+                local_clock_confirmed=True,staged_release_ready=True,controller_rollover=status,
+                state=dict(independent_active=True,host_id=host,clock_id=host+':boot')))
         assert '--drain-for-release-update' in command
         assert all(h+'='+r[3]['token'] in command for h,r in rows.items())
         requests.append(host)
@@ -1977,6 +1987,11 @@ def test_live_rollout_uses_original_packets_and_checks_each_controller(tmp_path,
     assert len(requests) == 1
     assert assignment.read(run/'LAUNCH.json') == original
     assert not args.output.exists()
+    args.start_jobs=['retained']
+    summary=rollout.rollout(args)
+    assert summary['status']=='INDEPENDENT_ACTIVE'
+    assert summary['job_start_verification']['started']['retained']['host_id']==HOSTS[-1]
+    assert len(start_probes)==1
 
 
 @pytest.mark.parametrize('hosts',[('pbs-a',),('pbs-a','pbs-b')])
@@ -2006,6 +2021,13 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
         h=next(h for h,v in nodes.items() if v==binding)
         if '-c' in cmd:
             token=cmd[5]
+            if '--start-sessions' in cmd:
+                calls.append(('start_probe',h))
+                assert cmd[cmd.index('--wait-task')+1]=='60'
+                assert json.loads(cmd[cmd.index('--start-sessions')+1])=={
+                    k:[new[k][3]['token'],nodes[k][0],k+':boot',1] for k in hosts}
+                return json.dumps(dict(target_task_starts={
+                    job:event for jobs in verified_jobs.values() for job,event in jobs.items()}))
             calls.append(('apply' if '--apply' in cmd else 'probe',h))
             if token==old[h][3]['token']:
                 return json.dumps(dict(start=start(h),end=end if not hold else None,staged_release_ready=True))
@@ -2013,11 +2035,14 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
                 raise subprocess.TimeoutExpired('synthetic attached observation',1)
             verification={}
             if '--start-jobs' in cmd:
+                assert len(hosts)==1
                 assert json.loads(cmd[cmd.index('--start-jobs')+1])==args.start_jobs
                 verification['target_task_starts']=verified_jobs.get(h,{})
+            elif getattr(args,'start_jobs',None) and '--wait-task' in cmd:
+                assert cmd[cmd.index('--wait-task')+1]=='0'
             return json.dumps(dict(start=start(h),end=None,applied=dict(token=token),**verification,
-                fresh_heartbeat=heartbeat_fresh,
-                state=dict(source_sha=update['worker_source'],independent_active=True)))
+                fresh_heartbeat=heartbeat_fresh,local_clock_confirmed=True,
+                state=dict(source_sha=update['worker_source'],independent_active=True,host_id=h,clock_id=h+':boot')))
         if '--drain-and-inventory-for-release-update' in cmd:
             calls.append(('drain',h))
             assert all(h+'='+old[h][3]['token'] in cmd for h in hosts)
@@ -2075,18 +2100,24 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     assert rollout.rollout(args)['status']=='INDEPENDENT_ACTIVE'
     assert not any(c[0] in ('prepare','drain','publish','apply') for c in calls)
     args.start_jobs=['original-one','original-two']
-    args.attach_wait_seconds=0
+    args.attach_wait_seconds=10
+    args.first_task_wait_seconds=60
+    calls.clear()
     verified_jobs[hosts[0]]={'original-one':{'job_id':'original-one'}}
     pending=rollout.rollout(args)
     assert pending['status']=='JOB_START_PENDING'
     assert pending['job_start_verification']['pending']==['original-two']
+    assert sum(stage=='start_probe' for stage,_ in calls)==(len(hosts)>1)
+    calls.clear()
     verified_jobs.setdefault(hosts[-1],{})['original-two']={'job_id':'original-two'}
     confirmed=rollout.rollout(args)
     assert confirmed['status']=='INDEPENDENT_ACTIVE'
     assert confirmed['job_start_verification']['pending']==[]
     assert set(confirmed['job_start_verification']['started'])==set(args.start_jobs)
+    assert sum(stage=='start_probe' for stage,_ in calls)==(len(hosts)>1)
     assert not any(c[0] in ('prepare','drain','publish','apply') for c in calls)
     args.start_jobs=[]
+    args.first_task_wait_seconds=0
     heartbeat_fresh=False
     calls.clear()
     assert rollout.rollout(args)['status']=='ATTACH_PENDING'
@@ -2345,9 +2376,42 @@ def test_rollout_probe_observes_only_new_controller_task_on_its_clock(tmp_path, 
     report=json.loads(subprocess.check_output(probe,env=env))
     assert set(report['target_task_starts'])=={'original-one'}
     assert 'first_task' not in report
+
+    # A peer's wall clock is ahead. Its older event must stay excluded even
+    # though it occurs after the observer's own session boundary.
+    peer_token='c'*32
+    peer_clock='other-node:boot'
+    peer_job='456.fixture'
+    peer_start=start+120
+    peer=root/'allocations'/peer_token
+    put(peer/'SESSION_START.json',dict(epoch=peer_start-8 if rolling else peer_start,job_id=peer_job))
+    put(peer/'STATE.json',dict(clock_id=peer_clock,host_id='pbs-b',job_id=peer_job,
+        source_sha=update['worker_source'],independent_active=True))
+    if rolling:
+        put(peer/'CONTROLLER_ROLLOVER.json',dict(status='ACTIVE',update=update,started_epoch=peer_start))
     with sqlite3.connect(database) as db:
         db.execute('INSERT INTO events VALUES (?,?,?,?,?)',
-                   (9,'original-two','STARTING',start+14,json.dumps({'clock_id':clock})))
+                   (9,'original-two','STARTING',peer_start-1,json.dumps({'clock_id':peer_clock})))
+    sessions={'pbs-a':[token,job,clock,start+8 if rolling else start],
+              'pbs-b':[peer_token,peer_job,peer_clock,peer_start]}
+    shared=probe+['--start-sessions',json.dumps(sessions)]
+    report=json.loads(subprocess.check_output(shared,env=env,timeout=5))
+    assert set(report['target_task_starts'])=={'original-one'}
+    with sqlite3.connect(database) as db:
+        db.execute('INSERT INTO events VALUES (?,?,?,?,?)',
+                   (10,'original-two','STARTING',peer_start+2,json.dumps({'clock_id':peer_clock})))
+    with_wait=shared[:11]+['--wait-attach','0','--wait-task','60']+shared[11:]
+    report=json.loads(subprocess.check_output(with_wait,env=env,timeout=5))
+    assert set(report['target_task_starts'])=={'original-one','original-two'}
+    assert report['target_task_starts']['original-two']['host_id']=='pbs-b'
+    assert report['target_task_starts']['original-two'][key]==2
+    put(peer/'SESSION_END.json',dict(epoch=peer_start+3))
+    report=json.loads(subprocess.check_output(shared,env=env,timeout=5))
+    assert set(report['target_task_starts'])=={'original-one'}
+
+    with sqlite3.connect(database) as db:
+        db.execute('INSERT INTO events VALUES (?,?,?,?,?)',
+                   (11,'original-two','STARTING',start+14,json.dumps({'clock_id':clock})))
     report=json.loads(subprocess.check_output(probe,env=env))
     assert report['target_task_starts']['original-two']['host_id']=='pbs-a'
     assert report['target_task_starts']['original-two'][key]==(6 if rolling else 14)

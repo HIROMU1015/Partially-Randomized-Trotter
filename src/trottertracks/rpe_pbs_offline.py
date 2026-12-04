@@ -1,7 +1,7 @@
 """Partition a fixed search and reconcile the PBS allocation's local work."""
 from collections import Counter
 from concurrent.futures import Future
-from contextlib import ExitStack, closing
+from contextlib import closing
 from copy import deepcopy
 from functools import lru_cache
 import os
@@ -64,17 +64,17 @@ def _export_manifest_snapshot(raw):
 
 _export_reads = {}
 _export_reads_lock = threading.Lock()
+_MISSING_EXPORT_MANIFEST = object()
 
 
-def _read_export_manifest(manifest, info):
+def _read_export_manifest(manifest):
     def identity(value):
         return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
 
-    key = manifest, identity(info)
     with _export_reads_lock:
-        pending = _export_reads.get(key)
+        pending = _export_reads.get(manifest)
         if pending is None:
-            pending = _export_reads[key] = Future()
+            pending = _export_reads[manifest] = Future()
             reader = True
         else:
             reader = False
@@ -82,20 +82,25 @@ def _read_export_manifest(manifest, info):
         return pending.result()
 
     try:
-        with ExitStack() as files:
-            try:
-                stream = files.enter_context(manifest.open('rb'))
+        try:
+            info = manifest.stat()
+        except FileNotFoundError:
+            info = None
+        finally:
+            # Seal the group before opening the file. A later lookup must
+            # open the path itself even if NFS reports the old attributes.
+            with _export_reads_lock:
+                del _export_reads[manifest]
+        if info is None:
+            records = _MISSING_EXPORT_MANIFEST
+        else:
+            with manifest.open('rb') as stream:
                 opened = os.fstat(stream.fileno())
-            finally:
-                # Every joining lookup must precede the first byte read.
-                # Unchanged NFS attributes cannot establish freshness for a later lookup.
-                with _export_reads_lock:
-                    del _export_reads[key]
-            raw = stream.read()
-            after = os.fstat(stream.fileno())
-        records = None
-        if key[1] == identity(opened) == identity(after) == identity(manifest.stat()):
-            records = _export_manifest_snapshot(raw)
+                raw = stream.read()
+                after = os.fstat(stream.fileno())
+            records = None
+            if identity(info) == identity(opened) == identity(after) == identity(manifest.stat()):
+                records = _export_manifest_snapshot(raw)
     except BaseException as error:
         pending.set_exception(error)
         raise
@@ -112,16 +117,14 @@ def independent_q3_export_record(job):
     key = f'{job.parent.name}/{job.name}'
     manifest = root/'RESULTS.json'
     try:
-        try:
-            info = manifest.stat()
-        except FileNotFoundError:
+        records = _read_export_manifest(manifest)
+        if records is _MISSING_EXPORT_MANIFEST:
             index = root/'RESULTS.sqlite3'
             if not index.is_file():
                 return None
             with closing(sqlite3.connect(index.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
                 row = db.execute('SELECT record FROM results WHERE key=?', (key,)).fetchone()
             return json.loads(row[0]) if row is not None else None
-        records = _read_export_manifest(manifest, info)
         return records.get(key) if records is not None else None
     except (OSError, ValueError, AttributeError, sqlite3.Error):
         return None
