@@ -1327,3 +1327,9 @@ def test_physical_node_move_does_not_reuse_foreign_measured_slot_state(monkeypat
     monkeypatch.setattr(R,'stamp',lambda:dict(clock_id='old-node:reboot',monotonic=3,epoch=3))
     state,offer=R.decide_slots(p,prior,limits,[],feedback)
     assert state['task_resource_peaks'] and offer['slots']==60
+    # Unbound legacy peaks are not host measurements in independent PBS.
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1')
+    prior.pop('decision_clock')
+    state,offer=R.decide_slots(p,prior,limits,[],feedback)
+    assert state['resource_host']=='old-node' and not state['task_resource_peaks']
+    assert offer['slots']==1

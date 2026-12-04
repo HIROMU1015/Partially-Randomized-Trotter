@@ -1617,6 +1617,36 @@ def test_clean_release_update_reuses_fixed_run_and_named_reservations(tmp_path, 
                         Resource_List=new[0][3]['resources'],resources_used=dict(walltime='00:01:00')))
     monkeypatch.setattr(pilot,'physical',live_physical)
     monkeypatch.setattr(pilot.gateway,'submit_async',lambda *args:pytest.fail('new physical reservation'))
+    # A failed check must not reserve the successor; a STOP arriving during
+    # the concurrent runtime probe must also win before selection is durable.
+    _, packet, _, spec, root = new[0]
+    recovery = assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume']
+    marker = root/'recovery'/hashlib.sha256(assignment.encode(previous)).hexdigest()/'SESSIONS.json'
+    def bad_runtime(*args):
+        raise ValueError('runtime refused')
+    with monkeypatch.context() as m:
+        m.setattr(assignment,'verify_assignment_runtime',bad_runtime)
+        with pytest.raises(ValueError,match='runtime refused'):
+            assignment.verify_release_attachment(root,spec,plan,recovery,update['launcher'])
+    assert not marker.exists()
+    import threading
+    stop = root/'independent-search/STOP_REQUESTED.json'
+    ownership_checked = threading.Event()
+    actual_inventory = assignment.ended_inventory
+    def checked_inventory(*args, **kwargs):
+        value = actual_inventory(*args, **kwargs)
+        ownership_checked.set()
+        return value
+    def stop_during_runtime(*args):
+        assert ownership_checked.wait(5)
+        put(stop,dict(reason='USER_REQUESTED_STOP'))
+    with monkeypatch.context() as m:
+        m.setattr(assignment,'ended_inventory',checked_inventory)
+        m.setattr(assignment,'verify_assignment_runtime',stop_during_runtime)
+        with pytest.raises(ValueError,match='RUN STOP'):
+            assignment.verify_release_attachment(root,spec,plan,recovery,update['launcher'])
+    assert not marker.exists()
+    stop.unlink()  # Synthetic fixture only.
     for _, packet, _, spec, root in new:
         host = spec['profile']['host_id']
         assert spec['token']!=previous[host]
@@ -2300,15 +2330,16 @@ def test_release_runtime_probe_overlaps_inventory_and_both_must_pass(monkeypatch
     def runtime(*args):
         entered.set()
         assert checked.wait(2)
-    def inventory(*args):
+    def inventory(*args, before_publish):
         assert entered.wait(2)
         checked.set()
+        before_publish()
     monkeypatch.setattr(assignment,'verify_assignment_runtime',runtime)
     monkeypatch.setattr(assignment,'verify_interrupted_attachment',inventory)
     assignment.verify_release_attachment(None,None,None,None,None)
     def bad_runtime(*args):
         raise ValueError('runtime refused')
     monkeypatch.setattr(assignment,'verify_assignment_runtime',bad_runtime)
-    monkeypatch.setattr(assignment,'verify_interrupted_attachment',lambda *a:None)
+    monkeypatch.setattr(assignment,'verify_interrupted_attachment',lambda *a,before_publish:before_publish())
     with pytest.raises(ValueError,match='runtime refused'):
         assignment.verify_release_attachment(None,None,None,None,None)

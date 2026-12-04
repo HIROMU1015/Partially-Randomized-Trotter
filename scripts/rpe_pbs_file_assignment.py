@@ -232,8 +232,7 @@ def verify_release_attachment(root, spec, plan, resume, launcher):
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix='pbs-release-imports') as pool:
         runtime = pool.submit(verify_assignment_runtime, spec, plan, launcher)
-        verify_interrupted_attachment(root, spec, plan, resume)
-        runtime.result()
+        verify_interrupted_attachment(root, spec, plan, resume, before_publish=runtime.result)
 
 
 class StoppedResumeCancelled(ValueError):
@@ -1352,7 +1351,7 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
         time.sleep(min(2,max(0,deadline-time.monotonic())))
 
 
-def verify_interrupted_attachment(root, spec, plan, resume):
+def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=None):
     """Fence a single successor fleet on the compute filesystem before any attachment."""
     import fcntl
     previous, selected = resume['previous'], resume['selected']
@@ -1369,10 +1368,12 @@ def verify_interrupted_attachment(root, spec, plan, resume):
         update = resume.get('release_update')
         if update is not None:
             validate_release_update(update)
-        if ((root/'independent-search/STOP_REQUESTED.json').exists()
-                or any(path.is_file() and (control := read(path)).get('stop') is True
-                       and (update is None or control.get('transport_release_update') != update) for path in controls)):
-            raise ValueError('Interrupted recovery encountered a RUN STOP')
+        def check_stop():
+            if ((root/'independent-search/STOP_REQUESTED.json').exists()
+                    or any(path.is_file() and (control := read(path)).get('stop') is True
+                           and (update is None or control.get('transport_release_update') != update) for path in controls)):
+                raise ValueError('Interrupted recovery encountered a RUN STOP')
+        check_stop()
         record = marker/'SESSIONS.json'
         if not record.is_file():
             inventory = (ended_inventory(fixed['path'], previous, reuse_release_charges=True)
@@ -1393,6 +1394,12 @@ def verify_interrupted_attachment(root, spec, plan, resume):
                 return {k:v for k,v in value.items() if k not in ('token','managed_reservation','managed_handoff')}
             if fixed_fields(interrupted_worker_spec(before)) != fixed_fields(spec) or not spec.get('managed_reservation'):
                 raise ValueError('Interrupted recovery changed the fixed worker or resources')
+        # Runtime imports may run in parallel, but the durable successor
+        # selection belongs to the successful combination of both checks.
+        # Recheck STOP after the slow preflight, while retaining OWNER.lock.
+        if before_publish is not None:
+            before_publish()
+        check_stop()
         exact_file(record, encode(resume))
 
 

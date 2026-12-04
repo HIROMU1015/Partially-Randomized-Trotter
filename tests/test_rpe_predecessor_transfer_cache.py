@@ -372,6 +372,12 @@ def test_adopted_receipt_memo_does_not_replace_changed_source(tmp_path):
         warm=list(H._ordered_receipts(rows,part,{},cached))[0][1]
     assert warm['_identity_sha']==H.digest(result['identity'])
     assert warm['MSE_lower']==result['MSE_lower'] and cached.adopted.hits==1
+    # An altered ADOPT summary cannot replace the verified original.
+    changed=list(rows[0]); changed[8]=adoption.replace('"2"', '"3"')
+    assert changed[8]!=adoption
+    reread=list(H._ordered_receipts([tuple(changed)],part,{},cached))[0][1]
+    assert reread['MSE_upper']=={'numerator':2,'denominator':7}
+    assert '_identity_sha' not in reread and not cached.adopted.entries
     # Same bytes size, changed original published request: current signature
     # invalidates the warm proof and the old exact request check still fails.
     (folder/'REQUEST.json').write_text('{"request_id":"bad"}')

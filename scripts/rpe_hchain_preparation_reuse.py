@@ -356,7 +356,7 @@ def _compatible_resource_classes(previous, current, peaks, provider_commit):
     return result
 
 
-def _recover_inconclusive_resource_classes(prior, work, profile):
+def _recover_inconclusive_resource_classes(prior, work, profile, *, physical_host=None):
     """Re-read accepted operational receipts missing in an older slot cache."""
     from trottertracks import rpe_q3_resources as resources
     from trottertracks.rpe_q3_worker import safe_id
@@ -372,6 +372,12 @@ def _recover_inconclusive_resource_classes(prior, work, profile):
                 try:
                     attempt = work/safe_id(job_id)/safe_id(attempt_id)
                     if not (attempt/'Q3_EXECUTION_RESOURCES.json').is_file():
+                        continue
+                    # In an independent PBS RUN the logical host "local"
+                    # survives physical relocation. Bind each legacy receipt
+                    # to the actual compute node rather than the last slot host.
+                    if (physical_host is not None and resources.terminal_execution_host(
+                            attempt/'TRANSPORT_TIMING.jsonl',job_id,attempt_id)!=physical_host):
                         continue
                     outcome = _read(attempt/'OUTCOME.json')
                     if outcome.get('status') != 'INCONCLUSIVE':
@@ -560,7 +566,8 @@ def _seed_prior_worker_resources(run,settings,distributed,prior_run_dirs,work,pr
     if not isinstance(current,dict):
         return 0
     saved_host=slot_resource_host(current)
-    if saved_host is not None and saved_host!=host:
+    independent=os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1'
+    if saved_host!=host and (saved_host is not None or independent):
         # Worker will cold-start on the new node; only verified local
         # measurements recovered below may replace foreign state.
         current={}
@@ -599,7 +606,8 @@ def _seed_prior_worker_resources(run,settings,distributed,prior_run_dirs,work,pr
             # without reopening every old Q3 INCONCLUSIVE receipt.
             if (not existing and _resource_runtime(previous) == _resource_runtime(profile)
                     and previous.get('route_profiles') == profile.get('route_profiles')):
-                for kind, measured in _recover_inconclusive_resource_classes(prior, old_work, previous).items():
+                for kind, measured in _recover_inconclusive_resource_classes(
+                        prior, old_work, previous, physical_host=host if independent else None).items():
                     entry = peaks.setdefault(kind, {})
                     for metric, value in measured.items():
                         entry[metric] = max(entry.get(metric, 0), value)
@@ -612,11 +620,11 @@ def _seed_prior_worker_resources(run,settings,distributed,prior_run_dirs,work,pr
                     entry[metric]=max(entry.get(metric,0),value)
             samples = _compatible_resource_classes(previous, profile, peaks, settings['provider_source']['commit'])
             for kind, sample in samples.items():
-                existing = dict(merged.get(kind, {}))
+                combined = dict(merged.get(kind, {}))
                 for metric, value in sample.items():
-                    existing[metric] = max(existing.get(metric, 0), value)
-                if existing != merged.get(kind):
-                    merged[kind] = existing
+                    combined[metric] = max(combined.get(metric, 0), value)
+                if combined != merged.get(kind):
+                    merged[kind] = combined
                     inherited.add(kind)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue  # missing optional telemetry is never a start fence

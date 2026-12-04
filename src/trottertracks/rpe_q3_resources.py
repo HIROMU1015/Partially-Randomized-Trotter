@@ -1380,7 +1380,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
     host=physical_resource_host(decision_clock)
     saved_host=slot_resource_host(state)
     if (policy.get('mode')=='auto' and policy.get('separate_task_resources')
-            and saved_host is not None and host is not None and saved_host!=host):
+            and host is not None and saved_host!=host
+            and (saved_host is not None or os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1')):
         # Slot-state telemetry belongs to the physical machine, not the
         # logical 'local' identifier of a relocated PBS part.
         state={}
