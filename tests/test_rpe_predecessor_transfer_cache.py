@@ -242,3 +242,145 @@ def test_borrowed_transfer_rejects_change_observed_during_recheck(tmp_path,monke
     monkeypatch.setattr(second.primary,'_signature',changed_stage)
     assert not second.verify(stage,job,completion)
     assert second.hits==0 and second.misses==1
+
+
+def test_ordered_history_receipts_reuse_warm_cache_and_reject_changed_original(tmp_path):
+    """No changed validator, no skipped receipt, no new scientific scope."""
+    import json
+    import threading
+    import pytest
+    rows = []
+    part = tmp_path/'part'
+    for i in range(12):
+        jid = f'job-{i}'
+        folder = part/'jobs/PR_DF'/jid
+        stage = part/'distributed/transfers'/jid/'attempt'
+        stage.mkdir(parents=True); folder.mkdir(parents=True)
+        request = {'request_id': jid}
+        (folder/'REQUEST.json').write_text(json.dumps(request))
+        (stage/'PROCESS_RETURN.json').write_text(json.dumps({'returncode': 0, 'signal': None}))
+        (stage/'OUTCOME.json').write_text(json.dumps({'request_id': jid, 'status': H.optimizer.PASS,
+                                                      'MSE_lower': 0, 'MSE_upper': 0}))
+        for name in ('PROCESS_RETURN.json','OUTCOME.json'):
+            (folder/name).hardlink_to(stage/name)
+        completion = staged_result_digest({path.name: path for path in stage.iterdir()})
+        rows.append(('seed', request, folder, 'ACCEPTED', 'attempt', completion, 0, jid))
+    time.sleep(1.05)
+    (part/'ROUND.json').write_text('{}')
+    path = part/'cache.json'
+    cache = H.TransferValidationCache(path)
+    serial = list(H._ordered_receipts(rows,part,{},None))
+    parallel = list(H._ordered_receipts(rows,part,{},cache))
+    assert parallel == serial
+    assert (cache.hits,cache.misses)==(0,len(rows))
+    cache.save()
+    saved = path.read_bytes()
+    cache = H.TransferValidationCache(path)
+    active = peak = 0
+    lock = threading.Lock()
+    original = H._accepted_receipt
+
+    def read_with_latency(*args):
+        nonlocal active,peak
+        with lock:
+            active += 1
+            peak=max(peak,active)
+        try:
+            time.sleep(.015) # artificial shared filesystem wait
+            return original(*args)
+        finally:
+            with lock:
+                active -= 1
+
+    with patch.object(H,'_accepted_receipt',side_effect=read_with_latency),          patch.object(H,'verified_staged_result',side_effect=AssertionError('warm cache should not rehash')):
+        assert list(H._ordered_receipts(rows,part,{},cache)) == serial
+    assert peak > 1
+    assert (cache.hits,cache.misses)==(len(rows),0) and not cache.dirty
+    assert path.read_bytes()==saved
+    # Even a later result's changed original must fail; no later evidence
+    # can be used merely because another thread completed first.
+    (rows[7][2]/'OUTCOME.json').write_text('corrupted')
+    observed = []
+    with pytest.raises(ValueError,match='accepted transfer digest differs'):
+        for row, outcome in H._ordered_receipts(rows,part,{},cache):
+            observed.append(row[-1])
+    assert observed==[r[-1] for r in rows[:7]]
+    assert path.read_bytes()==saved
+
+
+def test_parallel_receipts_borrow_cache_once_and_keep_ancestor_readonly(tmp_path):
+    import json
+    part = tmp_path/'part';ancestor=tmp_path/'ancestor';ancestor.mkdir()
+    rows = []
+    for i in range(5):
+        jid=f'job-{i}'; folder=part/'jobs/PR_DF'/jid
+        stage=part/'distributed/transfers'/jid/'attempt'
+        stage.mkdir(parents=True);folder.mkdir(parents=True)
+        request={'request_id':jid}
+        (folder/'REQUEST.json').write_text(json.dumps(request))
+        (stage/'PROCESS_RETURN.json').write_text('{"returncode":0}')
+        (stage/'OUTCOME.json').write_text(json.dumps(dict(request_id=jid,status=H.optimizer.PASS,
+                                                          MSE_lower=0,MSE_upper=0)))
+        for name in ('PROCESS_RETURN.json','OUTCOME.json'):
+            (folder/name).hardlink_to(stage/name)
+        rows.append(('seed',request,folder,'ACCEPTED','attempt',
+                     staged_result_digest({p.name:p for p in stage.iterdir()}),0,jid))
+    time.sleep(1.05)
+    (ancestor/'ROUND.json').write_text('{}');(part/'ROUND.json').write_text('{}')
+    a=H.TransferValidationCache(ancestor/'cache.json')
+    expected=list(H._ordered_receipts(rows,part,{},a));a.save();saved=a.path.read_bytes()
+    b=H.PredecessorTransferValidationCache(part/'cache.json',[a.path])
+    with patch.object(H,'verified_staged_result',side_effect=AssertionError('ancestor cache not reused')):
+        assert list(H._ordered_receipts(rows,part,{},b))==expected
+    assert (b.hits,b.misses)==(len(rows),0)
+    b.save()
+    assert len(H.TransferValidationCache(b.primary.path).entries)==len(rows)
+    assert a.path.read_bytes()==saved
+
+
+def test_adopted_receipt_memo_does_not_replace_changed_source(tmp_path):
+    import json
+    import pytest
+    part=tmp_path/'part';jid='job';folder=part/'jobs/PR_DF'/jid
+    stage=part/'distributed/transfers'/jid/'attempt'
+    folder.mkdir(parents=True);stage.mkdir(parents=True)
+    request={'request_id':jid};sha=H.digest(request)
+    (folder/'REQUEST.json').write_text(json.dumps(request))
+    (stage/'PROCESS_RETURN.json').write_text('{"returncode":0}')
+    (stage/'OUTCOME.json').write_text(json.dumps(dict(request_id=jid,status=H.optimizer.PASS,
+        route='fixture',identity={'case':'fixed'},MSE_lower={'numerator':1,'denominator':7},
+        MSE_upper={'numerator':2,'denominator':7})))
+    for name in ('PROCESS_RETURN.json','OUTCOME.json'):
+        (folder/name).hardlink_to(stage/name)
+    completion=staged_result_digest({p.name:p for p in stage.iterdir()})
+    adoption=json.dumps({'accepted_summary':{'status':H.optimizer.PASS,
+        'MSE_lower':{'numerator':'1','denominator':'7'},'MSE_upper':{'numerator':'2','denominator':'7'}}})
+    rows=[('seed',request,folder,'ACCEPTED','attempt',completion,0,jid,adoption,sha)]
+    time.sleep(1.05)
+    (part/'ROUND.json').write_text('{}')
+    cache=H.predecessor_transfer_cache(part,[])
+    result=list(H._ordered_receipts(rows,part,{},cache))[0][1];cache.save()
+    proof=H.read(cache.adopted.path)
+    assert len(proof['entries'])==1 and 'MSE_lower' not in str(proof)
+    cached=H.predecessor_transfer_cache(part,[])
+    actual_read=H.read
+    def no_duplicate_original(path):
+        assert path not in (folder/'REQUEST.json', folder/'PROCESS_RETURN.json')
+        return actual_read(path)
+    with patch.object(H.optimizer,'job_outcome',side_effect=AssertionError('raw unchanged outcome reread')), \
+         patch.object(H,'read',side_effect=no_duplicate_original):
+        warm=list(H._ordered_receipts(rows,part,{},cached))[0][1]
+    assert warm['_identity_sha']==H.digest(result['identity'])
+    assert warm['MSE_lower']==result['MSE_lower'] and cached.adopted.hits==1
+    # An altered ADOPT summary cannot replace the verified original.
+    changed=list(rows[0]); changed[8]=adoption.replace('"2"', '"3"')
+    assert changed[8]!=adoption
+    reread=list(H._ordered_receipts([tuple(changed)],part,{},cached))[0][1]
+    assert reread['MSE_upper']=={'numerator':2,'denominator':7}
+    assert '_identity_sha' not in reread and not cached.adopted.entries
+    # Same bytes size, changed original published request: current signature
+    # invalidates the warm proof and the old exact request check still fails.
+    (folder/'REQUEST.json').write_text('{"request_id":"bad"}')
+    fresh=H.predecessor_transfer_cache(part,[])
+    with pytest.raises(ValueError,match='published request differs'):
+        list(H._ordered_receipts(rows,part,{},fresh))

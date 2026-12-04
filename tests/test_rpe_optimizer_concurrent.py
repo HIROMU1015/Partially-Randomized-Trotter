@@ -635,3 +635,67 @@ def test_advisory_wait_does_not_recompute_on_every_telemetry_notification():
     try:assert C.ConcurrentExecutor._wait_for_task(executor,task)
     finally:thread.join()
     assert 1<=len(calls)<=3
+
+
+def test_finished_prior_owner_memo_revalidates_changed_receipts_and_respects_new_holds(tmp_path):
+    from trottertracks.rpe_plan_history_cache import HistoryInventory
+    from types import SimpleNamespace
+    job=tmp_path/'old/jobs/FULL_PF/job'
+    job.mkdir(parents=True)
+    request=dict(method='FULL_PF',request_id='job',configuration_id='fixed',N_X=[1],N_Y=[2])
+    (job/'REQUEST.json').write_text(json.dumps(request))
+    (job/'PROCESS_RETURN.json').write_text('{"returncode":0,"signal":null}')
+    (job/'OUTCOME.json').write_text(json.dumps(dict(request_id='job',status=O.PASS)))
+    (job/'LAUNCH.json').write_text('{}')
+    view=C.ConcurrentExecutor.__new__(C.ConcurrentExecutor)
+    view.method='FULL_PF';view.exploratory_cost=True;view.prior_history_inventory=HistoryInventory()
+    view.route=lambda cid:{'kind':'fixture'}
+    view.log=lambda **row:None
+    prop=dict(configuration_id='fixed',vector=(1,2))
+    with patch.object(O,'job_outcome',wraps=O.job_outcome) as outcome:
+        assert view._ended_incompatible_prior(job,prop)
+        assert view._ended_incompatible_prior(job,prop)
+        assert outcome.call_count==1
+        (job/'STOP.json').write_text('{}')
+        assert not view._ended_incompatible_prior(job,prop)
+        (job/'STOP.json').unlink()
+        view.prior_q3_holds=[dict(method='FULL_PF',job_id='job',configuration_id='fixed',
+            parent_directory=str(job))]
+        assert not view._ended_incompatible_prior(job,prop)
+        view.prior_q3_holds=[]
+        assert view._ended_incompatible_prior(job,prop)
+        (job/'OUTCOME.json').write_text(json.dumps(dict(request_id='job',status='UNKNOWN')))
+        assert not view._ended_incompatible_prior(job,prop)
+        assert outcome.call_count==2
+        assert not view._ended_incompatible_prior(job,dict(prop,vector=(1,3)))
+
+
+def test_finished_prior_owner_memo_checks_export_record_and_route_each_time(tmp_path):
+    from trottertracks.rpe_plan_history_cache import HistoryInventory
+    root=tmp_path/'old';job=root/'jobs/FULL_PF/job';job.mkdir(parents=True)
+    (job/'REQUEST.json').write_text(json.dumps(dict(method='FULL_PF',request_id='job',
+        configuration_id='fixed',N_X=[1],N_Y=[2])))
+    (job/'OUTCOME.json').write_text(json.dumps(dict(request_id='job',status=O.PASS)))
+    (job/'PROCESS_RETURN.json').write_text('{"returncode":0,"signal":null}')
+    hashes={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in job.iterdir()}
+    manifest=root/'RESULTS.json'
+    manifest.write_text(json.dumps({'FULL_PF/job':dict(accepted_owner=dict(attempt_id='attempt',
+        completion_sha256='a'*64),receipt_sha256=hashes)}))
+    view=C.ConcurrentExecutor.__new__(C.ConcurrentExecutor)
+    view.method='FULL_PF';view.exploratory_cost=True;view.prior_history_inventory=HistoryInventory()
+    view.route=lambda cid:{'kind':'fixture'}
+    view.log=lambda **row:None
+    view.prior_run_dirs=[root];view.job_dir=lambda proposal:tmp_path/'new/jobs/FULL_PF/job'
+    prop=dict(configuration_id='fixed',vector=(1,2))
+    with patch.object(view,'prior_same_route',return_value=False) as route, \
+         patch.object(view,'_prior_completed_receipt',wraps=view._prior_completed_receipt) as proof:
+        assert view.prior_job(prop) is None
+        assert view.prior_job(prop) is None
+        assert proof.call_count==1 and route.call_count==2
+        # A missing Git object was restored; the exact route now matches.
+        route.return_value=True
+        assert view.prior_job(prop)==job
+        route.return_value=False
+        manifest.write_text('{}')
+        assert view.prior_job(prop)==job  # not proven ended any more
+        assert proof.call_count==2

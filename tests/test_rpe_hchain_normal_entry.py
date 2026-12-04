@@ -870,6 +870,13 @@ def test_successor_seeds_only_compatible_terminal_slot_measurements(tmp_path):
     central.write(old_work/'SLOT_STATE.json', old_state)
     (run/'distributed').mkdir(); (run/'distributed/QUEUE.sqlite3').touch()
     assert seed_prior_worker_resources(*args) == 0
+    # Explicit independent Resume under the normal owner startup may fill
+    # the missing classes without making/replacing the existing graph.
+    from unittest.mock import patch
+    with patch('rpe_hchain_preparation_reuse._recover_inconclusive_resource_classes',
+               side_effect=AssertionError('same-RUN resource supplement reopened old Q3 history')):
+        assert seed_prior_worker_resources(*args,resume_existing=True)==2
+    assert (run/'distributed/QUEUE.sqlite3').read_bytes()==b''
 
 
 def test_resource_seed_reads_ended_independent_pbs_package(tmp_path):
@@ -1847,12 +1854,15 @@ def test_hchain_method_resume_preserves_terminal_marker(tmp_path):
     assert marker.read_bytes() == before and not fixture.calls
 
 
-def test_successor_rebuilds_accepted_inconclusive_peaks_from_legacy_slot_cache(tmp_path):
+@pytest.mark.parametrize("independent", [False, True])
+def test_successor_rebuilds_accepted_inconclusive_peaks_from_legacy_slot_cache(tmp_path,monkeypatch,independent):
+    import json
     from rpe_hchain_preparation_reuse import seed_prior_worker_resources
     from trottertracks.rpe_q3_store import JobStore
     from trottertracks.rpe_q3_timing import stamp
     from trottertracks.rpe_q3_worker import digest, read
-    from trottertracks.rpe_q3_resources import measured_resource_class
+    from trottertracks.rpe_q3_resources import measured_resource_class, physical_resource_host
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1' if independent else '0')
     prior, run = tmp_path/'old', tmp_path/'new'
     old_work = prior/'worker'
     old_work.mkdir(parents=True)
@@ -1891,10 +1901,18 @@ def test_successor_rebuilds_accepted_inconclusive_peaks_from_legacy_slot_cache(t
             ('PROCESS_RETURN.json',dict(returncode=0,signal=None,wall_seconds=2.)),
             ('OUTCOME.json',dict(request_id=job,status='INCONCLUSIVE')),('Q3_EXECUTION_RESOURCES.json',sample)]:
             central.write(attempt/name,value)
+        # In the independent case, the two largest valid legacy samples
+        # have respectively an unknown and a different physical host.
+        if n!=10:
+            clock=(physical_resource_host() if n!=9 else 'other-node')+':boot'
+            timing=[dict(event='WORKER_ASSIGNMENT_DURABLE',job_id=job,attempt_id=owner['attempt_id']),
+                    dict(event='ADAPTER_PROCESS_START',mode='execute',clock_id=clock),
+                    dict(event='ADAPTER_PROCESS_END',mode='execute',clock_id=clock,returncode=0)]
+            (attempt/'TRANSPORT_TIMING.jsonl').write_text(''.join(json.dumps(row)+'\n' for row in timing))
     args=(run,settings,{'local_worker':current},[prior])
     assert seed_prior_worker_resources(*args)==1
     assert read(run/'worker/SLOT_STATE.json')['task_resource_peaks'][kind]=={
-        'peak_rss_bytes':95_141_888,'dp_workers':2,'observed_cpu_cores':0}
+        'peak_rss_bytes':95_141_886 if independent else 95_141_888,'dp_workers':2,'observed_cpu_cores':0}
     assert read(old_work/'SLOT_STATE.json')['task_resource_peaks']=={}
     assert seed_prior_worker_resources(*args)==0
     # Changed execution runtime does not inherit the receipt even on the same node.
@@ -2131,3 +2149,72 @@ def test_missing_saved_commit_is_candidate_local_and_retried(monkeypatch,tmp_pat
     clock[0]=31
     assert reader.commit('missing')=='fixed-commit'
     assert len(calls)==2
+
+
+def test_same_independent_run_restores_missing_resource_classes_without_changing_queue(tmp_path,monkeypatch):
+    import fcntl
+    from rpe_hchain_preparation_reuse import seed_prior_worker_resources
+    from trottertracks import rpe_q3_resources as resources
+    from trottertracks.rpe_q3_worker import read
+    import rpe_hchain_preparation_reuse as reuse
+    run=tmp_path/'run';work=run/'worker';work.mkdir(parents=True)
+    queue=run/'distributed/QUEUE.sqlite3';queue.parent.mkdir();queue.write_bytes(b'fixed fixture ledger')
+    lock=work/'WORKER.lock';lock.touch()
+    settings={'provider_source':{'commit':'a'*40}}
+    profile=dict(host_id='local',work_dir=str(work),slot_policy={'separate_task_resources':True})
+    prior=dict(resource_host='node-a',task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',
+               task_resource_peaks={'existing':{'peak_rss_bytes':300,'dp_workers':1}},target_slots=5)
+    central.write(work/'SLOT_STATE.json',prior)
+    monkeypatch.setattr(resources,'physical_resource_host',lambda clock=None:'node-a')
+    calls=[]
+    def recover(run_path,old,new,known,*,physical_host):
+        calls.append((run_path,physical_host))
+        if known.get('new',{}).get('peak_rss_bytes',0)>=400:return {}
+        return {'new':dict(peak_rss_bytes=400,dp_workers=1,observed_cpu_cores=0)}
+    monkeypatch.setattr(reuse,'_recover_completed_preparation_classes',recover)
+    args=(run,settings,{'local_worker':profile})
+    assert seed_prior_worker_resources(*args)==0 and not calls
+    with lock.open('rb') as stream:
+        fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert seed_prior_worker_resources(*args,resume_existing=True)==0 and not calls
+    assert seed_prior_worker_resources(*args,resume_existing=True)==1
+    state=read(work/'SLOT_STATE.json')
+    assert state['task_resource_peaks']['existing']['peak_rss_bytes']==300
+    assert state['task_resource_peaks']['new']['peak_rss_bytes']==400
+    assert state['target_slots']==5 and state['resource_host']=='node-a'
+    assert queue.read_bytes()==b'fixed fixture ledger'
+    assert seed_prior_worker_resources(*args,resume_existing=True)==0
+    monkeypatch.setattr(resources,'physical_resource_host',lambda clock=None:'node-b')
+    assert seed_prior_worker_resources(*args,resume_existing=True)==1
+    state=read(work/'SLOT_STATE.json')
+    assert set(state['task_resource_peaks'])=={'new'} and state['resource_host']=='node-b'
+    assert 'target_slots' not in state and queue.read_bytes()==b'fixed fixture ledger'
+
+
+def test_new_independent_run_checks_inconclusive_resources_of_every_compatible_predecessor(tmp_path,monkeypatch):
+    import rpe_hchain_preparation_reuse as reuse
+    from trottertracks.rpe_q3_resources import physical_resource_host
+    from trottertracks.rpe_q3_worker import read
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1')
+    settings=dict(plan={'sha256':'fixed'},provider_source={'commit':'a'*40})
+    run=tmp_path/'new'
+    profile=dict(host_id='local',work_dir=str(run/'worker'),slot_policy={'separate_task_resources':True},
+                 interpreter='/fixed/python',root='/fixed/provider',dp_workers=2)
+    kind='q3:count_dp:FULL_PF:fixed::7:26:4'
+    prior=[tmp_path/'first',tmp_path/'second']
+    for old in prior:
+        previous=dict(profile,work_dir=str(old/'worker'))
+        central.write(old/'ROUND.json',{'hchain':settings,'executor':{'distributed':{'local_worker':previous}}})
+        central.write(old/'LAUNCH.json',{'invocation_id':'ended'})
+        central.write(old/'EXIT.json',{'invocation_id':'ended'})
+        central.write(old/'worker/SLOT_STATE.json',dict(resource_host=physical_resource_host(),
+            task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',task_resource_peaks={}))
+    calls=[]
+    def recover(old,work,previous,*,physical_host):
+        assert physical_host is not None
+        calls.append(old)
+        return {kind:dict(peak_rss_bytes=100 if old==prior[0] else 200,dp_workers=2,observed_cpu_cores=0)}
+    monkeypatch.setattr(reuse,'_recover_inconclusive_resource_classes',recover)
+    assert reuse.seed_prior_worker_resources(run,settings,{'local_worker':profile},prior)==1
+    assert calls==prior
+    assert read(run/'worker/SLOT_STATE.json')['task_resource_peaks'][kind]['peak_rss_bytes']==200

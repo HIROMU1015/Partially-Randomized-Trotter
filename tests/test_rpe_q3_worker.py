@@ -1637,3 +1637,66 @@ def test_independent_prefix_budget_caps_only_resolved_execution(tmp_path):
     assert assignment['request']['execution_profile']['prefix_cache_max_bytes']==40*2**30
     del profile['prefix_cache_budget_bytes']
     assert W.validate_assignment(profile,assignment)['execution_profile']['prefix_cache_max_bytes']==40*2**30
+
+
+def test_independent_mailbox_move_keeps_owner_index_but_discards_foreign_aggregate(tmp_path,monkeypatch):
+    profile,assignment=fixture(str(tmp_path))
+    profile['host_id']=assignment['host_id']='local'
+    profile['mailbox_indexed_spool']=True
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1')
+    monkeypatch.setattr(W.Resources,'physical_resource_host',lambda clock=None:'node-a')
+    first=W.Worker(profile,'http://unused',metadata_fast=True)
+    try:
+        first._acquire(assignment)
+        active=set(first._indexed_active)
+        first._terminal_prefixes.add('fixture-prefix')
+        first._terminal_class_resources={'fixture':dict(state='TRANSFERRED',resource_class='fixture',
+            terminal_success=True,peak_rss_bytes=10**8,dp_workers=1)}
+        first._save_indexed_spool()
+    finally:first.close()
+    monkeypatch.setattr(W.Resources,'physical_resource_host',lambda clock=None:'node-b')
+    original=Path.glob
+    def no_scan(path,pattern):
+        if pattern=='*/*/ASSIGNMENT.json':raise AssertionError('node move scanned all terminal owners')
+        return original(path,pattern)
+    monkeypatch.setattr(Path,'glob',no_scan)
+    second=W.Worker(profile,'http://unused',metadata_fast=True)
+    try:
+        assert second._indexed_active==active
+        assert 'fixture-prefix' in second._terminal_prefixes
+        assert second._terminal_class_resources=={}
+        job=dict(terminal_success=True,resource_class='fixture',peak_rss_bytes=10**8,
+                 dp_workers=1,measurement_host='node-a')
+        second._cache_terminal_summary(second.work/'finished'/'attempt',job,None,None)
+        assert not second._terminal_class_resources
+        second._cache_terminal_summary(second.work/'local-done'/'attempt',
+            dict(job,measurement_host='node-b'),None,None)
+        assert second._terminal_class_resources['fixture']['peak_rss_bytes']==10**8
+    finally:second.close()
+
+
+def test_independent_peer_resource_reader_is_same_run_terminal_and_read_only(tmp_path, monkeypatch):
+    own=tmp_path/'independent-search/parts/own'; peer=own.parent/'peer'
+    kind='preparation:compile:HCHAIN_SCOPED:fixed:1:::HCHAIN_PRICE_LOAD_V1:shape:False:9:10:2:9'
+    profile=dict(interpreter='/fixed/python',preparation_profiles=[dict(stage='compile',
+        provider='HCHAIN_SCOPED',source_commit='fixed',profile=dict(task_cpu_count=1))])
+    for part in (own,peer):
+        (part/'worker').mkdir(parents=True)
+        W.atomic(part/'ROUND.json',dict(hchain={'fixed':True},executor={'distributed':{'local_worker':
+            dict(profile,work_dir=str(part/'worker'))}}))
+    path=peer/'worker/SLOT_STATE.json'
+    state=dict(resource_host='node-b',task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',
+               task_resource_peaks={kind:dict(peak_rss_bytes=100,dp_workers=1,observed_cpu_cores=.5)})
+    W.atomic(path,state)
+    worker=W.Worker.__new__(W.Worker);worker.work=own/'worker';worker._resource_host='node-a'
+    monkeypatch.setenv('RPE_PBS_PEER_RESOURCE_PARTS',json.dumps(['peer','own']))
+    original=path.read_bytes()
+    assert worker._peer_resource_samples()=={kind:dict(peak_rss_bytes=100,dp_workers=1)}
+    assert path.read_bytes()==original
+    for bad in (dict(state,resource_host='node-a'),dict(state,task_resource_peak_scope='RUNNING_OR_UNKNOWN'),
+                dict(state,resource_host=None)):
+        W.atomic(path,bad);worker._peer_resource_cache=None
+        assert worker._peer_resource_samples()=={}
+    W.atomic(path,state);worker._peer_resource_cache=None
+    monkeypatch.setenv('RPE_PBS_PEER_RESOURCE_PARTS',json.dumps(['../peer']))
+    assert worker._peer_resource_samples()=={}

@@ -1341,6 +1341,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='q3', predecessors=len(pbs_history),
                               recovered=len(recovered), transfer_cache_hits=transfer_cache.hits,
                               transfer_cache_misses=transfer_cache.misses,
+                              adopted_receipt_hits=getattr(getattr(transfer_cache,'adopted',None),'hits',0),
                               seconds=round(time.monotonic()-recovery_started, 3))), flush=True)
     del history_inputs
     distributed = spec["executor"]["distributed"]
@@ -1372,9 +1373,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         if predecessors:
             resource_settings = dict(settings, pbs_preparation_predecessors=[
                 *settings.get('pbs_preparation_predecessors', ()), *predecessors])
-    seed_prior_worker_resources(run, resource_settings, distributed,
-                                [(Path(root) / p).resolve() for p in spec['executor'].get('prior_run_dirs', ())])
-    if legacy is not None:
+    resource_prior_dirs=[(Path(root) / p).resolve() for p in spec['executor'].get('prior_run_dirs', ())]
+    if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1':
+        seed_prior_worker_resources(run,resource_settings,distributed,resource_prior_dirs,resume_existing=True)
+    else:
+        seed_prior_worker_resources(run,resource_settings,distributed,resource_prior_dirs)
+    if legacy is not None and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')!='1':
+        # Legacy Q3_MEMORY receipts have no physical-host binding. Retain
+        # their historical evidence, not measured local admission credit.
         legacy_io.seed_local_worker(legacy, distributed)
     # Runtime-only start fence: the durable graph and scientific scope never change.
     distributed = dict(distributed, hchain_initialize_priority=True)

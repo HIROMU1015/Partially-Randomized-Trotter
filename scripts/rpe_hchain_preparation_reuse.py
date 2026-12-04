@@ -312,20 +312,8 @@ def keeper_resource_predecessors(profile):
 
 
 def _resource_runtime(profile):
-    """Compare the actual runtime, not the worker's spool or transport location."""
-    from trottertracks.rpe_preparation_worker import preparation_profile_core
-    core = preparation_profile_core(profile)
-    for key in ('host_id', 'storage_limit', 'prefix_cache_directory', 'host_prefix_cache_directories',
-                'parallel_hchain_readiness', 'persist_resource_offer'):
-        core.pop(key, None)
-    for manifest, root in (('preparation_adapter_manifest', 'preparation_adapter_root'),
-                           ('adapter_manifest', 'adapter_root')):
-        if isinstance(core.get(manifest), dict) and core[manifest].get('files'):
-            # A release that changes only controller/transport code can use
-            # the same operational sample. Actual adapter bytes must match.
-            core[manifest] = core[manifest]['files']
-            core.pop(root, None)
-    return core
+    from trottertracks.rpe_q3_resources import resource_runtime
+    return resource_runtime(profile)
 
 
 def _compatible_resource_classes(previous, current, peaks, provider_commit):
@@ -356,7 +344,7 @@ def _compatible_resource_classes(previous, current, peaks, provider_commit):
     return result
 
 
-def _recover_inconclusive_resource_classes(prior, work, profile):
+def _recover_inconclusive_resource_classes(prior, work, profile, *, physical_host=None):
     """Re-read accepted operational receipts missing in an older slot cache."""
     from trottertracks import rpe_q3_resources as resources
     from trottertracks.rpe_q3_worker import safe_id
@@ -372,6 +360,12 @@ def _recover_inconclusive_resource_classes(prior, work, profile):
                 try:
                     attempt = work/safe_id(job_id)/safe_id(attempt_id)
                     if not (attempt/'Q3_EXECUTION_RESOURCES.json').is_file():
+                        continue
+                    # In an independent PBS RUN the logical host "local"
+                    # survives physical relocation. Bind each legacy receipt
+                    # to the actual compute node rather than the last slot host.
+                    if (physical_host is not None and resources.terminal_execution_host(
+                            attempt/'TRANSPORT_TIMING.jsonl',job_id,attempt_id)!=physical_host):
                         continue
                     outcome = _read(attempt/'OUTCOME.json')
                     if outcome.get('status') != 'INCONCLUSIVE':
@@ -410,29 +404,13 @@ def _recover_inconclusive_resource_classes(prior, work, profile):
 def _preparation_attempt_on_host(prior, method, job, attempt, physical_host):
     """Use the completed attempt's own timing, not the last slot-state host."""
     from trottertracks.rpe_q3_worker import safe_id
+    from trottertracks.rpe_q3_resources import terminal_execution_host
     job, attempt = safe_id(job), safe_id(attempt)
     paths = (prior/'distributed/transfers'/job/attempt/'TRANSPORT_TIMING.jsonl',
              prior/'jobs'/method/job/'TRANSPORT_TIMING.jsonl')
     for path in paths:
-        try:
-            if not path.is_file():
-                continue
-            if path.resolve() != path:
-                return False
-            with path.open() as stream:
-                rows = [json.loads(line) for line in stream]
-            assignments = [r for r in rows if r.get('event')=='WORKER_ASSIGNMENT_DURABLE']
-            starts = [r for r in rows if r.get('event')=='ADAPTER_PROCESS_START' and r.get('mode')=='execute']
-            ends = [r for r in rows if r.get('event')=='ADAPTER_PROCESS_END' and r.get('mode')=='execute']
-            if (len(assignments)!=1 or assignments[0].get('job_id')!=job
-                    or assignments[0].get('attempt_id')!=attempt
-                    or len(starts)!=1 or len(ends)!=1 or ends[0].get('returncode')!=0):
-                return False
-            clock=starts[0].get('clock_id')
-            return (isinstance(clock,str) and ':' in clock and clock.split(':',1)[0]==physical_host
-                    and ends[0].get('clock_id')==clock)
-        except (OSError,ValueError,TypeError,AttributeError):
-            return False
+        if path.is_file():
+            return terminal_execution_host(path,job,attempt)==physical_host
     return False
 
 
@@ -469,6 +447,7 @@ def _recover_completed_preparation_classes(prior, profile, current, known, *, ph
             runtime = rules[stage,source]
             cpu, peak = o['cpu_count'], o['peak_rss_bytes']
             if (o.get('completed') is not True or o.get('host') != profile['host_id']
+                    or o.get('physical_host_conflict') or o.get('physical_host') not in (None,physical_host)
                     or workload['provider'] != 'HCHAIN_SCOPED'
                     or workload['family'] != 'HCHAIN_PRICE_LOAD_V1'
                     or type(cpu) is not int or not 0 < cpu <= runtime.get('task_cpu_count',0)
@@ -522,15 +501,13 @@ def _recover_completed_preparation_classes(prior, profile, current, known, *, ph
     return result
 
 
-def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=()):
+def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=(), *, resume_existing=False):
     """Reuse successful terminal resource peaks from ended runs on this node.
 
     No scientific result, cost, owner, capacity decision or throughput state
     is transferred. A changed fixed plan/runtime or a different physical host
     starts with the ordinary measurement policy instead.
     """
-    from trottertracks.rpe_q3_timing import stamp
-    from trottertracks.rpe_q3_worker import atomic
     run = Path(run).resolve()
     profile = distributed.get('local_worker') or {}
     if not (profile.get('slot_policy') or {}).get('separate_task_resources') or not profile.get('work_dir'):
@@ -538,23 +515,59 @@ def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=()):
     work = Path(profile['work_dir']).resolve()
     if not work.is_relative_to(run):
         return 0  # do not seed a shared/live worker directory
+    existing=(run/'distributed/QUEUE.sqlite3').is_file()
+    if existing and not resume_existing:
+        return 0
+    # The independent controller runs under its part OWNER lock. Keep the
+    # worker's ordinary exclusive lock too if a previous spool exists.
+    with ExitStack() as owner:
+        lock=work/'WORKER.lock'
+        if lock.exists():
+            import fcntl
+            try:
+                if lock.is_symlink() or not lock.is_file():
+                    return 0
+                stream=owner.enter_context(lock.open('r+b'))
+                fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except OSError:
+                return 0
+        return _seed_prior_worker_resources(run,settings,distributed,prior_run_dirs,work,profile,
+                                            existing=existing)
+
+
+def _seed_prior_worker_resources(run,settings,distributed,prior_run_dirs,work,profile,*,existing):
+    from trottertracks.rpe_q3_worker import atomic
+    from trottertracks.rpe_q3_resources import physical_resource_host, slot_resource_host
     predecessors = [Path(p).resolve() for p in prior_run_dirs if _positive_end(Path(p))]
     for reference in settings.get('pbs_preparation_predecessors', ()):
         try:
             predecessors.append(ended_pbs_preparation_part(reference))
         except (OSError, ValueError, KeyError, TypeError):
             continue
-    host = stamp()['clock_id'].split(':', 1)[0]
+    host = physical_resource_host()
+    if host is None:return 0
     path = work/'SLOT_STATE.json'
     try:
         current = _read(path) if path.is_file() else {}
     except (OSError, ValueError):
         return 0  # existing state handling remains the worker's responsibility
-    if not isinstance(current, dict) or (run/'distributed/QUEUE.sqlite3').is_file():
-        return 0  # same-run Resume retains its own worker state
+    if not isinstance(current,dict):
+        return 0
+    saved_host=slot_resource_host(current)
+    independent=os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1'
+    if saved_host!=host and (saved_host is not None or independent):
+        # Worker will cold-start on the new node; only verified local
+        # measurements recovered below may replace foreign state.
+        current={}
     merged = dict(current.get('task_resource_peaks') or {}) if (
         current.get('task_resource_peak_scope') == 'SUCCESSFUL_TERMINAL_ONLY' or not current.get('schema')) else {}
     inherited = set()
+    if existing:
+        for kind,sample in _recover_completed_preparation_classes(run,profile,profile,merged,physical_host=host).items():
+            entry=merged.setdefault(kind,{})
+            for metric,value in sample.items():
+                entry[metric]=max(entry.get(metric,0),value)
+            inherited.add(kind)
     for prior in dict.fromkeys(predecessors):
         if prior == run:
             continue
@@ -571,15 +584,18 @@ def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=()):
                 continue
             state = _read(old_work/'SLOT_STATE.json')
             if (state.get('task_resource_peak_scope') != 'SUCCESSFUL_TERMINAL_ONLY' or
-                    state.get('decision_clock', {}).get('clock_id', '').split(':', 1)[0] != host):
+                    slot_resource_host(state) != host):
                 continue
             peaks = deepcopy(state.get('task_resource_peaks', {}))
             # Older workers excluded completed INCONCLUSIVE jobs. Recover
             # their bound resource receipts on this same ended allocation
             # before applying the existing fixed-runtime class checks.
-            if (_resource_runtime(previous) == _resource_runtime(profile)
+            # Same-RUN startup supplements the missing preparation samples
+            # without reopening every old Q3 INCONCLUSIVE receipt.
+            if (not existing and _resource_runtime(previous) == _resource_runtime(profile)
                     and previous.get('route_profiles') == profile.get('route_profiles')):
-                for kind, measured in _recover_inconclusive_resource_classes(prior, old_work, previous).items():
+                for kind, measured in _recover_inconclusive_resource_classes(
+                        prior, old_work, previous, physical_host=host if independent else None).items():
                     entry = peaks.setdefault(kind, {})
                     for metric, value in measured.items():
                         entry[metric] = max(entry.get(metric, 0), value)
@@ -592,11 +608,11 @@ def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=()):
                     entry[metric]=max(entry.get(metric,0),value)
             samples = _compatible_resource_classes(previous, profile, peaks, settings['provider_source']['commit'])
             for kind, sample in samples.items():
-                existing = dict(merged.get(kind, {}))
+                combined = dict(merged.get(kind, {}))
                 for metric, value in sample.items():
-                    existing[metric] = max(existing.get(metric, 0), value)
-                if existing != merged.get(kind):
-                    merged[kind] = existing
+                    combined[metric] = max(combined.get(metric, 0), value)
+                if combined != merged.get(kind):
+                    merged[kind] = combined
                     inherited.add(kind)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue  # missing optional telemetry is never a start fence
@@ -604,7 +620,7 @@ def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=()):
         try:
             work.mkdir(parents=True, exist_ok=True)
             atomic(path, dict(current, task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',
-                              task_resource_peaks=merged,
+                              resource_host=host,task_resource_peaks=merged,
                               inherited_resource_classes=sorted(set(current.get('inherited_resource_classes', ())) | inherited)))
         except OSError:
             return 0

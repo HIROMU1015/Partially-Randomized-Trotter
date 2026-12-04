@@ -259,23 +259,51 @@ def resource_snapshot(profile, *, proc_root='/proc', cgroup_root='/sys/fs/cgroup
         observational_only=True)
 
 
-def owned_tree_sample(pid, *, proc_root='/proc'):
+def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False):
     """Sample only explicitly owned supervisor/child PIDs, without process scans."""
     proc = Path(proc_root); todo = [pid]; seen = set(); rss = 0; hwm = 0; cpu = 0.
     ticks = os.sysconf('SC_CLK_TCK')
     cpu_identity={};consistent=True
+    pss=0; swap_pss=0; pss_complete=bool(include_pss)
+    child_sets={}
+    def children(directory):
+        if not include_pss:
+            return set(map(int, (_read(directory/'task'/directory.name/'children') or '').split()))
+        # Any thread may create a subprocess. An unreadable thread makes
+        # this physical-memory sample incomplete rather than artificially low.
+        result=set()
+        for thread in (directory/'task').iterdir():
+            value=_read(thread/'children')
+            if value is None:raise OSError('unreadable children')
+            result.update(map(int,value.split()))
+        return result
     while todo:
         current = todo.pop()
         if type(current) is not int or current <= 0 or current in seen: continue
         seen.add(current)
         directory = proc/str(current)
-        current_rss=current_hwm=0
+        current_rss=current_hwm=current_swap=0
         for line in (_read(directory/'status') or '').splitlines():
             if line.startswith('VmRSS:'):
                 current_rss=int(line.split()[1])*1024
             elif line.startswith('VmHWM:'):
                 current_hwm=int(line.split()[1])*1024
+            elif line.startswith('VmSwap:'):
+                current_swap=int(line.split()[1])*1024
         rss+=current_rss
+        if include_pss and current_rss:
+            rollup=_read(directory/'smaps_rollup')
+            try:
+                value=next(int(line.split()[1])*1024 for line in (rollup or '').splitlines()
+                           if line.startswith('Pss:'))
+                if value<=0:raise ValueError('empty PSS')
+                pss+=value
+                # PSS is resident memory; reserve swapped pages as possible
+                # future residency as well. Older kernels fall back to VmSwap.
+                swap_pss+=next((int(line.split()[1])*1024 for line in (rollup or '').splitlines()
+                                if line.startswith('SwapPss:')),current_swap)
+            except (StopIteration,ValueError,IndexError):
+                pss_complete=False
         # Individual high-water marks need not be simultaneous. Keep this
         # diagnostic separate from the sampled aggregate RSS peak.
         hwm+=max(current_rss,current_hwm)
@@ -288,8 +316,12 @@ def owned_tree_sample(pid, *, proc_root='/proc'):
                 cpu_identity[current]=(values[1],values[13],values[14],values[19])
             except (IndexError,ValueError):consistent=False
         else:consistent=False
-        try: todo.extend(map(int, (_read(directory/'task'/str(current)/'children') or '').split()))
-        except ValueError:consistent=False
+        try:
+            owned_children=children(directory)
+            todo.extend(owned_children)
+            if include_pss:child_sets[current]=owned_children
+        except (OSError,ValueError):
+            consistent=False;pss_complete=False
     # Reaping a child during traversal can move its CPU into the parent's
     # cumulative child counter. Never learn a peak from such a mixed sample.
     for current,identity in cpu_identity.items():
@@ -298,8 +330,107 @@ def owned_tree_sample(pid, *, proc_root='/proc'):
             values=text.rsplit(')',1)[1].split()
             if (values[1],values[13],values[14],values[19])!=identity:consistent=False
         except (AttributeError,IndexError):consistent=False
+        if include_pss:
+            try:
+                if children(proc/str(current))!=child_sets.get(current):pss_complete=False
+            except (OSError,ValueError):pss_complete=False
     return dict(rss_bytes=rss,rss_high_water_sum_bytes=hwm,cpu_seconds=cpu,
-                sampled_pids=len(seen),cpu_sample_consistent=consistent and bool(cpu_identity))
+                sampled_pids=len(seen),cpu_sample_consistent=consistent and bool(cpu_identity),
+                **({'pss_bytes':pss if pss_complete and consistent and pss>0 and bool(cpu_identity) else None,
+                    'swap_pss_bytes':swap_pss if pss_complete and consistent and pss>0 and bool(cpu_identity) else None}
+                   if include_pss else {}))
+
+
+PSS_SAMPLE_INTERVAL = 5.
+PSS_SAMPLE_MAX_AGE = 12.
+PSS_HISTORY_POINTS = 8
+
+
+def pss_sample_due(previous, observed):
+    old=previous.get('pss_last_attempt') or {}
+    return (old.get('clock_id')!=observed['clock_id']
+            or observed['monotonic']-old.get('monotonic',float('-inf'))>=PSS_SAMPLE_INTERVAL)
+
+
+def owned_pss_observation(sample, previous, observed):
+    """Record complete physical-memory samples separately from summed RSS.
+
+    Missing or partial tree reads are never treated as a small PSS. A recent
+    valid sample may be reused between scheduled polls, but not after a failed read.
+    """
+    last=previous.get('pss_last_attempt') or {}
+    history=list(previous.get('pss_history') or ())
+    if last.get('clock_id')!=observed['clock_id']:
+        history=[];last={}
+    peak=previous.get('peak_pss_bytes',0)
+    charge_peak=previous.get('peak_pss_charge_bytes',0)
+    count=previous.get('pss_samples',0)
+    current=previous.get('current_pss_bytes') if history else None
+    charge=previous.get('current_pss_charge_bytes') if history else None
+    swap=previous.get('current_swap_pss_bytes') if history else None
+    if 'pss_bytes' in sample:
+        last=dict(clock_id=observed['clock_id'],monotonic=observed['monotonic'])
+        value=sample['pss_bytes']
+        current=charge=swap=None
+        if type(value) is int and value>0:
+            swap=sample.get('swap_pss_bytes') or 0
+            current=value;charge=value+swap;peak=max(peak,value);charge_peak=max(charge_peak,charge);count+=1
+            history=(history+[dict(clock_id=last['clock_id'],monotonic=last['monotonic'],bytes=charge)])[-PSS_HISTORY_POINTS:]
+        else:
+            history=[]  # require a new complete window for dynamic admission
+    elif not last or observed['monotonic']-last.get('monotonic',0)>PSS_SAMPLE_MAX_AGE:
+        current=charge=swap=None
+    if not last and not peak:return {}
+    return dict(current_pss_bytes=current,current_swap_pss_bytes=swap,current_pss_charge_bytes=charge,
+                peak_pss_bytes=peak,peak_pss_charge_bytes=charge_peak,pss_samples=count,
+                pss_last_attempt=last,pss_history=history)
+
+
+def _valid_pss_peak(sample):
+    peak=sample.get('peak_pss_bytes')
+    charge=sample.get('peak_pss_charge_bytes',peak)
+    count=sample.get('pss_samples')
+    if (type(peak) is int and peak>0 and type(charge) is int and charge>=peak
+            and type(count) is int and count>=2):
+        return peak,charge,count
+    return None
+
+
+def terminal_memory_metrics(previous, receipt, attempt=None):
+    """Optional successful telemetry; do not replace stored RSS or result bytes."""
+    result={}
+    valid=[values for sample in (previous,receipt) if (values:=_valid_pss_peak(sample))]
+    if valid:
+        peak,charge,samples=map(max,zip(*valid))
+        result.update(peak_pss_bytes=peak,peak_pss_charge_bytes=charge,pss_samples=samples)
+    wall=_positive(receipt.get('max_wall_seconds')) or _positive(receipt.get('wall_seconds'))
+    if wall is None and attempt is not None:
+        try:
+            returned=json.loads((Path(attempt)/'PROCESS_RETURN.json').read_bytes())
+            if returned.get('returncode')==0 and returned.get('signal') is None:
+                wall=_positive(returned.get('wall_seconds'))
+        except (OSError,ValueError,TypeError):pass
+    wall=max(wall or 0,_positive(previous.get('max_wall_seconds')) or 0)
+    if wall>0:result['max_wall_seconds']=wall
+    return result
+
+
+def _allocation_memory_view(sample, *, active=False, clock=None):
+    """Return a private arithmetic view; its internal RSS key is an effective
+    memory charge, never written back into the recorded RSS sample."""
+    result=dict(sample, memory_basis='RSS_FALLBACK')
+    valid=_valid_pss_peak(sample)
+    if valid:
+        _,peak,_=valid
+        if not active:
+            result.update(peak_rss_bytes=peak,memory_basis='PSS')
+        else:
+            last=sample.get('pss_last_attempt') or {};current=sample.get('current_pss_charge_bytes',sample.get('current_pss_bytes'))
+            if (type(current) is int and current>0 and clock
+                    and last.get('clock_id')==clock.get('clock_id')
+                    and 0<=clock['monotonic']-last.get('monotonic',-1)<=PSS_SAMPLE_MAX_AGE):
+                result.update(peak_rss_bytes=max(peak,current),current_rss_bytes=sample.get('current_pss_bytes') or current,memory_basis='PSS')
+    return result
 
 
 def owned_cpu_observation(sample,previous,observed,*,window_seconds=0):
@@ -336,7 +467,7 @@ def child_cpu_seconds():
 
 
 @contextmanager
-def sample_q3_execution(pid, enabled, *, interval=.25):
+def sample_q3_execution(pid, enabled, *, interval=.25, measure_pss=False):
     """Observe only the adapter owned by the current attempt; one final record."""
     if not enabled:
         yield None
@@ -344,9 +475,18 @@ def sample_q3_execution(pid, enabled, *, interval=.25):
     stop = threading.Event()
     sample = dict(peak_rss_bytes=0, samples=0)
     def observe():
+        last_pss=float('-inf')
         while not stop.is_set():
             try:
-                observed=owned_tree_sample(pid)
+                now=time.monotonic(); measure=measure_pss and now-last_pss>=2*PSS_SAMPLE_INTERVAL
+                observed=owned_tree_sample(pid, include_pss=measure)
+                if measure:
+                    last_pss=now
+                    value=observed.get('pss_bytes')
+                    if type(value) is int and value>0:
+                        sample['peak_pss_bytes']=max(sample.get('peak_pss_bytes',0),value)
+                        sample['peak_pss_charge_bytes']=max(sample.get('peak_pss_charge_bytes',0),value+(observed.get('swap_pss_bytes') or 0))
+                        sample['pss_samples']=sample.get('pss_samples',0)+1
                 rss=observed['rss_bytes']
                 sample['rss_high_water_sum_bytes']=max(sample.get('rss_high_water_sum_bytes',0),observed.get('rss_high_water_sum_bytes',rss))
                 if rss > 0:
@@ -664,7 +804,7 @@ def runtime_cpu_footprint(runtime, *, request=None, evaluator=None, library_thre
     return max(int(runtime.get('dp_workers') or 1) * library_threads, task_cpus)
 
 
-def owned_preparation_observation(attempt, assignment, profile, peak):
+def owned_preparation_observation(attempt, assignment, profile, peak, *, memory_sample=None):
     """Read only size/usage from this attempt; no new result or raw file is made."""
     request = assignment['request']; prep = request.get('preparation') or {}
     if not prep or type(peak) is not int or peak <= 0:return None
@@ -711,6 +851,9 @@ def owned_preparation_observation(attempt, assignment, profile, peak):
         if type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed > 0:
             observation['elapsed_seconds'] = elapsed
     except (OSError, ValueError, TypeError):pass
+    if observation.get('completed') is True and memory_sample is not None:
+        observation.update({k:v for k,v in terminal_memory_metrics(memory_sample,{},None).items()
+                            if k in ('peak_pss_bytes','peak_pss_charge_bytes','pss_samples')})
     return observation
 
 def _near_scale_envelope(target, samples, *, margin=1.0):
@@ -737,7 +880,7 @@ def _near_scale_envelope(target, samples, *, margin=1.0):
     return margin * max(estimates)
 
 
-def preparation_forecast(request, observations, *, cpu_count=None, host=None):
+def preparation_forecast(request, observations, *, cpu_count=None, host=None, prefer_pss=False):
     """Conservative envelope from comparable owned attempts, including partial peaks.
 
     Time only uses completed observations. Storage is based on unique path
@@ -747,7 +890,7 @@ def preparation_forecast(request, observations, *, cpu_count=None, host=None):
     if not observations:return {}
     target = preparation_workload(request)
     if target is None:return {}
-    return _preparation_forecast(target, observations, cpu_count=cpu_count, host=host)
+    return _preparation_forecast(target, observations, cpu_count=cpu_count, host=host, prefer_pss=prefer_pss)
 
 
 _FORECAST_FIELDS = ('family', 'shape', 'provider', 'stage', 'source', 'parallel_axes')
@@ -773,8 +916,8 @@ class PreparationForecastIndex:
     @staticmethod
     def _cache(samples):
         @lru_cache(maxsize=512)
-        def forecast(target_json,cpu_count,host):
-            return _preparation_forecast(json.loads(target_json),samples,cpu_count=cpu_count,host=host)
+        def forecast(target_json,cpu_count,host,prefer_pss):
+            return _preparation_forecast(json.loads(target_json),samples,cpu_count=cpu_count,host=host,prefer_pss=prefer_pss)
         return forecast
 
     def with_updates(self, changed):
@@ -797,16 +940,16 @@ class PreparationForecastIndex:
             result.group_caches[group]=self._cache(result.groups[group])
         return result
 
-    def forecast(self, request, *, cpu_count=None, host=None):
-        return self.forecast_workload(preparation_workload(request),cpu_count=cpu_count,host=host)
+    def forecast(self, request, *, cpu_count=None, host=None, prefer_pss=False):
+        return self.forecast_workload(preparation_workload(request),cpu_count=cpu_count,host=host,prefer_pss=prefer_pss)
 
-    def forecast_workload(self, target, *, cpu_count=None, host=None):
+    def forecast_workload(self, target, *, cpu_count=None, host=None, prefer_pss=False):
         if not target:return {}
         cache=self.group_caches.get(_forecast_group(target))
-        return dict(cache(json.dumps(target,sort_keys=True,separators=(',',':')),cpu_count,host)) if cache else {}
+        return dict(cache(json.dumps(target,sort_keys=True,separators=(',',':')),cpu_count,host,prefer_pss)) if cache else {}
 
 
-def comparable_preparation_memory(request, observations, *, cpu_count, host, runtime_sha256=None):
+def comparable_preparation_memory(request, observations, *, cpu_count, host, runtime_sha256=None, prefer_pss=False):
     """Replace only a cold full-node fallback using a completed comparable trial.
 
     Smaller workloads, partial peaks and another host/runtime are insufficient
@@ -815,7 +958,7 @@ def comparable_preparation_memory(request, observations, *, cpu_count, host, run
     target = preparation_workload(request)
     if target is None or not host or not observations:
         return None
-    upper = []
+    upper = []; physical = []
     for item in observations:
         sample = item.get('workload') or {}
         if (item.get('host') != host or item.get('completed') is not True
@@ -831,11 +974,15 @@ def comparable_preparation_memory(request, observations, *, cpu_count, host, run
         peak = item.get('peak_rss_bytes')
         if type(peak) is int and peak > 0:
             upper.append(math.ceil(1.5*peak))
-    return max(upper, default=None)
+        view=_allocation_memory_view(item)
+        if prefer_pss and view.get('memory_basis')=='PSS':
+            physical.append(math.ceil(1.5*view['peak_rss_bytes']))
+    return max(physical or upper, default=None)
 
 
-def _preparation_forecast(target, observations, *, cpu_count=None, host=None):
+def _preparation_forecast(target, observations, *, cpu_count=None, host=None, prefer_pss=False):
     forecasts = {}; legacy_storage=[]; matching_storage=[];memory_samples=[];layout_memory=[];time_samples=[]
+    pss_layout=[];pss_other=[]
     keys = _FORECAST_FIELDS
     def add(key, value):
         forecasts[key] = max(forecasts.get(key, 0), math.ceil(value))
@@ -854,6 +1001,12 @@ def _preparation_forecast(target, observations, *, cpu_count=None, host=None):
                 layout_memory.append(item)
             elif not sample.get('df_event_layout'):
                 memory_samples.append(item)
+            view=_allocation_memory_view(observation)
+            if (prefer_pss and observation.get('completed') is True and observation.get('host')==host
+                    and view.get('memory_basis')=='PSS'):
+                physical=(sample['peak_units'], view['peak_rss_bytes']/active*target_active)
+                if target.get('df_event_layout')==sample.get('df_event_layout'):pss_layout.append(physical)
+                elif not sample.get('df_event_layout'):pss_other.append(physical)
         stored = observation.get('unique_event_bytes'); units = observation.get('stored_path_units')
         if type(stored) is int and stored > 0 and type(units) is int and units > 0:
             estimate = stored * target['path_units']/units
@@ -875,7 +1028,11 @@ def _preparation_forecast(target, observations, *, cpu_count=None, host=None):
                 time_samples.append((sample['total_units'], elapsed * max(1, workers/(cpu_count or workers)),
                                      sample.get('df_event_layout') == target.get('df_event_layout')))
     comparable_layout = any(.5 <= size/target['peak_units'] <= 2 for size,_ in layout_memory)
-    if estimate := _near_scale_envelope(target['peak_units'], layout_memory if comparable_layout else layout_memory+memory_samples, margin=1.5):
+    comparable_pss=any(.5 <= size/target['peak_units'] <= 2 for size,_ in pss_layout)
+    physical=_near_scale_envelope(target['peak_units'],pss_layout if comparable_pss else pss_layout+pss_other,margin=1.5)
+    if physical is not None:
+        add('memory_bytes',physical)
+    elif estimate := _near_scale_envelope(target['peak_units'], layout_memory if comparable_layout else layout_memory+memory_samples, margin=1.5):
         add('memory_bytes', estimate)
     matching_times = [(size,value) for size,value,matching in time_samples if matching]
     timed = matching_times if any(.5 <= size/target['total_units'] <= 2 for size,_ in matching_times) else [(size,value) for size,value,_ in time_samples]
@@ -1068,7 +1225,7 @@ def _adjacent_q3_trial_memory(measured, kind, configured):
     workers, rounds, bits = map(int, fields[5:])
     if workers < 1 or rounds < 2 or bits < 1:
         return baseline
-    estimates, wider = [], []
+    estimates, wider, physical, physical_wider = [], [], [], []
     for previous, sample in measured.items():
         old = previous.split(':')
         peak = sample.get('peak_rss_bytes', 0)
@@ -1080,8 +1237,12 @@ def _adjacent_q3_trial_memory(measured, kind, configured):
             continue
         # One bit of growth gives up to 4x table growth, including the
         # existing 1.5x margin. A no-smaller measurement needs only that margin.
-        (estimates if old_workers == workers else wider).append(math.ceil(peak * (6 if old_bits < bits else 1.5)))
-    estimate = max(estimates or wider, default=0)
+        estimate=math.ceil(peak * (6 if old_bits < bits else 1.5))
+        if sample.get('memory_basis')=='PSS':
+            (physical if old_workers==workers else physical_wider).append(estimate)
+        else:
+            (estimates if old_workers==workers else wider).append(estimate)
+    estimate = max(physical or estimates or physical_wider or wider, default=0)
     if baseline and estimate:
         return min(baseline, estimate)  # retain existing configured policy
     return estimate or baseline
@@ -1338,13 +1499,226 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
     return result
 
 
-def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None):
+def resource_runtime(profile):
+    """Compare execution profiles independently of spool and transport paths."""
+    from .rpe_preparation_worker import preparation_profile_core
+    core = preparation_profile_core(profile)
+    for key in ('host_id', 'storage_limit', 'prefix_cache_directory', 'host_prefix_cache_directories',
+                'parallel_hchain_readiness', 'persist_resource_offer'):
+        core.pop(key, None)
+    for manifest, root in (('preparation_adapter_manifest', 'preparation_adapter_root'),
+                           ('adapter_manifest', 'adapter_root')):
+        if isinstance(core.get(manifest), dict) and core[manifest].get('files'):
+            core[manifest] = core[manifest]['files']
+            core.pop(root, None)
+    return core
+
+
+def peer_resource_samples(previous, current, peaks):
+    """Only compatible terminal classes; foreign CPU rates never transfer."""
+    def stages(profile):
+        return {(r['stage'], r.get('source_commit')):resource_runtime(r['profile'])
+                for r in profile.get('preparation_profiles', ()) if r.get('provider')=='HCHAIN_SCOPED'}
+    old, new = stages(previous), stages(current)
+    q3_same = (resource_runtime(previous)==resource_runtime(current)
+               and previous.get('route_profiles')==current.get('route_profiles'))
+    result = {}
+    for kind, sample in peaks.items():
+        fields = kind.split(':')
+        if _detailed_hchain_price_class(kind) and fields[1]=='compile':
+            key = (fields[1],fields[3])
+            if key not in new or old.get(key)!=new[key]:
+                continue
+        elif not (len(fields)==8 and fields[:2]==['q3','count_dp'] and q3_same):
+            continue
+        peak, cpu = sample.get('peak_rss_bytes'), sample.get('dp_workers')
+        if type(peak) is int and peak>0 and type(cpu) is int and cpu>0:
+            result[kind]=dict(peak_rss_bytes=peak,dp_workers=cpu)
+    return result
+
+
+def peer_trial_reservations(samples, waiting, known, occupied, previous, measured, resources):
+    """Foreign terminal observations propose one trial per class, never a local peak.
+
+    Persist reservations only for offers/owned attempts so losing a sibling
+    receipt cannot undercharge an already admitted job. After a nonmeasured
+    exit, stop borrowing that class until normal local measurement succeeds.
+    """
+    saved = previous.get('peer_resource_trials') or {}
+    fallback = {k for k in previous.get('peer_resource_fallback', ())
+                if not measured.get(k, {}).get('peak_rss_bytes')}
+    owners = {j['resource_class'] for j in occupied if j.get('resource_class')}
+    for kind, trial in saved.items():
+        if trial.get('active') and kind not in owners and not measured.get(kind,{}).get('peak_rss_bytes'):
+            fallback.add(kind)
+    reservations = {}
+    if resources.get('allocation_bounds_complete') is False:
+        samples = {}
+    candidates = list(dict.fromkeys([*sorted(owners),*waiting]))
+    # An exact runtime's larger-shot receipt can reserve a smaller-shot
+    # count-DP trial. The peer CPU rate is still not a local measurement.
+    peer_q3 = comparable_q3_class_reservations(samples,candidates)
+    for kind in candidates:
+        old = saved.get(kind,{}) if kind in owners else {}
+        if (measured.get(kind,{}).get('peak_rss_bytes') or kind in fallback
+                or known.get(kind,{}).get('peak_rss_bytes') and not old):
+            continue
+        sample = samples.get(kind) or peer_q3.get(kind)
+        estimate = 2*sample['peak_rss_bytes'] if sample else 0
+        cpus = sample['dp_workers'] if sample else 0
+        if not estimate and (layout := _detailed_hchain_price_class(kind)) and layout[0][1]=='compile':
+            # The established nearby-shape 4x margin already includes
+            # workload growth; the ordinary packer adds its 1.5x headroom.
+            estimate = _nearby_compile_shape_peak(samples,layout) or 0
+            cpus = int(layout[0][4])
+        estimate = max(estimate,old.get('peak_rss_bytes',0),known.get(kind,{}).get('peak_rss_bytes',0))
+        cpus = max(cpus,old.get('dp_workers',0),known.get(kind,{}).get('dp_workers',0))
+        if not estimate or not cpus:
+            continue
+        # Keep a running reservation even if pressure subsequently increased.
+        if kind not in owners and (math.ceil(estimate*1.5)>(resources.get('allowed_memory_bytes') or 0)
+                                   or cpus>(resources.get('allowed_cpu_count') or 0)):
+            continue
+        reservations[kind]=dict(peak_rss_bytes=estimate,dp_workers=cpus,declared_cpu=cpus)
+    return reservations, fallback
+
+
+def physical_resource_host(clock=None):
+    """Physical hostname, excluding the per-boot timing identity."""
+    clock=stamp() if clock is None else clock
+    value=clock.get('clock_id') if isinstance(clock,dict) else None
+    return value.split(':',1)[0] if isinstance(value,str) and ':' in value and value.split(':',1)[0] else None
+
+
+def slot_resource_host(state):
+    return state.get('resource_host') or physical_resource_host(state.get('decision_clock') or {})
+
+
+def terminal_execution_host(path, job_id, attempt_id):
+    """Identify the physical host of an exact successful execute receipt."""
+    path=Path(path)
+    try:
+        if not path.is_file() or path.resolve()!=path:
+            return None
+        with path.open() as stream:
+            rows=[json.loads(line) for line in stream]
+        assigned=[r for r in rows if r.get('event')=='WORKER_ASSIGNMENT_DURABLE']
+        starts=[r for r in rows if r.get('event')=='ADAPTER_PROCESS_START' and r.get('mode')=='execute']
+        ends=[r for r in rows if r.get('event')=='ADAPTER_PROCESS_END' and r.get('mode')=='execute']
+        if (len(assigned)!=1 or assigned[0].get('job_id')!=job_id or assigned[0].get('attempt_id')!=attempt_id
+                or len(starts)!=1 or len(ends)!=1 or ends[0].get('returncode')!=0
+                or starts[0].get('clock_id')!=ends[0].get('clock_id')):
+            return None
+        return physical_resource_host(starts[0])
+    except (OSError,ValueError,TypeError,AttributeError):
+        return None
+
+
+def _light_task_duration(kind, measured, forecasts, policy):
+    # Use the slower of exact successful class measurements and the current
+    # workload forecast; double the estimate for the short backfill window.
+    times=[_positive(measured.get(kind,{}).get('max_wall_seconds')),
+           _positive(forecasts.get(kind))]
+    available=[x for x in times if x is not None]
+    if not available:return None
+    duration=max(5.,2*max(available))
+    window=_positive(policy.get('dynamic_backfill_max_seconds',60))
+    return duration if window and duration<=window else None
+
+
+def _growth_bounded_light_backfill(isolated, waiting, measured, effective, jobs, resources, policy, feedback, clock):
+    """Allow only measured short work beside one unknown, already-owned Q3.
+
+    Charge each light class's full peak and an upper estimate for growth over
+    its duration. Actual host/cgroup available memory and CPU are rechecked
+    on every offer. A declining offer drains; it never terminates an owner.
+    """
+    if (not policy.get('pss_memory_accounting') or not policy.get('dynamic_cold_q3_backfill')
+            or resources.get('allocation_bounds_complete') is False
+            or not feedback.get('mixed_task_class_quotas')):
+        return None
+    occupied=[j for j in jobs if j['state'] in OCCUPIED]
+    unknown=[j for j in occupied if j.get('resource_class')==isolated]
+    if len(unknown)!=1 or not isolated.startswith('q3:') or unknown[0]['state']!='RUNNING':
+        return None
+    lead=unknown[0]
+    if lead.get('memory_basis')!='PSS':return None
+    history=lead.get('pss_history') or ()
+    recent=[x for x in history if x.get('clock_id')==clock['clock_id']
+            and 0<=clock['monotonic']-x.get('monotonic',-1)<=40
+            and type(x.get('bytes')) is int and x['bytes']>0]
+    if len(recent)<3 or recent[-1]['monotonic']-recent[0]['monotonic']<8:
+        return None
+    if clock['monotonic']-recent[-1]['monotonic']>PSS_SAMPLE_MAX_AGE:return None
+    rates=[];jumps=[]
+    for a,b in zip(recent,recent[1:]):
+        dt=b['monotonic']-a['monotonic']
+        if dt<=0 or dt>PSS_SAMPLE_MAX_AGE:return None
+        delta=max(0,b['bytes']-a['bytes']);rates.append(delta/dt);jumps.append(delta)
+    total=_positive(resources.get('allowed_memory_bytes'));cpu=_positive(resources.get('allowed_cpu_count'))
+    available=[resources[k] for k in ('remaining_group_memory_bytes','machine_mem_available_bytes')
+               if type(resources.get(k)) is int and resources[k]>=0]
+    if not total or not cpu or not available:return None
+    forecasts=feedback.get('ready_task_class_seconds_upper') or {}
+    # Keep an extra margin for phase changes/other host users, independent
+    # of the extrapolated incremental allocation. No artificial cap on the
+    # running Q3 or any scientific trial is imposed.
+    safety=max(1024**3,.10*total)
+    growth_floor=max(2*1024**3,.20*total,2*max(jumps,default=0))
+    rate=2*max(rates,default=0.)
+    free=min(min(available),total-sum(max(0,j.get('current_rss_bytes',0) or 0) for j in occupied))-safety
+    free-=max(0,(lead.get('current_pss_charge_bytes') or lead['current_rss_bytes'])-lead['current_rss_bytes'])
+    free_cpu=cpu-_class_cpu_charge(lead,cpu)
+    active_window=0.
+    for job in occupied:
+        if job is lead:continue
+        kind=job.get('resource_class');sample=measured.get(kind,{})
+        duration=_light_task_duration(kind,measured,forecasts,policy)
+        if not sample.get('peak_rss_bytes') or duration is None:return None
+        footprint=effective.get(kind,sample)
+        reserved=max(math.ceil(1.5*footprint['peak_rss_bytes']),footprint.get('trial_reservation_bytes',0),job.get('declared_memory_bytes',0))
+        free-=max(0,reserved-max(0,job.get('current_rss_bytes',0) or 0))
+        free_cpu-=_class_cpu_charge(footprint,cpu)
+        active_window=max(active_window,duration)
+    quotas={};used=0.;window=active_window
+    explicit=policy.get('max_slots')
+    for kind in waiting:
+        if kind==isolated:continue
+        sample=measured.get(kind,{});duration=_light_task_duration(kind,measured,forecasts,policy)
+        if not sample.get('peak_rss_bytes') or duration is None:continue
+        footprint=effective.get(kind,sample)
+        charge=max(math.ceil(1.5*footprint['peak_rss_bytes']),footprint.get('trial_reservation_bytes',0))
+        # Only light classes, with a footprint conservative relative to this
+        # allocation, may be introduced during an unknown phase.
+        if charge>.10*total:continue
+        cpus=_class_cpu_charge(footprint,cpu);new_window=max(window,duration)
+        growth=max(growth_floor,rate*new_window)
+        if (free_cpu<cpus or used+charge+growth>free
+                or type(explicit) is int and len(occupied)+sum(quotas.values())>=explicit):continue
+        quotas[kind]=quotas.get(kind,0)+1;used+=charge;free_cpu-=cpus;window=new_window
+    if not quotas:return None
+    return dict(quotas=quotas,slots=sum(quotas.values()),growth_reserve_bytes=math.ceil(max(growth_floor,rate*window)),
+                safety_bytes=math.ceil(safety),light_reservation_bytes=math.ceil(used),
+                window_seconds=window,observed_growth_bytes_per_second=max(rates,default=0.),
+                available_bytes=int(min(available)))
+
+
+def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None, peer_peaks=None):
     """Pure bounded one-slot trials; reductions drain, and never signal a job."""
     now = time.monotonic() if now is None else float(now)
     policy = profile.get('slot_policy') or {}
     initial = policy.get('initial_slots', profile.get('slots', 1))
     if type(initial) is not int or initial < 1: raise ValueError('Positive initial_slots required')
     state = deepcopy(previous or {})
+    decision_clock=stamp()
+    host=physical_resource_host(decision_clock)
+    saved_host=slot_resource_host(state)
+    if (policy.get('mode')=='auto' and policy.get('separate_task_resources')
+            and host is not None and saved_host!=host
+            and (saved_host is not None or os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1')):
+        # Slot-state telemetry belongs to the physical machine, not the
+        # logical 'local' identifier of a relocated PBS part.
+        state={}
     occupied = sum(job.get('state') in OCCUPIED for job in jobs)
     if policy.get('mode') != 'auto':
         occupied = sum(job.get('state') in ('ASSIGNED','STARTING','RUNNING') for job in jobs)
@@ -1364,9 +1738,14 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
     inferred_classes = set()
     cross_release_trials = set()
     preparation_trials = set()
+    peer_trials = set()
+    peer_fallback = set()
     q3_trials = set()
     coarse_preparation = set()
     pack_classes = policy.get('pack_measured_task_classes') is True
+    use_pss=policy.get('pss_memory_accounting') is True
+    raw_jobs=jobs
+    dynamic_backfill=None
     if policy.get('separate_task_resources'):
         if state.get('schema')=='RPE_Q3_SLOT_STATE_V1' and state.get('task_resource_peak_scope')!='SUCCESSFUL_TERMINAL_ONLY':
             # Legacy automatic slot state may contain a small running RSS.
@@ -1395,6 +1774,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             for metric in ('peak_rss_bytes', 'observed_cpu_cores', 'dp_workers'):
                 entry[metric] = max(entry.get(metric, 0), job.get(metric, 0))
             if job.get('terminal_success') is True and entry is peaks.get(kind):
+                entry.update(terminal_memory_metrics(entry,job))
                 average = _positive(job.get('average_cpu_cores'))
                 if average:
                     entry['average_cpu_cores'] = max(entry.get('average_cpu_cores', 0), average)
@@ -1414,6 +1794,17 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                     declarations[kind]['explicit_memory_bytes']=max(memory, old['explicit_memory_bytes'])
         _finite_support_cpu_reservations(profile, peaks)
         measured_peaks=peaks
+        if use_pss:
+            # Preserve the raw old RSS and independent PSS observations in
+            # state. Only the arithmetic copies use an effective footprint.
+            measured_peaks={k:_allocation_memory_view(v) for k,v in peaks.items()}
+            jobs=[_allocation_memory_view(j,active=j['state'] in OCCUPIED,clock=decision_clock) for j in raw_jobs]
+            running_lower={}
+            for job in jobs:
+                if job.get('resource_class') is None or job.get('terminal_success') is True and job['state'] not in OCCUPIED:continue
+                entry=running_lower.setdefault(job['resource_class'],{})
+                for key in ('peak_rss_bytes','observed_cpu_cores','dp_workers'):
+                    entry[key]=max(entry.get(key,0),job.get(key,0))
         peaks=deepcopy(measured_peaks)
         if pack_classes:
             # Both adjacent-shape and no-smaller-layout reservations are
@@ -1459,6 +1850,13 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             if cpus>sample.get('dp_workers',0):declared_classes.add(kind)
             sample['declared_cpu']=cpus
             sample['dp_workers']=max(cpus,sample.get('dp_workers',0))
+        if (pack_classes and feedback.get('mixed_task_class_quotas') is True
+                and (peer_peaks or state.get('peer_resource_trials') or state.get('peer_resource_fallback'))):
+            provisional,peer_fallback = peer_trial_reservations(peer_peaks or {},
+                feedback.get('ready_task_class_order',()),peaks,
+                [job for job in jobs if job['state'] in OCCUPIED],state,measured_peaks,resources)
+            peaks.update(provisional)
+            peer_trials.update(provisional)
         if pack_classes and (policy.get('q3_trial_memory_bytes') or policy.get('adjacent_q3_trial_memory') is True):
             fallback = {k for k in state.get('cold_q3_trial_fallback', ())
                         if not measured_peaks.get(k, {}).get('peak_rss_bytes')}
@@ -1587,18 +1985,27 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
             drain_after=policy.get('cold_class_drain_seconds',30)
             if type(drain_after) not in (int,float) or not math.isfinite(drain_after) or drain_after<0:
                 raise ValueError('Invalid cold class drain interval')
+            short_before_cold={}
+            if cold_head and policy.get('dynamic_cold_q3_backfill') is True:
+                for kind in set(waiting):
+                    if kind==cold_head or not measured_peaks.get(kind,{}).get('peak_rss_bytes'):continue
+                    duration=_light_task_duration(kind,measured_peaks,feedback.get('ready_task_class_seconds_upper') or {},policy)
+                    if duration is not None:short_before_cold[kind]=duration
+                if short_before_cold:
+                    grace=_positive(policy.get('cold_class_backfill_grace_seconds',120)) or drain_after
+                    drain_after=max(drain_after,min(grace,drain_after+max(short_before_cold.values())))
             drain_due=bool(cold_head and cold_wait and now-cold_wait['since']>=drain_after)
             # A failed trial still measures alone. During its existing fairness
             # interval use the idle node for known work, then drain for the Q3.
-            mixed_trials = q3_trials | preparation_trials | coarse_preparation
+            mixed_trials = q3_trials | preparation_trials | coarse_preparation | peer_trials
             active_mixed_trials = mixed_trials & occupied_classes
             measured_first = (feedback.get('mixed_task_class_quotas') is True
                               and ((cold_head in state.get('cold_q3_trial_fallback', ())
                                     and any(measured_peaks.get(k, {}).get('peak_rss_bytes') for k in set(waiting)))
-                                   or bool(mixed_trials & set(waiting))))
+                                   or bool(mixed_trials & set(waiting)) or short_before_cold))
             if (previous_trial is not None and previous_trial in occupied_classes
                     and not measured_peaks.get(previous_trial, {}).get('peak_rss_bytes')
-                    and previous_trial not in q3_trials):
+                    and previous_trial not in (q3_trials | peer_trials)):
                 isolated = previous_trial
             elif cold_running:
                 isolated = min(cold_running)
@@ -1619,6 +2026,10 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 deferred_trials = (mixed_trials - occupied_classes) if drain_due and active_mixed_trials else set()
                 offered_classes = sorted({k for k in waiting if k not in deferred_trials
                                           and peaks.get(k, {}).get('peak_rss_bytes')})
+                if short_before_cold and not drain_due and not active_mixed_trials:
+                    # The extra grace is for short work, not another long
+                    # measured job that would delay the isolated trial.
+                    offered_classes=[k for k in offered_classes if k in short_before_cold]
                 measured_demand = sum(k in offered_classes for k in waiting)
             active = sorted(set(offered_classes).union(k for k in occupied_classes if k is not None))
         selected = [peaks.get(kind, {}) for kind in active]
@@ -1706,8 +2117,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
         mixed = feedback.get('mixed_task_class_quotas') is True
         slots, offered_classes, cpu_limit, memory_limit, quotas = _measured_class_slots(
             waiting, offered_classes, peaks, jobs, resources, cpu, memory, explicit, mixed=mixed,
-            single_trials=cross_release_trials | preparation_trials | q3_trials | coarse_preparation,
-            reserve_trial_headroom=preparation_trials | q3_trials | coarse_preparation, q3_headroom=headroom)
+            single_trials=cross_release_trials | preparation_trials | q3_trials | coarse_preparation | peer_trials,
+            reserve_trial_headroom=preparation_trials | q3_trials | coarse_preparation | peer_trials, q3_headroom=headroom)
         if mixed:
             class_quotas = quotas
         target = occupied + slots
@@ -1725,20 +2136,51 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
                 state['isolated_resource_class'] = isolated
                 stage = 'ISOLATED_RESOURCE_CLASS_TRIAL'
                 reasons = ['No measured class fits; sample one unmeasured class on the idle host']
+    if isolated is not None and occupied and pack_classes and policy.get('separate_task_resources'):
+        dynamic_backfill=_growth_bounded_light_backfill(isolated,feedback.get('ready_task_class_order',()),
+            measured_peaks,peaks,jobs,resources,policy,feedback,decision_clock)
+        if dynamic_backfill:
+            class_quotas=dynamic_backfill['quotas']
+            offered_classes=list(class_quotas)
+            target=occupied+dynamic_backfill['slots']
+            stage='GROWTH_BOUNDED_LIGHT_BACKFILL'
+            state.pop('trial',None)
+            reasons=['Measured short classes fit actual free memory after observed Q3 growth and phase headroom; existing owners drain on reduction']
     offered_trials = [kind for kind in (class_quotas or {}) if kind in q3_trials and class_quotas[kind] > 0]
     if offered_trials:
         # Keep the exact offered classes across claim/feedback turnover.
         state['cold_q3_trial_offers'] = offered_trials
         state['cold_q3_trial_offer'] = offered_trials[0]
-    if (declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation) and stage=='MEASURED_TASK_HEADROOM':stage='DECLARED_OR_MEASURED_TASK_HEADROOM'
-    reported_peak = max((v.get('peak_rss_bytes',0) for v in measured_peaks.values()),default=0) if (declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation) else peak
-    state.update(schema='RPE_Q3_SLOT_STATE_V1', target_slots=target, peak_job_rss_bytes=reported_peak, peak_job_cpu_cores=observed_cpu,
-                 stage=stage, feedback=feedback, decision_clock=stamp(), monotonic=now)
+    if policy.get('separate_task_resources') and pack_classes:
+        # Retain only admitted/owned provisional reservations. They are
+        # explicitly separate from task_resource_peaks and cannot become
+        # peer evidence on a third node.
+        retained = {}
+        for kind in peer_trials:
+            active = kind in occupied_classes
+            if active or (class_quotas or {}).get(kind,0)>0:
+                retained[kind]=dict(peak_rss_bytes=peaks[kind]['peak_rss_bytes'],
+                    dp_workers=peaks[kind]['dp_workers'],active=active)
+        if retained or state.get('peer_resource_trials'):
+            state['peer_resource_trials']=retained
+        if peer_fallback or state.get('peer_resource_fallback'):
+            state['peer_resource_fallback']=sorted(peer_fallback)
+        if peer_trials:
+            reasons.append('Compatible peer terminal samples reserve provisional local trials, not measured capacity')
+    if (declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation or peer_trials) and stage=='MEASURED_TASK_HEADROOM':stage='DECLARED_OR_MEASURED_TASK_HEADROOM'
+    reported_peak = max((v.get('peak_rss_bytes',0) for v in measured_peaks.values()),default=0) if (declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation or peer_trials) else peak
+    raw_reported_peak=reported_peak
+    if use_pss and policy.get('separate_task_resources'):
+        raw_reported_peak=max([0,*[v.get('peak_rss_bytes',0) for v in state['task_resource_peaks'].values()],
+                                *[j.get('peak_rss_bytes',0) for j in raw_jobs]])
+    state.update(schema='RPE_Q3_SLOT_STATE_V1', target_slots=target, peak_job_rss_bytes=raw_reported_peak, peak_job_cpu_cores=observed_cpu,
+                 stage=stage, feedback=feedback, decision_clock=decision_clock, monotonic=now)
+    if host is not None:state['resource_host']=host
     report=dict(schema=SCHEMA, mode='AUTO', capacity=target, slots=max(0,target-occupied),
                 separate_task_resources=bool(policy.get('separate_task_resources')),
                 occupied=occupied, stage=stage, reasons=reasons, resources=resources,
                 limits=dict(cpu_slots=cpu_limit,memory_slots=memory_limit,explicit_max_slots=explicit,memory_sample_headroom_factor=1.5),
-                dp_workers_per_q3=dp, peak_job_rss_bytes=reported_peak, peak_job_cpu_cores=observed_cpu, feedback=feedback,
+                dp_workers_per_q3=dp, peak_job_rss_bytes=raw_reported_peak, peak_job_cpu_cores=observed_cpu, feedback=feedback,
                 memory_estimate_scope='SAMPLED_OWNED_RSS_HEURISTIC_NOT_A_PEAK_MEMORY_GUARANTEE',
                 trial=state.get('trial'), running_jobs_may_exceed_reduced_capacity=occupied>target)
     if cpu and policy.get('separate_task_resources'):
@@ -1773,6 +2215,18 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
     if q3_trials:
         report['cold_q3_trial_classes']=sorted(q3_trials)
         report['memory_estimate_scope']='CONFIGURED_Q3_STARTUP_RESERVATION_SINGLE_TRIAL_WITH_HEADROOM'
+    if peer_trials:
+        report['peer_resource_trial_classes']=sorted(peer_trials)
+        report['memory_estimate_scope']='PROVISIONAL_PEER_TERMINAL_SAMPLE_SINGLE_TRIAL_WITH_HEADROOM'
+    if use_pss:
+        state['peak_job_memory_bytes']=reported_peak
+        report['peak_job_memory_bytes']=reported_peak
+        report['memory_accounting']='PSS_WHEN_COMPLETE_ELSE_RSS'
+        if policy.get('separate_task_resources'):
+            report['pss_measured_classes']=sorted(k for k,v in measured_peaks.items() if v.get('memory_basis')=='PSS')
+    if dynamic_backfill:
+        report['growth_bounded_backfill']=dynamic_backfill
+        report['memory_estimate_scope']='PSS_GROWTH_BOUNDED_SHORT_WORK_ADVISORY_NOT_PEAK_GUARANTEE'
     if offered_classes is not None:
         report['admitted_task_classes'] = offered_classes
     if class_quotas is not None:

@@ -1390,7 +1390,70 @@ def run_generator(root, g, items):
         return json.loads(out.read_text())
 
 
-def quote_prices(root, problem, candidates, catalog, methods=None):
+def _read_price_registry_batch(reader, locators):
+    """Read small immutable metadata documents with one Git pack lookup.
+
+    This is a routing/metadata optimization; non-blob responses or an
+    unavailable object go through the existing canonical Reader.read.
+    """
+    locators = list(locators)
+    if not locators:
+        return []
+    try:
+        keys = [(reader.commit(loc['commit']), loc['path']) for loc in locators]
+        unique = list(dict.fromkeys(keys))
+        expressions = [commit + ':' + path for commit,path in unique]
+        if any('\n' in value or '\r' in value for value in expressions):
+            raise ValueError('Non-line Git blob locator')
+        raw = subprocess.check_output(['git','cat-file','--batch'], cwd=reader.root,
+            input=('\n'.join(expressions)+'\n').encode())
+        documents, offset = {}, 0
+        for key in unique:
+            end = raw.index(b'\n', offset)
+            header = raw[offset:end].split()
+            if len(header) != 3 or header[1] != b'blob':
+                raise ValueError('Git batch did not return a blob')
+            size = int(header[2]); start = end+1; offset = start+size+1
+            if size < 0 or raw[offset-1:offset] != b'\n':
+                raise ValueError('Git batch framing differs')
+            documents[key] = json.loads(raw[start:offset-1])
+        if offset != len(raw):
+            raise ValueError('Trailing Git batch data')
+        values = []
+        for key, locator in zip(keys, locators, strict=True):
+            value = documents[key]
+            for selector in locator.get('selector', []):
+                value = value[int(selector)] if isinstance(value, list) else value[selector]
+            values.append(value)
+        return values
+    except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.CalledProcessError):
+        return [reader.read(loc) for loc in locators]
+
+
+def _price_registry_names(root, pr):
+    """Cheap routing hint only; the pinned quote process still validates all rules.
+
+    The H4 D2 registry references immutable candidate configurations. Loading
+    just those IDs avoids initializing every historical price/measurement rule
+    for the empty registry probe. Other registry implementations fall back to
+    the original probe, and the actual quote's registry must agree exactly.
+    """
+    if not pr.get('view'):
+        return None
+    try:
+        view = Path(pr['view'])
+        registry = Path(pr['registry_file']) if pr.get('registry_file') else view/'configs/pr_price_rules/h4_saved_rules.json'
+        if pr.get('registry_file') and not registry.is_absolute():
+            registry = Path(root)/registry
+        reader = Reader(view)
+        entries = json.loads(registry.read_text())['entries']
+        documents = _read_price_registry_batch(reader, (e['configuration_source'] for e in entries))
+        return {e['name']: dict(configuration_id=c['id']) for e,c in zip(entries, documents, strict=True)}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+        return None
+
+
+def quote_prices(root, problem, candidates, catalog, methods=None, *, reader=None):
     """D2's PriceRules (explicit policy, MODEL for the saved comparison) for every PR candidate.
 
     Saved configurations: the quoted unit prices must reproduce the catalog's own unit prices (hence every saved
@@ -1405,33 +1468,55 @@ def quote_prices(root, problem, candidates, catalog, methods=None):
     if not targets:
         return dict(policy=policy, quotes=[])
     import tempfile
-    reader=Reader(Path(root))
+    reader = Reader(Path(root)) if reader is None else reader
     saved_points={}
     for point in catalog['candidates']:saved_points.setdefault(point['configuration_id'],[]).append(point)
     with tempfile.TemporaryDirectory() as d:
-        probe = Path(d) / 'PROBE.json';(Path(d) / 'P.json').write_text(json.dumps(dict(policy=policy, items=[])))
-        run_quotes(root, pr, Path(d) / 'P.json', probe)
-        registry = {v['configuration_id']: k for k, v in json.loads(probe.read_text())['registry'].items()}
-        items = []
-        names = set(registry.values())
-        for c in targets:
-            base = c.get('generated_from') or c['configuration_id']
-            # A split registered after the saved catalog (e.g. a newly calibrated PAULI_LD<p>) is found by its entry name.
-            entry_name = ('PAULI_LD%s' if c['method'] == 'PR_PAULI' else 'DF_LD%s') % c['key'].get('L_D')
-            if base not in registry and entry_name not in names:
-                c['price_quote'] = dict(policy=policy, status='NO_REGISTERED_PRICE_RULE_FOR_BASE');continue
-            config=c.get('generated_configuration')
-            if config is None:
-                source=c.get('configuration_source')or(saved_points.get(c['configuration_id'])or[{}])[0].get('configuration_source')
-                if source is None:
-                    c['price_quote']=dict(policy=policy,status='CANDIDATE_CONFIGURATION_SOURCE_MISSING');continue
-                config=reader.read(source)
-            if config['id']!=c['configuration_id']:raise ValueError('PRICE_QUOTE_CONFIGURATION_ID_DIFFERS')
-            items.append(dict(item_id=c['name'], registry=registry[base] if base in registry else entry_name,configuration=config))
         req, out = Path(d) / 'REQ.json', Path(d) / 'OUT.json'
-        req.write_text(json.dumps(dict(policy=policy, items=items)))
-        run_quotes(root, pr, req, out)
-        result = json.loads(out.read_text())
+
+        def quote(names_by_registry):
+            registry = {v['configuration_id']: k for k, v in names_by_registry.items()}
+            names, items, skips = set(registry.values()), [], []
+            for c in targets:
+                base = c.get('generated_from') or c['configuration_id']
+                # A newly registered split can be found by its entry name.
+                entry_name = ('PAULI_LD%s' if c['method'] == 'PR_PAULI' else 'DF_LD%s') % c['key'].get('L_D')
+                if base not in registry and entry_name not in names:
+                    skips.append((c, 'NO_REGISTERED_PRICE_RULE_FOR_BASE'));continue
+                config = c.get('generated_configuration')
+                if config is None:
+                    source = c.get('configuration_source') or (saved_points.get(c['configuration_id']) or [{}])[0].get('configuration_source')
+                    if source is None:
+                        skips.append((c, 'CANDIDATE_CONFIGURATION_SOURCE_MISSING'));continue
+                    config = reader.read(source)
+                if config['id'] != c['configuration_id']:
+                    raise ValueError('PRICE_QUOTE_CONFIGURATION_ID_DIFFERS')
+                items.append(dict(item_id=c['name'], registry=registry[base] if base in registry else entry_name,
+                                  configuration=config))
+            req.write_text(json.dumps(dict(policy=policy, items=items)))
+            out.unlink(missing_ok=True)
+            run_quotes(root, pr, req, out)
+            return json.loads(out.read_text()), skips
+
+        # The first invocation is pure metadata. No conclusion, not even a
+        # "missing rule" decision, is taken from a hint that the fixed quote
+        # process has not confirmed.
+        hint = _price_registry_names(root, pr)
+        result = None
+        if hint is not None:
+            try:
+                trial, skips = quote(hint)
+                if list(trial['registry'].items()) == list(hint.items()):
+                    result = trial
+            except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+                pass  # Retain the ordinary fixed-entry error/fallback.
+        if result is None:
+            probe = Path(d) / 'PROBE.json'
+            req.write_text(json.dumps(dict(policy=policy, items=[])))
+            run_quotes(root, pr, req, probe)
+            result, skips = quote(json.loads(probe.read_text())['registry'])
+        for c, reason in skips:
+            c['price_quote'] = dict(policy=policy, status=reason)
     by_name = {c['name']: c for c in targets};report = []
     for q in result['items']:
         c = by_name[q['item_id']];rows = q.get('rows') or []
@@ -2153,7 +2238,7 @@ def prepare(root, problem, generate_configurations=True, methods=None, preparati
     generation = generate_variants(root, problem, reader, catalog, candidates, methods, preparation_dir) if generate_configurations else {}
     scope = scope_absolute_kappa(dict(candidates=candidates, catalog=catalog), problem)
     candidates = scope['candidates']
-    price_rules = quote_prices(root, problem, candidates, catalog, methods) if problem.get('price_rules') else None
+    price_rules = quote_prices(root, problem, candidates, catalog, methods, reader=reader) if problem.get('price_rules') else None
     artificial_pf = problem.get('artificial_pf_evidence') is True
     pf_registry = PF.load_registry(root, reader, problem.get('pf_evidence_registry'),allow_artificial=artificial_pf)
     pf_expected = PF.hydrate(root, reader, problem, candidates, pf_registry, facts,allow_artificial=artificial_pf)

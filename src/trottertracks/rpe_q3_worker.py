@@ -444,7 +444,8 @@ def _run_adapter(profile, attempt, mode, output):
                 # A launched adapter still needs its exit receipt on marker/log failure.
                 launch_error = error
         try:
-            with Resources.sample_q3_execution(process.pid, measurement_assignment is not None) as sample:
+            with Resources.sample_q3_execution(process.pid, measurement_assignment is not None,
+                    measure_pss=(profile.get('slot_policy') or {}).get('pss_memory_accounting') is True) as sample:
                 code, stopped = PBSAttempt.wait_adapter(process, attempt, owner, exclusive)
         finally:
             process.wait()  # Retain ownership even if monitoring or marker publication fails.
@@ -674,6 +675,9 @@ class Worker:
         self._terminal_resources = {}
         self._terminal_prefixes = set()
         self._terminal_preparation_observations = {}
+        self._resource_host = (Resources.physical_resource_host()
+            if self.host_id=='local' and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1'
+            else None)
         self.lock = (self.work / 'WORKER.lock').open('a')
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -740,7 +744,11 @@ class Worker:
                 except (ValueError,KeyError,TypeError,AttributeError):pass
                 else:
                     self._indexed_active=active
-                    self._terminal_class_resources=resources
+                    # Keep the exact owner/prefix index even when moved, but
+                    # do not treat an unbound or foreign aggregate as local RSS.
+                    resource_host=getattr(self,'_resource_host',None)
+                    self._terminal_class_resources=(resources if resource_host is None or
+                        identity.get('resource_host')==resource_host else {})
                     self._terminal_prefixes.update(prefixes)
                     self._terminal_preparation_observations.update(observations)
                     return
@@ -767,7 +775,8 @@ class Worker:
         if not getattr(self,'_indexed_spool',False):return
         writer=atomic if required else diagnostic_atomic
         writer(self.work/'MAILBOX_ACTIVE_V1.json',dict(schema='RPE_MAILBOX_ACTIVE_V1',
-            identity=dict(host_id=self.host_id,source=self.source_sha,resource_version=TERMINAL_RESOURCE_VERSION),
+            identity=dict(host_id=self.host_id,source=self.source_sha,resource_version=TERMINAL_RESOURCE_VERSION,
+                          **({'resource_host':self._resource_host} if getattr(self,'_resource_host',None) else {})),
             active=sorted(self._indexed_active),
             resources=list(getattr(self,'_terminal_class_resources',{}).values()),prefixes=sorted(self._terminal_prefixes),
             observations={str(path.relative_to(self.work)):sample for path,sample in self._terminal_preparation_observations.items()}))
@@ -838,6 +847,8 @@ class Worker:
         feedback = response.get('capacity_feedback')
         if feedback is not None and (self.profile.get('slot_policy') or {}).get('mode') == 'auto':
             self.mixed_task_class_quotas = feedback.get('mixed_task_class_quotas') is True
+            if getattr(self,'_resource_host',None):
+                feedback=dict(feedback,resource_host=self._resource_host)
             path=self.capacity_state_dir/'CAPACITY_FEEDBACK.json'
             if not path.is_file() or read(path)!=feedback:diagnostic_atomic(path,feedback)
 
@@ -869,6 +880,9 @@ class Worker:
             q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved)
             q3_peak = q3_sample.get('peak_rss_bytes', 0)
             job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak)
+            if getattr(self,'_resource_host',None) is not None and job['terminal_success']:
+                job['measurement_host']=Resources.terminal_execution_host(attempt/'TRANSPORT_TIMING.jsonl',
+                    assignment['job_id'],assignment['attempt_id'])
             job.update(resource_class=Resources.measured_resource_class(assignment['request'],
                 assignment.get('q3_evaluator'), saved, preparation_detail=True,
                 workload=assignment.get('preparation_workload')),
@@ -884,8 +898,12 @@ class Worker:
                         job['average_cpu_cores'] = average
                 except (OSError, ValueError, TypeError, AttributeError):
                     pass  # optional telemetry, not ownership or outcome
-            observation = Resources.owned_preparation_observation(attempt, assignment, saved, job['peak_rss_bytes'])
+            if job.get('terminal_success') is True:
+                job.update(Resources.terminal_memory_metrics(previous, q3_sample, attempt))
+            observation = Resources.owned_preparation_observation(attempt, assignment, saved, job['peak_rss_bytes'], memory_sample=job)
             if observation is not None and observation.get('completed') is True:
+                if job.get('measurement_host'):
+                    observation['physical_host']=job['measurement_host']
                 marker=attempt/'PREPARATION_OBSERVATION_ACK.json'
                 try:ack=read(marker) if marker.is_file() else {}
                 except (OSError,ValueError):ack={}
@@ -904,10 +922,13 @@ class Worker:
         classes=getattr(self,'_terminal_class_resources',None)
         if classes is None:classes=self._terminal_class_resources={}
         kind=job.get('resource_class')
-        if job.get('terminal_success') is True:
+        resource_host=getattr(self,'_resource_host',None)
+        if job.get('terminal_success') is True and (resource_host is None or job.get('measurement_host')==resource_host):
             summary=classes.setdefault(kind,dict(state='TRANSFERRED',resource_class=kind,terminal_success=True))
             for key in ('peak_rss_bytes','observed_cpu_cores','dp_workers'):
                 summary[key]=max(summary.get(key,0),job.get(key,0))
+            for key in ('peak_pss_bytes','peak_pss_charge_bytes','pss_samples','max_wall_seconds'):
+                if job.get(key,0)>0:summary[key]=max(summary.get(key,0),job[key])
             if (average := job.get('average_cpu_cores')) is not None:
                 summary['average_cpu_cores'] = max(summary.get('average_cpu_cores', 0), average)
         if prefix:self._terminal_prefixes.add(prefix)
@@ -923,6 +944,58 @@ class Worker:
             if state in ('COMPLETED_PENDING_TRANSFER','TRANSFERRED'):
                 prefixes.add(assignment['prefix_key'])
         return sorted(prefixes)
+
+    def _peer_resource_samples(self):
+        """Read sibling worker terminal telemetry, not its queue or ownership."""
+        configured = os.environ.get('RPE_PBS_PEER_RESOURCE_PARTS')
+        host = getattr(self,'_resource_host',None)
+        if not configured or not host:
+            return {}
+        now = time.monotonic()
+        cached = getattr(self,'_peer_resource_cache',None)
+        if cached is not None and 0<=now-cached[0]<10:
+            return cached[1]
+        result = {}
+        try:
+            part=self.work.parent
+            if self.work.name!='worker' or part.parent.name!='parts':
+                return {}
+            peers=json.loads(configured)
+            if not isinstance(peers,list) or not all(type(k) is str and safe_id(k)==k for k in peers):
+                return {}
+            def profile(path):
+                doc=read(path/'ROUND.json')
+                local=doc['executor']['distributed']['local_worker']
+                if not doc.get('hchain') or Path(local['work_dir'])!=path/'worker':
+                    raise ValueError('Peer does not name the fixed independent part')
+                return local
+            current=profile(part)
+            for name in dict.fromkeys(peers):
+                if name==part.name:
+                    continue
+                try:
+                    sibling=part.parent/name
+                    if sibling.resolve()!=sibling:
+                        continue
+                    old=profile(sibling)
+                    path=sibling/'worker/SLOT_STATE.json'
+                    if path.resolve()!=path:
+                        continue
+                    state=read(path)
+                    remote=Resources.slot_resource_host(state)
+                    if (not remote or remote==host
+                            or state.get('task_resource_peak_scope')!='SUCCESSFUL_TERMINAL_ONLY'):
+                        continue
+                    for kind,sample in Resources.peer_resource_samples(old,current,state['task_resource_peaks']).items():
+                        entry=result.setdefault(kind,{})
+                        for key,value in sample.items():
+                            entry[key]=max(entry.get(key,0),value)
+                except (OSError,ValueError,TypeError,KeyError,AttributeError):
+                    continue
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):
+            pass
+        self._peer_resource_cache=(now,result)
+        return result
 
     def _resource_offer(self):
         if (self.profile.get('slot_policy') or {}).get('mode') != 'auto':
@@ -955,17 +1028,22 @@ class Worker:
             if state == 'SUPERSEDED':
                 continue
             saved = read(attempt / 'WORKER_PROFILE.json')
+            path = attempt / 'OWNED_RESOURCES.json'
+            previous = read(path) if path.exists() else {}
+            observed = stamp()
+            use_pss = (self.profile.get('slot_policy') or {}).get('pss_memory_accounting') is True
+            measure = use_pss and Resources.pss_sample_due(previous, observed)
             sample = dict(rss_bytes=0, cpu_seconds=0)
             for pid in launch_pids(attempt):
                 if process_alive(pid, attempt):
-                    sample = Resources.owned_tree_sample(pid)
+                    sample = Resources.owned_tree_sample(pid, include_pss=True) if measure else Resources.owned_tree_sample(pid)
                     break
-            path = attempt / 'OWNED_RESOURCES.json'
-            previous = read(path) if path.exists() else {}
+            if measure and 'pss_bytes' not in sample:
+                sample['pss_bytes']=None
             peak = max(previous.get('peak_rss_bytes', 0), sample['rss_bytes'])
-            q3_peak = Resources.terminal_q3_peak(attempt, assignment, saved) if state == 'COMPLETED_PENDING_TRANSFER' else 0
+            q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved) if state == 'COMPLETED_PENDING_TRANSFER' else {}
+            q3_peak = q3_sample.get('peak_rss_bytes',0)
             peak = max(peak, q3_peak)
-            observed = stamp()
             cpu_observation=Resources.owned_cpu_observation(sample,previous,observed,window_seconds=5.)
             resource = ('EXITED' if state == 'UNKNOWN' and persisted['detail'].get('resource_released') is True
                         and Preparation.is_preparation(assignment) else q3_resource_state(attempt,state,assignment))
@@ -977,6 +1055,8 @@ class Worker:
                        peak_rss_bytes=peak,current_rss_bytes=sample['rss_bytes'],
                        rss_high_water_sum_bytes=max(previous.get('rss_high_water_sum_bytes',0),sample.get('rss_high_water_sum_bytes',0)),
                        **cpu_observation)
+            if use_pss:
+                job.update(Resources.owned_pss_observation(sample, previous, observed))
             job['attempt_id'] = assignment['attempt_id']
             if resource == 'EXITED' and state == 'UNKNOWN' and not Preparation.is_preparation(assignment):
                 detail = persisted['detail']
@@ -993,23 +1073,35 @@ class Worker:
                         job['external_trial_interruption'] = True
             if resource in ('COMPLETED_PENDING_TRANSFER','TRANSFERRED'):
                 job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak)
+                if getattr(self,'_resource_host',None) is not None and job['terminal_success']:
+                    job['measurement_host']=Resources.terminal_execution_host(attempt/'TRANSPORT_TIMING.jsonl',
+                        assignment['job_id'],assignment['attempt_id'])
+                    job['terminal_success']=job['measurement_host']==self._resource_host
+            if job.get('terminal_success') is True:
+                job.update(Resources.terminal_memory_metrics(previous, q3_sample, attempt))
             if (state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN') and resource!='EXITED'
                     and Resources.owned_sample_changed(previous,job)):
                 diagnostic_atomic(path,dict(observed,**job))
             if type(saved.get('task_memory_bytes')) is int and saved['task_memory_bytes']>0:
                 job['declared_memory_bytes']=saved['task_memory_bytes']
             jobs.append(job)
-            observation = Resources.owned_preparation_observation(attempt, assignment, saved, peak)
-            if observation is not None:preparation_observations.append(observation)
+            observation = Resources.owned_preparation_observation(attempt, assignment, saved, peak, memory_sample=job)
+            if observation is not None:
+                if observation.get('completed') is True and job.get('measurement_host'):
+                    observation['physical_host']=job['measurement_host']
+                preparation_observations.append(observation)
         jobs.extend(getattr(self,'_terminal_class_resources',self._terminal_resources).values())
         preparation_observations.extend(self._terminal_preparation_observations.values())
         feedback_path = self.capacity_state_dir / 'CAPACITY_FEEDBACK.json'
         state_path = self.capacity_state_dir / 'SLOT_STATE.json'
         feedback = read(feedback_path) if feedback_path.exists() else {}
+        if getattr(self,'_resource_host',None) and feedback.get('resource_host')!=self._resource_host:
+            feedback={}  # wait for the current controller's actual capacity feedback
         feedback['mixed_task_class_quotas'] = getattr(self, 'mixed_task_class_quotas', False)
         previous = read(state_path) if state_path.exists() else {}
         resources = self.resource_snapshot() if (self.profile.get('slot_policy') or {}).get('mode') == 'auto' else {}
-        state, report = Resources.decide_slots(self.profile, previous, resources, jobs, feedback)
+        state, report = Resources.decide_slots(self.profile, previous, resources, jobs, feedback,
+            peer_peaks=self._peer_resource_samples())
         if preparation_observations:report['preparation_observations'] = preparation_observations
         report['preparation_class_version'] = 3
         self.slots = report['capacity']

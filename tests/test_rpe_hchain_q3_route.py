@@ -476,6 +476,33 @@ def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner)
     assert (cached.hits,cached.misses)==(1,0)
     # The other family does not own this result or spend its budget.
     assert history.recover(plan,sources,{}, {'PR_DF':[]},{},[])==([],[],{})
+    # The original ended ledger's adopted summary may avoid reopening
+    # unchanged original receipts on the next same-RUN startup.
+    from unittest.mock import patch
+    with sqlite3.connect(distributed/'QUEUE.sqlite3') as db:
+        db.execute("INSERT INTO events VALUES(?,?,?)", ('oldjob','ADOPT',json.dumps(
+            dict(accepted_summary=dict(status=optimizer.PASS,MSE_lower=0,MSE_upper=0)))))
+    memo_cache=history.predecessor_transfer_cache(tmp_path,sources)
+    assert history.recover(plan,sources,rows,routes,expected,records,transfer_cache=memo_cache)==([],[],{'PR_DF':2})
+    memo_cache.save()
+    assert len(memo_cache.adopted.entries)==1
+    warm=history.predecessor_transfer_cache(tmp_path,sources)
+    with patch.object(optimizer,'job_outcome',side_effect=AssertionError('unchanged receipt reopened')):
+        assert history.recover(plan,sources,rows,routes,expected,records,transfer_cache=warm)==([],[],{'PR_DF':2})
+    assert warm.adopted.hits==1
+    # An advisory proof with the wrong identity does not make the otherwise
+    # valid original result a HOLD.
+    damaged=history.predecessor_transfer_cache(tmp_path,sources)
+    next(iter(damaged.adopted.entries.values()))['identity_sha']='0'*64
+    assert history.recover(plan,sources,rows,routes,expected,records,transfer_cache=damaged)==([],[],{'PR_DF':2})
+    assert damaged.adopted.hits==0 and not damaged.adopted.entries
+    # A changed ledger summary must not become a new scientific result.
+    with sqlite3.connect(distributed/'QUEUE.sqlite3') as db:
+        db.execute("UPDATE events SET detail=? WHERE event='ADOPT'",(json.dumps(
+            dict(accepted_summary=dict(status=optimizer.PASS,MSE_lower=99,MSE_upper=99))),))
+    changed=history.predecessor_transfer_cache(tmp_path,sources)
+    assert history.recover(plan,sources,rows,routes,expected,records,transfer_cache=changed)==([],[],{'PR_DF':2})
+    assert changed.adopted.hits==0 and not changed.adopted.entries
     # Exact accepted receipt cannot be replaced by an incompatible verdict.
     outcome=json.loads((stage/'OUTCOME.json').read_text());outcome['identity']['configuration_id']='different'
     write(stage/'OUTCOME.json',outcome)

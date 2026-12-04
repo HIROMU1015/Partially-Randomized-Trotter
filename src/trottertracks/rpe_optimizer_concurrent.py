@@ -25,6 +25,7 @@ import subprocess
 import sys
 import signal
 import sqlite3
+import stat
 
 from . import rpe_method_optimizer as O
 from .rpe_q3_timing import stamp, compact_queue_reasons, q3_count_cells, q3_horizon_lane
@@ -66,13 +67,27 @@ def diagnostic_hold_reason(value):
 def compact_hold_diagnostic(decision):
     """Diagnostic-only summary; durable eligibility is left byte-identical."""
     if decision is None:return None
-    return dict(request_sha256=decision.get('request_sha256'),
+    result=dict(request_sha256=decision.get('request_sha256'),
                 decision_sha256=decision.get('decision_sha256'),
                 eligible_host_ids=decision.get('eligible_host_ids',[]),
                 reasons=[diagnostic_hold_reason(value) for value in decision.get('reasons',[])],
                 host_decisions={host:dict(status=row.get('status'),
                     reasons=[diagnostic_hold_reason(value) for value in row.get('reasons',[])])
                     for host,row in (decision.get('host_decisions') or {}).items()})
+    scope=decision.get('controller_scope')
+    if isinstance(scope,dict) and scope.get('reason')=='COUNT_ONLY_SCOPE_EXCEEDED':
+        the_bounds=('maximum_round_outcomes','verification_pairs_upper','transition_pairs_upper')
+        the_limits=('maximum_round_outcomes','maximum_verification_pairs')
+        bounds={k:v for k,v in (scope.get('bounds') or {}).items() if k in the_bounds and type(v) is int}
+        limits={k:v for k,v in (scope.get('limits') or {}).items() if k in the_limits and type(v) is int}
+        if type(scope.get('transition_limit')) is int:
+            limits['maximum_transition_pairs']=scope['transition_limit']
+        result['controller_scope']=dict(reason=scope['reason'],bounds=bounds,limits=limits,
+            exceeded=[k for k,limit in zip(the_bounds,(*the_limits,'maximum_transition_pairs'))
+                      if k in bounds and limit in limits and bounds[k]>limits[limit]],
+            adapter_commit=scope.get('adapter_commit'),route_commit=scope.get('route_commit'),
+            scientific_evaluation_calls=scope.get('scientific_evaluation_calls'))
+    return result
 
 
 def readiness_retry_seconds(decision):
@@ -662,6 +677,37 @@ class ConcurrentExecutor(O.Executor):
         view.expected = dict(self.expected, **{cid: old['expected']})
         return view.ingest(job, proposal, calls=0)
 
+    @staticmethod
+    def _finished_prior_signature(job):
+        """Bind a positive terminal proof to every receipt it relied on."""
+        job=Path(job)
+        try:
+            if job.resolve()!=job:
+                return None
+            names=('REQUEST.json','PROCESS_RETURN.json','OUTCOME.json',
+                   'COLLECTED_OUTCOME.json','COLLECT_SUPERVISION.json','LAUNCH.json')
+            paths=[job/name for name in names]
+            if not (job/'LAUNCH.json').is_file():
+                # An exported job's accepted-owner record can come from either
+                # manifest or the live SQLite index (including WAL/journal).
+                root=job.parents[2]
+                paths.extend(root/name for name in ('RESULTS.json','RESULTS.sqlite3',
+                    'RESULTS.sqlite3-wal','RESULTS.sqlite3-journal'))
+            evidence=[]
+            for path in paths:
+                try:
+                    info=path.lstat()
+                except FileNotFoundError:
+                    evidence.append((path,None))
+                else:
+                    if not stat.S_ISREG(info.st_mode):
+                        return None
+                    evidence.append((path,(info.st_dev,info.st_ino,info.st_size,
+                        info.st_mtime_ns,info.st_ctime_ns)))
+            return tuple(evidence)
+        except (OSError,ValueError,IndexError,RuntimeError):
+            return None
+
     def _ended_incompatible_prior(self, job, proposal):
         # Recalculate only a different evaluation after proving the old owner
         # finished. An explicit hold or failed/absent exit still owns its job.
@@ -674,6 +720,18 @@ class ConcurrentExecutor(O.Executor):
                 and prior_job_directory(row).resolve() == job.resolve()
                 for row in getattr(self, 'prior_q3_holds', ()))):
             return False
+        # The owner proof, not the scientific route comparison, is memoized.
+        # A new STOP/hold is checked on every call; route availability may
+        # change as fixed Git objects are recovered and is never memoized here.
+        inventory = getattr(self,'prior_history_inventory',None)
+        key=(job,self.method,proposal['configuration_id'],tuple(proposal['vector']))
+        signature=self._finished_prior_signature(job) if inventory is not None else None
+        if signature is not None:
+            with inventory.lock:
+                if inventory.prior_finished.get(key)==signature:
+                    inventory.prior_finished.move_to_end(key)
+                    return True
+                inventory.prior_finished.pop(key,None)
         try:
             receipt = O.load_json(job/'PROCESS_RETURN.json')
             request = O.load_json(job/'REQUEST.json')
@@ -687,6 +745,14 @@ class ConcurrentExecutor(O.Executor):
                 return False
         except (OSError, ValueError, KeyError, TypeError):
             return False
+        if signature is not None:
+            if self._finished_prior_signature(job)!=signature:
+                return False  # changed while checking: retain ownership
+            with inventory.lock:
+                inventory.prior_finished[key]=signature
+                inventory.prior_finished.move_to_end(key)
+                while len(inventory.prior_finished)>4096:
+                    inventory.prior_finished.popitem(last=False)
         self.log(event='PRIOR_Q3_OWNER_FINISHED_DIFFERENT_EVALUATION', job=job,
                  prior_job=str(job), configuration=proposal['configuration_id'])
         return True
@@ -1630,7 +1696,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 import warnings
                 warnings.warn('Saved preparation resource observations unavailable: '+str(error))
         if self.preparation_observations:
-            observations = list(self.preparation_observations.values())
+            observations = [self._runtime_preparation_observation(item) for item in self.preparation_observations.values()]
             self.distributed['preparation_resource_observations'] = observations
             if distributed.get('pbs'):
                 self.distributed['pbs']['preparation_resource_observations'] = observations
@@ -2694,7 +2760,7 @@ class DistributedExecutor(ConcurrentExecutor):
         if type(slots) is int and slots > 0:
             lanes = min(lanes, slots)
         memory = resources.get('allowed_memory_bytes')
-        peak = report.get('peak_job_rss_bytes')
+        peak = report.get('peak_job_memory_bytes', report.get('peak_job_rss_bytes'))
         # The offer's memory_slots can itself be limited by today's empty
         # queue. Use measured RSS against the authorized memory instead.
         if type(memory) is int and memory > 0 and type(peak) in (int, float) and peak > 0:
@@ -3339,6 +3405,15 @@ class DistributedExecutor(ConcurrentExecutor):
             return type(limit) is not int or forecast.get('storage_bytes', 0) <= limit
         return self._fits_preparation_storage(report, forecast)
 
+    def _runtime_preparation_observation(self, item):
+        if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1' and item.get('host')=='local':
+            from .rpe_q3_resources import physical_resource_host
+            if not item.get('physical_host') or item['physical_host']!=physical_resource_host():
+                # Retain the original sample in the checkpoint for exact
+                # per-attempt recovery, but not its foreign/local-unknown RSS.
+                return {k:v for k,v in item.items() if k not in ('peak_rss_bytes','peak_pss_bytes','peak_pss_charge_bytes','pss_samples')}
+        return item
+
     def _learn_preparation_resources(self, host, report):
         from .rpe_q3_resources import preparation_workload, save_observation_delta
         samples = (report or {}).get('preparation_observations') or ()
@@ -3353,12 +3428,13 @@ class DistributedExecutor(ConcurrentExecutor):
                 if (old.get('host') != host or old.get('job_id') != sample['job_id']
                         or old.get('request_sha256') != sample.get('request_sha256')):
                     return True
-                for key in ('peak_rss_bytes', 'cpu_count', 'unique_event_bytes', 'stored_path_units'):
+                for key in ('peak_rss_bytes', 'cpu_count', 'unique_event_bytes', 'stored_path_units', 'peak_pss_bytes', 'peak_pss_charge_bytes', 'pss_samples'):
                     value = sample.get(key)
                     if type(value) is int and value > old.get(key, 0):
                         return True
                 return sample.get('completed') is True and (
-                    old.get('completed') is not True or old.get('elapsed_seconds') != sample.get('elapsed_seconds'))
+                    old.get('completed') is not True or old.get('elapsed_seconds') != sample.get('elapsed_seconds')
+                    or (sample.get('physical_host') is not None and old.get('physical_host')!=sample.get('physical_host')))
             samples = [sample for sample in samples if changed(sample)]
         if not samples:
             return
@@ -3381,13 +3457,19 @@ class DistributedExecutor(ConcurrentExecutor):
                 if runtime:
                     from .rpe_preparation_worker import digest as profile_digest
                     record['runtime_profile_sha256'] = profile_digest(runtime)
-                for key in ('peak_rss_bytes', 'cpu_count', 'unique_event_bytes', 'stored_path_units'):
+                for key in ('peak_rss_bytes', 'cpu_count', 'unique_event_bytes', 'stored_path_units', 'peak_pss_bytes', 'peak_pss_charge_bytes', 'pss_samples'):
                     value = sample.get(key)
                     if type(value) is int and value > 0:record[key] = max(old.get(key, 0), value)
                 # A successful completion report is useful for operational
                 # runtime only; it never adopts a result or changes ownership.
                 if sample.get('completed') is True:
                     record['completed'] = True
+                    physical=sample.get('physical_host')
+                    if isinstance(physical,str) and physical and not old.get('physical_host_conflict'):
+                        if old.get('physical_host') not in (None,physical):
+                            record.pop('physical_host',None)
+                            record['physical_host_conflict']=True
+                        else:record['physical_host']=physical
                     duration = sample.get('elapsed_seconds')
                     if type(duration) in (int, float) and duration > 0 and duration < float('inf'):
                         record['elapsed_seconds'] = duration
@@ -3395,13 +3477,13 @@ class DistributedExecutor(ConcurrentExecutor):
                     updated[identity] = record
                     changed[identity] = record
             if changed:
-                observations = list(updated.values())
+                observations = [self._runtime_preparation_observation(item) for item in updated.values()]
                 save_observation_delta(self.preparation_observations_path,updated,changed)
                 self.preparation_observations = updated
                 previous=self.distributed.get('preparation_resource_observations')
                 index=getattr(self,'_preparation_forecast_index',None)
                 if index is not None and index[0] is previous:
-                    self._preparation_forecast_index=(observations,index[1].with_updates(changed.values()))
+                    self._preparation_forecast_index=(observations,index[1].with_updates(self._runtime_preparation_observation(item) for item in changed.values()))
                 self.distributed['preparation_resource_observations'] = observations
                 if self.distributed.get('pbs'):
                     self.distributed['pbs']['preparation_resource_observations'] = observations
@@ -3422,11 +3504,13 @@ class DistributedExecutor(ConcurrentExecutor):
             if (record.get('host') != host or record.get('job_id') != sample.get('job_id')
                     or record.get('request_sha256') != sample.get('request_sha256')
                     or record.get('completed') is not True
-                    or record.get('elapsed_seconds') != sample.get('elapsed_seconds')):
+                    or record.get('elapsed_seconds') != sample.get('elapsed_seconds')
+                    or (sample.get('physical_host') and not record.get('physical_host_conflict')
+                        and sample['physical_host']!=record.get('physical_host'))):
                 if not record and isinstance(sample.get('job_id'),str) and isinstance(attempt,str):unmatched.append(sample)
                 continue
             if any(type(sample.get(k)) is int and sample[k] > record.get(k,0) for k in
-                   ('peak_rss_bytes','cpu_count','unique_event_bytes','stored_path_units')):
+                   ('peak_rss_bytes','cpu_count','unique_event_bytes','stored_path_units','peak_pss_bytes','peak_pss_charge_bytes','pss_samples')):
                 continue
             ack[attempt] = digest(sample)
         # A previous run's terminal telemetry has no current owner. Dispose
@@ -3450,7 +3534,9 @@ class DistributedExecutor(ConcurrentExecutor):
             cached = (observations, PreparationForecastIndex(observations))
             self._preparation_forecast_index = cached
         runtime = ((row.get('eligibility') or {}).get('execution_profiles') or {}).get(host) or {}
-        return cached[1].forecast(row['request'], cpu_count=runtime.get('task_cpu_count'), host=host)
+        prefer_pss=(self.hosts.get(host,{}).get('resource_report') or {}).get('memory_accounting')=='PSS_WHEN_COMPLETE_ELSE_RSS'
+        return cached[1].forecast(row['request'], cpu_count=runtime.get('task_cpu_count'), host=host,
+                                  prefer_pss=prefer_pss)
 
     @staticmethod
     def _preparation_storage_reservation(owned, old, forecast, excluded):
@@ -3536,6 +3622,9 @@ class DistributedExecutor(ConcurrentExecutor):
         q3_trial_memory = q3_trial_policy.get('q3_trial_memory_bytes')
         q3_trial_enabled = (type(q3_trial_memory) is int and q3_trial_memory > 0
                             or q3_trial_policy.get('adjacent_q3_trial_memory') is True)
+        growth_backfill = q3_trial_policy.get('dynamic_cold_q3_backfill') is True or report.get('memory_accounting') == 'PSS_WHEN_COMPLETE_ELSE_RSS'
+        class_seconds = {}
+        unknown_seconds = set()
         class_order = []
         pending_class_order = []
         upper_class_order = []
@@ -3568,8 +3657,19 @@ class DistributedExecutor(ConcurrentExecutor):
                 from .rpe_preparation_worker import digest as profile_digest
                 estimate=comparable_preparation_memory(row['request'],
                     self.distributed.get('preparation_resource_observations'), cpu_count=cpus, host=host,
-                    runtime_sha256=profile_digest(runtime))
+                    runtime_sha256=profile_digest(runtime),
+                    prefer_pss=report.get('memory_accounting')=='PSS_WHEN_COMPLETE_ELSE_RSS')
                 memory=max(memory,estimate or 0)
+            if growth_backfill:
+                predicted=None
+                if row['request'].get('preparation'):
+                    predicted=self._preparation_forecast(host,row).get('seconds')
+                elif runtime and host==local.get('host_id') and getattr(self,'q3_priority_timings',None) is not None:
+                    predicted=self.q3_priority_timings.estimate(row['request'], runtime)
+                if type(predicted) in (int,float) and math.isfinite(predicted) and predicted>0:
+                    class_seconds[kind]=max(predicted,class_seconds.get(kind,0))
+                else:
+                    unknown_seconds.add(kind)
             if type(memory) is int and memory>0 and type(cpus) is int and cpus>0:
                 old=declared_classes.get(kind,{})
                 declaration=dict(memory_bytes=max(memory,old.get('memory_bytes',0)),
@@ -3713,6 +3813,7 @@ class DistributedExecutor(ConcurrentExecutor):
             **({'ready_task_class_order': order, 'mixed_task_class_quotas': True,
                 **({'q3_headroom_class': headroom_class} if headroom_class else {}),
                 'declared_task_class_resources': declared_classes,
+                **({'ready_task_class_seconds_upper': {k:v for k,v in class_seconds.items() if k not in unknown_seconds}} if growth_backfill else {}),
                 **({'q3_trial_runtime_cpus': q3_trial_cpus} if q3_trial_enabled else {})} if class_admission else {}))
 
     def _restore_user_stop_q3(self, policy):

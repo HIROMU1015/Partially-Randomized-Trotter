@@ -939,6 +939,75 @@ def migrate_shared_cache_fields(previous, current):
                 old['profile'][name] = deepcopy(new['profile'][name])
 
 
+# H4's previously adopted PBS large-shot PF adapter (2026-11-21). This
+# restores the exact known selection, not a new numerical implementation
+# from the moving common transport release.
+_H4_PF_VIEW = 'cbc471c913072de45c25a0ed22d51dff8a9b7034'
+_H4_OLD_COUNT_ADAPTER = 'f67a86291a8a0247f99bd952d7ea0b41ab1a14b9'
+_H4_LARGE_SHOT_MANIFEST = {
+    'commit': 'bb0fd4cd975a7705995edbd07618c0dfc17aff11',
+    'files': {
+        'scripts/run_rpe_optimizer_q3_job.py': 'afed21398d7b1f884e319d6d4981c06660bb9d49c32666da78e7e1ea411a10e3',
+        'src/trottertracks/rpe_dp_prefix_reuse.py': '545ba0f0a5fb0ff3a46d1bddc941d9dace3211cffe035cb4df643df5a4074beb',
+        'src/trottertracks/rpe_q3_timing.py': '6b806ea8f8b220390322f68be50cb77bd9121ccb3ecefacd7525ea5378e3c82c',
+        'src/trottertracks/rpe_q3_evidence.py': '1f80e70905c65603a1c6aca44594e1850d7a10e6513bc832bbc482682a7cd98c',
+        'src/trottertracks/rpe_large_shot_bounds.py': '1d99a56d6bd5a1c2f364db47fb1b1f3a7e8e23e28fb7a4c27711971079be4e38',
+    },
+}
+
+
+def _h4_legacy_pf_rule(rule):
+    return (rule.get('route_kind') == 'pf_b_pf6' and rule.get('view_commit') == _H4_PF_VIEW
+            and not rule.get('horizon_risk_commit'))
+
+
+def restore_h4_large_shot_pf_adapter(problem, spec, profile):
+    """Repair only the known H4 PF binding when its fixed flag is enabled."""
+    if (problem.get('problem',{}).get('system') != 'H4' or spec.get('hchain')
+            or spec.get('executor',{}).get('large_shot_bounds') is not True
+            or (spec.get('search_overrides',{}).get('scaled_shots') or {}).get('M') != [12]):
+        return
+    from .rpe_host_profiles import validate_adapter_profile
+    for rule in profile.get('route_profiles', ()):
+        if not _h4_legacy_pf_rule(rule):
+            continue
+        runtime = rule['profile']
+        if (runtime.get('adapter_manifest') or {}).get('commit') != _H4_OLD_COUNT_ADAPTER:
+            continue  # retain every explicit other adapter/route
+        old_root=Path(runtime.get('adapter_root',''))
+        if not old_root.is_absolute() or old_root.name != 'romutail-pbs-task-resources-f67a86291':
+            continue
+        selected=dict(adapter_root=str(old_root.parent/'romutail-large-shots-bb0fd4cd97'),
+                      adapter_manifest=deepcopy(_H4_LARGE_SHOT_MANIFEST))
+        try:
+            validate_adapter_profile(selected)
+        except (OSError,ValueError,subprocess.SubprocessError):
+            # Missing optional historical release must not block unrelated
+            # routes; retain the original scope guard and explicit warning.
+            print(json.dumps(dict(event='H4_LARGE_SHOT_ADAPTER_UNAVAILABLE',
+                                  adapter_root=selected['adapter_root'])),flush=True)
+            continue
+        runtime.update(selected)
+
+
+def migrate_h4_large_shot_pf_adapter(previous, current):
+    """Allow exactly the restored operational PF adapter on a settled Resume."""
+    old_rules=previous.get('route_profiles',())
+    new_rules=current.get('route_profiles',())
+    if len(old_rules)!=len(new_rules):
+        return
+    for old,new in zip(old_rules,new_rules):
+        if not (_h4_legacy_pf_rule(old) and _h4_legacy_pf_rule(new)):
+            continue
+        a,b=old['profile'],new['profile']
+        old_root=Path(a.get('adapter_root',''))
+        if ((a.get('adapter_manifest') or {}).get('commit') == _H4_OLD_COUNT_ADAPTER
+                and old_root.is_absolute() and old_root.name=='romutail-pbs-task-resources-f67a86291'
+                and b.get('adapter_manifest') == _H4_LARGE_SHOT_MANIFEST
+                and Path(b.get('adapter_root','')) == old_root.parent/'romutail-large-shots-bb0fd4cd97'):
+            a.update(adapter_root=b['adapter_root'],adapter_manifest=deepcopy(b['adapter_manifest']))
+
+
 def part_documents(plan, part, profile, path):
     settings = plan['settings']
     substitutions = sorted(settings.get('path_map', {}).items(), key=lambda item: -len(item[0]))
@@ -1000,6 +1069,7 @@ def part_documents(plan, part, profile, path):
         common_root = common_controller_root(plan, profile)
         if common_root is not None:
             worker_script = common_root/'scripts/run_rpe_q3_worker.py'
+            restore_h4_large_shot_pf_adapter(problem,spec,selected)
         if adapter := overlay.get('q3_adapter'):
             # A separately pinned historical adapter may only accept inline JSON.
             distributed.pop('hchain_cas_inputs', None)
@@ -1941,6 +2011,8 @@ class OfflineSearch:
                             (settings['local_worker'], current['local_worker']),
                             (settings['preparation_profiles']['local'], current['preparation_profiles']['local'])):
                         migrate_shared_cache_fields(old_profile,new_profile)
+                        if common_controller_root(self.plan,self.profile):
+                            migrate_h4_large_shot_pf_adapter(old_profile,new_profile)
                         memory = (new_profile.get('slot_policy') or {}).get('q3_trial_memory_bytes')
                         if type(memory) is int and memory>0:
                             old_profile.setdefault('slot_policy', {})['q3_trial_memory_bytes'] = memory
@@ -2047,6 +2119,13 @@ class OfflineSearch:
             environment = dict(self.environment or os.environ)
             if self.independent:
                 environment['RPE_PBS_INDEPENDENT_PREPARATION'] = '1'
+                # Only explicitly selected sibling packages of the same
+                # independent H-chain RUN can offer provisional measurements.
+                environment.pop('RPE_PBS_PEER_RESOURCE_PARTS',None)
+                if spec.get('hchain') and common_controller_root(self.plan,self.profile):
+                    peers = [u['id'] for u in pbs_units(self.plan) if u['id']!=part['id']]
+                    if peers:
+                        environment['RPE_PBS_PEER_RESOURCE_PARTS'] = json.dumps(peers)
             if self.profile.get('host_id'):
                 # Preserve block portability: physical host identity is
                 # attempt-local runtime metadata, never a ROUND field.
