@@ -1527,7 +1527,11 @@ class WidthDriver:
     def saved_catalog(self, problem):
         source=problem['evidence']['saved_catalog_inputs']
         if not hasattr(self,'_saved_catalog') or self._saved_catalog[0]!=source:
-            self._saved_catalog=(deepcopy(source),O.load_catalog(ROOT,problem))
+            started=time.monotonic()
+            # Same fixed INPUTS commit and rebuild code: reuse this RUN's
+            # earlier rebuild instead of rereading every saved Git document.
+            self._saved_catalog=(deepcopy(source),O.load_catalog_cached(ROOT,problem,self.run/'preparation'/'saved-catalog'))
+            self.log(event='SAVED_CATALOG_READY',wall_seconds=round(time.monotonic()-started,3))
         return self._saved_catalog[1]
 
     def generate_families(self, method, items):
@@ -2319,8 +2323,12 @@ class WidthDriver:
             raise ValueError('DIFFERENT_SPLIT_'+field.upper())
 
     def context(self, problem):
-        return O.prepare(ROOT,problem,methods=self.methods,generate_configurations=False,
-                         preparation_dir=self.run/'preparation',saved_catalog=self.saved_catalog(problem))
+        started=time.monotonic()
+        context=O.prepare(ROOT,problem,methods=self.methods,generate_configurations=False,
+                          preparation_dir=self.run/'preparation',saved_catalog=self.saved_catalog(problem))
+        self.log(event='CONTEXT_READY',wall_seconds=round(time.monotonic()-started,3),
+                 candidates=len(context['candidates']),stages=context.get('stage_seconds'))
+        return context
 
     def confirm_completed(self, context, executor, result):
         """Existing ledger checks after finish, including unadopted speculation.
@@ -2606,17 +2614,23 @@ class WidthDriver:
             # The plan changes the exact selected-family filter. Prepare once
             # with that filter instead of reconstructing and discarding the
             # pre-proposal catalog context on every decision wave.
+            started=time.monotonic()
             proposals, report = self.plan()
+            self.plan_timing=dict(plan_seconds=round(time.monotonic()-started,3),base_context_overlapped=False)
             problem = self.batch_problem()
+            started=time.monotonic()
             self._prepared_base_context = (problem, self.context(problem))
+            self.plan_timing['context_seconds']=round(time.monotonic()-started,3)
             return proposals, report
         problem=self.batch_problem()
         self._prepared_base_context=None
         # Warm the shared saved catalog on its existing owner before overlap.
         self.saved_catalog(problem)
+        started=time.monotonic()
         with ThreadPoolExecutor(max_workers=1,thread_name_prefix='rpe-base-context') as pool:
             pending=pool.submit(self.context,problem)
             proposals,report=self.plan()
+            self.plan_timing=dict(plan_seconds=round(time.monotonic()-started,3),base_context_overlapped=True)
             self._prepared_base_context=(problem,pending.result())
         return proposals,report
 
@@ -3577,10 +3591,11 @@ class WidthDriver:
             ready_families=sum(f['status']=='READY_METADATA' for f in self.state['families'].values())
             parallel_context=(overlap and distributed_prep and
                 dict(self.problem['search'],**self.spec.get('search_overrides',{})).get('controller_parallel') is True)
+            self.plan_timing=dict(base_context_overlapped=False)
             proposals,report=self.plan_with_base_context() if parallel_context else self.plan()
             self.save()
             self.log(event='PLAN_END',wall_seconds=time.monotonic()-started,proposals=len(proposals),
-                     base_context_overlapped=bool(parallel_context))
+                     **self.plan_timing)
             started=time.monotonic();self.log(event='INPUTS_START')
             if not overlap:
                 self.complete_points()

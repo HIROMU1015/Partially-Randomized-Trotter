@@ -46,7 +46,28 @@ def published_api(root):
         sys.modules[mod.__name__] = mod
         exec(compile(blob(root, commit, path), commit + ':' + path, 'exec'), mod.__dict__)
         setattr(package, short, mod)
+    _memoize_pinned_constants(package.full_baseline_v2_requests)
     return types.SimpleNamespace(B=package.pr_rpe_rmse_controller, D=package.full_baseline_v2_requests)
+
+
+def _memoize_pinned_constants(module):
+    """Read each literal constant of a full-SHA SOURCE once per process.
+
+    The pinned D reader parses the same SOURCE file for every configuration
+    (``full_pf_spec`` -> ``saved_grid``): three Git reads and parses each.
+    A full commit SHA names immutable bytes, so the value cannot change;
+    every caller still receives its own copy.
+    """
+    read, values = module._constant, {}
+
+    def constant(commit, path, name):
+        if len(commit) not in (40, 64) or any(c not in '0123456789abcdef' for c in commit):
+            return read(commit, path, name)
+        key = (commit, path, name)
+        if key not in values:
+            values[key] = read(commit, path, name)
+        return deepcopy(values[key])
+    module._constant = constant
 
 
 def configure(root, spec, *, layouts=None, api=None):

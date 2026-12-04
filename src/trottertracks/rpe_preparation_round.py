@@ -16,10 +16,11 @@ PR_METHODS=frozenset(('PR_PAULI','PR_DF'))
 
 
 def copy_candidates(candidates):
-    # Generated configuration bodies are fixed by their configuration ID.
-    # Consumers only read them; clone mutable candidate/price/route fields.
-    memo={id(c['generated_configuration']):c['generated_configuration']
-          for c in candidates if c.get('generated_configuration') is not None}
+    # Generated and canonical PF configuration bodies are fixed by their
+    # configuration ID. Consumers only read them; clone mutable
+    # candidate/price/route fields.
+    memo={id(c[field]):c[field] for c in candidates
+          for field in ('generated_configuration','configuration_body') if c.get(field) is not None}
     return deepcopy(candidates,memo)
 
 

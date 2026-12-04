@@ -186,7 +186,8 @@ def enumerate_prefixes(root, reader, problem, candidates, methods=None):
                 raise ValueError('PF prefix metadata has a conflicting method/configuration identity')
             c['key']=dict(p=meta['p'],formula=meta['formula'],delta_over_h=str(frac(meta['delta_over_h'])))
             c['name']=method+':'+','.join('%s=%s'%kv for kv in c['key'].items())+':'+cid[:8]
-            c['configuration_body']=deepcopy(meta['configuration'])
+            # P.candidates returns a private copy for this call only.
+            c['configuration_body']=meta['configuration']
             c['priority_evidence']=deepcopy(meta['priority_evidence'])
             c['p10_alias_full_pf']=meta.get('p10_alias_full_pf',False)
     return candidates

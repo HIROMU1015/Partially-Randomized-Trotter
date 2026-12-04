@@ -80,10 +80,14 @@ class Reader:
         # Each batch owns its reader. A class-level cache keeps every reader
         # and all its parsed Git documents alive across the entire search.
         self._missing_commits = {}
+        # Every revision text this reader resolved (immutability check of a
+        # content-keyed rebuild cache).
+        self.requested_commits = set()
         self.commit = cache(self.commit)
         self.document = cache(self.document)
 
     def commit(self, value):
+        self.requested_commits.add(value)
         previous = self._missing_commits.get(value)
         if previous is not None and time.monotonic() < previous[0]:
             raise subprocess.CalledProcessError(*previous[1])

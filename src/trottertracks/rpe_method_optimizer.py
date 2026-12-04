@@ -42,11 +42,13 @@ from copy import deepcopy
 from fractions import Fraction
 from functools import lru_cache
 import hashlib
+import inspect
 from itertools import islice
 import json
 import math
 import os
 from pathlib import Path
+import stat as stat_mode
 import subprocess
 import threading
 import time
@@ -179,6 +181,81 @@ def load_catalog(root, problem):
     for item in inputs['sources']:
         catalog.add(dict(item, commit=reader.commit(item['commit'])))
     return reader, inputs, catalog.result()
+
+
+CATALOG_CACHE_SCHEMA = 'RPE_SAVED_CATALOG_REBUILD_CACHE_V1'
+# The rebuild code named by the cache key (fixed at import, not a patch point).
+_CATALOG_REBUILD = load_catalog
+
+
+def _full_sha(value):
+    return isinstance(value, str) and len(value) in (40, 64) and all(c in '0123456789abcdef' for c in value)
+
+
+def _catalog_cache_key(root, source):
+    """Content key of one saved-catalog rebuild, or None when it is not immutable.
+
+    The key names the fixed INPUTS blob (full commit SHA, path) and the code
+    that rebuilds and normalizes it. It names no host, run or release.
+    """
+    if not isinstance(source, dict) or set(source) - {'commit', 'path', 'selector'}:
+        return None
+    commit = Reader(Path(root)).commit(source['commit'])
+    if not _full_sha(commit):
+        return None
+    from . import saved_rpe_cost_catalog
+    from .pf_optimizer_connection import read_source
+    code = hashlib.sha256(Path(saved_rpe_cost_catalog.__file__).read_bytes())
+    for function in (_CATALOG_REBUILD, read_source, blob):
+        code.update(inspect.getsource(function).encode())
+    return hashlib.sha256(json.dumps(dict(schema=CATALOG_CACHE_SCHEMA, commit=commit, path=source['path'],
+        selector=source.get('selector', []), code=code.hexdigest()), sort_keys=True).encode()).hexdigest()
+
+
+def load_catalog_cached(root, problem, directory):
+    """``load_catalog`` once per fixed catalog input, reused across restarts.
+
+    A hit returns the identical rebuilt (inputs, catalog) document: the key
+    covers the immutable INPUTS commit and the rebuild code, the file must be
+    a private regular file and its payload digest must match. Every reference
+    the rebuild followed must have been a hexadecimal revision, so the same
+    Git objects are read again on a rebuild. Any miss, corruption or doubt
+    rebuilds through ``load_catalog``; the cache never decides a result.
+    """
+    directory = Path(directory)
+    try:
+        key = _catalog_cache_key(root, problem['evidence']['saved_catalog_inputs'])
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+        key = None
+    path = None if key is None else directory/(key + '.json')
+    if path is not None:
+        try:
+            info = path.lstat()
+            if (stat_mode.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022):
+                saved = json.loads(path.read_text())
+                if (saved.get('schema') == CATALOG_CACHE_SCHEMA and saved.get('key') == key and
+                        hashlib.sha256(saved['payload'].encode()).hexdigest() == saved.get('sha256')):
+                    payload = json.loads(saved['payload'])
+                    return Reader(Path(root)), payload['inputs'], payload['catalog']
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    reader, inputs, catalog = load_catalog(root, problem)
+    requested = getattr(reader, 'requested_commits', None)
+    if path is not None and requested and all(
+            isinstance(c, str) and len(c) >= 7 and all(x in '0123456789abcdef' for x in c) for c in requested):
+        try:
+            text = json.dumps(dict(inputs=inputs, catalog=catalog), sort_keys=True, ensure_ascii=False, allow_nan=False)
+            # Only a lossless JSON document is stored (no tuple/int-key change).
+            if json.loads(text) == dict(inputs=inputs, catalog=catalog):
+                directory.mkdir(parents=True, exist_ok=True)
+                temporary = directory/('.%s.%d.tmp' % (key, os.getpid()))
+                with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+                    json.dump(dict(schema=CATALOG_CACHE_SCHEMA, key=key, payload=text,
+                                   sha256=hashlib.sha256(text.encode()).hexdigest()), f)
+                os.replace(temporary, path)
+        except (OSError, ValueError, TypeError):
+            pass
+    return reader, inputs, catalog
 
 
 def pinned_function(reader, source):
@@ -2226,6 +2303,14 @@ def run_by_configuration(name, candidates, knowledge, backend, search, threshold
 
 
 def prepare(root, problem, generate_configurations=True, methods=None, preparation_dir=None, *, saved_catalog=None):
+    # Wall seconds per metadata stage, for startup diagnosis only.
+    stage_seconds, clock = {}, [time.monotonic()]
+
+    def lap(stage):
+        now = time.monotonic()
+        stage_seconds[stage] = round(now - clock[0], 3)
+        clock[0] = now
+
     facts = hamiltonian_facts(problem)
     if saved_catalog is None:
         reader, inputs, catalog = load_catalog(root, problem)
@@ -2234,17 +2319,23 @@ def prepare(root, problem, generate_configurations=True, methods=None, preparati
         # annotate their own candidate rows without touching the snapshot.
         _, inputs, raw = saved_catalog
         reader, catalog = Reader(Path(root)), deepcopy(raw)
+    lap('catalog')
     check_comparison(problem, facts, inputs['comparison'])
     candidates = enumerate_candidates(reader, problem, facts, catalog)
+    lap('enumerate_candidates')
     from . import pf_optimizer_connection as PF
     PF.enumerate_prefixes(root, reader, problem, candidates, methods)
+    lap('enumerate_prefixes')
     generation = generate_variants(root, problem, reader, catalog, candidates, methods, preparation_dir) if generate_configurations else {}
+    lap('generate_variants')
     scope = scope_absolute_kappa(dict(candidates=candidates, catalog=catalog), problem)
     candidates = scope['candidates']
     price_rules = quote_prices(root, problem, candidates, catalog, methods, reader=reader) if problem.get('price_rules') else None
+    lap('quote_prices')
     artificial_pf = problem.get('artificial_pf_evidence') is True
     pf_registry = PF.load_registry(root, reader, problem.get('pf_evidence_registry'),allow_artificial=artificial_pf)
     pf_expected = PF.hydrate(root, reader, problem, candidates, pf_registry, facts,allow_artificial=artificial_pf)
+    lap('pf_hydrate')
     if problem.get('search', {}).get('exploratory_cost') is True:
         for c in candidates:
             if c['configuration_id'] and c['signal_source'] and not science_needs(c['needs']):
@@ -2264,4 +2355,4 @@ def prepare(root, problem, generate_configurations=True, methods=None, preparati
     return dict(facts=facts, reader=reader, catalog=catalog, candidates=candidates, saved=saved, tau=tau(problem),
                 expected=expected, generate=pinned_function(reader, problem['generator']), generation=generation,
                 price_rules=price_rules, preparation_dir=preparation_dir, pf_evidence_registry=pf_registry,
-                scope_excluded=scope.get('scope_excluded', []))
+                scope_excluded=scope.get('scope_excluded', []), stage_seconds=stage_seconds)
