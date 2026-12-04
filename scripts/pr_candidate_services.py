@@ -147,6 +147,9 @@ def validated_packet_index(entry, source, cache_dir, scope, *, mixed_inventory=F
             or not isinstance(packet.get('means'), list)
             or any(not isinstance(mean, dict) or 'source' not in mean for mean in packet['means'])):
         raise ValueError('DF_SAVED_BUNDLE_EXPECTED: saved_df_bundles requires a DF bundle with configuration_source and top-level means: '+str(source))
+    if any('df_closure_screening' in ((mean.get('uncertainty') or {}).get('numerical_observations') or {})
+           for mean in packet['means']):
+        return {}
     if any('horizon_origin' in mean for mean in packet['means']):
         return index_reissued_df_packet(entry, source, packet)
     if cache_dir is None or not fixed_locator(source):

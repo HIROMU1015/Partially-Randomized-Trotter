@@ -128,7 +128,7 @@ def submit_registered_horizons(runtime, candidates, policy, source_M):
     for candidate in candidates:
         # Reinstatement of a previously attempted allocation does not
         # authorize preparation of a different horizon for that candidate.
-        if candidate.get('technical_recovery_only'):
+        if candidate.get('technical_recovery_only') or candidate.get('closure_screening_rounds'):
             continue
         cid = candidate.get('configuration_id')
         binding = bindings.get(cid)

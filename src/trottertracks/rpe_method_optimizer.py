@@ -486,9 +486,10 @@ def method_state(candidates, knowledge, threshold):
     """Cheapest feasible record per configuration and for the method (own-price cost)."""
     best = {};incumbent = None
     for c in candidates:
-        if not c['ready']:
+        if not c['ready'] or c.get('closure_screening_rounds'):
             continue
-        rows = [(cost(v, c['prices']), v, r) for (cid, v), r in knowledge.items() if cid == c['configuration_id'] and r['status'] == PASS]
+        rows = [(cost(v, c['prices']), v, r) for (cid, v), r in knowledge.items()
+                if cid == c['configuration_id'] and r['status'] == PASS and not r.get('closure_screening_rounds')]
         if rows:
             t, v, r = min(rows, key=lambda x: (x[0], x[1]))
             best[c['configuration_id']] = dict(cost=t, vector=v, record=r, candidate=c)
@@ -590,7 +591,10 @@ def route_supports_configuration(rule, cid, reader):
         return False
     cid = (rule.get('horizon_projection') or {}).get('source_configuration_id', cid)
     if rule.get('kind') in ('pauli_b_common_entry', 'prdf_d2_common_entry'):
+        from .rpe_df_closure_screening import screening_locator
         entry = (rule.get('configurations') or {}).get(cid) or {}
+        if screening_locator(entry.get('signal_packet')) != bool(rule.get('closure_screening_rounds')):
+            return False
         return all(entry.get(k) is not None for k in
                    ('configuration', 'signal_packet', 'binding_id', 'total_configuration_id')) and bool(rule.get('contract_template'))
     if rule.get('kind') in ('pf_b_pf6', 'pauli_b_ld3', 'pauli_b_ld5', 'prdf_d2_split'):
@@ -835,7 +839,11 @@ class Executor:
 
     def job_dir(self, proposal):
         rule = self.route(proposal['configuration_id']) or {}
-        key = json.dumps([self.method, proposal['configuration_id'], list(proposal['vector']), rule.get('kind'), self.contract])
+        identity = [self.method, proposal['configuration_id'], list(proposal['vector']), rule.get('kind'), self.contract]
+        if rule.get('closure_screening_rounds'):
+            entry = rule['configurations'][proposal['configuration_id']]
+            identity.append(dict(df_closure_screening=entry['signal_packet']))
+        key = json.dumps(identity)
         return self.run_dir / 'jobs' / self.method / hashlib.sha256(key.encode()).hexdigest()[:20]
 
     def launched(self, method):
@@ -1274,15 +1282,32 @@ def apply_published(candidates, routes, *, exploratory=False):
     single record of what was published; prices stay those of the price step (PriceRules), never filled here.
     """
     published = {}
+    screening_routes = {}
     for name, rules in routes.items():
         for rule in rules:
             for cid, entry in (rule.get('configurations') or {}).items():
-                published[(name, cid)] = entry
+                key = name,cid
+                if key in screening_routes:
+                    continue
+                provisional = rule.get('closure_screening_rounds')
+                if provisional:
+                    if key in published:
+                        continue  # The preceding strict route is the effective route.
+                    screening_routes[key] = provisional
+                published[key] = entry
     cleared = ('CONFIGURATION_PUBLICATION', 'SIGNAL_PACKET_ASSEMBLY_FROM_REUSED_ROUNDS', 'Q3_ROUTE_TEMPLATE_FOR_NEW_CONFIGURATION')
     for c in candidates:
-        entry = published.get((c['method'], c['configuration_id']))
+        identity = c['method'], c['configuration_id']
+        entry = published.get(identity)
         if entry is None or not c.get('generated'):
             continue
+        if identity in screening_routes:
+            c['closure_screening_rounds'] = screening_routes[identity]
+            if not exploratory:
+                c['ready'] = False
+                continue
+        else:
+            c.pop('closure_screening_rounds', None)
         c['needs'] = [n for n in c['needs'] if n not in cleared and not n.startswith('SIGNAL_ROUNDS:')]
         c['signal_source'] = entry['signal_packet'];c['published_inputs'] = entry
         c['ready'] = (not science_needs(c['needs']) if exploratory else not c['needs'] and c['prices'] is not None)

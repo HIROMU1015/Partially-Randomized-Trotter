@@ -1538,6 +1538,56 @@ class DistributedPreparationBridge:
                 states[job] = dict(status='RECOVERY_INPUT_HOLD', reason=str(error)[:500])
         write(run/'preparation/PF_INPUT_REDELIVERIES.json', states)
 
+    def df_closure_screening(self, directory, job_id, settings):
+        """Read only the exact accepted DF receipt and source-bound raw rounds."""
+        from .rpe_completion_acceptance import preparation_result_manifest
+        from .rpe_df_closure_screening import screening_enabled, screening_rounds
+        from .rpe_q3_coordinator import digest
+        if (not settings.get('closure_screening') or (Path(directory)/'STOP.json').exists()
+                or self.executor._user_stop_requested()):
+            return []
+        try:
+            row=self.executor.store.row(job_id)
+            if not row or row['state']!='ACCEPTED' or not row.get('completion_sha256'):
+                return []
+            request=row['request']
+            preparation=request['preparation']
+            root=Path(preparation['controller_root']).resolve()
+            relative=Path(directory).resolve().relative_to(root).as_posix()
+            output='workspace/'+relative
+            if (preparation.get('provider')!='DF_SIGNALS' or output not in preparation['outputs']
+                    or digest(request)!=row['request_sha256']):
+                return []
+            original=self.executor.run_dir/'jobs'/row['method']/job_id
+            outcome=read(original/'OUTCOME.json')
+            receipt=read(original/'PREPARATION_RECEIPT.json')
+            if (outcome.get('status')!='PREPARATION_FAILED' or receipt.get('returncode')!=2
+                    or receipt.get('signal') is not None or receipt.get('automatic_retry') is not False
+                    or receipt.get('source')!=preparation['source']):
+                return []
+            artifacts=preparation_result_manifest(row,receipt,outcome)
+            if any(Path(name).name.endswith('STOP.json') for name in artifacts):
+                return []
+            cache=self.executor.artifact_cache
+            frozen=json.loads(cache.read_verified_bytes(preparation['inputs'][output+'/DF_SIGNAL_REQUEST.json']))
+            if not screening_enabled(settings,frozen['plan']) or frozen['output_directory']!=relative+'/df_signals':
+                return []
+            execution=json.loads(cache.read_verified_bytes(artifacts['workspace/'+frozen['output_directory']+'/RESULT.json']))
+            return screening_rounds(frozen,execution,lambda name:json.loads(cache.read_verified_bytes(artifacts['workspace/'+name])))
+        except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+            return []
+
+    def recoverable_df_closure(self, directory, reason, settings):
+        if not settings.get('closure_screening') or not reason.startswith('STAGE_FAILED:DF_SIGNALS:'):
+            return False
+        job=re.search(r'\bprep-[0-9a-f]{24}\b',reason)
+        marker=Path(directory)/'DF_SIGNALS.DISTRIBUTED.json'
+        try:
+            return bool(job and read(marker).get('job_id')==job[0]
+                        and self.df_closure_screening(directory,job[0],settings))
+        except (OSError,ValueError):
+            return False
+
     def recoverable_transport(self, directory, reason):
         """Use the original marker to identify the failed stage cheaply."""
         if not reason.startswith(('DISTRIBUTED_PREPARATION_OPERATIONAL_HOLD:', 'DISTRIBUTED_PREPARATION_IN_PROGRESS:',
@@ -2944,6 +2994,14 @@ class DistributedPreparationBridge:
             while terminal.get('status')=='PREPARATION_DEPENDENCY_HOLD'and isinstance(terminal.get('predecessor'),dict):
                 terminal=terminal['predecessor']
             if terminal.get('status') == 'PREPARATION_FAILED':
+                if (stage=='DF_SIGNALS' and terminal is result and inherited_workspace is None and output
+                        and (rounds:=self.df_closure_screening(directory,job_id,getattr(completion,'settings',{})))):
+                    try:
+                        self._import_result(result,request)
+                    except (OSError,subprocess.SubprocessError) as error:
+                        raise PreparationWait('PREPARATION_RESULT_IMPORT_PENDING:'+stage+':'+job_id) from error
+                    completion.log(event='DF_CLOSURE_SCREENING_RECEIVED',job_id=job_id,rounds=rounds)
+                    return dict(read(output),closure_screening_rounds=rounds)
                 raise Held('STAGE_FAILED:'+stage+':DISTRIBUTED_'+terminal['status']+':NO_AUTOMATIC_RETRY:'+str(result))
             if terminal.get('reason') == 'WORKER_RESULT_MISMATCH':
                 raise Held('PREPARATION_RESULT_MISMATCH:'+stage+':'+job_id)

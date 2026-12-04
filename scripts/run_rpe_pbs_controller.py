@@ -28,7 +28,8 @@ def main():
         entry_module = runpy.run_path(str(path))
         modules = [entry_module['O']]
         for name in ('rpe_optimizer_concurrent', 'rpe_q3_worker', 'rpe_scaled_shots',
-                     'rpe_scaled_shots_h4', 'rpe_q3_recovery', 'pr_candidate_completion', 'rpe_readiness_io'):
+                     'rpe_scaled_shots_h4', 'rpe_df_closure_screening', 'rpe_q3_recovery',
+                     'pr_candidate_completion', 'rpe_readiness_io'):
             modules.append(importlib.import_module('trottertracks.'+name))
         if entry == 'run_rpe_schedule_search.py':
             modules.extend((entry_module['K'], entry_module['K'].CLI))

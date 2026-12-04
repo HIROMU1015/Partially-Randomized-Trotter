@@ -371,6 +371,8 @@ class MethodCostCutoff:
                   if self.external_incumbent is not None else {})
         from .rpe_method_optimizer import PASS
         for group in groups.values():
+            if group['candidate'].get('closure_screening_rounds'):
+                continue
             key = self.key(group)
             if key is None:
                 continue
@@ -453,7 +455,7 @@ def incumbent_leverage_evidence(name, groups, cutoff, threshold):
 
     evidence = {}
     for group in groups.values():
-        if group['candidate'].get('technical_recovery_only'):
+        if group['candidate'].get('technical_recovery_only') or group['candidate'].get('closure_screening_rounds'):
             continue
         limit = cutoff.shared_limit(group)
         if limit is None:
@@ -578,6 +580,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if status in evaluated:
             key = (c['configuration_id'], row['vector'])
             verified = dict(answer, status=status, cost=row['cost'])
+            if c.get('closure_screening_rounds'):
+                verified['closure_screening_rounds'] = c['closure_screening_rounds']
             knowledge[key] = known[key] = verified
             if adaptive and status == O.PASS and row['cost'] is not None:
                 incumbent_revision += 1
@@ -607,6 +611,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         cid, ready = c['configuration_id'], group['ready']
         row = allocation_row(group, vector, aliases)
         saved = known.get((cid, vector))
+        if saved is not None and saved.get('closure_screening_rounds') != c.get('closure_screening_rounds'):
+            saved = None
         if saved is not None and (group['prices'] is not None or exploratory):
             absorb(c, row, saved)
         elif (cid, vector) in held_keys and not held_keys[cid, vector].get('technical_recovery'):
@@ -746,6 +752,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             incumbent = shared_limit
             if incumbent is None and not cutoff.retain_adaptive_frontier:
                 incumbent = min((r['cost'] for g in groups.values() if g is not group
+                                 and not g['candidate'].get('closure_screening_rounds')
                                  if (r := best_for(g, True)) is not None), default=None)
             open_cheaper_tail = False
             if shared_limit is not None and sum(prices) < shared_limit:
@@ -1149,6 +1156,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             walk.refresh()
         rows = []
         winners = []
+        closure_confirmations = []
         unresolved_rows = False
         dominated_inconclusive = 0
         unresolved = {'PENDING', 'INPUT_WAITING', 'TECHNICAL_HOLD', 'IN_PROGRESS', 'UNKNOWN', 'INCONCLUSIVE'}
@@ -1233,8 +1241,25 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 row['adaptive_boundary_status'] = boundary_status
             if 'horizon_preparation' in c:
                 row['horizon_preparation'] = c['horizon_preparation']
+            if screening := c.get('closure_screening_rounds'):
+                row.update(best=None, comparison_best=None, comparison_delta_RZ=None,
+                           closure_screening_rounds=screening, closure_screening_best=best,
+                           minimum_status='CLOSURE_SCREENING_ONLY')
+                contenders = [r for r in group['rows'] if r['smallest_grid_k'] is not None
+                              and r['status'] in (O.PASS, 'INCONCLUSIVE') and not cutoff.dominates(group, r)]
+                if contenders:
+                    selected = min(contenders, key=lambda r: (r['cost'] is None, r['cost'] or 0,
+                                                              r['status'] != O.PASS, r['smallest_grid_k']))
+                    confirmation = dict(configuration_id=c['configuration_id'], M=c['M'],
+                        rounds=screening, allocation=selected, signal_source=c.get('signal_source'),
+                        status='STRICT_CLOSURE_VALIDATION_REQUIRED')
+                    if feasible is not None and selected['status'] != O.PASS:
+                        confirmation['screened_feasible_allocation'] = best or feasible
+                    closure_confirmations.append(confirmation)
+                    row['minimum_status'] = 'STRICT_CLOSURE_VALIDATION_REQUIRED'
+                    unresolved_rows = True
             rows.append(row)
-            if best is not None:
+            if best is not None and not screening:
                 winners.append((best['cost'], c['M'], c['configuration_id'], best, c))
 
         def overall(winners):
@@ -1267,6 +1292,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                               (r['status'] in unresolved or exploratory and r['status'] == O.PASS and r['cost'] is None)
                               and (r['cost'] is None or r['cost'] < limit)
                               for g in groups for r in g['allocations'])
+            can_improve = can_improve or any(g['minimum_status'] == 'STRICT_CLOSURE_VALIDATION_REQUIRED'
+                                             for g in groups)
             can_improve = can_improve or any(g['adaptive_cost_lower_bound'] < limit for g in groups
                                              if 'adaptive_cost_lower_bound' in g)
             if exploratory:
@@ -1322,7 +1349,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 estimated_order.append(dict(configuration_id=cid, M=M, cost=cost, leads_horizon=cost == lead))
             shortlist = dict(cost_stage='EXPLORATORY_SHORTLIST', estimated_order=estimated_order,
                 unpriced_feasible=[dict(configuration_id=r['configuration_id'], M=r['M'])
-                                   for r in rows if r.get('mse_feasible') and r['best'] is None])
+                                   for r in rows if r.get('mse_feasible')
+                                   and r.get('closure_screening_best', r['best']) is None])
+            if closure_confirmations:
+                shortlist['closure_validation_candidates'] = sorted(closure_confirmations,key=lambda r:(
+                    r['allocation']['cost'] is None,r['allocation']['cost'] or 0,r['configuration_id']))
         incumbent_scope = 'METHOD_AND_HORIZON' if cutoff.enabled else 'CONFIGURATION_AND_HORIZON'
         if cutoff.external_incumbent is not None:
             incumbent_scope = 'METHOD_ACROSS_HORIZONS'
@@ -1389,7 +1420,7 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
             if unsupported(c['method'], original_M, base_route):
                 c.update(unsupported_horizon=True, ready=False)
             result.append(c)
-        if c.get('technical_recovery_only'):
+        if c.get('technical_recovery_only') or c.get('closure_screening_rounds'):
             continue  # Do not invent other horizon candidates for a replay.
         for M in policy['M']:
             if M == original_M or (original_id and (c['method'], original_id, M) in sources) or original.get('source_configuration_id'):

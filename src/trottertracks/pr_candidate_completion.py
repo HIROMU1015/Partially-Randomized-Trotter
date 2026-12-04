@@ -541,8 +541,10 @@ class Completion:
         name='saved_pauli_packets'if method=='PR_PAULI'else'saved_df_bundles'
         packets=list(getattr(self,'settings',{}).get(name,[]))
         for record in list(getattr(self,'state',{}).get('records',{}).values()):
-            loc=(record.get('signal')or{}).get('packet_source')
-            if record.get('method')==method and loc and loc not in packets:packets.append(loc)
+            signal=record.get('signal')or{}
+            loc=signal.get('packet_source')
+            if record.get('method')==method and loc and loc not in packets and not signal.get('closure_screening_rounds'):
+                packets.append(loc)
         return packets
 
     @staticmethod
@@ -820,13 +822,17 @@ class Completion:
         if (self.metadata_retry_path(record) is not None or self.saved_df_signal_repair(record) is not None
                 or self.archived_df_plan_repair(record) is not None):
             return True
-        check = getattr(getattr(self, 'stage_executor', None), 'recoverable_transport', None)
+        bridge = getattr(self, 'stage_executor', None)
+        check = getattr(bridge, 'recoverable_transport', None)
         if (check is None or not record.get('directory')
                 or not record['status'].startswith(('HELD', 'WAITING'))):
             return False
         directory = (ROOT/record['directory']).resolve()
         if directory.is_relative_to(self.directory.resolve()):
-            return self.metadata_path_failure(record, directory) or check(directory, record.get('reason') or '')
+            reason=record.get('reason') or ''
+            screen=getattr(bridge,'recoverable_df_closure',None)
+            return (self.metadata_path_failure(record,directory)
+                    or bool(screen and screen(directory,reason,self.settings)) or check(directory,reason))
         return self.inherited_metadata_repair(record) is not None
 
     def archived_df_plan_repair(self, record):
@@ -2250,8 +2256,11 @@ class Completion:
             return None
 
     def df_signals(self,config,cref,d,descriptor,*,plan,bundles,horizon_parent=None,saved_repair=None):
+        from .rpe_df_closure_screening import BUNDLE_TAG, screening_copy, screening_enabled
+
         result=dict(rows=[],new_provider_calls=0);obtained={}
         obtained_request = None
+        screening = []
         terminal = plan.get('terminal_reference')
         marker = d/'DF_SIGNALS.DISTRIBUTED.json'
         local_marker = d/'DF_SIGNALS.STARTED.json'
@@ -2292,15 +2301,31 @@ class Completion:
                 *(['--transport-source', max_width or self.settings['df_signal_caller_source']] if normalizer or max_width else [])],
                 d,'DF_SIGNALS',output,science=True,
                 **({'poll':True} if terminal else {}))
-            if result['status']not in ('REQUESTED_ROUNDS_COMPLETE','SIGNALS_READY','MISSING_ROUNDS_COMPLETE'):raise Held('DF_SIGNAL_RESULT:'+str(result['status']))
+            screening = result.get('closure_screening_rounds', [])
+            if screening:
+                if horizon_parent or not screening_enabled(self.settings,plan):
+                    raise Held('DF_CLOSURE_SCREENING_REQUIRES_EXPLORATORY_SCOPE')
+            elif result['status']not in ('REQUESTED_ROUNDS_COMPLETE','SIGNALS_READY','MISSING_ROUNDS_COMPLETE'):
+                raise Held('DF_SIGNAL_RESULT:'+str(result['status']))
             raw=publish([d],'Publish missing DF round signals')
             obtained={str(x['m']):dict(commit=raw,path=x['raw_path'])for x in result['rows']if x.get('raw_path')}
+            if screening:
+                copied={}
+                for m in screening:
+                    original=obtained[str(m)]
+                    path=d/'closure-screening'/f'm{m}.json'
+                    put(path,screening_copy(value(original),original))
+                    copied[str(m)]=rel(path)
+                shadow_commit=publish([d/'closure-screening'],'Bind provisional DF closures to original results')
+                obtained.update({m:dict(commit=shadow_commit,path=path) for m,path in copied.items()})
             if obtained:
                 obtained_request = dict(commit=input_commit, path=frozen_path)
         if repair:
             staged, stage_tag = d/'df_carrier-reconciled', ('DF_SAVED_STAGE_RECONCILED' if saved_repair else 'DF_TERMINAL_STAGE_RECONCILED')
         elif horizon_parent:
             staged, stage_tag = d/'df_carrier-horizon', 'DF_HORIZON_STAGE'
+        elif screening:
+            staged, stage_tag = d/'df_carrier-closure-screening', 'DF_SCREENING_STAGE'
         else:
             staged, stage_tag = d/'df_carrier', None
         stage_inputs = dict(configuration=cref, directory=rel(staged), obtained=obtained,
@@ -2317,7 +2342,7 @@ class Completion:
             saved_bundles=bundles,terminal_reference=terminal,
             raw_sources={str(row['m']):dict(commit=carrier,path=rel(staged/'raw'/('m'+str(row['m'])+'.json')))
                          for row in config['rounds']})
-        bundle_tag = 'DF_HORIZON_BUNDLE' if horizon_parent else 'df-bundle'
+        bundle_tag = BUNDLE_TAG if screening else 'DF_HORIZON_BUNDLE' if horizon_parent else 'df-bundle'
         if horizon_parent:
             bundle_inputs['horizon_parent'] = horizon_parent
         self.service('df-bundle',bundle_inputs,d,tag=bundle_tag)
@@ -2325,6 +2350,8 @@ class Completion:
         signals = dict(status='SIGNALS_READY', configuration_source=configref,
                        packet_source=dict(commit=pub,path=rel(d/(bundle_tag+'.json'))),
                        new_signal_calls=0 if repair else result.get('new_provider_calls'))
+        if screening:
+            signals['closure_screening_rounds']=screening
         if repair:
             signals['reused_signal_job_id'] = repair['job_id']
             if saved_repair and repair.get('attempt_id'):
@@ -3285,6 +3312,7 @@ class Completion:
         neither signals nor numerical results are synthesized here.
         """
         from . import rpe_method_optimizer as O
+        from .rpe_df_closure_screening import screening_locator
         reader=context.get('reader')or O.Reader(ROOT)
         if view_commits is None:
             view_commits = {}
@@ -3320,6 +3348,8 @@ class Completion:
                     raise ValueError('SAVED_ROUTE_BINDINGS_CONFLICT')
                 if any(p.get(k)is None for k in fields):raise ValueError('SAVED_ROUTE_BINDING_INCOMPLETE')
                 if c.get('signal_source')!=p['signal_source']:raise ValueError('SAVED_ROUTE_CANDIDATE_SIGNAL_DIFFERS')
+                if screening_locator(p['signal_source']):
+                    raise ValueError('DF_CLOSURE_SCREENING_REQUIRES_EXPLICIT_PROVISIONAL_ROUTE')
                 config=reader.read(p['configuration_source'])
                 if config['id']!=cid:raise ValueError('SAVED_ROUTE_CONFIGURATION_ID_DIFFERS')
                 inputs=reader.read(p['case_source'])
@@ -3539,6 +3569,7 @@ class Completion:
 
     def install(self,context,problem,records):
         from . import rpe_method_optimizer as O,rpe_candidate_preparation as R
+        from .rpe_df_closure_screening import packet_screening, screening_locator
         routes=deepcopy(problem['execution_routes'])
         own={rec['key']:json.dumps(rec,sort_keys=True,default=str) for rec in records
              if rec.get('key') and getattr(self,'state',{}).get('records',{}).get(rec['key']) is rec}
@@ -3553,6 +3584,13 @@ class Completion:
             declared_config, declared_id = config, cid
             try:
                 configuration, packet = intake_locators(rec)
+                screening = {}
+                expected_screening = rec['signal'].get('closure_screening_rounds', ())
+                if expected_screening or screening_locator(packet):
+                    screening = packet_screening(value(packet))
+                    if (method!='PR_DF' or not self.settings.get('closure_screening') or not screening
+                            or set(screening)!={str(m) for m in expected_screening}):
+                        raise ValueError('DF_CLOSURE_SCREENING_REQUIRES_EXPLICIT_PROVISIONAL_ROUTE')
                 # An immutable reused signal may be carried by another declaration.
                 # Bind the evaluator to the actual carrier, not the requested alias.
                 carrier = declared_config if configuration == rec['configuration'] else value(configuration)
@@ -3582,6 +3620,9 @@ class Completion:
                     config, cid = carrier, carrier['id']
                 if not self.horizon_parent_bound(rec):
                     raise ValueError('DF_HORIZON_PREFIX_REBIND_REQUIRED')
+                if screening and any(not r.get('closure_screening_rounds') and
+                                     cid in (r.get('configuration_ids') or ()) for r in routes.get(method,())):
+                    raise ValueError('DF_CLOSURE_SCREENING_STRICT_ROUTE_ALREADY_AVAILABLE')
             except (KeyError, ValueError, subprocess.CalledProcessError) as error:
                 rec['installation_hold'] = str(error)
                 continue
@@ -3665,6 +3706,11 @@ class Completion:
                 cand.update(prior_price)
             context['expected'][cid]=dict(configuration_id=cid,binding_id=binding['binding_id'],total_configuration_id=binding['total_configuration_id'])
             rule=self.common_route(method,cid,configuration,packet,binding,view_commits=view_commits)
+            if screening:
+                cand['closure_screening_rounds']=screening
+                rule['closure_screening_rounds']=screening
+            else:
+                cand.pop('closure_screening_rounds',None)
             parent = rec.get('request',{}).get('horizon_parent')
             if parent:
                 from run_rpe_optimizer_q3_job import M13_RISK
@@ -3676,7 +3722,8 @@ class Completion:
                 cand.update(M=config['spec']['M'],source_configuration_id=source_id)
                 context['expected'][cid]['M'] = config['spec']['M']
                 rule.update(horizon_parent=parent,horizon_risk_source=deepcopy(M13_RISK))
-            routes[method]=[rule]+[old for old in routes.get(method,[])if old!=rule]
+            routes[method]=[rule]+[old for old in routes.get(method,[]) if old!=rule and not (
+                not screening and old.get('closure_screening_rounds') and cid in old.get('configuration_ids',()))]
         routes=self.install_saved_routes(context,routes,view_commits=view_commits)
         for rec in records:
             if rec.get('key') in own and own[rec['key']]!=json.dumps(rec,sort_keys=True,default=str):

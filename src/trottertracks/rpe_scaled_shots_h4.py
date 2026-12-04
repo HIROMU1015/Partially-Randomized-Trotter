@@ -62,6 +62,8 @@ class BoundaryWalk:
     def refresh(self):
         updated = {}
         for group in self.groups.values():
+            if group['candidate'].get('closure_screening_rounds'):
+                continue
             best = self.best_for(group, True)
             if best is None:
                 continue

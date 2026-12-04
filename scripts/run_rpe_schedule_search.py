@@ -1287,14 +1287,21 @@ class LivePriceWork:
         parent = candidate.get('source_configuration_id') or cid
         key = (method, cid, allocation['M'])
         cost = allocation['cost']
+        provisional = bool(candidate.get('closure_screening_rounds'))
         price_key = hashlib.sha256(str(candidate.get('prices')).encode()).hexdigest() if cost is not None else None
         with self.lock:
             previous = self.rows.get(key)
             if previous is not None and previous['estimated_total_RZ'] is not None:
-                if cost is None or (previous.get('price_key') == price_key and KS._frac(previous['estimated_total_RZ']) <= cost):
+                previously_provisional = bool(previous.get('strict_closure_validation_required'))
+                if provisional and not previously_provisional:
+                    return
+                if provisional == previously_provisional and (cost is None or (
+                        previous.get('price_key') == price_key and KS._frac(previous['estimated_total_RZ']) <= cost)):
                     return
             row = dict(method=method, configuration_id=cid, source_configuration_id=parent,
                        M=allocation['M'], estimated_total_RZ=O.enc(cost) if cost is not None else None, price_key=price_key)
+            if provisional:
+                row['strict_closure_validation_required'] = True
             if previous == row:
                 return
             self.rows[key] = row
@@ -1899,7 +1906,8 @@ class WidthDriver:
             if self.wide_for(p.get('method', self.state['families'].get(p['family'], {}).get('method'))).get('adaptive_absolute_kappa') is True:
                 status = p.get('adaptive_grid_status', 'UNAVAILABLE' if status == 'UNAVAILABLE' else 'PENDING')
             points.append(dict(family=p['family'],kappa=Fraction(p['kappa']),status=status,
-                best=best,min_lower_over_tau=p.get('min_lower_over_tau')))
+                best=best,min_lower_over_tau=p.get('min_lower_over_tau'),
+                closure_screening_cost=p.get('closure_screening_cost') if status=='CLOSURE_SCREENING_FEASIBLE' else None))
         # The existing rule chooses schedules within each method. An incumbent
         # from another method must not close this method's refinement window.
         proposals=[];decisions=[];reports={};family_reports={}
@@ -1969,6 +1977,8 @@ class WidthDriver:
             search = dict(self.problem['search'], **self.spec.get('search_overrides', {}))
             if search.get('exploratory_cost') is True:
                 settings['exploratory_cost'] = True
+            settings['closure_screening'] = (search.get('exploratory_cost') is True
+                                             and search.get('rule')=='RPE_SCALED_SHOTS_V1')
             settings['plan_only']=self.a.plan_only or self.spec.get('science_approved')is not True
             self.completion=Completion(self.run/'completion',settings)
         return self.completion
@@ -3580,8 +3590,12 @@ class WidthDriver:
                 if self.wide_for(p['method']).get('adaptive_absolute_kappa') is True:
                     boundary = b.get('adaptive_boundary_status')
                     waiting = boundary in ('BOUNDARY_PRICE_PENDING', 'BOUNDARY_INCUMBENT_PENDING')
+                    p.pop('closure_screening_cost',None)
                     if best is not None and not b.get('promising') and not waiting:
                         p['adaptive_grid_status'] = 'FEASIBLE'
+                    elif (screened := b.get('closure_screening_best')) and not b.get('promising') and not waiting:
+                        p['adaptive_grid_status'] = 'CLOSURE_SCREENING_FEASIBLE'
+                        p['closure_screening_cost'] = screened['cost']
                     else:
                         rows = [r for r in b.get('allocations', ()) if r['smallest_grid_k'] is not None]
                         complete = rows and all(r['status'] == O.FAIL or

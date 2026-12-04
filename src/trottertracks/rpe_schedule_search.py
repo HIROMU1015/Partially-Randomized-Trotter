@@ -300,23 +300,20 @@ def plan_adaptive_kappa(families, points, policy):
         best = min(feasible, key=lambda p: (p['best'], p['kappa']), default=None)
         if best is not None:
             costs.append(best['best'])
+        screened = min(((KS._frac(p['closure_screening_cost']), p['kappa']) for p in sampled.values()
+                        if p.get('closure_screening_cost') is not None), default=None)
         proposals = []
         unresolved = any(p['status'] in ('PENDING', 'IN_PROGRESS', 'UNAVAILABLE') for p in sampled.values())
         if missing := [Fraction(k) for k in (1, 2, 4) if k not in sampled]:
             proposals = [(k, 'INITIAL_ABSOLUTE_KAPPA') for k in missing]
-        elif not unresolved and best is not None:
-            kappa = best['kappa']
-            position = ordered.index(kappa)
-            if kappa == ordered[-1]:
-                proposals = [(2*kappa, 'DOUBLE_BEST_UPPER_KAPPA')]
-            else:
-                brackets = ([ordered[position-1]] if position > 0 else []) + [ordered[position+1]]
-                for neighbour in brackets:
-                    left, right = sorted((kappa, neighbour))
-                    # All sampled values and proposed middle points are exact tenths.
-                    midpoint = Fraction((10*left + 10*right)//2, 10)
-                    if left < midpoint < right and midpoint not in sampled:
-                        proposals.append((midpoint, 'REFINE_ABSOLUTE_KAPPA'))
+        elif not unresolved:
+            if best is not None:
+                proposals.extend(absolute_kappa_steps(best['kappa'], ordered, sampled))
+            if screened is not None and (best is None or screened[0] < best['best']):
+                selected = {k for k, _ in proposals}
+                proposals.extend((k, 'REFINE_CLOSURE_SCREENING_KAPPA')
+                                 for k, _ in absolute_kappa_steps(screened[1], ordered, sampled)
+                                 if k not in selected)
         scheduled.append([dict(family=key, kappa=k, reason=reason) for k, reason in proposals])
         reports[key] = dict(family=key, selected_kappa_values=ordered,
                             evaluated_kappa_values=[k for k in ordered if sampled[k]['status'] in
@@ -332,6 +329,20 @@ def plan_adaptive_kappa(families, points, policy):
     stop = None if choices else 'WAIT_FOR_PENDING' if any(r['waiting'] for r in reports.values()) else 'RULE_EXHAUSTED'
     return choices, [dict(p, decision=p['reason']) for p in choices], dict(
         families=reports, global_best=min(costs, default=None), stop=stop)
+
+
+def absolute_kappa_steps(kappa, ordered, sampled):
+    position = ordered.index(kappa)
+    if kappa == ordered[-1]:
+        return [(2*kappa, 'DOUBLE_BEST_UPPER_KAPPA')]
+    neighbours = ([ordered[position-1]] if position > 0 else []) + [ordered[position+1]]
+    steps = []
+    for neighbour in neighbours:
+        left, right = sorted((kappa, neighbour))
+        midpoint = Fraction((10*left + 10*right)//2, 10)
+        if left < midpoint < right and midpoint not in sampled:
+            steps.append((midpoint, 'REFINE_ABSOLUTE_KAPPA'))
+    return steps
 
 
 def family_rows(lambda_R, h, delta, M=12, J=1):
