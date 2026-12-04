@@ -133,6 +133,30 @@ def test_isolated_compile_can_share_only_with_short_measured_work(monkeypatch):
     assert off['slots'] == 0
 
 
+def test_isolated_compile_reserves_unused_declared_memory_before_backfill(monkeypatch):
+    monkeypatch.setattr(R, 'stamp', lambda: dict(clock_id='node:boot', monotonic=100, epoch=100))
+    kind = 'preparation:compile:HCHAIN_SCOPED:fixed:2:::fixture'
+    job = dict(cold_job(values=(8, 8, 8, 8)), resource_class=kind, dp_workers=2,
+               compile_start_clock=dict(clock_id='node:boot', monotonic=84))
+    prior = dict(task_resource_peaks=raw_peaks(), isolated_resource_class=kind)
+    f = dict(feedback(), ready_task_class_order=[kind, LIGHT])
+    p = profile()
+    p['slot_policy']['dynamic_cold_compile_backfill'] = True
+
+    _, offer = R.decide_slots(p, prior, resources(), [dict(job, declared_memory_bytes=32*G)], f, now=100)
+    assert offer['admitted_task_class_slots'] == {LIGHT: 1}
+    assert offer['growth_bounded_backfill']['growth_reserve_bytes'] == 24*G
+
+    for lead, facts in (
+        (dict(job, declared_memory_bytes=64*G), f),
+        (job, dict(f, declared_task_class_resources={
+            kind: dict(memory_bytes=64*G, explicit_memory_bytes=64*G, cpu=2)})),
+    ):
+        _, offer = R.decide_slots(p, prior, resources(), [lead], facts, now=100)
+        assert offer['slots'] == 0
+        assert offer['occupied'] == 1
+
+
 def test_short_ready_classes_get_bounded_turn_before_isolated_start(monkeypatch):
     monkeypatch.setattr(R,'stamp',lambda:dict(clock_id='node:boot',monotonic=100,epoch=100))
     state,offer=R.decide_slots(profile(),dict(task_resource_peaks=raw_peaks()),resources(),[],feedback(),now=1)

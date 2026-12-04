@@ -1677,6 +1677,39 @@ def test_adjacent_q3_growth_uses_nearby_successes_of_exact_class():
     assert R._adjacent_q3_trial_memory(local, far, 0, local_peaks=local) == 16800
 
 
+def test_adjacent_q3_growth_ignores_peer_peaks_already_merged_into_slot_state():
+    mib = 2**20
+    stem = 'q3:count_dp:TRUNCATED_PF:view:adapter:3:26:'
+    target = stem + '8'
+    p = profile(separate_task_resources=True, pack_measured_task_classes=True,
+                adjacent_q3_trial_memory=True, max_slots=16)
+    f = feedback(0, 1, ready_task_classes=[target], ready_task_class_order=[target]*4,
+                 mixed_task_class_quotas=True, q3_trial_runtime_cpus={target: 4})
+    bounds = resources(32, 10*1024*mib, 9*1024*mib)
+    jobs = [dict(state='TRANSFERRED', terminal_success=True, resource_class=stem + str(bits),
+                 peak_rss_bytes=peak*mib, terminal_samples=5, dp_workers=3)
+            for bits, peak in ((4, 100), (5, 150), (6, 600), (7, 900))]
+    peer = {stem + '5': dict(peak_rss_bytes=300*mib, dp_workers=3)}
+
+    before = dict(inherited_resource_peaks=peer)
+    saved, offer = R.decide_slots(p, before, bounds, jobs, f, now=1)
+    assert saved['task_resource_peaks'][stem + '5']['peak_rss_bytes'] == 300*mib
+    assert offer['admitted_task_class_slots'] == {target: 1}
+
+    # The existing admission envelope retains the larger peer observation
+    # through a restart. Calibration must still use only the actual local
+    # 150 MiB sample, or preserve the fallback if receipts are unavailable.
+    for local in (jobs, []):
+        _, offer = R.decide_slots(p, saved, bounds, local, f, now=2)
+        assert offer['admitted_task_class_slots'] == {target: 1}
+
+    # Healthy local evidence still reduces the estimate.
+    smaller_growth = [dict(job, peak_rss_bytes=peak*mib)
+                      for job, peak in zip(jobs, (100, 180, 350, 700))]
+    _, offer = R.decide_slots(p, before, bounds, smaller_growth, f, now=3)
+    assert offer['admitted_task_class_slots'] == {target: 4}
+
+
 def test_hchain_mixed_packing_keeps_compile_lane_without_reserving_all_ram_for_compile():
     gib=2**30
     compile='preparation:compile:HCHAIN_SCOPED:fixed:2:::HCHAIN_PRICE_LOAD_V1:shape:False:9:10:2:9'

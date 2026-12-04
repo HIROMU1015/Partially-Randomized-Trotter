@@ -2001,15 +2001,18 @@ def _growth_bounded_light_backfill(isolated, waiting, measured, effective, jobs,
     # of the extrapolated incremental allocation.
     safety=max(1024**3,.10*total)
     growth_floor=max(2*1024**3,.20*total,2*max(jumps,default=0))
+    current_charge = lead.get('current_pss_charge_bytes') or lead['current_rss_bytes']
     if compile_trial:
         # A later compiler phase can rebuild data released by an earlier
         # phase, even if the recent PSS is flat or falling.
-        current = lead.get('current_pss_charge_bytes', lead.get('current_pss_bytes'))
-        regrowth = max(0, lead['peak_rss_bytes'] - current)
+        regrowth = max(0, lead['peak_rss_bytes'] - current_charge)
         growth_floor = max(.30*total, growth_floor + regrowth)
+    explicit_lead = (feedback.get('declared_task_class_resources') or {}).get(isolated, {})
+    lead_reservation = max(lead.get('declared_memory_bytes', 0), explicit_lead.get('explicit_memory_bytes', 0))
+    growth_floor = max(growth_floor, lead_reservation - current_charge)
     rate=2*max(rates,default=0.)
     free=min(min(available),total-sum(max(0,j.get('current_rss_bytes',0) or 0) for j in occupied))-safety
-    free-=max(0,(lead.get('current_pss_charge_bytes') or lead['current_rss_bytes'])-lead['current_rss_bytes'])
+    free-=max(0,current_charge-lead['current_rss_bytes'])
     free_cpu=cpu-_class_cpu_charge(lead,cpu)
     active_window=0.
     for job in occupied:
@@ -2096,6 +2099,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
         state['task_resource_peak_scope']='SUCCESSFUL_TERMINAL_ONLY'
         peaks = state.setdefault('task_resource_peaks', {})
         seed_reduced_q3_cpu_classes(peaks, profile.get('q3_cpu_policy'))
+        local_measured_peaks = {}
         active = set(feedback.get('ready_task_classes', ()))
         occupied_classes = {job.get('resource_class') for job in jobs if job['state'] in OCCUPIED}
         running_lower = {}
@@ -2125,6 +2129,13 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                 samples = job.get('terminal_samples', 1)
                 entry['terminal_samples'] = max(entry.get('terminal_samples', 0),
                                                 samples if type(samples) is int and samples > 0 else 1)
+                if (pack_classes and policy.get('adjacent_q3_trial_memory') is True
+                        and kind.startswith('q3:count_dp:') and type(samples) is int and samples >= 5
+                        and job.get('measurement_host', host) == host):
+                    # The worker supplies a host-filtered terminal aggregate.
+                    # SLOT_STATE peaks may already include peer or wider-worker
+                    # envelopes, even after a previous invocation.
+                    local_measured_peaks[kind] = _allocation_memory_view(job) if use_pss else job
         inherited = _update_inherited_peaks(state, peaks, jobs, peer_peaks)
 
         # Explicit request-bound reservations can admit a trial without
@@ -2153,9 +2164,6 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                 entry=running_lower.setdefault(job['resource_class'],{})
                 for key in ('peak_rss_bytes','observed_cpu_cores','dp_workers'):
                     entry[key]=max(entry.get(key,0),job.get(key,0))
-        # Only successful peaks from this physical worker may calibrate
-        # shot growth. Peer envelopes can still provide ordinary estimates.
-        local_measured_peaks = measured_peaks
         if inherited:
             # Same-node-type measurements of another host are upper bounds
             # with a margin. They are packed like measured classes, never
