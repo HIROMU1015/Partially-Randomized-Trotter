@@ -261,16 +261,28 @@ def rollout(args):
     update = assignment.read(args.release_file)
     assignment.validate_release_update(update)
     run = Path(assignment.read(prior/'DELIVERY.json')['run'])
-    if any((run/name).exists() for name in ('STOP_REQUESTED.json','EXIT.json','PBS_FILE_ASSIGNMENT_RECOVERY.json')):
+    # New physical reservations resume the same user-stopped RUN through the
+    # ordinary stopped-resume entry: no new namespace or history import.
+    reservations = None
+    if getattr(args,'reservation',None):
+        reservations = dict(item.split('=',1) for item in args.reservation)
+        if len(reservations) != len(args.reservation) or not getattr(args,'remote_packet',None):
+            raise ValueError('Stopped resume needs one HOST=SLOT and the new keeper inbox per host')
+    stopped_names = ('EXIT.json','PBS_FILE_ASSIGNMENT_RECOVERY.json') if reservations else (
+        'STOP_REQUESTED.json','EXIT.json','PBS_FILE_ASSIGNMENT_RECOVERY.json')
+    if any((run/name).exists() for name in stopped_names):
         raise ValueError('Cannot roll out a stopped or finalized RUN')
     marker = assignment.read(run/'LAUNCH.json')
     prepared = marker.get('packet') == str(output)
     if prepared:
         if (marker.get('previous_packet') != str(prior) or marker.get('release_update') != update
-                or marker.get('phase') != 'RELEASE_UPDATE_PREPARED'):
+                or marker.get('phase') != ('STOPPED_RESUME_PREPARED' if reservations else 'RELEASE_UPDATE_PREPARED')
+                or reservations and marker.get('reservations') != reservations):
             raise ValueError('Selected successor belongs to another update')
     elif marker.get('packet') != str(prior):
         raise ValueError('Previous packet is no longer selected')
+    elif reservations and not (run/'STOP_REQUESTED.json').is_file():
+        raise ValueError('Stopped resume requires the user STOP of the previous sessions')
     rows = packet_rows(output if prepared else prior)
     hosts = list(rows)
     nodes = named_nodes(list(args.node or ()) + status_node_values(
@@ -288,7 +300,7 @@ def rollout(args):
     alias = next(iter(rows.values()))[2]['ssh_alias']
     inventory_path = output.with_name(output.name+'-inventory.json')
     if prepared:
-        if any(marker['release_bindings'][h]['job_id']!=nodes[h][0] for h in hosts):
+        if not reservations and any(marker['release_bindings'][h]['job_id']!=nodes[h][0] for h in hosts):
             raise ValueError('Successor must use the inventoried PBS reservations')
         # Reuse the existing idempotent prepare validation, including inbox
         # and gateway paths, before publication.
@@ -299,6 +311,7 @@ def rollout(args):
                 raise ValueError('Successor packet delivery differs from this rollout')
     if not args.execute:
         return dict(status='PLAN_ONLY',prepared=prepared,run=str(run),source=update['worker_source'],
+                    mode='STOPPED_RESUME' if reservations else 'RELEASE_UPDATE',
                     nodes=nodes,sessions=sessions,remote_plan=remote_plan,output=str(output),
                     inventory=str(inventory_path),inboxes=parents,
                     stage_runtime=bool(getattr(args,'stage_runtime',False) and not prepared))
@@ -330,8 +343,19 @@ def rollout(args):
     # Before draining, the old SESSION_START must match all selected physical
     # reservations. No science or maintenance runs on the login host.
     should_stage = getattr(args,'stage_runtime',False) and not prepared
+    if reservations and not prepared:
+        # The previous sessions ended in other reservations. Select the new
+        # sessions first (local files only), so the probes below observe the
+        # new allocations named by --node rather than an old session.
+        timed('prepare_successor',lambda:assignment.prepare_stopped_resume(prior,output,reservations,remote_packet,
+                                              str(entry),release_update=update))
+        rows = packet_rows(output)
     probes = timed('preflight',lambda:parallel(lambda h:probe(h,rows[h],staged=not should_stage),hosts))
-    if not prepared:
+    if reservations:
+        if should_stage and not all(row.get('staged_release_ready') is True for row in probes.values()):
+            timed('stage_runtime',lambda:stage_runtime(args,update,alias,nodes[hosts[0]],interpreter))
+            probes = timed('staged_preflight',lambda:parallel(lambda h:probe(h,rows[h]),hosts))
+    elif not prepared:
         if any(not row['start'] for row in probes.values()):
             raise ValueError('Every old session must have started in its selected allocation')
         if should_stage and not all(row.get('staged_release_ready') is True for row in probes.values()):
@@ -476,6 +500,8 @@ def main():
     parser.add_argument('--remote-packet',action='append',
                         help='Override the original same-reservation inbox; otherwise reuse it')
     parser.add_argument('--node',action='append',metavar='HOST=JOB_ID@COMPUTE_NODE')
+    parser.add_argument('--reservation',action='append',metavar='HOST=SLOT',
+                        help='Resume the user-stopped same RUN in new physical reservations (with --remote-packet HOST=INBOX)')
     parser.add_argument('--status-file',action='append',metavar='HOST=STATUS_JSON',
                         help='Reuse saved current-session status instead of typing job/node IDs')
     parser.add_argument('--stage-runtime',action='store_true',help='Build and stage the fixed transport before draining')
@@ -492,7 +518,7 @@ def main():
     parser.add_argument('--execute',action='store_true',help='Perform an explicitly authorized same-RUN update; otherwise plan only')
     args = parser.parse_args()
     if args.fleet_plan:
-        if any((args.prior,args.output,args.remote_packet,args.node,args.status_file)):
+        if any((args.prior,args.output,args.remote_packet,args.node,args.status_file,args.reservation)):
             parser.error('Fleet packet and node inputs belong in --fleet-plan')
     elif not args.prior or not args.output:
         parser.error('Select --prior and --output, or --fleet-plan')

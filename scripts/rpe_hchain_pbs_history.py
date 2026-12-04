@@ -227,9 +227,9 @@ class PredecessorTransferValidationCache:
 
     def save(self):
         self.primary.save()
-        adopted = getattr(self, 'adopted', None)
-        if adopted is not None:
-            adopted.save()
+        for proof in (getattr(self, 'adopted', None), getattr(self, 'sealed', None)):
+            if proof is not None:
+                proof.save()
 
 
 def predecessor_transfer_cache(run, sources):
@@ -244,6 +244,7 @@ def predecessor_transfer_cache(run, sources):
         pass
     cache = PredecessorTransferValidationCache(run/'PBS_PREDECESSOR_TRANSFER_CACHE.json', paths)
     cache.adopted = AdoptedReceiptMemo(run/'PBS_PREDECESSOR_ADOPTED_CHECKS.json', cache.primary.validator)
+    cache.sealed = PredecessorHistorySeal(run/'PBS_PREDECESSOR_HISTORY_SEAL.json')
     return cache
 
 
@@ -452,6 +453,72 @@ class AdoptedReceiptMemo:
             pass
 
 
+# Raise whenever the accepted-history rules elided by a sealed import change.
+# tests/test_rpe_hchain_q3_route.py pins the sources this version vouches for.
+HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v1'
+
+
+class PredecessorHistorySeal:
+    """Content-keyed proof that an ended predecessor's history passed every check.
+
+    The key is the ended ledger's Q3 rows (request, attempt and completion
+    digests and the original ADOPT summaries), its retry charges and terminal
+    holds, the package and the successor's seed scope. It contains no device,
+    inode or timestamp, so it remains valid when the same RUN resumes on
+    another node. A hit replaces only the per-receipt transfer, outcome and
+    identity rereads with the ledger's own ADOPT summaries; the request,
+    scope, route, charge and conflict checks still run. Any mismatch,
+    missing, obsolete or unreadable seal is a miss and the strict path runs.
+    """
+    def __init__(self, path):
+        self.path = Path(path)
+        self.entries = {}
+        self.hits = self.misses = 0
+        self.dirty = False
+        try:
+            saved = read(self.path)
+            if saved.get('version') == HISTORY_SEAL_VERSION and isinstance(saved.get('entries'), dict):
+                self.entries = saved['entries']
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+
+    def lookup(self, part, key):
+        if self.entries.get(str(part)) == key:
+            self.hits += 1
+            return True
+        self.misses += 1
+        return False
+
+    def store(self, part, key):
+        if self.entries.get(str(part)) != key:
+            self.entries[str(part)] = key
+            self.dirty = True
+
+    def save(self):
+        if not self.dirty:
+            return
+        from trottertracks.rpe_q3_coordinator import atomic_json
+        try:
+            atomic_json(self.path, dict(version=HISTORY_SEAL_VERSION, entries=self.entries))
+            self.dirty = False
+        except OSError:
+            pass  # a lost seal only means the next start runs the strict path
+
+
+def _history_seal_key(db, part, cases, seed_ids, retry, holds, adoption_query):
+    """Digest of the ended ledger content that determines this package's history."""
+    try:
+        h = hashlib.sha256(json.dumps([HISTORY_SEAL_VERSION, str(part), sorted(seed_ids),
+                                       digest(sorted(cases, key=lambda c: c['id']))]).encode())
+        h.update(json.dumps(sorted(retry.items()), default=str).encode())
+        h.update(json.dumps(sorted(holds.items()), sort_keys=True, default=str).encode())
+        for fields in db.execute(adoption_query):
+            h.update(json.dumps(fields).encode() + b'\n')
+        return h.hexdigest()
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
 def _adopted_summary(raw):
     if raw is None:
         return None
@@ -640,7 +707,7 @@ def _ordered_receipts(rows, part, holds, transfer_cache):
         if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1':
             from trottertracks.rpe_q3_resources import controller_metadata_workers
             try:
-                lanes=min(16,controller_metadata_workers(concurrent_producers=4))
+                lanes=min(32,controller_metadata_workers(concurrent_producers=4))
             except (OSError,ValueError,TypeError,KeyError):
                 pass  # Advisory sizing failure must not block exact history.
         transfer_cache.reader_lanes=lanes
@@ -715,6 +782,17 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
                      "FROM jobs j LEFT JOIN adopted a ON j.job_id=a.job_id LEFT JOIN events e ON e.rowid=a.event_row "
                      f"WHERE j.rowid IN (SELECT rowid FROM jobs WHERE method IN ({Q3_LEDGER_METHODS})) ORDER BY j.rowid")
 
+        # An unchanged ended ledger with a seal from an earlier strict import
+        # needs no receipt reread. Old ledgers without ADOPT events and
+        # repaired validations always take the strict path.
+        seal = getattr(transfer_cache, 'sealed', None)
+        seal_key = None
+        if seal is not None and with_adoption and not repaired_attempts:
+            seal_key = _history_seal_key(db, part, cases, seed_ids, retry, holds, query.replace(
+                'j.request,', '', 1))
+        sealed = seal_key is not None and seal.lookup(part, seal_key)
+        sealable = seal_key is not None and not sealed
+
         def rows():
             for fields in db.execute(query):
                 method, jid, state, data, sha, attempt, completion = fields[:7]
@@ -730,7 +808,19 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
                 seed_id = cid if cid in seed_ids else seed_by_family[family_key(by_id[cid])]
                 folder = part/'jobs'/method/jid
                 yield seed_id, request, folder, state, attempt, completion, charge, jid, adopted_raw, sha
-        for row, outcome in _ordered_receipts(rows(), part, holds, transfer_cache):
+        def sealed_receipts(rows):
+            for row in rows:
+                state, attempt, completion, jid = row[3], row[4], row[5], row[7]
+                summary = None
+                if state == 'ACCEPTED' and attempt and completion and jid not in holds:
+                    summary = _adopted_summary(row[8])
+                    if summary is None:
+                        raise ValueError('Sealed PBS Q3 history lost its ADOPT summary: '+jid)
+                yield row, summary
+
+        resolved = {}
+        receipts = sealed_receipts(rows()) if sealed else _ordered_receipts(rows(), part, holds, transfer_cache)
+        for row, outcome in receipts:
             seed_id, request, folder, state, attempt, completion, charge, jid = row[:8]
             cid = request['configuration_id']
             if state in ('QUEUED', 'CANCELLED') and attempt is None and completion is None:
@@ -761,6 +851,22 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
             # CAS references are transport-only; install the exact original JSON.
             route = dict(request['route'])
             read_inline = inputs.inline
+            if sealed:
+                # The identity was proved by the sealed strict import. Only
+                # the exact inline route is rebuilt, once per prepared bundle.
+                if route.get('input_storage') == 'HCHAIN_Q3_CAS_V1':
+                    refs = route['configurations'][cid]
+                    key = (cid, json.dumps(refs, sort_keys=True))
+                    if key not in resolved:
+                        resolved[key] = {name: inputs.cas(part/'distributed/artifacts', name, item)[0]
+                                         for name, item in refs.items()}
+                    route.pop('input_storage')
+                    route['configurations'] = {cid: resolved[key]}
+                record = dict(configuration_id=cid,N_X=request['N_X'],N_Y=request['N_Y'],
+                              status=outcome['status'],MSE_lower=outcome['MSE_lower'],MSE_upper=outcome['MSE_upper'],
+                              source='ACCEPTED_CENTRAL_SUMMARY',job=str(folder),technical_retry_charges=charge)
+                yield seed_id, dict(request, route=route), record, None, 1+charge
+                continue
             if route.get('input_storage') == 'HCHAIN_Q3_CAS_V1':
                 bundle, documents = {}, {}
                 for name, item in route['configurations'][cid].items():
@@ -787,10 +893,18 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
                 identity_matches = outcome.get('identity') == expected_identity
             if outcome.get('route') != route['kind'] or not identity_matches:
                 raise ValueError('Previous PBS Q3 accepted identity differs')
+            if sealable:
+                # Seal only results whose verified bounds are the ledger's
+                # own ADOPT summary, so a sealed import yields identical records.
+                summary = _adopted_summary(row[8])
+                sealable = (summary is not None and all(outcome[k] == summary[k]
+                                                        for k in ('status', 'MSE_lower', 'MSE_upper')))
             record = dict(configuration_id=cid,N_X=request['N_X'],N_Y=request['N_Y'],
                           status=outcome['status'],MSE_lower=outcome['MSE_lower'],MSE_upper=outcome['MSE_upper'],
                           source='ACCEPTED_CENTRAL_SUMMARY',job=str(folder),technical_retry_charges=charge)
             yield seed_id, exact, record, None, 1+charge
+        if sealable:
+            seal.store(part, seal_key)
 
 
 def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(), input_cache=None, transfer_cache=None):

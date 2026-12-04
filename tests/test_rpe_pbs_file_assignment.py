@@ -1984,6 +1984,73 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     assert not calls
 
 
+@pytest.mark.parametrize('hosts',[('pbs-a',),('pbs-a','pbs-b')])
+def test_rollout_resumes_user_stopped_run_in_new_reservations(tmp_path,monkeypatch,hosts):
+    """New physical reservations reuse the same RUN; no drain or new namespace."""
+    import rpe_pbs_rollout as rollout
+    run,prior,_=prepare(tmp_path,monkeypatch,hosts=hosts)
+    output=tmp_path/'new'
+    release_file=tmp_path/'update.json'
+    update=dict(worker_source='b'*40,worker_root='/fixed/new')
+    put(release_file,update)
+    nodes={h:(f'{i+7}.new',f'newnode{i}') for i,h in enumerate(hosts)}
+    slots={h:'replacement-'+h for h in hosts}
+    inboxes={h:f'/fixed/{slots[h]}/allocations/{str(i)*32}/assignments' for i,h in enumerate(hosts)}
+    args=SimpleNamespace(prior=prior,output=output,release_file=release_file,
+        remote_release_file=Path('/fixed/update.json'),remote_packet=[h+'='+p for h,p in inboxes.items()],
+        node=[h+'='+j+'@'+n for h,(j,n) in nodes.items()],execute=False,drain_wait_seconds=30,
+        reservation=[h+'='+slot for h,slot in slots.items()])
+    old=rollout.packet_rows(prior)
+    previous={h:row[3]['token'] for h,row in old.items()}
+    with pytest.raises(ValueError,match='user STOP'):
+        rollout.rollout(args)
+    put(run/'STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',sessions=previous))
+    with pytest.raises(ValueError,match='stopped or finalized'):
+        rollout.rollout(SimpleNamespace(**dict(vars(args),reservation=None)))
+    calls=[];new={}
+    def compute(_,alias,binding,*cmd,timeout):
+        h=next(h for h,v in nodes.items() if v==binding)
+        assert '--drain-and-inventory-for-release-update' not in cmd
+        token=cmd[5]
+        assert token==new[h][3]['token']  # never an old session in another reservation
+        calls.append(('apply' if '--apply' in cmd else 'probe',h))
+        return json.dumps(dict(start=dict(job_id=nodes[h][0]),end=None,applied=dict(token=token),
+            staged_release_ready=True,fresh_heartbeat=True,
+            state=dict(source_sha=update['worker_source'],independent_active=True)))
+    monkeypatch.setattr(rollout,'compute',compute)
+    def stopped(prior_,output_,reservations,remote_packet,entry,*,release_update):
+        assert (prior_,output_,reservations,release_update)==(prior,output,slots,update)
+        assert remote_packet==args.remote_packet and entry==update['worker_root']+'/scripts/rpe_pbs_file_assignment.py'
+        calls.append(('prepare',None))
+        for h,row in old.items():
+            _,path,delivery,spec,root=row
+            updated=dict(spec,token='e'*31+str(hosts.index(h)))
+            new[h]=(h,path,dict(delivery,destination=inboxes[h]+'/'+updated['token'],gateway=entry),updated,root)
+        (run/'STOP_REQUESTED.json').unlink()
+        put(run/'LAUNCH.json',dict(packet=str(output),previous_packet=str(prior),phase='STOPPED_RESUME_PREPARED',
+                                   release_update=update,reservations=slots))
+    real_rows=rollout.packet_rows
+    monkeypatch.setattr(rollout,'packet_rows',lambda path:new if path==output else real_rows(path))
+    monkeypatch.setattr(assignment,'prepare_stopped_resume',stopped)
+    monkeypatch.setattr(assignment,'prepare_interrupted_resume',lambda *a,**k:pytest.fail('release-update path'))
+    monkeypatch.setattr(assignment,'publish',lambda path:calls.append(('publish',None)) or dict(status='ASSIGNMENTS_PUBLISHED'))
+    plan=rollout.rollout(args)
+    assert plan['status']=='PLAN_ONLY' and plan['mode']=='STOPPED_RESUME' and not calls
+    args.execute=True
+    result=rollout.rollout(args)
+    assert result['status']=='INDEPENDENT_ACTIVE'
+    assert [c[0] for c in calls][:1]==['prepare'] and ('publish',None) in calls
+    assert {h for stage,h in calls if stage=='apply'}==set(hosts)
+    assert 'drain_and_inventory' not in result['timings_seconds']
+    assert {'prepare_successor','preflight','publish','attach_and_probe'}<=result['timings_seconds'].keys()
+    # A repeated invocation recognises the prepared same-RUN selection.
+    calls.clear()
+    assert rollout.rollout(args)['status']=='INDEPENDENT_ACTIVE'
+    assert not any(c[0] in ('prepare','publish','apply') for c in calls)
+    with pytest.raises(ValueError,match='another update'):
+        rollout.rollout(SimpleNamespace(**dict(vars(args),reservation=[h+'=other-'+h for h in hosts])))
+
+
 def test_rollout_compute_uses_only_attached_node(monkeypatch,tmp_path):
     import rpe_pbs_rollout as rollout
     args=SimpleNamespace(identity=None,known_hosts=tmp_path/'known hosts',ssh_user='researcher')

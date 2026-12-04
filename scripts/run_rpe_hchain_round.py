@@ -1017,6 +1017,72 @@ class HChainReadySource:
         return pending, take
 
 
+class PredecessorQ3Recovery:
+    """Import ended predecessor Q3 history, optionally beside executor startup.
+
+    A background import works on private copies of the candidate rows, routes
+    and expected identities; join() merges them under the executor lock. The
+    result, checks and failures are those of the ordinary synchronous import.
+    """
+    def __init__(self, history, plan, sources, run, rows, routes, expected, existing, *,
+                 seed_aliases, input_cache, background):
+        self.history, self.sources, self.background = history, sources, background
+        self.rows, self.routes, self.expected = rows, routes, expected
+        self.started = time.monotonic()
+        self.cache = history.predecessor_transfer_cache(run, sources)
+        if background:
+            # recover() only updates candidate rows and adds routes and
+            # expected identities; join() applies exactly those differences.
+            self.before = ({cid: dict(row) for cid, row in rows.items()},
+                           {method: len(rules) for method, rules in routes.items()}, dict(expected))
+            private = ({cid: dict(row) for cid, row in rows.items()},
+                       {method: list(rules) for method, rules in routes.items()}, dict(expected))
+        else:
+            private = rows, routes, expected
+        self.private = private
+        work = lambda: self._recover(plan, *private, list(existing), seed_aliases, input_cache)
+        if background:
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pbs-q3-history')
+            self.future = pool.submit(work)
+            pool.shutdown(wait=False)
+        else:
+            self.result = work()
+
+    def _recover(self, plan, rows, routes, expected, existing, seed_aliases, input_cache):
+        result = self.history.recover(plan, self.sources, rows, routes, expected, existing,
+                                      seed_aliases=seed_aliases, input_cache=input_cache,
+                                      transfer_cache=self.cache)
+        self.cache.save()
+        self.seconds = time.monotonic()-self.started
+        return result
+
+    def join(self, executor):
+        waited = time.monotonic()
+        if self.background:
+            self.result = self.future.result()
+            rows, routes, expected = self.private
+            rows_before, routes_before, expected_before = self.before
+            with executor.state.cv:  # restored tasks may read routes concurrently
+                for cid, row in rows.items():
+                    self.rows[cid].update({k: v for k, v in row.items() if k not in rows_before[cid]
+                                           or rows_before[cid][k] != v})
+                for method, rules in routes.items():
+                    self.routes[method].extend(rules[routes_before[method]:])
+                self.expected.update({k: v for k, v in expected.items()
+                                      if k not in expected_before or expected_before[k] != v})
+        recovered, holds, _ = self.result
+        sealed = getattr(self.cache, 'sealed', None)
+        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='q3', predecessors=len(self.sources),
+                              recovered=len(recovered), transfer_cache_hits=self.cache.hits,
+                              transfer_cache_misses=self.cache.misses,
+                              adopted_receipt_hits=getattr(getattr(self.cache,'adopted',None),'hits',0),
+                              sealed_predecessors=getattr(sealed, 'hits', 0),
+                              unsealed_predecessors=getattr(sealed, 'misses', 0),
+                              background=self.background, seconds=round(self.seconds, 3),
+                              join_wait_seconds=round(time.monotonic()-waited, 3))), flush=True)
+        return self.result
+
+
 def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None, pbs_held_methods=()):
     settings = spec["hchain"]
     plan, cases = selected_plan(settings, problem, spec["methods"])
@@ -1162,23 +1228,29 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         else:
             extra = [*extra, *(record for record in history["records"] if record["configuration_id"] in selected)]
         spec = dict(spec, max_new_q3_per_method=legacy_io.remaining(spec["max_new_q3_per_method"], history))
+    recovery = None
     pbs_holds = []
-    if pbs_history:
-        recovery_started = time.monotonic()
-        transfer_cache = pbs_history_io.predecessor_transfer_cache(run, pbs_history)
-        recovered, pbs_holds, charged = pbs_history_io.recover(
-            full_plan, pbs_history, rows, routes, expected, extra,
-            seed_aliases=adaptive.aliases if adaptive is not None else (), input_cache=history_inputs,
-            transfer_cache=transfer_cache)
-        transfer_cache.save()
+
+    def apply_recovery(result):
+        nonlocal extra, spec
+        recovered, holds, charged = result
         extra = [*extra, *recovered]
         spec = dict(spec,max_new_q3_per_method=legacy_io.remaining(spec["max_new_q3_per_method"], {'spent':charged}))
-        inherited.update(pbs_q3_recovered=len(recovered),pbs_q3_held=len(pbs_holds),pbs_q3_spent=charged)
-        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='q3', predecessors=len(pbs_history),
-                              recovered=len(recovered), transfer_cache_hits=transfer_cache.hits,
-                              transfer_cache_misses=transfer_cache.misses,
-                              adopted_receipt_hits=getattr(getattr(transfer_cache,'adopted',None),'hits',0),
-                              seconds=round(time.monotonic()-recovery_started, 3))), flush=True)
+        inherited.update(pbs_q3_recovered=len(recovered),pbs_q3_held=len(holds),pbs_q3_spent=charged)
+        return holds
+    if pbs_history:
+        # Same-RUN restart: the queue's QUEUED rows were registered against
+        # this same ended history, and the frozen preparation graph and the
+        # UNLIMITED budgets do not depend on it. Read it while the executor
+        # and its restored rows start; new proposals wait for the join below.
+        background = ((run/'distributed/PREPARATION_GRAPH.json').is_file()
+                      and all(v == 'UNLIMITED' for v in spec['max_new_q3_per_method'].values()))
+        recovery = PredecessorQ3Recovery(pbs_history_io, full_plan, pbs_history, run, rows, routes, expected, extra,
+                                         seed_aliases=adaptive.aliases if adaptive is not None else (),
+                                         input_cache=history_inputs, background=background)
+        if not background:
+            pbs_holds = apply_recovery(recovery.join(None))
+            recovery = None
     del history_inputs
     distributed = spec["executor"]["distributed"]
     if partition is not None:
@@ -1331,6 +1403,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,
                                     seen_adaptive_signals, pending, requests, dynamic_ranks=dynamic_ranks)
             if dynamic_ranks:install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
+        if recovery is not None:
+            # Join before the first new proposal: the optimizer, exact replays
+            # and ready-candidate installation all read the imported history.
+            executor.prior_q3_holds.extend(apply_recovery(recovery.join(executor)))
+            write(run / "HCHAIN_INHERITED.json", inherited)
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool:
             future = None
             live_source = None

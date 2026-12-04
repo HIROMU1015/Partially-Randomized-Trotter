@@ -506,13 +506,40 @@ def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner)
     assert history.recover(plan,sources,rows,routes,expected,records,transfer_cache=memo_cache)==([],[],{'PR_DF':2})
     memo_cache.save()
     assert len(memo_cache.adopted.entries)==1
-    warm=history.predecessor_transfer_cache(tmp_path,sources)
+    assert memo_cache.sealed.misses==1 and len(history.read(memo_cache.sealed.path)['entries'])==1
+    # The content seal of the unchanged ended ledger needs no receipt, CAS
+    # identity or file-identity check, so it also holds on another node
+    # (different NFS device numbers) and with cold transfer caches.
+    sealed=history.predecessor_transfer_cache(tmp_path,sources)
+    sealed_rows={cid:dict(rows[cid],ready=legacy_owner)};sealed_routes={'PR_DF':list(routes['PR_DF'][:1 if legacy_owner else 0])}
+    sealed_expected={}
+    with patch.object(optimizer,'job_outcome',side_effect=AssertionError('sealed receipt reopened')), \
+         patch.object(history.TransferValidationCache,'_signature',side_effect=AssertionError('sealed stat walk')), \
+         patch.object(history,'request_inputs',side_effect=AssertionError('sealed identity recomputed')):
+        sealed_records,sealed_holds,sealed_spent=history.recover(plan,sources,sealed_rows,sealed_routes,
+                                                                 sealed_expected,[],transfer_cache=sealed)
+    assert (sealed.sealed.hits,sealed.sealed.misses)==(1,0) and sealed.hits==0
+    assert [{**r,'MSE_lower':optimizer.frac(r['MSE_lower']),'MSE_upper':optimizer.frac(r['MSE_upper'])}
+            for r in sealed_records]==[{**r,'MSE_lower':optimizer.frac(r['MSE_lower']),
+                                        'MSE_upper':optimizer.frac(r['MSE_upper'])} for r in records]
+    assert (sealed_holds,sealed_spent)==([],{'PR_DF':2})
+    assert sealed_routes['PR_DF'][0]['configurations']==route['configurations']
+    assert sealed_rows[cid]['ready'] and (legacy_owner or sealed_expected==expected)
+    # A conflicting existing record is still rejected on the sealed path.
+    with pytest.raises(ValueError,match='Conflicting accepted PBS Q3 result'):
+        history.recover(plan,sources,rows,routes,expected,[dict(records[0],MSE_upper=7)],
+                        transfer_cache=history.predecessor_transfer_cache(tmp_path,sources))
+    # An unreadable or obsolete seal is only a miss.
+    memo_cache.sealed.path.write_text('{"version":"obsolete","entries":{}}')
+    assert not history.predecessor_transfer_cache(tmp_path,sources).sealed.entries
+    memo_cache.sealed.dirty=True;memo_cache.sealed.save()
+    warm=history.predecessor_transfer_cache(tmp_path,sources);warm.sealed=None
     with patch.object(optimizer,'job_outcome',side_effect=AssertionError('unchanged receipt reopened')):
         assert history.recover(plan,sources,rows,routes,expected,records,transfer_cache=warm)==([],[],{'PR_DF':2})
     assert warm.adopted.hits==1
     # An advisory proof with the wrong identity does not make the otherwise
     # valid original result a HOLD.
-    damaged=history.predecessor_transfer_cache(tmp_path,sources)
+    damaged=history.predecessor_transfer_cache(tmp_path,sources);damaged.sealed=None
     next(iter(damaged.adopted.entries.values()))['identity_sha']='0'*64
     assert history.recover(plan,sources,rows,routes,expected,records,transfer_cache=damaged)==([],[],{'PR_DF':2})
     assert damaged.adopted.hits==0 and not damaged.adopted.entries
@@ -523,8 +550,54 @@ def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner)
     changed=history.predecessor_transfer_cache(tmp_path,sources)
     assert history.recover(plan,sources,rows,routes,expected,records,transfer_cache=changed)==([],[],{'PR_DF':2})
     assert changed.adopted.hits==0 and not changed.adopted.entries
+    # The changed ledger content is a seal miss, and its unmatched summary
+    # cannot be sealed either.
+    assert (changed.sealed.hits,changed.sealed.misses)==(0,1) and not changed.sealed.dirty
+    # A same-RUN restart imports the same history beside executor startup.
+    # The caller's rows, routes and expected identities change only at join.
+    import threading
+    from run_rpe_hchain_round import PredecessorQ3Recovery
+    executor=SimpleNamespace(state=SimpleNamespace(cv=threading.Condition()))
+    results={}
+    for background in (False,True):
+        fresh_rows={cid:dict(rows[cid],ready=legacy_owner,marker='kept')}
+        fresh_routes={'PR_DF':list(routes['PR_DF'][:1 if legacy_owner else 0])};fresh_expected={}
+        from copy import deepcopy
+        before=deepcopy([fresh_rows,fresh_routes,fresh_expected])
+        started=PredecessorQ3Recovery(history,plan,sources,tmp_path,fresh_rows,fresh_routes,fresh_expected,[],
+                                      seed_aliases=(),input_cache=None,background=background)
+        if background:
+            started.future.result()
+            assert [fresh_rows,fresh_routes,fresh_expected]==before
+            fresh_rows[cid]['marker']='changed meanwhile'
+        result=started.join(executor if background else None)
+        results[background]=(result,fresh_rows[cid]['ready'],fresh_routes,fresh_expected)
+        assert fresh_rows[cid]['marker']==('changed meanwhile' if background else 'kept')
+    assert results[True]==results[False] and results[True][1]
+    failing=PredecessorQ3Recovery(history,plan,sources,tmp_path,rows,routes,expected,
+                                  [dict(records[0],MSE_upper=7)],seed_aliases=(),input_cache=None,background=True)
+    with pytest.raises(ValueError,match='Conflicting accepted PBS Q3 result'):
+        failing.join(executor)
     # Exact accepted receipt cannot be replaced by an incompatible verdict.
     outcome=json.loads((stage/'OUTCOME.json').read_text());outcome['identity']['configuration_id']='different'
     write(stage/'OUTCOME.json',outcome)
     with pytest.raises(ValueError,match='accepted transfer digest differs'):
         history.recover(plan,sources,rows,routes,expected,[],transfer_cache=cached)
+
+
+def test_history_seal_version_pins_the_elided_acceptance_rules():
+    """A sealed import skips these checks; changing them requires a new seal version.
+
+    Update HISTORY_SEAL_VERSION (and this digest) together whenever any of
+    these rules change, so that no older seal vouches for a different rule.
+    """
+    import hashlib
+    import inspect
+    import rpe_hchain_pbs_history as history
+    from trottertracks import rpe_q3_coordinator as coordinator
+    rules = (history._accepted_receipt, history._adopted_summary, history._same_bound_pair,
+             history.raw_history, hchain.request_inputs, coordinator.verified_staged_result,
+             optimizer.job_outcome)
+    pinned = {'hchain-pbs-history-seal-v1': 'e940cade2254b04aec581dccdef1c3a65777663d7b4fae2321029ed2da000bbc'}
+    source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
+    assert pinned.get(history.HISTORY_SEAL_VERSION) == source
