@@ -501,19 +501,16 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     if threshold != Fraction(EPSILON)**2:
         raise ValueError('Scaled search must use the exact saved R08 MSE threshold')
     policy = settings(search['scaled_shots'])
-    if policy.get('adaptive_boundaries') is True:
-        from .rpe_scaled_shots_h4 import run as historical_run
-        return historical_run(name,candidates,knowledge,backend,search,threshold,max_new,
-            spent=spent,free=free,science_approved=science_approved,refresh_ready=refresh_ready,
-            submit_standby=submit_standby,held=held,flagged_stop=flagged_stop,
-            read_completed=read_completed,after_drain=after_drain,await_ready=await_ready,
-            method_scope=method_scope,refresh_completions=refresh_completions,answer_now=answer_now,
-            await_dispatch=await_dispatch,on_feasible=on_feasible,price_work_pending=price_work_pending,
-            retire_allocations=retire_allocations, reconcile=reconcile)
+    # The historical H4 policy differs only in how a resolved grid edge is
+    # extended (rpe_scaled_shots_h4.BoundaryWalk). It has never used the
+    # cross-horizon incumbent, timing estimates or horizon balancing.
+    walking = policy.get('adaptive_boundaries') is True
+    if walking:
+        external_incumbent = on_method_cost_limit = proposal_estimator = leverage_evidence_sink = None
     adaptive = policy.get('adaptive_bounds') is True
-    cutoff = MethodCostCutoff(name, search, adaptive, external_incumbent, on_method_cost_limit)
+    cutoff = MethodCostCutoff(name, search, adaptive or walking, external_incumbent, on_method_cost_limit)
     exploratory = search.get('exploratory_cost') is True
-    balance_horizons = len(policy['M']) > 1 and search.get(
+    balance_horizons = not walking and len(policy['M']) > 1 and search.get(
         'balance_horizon_q3', policy.get('balance_horizon_q3')) is True
     progressive = balance_horizons or search.get('progressive_scaled_q3') is True
     feasibility_first = search.get('feasibility_first', False) is True and exploratory
@@ -576,20 +573,18 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     def register_allocation(group, vector, aliases):
         c = group['candidate']
-        cid, M, prices = c['configuration_id'], c['M'], c.get('prices')
-        known_prices = prices is not None and len(prices) == 2 * (M + 1) and all(p >= 0 for p in prices)
-        ready = bool(cid) and c['ready'] and not c.get('execution_needs') and (known_prices or exploratory)
+        cid, M, prices, ready = c['configuration_id'], c['M'], group['prices'], group['ready']
         grid = [a['k'] for a in aliases if a['kind'] == 'GRID']
         nx, ny = O.split(vector)
         row = dict(configuration_id=cid, candidate=c['name'], method=name, M=M, vector=vector, N_X=nx, N_Y=ny,
                    origin=dict(kind=RULE, M=M, aliases=aliases),
                    aliases=aliases, smallest_grid_k=min(grid) if grid else None,
-                   cost=O.cost(vector, prices) if known_prices else None,
+                   cost=O.cost(vector, prices) if prices is not None else None,
                    status='PENDING' if ready else 'INPUT_WAITING')
         if balance_horizons:
             row['origin']['balance_horizon_q3'] = True
         saved = known.get((cid, vector))
-        if saved is not None and (known_prices or exploratory):
+        if saved is not None and (prices is not None or exploratory):
             absorb(c, row, saved)
         elif (cid, vector) in held_keys and not held_keys[cid, vector].get('technical_recovery'):
             row.update(status='TECHNICAL_HOLD', reason='INHERITED_Q3_HOLD')
@@ -626,7 +621,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if c.get('kappa_value') is not None:
             coordinates['kappa'] = c['kappa_value']
         priority = coarse_priority(search.get('coarse_axes', {}), name, coordinates)
-        group = dict(candidate=c, rows=[], scope_priority=priority)
+        prices = c.get('prices')
+        known_prices = prices is not None and len(prices) == 2 * (M + 1) and all(p >= 0 for p in prices)
+        group = dict(candidate=c, rows=[], scope_priority=priority, prices=prices if known_prices else None,
+                     ready=bool(cid) and c['ready'] and not c.get('execution_needs') and (known_prices or exploratory))
         groups[c['method'], cid or c['name'], M] = group
         if c.get('unsupported_horizon'):
             return
@@ -674,6 +672,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     def reservation_priority(row):
         return (row['configuration_id'], row['vector']) in yielded, free is None or not free(row)
+
+    walk = None
+    if walking:
+        from .rpe_scaled_shots_h4 import BoundaryWalk
+        walk = BoundaryWalk(policy, groups, best_for, register_allocation)
 
     def expand_grid(group):
         """Extend an evaluated endpoint by one distinct integer allocation.
@@ -770,6 +773,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if k is None:
                 if policy['compare_paper'] or not cutoff.prune(group, row):
                     reference.append(row)
+            elif walk is not None and walk.prune_upper(group, row):
+                pass
             elif exploratory and feasible_k is not None and k > feasible_k:
                 # A higher common multiplier cannot lower any integer shot count.
                 row.update(status='COST_PRUNED', reason='OWN_GRID_PASS_DOMINATES_INTEGER_COUNTS')
@@ -809,6 +814,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                         priorities[id(r)] = 1
             order = lambda r: (*allocation_order(r), r['smallest_grid_k'])
             return [min(grid, key=order)] if limit == 1 else sorted(grid, key=order)[:limit]
+        if walk is not None and (extensions := walk.next_rows(group)):
+            return extensions
         return [min(reference, key=lambda r: (*allocation_order(r), r['vector']))] if reference else []
 
     def record(c, row, answer, *, selected):
@@ -871,6 +878,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             # A pending dispatch does not change any series. Recompute a group's
             # head only after its own evidence changes or it is registered anew.
             while True:
+                if walk is not None:
+                    walk.refresh()
                 cutoff.refresh(groups)
                 revision = incumbent_revision
                 series = []
@@ -1022,6 +1031,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     def summarize():
         cutoff.refresh(groups, force=True)
+        if walk is not None:
+            walk.refresh()
         rows = []
         winners = []
         unresolved_rows = False
@@ -1060,6 +1071,13 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     verdict = 'PROVISIONAL_GRID_MINIMUM' if not blockers else 'PROVISIONAL_EVALUATED_MINIMUM'
                 elif feasible is not None:
                     verdict = 'MSE_PASS_COST_UNAVAILABLE'
+            boundary_status = group.get('boundary_status')
+            if walk is not None and boundary_status in walk.WAITS:
+                unresolved_rows = True
+                if best is None:
+                    verdict = 'NO_CONFIRMED_GRID_POINT'
+                else:
+                    verdict = 'PROVISIONAL_EVALUATED_MINIMUM' if exploratory else 'EVALUATED_MINIMUM'
             shared_limit = (cutoff.limits.get(cutoff.shared_key)
                             if cutoff.retain_adaptive_frontier and cutoff.key(group) == cutoff.shared_key else None)
             limited_kappa = shared_limit is not None and (cutoff.incomplete_configuration(group)
@@ -1097,6 +1115,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                            price_source=c.get('price_source'))
             if adaptive:
                 row['adaptive_shots'] = dict(wait=group.get('adaptive_wait'), stop=group.get('adaptive_stop'))
+            if walk is not None:
+                row['adaptive_boundary_status'] = boundary_status
             if 'horizon_preparation' in c:
                 row['horizon_preparation'] = c['horizon_preparation']
             rows.append(row)
@@ -1128,7 +1148,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if best['candidate'].get('technical_recovery_only'):
                 return 'PROVISIONAL_EVALUATED_MINIMUM' if exploratory else 'EVALUATED_MINIMUM'
             limit = best['cost']
-            can_improve = any(r['smallest_grid_k'] is not None and
+            can_improve = walk is not None and any(g.get('adaptive_boundary_status') in walk.WAITS for g in groups)
+            can_improve = can_improve or any(r['smallest_grid_k'] is not None and
                               (r['status'] in unresolved or exploratory and r['status'] == O.PASS and r['cost'] is None)
                               and (r['cost'] is None or r['cost'] < limit)
                               for g in groups for r in g['allocations'])
