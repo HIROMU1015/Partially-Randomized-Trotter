@@ -1008,6 +1008,37 @@ def migrate_h4_large_shot_pf_adapter(previous, current):
             a.update(adapter_root=b['adapter_root'],adapter_manifest=deepcopy(b['adapter_manifest']))
 
 
+# This pinned H8 provider already implements a two-axis fork using the
+# reserved CPU slot; no change to compiler, path seeds or fixed provider.
+_H8_PARALLEL_PRICE_SOURCE = '9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
+
+
+def h8_parallel_compile_profile(problem, spec, selected):
+    binding=(spec.get('hchain') or {}).get('provider_source')
+    if (problem.get('problem',{}).get('system')!='H8' or not isinstance(binding,dict)
+            or binding.get('commit')!=_H8_PARALLEL_PRICE_SOURCE):
+        return
+    if (selected.get('slot_policy') or {}).get('resource_limits',{}).get('cpu_count',0)<2:
+        return
+    for rule in selected.get('preparation_profiles',()):
+        if (rule.get('provider')=='HCHAIN_SCOPED' and rule.get('stage')=='compile'
+                and rule.get('source_commit')==_H8_PARALLEL_PRICE_SOURCE
+                and rule.get('profile',{}).get('task_cpu_count')==1):
+            rule['profile']['task_cpu_count']=2
+
+
+def migrate_h8_parallel_compile_profile(old, new):
+    # The ordinary handoff equality check still validates all other fields.
+    for a,b in zip(old.get('preparation_profiles',()),new.get('preparation_profiles',())):
+        if (a.get('provider')==b.get('provider')=='HCHAIN_SCOPED'
+                and a.get('stage')==b.get('stage')=='compile'
+                and a.get('source_commit')==b.get('source_commit')==_H8_PARALLEL_PRICE_SOURCE
+                and a.get('profile',{}).get('task_cpu_count')==1
+                and b.get('profile',{}).get('task_cpu_count')==2
+                and dict(a['profile'],task_cpu_count=2)==b['profile']):
+            a['profile']['task_cpu_count']=2
+
+
 def part_documents(plan, part, profile, path):
     settings = plan['settings']
     substitutions = sorted(settings.get('path_map', {}).items(), key=lambda item: -len(item[0]))
@@ -1070,6 +1101,8 @@ def part_documents(plan, part, profile, path):
         if common_root is not None:
             worker_script = common_root/'scripts/run_rpe_q3_worker.py'
             restore_h4_large_shot_pf_adapter(problem,spec,selected)
+            if (profile.get('pbs') or {}).get('library_threads',1)==1:
+                h8_parallel_compile_profile(problem,spec,selected)
         if adapter := overlay.get('q3_adapter'):
             # A separately pinned historical adapter may only accept inline JSON.
             distributed.pop('hchain_cas_inputs', None)
@@ -2024,6 +2057,7 @@ class OfflineSearch:
                         migrate_shared_cache_fields(old_profile,new_profile)
                         if common_controller_root(self.plan,self.profile):
                             migrate_h4_large_shot_pf_adapter(old_profile,new_profile)
+                            migrate_h8_parallel_compile_profile(old_profile,new_profile)
                         memory = (new_profile.get('slot_policy') or {}).get('q3_trial_memory_bytes')
                         if type(memory) is int and memory>0:
                             old_profile.setdefault('slot_policy', {})['q3_trial_memory_bytes'] = memory

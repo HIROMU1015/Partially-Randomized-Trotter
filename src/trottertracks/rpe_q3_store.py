@@ -360,15 +360,22 @@ class JobStore:
         transaction; unchanged heartbeat timestamps are not part of the
         snapshot. Consumers receive copies, never mutable cache entries.
         """
-        with self._owned_lock, self._connection(snapshot=True) as db:
+        with self._connection(snapshot=True) as db:
             revision=db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
-            if self._owned_snapshot is None or self._owned_snapshot[0]!=revision:
-                rows=db.execute(
-                    "SELECT job_id,host_id,attempt_id,request_sha256,state,method,detail,assigned_epoch FROM jobs "
-                    "WHERE host_id IS NOT NULL AND state IN "
-                    "('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER') ORDER BY rowid")
-                self._owned_snapshot=(revision,tuple(dict(row) for row in rows))
-            return [dict(row) for row in self._owned_snapshot[1]]
+            with self._owned_lock:
+                cached=self._owned_snapshot
+            if cached is not None and cached[0]==revision:
+                return [dict(row) for row in cached[1]]
+            rows=tuple(dict(row) for row in db.execute(
+                "SELECT job_id,host_id,attempt_id,request_sha256,state,method,detail,assigned_epoch FROM jobs "
+                "WHERE host_id IS NOT NULL AND state IN "
+                "('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER') ORDER BY rowid"))
+        # Preserve the exact snapshot for this caller, even if another
+        # reader observed a later event while this shared FS read was slow.
+        with self._owned_lock:
+            if self._owned_snapshot is None or revision>=self._owned_snapshot[0]:
+                self._owned_snapshot=(revision,rows)
+        return [dict(row) for row in rows]
 
     def queue_rows_delta(self, job_ids, revision, known):
         """Read only queue rows whose durable state changed since the last poll.

@@ -1330,13 +1330,10 @@ def test_independent_pf_workspace_reuses_locally_available_git_objects(tmp_path,
     git('commit', '-qm', 'fixed provider')
     source = git('rev-parse', 'HEAD')
     stored = ArtifactCache(tmp_path/'artifacts')
-    executor = SimpleNamespace(artifact_cache=stored,
+    executor = SimpleNamespace(artifact_cache=stored,run_dir=tmp_path/'run',
         local_shared_git_object_directories=str(root/'.git/objects'),
         local_shared_preparation_providers={'PF_COMPILE'})
-    bridge = object.__new__(B.DistributedPreparationBridge)
-    bridge.settings = {'local_shared_git_inputs': True}
-    bridge.executor = executor
-    bridge.lock = threading.Lock()
+    bridge=B.DistributedPreparationBridge(executor,root,{'local_shared_git_inputs':True})
     monkeypatch.setattr(bridge, '_pack_bundle', lambda *args: {'sha256': 'pack'})
     files = {'scripts/provider.py': hashlib.sha256(b'# fixed source').hexdigest()}
     view = {'source': {'commit': source, 'files': files}, 'input_git_bundles': []}

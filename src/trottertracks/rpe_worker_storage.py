@@ -150,11 +150,55 @@ def _referenced_hashes(value):
             yield from _referenced_hashes(item)
 
 
+def shared_filesystem_age(path, before, *, max_age):
+    """Compare a fixed receipt with a timestamp from the same filesystem.
+
+    The reader's wall-clock can differ from both the writer and the file
+    server. The tiny temporary witness never renews the receipt.
+    """
+    try:
+        with tempfile.NamedTemporaryFile(dir=Path(path).parent,prefix='.storage-clock-') as witness:
+            witness.write(b'1');witness.flush();os.fsync(witness.fileno())
+            clock=os.fstat(witness.fileno())
+            after=Path(path).stat()
+            identity=lambda info:(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+            if identity(before)!=identity(after) or clock.st_dev!=before.st_dev:
+                return None
+            age=(max(clock.st_mtime_ns,clock.st_ctime_ns)-min(before.st_mtime_ns,before.st_ctime_ns))/1e9
+            return age if 0<=age<max_age else None
+    except (OSError,ValueError):
+        return None
+
+
+def fixed_sample_age(path,before,record,*,max_age,clock_field='sample_clock',epoch_field='sampled_epoch'):
+    if type(record.get(epoch_field)) not in (int,float) or not 0<=record[epoch_field]<float('inf'):
+        return None
+    source=record.get(clock_field)
+    if clock_field=='clock' and source is None:
+        return None  # old historical cache needs one clock-bound remeasurement
+    if clock_field=='sample_clock' and record.get('local_observation_clock') is not None:
+        source=record['local_observation_clock']
+        # A rebased receipt's file publication time may be much later than
+        # the source measurement. Only its own observer boot can use it.
+        if not isinstance(source,dict) or source.get('clock_id')!=stamp()['clock_id']:
+            return None
+    now=stamp()
+    if source is not None:
+        if (not isinstance(source,dict) or source.get('epoch')!=record.get(epoch_field)
+                or not isinstance(source.get('clock_id'),str)
+                or type(source.get('monotonic')) not in (int,float)):
+            return None
+        if source['clock_id']==now['clock_id']:
+            age=now['monotonic']-source['monotonic']
+            return age if 0<=age<max_age else None
+    return shared_filesystem_age(path,before,max_age=max_age)
+
+
 def compute_storage_observation(policy, samples, *, max_age=330):
     """Read authoritative compute-node measurements without a login-node du.
 
-    Use the shared filesystem modification time for age (node clocks differ).
-    Reports are maintenance observations, not new worker admission offers.
+    Use same-boot monotonic time or a timestamp witness on the same shared
+    filesystem. Reports are maintenance observations, not admission offers.
     """
     if not policy:
         return None
@@ -164,12 +208,13 @@ def compute_storage_observation(policy, samples, *, max_age=330):
         try:
             if path.is_symlink():
                 continue
+            before=path.stat()
             data = json.loads(path.read_bytes())
             if (path.parent/'OFFLINE_ACTIVE').exists() and not data['report'].get('admission_sample'):
                 continue
-            age = time.time() - path.stat().st_mtime
+            age=fixed_sample_age(path,before,data,max_age=max_age)
             measured = data['report']
-            if (data['policy'] != policy_identity(policy) or not 0 <= age <= max_age
+            if (data['policy'] != policy_identity(policy) or age is None
                     or measured['limit_bytes'] != policy['limit_bytes']
                     or type(measured['used_bytes']) is not int or measured['used_bytes'] < 0):
                 continue
@@ -873,16 +918,19 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
             return None
         free = shutil.disk_usage(molecule).free
         try:
+            before=cache.stat()
             saved = json.loads(cache.read_bytes())
         except (OSError,ValueError):
             saved = {}
         if not isinstance(saved,dict):
             saved = {}
         if saved.get('policy') == identity and saved.get('generation') == binding:
-            age = time.time()-saved['epoch']
-            if not 0 <= age < HISTORICAL_STORAGE_RECHECK:
+            age=fixed_sample_age(cache,before,saved,max_age=HISTORICAL_STORAGE_RECHECK,
+                                 clock_field='clock',epoch_field='epoch')
+            if age is None:
                 cache.unlink(missing_ok=True)
                 return None  # Periodic exact joint reconciliation.
+            historical_epoch=time.time()-age
             subtotal = saved['bytes']
             if type(subtotal) is not int or subtotal < 0:
                 return None
@@ -895,7 +943,9 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
             subtotal = _parallel_used_bytes(binding,timeout=timeout,excluded_paths=(),observations=old)
             if generation() != binding:
                 return None
-            saved = dict(policy=identity,generation=binding,epoch=time.time(),
+            clock=stamp()
+            historical_epoch=clock['epoch']
+            saved = dict(policy=identity,generation=binding,epoch=historical_epoch,clock=clock,
                          bytes=subtotal,free_bytes=shutil.disk_usage(molecule).free,subtotals=old)
             atomic_json(cache,saved)
             historical_loss = max(0,free-saved['free_bytes'])
@@ -914,7 +964,7 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
             return None
         observations.update(current)
         observations.update({name:dict(row,reused=reused) for name,row in saved['subtotals'].items()})
-        observations[str(molecule)]['historical_subtotal_epoch'] = saved['epoch']
+        observations[str(molecule)]['historical_subtotal_epoch'] = historical_epoch
         observations[str(molecule)]['historical_free_loss_bytes'] = loss
         return used,False  # Not an immutable or certified upper bound.
     except (OSError,ValueError,KeyError,TypeError):
@@ -2426,6 +2476,8 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                 return measured
             try:
                 clock = stamp()
+                if (measurement_only and measured.get('historical_subtotal_epoch') is not None):
+                    measured['historical_subtotal_clock_id']=clock['clock_id']
                 receipt = dict(policy=identity, cleanup=cleanup, sampled_epoch=clock['epoch'], report=measured)
                 if measurement_only:
                     receipt['sample_clock'] = clock

@@ -17,6 +17,8 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
+from collections import OrderedDict
 from weakref import WeakValueDictionary
 import runpy
 
@@ -558,6 +560,8 @@ class DistributedPreparationBridge:
         # A recipe lock is needed only while a caller holds or awaits it.
         self.bundle_locks = WeakValueDictionary()
         self.shared_bundle_heads = {}
+        self._missing_git_inputs = OrderedDict()
+        self._git_probe_lock = threading.Lock()
         self.compact_bindings = {}
         self.stage_return_locks={}
         self.accepted_revision=0
@@ -1785,6 +1789,51 @@ class DistributedPreparationBridge:
         final = set().union(*(frontiers.get(producer, ()) for producer in producers))
         return generations, sorted(final)
 
+    def _probe_git_inputs(self, namespace, expressions, command, *, env=None):
+        """Batch exact refs; briefly suppress repeated *missing* lookups only.
+
+        A miss is never a scientific failure or a retry grant. Expiry allows
+        an arriving original bundle to restore the dependency normally.
+        Successful inputs are checked again when used; no positive cache can
+        hide a deleted object.
+        """
+        expressions=tuple(dict.fromkeys(expressions))
+        if not expressions:return []
+        if any(not expression or '\n' in expression or '\r' in expression for expression in expressions):
+            raise ValueError('Invalid fixed Git locator')
+        with self._git_probe_lock:
+            now=time.monotonic()
+            if any(self._missing_git_inputs.get((namespace,expr),0)>now for expr in expressions):
+                return None
+        # Unrelated inputs remain parallel. Concurrent first misses can each
+        # finish their own checked batch; subsequent retries reuse the miss.
+        data='\n'.join(expressions)+'\n'
+        result=(command(data) if callable(command) else subprocess.run(
+            command,input=data,text=True,capture_output=True,check=True,env=env))
+        rows=result.stdout.splitlines()
+        if len(rows)!=len(expressions):
+            raise ValueError('Incomplete fixed Git object inventory')
+        resolved=[]
+        missing=[]
+        for expr,row in zip(expressions,rows):
+            fields=row.split()
+            if len(fields)==3 and re.fullmatch(r'[0-9a-f]{40,64}',fields[0]) and fields[1] in ('commit','blob','tree'):
+                resolved.append((fields[0],fields[1]))
+            elif row==expr+' missing' or row==expr+' ambiguous':
+                missing.append(expr)
+            else:
+                raise ValueError('Unexpected fixed Git object response')
+        if missing:
+            with self._git_probe_lock:
+                expiry=time.monotonic()+10
+                for expr in missing:
+                    key=(namespace,expr)
+                    self._missing_git_inputs[key]=expiry
+                    self._missing_git_inputs.move_to_end(key)
+                while len(self._missing_git_inputs)>4096:
+                    self._missing_git_inputs.popitem(last=False)
+        return None if missing else resolved
+
     def _shared_local_git_inputs(self, source, input_hashes, *, provider=None):
         """A node-local worker inherits the same immutable object stores.
 
@@ -1810,26 +1859,35 @@ class DistributedPreparationBridge:
         directories = directories or os.environ.get('GIT_ALTERNATE_OBJECT_DIRECTORIES')
         if not directories or any('\n' in expression or '\r' in expression for expression in expressions):
             return False
-        try:
+        def query(data):
             with tempfile.TemporaryDirectory(prefix='rpe-shared-git-check-') as temporary:
-                subprocess.run(['git', 'init', '--bare', '--quiet', temporary], check=True, capture_output=True)
-                result = subprocess.run(['git', '--git-dir='+temporary, 'cat-file', '--batch-check'],
-                    input='\n'.join(expressions)+'\n', text=True, capture_output=True, check=True,
-                    env=dict(os.environ, GIT_ALTERNATE_OBJECT_DIRECTORIES=directories, GIT_NO_LAZY_FETCH='1'))
-        except (OSError, subprocess.SubprocessError):
+                subprocess.run(['git','init','--bare','--quiet',temporary],check=True,capture_output=True)
+                return subprocess.run(['git','--git-dir='+temporary,'cat-file','--batch-check'],
+                    input=data,text=True,capture_output=True,check=True,
+                    env=dict(os.environ,GIT_ALTERNATE_OBJECT_DIRECTORIES=directories,GIT_NO_LAZY_FETCH='1'))
+        try:
+            resolved=self._probe_git_inputs(('alternate',directories),expressions,query)
+        except (OSError,ValueError,subprocess.SubprocessError):
             return False
-        rows = result.stdout.splitlines()
-        return (len(rows) == len(expressions) and
-                all(len(row.split()) == 3 and row.split()[1] in ('commit', 'blob', 'tree') for row in rows))
+        return resolved is not None
 
     def _bundle(self, root, source, input_hashes=(), *, tracked_workspace=False, shared_base=False, provider=None):
         if not tracked_workspace and self._shared_local_git_inputs(source, input_hashes, provider=provider):
             return []
-        head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
         resolved=[]
         if input_hashes:
             commits=sorted({row['commit']+'^{commit}' for row in input_hashes})
-            resolved=subprocess.check_output(['git','rev-parse',*commits],cwd=root,text=True).split()
+            checked=self._probe_git_inputs(('repository',str(Path(root).resolve())),commits,
+                ['git','-C',str(root),'cat-file','--batch-check'],
+                env=dict(os.environ,GIT_NO_LAZY_FETCH='1'))
+            if checked is None or any(kind!='commit' for _,kind in checked):
+                namespace=('repository',str(Path(root).resolve()))
+                with self._git_probe_lock:
+                    missing=[expr for expr in commits if (namespace,expr) in self._missing_git_inputs]
+                raise ValueError('Fixed preparation Git commit unavailable; wait for original input objects: '
+                                 +', '.join(missing[:5]))
+            resolved=[oid for oid,_ in checked]
+        head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
         # The fixed-provider checkout does not use the synthetic input tip's
         # tree. For newly prepared runs, anchor it to the fixed SOURCE, not
         # the continually advancing controller publication HEAD.

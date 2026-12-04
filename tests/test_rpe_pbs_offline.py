@@ -848,8 +848,9 @@ def test_shared_local_git_inputs_omit_bundle_only_with_visible_locators(tmp_path
     source=git('rev-parse','HEAD')
     missing=git('rev-parse','HEAD:unrelated-history.bin')
     (root/'.git/objects'/missing[:2]/missing[2:]).unlink()
-    bridge=object.__new__(DistributedPreparationBridge)
-    bridge.settings={'local_shared_git_inputs':True}
+    from types import SimpleNamespace
+    bridge=DistributedPreparationBridge(SimpleNamespace(run_dir=tmp_path/'run'),root,
+                                        {'local_shared_git_inputs':True})
     monkeypatch.setenv('GIT_ALTERNATE_OBJECT_DIRECTORIES',str(root/'.git/objects'))
     import hashlib
     from trottertracks.rpe_preparation_worker import _verify_fixed_git_inputs

@@ -1,0 +1,273 @@
+"""Artificial coverage of post-rollout operational fixes, no scientific leaves."""
+from collections import OrderedDict
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+import threading
+import json
+
+import pytest
+
+from trottertracks import rpe_preparation_bridge as B
+from trottertracks import rpe_pbs_offline as P
+from trottertracks import rpe_optimizer_concurrent as O
+from trottertracks import rpe_worker_storage as S
+from trottertracks import pr_candidate_completion as C
+from trottertracks.rpe_preparation_worker import select_preparation_profile, preparation_profile_core
+import run_rpe_pbs_storage_worker as W
+
+
+def test_git_missing_probe_reuses_only_short_lived_negative_results(tmp_path,monkeypatch):
+    bridge=B.DistributedPreparationBridge(SimpleNamespace(run_dir=tmp_path),tmp_path)
+    now=[100.]
+    monkeypatch.setattr(B.time,'monotonic',lambda:now[0])
+    expr='a'*40+'^{commit}'
+    calls=[]
+    def missing(data):
+        calls.append(data)
+        return SimpleNamespace(stdout=expr+' missing\n')
+    assert bridge._probe_git_inputs('repo',[expr],missing) is None
+    assert bridge._probe_git_inputs('repo',[expr],missing) is None
+    assert len(calls)==1
+    assert bridge._probe_git_inputs('other',[expr],missing) is None
+    now[0]+=11
+    def present(data):
+        calls.append(data)
+        return SimpleNamespace(stdout='a'*40+' commit 2\n')
+    assert bridge._probe_git_inputs('repo',[expr],present)==[('a'*40,'commit')]
+    # A previously found object can be removed; do not accept positive cache.
+    assert bridge._probe_git_inputs('repo',[expr],missing) is None
+    assert len(calls)==4
+
+
+@pytest.mark.parametrize('provider',['DF_SIGNALS','PF_SIGNALS','HCHAIN_SCOPED'])
+def test_independent_preparation_storage_pause_is_not_candidate_hold(provider):
+    ex=object.__new__(O.DistributedExecutor)
+    ex.distributed={'independent_local_search':True,'execution_hosts':['local'],'preparation_profiles':{'local':{}}}
+    ex.pbs_manager=None
+    ex.hosts={'local':{'accepting_new_jobs':False,'resource_report':{'storage':{'reason':'STORAGE_USAGE_UNAVAILABLE'}}}}
+    ex._host_admission_policy=lambda:(None,None)
+    ex._host_admission=lambda *_:dict(accepting=True,max_slots=None,optional=False)
+    ex._host_supports_stage=lambda *_:True
+    req={'request':{'preparation':{'provider':provider}},'decision':{'eligible_host_ids':[]}}
+    assert ex._preparation_probe_hold(req) is None
+    ex.hosts['local']['resource_report']['storage']['reason']='STORAGE_LIMIT_REACHED'
+    assert ex._preparation_probe_hold(req)['host_reasons']=={'local':'STORAGE_LIMIT_REACHED'}
+
+
+def h8_profiles():
+    problem={'problem':{'system':'H8'}}
+    spec={'hchain':{'provider_source':{'commit':P._H8_PARALLEL_PRICE_SOURCE}}}
+    def rule(stage):
+        return dict(provider='HCHAIN_SCOPED',stage=stage,source_commit=P._H8_PARALLEL_PRICE_SOURCE,
+                    profile=dict(host_id='local',task_cpu_count=1,root='/fixed'))
+    selected={'host_id':'local','slot_policy':{'resource_limits':{'cpu_count':96}},
+              'preparation_profiles':[rule(s) for s in ('signal','compile','audit')]}
+    return problem,spec,selected
+
+
+def test_h8_parallel_compile_profile_and_handoff_are_exact():
+    problem,spec,old=h8_profiles()
+    new=deepcopy(old)
+    P.h8_parallel_compile_profile(problem,spec,new)
+    assert [r['profile']['task_cpu_count'] for r in new['preparation_profiles']]==[1,2,1]
+    migrated=deepcopy(old)
+    P.migrate_h8_parallel_compile_profile(migrated,new)
+    assert migrated==new and old['preparation_profiles'][1]['profile']['task_cpu_count']==1
+    for bad_problem,bad_spec in (({'problem':{'system':'H6'}},spec),(problem,{'hchain':{'provider_source':{'commit':'other'}}})):
+        copy=deepcopy(old);P.h8_parallel_compile_profile(bad_problem,bad_spec,copy)
+        assert copy==old
+
+
+def test_h8_parallel_compile_rechecks_only_unowned_previous_cpu_proof():
+    problem,spec,old=h8_profiles()
+    new=deepcopy(old);P.h8_parallel_compile_profile(problem,spec,new)
+    request=dict(route={'kind':'preparation'},preparation=dict(provider='HCHAIN_SCOPED',
+        stage='compile',source={'commit':P._H8_PARALLEL_PRICE_SOURCE}))
+    previous=preparation_profile_core(select_preparation_profile(old,{'request':request}))
+    row=dict(job_id='job',state='QUEUED',attempt_id=None,detail={},request=request,
+        contract={'evaluation':{'fixed':True}},eligibility=dict(eligible_host_ids=['local'],
+        host_fingerprints={'local':'old'},execution_profiles={'local':previous},reasons=[]))
+    ex=object.__new__(O.DistributedExecutor)
+    ex.distributed={'independent_local_search':True,'execution_hosts':['local'],
+                    'preparation_profiles':{'local':new}}
+    ex.state=SimpleNamespace(approved=True)
+    ex.preparation_pending={}
+    saved=[];updated=[]
+    def set_eligibility(job,decision,*,retain_queued):
+        assert retain_queued;updated.append(decision)
+    ex.store=SimpleNamespace(save_preparation_readiness=lambda x:saved.append(x),
+        set_eligibility=set_eligibility,row=lambda job:dict(row,eligibility=updated[-1]))
+    for wrong in (dict(row,attempt_id='owned'),dict(row,state='RUNNING'),dict(row,detail={'prelaunch_recovery':True})):
+        assert ex._restore_parallel_compile_readiness(wrong) is None
+    result=ex._restore_parallel_compile_readiness(row)
+    assert result['state']=='QUEUED' and not result['eligibility']['eligible_host_ids']
+    assert result['contract']==row['contract'] and result['request']==request
+    assert saved[-1]['job']['decision']==updated[-1]
+
+
+def test_q3_headroom_for_existing_pending_proof_has_bounded_grace():
+    ex=object.__new__(O.DistributedExecutor);ex.state=SimpleNamespace(preparation_q3_headroom_waits={})
+    ex._independent_hchain_host=lambda h:True
+    ex._host_has_executing_q3=lambda h,owned:bool(owned)
+    first='q3:first';second='q3:second';compile='preparation:compile:x'
+    assert ex._preparation_q3_headroom('local',[compile],[first],[],100)==first
+    assert ex._preparation_q3_headroom('local',[compile],[second],[],105)==second
+    assert ex._preparation_q3_headroom('local',[compile],[second],[],121) is None
+    assert ex._preparation_q3_headroom('local',[compile,second],[],[],122)==second
+    assert ex._preparation_q3_headroom('local',[compile,second],[],[1],123) is None
+
+
+def test_clock_age_and_shared_historical_epoch_are_not_raw_wall_time(tmp_path,monkeypatch):
+    path=tmp_path/'sample';path.write_text('{}')
+    monkeypatch.setattr(S,'stamp',lambda:dict(clock_id='local',epoch=1000.,monotonic=50.))
+    same=dict(sampled_epoch=5000.,sample_clock=dict(clock_id='local',epoch=5000.,monotonic=40.))
+    assert S.fixed_sample_age(path,path.stat(),same,max_age=30)==10.
+    foreign=dict(same,sample_clock=dict(same['sample_clock'],clock_id='peer'))
+    monkeypatch.setattr(S,'shared_filesystem_age',lambda *a,**kw:7.)
+    assert S.fixed_sample_age(path,path.stat(),foreign,max_age=30)==7.
+    record=dict(sampled_epoch=5000.,sample_clock={'clock_id':'peer'},
+                report=dict(historical_subtotal_epoch=4900.,historical_subtotal_clock_id='peer',accepting_new_jobs=True))
+    assert W.translated_storage_report(record,950.)['historical_subtotal_epoch']==850.
+    record['report']['historical_subtotal_epoch']=5001.
+    assert not W.translated_storage_report(record,950.)['accepting_new_jobs']
+
+
+def test_queue_delta_read_finishes_outside_snapshot_lock(tmp_path,monkeypatch):
+    ex=object.__new__(O.DistributedExecutor)
+    ex.state=SimpleNamespace(cv=threading.Condition())
+    ex.queue_snapshot_lock=threading.Lock();ex.queue_snapshot_revision=None;ex.queue_snapshot_rows={}
+    task=SimpleNamespace(job=tmp_path/'job')
+    monkeypatch.setattr(O,'tasks_with_status',lambda *a:[task])
+    first,release=threading.Event(),threading.Event()
+    def delta(tasks,rev,known):
+        if threading.current_thread().name=='older':
+            first.set();assert release.wait(5)
+            return 1,{'job'},{'job':{'state':'QUEUED','marker':'old'}}
+        return 2,{'job'},{'job':{'state':'QUEUED','marker':'new'}}
+    ex.store=SimpleNamespace(queue_rows_delta=delta)
+    ex._ready_queue=lambda **kw:[]
+    result=[]
+    thread=threading.Thread(target=lambda:result.append(ex._ready_queue_snapshot()),name='older')
+    thread.start()
+    try:
+        assert first.wait(5)
+        _,new=ex._ready_queue_snapshot()
+        assert new['job']['marker']=='new'
+    finally:
+        release.set();thread.join(5)
+    assert result[0][1]['job']['marker']=='old'
+    assert ex.queue_snapshot_revision==2 and ex.queue_snapshot_rows['job']['marker']=='new'
+
+
+def test_continuation_exact_unpriced_remains_exploratory_only(tmp_path,monkeypatch):
+    c=object.__new__(C.Completion);c.directory=tmp_path;c.registry=tmp_path/'registry.json';c.registry.write_text('{}')
+    c.settings={'exploratory_cost':True}
+    intake={'configuration':'config','signal_packet':'signal'}
+    quote=dict(complete=False,rows=[{'m':0,'axis':'X','unit_price_RZ':None}])
+    c.path=lambda key:'/fixed'
+    current=deepcopy(quote)
+    c.service=lambda mode,*args,**kw: intake if mode=='intake' else current
+    c.quote_with_steps=lambda config,q:q;c.quote_horizon_prefix=lambda config,request,q:q
+    logs=[];c.log=lambda **kw:logs.append(kw)
+    record=dict(key='candidate',method='PR_DF',request={},configuration='config',signal={},
+                intake=intake,quote='quote',prices=None)
+    monkeypatch.setattr(C,'value',lambda ref: quote if ref=='quote' else {})
+    monkeypatch.setattr(C,'intake_locators',lambda r:('config','signal'))
+    c.verify_continuation_inputs(record)
+    c.settings['exploratory_cost']=False
+    with pytest.raises(ValueError,match='CONTINUATION_PRICE_EVIDENCE_DIFFERS'):
+        c.verify_continuation_inputs(record)
+    c.settings['exploratory_cost']=True
+    quote.update(complete=True,rows=[{'m':0,'axis':'X','unit_price_RZ':3,'registered_rule':'old'}])
+    with pytest.raises(ValueError,match='CONTINUATION_PRICE_EVIDENCE_DIFFERS'):
+        c.verify_continuation_inputs(dict(record,prices=[3]))
+    assert logs[-1]['lost_prices'][0]['rule']=='old'
+
+
+def test_parallel_axis_trial_uses_serial_measurement_only_as_provisional_peak():
+    from trottertracks import rpe_q3_resources as R
+    key='preparation:compile:HCHAIN_SCOPED:source:1:::HCHAIN_PRICE_LOAD_V1:shape:False:9:10:2:9'
+    parallel=key.replace(':source:1:',':source:2:')
+    target=R._detailed_hchain_price_class(parallel)
+    measured={key:{'peak_rss_bytes':100,'dp_workers':1}}
+    assert R._parallel_axis_compile_peak(measured,target)==200
+    bigger=parallel.replace(':9:10:2:9',':10:11:2:10')
+    assert R._parallel_axis_compile_peak(measured,R._detailed_hchain_price_class(bigger))==800
+    distinct=parallel.replace(':shape:',':another:')
+    assert R._parallel_axis_compile_peak(measured,R._detailed_hchain_price_class(distinct)) is None
+    assert R._parallel_axis_compile_peak(measured,R._detailed_hchain_price_class(parallel.replace(':compile:',':audit:'))) is None
+
+
+def test_restarted_parallel_compile_keeps_the_pending_reservation(tmp_path):
+    from trottertracks.rpe_q3_store import resume_readiness_pending
+    ex=object.__new__(O.DistributedExecutor)
+    ex.distributed={'independent_local_search':True,'execution_hosts':['local']}
+    request=dict(route={'kind':'preparation'},preparation=dict(provider='HCHAIN_SCOPED',stage='compile',
+        source={'commit':P._H8_PARALLEL_PRICE_SOURCE}))
+    decision=dict(eligible_host_ids=[],host_fingerprints={},execution_profiles={},
+                  reasons=['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'])
+    row=dict(job_id='j',state='QUEUED',attempt_id=None,detail={},request=request,
+             request_sha256='fixed',eligibility=decision)
+    ex.preparation_pending={'j':dict(request=request,decision=decision)}
+    ex._restore_queued_eligibility=lambda row,policy:decision
+    calls=[]
+    def set_eligibility(job,decision,*,retain_queued):
+        assert resume_readiness_pending(decision);calls.append(retain_queued);return False
+    ex.store=SimpleNamespace(eligible=lambda *a,**kw:False,
+        set_eligibility=set_eligibility,row=lambda job:row)
+    assert ex._restore_queued_row(row,{})==row
+    assert calls==[True]
+
+
+def test_h8_owned_serial_compile_replays_exact_bound_profile():
+    from trottertracks.rpe_preparation_worker import digest
+    problem,spec,old=h8_profiles()
+    new=deepcopy(old);P.h8_parallel_compile_profile(problem,spec,new)
+    request=dict(preparation=dict(provider='HCHAIN_SCOPED',stage='compile',
+        source={'commit':P._H8_PARALLEL_PRICE_SOURCE}))
+    previous=preparation_profile_core(select_preparation_profile(old,{'request':request}))
+    assignment=dict(request=request,attempt_id='old-attempt',host_execution_profile=previous,
+                    host_execution_profile_sha256=digest(previous))
+    assert select_preparation_profile(new,assignment)['task_cpu_count']==1
+    with pytest.raises(ValueError,match='verified stage profile'):
+        select_preparation_profile(new,dict(assignment,attempt_id=None))
+    with pytest.raises(ValueError,match='verified stage profile'):
+        select_preparation_profile(new,dict(assignment,host_execution_profile_sha256='bad'))
+    assert select_preparation_profile(new,{'request':request})['task_cpu_count']==2
+
+
+def test_continuation_price_metadata_is_bound_to_current_registry_revision(tmp_path,monkeypatch):
+    c=object.__new__(C.Completion);c.directory=tmp_path;c.registry=tmp_path/'registry.json'
+    c.registry.write_text('{"entries":[]}')
+    c.settings={'exploratory_cost':True}
+    intake={'configuration':'config','signal_packet':'signal'}
+    quote=dict(complete=False,rows=[{'m':0,'axis':'X','unit_price_RZ':None}])
+    c.path=lambda key:'/fixed'
+    paths=[]
+    def service(mode,args,directory,**kwargs):
+        if mode=='intake':return intake
+        paths.append(Path(directory))
+        return deepcopy(quote)
+    c.service=service
+    c.quote_with_steps=lambda config,q:q;c.quote_horizon_prefix=lambda config,request,q:q
+    c.log=lambda **kw:None
+    record=dict(key='candidate',method='PR_DF',request={},configuration='config',signal={},
+                intake=intake,quote='quote',prices=None)
+    monkeypatch.setattr(C,'value',lambda ref: quote if ref=='quote' else {})
+    monkeypatch.setattr(C,'intake_locators',lambda r:('config','signal'))
+    c.verify_continuation_inputs(record)
+    c.verify_continuation_inputs(record)
+    assert paths[0]==paths[1]
+    c.registry.write_text('{"entries":[{"name":"new"}]}')
+    c.verify_continuation_inputs(record)
+    assert paths[2]!=paths[0]
+    assert json.loads((paths[0]/'PRICE_RULES.json').read_text())=={'entries':[]}
+    assert json.loads((paths[2]/'PRICE_RULES.json').read_text())=={'entries':[{'name':'new'}]}
+
+
+def test_invalid_shared_history_clock_does_not_override_hard_storage_hold():
+    record=dict(sampled_epoch=5000.,sample_clock={'clock_id':'peer'},
+                report=dict(historical_subtotal_epoch=4000.,historical_subtotal_clock_id='wrong',
+                            accepting_new_jobs=False,reason='STORAGE_LIMIT_REACHED'))
+    assert W.translated_storage_report(record,950.)['reason']=='STORAGE_LIMIT_REACHED'

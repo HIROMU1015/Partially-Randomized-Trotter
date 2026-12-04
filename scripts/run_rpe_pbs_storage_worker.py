@@ -141,24 +141,28 @@ class GatewayStorage:
 
 
 def shared_receipt_age(path, before, *, max_age):
-    """Bound age using two timestamps from the same shared directory.
-
-    Cross-node wall clocks are not comparable. A tiny same-filesystem
-    witness is stamped by the same filesystem as the atomic receipt;
-    do not renew the receipt or accept a concurrent replacement.
-    """
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent,prefix='.storage-clock-') as witness:
-            witness.write(b'1');witness.flush();os.fsync(witness.fileno())
-            stamp=os.fstat(witness.fileno())
-            after=path.stat()
-            identity=lambda info:(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
-            if identity(before)!=identity(after) or stamp.st_dev!=before.st_dev:
-                return None
-            age=(max(stamp.st_mtime_ns,stamp.st_ctime_ns)-min(before.st_mtime_ns,before.st_ctime_ns))/1e9
-            return age if 0<=age<max_age else None
-    except (OSError,ValueError):
-        return None
+        from trottertracks._pbs_storage_report import shared_filesystem_age
+    except ImportError:
+        from trottertracks.rpe_worker_storage import shared_filesystem_age
+    return shared_filesystem_age(path,before,max_age=max_age)
+
+
+def translated_storage_report(record, local_epoch):
+    """Keep the age of a historical subtotal when translating a shared sample."""
+    report=dict(record['report'])
+    historical=report.get('historical_subtotal_epoch')
+    if historical is not None:
+        if (type(historical) not in (int,float) or not 0<=historical<=record['sampled_epoch']
+                or report.get('historical_subtotal_clock_id')!=(record.get('sample_clock') or {}).get('clock_id')):
+            # A foreign/inconsistent historical epoch cannot renew a lease.
+            report['historical_subtotal_epoch']=None
+            if report.get('reason') is None:
+                report['reason']='STORAGE_USAGE_UNAVAILABLE'
+            report['accepting_new_jobs']=False
+        else:
+            report['historical_subtotal_epoch']=local_epoch-(record['sampled_epoch']-historical)
+    return report
 
 
 class SharedStorageObservation:
@@ -216,14 +220,18 @@ class SharedStorageObservation:
                     and not record['report'].get('used_bytes_estimate')):
                 from trottertracks.rpe_worker_storage import INDEPENDENT_LOW_WATER_SECONDS, reusable_low_water_sample
                 age=shared_receipt_age(path,before,max_age=INDEPENDENT_LOW_WATER_SECONDS)
-                if age is not None and reusable_low_water_sample(self.policy,record['report'],age,
+                if age is not None and reusable_low_water_sample(self.policy,
+                        translated_storage_report(record,now['epoch']-age),age,
                         max_age=INDEPENDENT_LOW_WATER_SECONDS,initial_scan=True) is not None:
                     anchor=now['monotonic']-age
                     warm_foreign=True
             # A delayed observation after a long I/O outage is not fresh.
             self.generation, self.receipt = generation, None
             if anchor is not None and 0 <= now['monotonic']-anchor:
-                self.receipt = dict(record, sampled_epoch=now['epoch']-(now['monotonic']-anchor),
+                local_epoch=now['epoch']-(now['monotonic']-anchor)
+                self.receipt = dict(record, sampled_epoch=local_epoch,
+                                    local_observation_clock=dict(clock_id=now['clock_id'],monotonic=anchor,epoch=local_epoch),
+                                    report=translated_storage_report(record,local_epoch),
                                     source_sampled_epoch=record['sampled_epoch'])
                 self.receipt.pop('warm_foreign_age_verified',None)
                 if warm_foreign:self.receipt['warm_foreign_age_verified']=True

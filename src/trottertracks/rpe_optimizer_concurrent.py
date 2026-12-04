@@ -1819,6 +1819,7 @@ class DistributedExecutor(ConcurrentExecutor):
             self.state.allocation_waits = {}
             self.state.allocation_wait_totals = {}
             self.state.allocation_discovery = {}
+            self.state.preparation_q3_headroom_waits = {}
             if not settings_path.exists(): Q.atomic_json(settings_path, settings)
             self.controller_source = distributed.get('controller_source', self.optimizer_source)
             self.computation_root = Path(distributed.get('computation_root', self.root)).resolve()
@@ -2627,11 +2628,17 @@ class DistributedExecutor(ConcurrentExecutor):
         if not hasattr(self,'queue_snapshot_lock') or not hasattr(self.store,'queue_rows_delta'):
             rows = self.store.rows_for(tasks)
         else:
+            # Never hold the cache mutex during shared-filesystem SQLite
+            # reads. Each caller gets one coherent transaction snapshot;
+            # out-of-order readers must not roll back the shared revision.
             with self.queue_snapshot_lock:
-                revision, changed, updates = self.store.queue_rows_delta(tasks,self.queue_snapshot_revision,self.queue_snapshot_rows)
-                self.queue_snapshot_revision=revision
-                rows={job:row for job,row in self.queue_snapshot_rows.items() if job in tasks and job not in changed}
-                rows.update(updates);self.queue_snapshot_rows=rows
+                previous_revision,known=self.queue_snapshot_revision,self.queue_snapshot_rows
+            revision,changed,updates=self.store.queue_rows_delta(tasks,previous_revision,known)
+            rows={job:row for job,row in known.items() if job in tasks and job not in changed}
+            rows.update(updates)
+            with self.queue_snapshot_lock:
+                if self.queue_snapshot_revision is None or revision>=self.queue_snapshot_revision:
+                    self.queue_snapshot_revision,self.queue_snapshot_rows=revision,rows
         # Only queue candidates, not ready proof. _match_ready_jobs and the
         # claim path check actual dependencies before using these rows.
         possible={job:True for job,row in rows.items() if row['state']=='QUEUED'}
@@ -3774,6 +3781,31 @@ class DistributedExecutor(ConcurrentExecutor):
         return {host:self._capacity_feedback(host,history=histories[host],now=now,
                     queue_rows=rows,ready_preparations=ready_preparations) for host in self.hosts}
 
+    def _preparation_q3_headroom(self, host, live_order, pending_order, owned, now):
+        """Bounded headroom for a Q3 with a previous exact host proof.
+
+        Give its current proof a brief chance before a whole wave of long
+        compile jobs fills RAM. No proof means no claim; an unavailable Q3
+        cannot hold back preparations indefinitely.
+        """
+        if not self._independent_hchain_host(host):
+            return None
+        waits=getattr(self.state,'preparation_q3_headroom_waits',None)
+        if waits is None:waits=self.state.preparation_q3_headroom_waits={}
+        if self._host_has_executing_q3(host,owned):
+            waits.pop(host,None);return None
+        live=next((k for k in live_order if k.startswith('q3:')),None)
+        if live is not None:
+            # Keep the existing fresh-proof headroom irrespective of grace.
+            return live
+        pending=next((k for k in pending_order if k.startswith('q3:')),None)
+        has_preparation=any(k.startswith('preparation:compile:') for k in (*live_order,*pending_order))
+        if pending is None or not has_preparation:
+            waits.pop(host,None);return None
+        # Do not renew this window when the pending queue head rotates.
+        since=waits.setdefault(host,now)
+        return pending if 0<=now-since<2*LIVE_READINESS_RETRY_SECONDS else None
+
     def _capacity_feedback(self, host, *, history=None, now=None, queue_rows=None, ready_preparations=None):
         now=time.monotonic() if now is None else now
         if history is None:history=self.store.capacity_history(host,self.state.allocation_epoch,self._capacity_wait_totals(now))
@@ -3955,11 +3987,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 owned = self._owned_attempts()
             active = [row['job_id'] for row in owned
                       if row['host_id'] == host and row['method'].startswith('PREPARATION:')]
-            if self._independent_hchain_host(host) and not self._host_has_executing_q3(host, owned):
-                # Only a current proof can hold back other work for a Q3.
-                # Pending classes still contribute advisory supply, but an
-                # unchecked/erroring candidate must not make resources idle.
-                headroom_class = next((kind for kind in live_order if kind.startswith('q3:')), None)
+            headroom_class=self._preparation_q3_headroom(host,live_order,pending_order,owned,now)
             for row in self.store.rows_for(active).values():
                 declare(row, self._task_resource_class(row, host))
         ready_now = ready
@@ -4051,16 +4079,62 @@ class DistributedExecutor(ConcurrentExecutor):
                     return saved
         return self._eligibility_for(request,job,blocking=False,previous=saved,queued=True)
 
+    def _restore_parallel_compile_readiness(self,row):
+        """Refresh only the unassigned H8 compile profile's old CPU proof."""
+        from .rpe_pbs_offline import _H8_PARALLEL_PRICE_SOURCE
+        from .rpe_preparation_worker import select_preparation_profile,preparation_profile_core
+        request=row['request']
+        preparation=request.get('preparation') or {}
+        if (not self._independent_local_host('local') or row.get('state')!='QUEUED'
+                or row.get('attempt_id') is not None or row['detail'].get('prelaunch_recovery')
+                or preparation.get('provider')!='HCHAIN_SCOPED' or preparation.get('stage')!='compile'
+                or (preparation.get('source') or {}).get('commit')!=_H8_PARALLEL_PRICE_SOURCE):
+            return None
+        saved=row.get('eligibility') or {}
+        previous=(saved.get('execution_profiles') or {}).get('local')
+        if not previous or previous.get('task_cpu_count')!=1:return None
+        try:
+            selected=preparation_profile_core(select_preparation_profile(
+                self._configured_preparation_profile('local'),{'request':request}))
+        except (OSError,ValueError,KeyError,TypeError):
+            return None
+        if selected.get('task_cpu_count')!=2 or dict(previous,task_cpu_count=2)!=selected:
+            return None
+        job=row['job_id']
+        pending=self.preparation_pending.get(job)
+        if pending is None:
+            # An existing durable reservation never needs a second budget
+            # reservation. Preserve the exact contract for the new proof.
+            pending=dict(request=request,budget=0,approved=self.state.approved,
+                         contract=deepcopy(row['contract']['evaluation']),reports={},failures={})
+        else:
+            pending=deepcopy(pending)
+        decision=dict(saved,eligible_host_ids=[],host_fingerprints={},execution_profiles={},
+                      reasons=['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'])
+        pending.update(decision=decision,reports={},failures={},failure_epochs={},probe_started_epoch=time.time())
+        self.store.save_preparation_readiness({job:pending})
+        self.preparation_pending[job]=pending
+        self.store.set_eligibility(job,decision,retain_queued=True)
+        return self.store.row(job)
+
     def _restore_queued_row(self,row,policy):
         from .rpe_q3_store import resume_readiness_pending
+        if (restored:=self._restore_parallel_compile_readiness(row)) is not None:
+            return restored
         decision=self._restore_queued_eligibility(row,policy)
         recheck=(self._independent_local_host('local') and row.get('attempt_id') is None
                  and not row['detail'].get('prelaunch_recovery')
                  and row['request']['route']['kind']=='hchain_scoped_q3'
                  and self.distributed.get('live_q3_readiness') is True and resume_readiness_pending(decision))
+        pending=getattr(self,'preparation_pending',{}).get(row['job_id'])
+        preparation_recheck=(self._independent_local_host('local') and row.get('attempt_id') is None
+            and not row['detail'].get('prelaunch_recovery') and self._preparation_request(row['request']) is not None
+            and pending is not None and pending.get('request')==row['request']
+            and pending.get('decision')==decision and resume_readiness_pending(decision))
+        retain=recheck or preparation_recheck
         if decision!=row['eligibility'] or not self.store.eligible(
                 row['request'],decision,request_sha256=row['request_sha256']):
-            if not self.store.set_eligibility(row['job_id'],decision,retain_queued=recheck) and not recheck:
+            if not self.store.set_eligibility(row['job_id'],decision,retain_queued=retain) and not retain:
                 self.eligibility_holds[row['job_id']]=decision
                 return None
             row=self.store.row(row['job_id'])
@@ -4663,7 +4737,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 reason = storage.get('reason')
                 # A missing usage measurement suspends new claims. Keep watching
                 # this preparation while a participating worker refreshes it.
-                if (request['preparation'].get('provider') == 'HCHAIN_SCOPED'
+                if ((request['preparation'].get('provider') == 'HCHAIN_SCOPED'
+                         or self._independent_local_host(host))
                         and offer.get('accepting_new_jobs') is False
                         and reason in (None, 'STORAGE_MEASUREMENT_PENDING', 'STORAGE_USAGE_UNAVAILABLE')
                         and (not admission['optional'] or self._offer_fresh(host))):
@@ -6417,6 +6492,7 @@ class DistributedExecutor(ConcurrentExecutor):
         mark("validate_preparation_reports")
         admission_policy, admission_error = self._host_admission_policy()
         owned = self._owned_attempts()
+        mark('load_ownership')
         with self._defer_progress(), self._rpc_queue_lock('/v1/poll', host):
             observed = self.hosts.get(host, {})
             if poll_started < observed.get('poll_started', float('-inf')):

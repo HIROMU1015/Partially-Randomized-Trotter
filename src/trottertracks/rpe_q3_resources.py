@@ -418,7 +418,7 @@ def terminal_memory_metrics(previous, receipt, attempt=None):
 def _allocation_memory_view(sample, *, active=False, clock=None):
     """Return a private arithmetic view; its internal RSS key is an effective
     memory charge, never written back into the recorded RSS sample."""
-    result=dict(sample, memory_basis='RSS_FALLBACK')
+    result=dict(sample,memory_basis='RSS_FALLBACK',raw_peak_rss_bytes=sample.get('peak_rss_bytes',0))
     valid=_valid_pss_peak(sample)
     if valid:
         _,peak,_=valid
@@ -1360,6 +1360,8 @@ def _cold_hchain_preparation_trial(measured, known, waiting, occupied, resources
         adjacent = _adjacent_hchain_price_peak(measured, layout)
         if adjacent is None and compile_shape_trials:
             adjacent = _nearby_compile_shape_peak(measured, layout)
+            if adjacent is None:
+                adjacent = _parallel_axis_compile_peak(measured,layout)
         if adjacent is None:
             return {}
         peak = max(minimum_memory or 0, adjacent)
@@ -1424,6 +1426,36 @@ def _nearby_compile_shape_peak(measured, target):
             continue
         estimates.append(4 * sample['peak_rss_bytes'])
     return max(estimates, default=None)
+
+
+def _parallel_axis_compile_peak(measured, target):
+    """Allow one two-axis compile trial from a same-shape serial peak.
+
+    The fixed provider forks the two independent axes. Charge both serial
+    peaks, with the existing outer 1.5 admission margin. Nearby larger
+    workloads need the ordinary additional fourfold growth allowance.
+    This is only a provisional estimate, never a measured parallel class.
+    """
+    layout, units=target
+    if layout[1]!='compile' or layout[4]!='2':
+        return None
+    serial=(*layout[:4],'1',*layout[5:])
+    estimates=[]
+    for kind,sample in measured.items():
+        old=_detailed_hchain_price_class(kind)
+        if old is None or old[0]!=serial or not sample.get('peak_rss_bytes',0)>0:
+            continue
+        previous=old[1]
+        if previous[2]!=units[2] or not all(a<=b+1 for a,b in zip(units,previous)):
+            continue
+        multiplier=2 if all(a<=b for a,b in zip(units,previous)) else 8
+        # A different fork width can change proportional sharing and COW.
+        # Use the recorded RSS for this cross-CPU estimate, not a prior PSS.
+        peak=sample.get('raw_peak_rss_bytes',sample['peak_rss_bytes'])
+        if sample.get('memory_basis')=='PSS' and not sample.get('raw_peak_rss_bytes'):
+            continue
+        estimates.append(multiplier*peak)
+    return max(estimates,default=None)
 
 
 def _coarse_hchain_reservations(measured, waiting):

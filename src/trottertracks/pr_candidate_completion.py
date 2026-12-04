@@ -1153,16 +1153,50 @@ class Completion:
         intake = self.service('intake', inputs, directory)
         if intake != record['intake']:
             raise ValueError('CONTINUATION_INTAKE_BINDING_DIFFERS')
-        registry = directory/'PRICE_RULES.json'
-        put(registry, read(self.registry))
+        rules=read(self.registry)
+        # service() reuses an existing successful .RETURN.json. A revised
+        # registry must not inherit that old quote merely because the
+        # continuation candidate key is unchanged. Keep old evidence intact.
+        revision=key(dict(registry=rules,configuration=record['configuration'],
+                          view=str(self.path('D2_VIEW')),policy=QUOTE_POLICY_REVISION))
+        quote_directory=directory/'price-recheck'/revision
+        registry=quote_directory/'PRICE_RULES.json'
+        put(registry,rules)
         current = self.service('quote', dict(
             configuration=record['configuration'], view=str(self.path('D2_VIEW')),
-            registry_file=str(registry), policy='MODEL'), directory, python=self.path('PRICE'))
+            registry_file=str(registry), policy='MODEL'), quote_directory, python=self.path('PRICE'))
         current = self.quote_with_steps(config, current)
         current = self.quote_horizon_prefix(config, record.get('request', {}), current)
         saved = value(record['quote'])
-        if (not current.get('complete') or current.get('rows') != saved.get('rows')
-                or [row['unit_price_RZ'] for row in current['rows']] != record['prices']):
+        current_rows,saved_rows=current.get('rows'),saved.get('rows')
+        exact_rows=(isinstance(current_rows,list) and bool(current_rows)
+                    and json.dumps(current_rows,sort_keys=True,allow_nan=False)==
+                        json.dumps(saved_rows,sort_keys=True,allow_nan=False))
+        # Exploratory ready inputs may deliberately carry an incomplete
+        # quote. Exact unpriced evidence is not a changed scientific input.
+        # Do not relax the complete-price or changed-evidence checks.
+        same_unpriced=(getattr(self,'settings',{}).get('exploratory_cost') is True
+                       and current.get('complete') is False and saved.get('complete') is False
+                       and record.get('prices') is None and exact_rows)
+        if same_unpriced:
+            return
+        if (not current.get('complete') or not exact_rows
+                or [row['unit_price_RZ'] for row in current_rows] != record['prices']):
+            from collections import Counter
+            before,after=saved_rows or [],current_rows or []
+            mismatches=Counter(k for x,y in zip(before,after) for k in set(x)|set(y)
+                               if x.get(k)!=y.get(k))
+            def rule_name(row):
+                rule=row.get('registered_rule')
+                return (rule.get('name') or rule.get('id')) if isinstance(rule,dict) else rule
+            lost=[dict(m=x.get('m'),axis=x.get('axis'),rule=rule_name(x),
+                       needs=(y.get('needs') or {}).get('reasons') if isinstance(y.get('needs'),dict) else None)
+                  for x,y in zip(before,after)
+                  if x.get('unit_price_RZ') is not None and y.get('unit_price_RZ') is None]
+            self.log(event='CONTINUATION_PRICE_EVIDENCE_DIAGNOSTIC',key=record['key'],
+                     method=record['method'],saved_complete=saved.get('complete'),
+                     current_complete=current.get('complete'),saved_rows=len(before),current_rows=len(after),
+                     differing_fields=dict(mismatches),lost_prices=lost)
             raise ValueError('CONTINUATION_PRICE_EVIDENCE_DIFFERS')
 
     def _refresh_held_candidate(self,record,*,error_field='metadata_refresh_error',**kwargs):
