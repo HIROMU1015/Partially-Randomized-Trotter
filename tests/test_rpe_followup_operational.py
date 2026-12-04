@@ -271,3 +271,84 @@ def test_invalid_shared_history_clock_does_not_override_hard_storage_hold():
                 report=dict(historical_subtotal_epoch=4000.,historical_subtotal_clock_id='wrong',
                             accepting_new_jobs=False,reason='STORAGE_LIMIT_REACHED'))
     assert W.translated_storage_report(record,950.)['reason']=='STORAGE_LIMIT_REACHED'
+
+
+def test_h8_unreserved_stale_serial_readiness_is_invalidated_before_reservation():
+    problem,spec,old=h8_profiles()
+    new=deepcopy(old);P.h8_parallel_compile_profile(problem,spec,new)
+    request=dict(route={'kind':'preparation'},preparation=dict(provider='HCHAIN_SCOPED',stage='compile',
+        source={'commit':P._H8_PARALLEL_PRICE_SOURCE}))
+    previous=preparation_profile_core(select_preparation_profile(old,{'request':request}))
+    record=dict(request=request,budget=5,approved=True,contract={'fixed':True},
+        decision=dict(eligible_host_ids=['local'],host_fingerprints={'local':'old'},
+                      execution_profiles={'local':previous},reasons=[]))
+    ex=object.__new__(O.DistributedExecutor)
+    ex.distributed={'independent_local_search':True,'execution_hosts':['local'],
+                    'preparation_profiles':{'local':new}}
+    ex.preparation_pending={'unreserved':deepcopy(record),'owned':deepcopy(record)}
+    saved=[]
+    ex.store=SimpleNamespace(save_preparation_readiness=lambda updates:saved.append(deepcopy(updates)))
+    ex._restore_unreserved_parallel_compile_readiness({'owned':('PREPARATION:compile','RUNNING')})
+    assert list(saved[0])==['unreserved']
+    assert ex.preparation_pending['owned']==record
+    updated=ex.preparation_pending['unreserved']
+    assert updated['request']==record['request'] and updated['contract']==record['contract']
+    assert updated['budget']==5 and not updated['decision']['eligible_host_ids']
+
+
+def test_allocation_sample_cannot_renew_after_wall_clock_step(tmp_path,monkeypatch):
+    gib=2**30
+    sample=tmp_path/'sample.json'
+    policy={'limit_bytes':50*gib,'roots':[str(tmp_path)],'sample_path':str(sample)}
+    epoch=1000.
+    record=dict(policy=S.policy_identity(policy),sampled_epoch=epoch,
+        local_observation_clock=dict(clock_id='local',epoch=epoch,monotonic=100.),
+        report=dict(limit_bytes=50*gib,used_bytes=10*gib,accepting_new_jobs=True,
+                    reason=None,historical_subtotal_epoch=900.))
+    sample.write_text(json.dumps(record))
+    now=dict(clock_id='local',epoch=900.,monotonic=110.)
+    monkeypatch.setattr(S,'stamp',lambda:dict(now))
+    monkeypatch.setattr(S.time,'time',lambda:now['epoch'])
+    assert S.allocation_storage_report(policy,sample)['accepting_new_jobs']
+    # Wall time now looks fresh while the actual sample is over 30s old.
+    now.update(epoch=1001.,monotonic=200.)
+    assert not S.allocation_storage_report(policy,sample)['accepting_new_jobs']
+    # A historical subtotal retains its original elapsed age too.
+    record['report']['historical_subtotal_epoch']=epoch-S.HISTORICAL_STORAGE_RECHECK+5
+    sample.write_text(json.dumps(record))
+    now.update(epoch=1001.,monotonic=110.)
+    assert not S.allocation_storage_report(policy,sample)['accepting_new_jobs']
+
+
+def test_axis_slot_existing_provider_path_uses_two_axes_and_restores_slot():
+    from run_rpe_hchain_preparation import price_axis_slot
+    old=object()
+    pool=SimpleNamespace(_axis_slot=old,AXIS_RESERVED=1,use_spare_axis=lambda:True)
+    provider=SimpleNamespace(pool=pool)
+    with price_axis_slot(provider,1):assert pool._axis_slot is old
+    with price_axis_slot(provider,2):assert pool._axis_slot.value==pool.AXIS_RESERVED
+    assert pool._axis_slot is old
+
+
+def test_timeout_fallback_cannot_renew_old_good_storage_sample(tmp_path,monkeypatch):
+    gib=2**30
+    sample=tmp_path/'sample.json'
+    policy={'limit_bytes':50*gib,'roots':[str(tmp_path)],'sample_path':str(sample)}
+    identity=S.policy_identity(policy)
+    prior=dict(policy=identity,sampled_epoch=1000.,
+        local_observation_clock=dict(clock_id='local',epoch=1000.,monotonic=100.),
+        report=dict(limit_bytes=50*gib,used_bytes=10*gib,accepting_new_jobs=True,
+                    reason=None,filesystem_free_bytes=100*gib))
+    now=dict(clock_id='local',epoch=1010.,monotonic=800.)
+    current=dict(policy=identity,sampled_epoch=1010.,sample_clock=dict(now),
+        report=dict(limit_bytes=50*gib,used_bytes=None,accepting_new_jobs=False,
+                    reason='STORAGE_USAGE_UNAVAILABLE',measurement_error='TimeoutExpired'),
+        independent_low_water_seconds=600,last_good=prior)
+    sample.write_text(json.dumps(current))
+    monkeypatch.setattr(S,'stamp',lambda:dict(now))
+    monkeypatch.setattr(S.time,'time',lambda:now['epoch'])
+    monkeypatch.setattr(S,'_independent_free_sample',lambda *a:100*gib)
+    assert not S.allocation_storage_report(policy,sample)['accepting_new_jobs']
+    current['last_good']['local_observation_clock']['monotonic']=700.
+    sample.write_text(json.dumps(current))
+    assert S.allocation_storage_report(policy,sample)['accepting_new_jobs']

@@ -1861,6 +1861,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         self.state.approved,self.contract,Q.digest(self.source_manifest),
                         held_methods=self.pbs_held_methods | (set(self.state.budgets)-self.routes.keys()))
                     if restored:self.log(event='HOST_ELIGIBILITY_RESERVATIONS_RESTORED',count=len(restored))
+            self._restore_unreserved_parallel_compile_readiness()
             active_rows,accepted_rows=self.store.resume_rows()
             with self.state.cv:
                 for row in active_rows:
@@ -4083,18 +4084,15 @@ class DistributedExecutor(ConcurrentExecutor):
                     return saved
         return self._eligibility_for(request,job,blocking=False,previous=saved,queued=True)
 
-    def _restore_parallel_compile_readiness(self,row):
-        """Refresh only the unassigned H8 compile profile's old CPU proof."""
+    def _parallel_compile_readiness_update(self,request,saved):
+        """Invalidate only the old one-CPU proof of the fixed H8 compile."""
         from .rpe_pbs_offline import _H8_PARALLEL_PRICE_SOURCE
         from .rpe_preparation_worker import select_preparation_profile,preparation_profile_core
-        request=row['request']
         preparation=request.get('preparation') or {}
-        if (not self._independent_local_host('local') or row.get('state')!='QUEUED'
-                or row.get('attempt_id') is not None or row['detail'].get('prelaunch_recovery')
+        if (not self._independent_local_host('local')
                 or preparation.get('provider')!='HCHAIN_SCOPED' or preparation.get('stage')!='compile'
                 or (preparation.get('source') or {}).get('commit')!=_H8_PARALLEL_PRICE_SOURCE):
             return None
-        saved=row.get('eligibility') or {}
         previous=(saved.get('execution_profiles') or {}).get('local')
         if not previous or previous.get('task_cpu_count')!=1:return None
         try:
@@ -4104,6 +4102,36 @@ class DistributedExecutor(ConcurrentExecutor):
             return None
         if selected.get('task_cpu_count')!=2 or dict(previous,task_cpu_count=2)!=selected:
             return None
+        return dict(saved,eligible_host_ids=[],host_fingerprints={},execution_profiles={},
+                    reasons=['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'])
+
+    def _restore_unreserved_parallel_compile_readiness(self,saved_jobs=None):
+        # A previous controller can persist a PASS before reserving the row.
+        # Do not let that old serial proof claim new work after the handoff.
+        if not self._independent_local_host('local'):return
+        candidates={}
+        for job,record in self.preparation_pending.items():
+            decision=self._parallel_compile_readiness_update(record['request'],record.get('decision') or {})
+            if decision is not None:
+                candidates[job]=dict(record,decision=decision,reports={},failures={},failure_epochs={},
+                                     probe_started_epoch=time.time())
+        if not candidates:return
+        # Read only the selected candidates, after acquiring controller
+        # ownership; no extra full-history query for H4 or H6.
+        if saved_jobs is None:saved_jobs=self.store.preparation_states(candidates)
+        updates={job:record for job,record in candidates.items() if job not in saved_jobs}
+        if updates:
+            self.store.save_preparation_readiness(updates)
+            self.preparation_pending.update(updates)
+
+    def _restore_parallel_compile_readiness(self,row):
+        """Refresh only an unassigned durable reservation, not its owner."""
+        if (row.get('state')!='QUEUED' or row.get('attempt_id') is not None
+                or row['detail'].get('prelaunch_recovery')):
+            return None
+        request=row['request']
+        decision=self._parallel_compile_readiness_update(request,row.get('eligibility') or {})
+        if decision is None:return None
         job=row['job_id']
         pending=self.preparation_pending.get(job)
         if pending is None:
@@ -4113,8 +4141,6 @@ class DistributedExecutor(ConcurrentExecutor):
                          contract=deepcopy(row['contract']['evaluation']),reports={},failures={})
         else:
             pending=deepcopy(pending)
-        decision=dict(saved,eligible_host_ids=[],host_fingerprints={},execution_profiles={},
-                      reasons=['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'])
         pending.update(decision=decision,reports={},failures={},failure_epochs={},probe_started_epoch=time.time())
         self.store.save_preparation_readiness({job:pending})
         self.preparation_pending[job]=pending

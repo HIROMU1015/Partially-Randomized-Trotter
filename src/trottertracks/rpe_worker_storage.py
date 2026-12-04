@@ -68,7 +68,36 @@ def independent_reserve_boundary(limit, observation):
     return limit-max(min(10*1024**3,limit//5),2*growth)
 
 
-def reusable_low_water_sample(policy, observation, age, *, max_age=STALE_LOW_WATER_SECONDS, initial_scan=False):
+def historical_sample_fresh(observation, age, sampled_epoch=None):
+    historical=observation.get('historical_subtotal_epoch')
+    if historical is None:return True
+    if type(historical) not in (int,float):return False
+    if sampled_epoch is None:  # legacy local callers
+        return 0<=time.time()-historical<HISTORICAL_STORAGE_RECHECK
+    if type(sampled_epoch) not in (int,float):return False
+    prior_age=sampled_epoch-historical
+    return 0<=prior_age and 0<=age and prior_age+age<HISTORICAL_STORAGE_RECHECK
+
+
+def local_storage_sample_age(record, *, clock=None):
+    """Receipt age in its local boot; foreign monotonic clocks never compare."""
+    epoch=record.get('sampled_epoch')
+    if type(epoch) not in (int,float) or not 0<=epoch<float('inf'):return None
+    source=record.get('local_observation_clock')
+    if source is None:source=record.get('sample_clock')
+    if source is None:
+        # Old allocation-local receipts have only the wall timestamp.
+        return time.time()-epoch
+    now=stamp() if clock is None else clock
+    if (not isinstance(source,dict) or source.get('clock_id')!=now['clock_id']
+            or source.get('epoch')!=epoch or type(source.get('monotonic')) not in (int,float)
+            or not 0<=source['monotonic']<float('inf')):
+        return None
+    age=now['monotonic']-source['monotonic']
+    return age if 0<=age<float('inf') else None
+
+
+def reusable_low_water_sample(policy, observation, age, *, max_age=STALE_LOW_WATER_SECONDS, initial_scan=False, sampled_epoch=None):
     """Estimate delayed low-water usage from the measured bytes and real free space.
 
     A long independent lease is only allowed strictly below the cleanup
@@ -79,9 +108,7 @@ def reusable_low_water_sample(policy, observation, age, *, max_age=STALE_LOW_WAT
     """
     if not 0 <= age < max_age or observation.get('reason') is not None:
         return None
-    historical_epoch = observation.get('historical_subtotal_epoch')
-    if historical_epoch is not None and (type(historical_epoch) not in (int,float)
-            or not 0 <= time.time()-historical_epoch < HISTORICAL_STORAGE_RECHECK):
+    if not historical_sample_fresh(observation,age,sampled_epoch):
         return None
     used=observation.get('used_bytes');old_free=observation.get('filesystem_free_bytes')
     filesystem_only = policy.get('filesystem_only') is True and observation.get('filesystem_only') is True
@@ -2205,7 +2232,8 @@ def allocation_storage_report(policy, sample, *, max_age=30, fingerprint=None, s
             return unavailable
         report = data['report']
         epoch = data['sampled_epoch']
-        age = time.time() - epoch
+        age=local_storage_sample_age(data)
+        if age is None:return unavailable
         lease = data.get('independent_low_water_seconds', 0)
         if type(lease) is int and 0 < lease <= INDEPENDENT_LOW_WATER_SECONDS:
             failed = report.get('reason') == 'STORAGE_USAGE_UNAVAILABLE'
@@ -2214,16 +2242,16 @@ def allocation_storage_report(policy, sample, *, max_age=30, fingerprint=None, s
             if (isinstance(prior, dict) and prior.get('policy') == identity
                     and prior.get('report', {}).get('accepting_new_jobs') is True
                     and (age > max_age or prior is not data)):
-                estimate = reusable_low_water_sample(policy, prior['report'],
-                    time.time()-prior['sampled_epoch'], max_age=lease)
+                prior_age=local_storage_sample_age(prior)
+                estimate=(reusable_low_water_sample(policy,prior['report'],prior_age,
+                    max_age=lease,sampled_epoch=prior['sampled_epoch']) if prior_age is not None else None)
                 if estimate is not None:
                     return estimate
                 if prior is not data or (type(used := prior['report'].get('used_bytes')) is int
                         and used <= reclaim_watermarks(policy['limit_bytes'],proactive=True,policy=policy)[1]):
                     return unavailable
         if 0 <= age <= max_age:
-            history_epoch = report.get('historical_subtotal_epoch')
-            if history_epoch is not None and not 0 <= time.time()-history_epoch < HISTORICAL_STORAGE_RECHECK:
+            if not historical_sample_fresh(report,age,epoch):
                 return unavailable
             return report
         # The first full sweep after switching sessions need not block
@@ -2239,7 +2267,7 @@ def allocation_storage_report(policy, sample, *, max_age=30, fingerprint=None, s
                 if (active['policy'] == identity and active.get('initial_sampled_epoch') == epoch
                         and type(timeout) is int and 0 < timeout <= 600
                         and epoch <= started and 0 <= time.time()-started <= timeout):
-                    estimate = reusable_low_water_sample(policy,report,age,max_age=lease,initial_scan=True)
+                    estimate = reusable_low_water_sample(policy,report,age,max_age=lease,initial_scan=True,sampled_epoch=epoch)
                     if estimate is not None:
                         return dict(estimate,initial_scan_reuse=True)
             except (OSError,ValueError,KeyError,TypeError):

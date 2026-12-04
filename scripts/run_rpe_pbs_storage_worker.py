@@ -242,7 +242,7 @@ class SharedStorageObservation:
         """Only a real shared scan started against this observed generation."""
         if (self.receipt is None or active['policy'] != self.policy
                 or active['base_generation'] != self.generation
-                or not 0 <= time.time()-self.receipt['sampled_epoch'] <= max_age):
+                or not 0 <= self.clock()['monotonic']-self.receipt['local_observation_clock']['monotonic'] <= max_age):
             return None
         # A conservative lower bound on the scan's start; expiry is never
         # later than the actual scan's deadline.
@@ -730,7 +730,8 @@ def main():
                     record['independent_low_water_seconds'] = low_water_seconds
                     report = record['report']
                     if report.get('accepting_new_jobs') is True and report.get('reason') is None:
-                        last_good = dict(policy=record['policy'],sampled_epoch=record['sampled_epoch'],report=report)
+                        last_good = {key:record[key] for key in
+                                     ('policy','sampled_epoch','report','sample_clock','local_observation_clock') if key in record}
                     elif report.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
                         if last_good and last_good['policy'] == record['policy']:
                             record['last_good'] = last_good
@@ -760,8 +761,9 @@ def main():
 
             def unavailable():
                 limit = None if policy.get('filesystem_only') is True else policy['limit_bytes']
+                clock=stamp()
                 storage.atomic_json(sample, local_receipt(dict(policy=observer.policy_fingerprint(policy),
-                    sampled_epoch=time.time(), report=dict(limit_bytes=limit,
+                    sampled_epoch=clock['epoch'],sample_clock=clock,report=dict(limit_bytes=limit,
                     used_bytes=None, accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE'))))
 
             while not stop_sampling.is_set():
