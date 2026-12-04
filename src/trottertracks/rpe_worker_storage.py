@@ -2953,29 +2953,50 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                 history = {}
             if target_bytes > sum(extra.values()) and not storage_stopping():
                 ended = []
+                history_changed=False
+                now=time.time()
                 for run in molecule.iterdir():
                     if run == namespace or not run_molecule(run) or _overlaps_exclusion(run,exclusions):
                         continue
                     generation = _ended_namespace_generation(run)
                     if generation is None:
                         continue
-                    previous = history.get(str(run),{})
-                    if not isinstance(previous,dict):
-                        previous = {}
-                    checked = previous.get('epoch',0) if previous.get('generation') == generation else 0
+                    name=str(run)
+                    previous = history.get(name,{})
+                    if not isinstance(previous,dict) or previous.get('generation')!=generation:
+                        previous = dict(generation=generation,epoch=0,complete=False)
+                    checked = previous.get('epoch',0)
+                    # Remember last detailed measurements only as an advisory
+                    # ordering hint. A joint du of the whole molecule has no
+                    # per-RUN totals; it must not erase useful prior ordering.
+                    subtotal=(measured.get('root_subtotals') or {}).get(name,{})
+                    size=subtotal.get('bytes') if isinstance(subtotal,dict) else None
+                    if type(size) is int and size>=0:
+                        previous=dict(previous,observed_bytes=size,observed_epoch=now)
+                        if previous!=history.get(name):
+                            history[name]=previous
+                            history_changed=True
+                    elif (type(previous.get('observed_bytes')) is int and previous['observed_bytes']>=0
+                          and type(previous.get('observed_epoch')) in (int,float)
+                          and 0<=now-previous['observed_epoch']<86400):
+                        size=previous['observed_bytes']
+                    else:size=0
                     # A complete pass with no more verified savings is cold;
                     # a partial pass gets another turn after the other RUNs.
                     delay = 21600 if previous.get('complete') else 1800
-                    if time.time()-checked >= delay:
-                        subtotal=(measured.get('root_subtotals') or {}).get(str(run),{})
-                        size=subtotal.get('bytes',0) if isinstance(subtotal,dict) else 0
+                    if now-checked >= delay:
                         # Largest previously unscanned namespace first, then
                         # rotate by last check so small RUNs cannot starve.
-                        ended.append((checked,-size if type(size) is int else 0,str(run),generation))
+                        ended.append((checked,-size,name,generation))
+                if history_changed and not ended:
+                    atomic_json(history_marker,history)
                 if ended:
                     _, _, name, generation = min(ended)
                     selected_ended = Path(name)
-                    history[name] = dict(generation=generation,epoch=time.time(),complete=False)
+                    old = history.get(name,{})
+                    remembered = ({k:old[k] for k in ('observed_bytes','observed_epoch') if k in old}
+                                  if isinstance(old,dict) and old.get('generation')==generation else {})
+                    history[name] = dict(remembered,generation=generation,epoch=now,complete=False)
                     atomic_json(history_marker,history)
                     old_delivery_progress = False
                     for part in sorted(selected_ended.glob('independent-search/parts/*')):

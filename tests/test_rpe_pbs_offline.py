@@ -2142,3 +2142,83 @@ def test_shared_receipt_age_uses_fresh_same_directory_witness(tmp_path):
     os.utime(path,(old,old))
     assert shared_receipt_age(path,path.stat(),max_age=600) is None
     assert not list(tmp_path.glob('.storage-clock-*'))
+
+
+def test_h4_fixed_pf_large_shot_binding_restores_only_previously_selected_adapter(tmp_path,monkeypatch):
+    from copy import deepcopy
+    from trottertracks import rpe_pbs_offline as O, rpe_host_profiles as H
+    old_root=tmp_path/'releases/romutail-pbs-task-resources-f67a86291'
+    pf=dict(route_kind='pf_b_pf6',view_commit=O._H4_PF_VIEW,
+            profile=dict(adapter_root=str(old_root),adapter_manifest={'commit':O._H4_OLD_COUNT_ADAPTER},
+                         task_cpu_count=2,root='/fixed/science',route_views={'fixed':'/fixed/view'}))
+    other=dict(route_kind='prdf_d2_common_entry',view_commit='a'*40,profile=deepcopy(pf['profile']))
+    profile=dict(route_profiles=[pf,other])
+    previous=deepcopy(profile)
+    spec=dict(executor={'large_shot_bounds':True},search_overrides={'scaled_shots':{'M':[12]}})
+    problem={'problem':{'system':'H4'}}
+    checked=[]
+    def validate(selected):
+        checked.append(deepcopy(selected))
+        assert selected['adapter_manifest']==O._H4_LARGE_SHOT_MANIFEST
+        assert selected['adapter_root']==str(old_root.parent/'romutail-large-shots-bb0fd4cd97')
+        return selected
+    monkeypatch.setattr(H,'validate_adapter_profile',validate)
+    O.restore_h4_large_shot_pf_adapter(problem,spec,profile)
+    assert len(checked)==1
+    assert profile['route_profiles'][0]['profile']['adapter_manifest']==O._H4_LARGE_SHOT_MANIFEST
+    assert profile['route_profiles'][1]==previous['route_profiles'][1]
+    assert profile['route_profiles'][0]['profile']['route_views']==previous['route_profiles'][0]['profile']['route_views']
+    migrated=deepcopy(previous)
+    O.migrate_h4_large_shot_pf_adapter(migrated,profile)
+    assert migrated==profile
+    for changed_problem,changed_spec in (({'problem':{'system':'H6'}},spec),
+            (problem,dict(spec,executor={'large_shot_bounds':False})),
+            (problem,dict(spec,search_overrides={'scaled_shots':{'M':[13]}}))):
+        candidate=deepcopy(previous)
+        O.restore_h4_large_shot_pf_adapter(changed_problem,changed_spec,candidate)
+        assert candidate==previous
+    failed=deepcopy(previous)
+    monkeypatch.setattr(H,'validate_adapter_profile',lambda _: (_ for _ in ()).throw(ValueError('wrong hash')))
+    O.restore_h4_large_shot_pf_adapter(problem,spec,failed)
+    assert failed==previous  # never accept unknown bytes or change the old gate
+
+
+def test_h4_large_shot_adapter_migrates_settled_round_at_normal_part_start(tmp_path,monkeypatch):
+    from copy import deepcopy
+    from trottertracks import rpe_pbs_offline as O, rpe_host_profiles as H
+    plan=independent_fixture(tmp_path/'run')
+    plan['problem']['problem']={'system':'H4'}
+    plan['round']['executor']['large_shot_bounds']=True
+    plan['round']['search_overrides']['scaled_shots']={'M':[12]}
+    unit=O.pbs_units(plan)[0]
+    part=tmp_path/'part';part.mkdir()
+    route=dict(route_kind='pf_b_pf6',view_commit=O._H4_PF_VIEW,
+        profile=dict(adapter_root=str(tmp_path/'releases/romutail-pbs-task-resources-f67a86291'),
+                     adapter_manifest={'commit':O._H4_OLD_COUNT_ADAPTER},root='/fixed-provider',dp_workers=2))
+    profile=dict(host_id='pbs0',slots=4,dp_workers=2,root='/fixed-provider',slot_policy={},
+                 route_profiles=[route],pbs={'worker_root':str(ROOT),'worker_source':'a'*40})
+    problem,before=O.part_documents(plan,unit,profile,part)
+    atomic(part/'ROUND.json',before);atomic(part/'PROBLEM.json',problem)
+    checkpoint={'notice':'keep same RUN'}
+    atomic(part/'KAPPA_STATE.json',checkpoint)
+    atomic(part/'STOP_REQUESTED.json',{'reason':'PBS_BLOCK_HANDOFF'})
+    O.select_common_controller(profile)
+    monkeypatch.setattr(H,'validate_adapter_profile',lambda selected:selected)
+    _,after=O.part_documents(plan,unit,profile,part)
+    expected=deepcopy(before)
+    d=expected['executor']['distributed']
+    d['worker_script']=str(ROOT/'scripts/run_rpe_q3_worker.py')
+    for pr in (d['local_worker'],d['preparation_profiles']['local']):
+        O.migrate_h4_large_shot_pf_adapter(pr,after['executor']['distributed']['local_worker'])
+    assert expected==after
+    search=object.__new__(O.OfflineSearch)
+    search.plan=plan;search.profile=profile;search.independent=True;search.claim=None;search.slots=4
+    search._entry=lambda:tmp_path/'old/scripts/run_rpe_schedule_search.py'
+    search._recover_fixed_input_failure=lambda *_:None
+    search.environment={};commands=[]
+    search.popen=lambda cmd,**kw:commands.append(cmd) or SimpleNamespace()
+    assert search._start_part(part,unit,4)
+    assert read(part/'ROUND.json')==after and read(part/'PROBLEM.json')==problem
+    assert read(part/'KAPPA_STATE.json')==checkpoint
+    assert read(next((part/'technical-stop-history').glob('ROUND.before-transport-*.json')))==before
+    assert after['executor']['distributed']['local_worker']['route_profiles'][0]['profile']['adapter_manifest']==O._H4_LARGE_SHOT_MANIFEST

@@ -108,8 +108,8 @@ def test_soft_pressure_uses_reserve_not_soft_watermark(tmp_path,monkeypatch):
 
 def test_optional_history_cleanup_rotates_without_scanning_other_live_run(tmp_path,monkeypatch):
     molecule = tmp_path/'molecules/H4'
-    old = [molecule/(x*20) for x in 'ab']
-    active, other = molecule/('c'*20),molecule/('d'*20)
+    old = [molecule/(x*20) for x in 'abc']
+    active, other = molecule/('d'*20),molecule/('e'*20)
     for run in old:
         ends(run)
     all_spools=[]
@@ -122,7 +122,7 @@ def test_optional_history_cleanup_rotates_without_scanning_other_live_run(tmp_pa
     policy=dict(roots=[str(molecule)],limit_bytes=100*GIB,sample_path=str(control/'usage.json'),
         cleanup_on_completion=True,reclaim_ended_provider_sources=True)
     measured=dict(reason=None,used_bytes=90*GIB,limit_bytes=100*GIB,reclaim_pending=True,
-                  root_subtotals={str(old[0]):{'bytes':GIB},str(old[1]):{'bytes':37*GIB}})
+                  root_subtotals={str(old[0]):{'bytes':GIB},str(old[1]):{'bytes':37*GIB},str(old[2]):{'bytes':9*GIB}})
     # Historical CAS-only parts with no delivery index must reach the
     # ended-part sharing path, but never scan the other live namespace.
     from trottertracks import rpe_pbs_delivery_retention as delivery
@@ -142,12 +142,14 @@ def test_optional_history_cleanup_rotates_without_scanning_other_live_run(tmp_pa
     monkeypatch.setattr(S,'_reclaim',reclaim)
     monkeypatch.setattr(S,'_share_transferred_git_packs',lambda *a,**kw:0)
     monkeypatch.setattr(S,'_compact_ended_provider_copies',compact)
-    for _ in range(3):
-        S.reclaim_from_measurement(policy,measured,spools=[all_spools[2]],
+    for n in range(4):
+        S.reclaim_from_measurement(policy,measured,spools=[all_spools[3]],
             pbs_runs=str(molecule),active_namespace=active)
-    assert closed==[{old[1]},{old[0]}]
-    assert scans==[{all_spools[1],all_spools[2]},{all_spools[0]},set()]
-    assert delivered==[old[1]/'independent-search/parts/p',old[0]/'independent-search/parts/p']
+        # Subsequent exact measurements report only the molecule total.
+        measured['root_subtotals']={str(molecule):{'bytes':90*GIB}}
+    assert closed==[{old[1]},{old[2]},{old[0]}]
+    assert scans==[{all_spools[1],all_spools[3]},{all_spools[2]},{all_spools[0]},set()]
+    assert delivered==[old[i]/'independent-search/parts/p' for i in (1,2,0)]
 
 
 def test_git_housekeeping_environment_preserves_other_settings():

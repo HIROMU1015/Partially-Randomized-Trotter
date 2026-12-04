@@ -2465,3 +2465,31 @@ def test_handoff_restoration_uses_explicit_same_clock_legacy_boundary_and_no_new
     assert set(store.restore_handoff_reservations(part,handoff_epoch=clock['epoch'],
                                                    handoff_clock=clock['clock_id']))=={'q3','prep'}
     assert store.row('other')['state']=='CANCELLED'
+
+
+def test_count_scope_hold_summary_records_only_bounds_and_exceeded_limits():
+    from trottertracks.rpe_optimizer_concurrent import compact_hold_diagnostic
+    scope=dict(reason='COUNT_ONLY_SCOPE_EXCEEDED',bounds={'maximum_round_outcomes':4356,
+        'verification_pairs_upper':20,'transition_pairs_upper':101,'large_payload':'omit'},
+        limits={'maximum_round_outcomes':4225,'maximum_verification_pairs':30},
+        transition_limit=100,adapter_commit='fixed-adapter',route_commit='fixed-route',scientific_evaluation_calls=0)
+    full=dict(reasons=['COUNT_ONLY_SCOPE_EXCEEDED'],host_decisions={},controller_scope=scope)
+    summary=compact_hold_diagnostic(full)['controller_scope']
+    assert summary['exceeded']==['maximum_round_outcomes','transition_pairs_upper']
+    assert summary['limits']['maximum_transition_pairs']==100
+    assert 'large_payload' not in summary['bounds']
+    assert summary['adapter_commit']=='fixed-adapter' and summary['scientific_evaluation_calls']==0
+
+
+def test_independent_controller_preserves_foreign_telemetry_but_never_offers_its_rss(monkeypatch):
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    from trottertracks import rpe_q3_resources as R
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1')
+    monkeypatch.setattr(R,'physical_resource_host',lambda:'node-a')
+    executor=object.__new__(DistributedExecutor)
+    sample=dict(host='local',physical_host='node-b',peak_rss_bytes=100,elapsed_seconds=2,unique_event_bytes=90)
+    filtered=executor._runtime_preparation_observation(sample)
+    assert 'peak_rss_bytes' not in filtered and sample['peak_rss_bytes']==100
+    assert filtered['elapsed_seconds']==2 and filtered['unique_event_bytes']==90
+    assert 'peak_rss_bytes' not in executor._runtime_preparation_observation(dict(sample,physical_host=None))
+    assert executor._runtime_preparation_observation(dict(sample,physical_host='node-a'))['peak_rss_bytes']==100

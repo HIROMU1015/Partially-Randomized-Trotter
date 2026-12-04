@@ -870,6 +870,13 @@ def test_successor_seeds_only_compatible_terminal_slot_measurements(tmp_path):
     central.write(old_work/'SLOT_STATE.json', old_state)
     (run/'distributed').mkdir(); (run/'distributed/QUEUE.sqlite3').touch()
     assert seed_prior_worker_resources(*args) == 0
+    # Explicit independent Resume under the normal owner startup may fill
+    # the missing classes without making/replacing the existing graph.
+    from unittest.mock import patch
+    with patch('rpe_hchain_preparation_reuse._recover_inconclusive_resource_classes',
+               side_effect=AssertionError('same-RUN resource supplement reopened old Q3 history')):
+        assert seed_prior_worker_resources(*args,resume_existing=True)==2
+    assert (run/'distributed/QUEUE.sqlite3').read_bytes()==b''
 
 
 def test_resource_seed_reads_ended_independent_pbs_package(tmp_path):
@@ -2131,3 +2138,43 @@ def test_missing_saved_commit_is_candidate_local_and_retried(monkeypatch,tmp_pat
     clock[0]=31
     assert reader.commit('missing')=='fixed-commit'
     assert len(calls)==2
+
+
+def test_same_independent_run_restores_missing_resource_classes_without_changing_queue(tmp_path,monkeypatch):
+    import fcntl
+    from rpe_hchain_preparation_reuse import seed_prior_worker_resources
+    from trottertracks import rpe_q3_resources as resources
+    from trottertracks.rpe_q3_worker import read
+    import rpe_hchain_preparation_reuse as reuse
+    run=tmp_path/'run';work=run/'worker';work.mkdir(parents=True)
+    queue=run/'distributed/QUEUE.sqlite3';queue.parent.mkdir();queue.write_bytes(b'fixed fixture ledger')
+    lock=work/'WORKER.lock';lock.touch()
+    settings={'provider_source':{'commit':'a'*40}}
+    profile=dict(host_id='local',work_dir=str(work),slot_policy={'separate_task_resources':True})
+    prior=dict(resource_host='node-a',task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',
+               task_resource_peaks={'existing':{'peak_rss_bytes':300,'dp_workers':1}},target_slots=5)
+    central.write(work/'SLOT_STATE.json',prior)
+    monkeypatch.setattr(resources,'physical_resource_host',lambda clock=None:'node-a')
+    calls=[]
+    def recover(run_path,old,new,known,*,physical_host):
+        calls.append((run_path,physical_host))
+        if known.get('new',{}).get('peak_rss_bytes',0)>=400:return {}
+        return {'new':dict(peak_rss_bytes=400,dp_workers=1,observed_cpu_cores=0)}
+    monkeypatch.setattr(reuse,'_recover_completed_preparation_classes',recover)
+    args=(run,settings,{'local_worker':profile})
+    assert seed_prior_worker_resources(*args)==0 and not calls
+    with lock.open('rb') as stream:
+        fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert seed_prior_worker_resources(*args,resume_existing=True)==0 and not calls
+    assert seed_prior_worker_resources(*args,resume_existing=True)==1
+    state=read(work/'SLOT_STATE.json')
+    assert state['task_resource_peaks']['existing']['peak_rss_bytes']==300
+    assert state['task_resource_peaks']['new']['peak_rss_bytes']==400
+    assert state['target_slots']==5 and state['resource_host']=='node-a'
+    assert queue.read_bytes()==b'fixed fixture ledger'
+    assert seed_prior_worker_resources(*args,resume_existing=True)==0
+    monkeypatch.setattr(resources,'physical_resource_host',lambda clock=None:'node-b')
+    assert seed_prior_worker_resources(*args,resume_existing=True)==1
+    state=read(work/'SLOT_STATE.json')
+    assert set(state['task_resource_peaks'])=={'new'} and state['resource_host']=='node-b'
+    assert 'target_slots' not in state and queue.read_bytes()==b'fixed fixture ledger'

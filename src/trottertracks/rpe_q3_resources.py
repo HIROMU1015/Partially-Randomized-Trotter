@@ -1338,6 +1338,37 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
     return result
 
 
+def physical_resource_host(clock=None):
+    """Physical hostname, excluding the per-boot timing identity."""
+    clock=stamp() if clock is None else clock
+    value=clock.get('clock_id') if isinstance(clock,dict) else None
+    return value.split(':',1)[0] if isinstance(value,str) and ':' in value and value.split(':',1)[0] else None
+
+
+def slot_resource_host(state):
+    return state.get('resource_host') or physical_resource_host(state.get('decision_clock') or {})
+
+
+def terminal_execution_host(path, job_id, attempt_id):
+    """Identify the physical host of an exact successful execute receipt."""
+    path=Path(path)
+    try:
+        if not path.is_file() or path.resolve()!=path:
+            return None
+        with path.open() as stream:
+            rows=[json.loads(line) for line in stream]
+        assigned=[r for r in rows if r.get('event')=='WORKER_ASSIGNMENT_DURABLE']
+        starts=[r for r in rows if r.get('event')=='ADAPTER_PROCESS_START' and r.get('mode')=='execute']
+        ends=[r for r in rows if r.get('event')=='ADAPTER_PROCESS_END' and r.get('mode')=='execute']
+        if (len(assigned)!=1 or assigned[0].get('job_id')!=job_id or assigned[0].get('attempt_id')!=attempt_id
+                or len(starts)!=1 or len(ends)!=1 or ends[0].get('returncode')!=0
+                or starts[0].get('clock_id')!=ends[0].get('clock_id')):
+            return None
+        return physical_resource_host(starts[0])
+    except (OSError,ValueError,TypeError,AttributeError):
+        return None
+
+
 def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None):
     """Pure bounded one-slot trials; reductions drain, and never signal a job."""
     now = time.monotonic() if now is None else float(now)
@@ -1345,6 +1376,14 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
     initial = policy.get('initial_slots', profile.get('slots', 1))
     if type(initial) is not int or initial < 1: raise ValueError('Positive initial_slots required')
     state = deepcopy(previous or {})
+    decision_clock=stamp()
+    host=physical_resource_host(decision_clock)
+    saved_host=slot_resource_host(state)
+    if (policy.get('mode')=='auto' and policy.get('separate_task_resources')
+            and saved_host is not None and host is not None and saved_host!=host):
+        # Slot-state telemetry belongs to the physical machine, not the
+        # logical 'local' identifier of a relocated PBS part.
+        state={}
     occupied = sum(job.get('state') in OCCUPIED for job in jobs)
     if policy.get('mode') != 'auto':
         occupied = sum(job.get('state') in ('ASSIGNED','STARTING','RUNNING') for job in jobs)
@@ -1733,7 +1772,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None)
     if (declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation) and stage=='MEASURED_TASK_HEADROOM':stage='DECLARED_OR_MEASURED_TASK_HEADROOM'
     reported_peak = max((v.get('peak_rss_bytes',0) for v in measured_peaks.values()),default=0) if (declared_classes or inferred_classes or preparation_trials or q3_trials or coarse_preparation) else peak
     state.update(schema='RPE_Q3_SLOT_STATE_V1', target_slots=target, peak_job_rss_bytes=reported_peak, peak_job_cpu_cores=observed_cpu,
-                 stage=stage, feedback=feedback, decision_clock=stamp(), monotonic=now)
+                 stage=stage, feedback=feedback, decision_clock=decision_clock, monotonic=now)
+    if host is not None:state['resource_host']=host
     report=dict(schema=SCHEMA, mode='AUTO', capacity=target, slots=max(0,target-occupied),
                 separate_task_resources=bool(policy.get('separate_task_resources')),
                 occupied=occupied, stage=stage, reasons=reasons, resources=resources,

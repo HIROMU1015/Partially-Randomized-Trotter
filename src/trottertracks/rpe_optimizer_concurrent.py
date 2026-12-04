@@ -66,13 +66,27 @@ def diagnostic_hold_reason(value):
 def compact_hold_diagnostic(decision):
     """Diagnostic-only summary; durable eligibility is left byte-identical."""
     if decision is None:return None
-    return dict(request_sha256=decision.get('request_sha256'),
+    result=dict(request_sha256=decision.get('request_sha256'),
                 decision_sha256=decision.get('decision_sha256'),
                 eligible_host_ids=decision.get('eligible_host_ids',[]),
                 reasons=[diagnostic_hold_reason(value) for value in decision.get('reasons',[])],
                 host_decisions={host:dict(status=row.get('status'),
                     reasons=[diagnostic_hold_reason(value) for value in row.get('reasons',[])])
                     for host,row in (decision.get('host_decisions') or {}).items()})
+    scope=decision.get('controller_scope')
+    if isinstance(scope,dict) and scope.get('reason')=='COUNT_ONLY_SCOPE_EXCEEDED':
+        the_bounds=('maximum_round_outcomes','verification_pairs_upper','transition_pairs_upper')
+        the_limits=('maximum_round_outcomes','maximum_verification_pairs')
+        bounds={k:v for k,v in (scope.get('bounds') or {}).items() if k in the_bounds and type(v) is int}
+        limits={k:v for k,v in (scope.get('limits') or {}).items() if k in the_limits and type(v) is int}
+        if type(scope.get('transition_limit')) is int:
+            limits['maximum_transition_pairs']=scope['transition_limit']
+        result['controller_scope']=dict(reason=scope['reason'],bounds=bounds,limits=limits,
+            exceeded=[k for k,limit in zip(the_bounds,(*the_limits,'maximum_transition_pairs'))
+                      if k in bounds and limit in limits and bounds[k]>limits[limit]],
+            adapter_commit=scope.get('adapter_commit'),route_commit=scope.get('route_commit'),
+            scientific_evaluation_calls=scope.get('scientific_evaluation_calls'))
+    return result
 
 
 def readiness_retry_seconds(decision):
@@ -1630,7 +1644,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 import warnings
                 warnings.warn('Saved preparation resource observations unavailable: '+str(error))
         if self.preparation_observations:
-            observations = list(self.preparation_observations.values())
+            observations = [self._runtime_preparation_observation(item) for item in self.preparation_observations.values()]
             self.distributed['preparation_resource_observations'] = observations
             if distributed.get('pbs'):
                 self.distributed['pbs']['preparation_resource_observations'] = observations
@@ -3339,6 +3353,15 @@ class DistributedExecutor(ConcurrentExecutor):
             return type(limit) is not int or forecast.get('storage_bytes', 0) <= limit
         return self._fits_preparation_storage(report, forecast)
 
+    def _runtime_preparation_observation(self, item):
+        if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1' and item.get('host')=='local':
+            from .rpe_q3_resources import physical_resource_host
+            if not item.get('physical_host') or item['physical_host']!=physical_resource_host():
+                # Retain the original sample in the checkpoint for exact
+                # per-attempt recovery, but not its foreign/local-unknown RSS.
+                return {k:v for k,v in item.items() if k!='peak_rss_bytes'}
+        return item
+
     def _learn_preparation_resources(self, host, report):
         from .rpe_q3_resources import preparation_workload, save_observation_delta
         samples = (report or {}).get('preparation_observations') or ()
@@ -3358,7 +3381,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     if type(value) is int and value > old.get(key, 0):
                         return True
                 return sample.get('completed') is True and (
-                    old.get('completed') is not True or old.get('elapsed_seconds') != sample.get('elapsed_seconds'))
+                    old.get('completed') is not True or old.get('elapsed_seconds') != sample.get('elapsed_seconds')
+                    or (sample.get('physical_host') is not None and old.get('physical_host')!=sample.get('physical_host')))
             samples = [sample for sample in samples if changed(sample)]
         if not samples:
             return
@@ -3388,6 +3412,12 @@ class DistributedExecutor(ConcurrentExecutor):
                 # runtime only; it never adopts a result or changes ownership.
                 if sample.get('completed') is True:
                     record['completed'] = True
+                    physical=sample.get('physical_host')
+                    if isinstance(physical,str) and physical and not old.get('physical_host_conflict'):
+                        if old.get('physical_host') not in (None,physical):
+                            record.pop('physical_host',None)
+                            record['physical_host_conflict']=True
+                        else:record['physical_host']=physical
                     duration = sample.get('elapsed_seconds')
                     if type(duration) in (int, float) and duration > 0 and duration < float('inf'):
                         record['elapsed_seconds'] = duration
@@ -3395,13 +3425,13 @@ class DistributedExecutor(ConcurrentExecutor):
                     updated[identity] = record
                     changed[identity] = record
             if changed:
-                observations = list(updated.values())
+                observations = [self._runtime_preparation_observation(item) for item in updated.values()]
                 save_observation_delta(self.preparation_observations_path,updated,changed)
                 self.preparation_observations = updated
                 previous=self.distributed.get('preparation_resource_observations')
                 index=getattr(self,'_preparation_forecast_index',None)
                 if index is not None and index[0] is previous:
-                    self._preparation_forecast_index=(observations,index[1].with_updates(changed.values()))
+                    self._preparation_forecast_index=(observations,index[1].with_updates(self._runtime_preparation_observation(item) for item in changed.values()))
                 self.distributed['preparation_resource_observations'] = observations
                 if self.distributed.get('pbs'):
                     self.distributed['pbs']['preparation_resource_observations'] = observations
@@ -3422,7 +3452,9 @@ class DistributedExecutor(ConcurrentExecutor):
             if (record.get('host') != host or record.get('job_id') != sample.get('job_id')
                     or record.get('request_sha256') != sample.get('request_sha256')
                     or record.get('completed') is not True
-                    or record.get('elapsed_seconds') != sample.get('elapsed_seconds')):
+                    or record.get('elapsed_seconds') != sample.get('elapsed_seconds')
+                    or (sample.get('physical_host') and not record.get('physical_host_conflict')
+                        and sample['physical_host']!=record.get('physical_host'))):
                 if not record and isinstance(sample.get('job_id'),str) and isinstance(attempt,str):unmatched.append(sample)
                 continue
             if any(type(sample.get(k)) is int and sample[k] > record.get(k,0) for k in

@@ -1310,3 +1310,20 @@ def test_observation_derived_controller_declaration_is_a_single_trial_not_an_exp
     f['declared_task_class_resources'][kind]['explicit_memory_bytes']=1_000_000
     _,offer=R.decide_slots(p,{},r,[],f,now=1)
     assert offer['admitted_task_class_slots']=={kind:8}
+
+
+def test_physical_node_move_does_not_reuse_foreign_measured_slot_state(monkeypatch):
+    kind='preparation:compile:HCHAIN_SCOPED:fixture:1::'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True)
+    feedback=dict(ready_jobs=60,capacity_ready_jobs=60,ready_task_classes=[kind],ready_task_class_order=[kind]*60)
+    prior=dict(schema='RPE_Q3_SLOT_STATE_V1',task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',
+        task_resource_peaks={kind:dict(peak_rss_bytes=10**8,dp_workers=1,observed_cpu_cores=1)},
+        decision_clock=dict(clock_id='old-node:boot'),target_slots=1)
+    limits=resources(cpu=96,memory=350*1024**3,free=350*1024**3)
+    monkeypatch.setattr(R,'stamp',lambda:dict(clock_id='new-node:boot',monotonic=2,epoch=2))
+    state,offer=R.decide_slots(p,prior,limits,[],feedback)
+    assert state['resource_host']=='new-node' and not state['task_resource_peaks']
+    assert offer['slots']==1 and offer['stage']=='ISOLATED_RESOURCE_CLASS_TRIAL'
+    monkeypatch.setattr(R,'stamp',lambda:dict(clock_id='old-node:reboot',monotonic=3,epoch=3))
+    state,offer=R.decide_slots(p,prior,limits,[],feedback)
+    assert state['task_resource_peaks'] and offer['slots']==60

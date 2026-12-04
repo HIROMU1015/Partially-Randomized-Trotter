@@ -674,6 +674,9 @@ class Worker:
         self._terminal_resources = {}
         self._terminal_prefixes = set()
         self._terminal_preparation_observations = {}
+        self._resource_host = (Resources.physical_resource_host()
+            if self.host_id=='local' and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1'
+            else None)
         self.lock = (self.work / 'WORKER.lock').open('a')
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -740,7 +743,11 @@ class Worker:
                 except (ValueError,KeyError,TypeError,AttributeError):pass
                 else:
                     self._indexed_active=active
-                    self._terminal_class_resources=resources
+                    # Keep the exact owner/prefix index even when moved, but
+                    # do not treat an unbound or foreign aggregate as local RSS.
+                    resource_host=getattr(self,'_resource_host',None)
+                    self._terminal_class_resources=(resources if resource_host is None or
+                        identity.get('resource_host')==resource_host else {})
                     self._terminal_prefixes.update(prefixes)
                     self._terminal_preparation_observations.update(observations)
                     return
@@ -767,7 +774,8 @@ class Worker:
         if not getattr(self,'_indexed_spool',False):return
         writer=atomic if required else diagnostic_atomic
         writer(self.work/'MAILBOX_ACTIVE_V1.json',dict(schema='RPE_MAILBOX_ACTIVE_V1',
-            identity=dict(host_id=self.host_id,source=self.source_sha,resource_version=TERMINAL_RESOURCE_VERSION),
+            identity=dict(host_id=self.host_id,source=self.source_sha,resource_version=TERMINAL_RESOURCE_VERSION,
+                          **({'resource_host':self._resource_host} if getattr(self,'_resource_host',None) else {})),
             active=sorted(self._indexed_active),
             resources=list(getattr(self,'_terminal_class_resources',{}).values()),prefixes=sorted(self._terminal_prefixes),
             observations={str(path.relative_to(self.work)):sample for path,sample in self._terminal_preparation_observations.items()}))
@@ -838,6 +846,8 @@ class Worker:
         feedback = response.get('capacity_feedback')
         if feedback is not None and (self.profile.get('slot_policy') or {}).get('mode') == 'auto':
             self.mixed_task_class_quotas = feedback.get('mixed_task_class_quotas') is True
+            if getattr(self,'_resource_host',None):
+                feedback=dict(feedback,resource_host=self._resource_host)
             path=self.capacity_state_dir/'CAPACITY_FEEDBACK.json'
             if not path.is_file() or read(path)!=feedback:diagnostic_atomic(path,feedback)
 
@@ -869,6 +879,9 @@ class Worker:
             q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved)
             q3_peak = q3_sample.get('peak_rss_bytes', 0)
             job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak)
+            if getattr(self,'_resource_host',None) is not None and job['terminal_success']:
+                job['measurement_host']=Resources.terminal_execution_host(attempt/'TRANSPORT_TIMING.jsonl',
+                    assignment['job_id'],assignment['attempt_id'])
             job.update(resource_class=Resources.measured_resource_class(assignment['request'],
                 assignment.get('q3_evaluator'), saved, preparation_detail=True,
                 workload=assignment.get('preparation_workload')),
@@ -886,6 +899,8 @@ class Worker:
                     pass  # optional telemetry, not ownership or outcome
             observation = Resources.owned_preparation_observation(attempt, assignment, saved, job['peak_rss_bytes'])
             if observation is not None and observation.get('completed') is True:
+                if job.get('measurement_host'):
+                    observation['physical_host']=job['measurement_host']
                 marker=attempt/'PREPARATION_OBSERVATION_ACK.json'
                 try:ack=read(marker) if marker.is_file() else {}
                 except (OSError,ValueError):ack={}
@@ -904,7 +919,8 @@ class Worker:
         classes=getattr(self,'_terminal_class_resources',None)
         if classes is None:classes=self._terminal_class_resources={}
         kind=job.get('resource_class')
-        if job.get('terminal_success') is True:
+        resource_host=getattr(self,'_resource_host',None)
+        if job.get('terminal_success') is True and (resource_host is None or job.get('measurement_host')==resource_host):
             summary=classes.setdefault(kind,dict(state='TRANSFERRED',resource_class=kind,terminal_success=True))
             for key in ('peak_rss_bytes','observed_cpu_cores','dp_workers'):
                 summary[key]=max(summary.get(key,0),job.get(key,0))
@@ -993,6 +1009,10 @@ class Worker:
                         job['external_trial_interruption'] = True
             if resource in ('COMPLETED_PENDING_TRANSFER','TRANSFERRED'):
                 job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak)
+                if getattr(self,'_resource_host',None) is not None and job['terminal_success']:
+                    job['measurement_host']=Resources.terminal_execution_host(attempt/'TRANSPORT_TIMING.jsonl',
+                        assignment['job_id'],assignment['attempt_id'])
+                    job['terminal_success']=job['measurement_host']==self._resource_host
             if (state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN') and resource!='EXITED'
                     and Resources.owned_sample_changed(previous,job)):
                 diagnostic_atomic(path,dict(observed,**job))
@@ -1000,12 +1020,17 @@ class Worker:
                 job['declared_memory_bytes']=saved['task_memory_bytes']
             jobs.append(job)
             observation = Resources.owned_preparation_observation(attempt, assignment, saved, peak)
-            if observation is not None:preparation_observations.append(observation)
+            if observation is not None:
+                if observation.get('completed') is True and job.get('measurement_host'):
+                    observation['physical_host']=job['measurement_host']
+                preparation_observations.append(observation)
         jobs.extend(getattr(self,'_terminal_class_resources',self._terminal_resources).values())
         preparation_observations.extend(self._terminal_preparation_observations.values())
         feedback_path = self.capacity_state_dir / 'CAPACITY_FEEDBACK.json'
         state_path = self.capacity_state_dir / 'SLOT_STATE.json'
         feedback = read(feedback_path) if feedback_path.exists() else {}
+        if getattr(self,'_resource_host',None) and feedback.get('resource_host')!=self._resource_host:
+            feedback={}  # wait for the current controller's actual capacity feedback
         feedback['mixed_task_class_quotas'] = getattr(self, 'mixed_task_class_quotas', False)
         previous = read(state_path) if state_path.exists() else {}
         resources = self.resource_snapshot() if (self.profile.get('slot_policy') or {}).get('mode') == 'auto' else {}
