@@ -459,6 +459,7 @@ def finite_support_result(kernel, name, rows, h, target, certificates=None):
 def run(request, output, mode):
     name, rows, shots, h, target, source, identity = request_inputs(request)
     kernel = None
+    risk_loaded = False
     if (request.get('execution_profile') or {}).get('q3_evaluation_policy') is not None:
         evaluation = load_q3_helper('rpe_q3_evaluation')
         selected_policy = evaluation.request_policy(request)
@@ -468,7 +469,11 @@ def run(request, output, mode):
                     for row, n in zip(rows, shots, strict=True)]
         candidate_kernel = load_q3_helper('rpe_large_shot_bounds')
         if evaluation.use_finite_support(raw_rows, candidate_kernel):
-            kernel = candidate_kernel
+            fixed_risk_imports(request)
+            risk_loaded = True
+            from trottertracks import rpe_deterministic_risk as D
+            if candidate_kernel.supports_integer_scope(raw_rows, D, D.EXACT_AFFINE):
+                kernel = candidate_kernel
         source.update(q3_evaluation_policy=selected_policy,
                       evaluator=kernel.SCHEMA if kernel else 'RPE_COUNT_DP')
     format=request.get('hchain_proof_storage')
@@ -484,7 +489,6 @@ def run(request, output, mode):
                 or proof["request_id"] != request["request_id"] or proof["result"]["method"] != name):
             raise ValueError("Collected Q3 result does not match its request")
         if kernel is not None:
-            fixed_risk_imports(request)
             expected = finite_support_result(kernel, name, raw_rows, h, target, proof['result']['certificates'])
             if expected != proof['result']:
                 raise ValueError('Collected scoped Q3 finite-support proof differs')
@@ -496,7 +500,8 @@ def run(request, output, mode):
             write(outcome_path, record)
         return 2 if record["status"] == "UNKNOWN" else 0
 
-    fixed_risk_imports(request)
+    if not risk_loaded:
+        fixed_risk_imports(request)
     if mode == "dry-check":
         from trottertracks.rpe_total_dp_parallel import Accelerator
 

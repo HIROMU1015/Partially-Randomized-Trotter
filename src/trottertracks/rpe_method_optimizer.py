@@ -1222,7 +1222,8 @@ class Executor:
         answer=dict(answer,failure_scope='GLOBAL')
         if getattr(getattr(self,'state',None),'failure',None):return answer
         reason=answer.get('reason');job=Path(job)
-        pre_api = ('COUNT_ONLY_SCOPE_EXCEEDED', 'OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN')
+        pre_api = ('COUNT_ONLY_SCOPE_EXCEEDED', 'OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN',
+                   'FINITE_SUPPORT_INTEGER_SCOPE_EXCEEDED')
         if reason not in (*pre_api, 'ADAPTER_EXIT_WITHOUT_OUTCOME'):return answer
         try:
             request=load_json(job/'REQUEST.json');nx,ny=split(proposal['vector'])

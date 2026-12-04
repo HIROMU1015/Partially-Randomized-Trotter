@@ -4369,7 +4369,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 if decision['eligible_host_ids']:
                     self._publish_queued_readiness(job,row['request'],decision)
                 elif decision.get('controller_scope') or (decision.get('host_decisions') and all(
-                        cell.get('reasons') in (['COUNT_ONLY_SCOPE_EXCEEDED'],
+                        cell.get('reasons') in (['COUNT_ONLY_SCOPE_EXCEEDED'], ['FINITE_SUPPORT_INTEGER_SCOPE_EXCEEDED'],
                             ['OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN'])
                         for cell in decision['host_decisions'].values())):
                     # An actual fixed-scope rejection, unlike missing host
@@ -4612,7 +4612,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 # for different requests until this invocation changes.
                 holds = ([host_decisions.get(host, {})] if missing_host else host_decisions.values())
                 fixed_scope_hold = holds and all(h.get('reasons') in (
-                    ['COUNT_ONLY_SCOPE_EXCEEDED'], ['OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN'])
+                    ['COUNT_ONLY_SCOPE_EXCEEDED'], ['OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN'],
+                    ['FINITE_SUPPORT_INTEGER_SCOPE_EXCEEDED'])
                     for h in holds)
                 stale = not cached or (not eligible.get('controller_scope') and (
                     bool(deferred.intersection(targets or seen)) or

@@ -396,10 +396,8 @@ def finite_support_input(case, inputs, route, binding, packet_view, source):
     return rows, float(risk.a.exact_scalar(prepared['h'])), entry['evaluation_target']['energy_ha'], threshold
 
 
-def finite_support_outcome(request, case, inputs, route, out, source, metadata, mode):
-    binding, packet = metadata
-    rows, h, target, threshold = finite_support_input(case, inputs, route, binding, packet, source)
-    kernel = finite_support_kernel()
+def finite_support_outcome(request, case, inputs, route, out, source, binding, mode, kernel, prepared):
+    rows, h, target, threshold = prepared
     numerical_input = dict(rows=rows, h=h.hex(), target=float(target).hex(), source=source,
                            fixed_contract={key: inputs[key] for key in CONTRACT},
                            template=inputs['template_source'],
@@ -916,7 +914,25 @@ def main():
                           adapter='scripts/run_rpe_optimizer_q3_job.py', optimizer_source=request.get('optimizer_source'), runtime=runtime, execution_profile=request.get('execution_profile'))
             if extension is not None:
                 source['horizon_risk_source'] = M13_RISK
+            integer_hold = False
             if finite_support:
+                kernel = finite_support_kernel()
+                binding, packet = metadata
+                prepared = finite_support_input(case, inputs, r, binding, packet, source)
+                finite_support = kernel.supports_integer_scope(prepared[0], r.binding.Q.D,
+                                                               inputs['options']['probability_rule'])
+                integer_hold = not finite_support and not count_scope
+            if integer_hold:
+                outcome = dict(status='UNKNOWN', reason='FINITE_SUPPORT_INTEGER_SCOPE_EXCEEDED', bounds=bounds,
+                               MSE_lower=None, MSE_upper=None, scientific_evaluation_calls=0, identity=None)
+                if a.mode == 'collect' and (out/'OUTCOME.json').is_file():
+                    original = (out/'OUTCOME.json').read_bytes()
+                    original_outcome = json.loads(original)
+                    if any(original_outcome.get(key) != value for key,value in outcome.items()):
+                        raise ValueError('Collected finite-support scope hold differs from the execution receipt')
+                    name = 'COLLECTED_OUTCOME.json'
+                    outcome['original_outcome_sha256'] = hashlib.sha256(original).hexdigest()
+            elif finite_support:
                 if a.mode == 'execute':
                     write(out/'SOURCE.json', source)
                     write(out/'CASE_INPUTS.json', inputs)
@@ -924,7 +940,7 @@ def main():
                     source = json.loads((out/'SOURCE.json').read_text())
                     if extension is not None and source.get('horizon_risk_source') != M13_RISK:
                         raise ValueError('M=13 completed outcome has a different fixed risk SOURCE')
-                outcome = finite_support_outcome(request, case, inputs, r, out, source, metadata, a.mode)
+                outcome = finite_support_outcome(request, case, inputs, r, out, source, binding, a.mode, kernel, prepared)
                 if a.mode == 'collect' and 'original_outcome_sha256' in outcome:
                     name = 'COLLECTED_OUTCOME.json'
                 if a.mode == 'dry-check':

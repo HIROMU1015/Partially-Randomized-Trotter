@@ -235,6 +235,9 @@ with tempfile.TemporaryDirectory(prefix='rpe-q3-live-') as directory:
         print(json.dumps(dict(status='HOLD', reason=dry.get('reason') or result.get('error') or checked.stderr[-2000:])))
     elif result.get('scientific_evaluation_calls') != 0 or result.get('request_sha256') != assignment['request_sha256']:
         raise ValueError('Dry-check changed the request or executed a scientific call')
+    elif (policy := (assignment['request'].get('execution_profile') or {}).get('q3_evaluation_policy')) and (
+            (result.get('adapter_result') or {}).get('q3_evaluation_policy') != policy):
+        print(json.dumps(dict(status='HOLD', reason='Worker adapter did not recognize the selected Q3 evaluation policy')))
     else:
         checked_fingerprint = getattr(rpe_host_eligibility, 'fingerprint_after_dry_check', None)
         fingerprint = (checked_fingerprint(assignment, configured, result) if checked_fingerprint
@@ -431,6 +434,12 @@ payload = json.load(sys.stdin)
 adapter = runpy.run_path(payload['entry'])
 request, views = payload['request'], payload['views']
 route = request['route']
+select = adapter.get('select_evaluator')
+policy = (request.get('execution_profile') or {}).get('q3_evaluation_policy')
+if policy and not select:
+    # An older local adapter cannot decide the scope of a capable remote host.
+    print('null')
+    raise SystemExit(0)
 view = Path(views[route['view_commit']])
 horizon = adapter['horizon_of'](request)
 supported_horizon = adapter.get('horizon_supported')
@@ -438,8 +447,6 @@ if not (supported_horizon(request, horizon) if supported_horizon else horizon is
     print(json.dumps(dict(reason='OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN', M=horizon)))
 else:
     case, inputs = adapter['scoped_case'](view, request)
-    select = adapter.get('select_evaluator')
-    policy = request.get('execution_profile', {}).get('q3_evaluation_policy')
     options = (dict(adaptive_evaluation=True, max_width_source=route.get('max_width_source'),
                     extended_horizon=horizon == 13 and route['kind'] in ('prdf_d2_split','prdf_d2_common_entry'))
                if select and policy else {})

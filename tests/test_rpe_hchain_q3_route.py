@@ -27,7 +27,7 @@ def write(path, data):
     return hashlib.sha256(raw).hexdigest()
 
 
-def prepared(tmp_path, cid, *, owner="fixture", horizon=0):
+def prepared(tmp_path, cid, *, owner="fixture", horizon=0, raw_real=1.0):
     inputs = tmp_path / cid
     inputs.mkdir()
     config, signals, prices = (inputs / name for name in ("configuration", "signals", "prices"))
@@ -38,7 +38,7 @@ def prepared(tmp_path, cid, *, owner="fixture", horizon=0):
     signals_sha = write(signals, dict(M=horizon, h=0.1, target=-1.0, status="SIGNAL_PACKETS_READY",
                                     scope_owner=owner, run_id=owner, compiler="test",
                                     methods={"PR-DF": [dict(m=m, candidate=dict(q=1, R_outer=1,
-                                        formula="S2", prefix=4), signal=dict(raw=dict(real=1.0, imag=0.0)))
+                                        formula="S2", prefix=4), signal=dict(raw=dict(real=raw_real, imag=0.0)))
                                         for m in range(horizon + 1)]}))
     entry = dict(configuration=str(config), configuration_sha256=config_sha,
                  configuration_id=cid, signal_packet=str(signals), signal_packet_sha256=signals_sha)
@@ -107,6 +107,61 @@ def test_historical_q3_uses_the_shared_workload_in_an_adaptive_request():
             assert inputs['options']['maximum_round_outcomes'] == 4356
             assert options['maximum_round_outcomes'] == 4225
             assert adapter['select_evaluator']({},case,dict(options=options),bounds) == (False,False)
+
+
+@pytest.mark.parametrize(('shots','evaluator'), [(1024,'RPE_FINITE_SUPPORT_MSE_V1'),(1025,'RPE_COUNT_DP')])
+def test_scoped_dry_check_uses_integer_size_before_selecting_evaluator(tmp_path, shots, evaluator):
+    from test_rpe_large_shot_bounds import FIXTURE
+    from trottertracks.rpe_q3_evaluation import ADAPTIVE
+
+    if not (FIXTURE/'src/trottertracks/rpe_total_risk.py').is_file():
+        pytest.skip('requires the fixed risk SOURCE')
+    # The probability (1 + 2**-1023) / 2 has a denominator of 2**1024.
+    route = dict(prepared(tmp_path,'case',horizon=1,raw_real=2.0**-1023), view=str(FIXTURE))
+    request_path, output = tmp_path/'request.json', tmp_path/'output'
+    write(request_path, dict(request_id='synthetic', method='PR_DF', configuration_id='case', route=route,
+        N_X=[shots]*2, N_Y=[shots]*2, cost=40*shots, expected=dict(configuration_id='case', M=1),
+        origin=dict(kind='RPE_SCALED_SHOTS_V1', M=1), execution_profile=dict(q3_evaluation_policy=ADAPTIVE)))
+    output.mkdir()
+    subprocess.run([sys.executable,'-B',str(ROOT/'scripts/run_rpe_optimizer_q3_job.py'),
+                    '--request',str(request_path),'--output',str(output),'--mode','dry-check'], check=True, timeout=30)
+    dry = json.loads((output/'DRY_CHECK.json').read_bytes())
+    assert dry['evaluator'] == evaluator
+    assert dry['scientific_evaluation_calls'] == 0
+
+
+@pytest.mark.parametrize('count_allowed',[True,False])
+def test_historical_dry_check_handles_finite_support_integer_limit(tmp_path, monkeypatch, count_allowed):
+    from trottertracks.rpe_q3_evaluation import ADAPTIVE
+
+    adapter = runpy.run_path(str(ROOT/'scripts/run_rpe_optimizer_q3_job.py'))['main']
+    globals_ = adapter.__globals__
+    shots = [dict(m=m,N_X=1025,N_Y=1025) for m in range(2)]
+    rows = [dict(shot,raw=dict(real=2.0**-1023,imag=0.0)) for shot in shots]
+    case = dict(label='synthetic', allocation=dict(shots=shots))
+    bounds = globals_['count_bounds'](shots)
+    options = dict(maximum_round_outcomes=bounds['maximum_round_outcomes'] if count_allowed else 4225,
+                   maximum_verification_pairs=bounds['verification_pairs_upper'],
+                   total_state_refinement=dict(maximum_frontier_states=8192,
+                                               maximum_transition_pairs=bounds['transition_pairs_upper']),
+                   probability_rule='TEST_EXACT')
+    risk = SimpleNamespace(_axis_probability=lambda raw, _: (1+Fraction(raw))/2)
+    route = SimpleNamespace(runtime=None, bounds=lambda _: bounds, metadata=lambda _: ({},{}),
+                            binding=SimpleNamespace(Q=SimpleNamespace(D=risk)))
+    monkeypatch.setitem(globals_,'scoped_case',lambda *_: (case,dict(options=options,template_source='fixture')))
+    monkeypatch.setitem(globals_,'route',lambda *a,**k: route)
+    monkeypatch.setitem(globals_,'finite_support_input',lambda *_: (rows,0.1,-1.0,Fraction(hchain.EPSILON)**2))
+    request_path, output = tmp_path/'request.json', tmp_path/'output'
+    write(request_path, dict(request_id='synthetic',method='FULL_PF',N_X=[1025]*2,N_Y=[1025]*2,
+        route=dict(kind='pf_b_pf6',view=str(tmp_path),view_commit='fixture'),
+        origin=dict(kind='RPE_SCALED_SHOTS_V1',M=1),execution_profile=dict(q3_evaluation_policy=ADAPTIVE)))
+    monkeypatch.setattr(sys,'argv',['worker','--request',str(request_path),'--output',str(output),'--mode','dry-check'])
+    assert adapter() == (0 if count_allowed else 2)
+    dry=json.loads((output/'DRY_CHECK.json').read_bytes())
+    assert dry['status'] == ('DRY_CHECK_PASS' if count_allowed else 'UNKNOWN')
+    if not count_allowed:
+        assert dry['reason'] == 'FINITE_SUPPORT_INTEGER_SCOPE_EXCEEDED'
+        assert dry['scientific_evaluation_calls'] == 0
 
 
 @pytest.mark.parametrize("cas", [False, True])

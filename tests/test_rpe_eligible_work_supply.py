@@ -1,8 +1,13 @@
 from fractions import Fraction
+import json
 from pathlib import Path
+import subprocess
+import sys
 from threading import Condition
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+import pytest
 
 from trottertracks import pf_saved_prices, rpe_live_q3_readiness
 from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
@@ -47,6 +52,38 @@ def test_controller_scope_hold_skips_input_delivery_and_host_probes(tmp_path):
     assert decision['controller_scope'] == hold
     assert not decision['eligible_host_ids']
     assert (tmp_path/'distributed/q3-readiness/job/CONTROLLER_SCOPE.json').is_file()
+
+
+def test_legacy_local_scope_cannot_veto_an_adaptive_host_probe(tmp_path):
+    from trottertracks.rpe_q3_evaluation import ADAPTIVE
+
+    entry = tmp_path/'legacy_q3.py'
+    entry.write_text(
+        'from types import SimpleNamespace\n'
+        'def horizon_of(request): return 1\n'
+        'def scoped_case(view, request):\n'
+        '    return {"allocation": {"shots": []}}, {"options": {"maximum_round_outcomes": 4225,\n'
+        '        "maximum_verification_pairs": 55043173, "total_state_refinement": {"maximum_transition_pairs": 141559036}}}\n'
+        'def route(*args):\n'
+        '    return SimpleNamespace(bounds=lambda shots: {"maximum_round_outcomes": 4356})\n'
+        'def in_scope(bounds, options): return bounds["maximum_round_outcomes"] <= options["maximum_round_outcomes"]\n')
+    request = dict(method='FULL_PF', route=dict(kind='pf_b_pf6',view_commit='fixture'))
+
+    def local_scope(request, _profile):
+        return json.loads(subprocess.check_output([sys.executable,'-B','-c',rpe_live_q3_readiness._SCOPE_CHECK],
+            text=True,input=json.dumps(dict(entry=str(entry),request=request,views={'fixture':str(tmp_path)}))))
+
+    class HostProbeReached(Exception):
+        pass
+
+    executor = SimpleNamespace(distributed=dict(local_worker={'host_id':'local'}), source_manifest={},
+                               _host_admission_policy=lambda: ({},None))
+    with patch.object(rpe_live_q3_readiness,'controller_scope_hold',side_effect=local_scope), patch.object(
+            rpe_live_q3_readiness,'controller_input_hashes',side_effect=HostProbeReached):
+        assert local_scope(request,None)['reason'] == 'COUNT_ONLY_SCOPE_EXCEEDED'
+        request['execution_profile'] = dict(q3_evaluation_policy=ADAPTIVE)
+        with pytest.raises(HostProbeReached):
+            rpe_live_q3_readiness.probe(executor,request,'job',dict(eligible_host_ids=[]))
 
 
 def test_ready_cpu_counts_only_work_that_can_be_sent_to_the_worker():

@@ -48,11 +48,21 @@ def _window(axis):
     return order
 
 
+def _fits_integer_scope(probability, shots):
+    return (probability.denominator.bit_length()-1)*shots <= MAX_AXIS_INTEGER_BITS
+
+
+def supports_integer_scope(rows, risk, probability_rule):
+    """Check exact-probability integer sizes before building binomial tables."""
+    return all(_fits_integer_scope(risk._axis_probability(row['raw'][component], probability_rule), row[axis])
+               for row in rows for axis, component in (('N_X', 'real'), ('N_Y', 'imag')))
+
+
 def _count_windows(row, risk, probability_rule):
     for name, component in (('N_X', 'real'), ('N_Y', 'imag')):
         raw, shots = row['raw'][component], row[name]
         p = risk._axis_probability(raw, probability_rule)
-        if (p.denominator.bit_length()-1)*shots > MAX_AXIS_INTEGER_BITS:
+        if not _fits_integer_scope(p, shots):
             raise ValueError('Binomial axis exceeds the declared integer-size scope')
         axis = risk.binomial_axis(raw, shots, probability_rule=probability_rule)
         yield (tuple((axis['counts'][i], axis['numerators'][i]) for i in _window(axis)), axis['denominator'])
