@@ -153,7 +153,7 @@ def resolve(config, request):
     keys(scope, {'system', 'methods', 'per_method', 'shots', 'stop', 'preparation_budgets', 'scaled_shots', 'widths_to_two',
                  'adaptive_kappa', 'adaptive_shots', 'adaptive_price_calibration', 'adaptive_price_validation',
                  'pbs_walltime_overrides', 'execution_hosts', 'exploration_order', 'pbs_reservations', 'optimization_rule',
-                 'q3_evaluation_policy', 'exploratory_cost'}, 'scope')
+                 'q3_evaluation_policy', 'exploratory_cost', 'matched_pr_price'}, 'scope')
     problem = load(config['problem']); spec = load(config['round'])
     if config.get('release_worker_policy'):
         from .rpe_release_registry import common_worker_policy
@@ -236,6 +236,15 @@ def resolve(config, request):
                 pauli_adaptive_provider_source=config['code_source'],pauli_price_wrapper_source=config['code_source'])
         if any(m in methods for m in ('FULL_PF','TRUNCATED_PF')):
             spec.setdefault('pf_completion',{})['adaptive_price_calibration']=True
+    if scope.get('exploratory_cost') is True and scope.get('adaptive_price_calibration') is True:
+        scope.setdefault('matched_pr_price', True)
+    if 'matched_pr_price' in scope:
+        matched = scope['matched_pr_price']
+        if type(matched) is not bool or (matched and
+                (scope.get('exploratory_cost') is not True or scope.get('adaptive_price_calibration') is not True)):
+            raise RequestError('scope.matched_pr_price', 'matched PR prices require exploratory cost and adaptive calibration')
+        if 'PR_DF' in methods:
+            spec.setdefault('candidate_completion', {})['matched_pr_price'] = matched
     if 'adaptive_price_validation' in scope:
         spec.setdefault('price_validation', {})['bounded_q_validation'] = scope['adaptive_price_validation']
     spec['methods'] = methods
@@ -286,6 +295,8 @@ def resolve(config, request):
     for flag in ('adaptive_kappa','adaptive_shots','adaptive_price_calibration','adaptive_price_validation'):
         if flag in scope:
             canonical[flag] = scope[flag]
+    if 'matched_pr_price' in scope:
+        canonical['matched_pr_price'] = scope['matched_pr_price']
     if scope.get('adaptive_price_calibration') is True:
         canonical['adaptive_price_methods']=[m for m in methods if m in ('FULL_PF','TRUNCATED_PF','PR_DF','PR_PAULI')]
     if 'pbs_reservations' in scope:

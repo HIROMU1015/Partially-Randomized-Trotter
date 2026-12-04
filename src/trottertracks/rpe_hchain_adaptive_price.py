@@ -2,6 +2,7 @@
 from copy import deepcopy
 from fractions import Fraction
 from importlib import import_module
+import math
 
 
 VALIDATION_Q = (4, 6, 9, 14, 21, 32)
@@ -61,6 +62,40 @@ def allowed_designs(cases, worker):
         result.append(design)
         for holdout in design['adaptive_holdouts'][1:]:
             result.append(dict(design, anchors=[], holdout=holdout))
+    return result
+
+
+def matched_designs(cases, worker, *, fixed_cases=None):
+    """Exact-step PR campaigns for each target R beyond the low-R anchors."""
+    mapper = import_module(worker.calibration_design.__module__)
+    all_cells = {cell['id']: cell for case in (fixed_cases if fixed_cases is not None else cases)
+                 for cell in case['rounds']}
+    result = {}
+    for key, cells in mapper.grouped_rows(cases).items():
+        if key[0] != 'PR' or key[1] != '2nd' or key[4] != 2:
+            continue
+        step = key[3]
+        template = min(cells.values(), key=lambda cell: (cell['q'], cell['R_outer'], cell['id']))
+        minimum = mapper.FORMULAS[template['formula']]
+
+        def probe(q, r):
+            time = float(step*q)
+            time = next((t for t in (time, math.nextafter(time, -math.inf), math.nextafter(time, math.inf))
+                         if t/q == float(step)), None)
+            if time is None:
+                return None
+            cell = dict(template, m=None, T=time, delta=float(step), q=q, R_outer=r,
+                        actual_step=mapper.enc(step), calibration_only=True)
+            cell['id'] = mapper.physical_id(cell)
+            return all_cells.get(cell['id'], cell)
+
+        for target in sorted({cell['R_outer'] for cell in cells.values() if cell['R_outer'] > minimum + 1}):
+            q9, q14 = probe(9, target), probe(14, target)
+            anchors = [probe(1, minimum), probe(2, minimum), probe(1, minimum+1),
+                       probe(4, minimum+1), probe(4, target)]
+            if q9 is not None and all(anchors):
+                result[key, target] = dict(matched_R=target, anchors=anchors, holdout=q9,
+                                           adaptive_holdouts=[point for point in (q9, q14) if point is not None])
     return result
 
 

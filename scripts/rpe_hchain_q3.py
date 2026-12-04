@@ -199,6 +199,8 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
         validate_raw_mean(raw['signal']['raw'])
         if method == 'PR_DF':
             closure[str(cell['m'])] = recorded_closure(raw)
+            if closure[str(cell['m'])]['status'] not in ('UNMEASURED', 'WITHIN_STRICT_TOLERANCE'):
+                raise ValueError('Scoped Q3 requires a provider-bound allowance for a non-strict closure')
         signals.append(dict(m=cell['m'], candidate=cell, signal=raw['signal']))
         rounds.append(dict(m=cell['m'], q_PF=cell['q'], R_outer=cell['R_outer'],
                            actual_delta_pf=cell['actual_step']))

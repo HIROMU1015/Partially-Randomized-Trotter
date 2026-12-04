@@ -210,7 +210,11 @@ class StepPriceRegistry:
                 and imp.get('scalar')=='HAMILTONIAN_CONSTANT_PLUS_SAVED_sR_ONCE_AT_TOTAL_T'
                 and imp.get('fragment_order')=='SAVED_SNAPSHOT_ORDER_ONE_BODY_SEPARATE_HEAD'
                 and imp.get('sampler')=='ORIGINAL_NORMAL_PCG64_NUMPY_CHOICE','ADAPTIVE_PROBE_TEMPLATE_CONTEXT_DIFFERS')
-        anchors,holdouts=probe.coordinates(template)
+        match = plan.get('matched_R')
+        if match is not None:
+            require(all(cfg['rounds'][m]['R_outer'] == match for m in covered), 'ADAPTIVE_PROBE_TARGET_R_DIFFERS')
+            domain['matched_R'] = match
+        anchors,holdouts=probe.coordinates(template, match)
         anchors=[list(x)for x in anchors];holdouts=[list(x)for x in holdouts]
         require(anchors==plan['anchors'] and holdouts==plan['holdouts'],'ADAPTIVE_PROBE_DESIGN_DIFFERS')
         times=list(probe.piece_times(pc['physical_candidate'],pc['structure']['signed_weights']))
@@ -218,12 +222,22 @@ class StepPriceRegistry:
                 'ADAPTIVE_PROBE_COMPILED_PIECE_TIMES_DIFFER')
         domain['compiled_piece_times_hex']=times
         observations=package['observations'];points=[v['point']for v in observations]
-        require(len(points)>len(anchors) and points==anchors+holdouts[:len(points)-len(anchors)],'ADAPTIVE_PROBE_ORDER_DIFFERS')
+        if match is None:
+            require(len(points)>len(anchors) and points==anchors+holdouts[:len(points)-len(anchors)],
+                    'ADAPTIVE_PROBE_ORDER_DIFFERS')
         validator=df_validator(self.root)
         source_reader=(lambda c,p:self.reader.blob(c,p))if hasattr(self.reader,'blob')else lambda c,p:subprocess.check_output(['git','show',c+':'+p],cwd=self.root)
         seed_owners={};known=[];history=[];models=None;prices=None
+
+        def validate_frozen(observation, expected_models):
+            frozen = self.read(observation['model_source'])
+            require(frozen['status']=='FROZEN_2_AXIS_MODELS' and frozen['holdout_not_opened'] is True
+                    and frozen['models']==expected_models,'ADAPTIVE_FROZEN_MODEL_DIFFERS')
+
         for index,observation in enumerate(observations):
-            point=observation['point'];role='CALIBRATION' if index<len(anchors) else 'HOLDOUT'
+            point=observation['point']
+            role = observation['role'] if match is not None else 'CALIBRATION' if index<len(anchors) else 'HOLDOUT'
+            require(role in ('CALIBRATION', 'HOLDOUT'), 'ADAPTIVE_PROBE_ROLE_DIFFERS')
             inputs=self.read(observation['inputs_source']);mean=self.read(observation['means_source']);[cell]=inputs['cells']
             require(inputs['same_step_probe_plan']==plan and inputs['probe_point']==point and observation['role']==cell['role']==role
                     and mean['point']==point and mean['rows']==observation['rows'],'ADAPTIVE_PROBE_RECEIPT_SCOPE_DIFFERS')
@@ -246,16 +260,32 @@ class StepPriceRegistry:
                         and frac(row['mean_C'])==sum(frac(p['C'])for p in checked)/len(checked),'ADAPTIVE_PROBE_MEAN_DIFFERS')
                 for path in checked:
                     for seed in path['seeds']:
-                        owner=candidate['id'],path['index']
+                        owner=candidate['id'],cell.get('cohort'),path['index'],observation.get('cohort_step','')
                         require(seed_owners.setdefault(seed,owner)==owner,'ADAPTIVE_PROBE_SEED_OVERLAP')
-            if role=='HOLDOUT':
-                models=probe.fit_models(plan,known);frozen=self.read(observation['model_source']);prices=self.read(observation['price_source'])
-                require(frozen['status']=='FROZEN_2_AXIS_MODELS' and frozen['holdout_not_opened'] is True
-                        and frozen['models']==models,'ADAPTIVE_FROZEN_MODEL_DIFFERS')
+            if role=='HOLDOUT' and match is None:
+                models=probe.fit_models(plan,known);prices=self.read(observation['price_source'])
+                validate_frozen(observation, models)
                 comparison=probe.compare(models,observation);history.append(comparison)
                 require(comparison['within']==(index==len(observations)-1),'ADAPTIVE_PROBE_STOP_RULE_DIFFERS')
                 if comparison['within']:break
             known.append(observation)
+        if match is not None:
+            replay = iter(observations)
+            def saved(point, fitted=None, *, cohort=''):
+                nonlocal models, prices
+                observation = next(replay, None)
+                role = 'CALIBRATION' if fitted is None else 'HOLDOUT'
+                require(observation is not None and observation['point']==point and observation['role']==role
+                        and observation.get('cohort_step')==cohort, 'MATCHED_PRICE_PROBE_SEQUENCE_DIFFERS')
+                if fitted is not None:
+                    validate_frozen(observation, fitted)
+                    models, prices = fitted, self.read(observation['price_source'])
+                return observation
+            acquired, history = probe.matched_campaign(plan, saved)
+            require(next(replay, None) is None, 'UNUSED_MATCHED_PRICE_PROBE')
+            fitted_sources = [source for cell in models['X']['calibration']
+                              for source in (cell['source'] if isinstance(cell['source'], list) else [cell['source']])]
+            known = [o for o in acquired if o['means_source'] in fitted_sources]
         check=self.read(package['holdout_source'])
         require(history and check==dict(history=history,final=history[-1]) and history[-1]['within'] is True
                 and package['model_source']==observations[-1]['model_source']
@@ -619,6 +649,7 @@ class StepPriceRegistry:
                 and frac(e['domain']['actual_step'])==frac(p['step'])
                 and same(e['domain']['piece_pattern'],p['piece_pattern'])
                 and same(e['domain']['event_recipe'],p['event_recipe'])
+                and e['domain'].get('matched_R',p['R']) == p['R']
                 and (self.exploratory or e.get('qualification') != 'EXPLORATORY_CALIBRATION_ONLY')]
             if any('compiled_piece_times_hex' in e['domain'] for e in matching):
                 from .rpe_h4_price_probe import piece_times

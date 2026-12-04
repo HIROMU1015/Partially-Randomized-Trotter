@@ -4,6 +4,8 @@ from types import SimpleNamespace
 from pathlib import Path
 import sys
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
 
@@ -224,6 +226,19 @@ def test_bounded_same_step_price_probes_and_independent_refinement(monkeypatch, 
     packet['designs'][0]['holdout'] = dict(active['holdout'], R_outer=999)
     with pytest.raises(StartupMismatch):
         run(packet, 'audit', target, None, None, worker, check_startup=True)
+    exact_cell = dict(cell, T=25.0, delta=.125, actual_step=enc(F(1, 8)))
+    mapper.grouped_rows = lambda cases: {
+        ('PR', '2nd', 2, F(1, 8), 2): {c['id']: c for case in cases for c in case['rounds']}}
+    state.cases = [dict(rounds=[exact_cell])]
+    matched, = A.matched_designs(state.cases, worker).values()
+    same_R = matched['holdout']
+    matched_packet = dict(packet, matched_pr_price=True, designs=[dict(anchors=[], holdout=same_R)])
+    assert same_R['q'] == 9 and same_R['R_outer'] == cell['R_outer']
+    assert run(matched_packet, 'audit', [[same_R['id'], 1]], None, None, worker,
+               check_startup=True)['leaf_calls'] == 0
+    matched_packet['designs'][0]['holdout'] = dict(same_R, R_outer=999)
+    with pytest.raises(StartupMismatch):
+        run(matched_packet, 'audit', [[same_R['id'], 1]], None, None, worker, check_startup=True)
 
 
 def test_common_hchain_price_order_uses_observed_duration_not_only_size():
@@ -317,3 +332,70 @@ def test_exploratory_audit_waits_for_calibration_receipts(tmp_path):
     assert refresh(0) == 'WAITING_FOR_VALIDATION'
     assert refresh(0) == 'WAITING_FOR_VALIDATION'
     assert queued[-1] == ('audit', 'prices/q4-0.json') and len(queued) == 3
+
+
+@pytest.mark.parametrize('outcome', ('calibration_uncertain', 'validation_uncertain', 'validation_failed'))
+def test_matched_r_price_chooses_the_next_independent_look(tmp_path, outcome):
+    import hashlib
+    import json
+    from trottertracks import rpe_hchain_matched_price as matched
+    from trottertracks.rpe_method_optimizer import enc
+
+    def point(q, r):
+        return dict(id=f'{q}-{r}', q=q, R_outer=r, K=2, actual_step='fixed')
+
+    anchors = [point(q, r) for q, r in ((1, 1), (2, 1), (1, 2), (4, 2), (4, 30))]
+    q9, q14 = point(9, 30), point(14, 30)
+    design = dict(anchors=anchors, adaptive_holdouts=[q9, q14], matched_R=30)
+    plan = dict(binding={'fixture': True}, compiler='fixture')
+    prices = tmp_path/'prices'
+    prices.mkdir()
+
+    def retain(path, record):
+        if path.exists():
+            assert json.loads(path.read_bytes()) == record
+        else:
+            path.write_text(json.dumps(record))
+
+    def save(cell, indices, offsets=()):
+        for j, i in enumerate(indices):
+            price = 50 + cell['q'] * (5 + cell['R_outer']) + (offsets[j] if offsets else 0)
+            retain(prices/f"{cell['id']}-{i}.json", {'X': price, 'Y': price})
+
+    provider = SimpleNamespace(path_count=lambda *_: 8, enc=enc, retain=retain,
+        sha=lambda path: hashlib.sha256(path.read_bytes()).hexdigest(),
+        features=lambda cell: dict(one=1, q=cell['q'], qR=cell['q']*cell['R_outer']),
+        receipt_counts=lambda plan, cell, path, index: json.loads(path.read_bytes()))
+
+    for cell in anchors[:-1]:
+        save(cell, range(4))
+    save(anchors[-1], range(4), [30, -30, 30, -30] if outcome == 'calibration_uncertain' else ())
+    result, work = matched.progress(provider, plan, tmp_path, design)
+    assert result['status'] == 'WAITING_FOR_VALIDATION'
+    assert work == [('audit', q9, i) for i in range(4)]
+    offsets = {'calibration_uncertain': (), 'validation_uncertain': [30, -30, 30, -30],
+               'validation_failed': [60] * 4}
+    save(q9, range(4), offsets[outcome])
+    result, work = matched.progress(provider, plan, tmp_path, design)
+    if outcome == 'validation_failed':
+        assert result['status'] == 'WAITING_FOR_VALIDATION'
+        assert work == [('audit', q14, i) for i in range(4)]
+        return
+    if outcome == 'validation_uncertain':
+        assert result['status'] == 'WAITING_FOR_VALIDATION'
+        assert work == [('audit', q9, i) for i in range(4, 8)]
+        save(q9, range(4, 8))
+        result, work = matched.progress(provider, plan, tmp_path, design)
+        assert result['status'] in ('VALIDATED', 'HOLD') and work == []
+        assert len(list((tmp_path/'matched_price_models'/q9['id']).glob('*.forecast.json'))) == 1
+        return
+    assert result['status'] == 'WAITING_FOR_CALIBRATION'
+    assert work == [('compile', anchors[-1], i) for i in range(4, 8)]
+    save(anchors[-1], range(4, 8))
+    result, work = matched.progress(provider, plan, tmp_path, design)
+    assert result['status'] == 'WAITING_FOR_VALIDATION'
+    assert work == [('audit', q9, i) for i in range(4, 8)]
+    save(q9, range(4, 8))
+    result, work = matched.progress(provider, plan, tmp_path, design)
+    assert result['status'] in ('VALIDATED', 'HOLD') and work == []
+    assert matched.progress(provider, plan, tmp_path, design) == (result, work)

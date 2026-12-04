@@ -175,7 +175,7 @@ def batches(plan, run, worker, sizes, budgets):
 def batch_definition(executor, plan, batch, settings, budgets):
     metadata = {k: plan[k] for k in (
         "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations", "provider_contract",
-        "adaptive_price_calibration") if k in plan}
+        "adaptive_price_calibration", "matched_pr_price") if k in plan}
     stage = batch[0][0]
     cells = {cell["id"]: cell for _, cell, _ in batch}
     packet = dict(metadata, cases=[], designs=[])
@@ -188,6 +188,8 @@ def batch_definition(executor, plan, batch, settings, budgets):
         packet["designs"] = [dict(anchors=list(cells.values()), holdout=None)]
     else:
         packet["designs"] = [dict(anchors=[], holdout=cell) for cell in cells.values()]
+    if stage != 'signal' and plan.get('matched_pr_price') and plan.get('adaptive_case_definitions'):
+        packet['adaptive_cases'] = plan['adaptive_case_definitions']
     raw = json.dumps(packet, separators=(",", ":"), sort_keys=True).encode()
     checksum = hashlib.sha256(raw).hexdigest()
     executor.artifact_cache.put({checksum: base64.b64encode(raw).decode()})
@@ -308,6 +310,84 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
                 requests[job] = request
                 if dynamic_ranks is not None:
                     dynamic_ranks[job] = dispatch_preparation_order('price',cell,(0,1))
+
+
+def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settings, budgets,
+                       results, rows, seen, pending, requests, cache):
+    """Check matched PR prices for the evaluated leaders, independently of Q3."""
+    from trottertracks import price_model_validation as linear
+    from trottertracks import rpe_hchain_matched_price as matched
+    from trottertracks.rpe_hchain_adaptive_price import matched_designs
+
+    winners = {row['configuration_id'] for row in results.get('PR_DF', {}).get('scaled_shots', {}).get(
+        'estimated_order', ()) if row['leads_horizon']}
+    if not winners or executor._user_stop_requested():
+        return False
+    original_ids = {case['id'] for case in fixed_plan['cases']}
+    selected = [case for case in plan['cases'] if case['id'] in winners]
+    # Every package has the same fixed probe mapper. Include adaptive cases
+    # introduced in this package so their physical probes can be rederived.
+    changed = False
+    for case in selected:
+        cid = case['id']
+        row = rows[cid]
+        if row.get('price_axes') is None:
+            continue
+        extra = [case] if cid not in original_ids else []
+        packet = dict(plan, matched_pr_price=True, adaptive_case_definitions=extra)
+        accepted, matches = {}, []
+        for key, design in matched_designs([case], worker, fixed_cases=[*fixed_plan['cases'], *extra]).items():
+            # There is no model price to refine if all requested axes at
+            # this exact step and R already have compiled prices.
+            if not any(axis['kind'] != 'DIRECT_COMPILED_RZ'
+                       and (worker.group_key(case['rounds'][axis['m']]), case['rounds'][axis['m']]['R_outer']) == key
+                       for axis in row['price_axes']):
+                continue
+            probe = design['holdout']['id']
+            try:
+                result = cache.get(probe)
+                if result is None:
+                    result, work = matched.progress(provider, plan, run, design)
+                    if not work:
+                        cache[probe] = result
+                    for stage, cell, index in work:
+                        identity = stage, cell['id'], index
+                        if (not budgets.get(stage) or executor._user_stop_requested()
+                                or any((other, cell['id'], index) in seen for other in ('compile', 'audit'))):
+                            continue
+                        task = batch_definition(executor, packet, [(stage, cell, index)], settings, budgets)
+                        request = task['request']
+                        job = executor.submit_preparation(request, budget=task['budget'], approved=True,
+                                                          contract=task['contract'])
+                        seen.add(identity)
+                        pending.add(job)
+                        requests[job] = request
+                state = {k: v for k, v in result.items() if k in ('status', 'path', 'sha256')}
+                if result['status'] == 'VALIDATED':
+                    accepted[key] = result
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                state = dict(status='MATCHED_PRICE_INPUT_HOLD', reason=str(error))
+            matches.append(dict(state, R_outer=design['matched_R'],
+                                actual_step=design['holdout']['actual_step']))
+        if matches:
+            row['matched_pr_price'] = matches
+        for axis in row['price_axes']:
+            cell = case['rounds'][axis['m']]
+            proof = accepted.get((worker.group_key(cell), cell['R_outer']))
+            if proof is None or axis['kind'] == 'DIRECT_COMPILED_RZ':
+                continue
+            value = linear.predict(proof['models'][axis['axis']], provider.features(cell))
+            if value <= 0:
+                continue
+            price = optimizer.enc(value)
+            if axis['unit_price_RZ'] != price or axis.get('matched_R') != cell['R_outer']:
+                axis.update(unit_price_RZ=price, matched_R=cell['R_outer'], price_evidence=dict(
+                    path=proof['path'], sha256=proof['sha256'], calibration_step=cell['actual_step'],
+                    target_step=cell['actual_step'], direct_observation=False))
+                changed = True
+        if accepted:
+            row['prices'] = [optimizer.frac(axis['unit_price_RZ']) for axis in row['price_axes']]
+    return changed
 
 
 def adaptive_signal_batches(plan, adaptive, worker, size):
@@ -1583,12 +1663,16 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     sigint = signal.signal(signal.SIGINT, lambda *_: None) if (run / "CONTROLLER_CONFIG.json").exists() else None
     result_path = run / ("ROUND_RESULT_CENTRAL.json" if partition is not None else "ROUND_RESULT.json")
     adaptive_price_cache = {}
+    matched_price_cache = {}
     def report(*,final=False):
         document=dict(methods=results, scope_owner=plan["owner"], fixed_case_selection=selection,
               ready=[cid for cid, row in rows.items() if row["ready"]], held_tasks=withheld, inherited=inherited,
               price_pruned=sorted(excluded))
         if receipt_pruned:
             document['receipt_price_pruning'] = receipt_pruned
+        if settings.get('matched_pr_price') is True:
+            document['matched_pr_price'] = {cid: row['matched_pr_price'] for cid, row in rows.items()
+                                             if 'matched_pr_price' in row}
         if settings.get('adaptive_kappa_planning') is True:
             from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
             outcomes = {**results, **held_results}
@@ -1862,6 +1946,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                           dynamic_ranks=dynamic_ranks,
                                           skip_cells=screen.state['skip_price_cells'] if screen is not None else receipt_skip_cells)
                     if len(dynamic_ranks)!=prior_ranks:install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
+                    if future is None and exploratory and settings.get('matched_pr_price') is True:
+                        if matched_price_wave(executor, plan, full_plan, run, provider, worker, settings, budgets,
+                                              results, rows, seen_audits, pending, requests, matched_price_cache):
+                            initial_ready.add('PR_DF')
                 if (future is not None and live_source is not None and refresh
                         and (not pending or time.monotonic()-last_ready_install>=1)):
                     last_ready_install=time.monotonic()

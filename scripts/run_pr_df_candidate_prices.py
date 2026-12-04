@@ -487,23 +487,26 @@ def probe_api():
     return importlib.import_module(package+'.rpe_h4_price_probe')
 
 
-def plan_probes(configuration, source, covered, tail_descriptor=None):
+def plan_probes(configuration, source, covered, tail_descriptor=None, matched_R=None):
     """Passive, exact same-step design using the already admitted H4 request."""
     fixed(source);cfg=read(configuration)
     if not covered or any(type(m) is not int or m not in range(len(cfg['rounds'])) for m in covered):
         raise ValueError('Actual price-group rounds required')
     if len({dec(cfg['rounds'][m]['actual_delta_pf']) for m in covered})!=1:
         raise ValueError('Probe design must cover one exact actual step')
+    if matched_R is not None and any(cfg['rounds'][m]['R_outer'] != matched_R for m in covered):
+        raise ValueError('Matched PR price probes require the same R in every priced round')
     R=runtime();resolved=scalar_metadata(cfg,tail_descriptor);tail=resolved['tail_source']
     m=min(covered,key=lambda i:(cfg['rounds'][i]['q_PF'],i));row=cfg['rounds'][m]
     template=R.D.from_b(cfg,m,row['physical_candidate'],
         input_source=dict(configuration=configuration,tail=tail,scalar=dict(hamiltonian_constant=SCALAR_CONSTANT,tail=tail)),
         execution_source=dict(commit=source,path=CALLER),expected_scalar=resolved['scalar'])
-    api=probe_api();anchors,holdouts=api.coordinates(template)
+    api=probe_api();anchors,holdouts=api.coordinates(template, matched_R)
     return dict(schema='H4_ADAPTIVE_SAME_STEP_PRICE_PLAN_V1',source=source,configuration=configuration,
         configuration_id=cfg['id'],covered_rounds=sorted(covered),tail_descriptor=tail_descriptor,
         actual_step=cfg['rounds'][m]['actual_delta_pf'],template_request=template,scalar=resolved['record'],
-        anchors=[list(p) for p in anchors],holdouts=[list(p) for p in holdouts])
+        anchors=[list(p) for p in anchors],holdouts=[list(p) for p in holdouts],
+        **({'matched_R': matched_R} if matched_R is not None else {}))
 
 
 def prepare_probe(plan, point, output, cohort, *, parallel_axes=False, price_quote=None):
@@ -513,7 +516,7 @@ def prepare_probe(plan, point, output, cohort, *, parallel_axes=False, price_quo
     receipt checks. Synthetic m=0 is a private file index, not an RPE round.
     """
     source=plan['source'];fixed(source)
-    if plan_probes(plan['configuration'],source,plan['covered_rounds'],plan['tail_descriptor'])!=plan:
+    if plan_probes(plan['configuration'],source,plan['covered_rounds'],plan['tail_descriptor'],plan.get('matched_R'))!=plan:
         raise ValueError('Saved same-step probe plan differs from its original provider')
     if point in plan['anchors']:role='CALIBRATION';n=4
     elif point in plan['holdouts']:role='HOLDOUT';n=2
@@ -844,6 +847,7 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('mode',choices=('prepare','acquire','freeze','compare-holdout','plan-probes','prepare-probe','probe-means'));ap.add_argument('--source',required=True)
     ap.add_argument('--tail-descriptor',type=Path);ap.add_argument('--price-quote',type=Path);ap.add_argument('--configuration');ap.add_argument('--selector',default='[]');ap.add_argument('--output');ap.add_argument('--cohort');ap.add_argument('--input',type=Path);ap.add_argument('--inputs-commit');ap.add_argument('--stage',choices=('calibration','holdout'));ap.add_argument('--raw-commit');ap.add_argument('--model-commit');ap.add_argument('--covered-rounds',type=json.loads);ap.add_argument('--parallel-axes',action='store_true')
     ap.add_argument('--saved-axis-quotes',type=Path)
+    ap.add_argument('--matched-R', type=int)
     ap.add_argument('--probe-plan',type=Path);ap.add_argument('--probe-point',type=json.loads)
     ap.add_argument('--openblas-coretype', choices=('NEHALEM','HASWELL'))
     a=ap.parse_args()
@@ -854,7 +858,8 @@ def main():
     if a.mode=='plan-probes':
         commit,path=a.configuration.split(':',1)
         write(ROOT/a.output,plan_probes(dict(commit=commit,path=path,selector=json.loads(a.selector)),a.source,
-            a.covered_rounds,None if a.tail_descriptor is None else json.loads(a.tail_descriptor.read_text())))
+            a.covered_rounds,None if a.tail_descriptor is None else json.loads(a.tail_descriptor.read_text()),
+            matched_R=a.matched_R))
     elif a.mode=='prepare-probe':
         plan=json.loads(a.probe_plan.read_text())
         if plan['source']!=a.source:raise ValueError('Probe plan SOURCE differs')

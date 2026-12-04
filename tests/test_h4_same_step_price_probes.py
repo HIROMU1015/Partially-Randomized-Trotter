@@ -176,3 +176,66 @@ def test_controller_probe_campaign_resumes_and_refits_without_duplicate_acquire(
     assert controller.read(run/'ADAPTIVE_VALIDATION.json')['history'][0]['within'] is False
     recovered=function(worker,cref,{},run,reg,group)
     assert len(completed)==5 and recovered['model_source']==package['model_source']
+
+
+@pytest.mark.parametrize('noisy', [False, True])
+def test_h4_matched_campaign_uses_fresh_validation_and_replays_frozen_prices(monkeypatch, noisy):
+    cfg, imp, cref, _, from_b = fixture()
+    row = cfg['rounds'][0]
+    row['R_outer'] = 30
+    physical = dict(row['physical_candidate'], R_outer=30)
+    physical.pop('id')
+    physical['id'] = pipeline.candidate_id(physical)
+    row.update(physical_candidate=physical, structure=pipeline.structure(physical))
+    row['candidate'].update(R_outer=30, event_count=row['q_PF']*30)
+    template = from_b(cfg, 0, physical, input_source={'configuration':cref},
+                      execution_source={'commit':'ARTIFICIAL','path':C.CALLER}, expected_scalar=.2)
+    anchors, holdouts = P.coordinates(template, 30)
+    assert anchors[-1] == (4, 30) and holdouts[0] == (9, 30)
+    plan = dict(configuration=cref, configuration_id=cfg['id'], actual_step=row['actual_delta_pf'],
+                template_request=template, covered_rounds=[0], matched_R=30,
+                anchors=[list(p) for p in anchors], holdouts=[list(p) for p in holdouts])
+    reader = Documents()
+    reader.add(cref['path'], cfg)
+    pref = reader.add('MATCHED.json', plan)
+    calls = []
+
+    def acquire(point, models=None, *, cohort=''):
+        q, r = point
+        label = str(len(calls))
+        calls.append((point, cohort))
+        role = 'CALIBRATION' if models is None else 'HOLDOUT'
+        n = 4 if models is None else 2
+        offsets = [-30, 30, -30, 30] if noisy and point == [4, 30] and not cohort else [0] * n
+        request = P.bind_probe(template, q, r, candidate_api=pipeline)
+        cell = dict(role=role, request=request, cohort=label, indices=list(range(n)))
+        rows = []
+        for axis in ('X', 'Y'):
+            paths = [dict(index=i, C=50+q*(5+r)+offset, seeds=[100*int(label)+i])
+                     for i, offset in enumerate(offsets)]
+            rows.append(dict(axis=axis,q=q,R=r,physical_id=request['physical_context']['physical_candidate']['id'],
+                             n_paths=n,paths=paths,mean_C=P.enc(F(sum(p['C'] for p in paths), n))))
+        obs = dict(point=point, role=role, cohort_step=cohort, rows=rows,
+                   inputs_source=reader.add(label+'/INPUTS.json', dict(same_step_probe_plan=plan, probe_point=point, cells=[cell])),
+                   means_source=reader.add(label+'/MEANS.json', dict(point=point, rows=rows)))
+        if models is not None:
+            obs['model_source'] = reader.add(label+'/MODELS.json',
+                dict(status='FROZEN_2_AXIS_MODELS', holdout_not_opened=True, models=models))
+            obs['price_source'] = reader.add(label+'/PRICES.json', dict(rows=[
+                dict(m=0,axis=axis,configuration_id=cfg['id'],physical_id=physical['id'],
+                     C_ref=P.enc(P.predict(models,row['q_PF'],30,axis))) for axis in ('X','Y')]))
+        return obs
+
+    observations, history = P.matched_campaign(plan, acquire)
+    if noisy:
+        assert calls[-3:] == [([9,30],''),([4,30],'extra-calibration'),([9,30],'fresh-validation')]
+        assert history[0]['status'] == 'HOLD'
+        return
+    monkeypatch.setattr(registry,'df_validator',lambda _:lambda cell,index,axis,path,**kw:path)
+    last = observations[-1]
+    package = dict(kind='PR_DF_ADAPTIVE_STEP_MODEL',configuration_source=cref,implementation=imp,probe_plan_source=pref,
+        inputs_source=pref,observations=observations,model_source=last['model_source'],price_source=last['price_source'],
+        holdout_source=reader.add('MATCHED-CHECK.json',dict(history=history,final=history[-1])))
+    reg = registry.StepPriceRegistry(reader)
+    assert reg.ingest(package)['status'] == 'REGISTERED'
+    assert reg.state['entries'][0]['domain']['matched_R'] == 30

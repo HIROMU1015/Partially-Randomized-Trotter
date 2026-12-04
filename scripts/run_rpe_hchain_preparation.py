@@ -93,7 +93,7 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
                              "--provider", "@SOURCE@/"+(plan.get("provider_contract") or {}).get("provider_directory","scripts/h6_fixed_run"), "--assets", "@PATH:hchain_assets@",
                              "--plan", "@INPUTS@/PLAN.json", "--output", "@WORK@",
                              "--stage", stage, "--targets", json.dumps(targets, separators=(",", ":"))]))
-    mapper = stage == 'signal' and bool(plan.get('adaptive_cases'))
+    mapper = bool(plan.get('adaptive_cases')) and (stage == 'signal' or plan.get('matched_pr_price') is True)
     price = stage != 'signal' and plan.get('adaptive_price_calibration') is True
     if mapper or price:
         request['preparation']['required_adapter_files'] = transport_module('rpe_hchain_mapper').adapter_capability_files(
@@ -403,14 +403,20 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                     full_plan=True,cases=len(expected_cases),designs=len(plan["designs"]),
                     restored_cases=len(state.cases),restored_designs=len(restored_plan["designs"]),
                     schedules=counts,**exported)
-    if stage == 'signal' and plan.get('adaptive_cases'):
+    if (stage == 'signal' or plan.get('matched_pr_price') is True) and plan.get('adaptive_cases'):
         try:
             restored_plan['cases'] = transport_module('rpe_hchain_mapper').restore_worker_cases(plan,state,provider)
         except (ValueError, KeyError, TypeError) as error:
             raise StartupMismatch('adaptive_case', 'verified fixed family and mapper', str(error)) from error
     if stage != "signal":
         if plan.get('adaptive_price_calibration') is True:
-            restored_plan["designs"] = transport_module('rpe_hchain_adaptive_price').allowed_designs(state.cases, provider)
+            pricing = transport_module('rpe_hchain_adaptive_price')
+            restored_plan["designs"] = pricing.allowed_designs(state.cases, provider)
+            if plan.get('matched_pr_price') is True:
+                for design in pricing.matched_designs(restored_plan['cases'], provider).values():
+                    restored_plan['designs'].append(dict(anchors=design['anchors'], holdout=None))
+                    restored_plan['designs'].extend(dict(anchors=[], holdout=point)
+                                                     for point in design['adaptive_holdouts'])
         else:
             restored_plan["designs"] = provider.calibration_design(state.cases, plan["scope"]).values()
     restored = planned_inputs(restored_plan, stage)

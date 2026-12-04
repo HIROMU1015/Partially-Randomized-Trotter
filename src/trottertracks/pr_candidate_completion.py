@@ -2660,7 +2660,7 @@ class Completion:
                 request['shortlist_price_resolution'] = True
         if self.settings.get('adaptive_price_calibration') is True and (not exploratory or shortlist):
             from .rpe_h4_price_probe import groups
-            plan=groups(config,quote)
+            plan=groups(config,quote,matched=self.settings.get('matched_pr_price') is True)
         else:
             plan = self.service('df-price-design', request, d,
                                 tag='DF_PRICE_PLAN_'+key(request if exploratory else quote['rows']))
@@ -3210,6 +3210,7 @@ class Completion:
         if not quote_file.exists():put(quote_file,quote)
         self.call(metadata_args+['plan-probes','--source',source,'--configuration',cref['commit']+':'+cref['path'],
             '--covered-rounds',json.dumps(group['covered_rounds']),'--output',rel(plan_file)] +
+            (['--matched-R',str(group['matched_R'])] if 'matched_R' in group else []) +
             (['--tail-descriptor',str(descriptor_file)] if descriptor else []),d,'DF_PROBE_PLAN',plan_file)
         locator_file=d/'PROBE_SOURCES.json';locators=read(locator_file) if locator_file.exists() else {}
         def retain_source(label,paths,message):
@@ -3226,13 +3227,16 @@ class Completion:
         observations=[]
         new_probe_axes=0
 
-        def acquire(point,models=None):
+        def acquire(point,models=None,*,cohort=''):
             nonlocal new_probe_axes
-            q,r=point;leaf=d/f'probe-q{q}-r{r}';base=leaf/'df_prices';inp=base/'INPUTS.json'
+            q,r=point
+            suffix = '-' + cohort if cohort else ''
+            leaf=d/f'probe-q{q}-r{r}{suffix}';base=leaf/'df_prices';inp=base/'INPUTS.json'
             role='CALIBRATION' if models is None else 'HOLDOUT';stage='DF_'+role
             self.call(metadata_args+['prepare-probe','--source',source,'--probe-plan',str(plan_file),
-                '--probe-point',json.dumps(point),'--output',rel(base),'--cohort','D2_ADAPTIVE_'+group['group_id'][:20],
-                '--price-quote',str(quote_file)]+(['--parallel-axes'] if self.settings.get('parallel_df_price_axes') is True else []),
+                '--probe-point',json.dumps(point),'--output',rel(base),'--cohort','D2_ADAPTIVE_'+group['group_id'][:20]+suffix]
+                + (['--price-quote',str(quote_file)] if not cohort else [])
+                + (['--parallel-axes'] if self.settings.get('parallel_df_price_axes') is True else []),
                 leaf,'DF_PRICE_PREPARE',inp)
             inputs=read(inp);[cell]=inputs['cells']
             if any(v['status'] not in ('MISSING','REUSE') for row in cell['axis_evidence'].values() for v in row.values()):
@@ -3277,26 +3281,36 @@ class Completion:
             mean_commit=retain_source(token+':means',[means_file],'Record verified H4 finite-cohort probe means')
             record=dict(point=point,role=role,inputs_source=dict(commit=initial,path=rel(inp)),
                         means_source=dict(commit=mean_commit,path=rel(means_file)),rows=read(means_file)['rows'])
+            if 'matched_R' in plan:
+                record['cohort_step'] = cohort
             if models is not None:record.update(model_source=freeze_loc,price_source=price_loc)
             new_probe_axes+=inputs['max_wrapper_compiles']
             return record
 
-        for point in plan['anchors']:observations.append(acquire(point))
-        history=[]
-        for point in plan['holdouts']:
-            models=adaptive.fit_models(plan,observations)
-            result=acquire(point,models)
-            comparison=adaptive.compare(models,result);history.append(comparison)
-            if comparison['within']:
-                check=d/'ADAPTIVE_VALIDATION.json';put(check,dict(history=history,final=comparison))
-                commit=publish([check],'Save common independent H4 probe comparisons')
-                imp=next(e['implementation']for e in read(registry)['entries']if e['name']=='DF_LD7')
-                return dict(kind='PR_DF_ADAPTIVE_STEP_MODEL',configuration_source=cref,implementation=imp,
-                    probe_plan_source=plan_source,observations=[*observations,result],model_source=result['model_source'],
-                    price_source=result['price_source'],holdout_source=dict(commit=commit,path=rel(check)),
-                    inputs_source=plan_source,calibration_compile_axes=[],probe_compile_axes_planned=new_probe_axes)
-            observations.append(result)
-        raise Held(DF_PRICE_UNAVAILABLE+' ADAPTIVE_PRICE_VALIDATION_LIMIT_REACHED')
+        if 'matched_R' in plan:
+            observations, history = adaptive.matched_campaign(plan, acquire)
+        else:
+            for point in plan['anchors']:observations.append(acquire(point))
+            history=[]
+            for point in plan['holdouts']:
+                models=adaptive.fit_models(plan,observations)
+                result=acquire(point,models)
+                comparison=adaptive.compare(models,result);history.append(comparison)
+                observations.append(result)
+                if comparison['within']:
+                    break
+        comparison = history[-1]
+        check=d/'ADAPTIVE_VALIDATION.json';put(check,dict(history=history,final=comparison))
+        if not comparison['within']:
+            reason = 'MATCHED_PRICE_VALIDATION_HELD' if 'matched_R' in plan else 'ADAPTIVE_PRICE_VALIDATION_LIMIT_REACHED'
+            raise Held(DF_PRICE_UNAVAILABLE+' '+reason)
+        commit=publish([check],'Save common independent H4 probe comparisons')
+        imp=next(e['implementation']for e in read(registry)['entries']if e['name']=='DF_LD7')
+        result = observations[-1]
+        return dict(kind='PR_DF_ADAPTIVE_STEP_MODEL',configuration_source=cref,implementation=imp,
+            probe_plan_source=plan_source,observations=observations,model_source=result['model_source'],
+            price_source=result['price_source'],holdout_source=dict(commit=commit,path=rel(check)),
+            inputs_source=plan_source,calibration_compile_axes=[],probe_compile_axes_planned=new_probe_axes)
 
     def common_route(self,method,cid,configuration,packet,binding, *, view_commits=None):
         """The same fixed worker/contract for newly prepared and saved candidates."""

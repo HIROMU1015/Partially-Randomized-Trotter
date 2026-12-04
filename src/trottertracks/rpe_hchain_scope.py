@@ -162,7 +162,7 @@ def resolve(config, requested):
     scope = requested["scope"]
     keys(scope, {"system", "methods", "stop", "preparation_budgets", "execution_hosts", "pbs_reservations",
                  "adaptive_shots", "adaptive_price_calibration", "adaptive_kappa_planning", "adaptive_kappa", "widths_to_two",
-                 "q3_evaluation_policy", "exploratory_cost"}, "scope")
+                 "q3_evaluation_policy", "exploratory_cost", "matched_pr_price"}, "scope")
     try:
         settings = deepcopy(config["hchain"])
         if 'exploratory_cost' in scope:
@@ -189,6 +189,13 @@ def resolve(config, requested):
             if scope.get('adaptive_price_calibration') is False or settings.get('saved_price_screen'):
                 raise ValueError('Exploratory cost requires adaptive price calibration without a legacy price screen')
             settings['adaptive_price_calibration'] = True
+            settings.setdefault('matched_pr_price', True)
+        if 'matched_pr_price' in scope:
+            if type(scope['matched_pr_price']) is not bool:
+                raise ValueError('matched_pr_price must be a boolean')
+            settings['matched_pr_price'] = scope['matched_pr_price']
+        if settings.get('matched_pr_price') is True and settings.get('exploratory_cost') is not True:
+            raise ValueError('Matched PR prices require the Q3-first exploratory scope')
         from .rpe_release_registry import common_worker_policy
         policy = common_worker_policy(config.get("release_worker_policy"))
         if settings.get("pbs_nodes", 0) > 0 and "pbs_offline_search" in policy:
@@ -334,6 +341,7 @@ def resolve(config, requested):
         if settings.get('exploratory_cost') is True:
             problem['search']['exploratory_cost'] = True
             canonical['adaptive_price_calibration'] = True
+            canonical['matched_pr_price'] = settings['matched_pr_price']
         if "q3_evaluation_policy" in scope or settings.get('exploratory_cost') is True:
             from .rpe_q3_evaluation import BOUNDED, policy as evaluation_policy
             selected_evaluation = evaluation_policy(scope.get('q3_evaluation_policy', BOUNDED))
