@@ -1,0 +1,136 @@
+{
+  "system": "H8",
+  "run_id": "search-0308c30519e29bef930a",
+  "target_R": 86,
+  "anchors": [
+    {
+      "m": null,
+      "actual_step": {
+        "numerator": 3602879701896397,
+        "denominator": 36028797018963968
+      },
+      "id": "e1b72dcd5184f90ab628",
+      "system": "H8",
+      "method": "PR",
+      "formula": "2nd",
+      "prefix": 0,
+      "T": 0.1,
+      "delta": 0.1,
+      "q": 1,
+      "R_outer": 1,
+      "K": 2,
+      "calibration_only": true
+    },
+    {
+      "m": null,
+      "actual_step": {
+        "numerator": 3602879701896397,
+        "denominator": 36028797018963968
+      },
+      "id": "020d84156e83bc701bd9",
+      "system": "H8",
+      "method": "PR",
+      "formula": "2nd",
+      "prefix": 0,
+      "T": 0.2,
+      "delta": 0.1,
+      "q": 2,
+      "R_outer": 1,
+      "K": 2,
+      "calibration_only": true
+    },
+    {
+      "m": null,
+      "actual_step": {
+        "numerator": 3602879701896397,
+        "denominator": 36028797018963968
+      },
+      "id": "bfe8706f2fd4cbc06e19",
+      "system": "H8",
+      "method": "PR",
+      "formula": "2nd",
+      "prefix": 0,
+      "T": 0.1,
+      "delta": 0.1,
+      "q": 1,
+      "R_outer": 2,
+      "K": 2,
+      "calibration_only": true
+    },
+    {
+      "m": null,
+      "actual_step": {
+        "numerator": 3602879701896397,
+        "denominator": 36028797018963968
+      },
+      "id": "4486cf69ab6685219c0c",
+      "system": "H8",
+      "method": "PR",
+      "formula": "2nd",
+      "prefix": 0,
+      "T": 0.4,
+      "delta": 0.1,
+      "q": 4,
+      "R_outer": 2,
+      "K": 2,
+      "calibration_only": true
+    },
+    {
+      "m": 2,
+      "actual_step": {
+        "numerator": 3602879701896397,
+        "denominator": 36028797018963968
+      },
+      "id": "144eb7d9c6cd704c1a8b",
+      "system": "H8",
+      "method": "PR",
+      "formula": "2nd",
+      "prefix": 0,
+      "T": 0.4,
+      "delta": 0.1,
+      "q": 4,
+      "R_outer": 86,
+      "K": 2
+    }
+  ],
+  "holdouts": [
+    {
+      "m": null,
+      "actual_step": {
+        "numerator": 3602879701896397,
+        "denominator": 36028797018963968
+      },
+      "id": "f6b81fe8f88b79574cb4",
+      "system": "H8",
+      "method": "PR",
+      "formula": "2nd",
+      "prefix": 0,
+      "T": 0.9,
+      "delta": 0.1,
+      "q": 9,
+      "R_outer": 86,
+      "K": 2,
+      "calibration_only": true
+    },
+    {
+      "m": null,
+      "actual_step": {
+        "numerator": 3602879701896397,
+        "denominator": 36028797018963968
+      },
+      "id": "2cbe694d5fb92235f801",
+      "system": "H8",
+      "method": "PR",
+      "formula": "2nd",
+      "prefix": 0,
+      "T": 1.4000000000000001,
+      "delta": 0.1,
+      "q": 14,
+      "R_outer": 86,
+      "K": 2,
+      "calibration_only": true
+    }
+  ],
+  "rule": "At q9 use fixed forecast; independent prefixes 8/16/32. If fixed FAIL recalibrate with q9, then q14; if with-fit PASS stop.",
+  "cohort": "HCHAIN_STOP_REVIEW_20261205_H8_search-0308c30519e29bef930a"
+}

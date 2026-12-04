@@ -1,5 +1,7 @@
 # Validation status
 
+[H₂・H₄・H₆・H₈のRZ価格停止条件](docs/research/hchain_rz_stop_validation_20261205/README.md)。検証したFull PF・B0Iでは同一実刻みのq4停止後も独立実測と一致。H₆・H₈の高R PR-DFは対象R較正で点誤差が縮小し、q9・32経路の停止判定は保留。
+
 [H₂のRZ価格停止規則をq128で追加検証](docs/research/h2_rz_stop_validation_followup_20261203/README.md)。固定H₂ DF3・Qiskit 1.3.0。Full PF/B0Iの24系列はq4停止でq128と両軸一致。PR-DFは小qで高Rのずれを検出し、対象Rの追加較正で大きな点誤差を縮小。高R3条件の停止判定は保留。
 
 [H₂ RZ価格の停止q実測](docs/research/h2_rz_stop_validation_20261203/README.md)。固定H₂ DF3・Qiskit 1.3.0。Full PF/B0Iの24系列はq=4で停止しq=64のX/Y誤差0%。PR-DFの規則Bはq=4/6/32に停止し、固定Rと実探索Rの12条件中7件が5%以内、5件は経路分散を含め判定保留。
