@@ -1,8 +1,8 @@
-"""The common scaled-shot loop with the H4 boundary walk.
+"""Synthetic tests of the common scaled-shot selector loop.
 
-The digests were recorded from the separate H4 loop at ca2897cf32 (before the
-two loops were merged). Each covers the order of Q3 answers, dispatch waits
-and the final per-allocation statuses, reasons, minima and stop reason.
+H4_LOOP_DIGESTS were recorded from the separate H4 loop at ca2897cf32 (before
+the two loops were merged). Each covers the order of Q3 answers, dispatch
+waits and the final per-allocation statuses, reasons, minima and stop reason.
 """
 from fractions import Fraction
 from hashlib import sha256
@@ -158,3 +158,73 @@ H4_LOOP_DIGESTS = {
 @pytest.mark.parametrize('seed', sorted(H4_LOOP_DIGESTS))
 def test_common_loop_reproduces_the_former_h4_loop(seed):
     assert scientific_digest(seed) == H4_LOOP_DIGESTS[seed]
+
+
+def bounds(passed):
+    return (0, TAU) if passed else (2 * TAU, 3 * TAU)
+
+
+def fixed_answer(rule, queried=None):
+    def answer(row):
+        if queried is not None:
+            queried.append((row['configuration_id'], row['vector'][0]))
+        lo, up = bounds(rule(row))
+        return dict(status=O.PASS if up <= TAU else O.FAIL, MSE_lower=Fraction(lo), MSE_upper=Fraction(up),
+                    calls=1, source='SYNTHETIC')
+    return answer
+
+
+def priced(name, price, M=0, **extra):
+    return dict(configuration_id=name, M=M, name=name, method='FULL_PF', key={}, ready=True, needs=[],
+                prices=[Fraction(price)] * (2 * (M + 1)), **extra)
+
+
+@pytest.mark.parametrize('historical', [False, True])
+def test_progressive_lookahead_offers_sparse_points_only_after_every_head(historical):
+    policy = dict(M=[0], grid=dict(min_k=0, max_k=5, divisor=1), compare_paper=False)
+    if historical:
+        policy['adaptive_boundaries'] = True
+    runs = {}
+    for lookahead in (1, 3):
+        queried, waves = [], []
+        search = dict(scaled_shots=policy, progressive_scaled_q3=True, work_conserving_search=True,
+                      lookahead=lookahead, max_steps_per_method=100000)
+        result = S.run('FULL_PF', [priced('a', 1), priced('b', 2)], {}, None, search, TAU, None,
+                       answer_now=fixed_answer(lambda row: row['vector'][0] >= 88, queried),
+                       submit_standby=lambda head, rest: waves.append(
+                           (head and (head['configuration_id'], head['vector'][0]),
+                            [(r['configuration_id'], r['vector'][0]) for r in rest])))
+        runs[lookahead] = queried, waves, result['scaled_shots']['all_M_best']
+    # The step limit no longer disables lookahead. Every head (b at k=0)
+    # comes first; the next forward probes (k=2, k=4) of each series follow.
+    assert runs[3][1][0] == (('a', 11), [('b', 11), ('a', 44), ('b', 44), ('a', 176), ('b', 176)])
+    assert runs[1][1][0] == (('a', 11), [('b', 11)])
+    # Lookahead changes only what may run early: answers, order and minimum agree.
+    assert runs[3][0] == runs[1][0]
+    assert runs[3][2] == runs[1][2] and runs[3][2]['N_X'] == [88]
+
+
+def test_progressive_lookahead_keeps_the_head_and_follows_probe_order():
+    rows = [dict(smallest_grid_k=k, aliases=[dict(kind='GRID', k=k, divisor=1)]) for k in (-1, 0, 1, 2, 3, 4)]
+    policy = dict(grid=dict(min_k=-1, max_k=4, divisor=1))
+    heads = lambda limit, inc: [r['smallest_grid_k'] for r in
+                                S.progressive_grid_heads(rows, limit, policy, has_incumbent=inc)]
+    assert heads(1, False) == [-1] and heads(1, True) == [-1]
+    assert heads(6, False) == [-1, 0, 2, 4, 1, 3]
+    assert heads(6, True) == [-1, 0, 1, 2, 3, 4]
+    assert [r['smallest_grid_k'] for r in S.progressive_grid_heads(rows[2:], 1, policy, has_incumbent=False)] == [2]
+
+
+def test_leverage_evidence_uses_the_real_method_cost_cutoff_through_the_selector():
+    """A-1: run() builds and refreshes MethodCostCutoff; shared_limit must exist."""
+    policy = dict(M=[0, 1], grid=dict(min_k=0, max_k=2, divisor=1), compare_paper=False,
+                  balance_horizon_q3=True)
+    hchain = dict(price_status='SOURCE_BOUND_HCHAIN_PRICES')
+    published = []
+    result = S.run('FULL_PF', [priced('a', 1, **hchain), priced('b', 1, M=1, **hchain)], {}, None,
+                   dict(scaled_shots=policy), TAU, None,
+                   answer_now=fixed_answer(lambda row: False), external_incumbent={'cost': Fraction(10**6)},
+                   leverage_evidence_sink=lambda evidence: published.append(dict(evidence)))
+    assert result['incumbent_scope'] == 'METHOD_ACROSS_HORIZONS'
+    assert published and all(fact['limit'] == 10**6 for evidence in published for fact in evidence.values())
+    assert {key[0] for key in published[0]} == {'a', 'b'}

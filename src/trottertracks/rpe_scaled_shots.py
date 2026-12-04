@@ -185,19 +185,21 @@ def progressive_grid_heads(grid, limit, policy, *, has_incumbent):
     The unit allocation is the dense/sparse boundary. Keep skipped vectors
     pending. After finding a comparable PASS, or exhausting the forward probes,
     finish any remaining lower-cost points without inferring their MSE.
+
+    The first row is the series head. A lookahead limit appends the rows this
+    order would reach next if each earlier row failed. They are only unpruned
+    pending rows of this series; pruning and every decision stay with the head.
     """
     ordered = sorted(grid, key=lambda row: row['smallest_grid_k'])
     light = [row for row in ordered if row['smallest_grid_k'] <= 0]
-    if light:
-        return light[:limit]
+    sparse = ordered[len(light):]
     if not has_incumbent:
         first = max(0, policy['grid']['min_k'])
-        probes = [row for row in ordered if any(
-            alias['kind'] == 'GRID' and (alias['k'] - first) % PROGRESSIVE_K_STRIDE == 0
-            for alias in row['aliases'])]
-        if probes:
-            return probes[:1]
-    return ordered[:1]
+        probe = [any(alias['kind'] == 'GRID' and (alias['k'] - first) % PROGRESSIVE_K_STRIDE == 0
+                     for alias in row['aliases']) for row in sparse]
+        sparse = ([row for row, p in zip(sparse, probe) if p]
+                  + [row for row, p in zip(sparse, probe) if not p])
+    return (light + sparse)[:limit]
 
 
 def quarantine_conflict(check, key, row, answer, known, knowledge):
@@ -534,10 +536,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     budget = 0 if not science_approved else max_new
     # The queue spends no finite budget on optional points within a series.
     # For an unlimited run, preflight/dispatch can fill spare capacity ahead
-    # of the next decision. Selection still takes one head per series.
+    # of the next decision. Selection still takes one head per series. A
+    # selector step limit counts heads only; it does not size the lookahead.
     configured_depth = search.get('lookahead', 1)
     depth = (configured_depth if search.get('work_conserving_search') is True and budget is None
-             and type(configured_depth) is int and configured_depth > 1 and step_limit is None
+             and type(configured_depth) is int and configured_depth > 1
              and submit_standby is not None else 1)
 
     incumbent_revision = 0
@@ -989,19 +992,24 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if deferred and not draining:
                 standby.extend(r for r in heads if (r['configuration_id'], r['vector']) in deferred)
             standby += references
+            endgame = []
             if depth > 1 and not draining:
                 # Give every series its next point before opening a deeper
                 # layer. Within a series the cheapest unresolved points lead.
+                # A deeper sparse (k > 0) point of the progressive order only
+                # takes capacity left after every head and dense point, so
+                # with S series and F free slots each series gets at most
+                # ceil(F/S) of them.
                 from itertools import zip_longest
                 for layer in zip_longest(*(rows[1:] for rows in series)):
-                    standby.extend(sorted((r for r in layer if r is not None),
-                                          key=dispatch_order))
+                    for r in sorted((r for r in layer if r is not None), key=dispatch_order):
+                        (endgame if progressive and (r['smallest_grid_k'] or 0) > 0 else standby).append(r)
             if balance_horizons:
                 standby = list(balance_q3_horizons(standby, lambda row: row, estimate=estimate,
                                                         leverage=leverage if leverage_evidence else None))
             elif progressive:
                 standby.sort(key=dispatch_order)
-            submit_standby(choice, standby)
+            submit_standby(choice, standby + endgame)
         if not early_answer:
             answer = answer_now(choice) if answer_now is not None else (
                 backend.answer(choice) if backend is not None else None)
