@@ -2345,6 +2345,46 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(reused, [])  # one canonical durable event, not a duplicate progress row
         self.assertEqual(executor.store.result_reuses(), {task.job.name:'server1'})
 
+    def test_resumed_answer_of_adopted_result_opens_no_queue_write(self):
+        executor = self.executor()
+        proposal = self.proposal('adopted-before-resume')
+        task = self.enqueue(executor, 'adopted-before-resume')
+        executor.rpc('/v1/complete', self.completion(self.poll(executor)['assignments'][0]))
+        first = executor.for_method('PR_PAULI').answer(proposal)
+        self.close_one(executor)
+        resumed = self.executor()
+        # The first resumed answer records the one durable RESULT_REUSE.
+        resumed.for_method('PR_PAULI').answer(proposal)
+        writes = []
+        original = type(resumed.store)._connection
+        def counted(store, *, write=False, snapshot=False):
+            writes.append(write)
+            return original(store, write=write, snapshot=snapshot)
+        with patch.object(type(resumed.store), '_connection', counted):
+            again = resumed.for_method('PR_PAULI').answer(proposal)
+        self.assertNotIn(True, writes)
+        self.assertEqual(resumed.store.result_reuses(), {task.job.name: 'server1'})
+        self.assertEqual({k: again[k] for k in ('status', 'MSE_lower', 'MSE_upper')},
+                         {k: first[k] for k in ('status', 'MSE_lower', 'MSE_upper')})
+        import sqlite3
+        with sqlite3.connect(self.run/'distributed'/'QUEUE.sqlite3') as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE event='ADOPT'").fetchone()[0], 1)
+
+    def test_unadopted_completion_read_reports_adoption_timing(self):
+        executor = self.executor()
+        proposal = self.proposal('accepted-while-stopped')
+        self.enqueue(executor, 'accepted-while-stopped')
+        executor.rpc('/v1/complete', self.completion(self.poll(executor)['assignments'][0]))
+        self.close_one(executor)
+        view = self.executor().for_method('PR_PAULI')
+        view.recover_scaled_completions()
+        key = proposal['configuration_id'], proposal['vector']
+        self.assertEqual([k for k, _ in view.read_scaled_completions({key: proposal}.get)], [key])
+        events = [json.loads(line) for line in (self.run/'PROGRESS.jsonl').read_text().splitlines()]
+        timing, = [e for e in events if e['event'] == 'Q3_ADOPTED_HISTORY_RESTORED']
+        self.assertEqual((timing['adopted'], timing['restored'], timing['offered']), (1, 0, 1))
+        self.assertGreaterEqual(timing['seconds'], 0)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

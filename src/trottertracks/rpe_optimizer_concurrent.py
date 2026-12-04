@@ -1255,7 +1255,8 @@ class ConcurrentExecutor(O.Executor):
             jobs = tuple(self.state.scaled_completions[self.method])
             self.state.scaled_completions[self.method].clear()
             history = getattr(self.state,'scaled_adopted_history',{}).get(self.method,{})
-        restored=0
+        restored=adopted=0
+        began=time.monotonic()
         for job in jobs:
             replay=history.get(job)
             raw=(job/'OUTCOME.json').is_file()
@@ -1326,11 +1327,14 @@ class ConcurrentExecutor(O.Executor):
             if replay is None:
                 answer['calls'] = self.take_count(job)
                 self._adopt_answer(job, proposal, answer)
+                adopted+=1
             else:
                 restored+=1
             yield key, answer
-        if restored:
-            self.log(event='Q3_ADOPTED_HISTORY_RESTORED',restored=restored)
+        if restored or adopted:
+            # seconds includes the selector's own work between yielded results.
+            self.log(event='Q3_ADOPTED_HISTORY_RESTORED',restored=restored,adopted=adopted,
+                     offered=len(jobs),seconds=round(time.monotonic()-began,3))
 
 
     def _monitor(self):
@@ -7661,7 +7665,9 @@ class DistributedExecutor(ConcurrentExecutor):
                     return {k:v for k,v in O.jsonable(Fraction(value)).items() if k in ('numerator','denominator')}
                 summary=dict(status=answer['status'],MSE_lower=bound(answer['MSE_lower']),
                              MSE_upper=bound(answer['MSE_upper']))
-            if not self.store.adopt(current['job_id'],summary=summary):
+            # The row was just read from the same queue. An already adopted
+            # result needs no write transaction: adopt() would return False.
+            if current.get('adopted_epoch') is not None or not self.store.adopt(current['job_id'],summary=summary):
                 with self.state.cv:
                     self.state.scaled_completions[self.method].pop(job, None)
                 return

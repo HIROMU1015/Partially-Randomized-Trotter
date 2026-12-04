@@ -877,7 +877,16 @@ class HistoryCache:
                      context_changes={}, current_unresolved=[], evidence=[], scientific_calls=0, collection_calls=0,
                      indexed_out_of_scope=0, memory_hits=0, interrupted=False, process_decodes=0)
 
-        timings = dict(index_seconds=0., header_seconds=0., marker_seconds=0., payload_seconds=0.)
+        timings = dict(index_seconds=0., header_seconds=0., marker_seconds=0., payload_seconds=0.,
+                       validation_seconds=0., reuse_seconds=0.)
+        if record_reuse is not None:
+            record_reuse_now = record_reuse
+            def record_reuse(job):
+                began = time.monotonic()
+                try:
+                    record_reuse_now(job)
+                finally:
+                    timings['reuse_seconds'] += time.monotonic() - began
         def current_signature(job):
             began = time.monotonic()
             signature = _signature(job)
@@ -906,9 +915,11 @@ class HistoryCache:
             pending = {}
             if details or inventory is None:
                 return pending
+            # The canonical loop below checks the stop marker before every
+            # job. This speculative window needs only one shared-FS check.
+            if stopped is not None and stopped():
+                return pending
             for job, _ in batch:
-                if stopped is not None and stopped():
-                    break
                 if held and resolved_job(job) in held:
                     continue
                 # The lookahead is speculative. A matching cached context
@@ -1136,12 +1147,14 @@ class HistoryCache:
                                 # The canonical read still determines errors.
                                 decoded = None
                         previous = getattr(O._PREDECODED_OUTCOME, 'value', None)
+                        began = time.monotonic()
                         try:
                             if decoded is not None:
                                 O._PREDECODED_OUTCOME.value = (job, decoded)
                             record = executor.ingest_prior(job, proposal)
                         finally:
                             O._PREDECODED_OUTCOME.value = previous
+                            timings['validation_seconds'] += time.monotonic() - began
                         stats['validated_jobs'] += 1
                         if record['status'] not in (O.PASS, O.FAIL, 'INCONCLUSIVE'):
                             refused.append(dict(job=str(job), reason='PRIOR_Q3_PERSISTENCE_HOLD'
@@ -1188,6 +1201,11 @@ class HistoryCache:
         stats['cache_busy_writes'] = self._busy_writes
         if inventory is not None and stats['wall_seconds'] >= 2:
             executor.log(event='PRIOR_HISTORY_LOOKUP_TIMING', seconds=stats['wall_seconds'],
-                         scanned=stats['scanned_jobs'], memory_hits=stats['memory_hits'], **timings)
+                         scanned=stats['scanned_jobs'], memory_hits=stats['memory_hits'],
+                         cache_hits=stats['cache_hits'], validated=stats['validated_jobs'],
+                         invalidated=stats['invalidated_jobs'], parsed=stats['parsed_jobs'],
+                         process_decodes=stats['process_decodes'], known=stats['known_records'],
+                         refused=stats['refused_records'], context_changes=stats['context_changes'],
+                         interrupted=stats['interrupted'], **timings)
         self.stats_by_method[executor.method] = stats
         return known, refused, stats
