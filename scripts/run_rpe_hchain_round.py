@@ -1023,6 +1023,10 @@ class PredecessorQ3Recovery:
     A background import works on private copies of the candidate rows, routes
     and expected identities; join() merges them under the executor lock. The
     result, checks and failures are those of the ordinary synchronous import.
+    A restored task delivered before join() sees these routes as not yet
+    installed, like cases prepared in this RUN before install_ready(). Its
+    transfer-validation key holds the expected identity, so the selector's
+    answer after join() is re-ingested against the complete identity.
     """
     def __init__(self, history, plan, sources, run, rows, routes, expected, existing, *,
                  seed_aliases, input_cache, background):
