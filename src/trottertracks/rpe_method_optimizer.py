@@ -203,11 +203,12 @@ def _catalog_cache_key(root, source):
     commit = Reader(Path(root)).commit(source['commit'])
     if not _full_sha(commit):
         return None
-    from . import saved_rpe_cost_catalog
-    from .pf_optimizer_connection import read_source
-    code = hashlib.sha256(Path(saved_rpe_cost_catalog.__file__).read_bytes())
-    for function in (_CATALOG_REBUILD, read_source, blob):
-        code.update(inspect.getsource(function).encode())
+    # Whole modules: Catalog's PF evidence join reaches PF.hydrate and the
+    # pinned published API, not only read_source and blob.
+    from . import baseline_signal_pipeline, pf_optimizer_connection, saved_rpe_cost_catalog
+    code = hashlib.sha256(inspect.getsource(_CATALOG_REBUILD).encode())
+    for module in (saved_rpe_cost_catalog, pf_optimizer_connection, baseline_signal_pipeline):
+        code.update(Path(module.__file__).read_bytes())
     return hashlib.sha256(json.dumps(dict(schema=CATALOG_CACHE_SCHEMA, commit=commit, path=source['path'],
         selector=source.get('selector', []), code=code.hexdigest()), sort_keys=True).encode()).hexdigest()
 
