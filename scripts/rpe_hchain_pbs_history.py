@@ -639,7 +639,10 @@ def _ordered_receipts(rows, part, holds, transfer_cache):
         lanes=4
         if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1':
             from trottertracks.rpe_q3_resources import controller_metadata_workers
-            lanes=min(16,controller_metadata_workers(concurrent_producers=4))
+            try:
+                lanes=min(16,controller_metadata_workers(concurrent_producers=4))
+            except (OSError,ValueError,TypeError,KeyError):
+                pass  # Advisory sizing failure must not block exact history.
         transfer_cache.reader_lanes=lanes
     window = deque()
     with ThreadPoolExecutor(max_workers=lanes, thread_name_prefix='pbs-history-read') as pool:

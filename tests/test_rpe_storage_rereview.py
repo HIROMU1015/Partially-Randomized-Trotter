@@ -54,13 +54,16 @@ def test_ended_measurement_accepts_exact_abnormal_exit_without_permitting_cleanu
     session=run/'allocations/old';end=session/'SESSION_END.json'
     end.write_text(json.dumps({'reason':'WORKER_ERROR','returncode':1,'epoch':2}))
     assert S._ended_namespace_generation(run) is None
-    assert S._ended_namespace_generation(run,measurement=True)
-    end.unlink()
+    assert S._ended_namespace_generation(run,measurement=True) is None
     physical='a'*32
-    (session/'PILOT.json').write_text(json.dumps({'token':physical}))
+    (session/'PILOT.json').write_text(json.dumps({'token':physical,'managed_host':'pbs-fixture'}))
+    (session/'ALLOCATION.json').write_text(json.dumps({'job_id':'fixture'}))
+    assert S._ended_namespace_generation(run,measurement=True)
     proof=dict(token='old',physical_token=physical,job_id='fixture',job_state='F',job_name='RPE'+physical[:12])
     (session/'ALLOCATION_END.json').write_text(json.dumps(proof))
     assert S._ended_namespace_generation(run) is None
+    assert S._ended_namespace_generation(run,measurement=True)
+    end.unlink()
     assert S._ended_namespace_generation(run,measurement=True)
     (session/'ALLOCATION_END.json').write_text(json.dumps(dict(proof,job_id='other')))
     assert S._ended_namespace_generation(run,measurement=True) is None
@@ -84,11 +87,53 @@ def test_ended_controller_pack_subset_preserves_keep_and_linked_pack(tmp_path):
     original=S._packed_objects(pack)
     assert S._compact_unkept_controller_packs(pack,tmp_path,tmp_path,before_publish=lambda:False)==0
     assert len(list(pack.glob('*.pack')))==5
+    late=tmp_path/'late-linked.pack'
+    def add_link():
+        if not late.exists():
+            os.link(pack/(hashes[2]+'.pack'),late)
+        return True
+    assert S._compact_unkept_controller_packs(pack,tmp_path,tmp_path,before_publish=add_link)==0
+    assert len(list(pack.glob('*.pack')))==5
+    assert late.samefile(pack/(hashes[2]+'.pack'))
+    late.unlink()
     assert S._compact_unkept_controller_packs(pack,tmp_path,tmp_path,before_publish=lambda:True)>0
     assert S._packed_objects(pack)==original
     assert len(list(pack.glob('*.pack')))==3
     assert {p.name:p.stat().st_ino for p in pack.iterdir() if p.stem in hashes[:2]}==protected
     assert git('cat-file','blob',shared.decode())==b'shared payload'*10000
+
+
+def test_ended_controller_compaction_holds_all_part_locks_and_checks_generation(tmp_path,monkeypatch):
+    namespace=tmp_path/'molecules/H4'/('a'*20);ends(namespace)
+    pack=namespace/'independent-search/.git/objects/pack';pack.mkdir(parents=True)
+    parts=[]
+    for name in ('one','two'):
+        part=namespace/'independent-search/parts'/name;part.mkdir(parents=True)
+        (part/'OWNER.lock').touch()
+        (part/'STOP_REQUESTED.json').write_text(json.dumps({'reason':'PBS_BLOCK_HANDOFF'}))
+        parts.append(part)
+    local=tmp_path/'local';local.mkdir();scratch=tmp_path/'scratch';scratch.mkdir()
+    monkeypatch.setenv('PBS_JOBFS',str(local))
+    monkeypatch.setattr(S,'_local_storage_roots',lambda roots:True)
+    calls=[]
+    def compact(directory,scratch_root,local_root,*,before_publish):
+        calls.append(directory)
+        assert local_root==local
+        for part in parts:
+            with (part/'OWNER.lock').open('rb') as owner:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert before_publish()
+        (namespace/'allocations/new').mkdir()
+        assert not before_publish()
+        return 0
+    monkeypatch.setattr(S,'_compact_unkept_controller_packs',compact)
+    with (parts[1]/'OWNER.lock').open('rb') as owner:
+        fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert S._compact_ended_controller_packs(namespace,scratch,())==0
+    assert not calls
+    assert S._compact_ended_controller_packs(namespace,scratch,())==0
+    assert calls==[pack]
 
 
 def test_impossible_proactive_watermark_preserves_dp_cache_until_actual_pressure(tmp_path,monkeypatch):
@@ -121,9 +166,18 @@ def test_impossible_proactive_watermark_preserves_dp_cache_until_actual_pressure
     assert not calls
     assert S.reclaim_from_measurement(policy,measured,**kwargs)['evicted_prefix_checkpoints']==0
     assert archives==[spool.parent]  # no repeated zero-saving active scans
+    # A backwards wall-clock adjustment must not prolong the fallback
+    # cooldown. The original same-boot monotonic stamp is authoritative.
+    marker=control/'STORAGE_ACTIVE_RECONCILE.json'
+    record=json.loads(marker.read_bytes())
+    record.update(epoch=100000,maintenance_clock=dict(clock_id='fixture',monotonic=1,epoch=100000))
+    marker.write_text(json.dumps(record))
+    monkeypatch.setattr(S,'stamp',lambda:dict(clock_id='fixture',monotonic=2000,epoch=1000))
+    assert S.reclaim_from_measurement(policy,measured,**kwargs)['evicted_prefix_checkpoints']==0
+    assert archives==[spool.parent,spool.parent]
     assert S.reclaim_from_measurement(policy,dict(measured,used_bytes=95*GIB),**kwargs)['evicted_prefix_checkpoints']==1
     assert len(calls)==1
-    assert archives==[spool.parent,spool.parent]  # real admission pressure still permits work
+    assert archives==[spool.parent,spool.parent,spool.parent]  # real admission pressure still permits work
 
 
 def test_ended_subtotal_reuse_has_generation_and_time_bounds(tmp_path, monkeypatch):

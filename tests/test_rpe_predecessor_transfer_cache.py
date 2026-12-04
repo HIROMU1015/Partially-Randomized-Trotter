@@ -297,6 +297,17 @@ def test_ordered_history_receipts_reuse_warm_cache_and_reject_changed_original(t
     assert peak > 1
     assert (cache.hits,cache.misses)==(len(rows),0) and not cache.dirty
     assert path.read_bytes()==saved
+    # Resource sizing is advisory. A large PBS allocation can overlap
+    # additional exact reads; a failed resource probe retains the old bound.
+    from trottertracks import rpe_q3_resources as resources
+    with patch.dict(H.os.environ,{'RPE_PBS_INDEPENDENT_PREPARATION':'1'}):
+        for sizing,expected_lanes in ((12,12),(OSError('fixture probe failure'),4)):
+            with patch.object(resources,'controller_metadata_workers',
+                              side_effect=sizing if isinstance(sizing,Exception) else None,
+                              return_value=sizing):
+                sized=H.TransferValidationCache(path)
+                assert list(H._ordered_receipts(rows,part,{},sized))==serial
+                assert sized.reader_lanes==expected_lanes
     # Even a later result's changed original must fail; no later evidence
     # can be used merely because another thread completed first.
     (rows[7][2]/'OUTCOME.json').write_text('corrupted')

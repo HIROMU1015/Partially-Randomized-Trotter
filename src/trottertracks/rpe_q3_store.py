@@ -1008,10 +1008,12 @@ class JobStore:
             state='QUEUED' if available or retain_queued else 'CANCELLED'
             if not same(raw) or raw['state']!=state:
                 if raw['eligibility']!=persistent or raw['state']!=state:
-                    db.execute('UPDATE jobs SET eligibility=?,state=?,updated_epoch=? WHERE job_id=?',(persistent,state,time.time(),job_id))
                     if state=='CANCELLED':
-                        db.execute("UPDATE jobs SET detail=json_set(detail,'$.cancellation',json(?)) WHERE job_id=?",
-                                   (canonical(dict(reason='HOST_ELIGIBILITY_HOLD')),job_id))
+                        db.execute("UPDATE jobs SET eligibility=?,state=?,updated_epoch=?,"
+                                   "detail=json_set(detail,'$.cancellation',json(?)) WHERE job_id=?",
+                                   (persistent,state,time.time(),canonical(dict(reason='HOST_ELIGIBILITY_HOLD')),job_id))
+                    else:
+                        db.execute('UPDATE jobs SET eligibility=?,state=?,updated_epoch=? WHERE job_id=?',(persistent,state,time.time(),job_id))
                 if self.split_eligibility and raw['eligibility_ephemeral']!=transient:
                     self._write_eligibility_ephemeral(db,job_id,transient)
                 data=encoded.encode();key=hashlib.sha256(data).hexdigest()
@@ -1053,7 +1055,7 @@ class JobStore:
             if old['state'] != 'QUEUED':
                 return False
             cancellation=dict(cancellation or {})
-            cancellation.setdefault('reason','SPECULATION_RETIRED')
+            cancellation.setdefault('reason','UNSTARTED_RESERVATION_RETIRED')
             detail = json.loads(old['detail'])
             detail['cancellation'] = cancellation
             db.execute("UPDATE jobs SET state='CANCELLED',updated_epoch=?,detail=? WHERE job_id=?",

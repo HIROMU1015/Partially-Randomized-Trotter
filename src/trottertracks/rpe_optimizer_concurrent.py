@@ -692,11 +692,11 @@ class ConcurrentExecutor(O.Executor):
                    'COLLECTED_OUTCOME.json','COLLECT_SUPERVISION.json','LAUNCH.json')
             paths=[job/name for name in names]
             if not (job/'LAUNCH.json').is_file():
-                # An exported job's accepted-owner record can come from either
-                # manifest or the live SQLite index (including WAL/journal).
-                root=job.parents[2]
-                paths.extend(root/name for name in ('RESULTS.json','RESULTS.sqlite3',
-                    'RESULTS.sqlite3-wal','RESULTS.sqlite3-journal'))
+                # The accepted-owner record belongs to a mutable export
+                # manifest/index. Same-size writes can share stat fields,
+                # so never skip the current owner record and exact receipt
+                # check merely because a positive proof was memoized.
+                return None
             evidence=[]
             for path in paths:
                 try:
@@ -991,7 +991,7 @@ class ConcurrentExecutor(O.Executor):
                         and task.rule['kind'] != 'preparation' and identity(task.proposal) in keys):
                     decision = reasons.get(identity(task.proposal))
                     if decision is None:
-                        self._cancel(task)
+                        self._cancel(task,cancellation=dict(reason='ALLOCATION_RETIRED_BY_SELECTOR'))
                     else:
                         self._cancel(task, cancellation=O.jsonable(decision))
 
@@ -1596,7 +1596,8 @@ def stale_max_width_readiness(store,pending,states):
         if state not in (None,'QUEUED','CANCELLED'):continue
         row=store.row(job)
         if row and row.get('attempt_id') is not None:continue
-        if state=='QUEUED' and not store.cancel(row['method'],job):continue
+        if state=='QUEUED' and not store.cancel(row['method'],job,cancellation=dict(
+                reason='STALE_OR_DUPLICATE_PREPARATION_INPUT')):continue
         retired.append(job)
     return retired
 
@@ -1884,7 +1885,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     if (row['state']=='QUEUED' and row.get('attempt_id') is None
                             and (max_width_signal_missing_frozen_input(row['request']) or
                                  existing is not None and existing['job_id'] != row['job_id'])):
-                        self.store.cancel(row['method'],row['job_id'])
+                        self.store.cancel(row['method'],row['job_id'],cancellation=dict(
+                            reason='STALE_OR_DUPLICATE_PREPARATION_INPUT'))
                         self.store.save_preparation_readiness({row['job_id']:None})
                         self.preparation_pending.pop(row['job_id'],None)
                         continue
@@ -5346,10 +5348,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 if owner is not None and owner['job_id'] != job_id:
                     if row is not None and row['state'] == 'QUEUED':
                         task = self.state.tasks.get(self.run_dir/'jobs'/method/job_id)
+                        cancellation=dict(reason='PREPARATION_REUSE_NUMERICAL_OWNER',original_job=owner['job_id'])
                         if task is not None and task.status == 'QUEUED':
-                            self._cancel(task)
+                            self._cancel(task,cancellation=cancellation)
                         else:
-                            self.store.cancel(method, job_id)
+                            self.store.cancel(method, job_id,cancellation=cancellation)
                     self.discard_pending_preparation(job_id)
                     self.log(event='PREPARATION_REUSE_NUMERICAL_OWNER', job=job_id,
                              original_job=owner['job_id'], stage=preparation['stage'])
@@ -6003,6 +6006,8 @@ class DistributedExecutor(ConcurrentExecutor):
         if row and row['state'] == 'QUEUED' and row['detail'].get('prelaunch_recovery') is True:
             super()._cancel(task, retained='PRELAUNCH_QUEUE_RETAINED')  # preserve the original reservation for the next Resume
             return
+        cancellation=dict(cancellation or {})
+        cancellation.setdefault('reason','SPECULATION_RETIRED')
         if self.store.cancel(task.view.method, task.job.name, cancellation=cancellation):
             super()._cancel(task, cancellation=cancellation)
 

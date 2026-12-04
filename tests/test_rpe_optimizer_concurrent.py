@@ -154,6 +154,12 @@ class SchedulerTests(unittest.TestCase):
                 reader = types.SimpleNamespace(read=lambda loc: {'signal': loc['commit']})
                 with patch.object(O, 'Reader', return_value=reader):
                     self.assertIsNone(ex.prior_job(proposal))
+                    # A previously positive owner proof must not survive a
+                    # changed export record, even if same-size and same tick.
+                    publish(dict(evidence, receipt_sha256=dict(evidence['receipt_sha256'], **{'OUTCOME.json':'0'*64})))
+                    self.assertEqual(ex.prior_job(proposal),job)
+                    publish(evidence)
+                    self.assertIsNone(ex.prior_job(proposal))
                     (job/'STOP.json').touch()
                     self.assertEqual(ex.prior_job(proposal), job)
                     (job/'STOP.json').unlink()
@@ -670,7 +676,7 @@ def test_finished_prior_owner_memo_revalidates_changed_receipts_and_respects_new
         assert not view._ended_incompatible_prior(job,dict(prop,vector=(1,3)))
 
 
-def test_finished_prior_owner_memo_checks_export_record_and_route_each_time(tmp_path):
+def test_finished_prior_owner_checks_export_record_and_route_each_time(tmp_path):
     from trottertracks.rpe_plan_history_cache import HistoryInventory
     root=tmp_path/'old';job=root/'jobs/FULL_PF/job';job.mkdir(parents=True)
     (job/'REQUEST.json').write_text(json.dumps(dict(method='FULL_PF',request_id='job',
@@ -691,17 +697,22 @@ def test_finished_prior_owner_memo_checks_export_record_and_route_each_time(tmp_
          patch.object(view,'_prior_completed_receipt',wraps=view._prior_completed_receipt) as proof:
         assert view.prior_job(prop) is None
         assert view.prior_job(prop) is None
-        assert proof.call_count==1 and route.call_count==2
+        assert proof.call_count==2 and route.call_count==2
         # A missing Git object was restored; the exact route now matches.
         route.return_value=True
         assert view.prior_job(prop)==job
+        assert proof.call_count==2
         route.return_value=False
+        original=manifest.read_text()
+        manifest.write_text(original.replace(hashes['REQUEST.json'], '0'*64))
+        assert view.prior_job(prop)==job  # same size, but a changed receipt hash
+        assert proof.call_count==3
         manifest.write_text('{}')
         assert view.prior_job(prop)==job  # not proven ended any more
-        assert proof.call_count==2
+        assert proof.call_count==4
 
 
-def test_finished_prior_owner_memo_rechecks_sqlite_wal_export_changes(tmp_path):
+def test_finished_prior_owner_rechecks_sqlite_wal_export_changes(tmp_path):
     import sqlite3
     from contextlib import closing
     from trottertracks.rpe_plan_history_cache import HistoryInventory
@@ -725,9 +736,9 @@ def test_finished_prior_owner_memo_rechecks_sqlite_wal_export_changes(tmp_path):
         with patch.object(view,'_prior_completed_receipt',wraps=view._prior_completed_receipt) as proof:
             assert view._ended_incompatible_prior(job,prop)
             assert view._ended_incompatible_prior(job,prop)
-            assert proof.call_count==1
+            assert proof.call_count==2
             # Only the authoritative export index is altered; the job's
             # REQUEST, outcome and exit receipt stay byte-identical.
             db.execute('UPDATE results SET record=? WHERE key=?',('{}','FULL_PF/job'));db.commit()
             assert not view._ended_incompatible_prior(job,prop)
-            assert proof.call_count==2
+            assert proof.call_count==3

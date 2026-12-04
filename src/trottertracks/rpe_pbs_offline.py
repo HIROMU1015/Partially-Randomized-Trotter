@@ -53,8 +53,11 @@ def open_delta_export(directory):
 
 
 @lru_cache(maxsize=4)
-def _export_manifest_snapshot(path, revision):
-    return json.loads(path.read_bytes())
+def _export_manifest_snapshot(raw):
+    # Metadata timestamps are not a content identity: in-place same-size
+    # writes may share even nanosecond stat fields on a shared filesystem.
+    # Reuse parsing only for the actual bytes, not the previous file stat.
+    return json.loads(raw)
 
 
 def independent_q3_export_record(job):
@@ -75,8 +78,15 @@ def independent_q3_export_record(job):
             with closing(sqlite3.connect(index.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
                 row = db.execute('SELECT record FROM results WHERE key=?', (key,)).fetchone()
             return json.loads(row[0]) if row is not None else None
-        revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-        return _export_manifest_snapshot(manifest, revision).get(key)
+        identity=lambda value:(value.st_dev,value.st_ino,value.st_size,value.st_mtime_ns,value.st_ctime_ns)
+        with manifest.open('rb') as stream:
+            opened=os.fstat(stream.fileno())
+            raw=stream.read()
+            after=os.fstat(stream.fileno())
+        if (identity(info)!=identity(opened) or identity(opened)!=identity(after)
+                or identity(after)!=identity(manifest.stat())):
+            return None  # changed publication; retry the ordinary owner read
+        return _export_manifest_snapshot(raw).get(key)
     except (OSError, ValueError, AttributeError, sqlite3.Error):
         return None
 

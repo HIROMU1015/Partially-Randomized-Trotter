@@ -57,8 +57,8 @@ def test_unclaimed_speculative_cancellation_records_explicit_reason(tmp_path):
     store=JobStore(tmp_path/'queue.sqlite3')
     assert store.reserve('PR_DF','fixture',{'request_id':'fixture','method':'PR_DF','route':{'kind':'artificial'}},1,True)
     assert store.cancel('PR_DF','fixture')
-    assert store.row('fixture')['detail']['cancellation']=={'reason':'SPECULATION_RETIRED'}
-    assert store.events()[-1]['detail']['cancellation']=={'reason':'SPECULATION_RETIRED'}
+    assert store.row('fixture')['detail']['cancellation']=={'reason':'UNSTARTED_RESERVATION_RETIRED'}
+    assert store.events()[-1]['detail']['cancellation']=={'reason':'UNSTARTED_RESERVATION_RETIRED'}
 
 class StoreTests(unittest.TestCase):
     def setUp(self):

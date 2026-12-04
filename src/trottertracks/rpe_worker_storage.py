@@ -2819,12 +2819,30 @@ def _checked_ended_namespace_generation(run, *, measurement=False):
             return False
         end_path=directory/'SESSION_END.json'
         start_path=directory/'SESSION_START.json'
-        if measurement and not end_path.is_file():
+        if end_path.is_symlink() or start_path.is_symlink():
+            return False
+        end=read(end_path) if end_path.is_file() else {}
+        reason,code=end.get('reason'),end.get('returncode')
+        if reason=='DETACHED_BEFORE_START':
+            if start_path.exists():
+                return False
+            generation.append([directory.name,end_path.stat().st_mtime_ns,None])
+            continue
+        start=read(start_path)
+        if not start.get('job_id'):
+            return False
+        if (reason=='WORKER_EXIT' and type(code) is int and code==0
+                and start['epoch']<=end['epoch']):
+            generation.append([directory.name,end_path.stat().st_mtime_ns,start_path.stat().st_mtime_ns])
+            continue
+        if not measurement:
+            return False
+        proof_path=directory/'ALLOCATION_END.json'
+        binding_path=directory/'PILOT.json'
+        if proof_path.is_file():
             # A scheduler-proved allocation end is adequate for bounded
             # subtotal reuse. It is not a successful ownership/cleanup seal.
-            proof_path=directory/'ALLOCATION_END.json'
-            binding_path=directory/'PILOT.json'
-            proof,binding,start=map(read,(proof_path,binding_path,start_path))
+            proof,binding=map(read,(proof_path,binding_path))
             physical=binding['token']
             if (not re.fullmatch(r'[0-9a-f]{32}',physical)
                     or proof.get('token')!=directory.name or proof.get('physical_token')!=physical
@@ -2834,20 +2852,19 @@ def _checked_ended_namespace_generation(run, *, measurement=False):
             generation.append([directory.name,'ALLOCATION_END',*[p.stat().st_mtime_ns
                 for p in (proof_path,binding_path,start_path)]])
             continue
-        end = read(end_path)
-        if end.get('reason') == 'DETACHED_BEFORE_START':
-            if start_path.exists():
+        if reason=='WORKER_ERROR' and type(code) is int and code!=0 and start['epoch']<=end['epoch']:
+            # A managed keeper writes WORKER_ERROR only after waitpid has
+            # reaped all detached children. A direct/unknown legacy worker
+            # error by itself is not a sufficient cold-scope proof.
+            allocation_path=directory/'ALLOCATION.json'
+            binding,allocation=map(read,(binding_path,allocation_path))
+            if (not re.fullmatch(r'[0-9a-f]{32}',binding.get('token',''))
+                    or not binding.get('managed_host') or allocation.get('job_id')!=start['job_id']):
                 return False
-            generation.append([directory.name,end_path.stat().st_mtime_ns,None])
+            generation.append([directory.name,'MANAGED_WORKER_ERROR',*[p.stat().st_mtime_ns for p in
+                (end_path,start_path,binding_path,allocation_path)]])
             continue
-        start = read(start_path)
-        reason,code=end.get('reason'),end.get('returncode')
-        terminal=(reason=='WORKER_EXIT' and type(code) is int and code==0
-                  or measurement and reason=='WORKER_ERROR' and type(code) is int and code!=0)
-        if (not terminal
-                or not start.get('job_id') or start['epoch'] > end['epoch']):
-            return False
-        generation.append([directory.name,end_path.stat().st_mtime_ns,start_path.stat().st_mtime_ns])
+        return False
     return generation
 
 
@@ -2890,6 +2907,11 @@ def _compact_unkept_controller_packs(directory, scratch_root, local_root, *, bef
         return 0
     def identity(info):
         return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_mode)
+    def unchanged_private_subset():
+        # A new hardlink created during staging must also protect the
+        # original pack path, not merely its surviving external inode.
+        return all((current:=(directory/name).lstat()).st_nlink==1
+                   and identity(current)==identity(entries[name]) for name in selected)
     stop=getattr(_storage_thread,'stop',None)
     def verified_copy(src,dst,original=None):
         digest=hashlib.sha256()
@@ -2916,7 +2938,7 @@ def _compact_unkept_controller_packs(directory, scratch_root, local_root, *, bef
             raise ValueError('Compacted controller pack objects differ')
         if len(list(stage.glob('*.pack')))>=sum(n.endswith('.pack') for n in selected):
             return 0
-        if storage_stopping() or not before_publish():
+        if storage_stopping() or not before_publish() or not unchanged_private_subset():
             return 0
         if shutil.disk_usage(scratch_root).free < sum(p.stat().st_size for p in stage.iterdir()):
             return 0
@@ -2933,7 +2955,7 @@ def _compact_unkept_controller_packs(directory, scratch_root, local_root, *, bef
                             raise ValueError('Compacted pack collides with a protected component')
                     target.unlink()
                 os.link(directory/name,target)
-            if storage_stopping() or not before_publish():
+            if storage_stopping() or not before_publish() or not unchanged_private_subset():
                 return 0
             return max(0,_publish_compacted_pack_set(publish,directory,entries))
 
@@ -2950,7 +2972,7 @@ def _compact_ended_controller_packs(namespace, scratch_root, excluded):
         return 0
     candidates=(os.environ.get('PBS_JOBFS'),os.environ.get('TMPDIR'),'/tmp')
     local_root=next((Path(p).resolve() for p in candidates if p and Path(p).is_dir()
-                     and _local_storage_roots([p]) and not Path(p).resolve().is_relative_to(namespace)),None)
+                     and _local_storage_roots([p]) and not Path(p).resolve().is_relative_to(namespace.parent)),None)
     if local_root is None:
         return 0
     try:
@@ -3164,14 +3186,19 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
             # reconciliation and active legacy delivery archives.
             reconcile_marker = Path(policy['sample_path']).with_name('STORAGE_ACTIVE_RECONCILE.json')
             try:
+                before_reconcile=reconcile_marker.stat()
                 previous_reconcile = json.loads(reconcile_marker.read_bytes())
             except (OSError,ValueError):
+                before_reconcile=None
                 previous_reconcile = {}
             if not isinstance(previous_reconcile,dict):
                 previous_reconcile = {}
             active_reconcile_checked = (not storage_stopping() and (
                 previous_reconcile.get('namespace') != str(namespace)
-                or time.time()-previous_reconcile.get('epoch',0) >= 1800))
+                or previous_reconcile.get('epoch',0)==0
+                or before_reconcile is None
+                or fixed_sample_age(reconcile_marker,before_reconcile,previous_reconcile,
+                                    max_age=1800,clock_field='maintenance_clock',epoch_field='epoch') is None))
             actual_pressure=(measured.get('reason') in ('STORAGE_LIMIT_REACHED','FILESYSTEM_SPACE_LOW')
                              or type(measured.get('used_bytes')) is int and
                              measured['used_bytes']>=independent_reserve_boundary(policy['limit_bytes'],measured))
@@ -3213,7 +3240,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
             if target_bytes > sum(extra.values()) and not storage_stopping():
                 ended = []
                 history_changed=False
-                now=time.time()
+                clock=stamp();now=clock['epoch']
                 for run in molecule.iterdir():
                     if run == namespace or not run_molecule(run) or _overlaps_exclusion(run,exclusions):
                         continue
@@ -3224,7 +3251,11 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     previous = history.get(name,{})
                     if not isinstance(previous,dict) or previous.get('generation')!=generation:
                         previous = dict(generation=generation,epoch=0,complete=False)
-                    checked = previous.get('epoch',0)
+                    previous_clock=previous.get('maintenance_clock') or {}
+                    comparable=(isinstance(previous_clock,dict) and previous_clock.get('clock_id')==clock['clock_id']
+                                and type(previous_clock.get('monotonic')) in (int,float)
+                                and 0<=previous_clock['monotonic']<=clock['monotonic'])
+                    checked=previous_clock['monotonic'] if comparable else 0
                     # Remember last detailed measurements only as an advisory
                     # ordering hint. A joint du of the whole molecule has no
                     # per-RUN totals; it must not erase useful prior ordering.
@@ -3243,7 +3274,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     # A complete pass with no more verified savings is cold;
                     # a partial pass gets another turn after the other RUNs.
                     delay = 21600 if previous.get('complete') else 300 if previous.get('made_progress') else 1800
-                    if now-checked >= delay:
+                    if not comparable or clock['monotonic']-checked >= delay:
                         # Largest previously unscanned namespace first, then
                         # rotate by last check so small RUNs cannot starve.
                         ended.append((checked,-size,name,generation))
@@ -3255,12 +3286,15 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     old = history.get(name,{})
                     remembered = ({k:old[k] for k in ('observed_bytes','observed_epoch') if k in old}
                                   if isinstance(old,dict) and old.get('generation')==generation else {})
-                    history[name] = dict(remembered,generation=generation,epoch=now,complete=False)
+                    history[name] = dict(remembered,generation=generation,epoch=now,
+                                         maintenance_clock=clock,complete=False)
                     atomic_json(history_marker,history)
                     old_delivery_progress = False
                     old_delivery_bytes = 0
-                    extra['reclaimed_ended_controller_pack_bytes']=_compact_ended_controller_packs(
-                        selected_ended,lock.parent,exclusions)
+                    extra['reclaimed_ended_controller_pack_bytes']=(
+                        _compact_ended_controller_packs(selected_ended,lock.parent,exclusions)
+                        if not any(lock.parent.resolve().is_relative_to(Path(root).resolve()) for root in roots)
+                        else 0)
                     publish_progress('ENDED_CONTROLLER_PACKS')
                     for part in sorted(selected_ended.glob('independent-search/parts/*')):
                         if storage_stopping():
@@ -3293,7 +3327,9 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                 reconciled = _reconcile_transferred_workspaces(policy,spools)
                 # Continue promptly if the fallback actually found omissions.
                 saved = bool(reconciled.get('copied_files') or reconciled.get('shared_bytes') or active_delivery_bytes)
-                atomic_json(reconcile_marker,dict(namespace=str(namespace),epoch=0 if saved else time.time()))
+                checked_clock=stamp()
+                atomic_json(reconcile_marker,dict(namespace=str(namespace),epoch=0 if saved else checked_clock['epoch'],
+                            **({} if saved else dict(maintenance_clock=checked_clock))))
                 publish_progress('ACTIVE_RECONCILE',**{k:v for k,v in reconciled.items() if k!='status'})
             else:
                 candidates = []
@@ -3365,7 +3401,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                               -result.get('reclaimed_ended_metadata_bytes',0)
                               -result.get('reclaimed_ended_worker_source_bytes',0))
             if scoped:
-                history[str(selected_ended)].update(epoch=time.time(),
+                checked_clock=stamp()
+                history[str(selected_ended)].update(epoch=checked_clock['epoch'],maintenance_clock=checked_clock,
                     complete=not storage_stopping() and not result.get('ended_history_deferred')
                     and not old_delivery_progress and bytes_freed < estimated-goal,
                     made_progress=bool(bytes_freed or extra.get('reclaimed_ended_controller_pack_bytes')

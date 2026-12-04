@@ -1889,6 +1889,7 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     calls=[]
     hold=True
     fail_prepare=True
+    fail_observe=False
     heartbeat_fresh=True
     end=dict(reason='WORKER_EXIT',returncode=0,epoch=2)
     def start(h):
@@ -1900,6 +1901,8 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
             calls.append(('apply' if '--apply' in cmd else 'probe',h))
             if token==old[h][3]['token']:
                 return json.dumps(dict(start=start(h),end=end if not hold else None,staged_release_ready=True))
+            if fail_observe and h==hosts[0] and '--wait-attach' in cmd:
+                raise subprocess.TimeoutExpired('synthetic attached observation',1)
             return json.dumps(dict(start=start(h),end=None,applied=dict(token=token),
                 fresh_heartbeat=heartbeat_fresh,
                 state=dict(source_sha=update['worker_source'],independent_active=True)))
@@ -1963,6 +1966,17 @@ def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     calls.clear()
     assert rollout.rollout(args)['status']=='ATTACH_PENDING'
     assert not any(c[0] in ('prepare','drain','publish','apply') for c in calls)
+    # A follow-up observation on an already attached session may lose its
+    # connection. Preserve its preflight and every other host's report.
+    heartbeat_fresh=True;fail_observe=True;args.attach_wait_seconds=1
+    calls.clear()
+    observed=rollout.rollout(args)
+    assert observed['status']=='ATTACH_HOLD'
+    assert observed['sessions'][hosts[0]]['error']
+    assert observed['sessions'][hosts[0]]['applied']['token']==new[hosts[0]][3]['token']
+    assert set(observed['sessions'])==set(hosts)
+    assert not any(c[0] in ('prepare','drain','publish','apply') for c in calls)
+    fail_observe=False
     args.node[0]=hosts[0]+'=different.test@node0'
     calls.clear()
     with pytest.raises(ValueError,match='inventoried PBS reservations'):
@@ -2139,6 +2153,39 @@ def test_fleet_rollout_plans_once_and_runs_distinct_groups(tmp_path,monkeypatch)
                   'H6':{'prior':'b','output':'new-b','node':['local=1.test@node']}})
     with pytest.raises(ValueError,match='distinct RUNs'):
         R.fleet_rollout(args)
+
+
+def test_fleet_stages_fixed_runtime_once_before_any_drain(tmp_path,monkeypatch):
+    import rpe_pbs_rollout as R
+    manifest=tmp_path/'fleet.json'
+    put(manifest,{'H4':{'prior':'a','output':'new-a','node':['local=1.test@node1']},
+                  'H6':{'prior':'b','output':'new-b','node':['local=2.test@node2']}})
+    release=tmp_path/'update.json';put(release,dict(worker_source='a'*40,worker_root='/fixed/runtime'))
+    events=[]
+    def rollout(args):
+        if args.execute:
+            assert ('stage','1.test') in events
+            assert args.stage_runtime is False
+            events.append(('drain',args.prior.name))
+        return dict(status='INDEPENDENT_ACTIVE' if args.execute else 'PLAN_ONLY',
+                    run=str(args.prior),prepared=False,
+                    nodes={'local':tuple(args.node[0].split('=')[1].split('@'))})
+    def packets(path):
+        path.mkdir(exist_ok=True)
+        put(path/'OFFLINE_PLAN.json',dict(settings=dict(interpreter='/fixed/python')))
+        return {'local':('local',path,dict(ssh_alias='fixture',destination='/fixed/inbox/token'),
+                         dict(token='token'),'/fixed/root')}
+    monkeypatch.setattr(R,'rollout',rollout)
+    monkeypatch.setattr(R,'packet_rows',packets)
+    monkeypatch.setattr(R,'compute',lambda *a,**k:json.dumps(dict(start=dict(job_id='1.test'),staged_release_ready=False)))
+    monkeypatch.setattr(R,'stage_runtime',lambda args,update,alias,binding,interpreter:
+                        events.append(('stage',binding[0])) or {'status':'STAGED'})
+    args=SimpleNamespace(fleet_plan=manifest,execute=True,stage_runtime=True,
+                         release_file=release,remote_release_file=Path('/fixed/UPDATE.json'))
+    assert R.fleet_rollout(args)['status']=='FLEET_INDEPENDENT_ACTIVE'
+    assert events[0]==('stage','1.test')
+    assert events.count(('stage','1.test'))==1
+    assert set(events[1:])=={('drain','a'),('drain','b')}
 
 
 def test_rollout_stage_cleans_only_its_private_input(tmp_path):

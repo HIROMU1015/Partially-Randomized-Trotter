@@ -373,18 +373,20 @@ def rollout(args):
 
     def apply_one(host):
         row = rows[host]
-        if prepared:
-            previous = probes[host]
-            if previous.get('hold') or previous.get('end'):
-                return previous  # Never retry an already attached/ended session.
-            if applied(host,previous):
-                if getattr(args,'attach_wait_seconds',0) or getattr(args,'first_task_wait_seconds',0):
-                    return probe(host,row,wait=True)
-                return previous
         try:
+            if prepared:
+                previous = probes[host]
+                if previous.get('hold') or previous.get('end'):
+                    return previous  # Never retry an ended session.
+                if applied(host,previous):
+                    if getattr(args,'attach_wait_seconds',0) or getattr(args,'first_task_wait_seconds',0):
+                        return probe(host,row,wait=True)
+                    return previous
             return probe(host,row,apply=True,wait=True)
         except (OSError,ValueError,subprocess.SubprocessError) as error:
-            return dict(error=str(error))
+            # Do not lose other hosts' reports or reapply a session merely
+            # because its optional follow-up observation disconnected.
+            return dict(probes[host] if prepared else {},error=str(error))
     reports = timed('attach_and_probe',lambda:parallel(apply_one,hosts))
     # A successful attachment does not certify a started scientific process.
     def started(h, row):
@@ -424,9 +426,10 @@ def fleet_rollout(args):
         group.execute=False
         plan=rollout(group)
         selected_jobs={j for j,n in plan['nodes'].values()}
-        if plan['run'] in runs or group.output in outputs or jobs & selected_jobs:
+        run=Path(plan['run']).resolve()
+        if run in runs or group.output in outputs or jobs & selected_jobs:
             raise ValueError('Fleet entries must own distinct RUNs, packets and physical reservations')
-        runs.add(plan['run']);outputs.add(group.output);jobs.update(selected_jobs)
+        runs.add(run);outputs.add(group.output);jobs.update(selected_jobs)
         groups[name]=group;plans[name]=plan
     if not args.execute:
         return dict(status='FLEET_PLAN_ONLY',groups=plans)
