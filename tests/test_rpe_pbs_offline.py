@@ -2058,6 +2058,139 @@ def test_live_controller_rollover_reuses_package_lock_and_waits_only_for_poller(
     claim.close()
 
 
+@pytest.mark.parametrize('scenario', ['matching', 'wrong_owner', 'wrong_poller', 'other_exit', 'operator_stop'])
+def test_live_controller_rollover_recovers_verified_queue_setup_exit(tmp_path, scenario):
+    import fcntl
+    from trottertracks.rpe_pbs_attempt_control import CONTROLLER_QUEUE_BUSY_EXIT, OWNER
+    from trottertracks.rpe_q3_store import JobStore
+    from trottertracks.rpe_q3_timing import stamp
+
+    run = tmp_path/'run'
+    allocation = tmp_path/'allocations'/'old-session'
+    profile = dict(host_id='pbs0', dp_workers=2, root='/fixed-provider', slot_policy={}, pbs=dict(
+        worker_root='/old-release', worker_source='a'*40, offline_common_controller=True,
+        independent_root=str(run/'independent-search'), allocation_dir=str(allocation)))
+    resources = dict(cpu_count=8, maximum_slots=8, memory_bytes=12*rpe_pbs.GIB)
+    old = SimpleNamespace(pid=17, code=None, poll=lambda: old.code)
+    successor = SimpleNamespace(pid=42, poll=lambda: None)
+    started = []
+
+    def launch(*args, **kwargs):
+        started.append((args, kwargs))
+        return old if len(started) == 1 else successor
+
+    search = OfflineSearch(independent_fixture(run), profile, allocation, resources, popen=launch)
+    search.validated_entry = ROOT/'scripts/run_rpe_schedule_search.py'
+    assert search.advance(disconnected=False, runnable=True, batch=4)
+    part, claim = search.part, search.claim
+    try:
+        update = dict(worker_source='b'*40, worker_root='/new-release', keep_running_attempts=True)
+        options = dict(disconnected=False, runnable=True, batch=4, controller_release=update)
+        assert search.advance(**options) and search.process is old
+        marker = read(part/'STOP_REQUESTED.json')
+        distributed = part/'distributed'
+        store = JobStore(distributed/'QUEUE.sqlite3')
+        request = dict(request_id='fixture', route={'kind':'artificial'})
+        assert store.reserve('M', 'fixture', request, 2, True)
+        row, = store.claim('local', 1)
+        assert store.update('local', 'fixture', row['attempt_id'], 'RUNNING')['state'] == 'RUNNING'
+        spool = part/'worker'
+        attempt = spool/row['job_id']/row['attempt_id']
+        attempt.mkdir(parents=True)
+        identity = {key: row[key] for key in ('job_id', 'attempt_id', 'request_sha256')}
+        atomic(attempt/'ASSIGNMENT.json', dict(identity, host_id='local', request=request))
+        atomic(attempt/'WORKER_STATE.json', dict(state='COMPLETED_PENDING_TRANSFER'))
+        atomic(attempt/'SUPERVISOR_STARTED.json', dict(pid=37, session_id=37))
+        atomic(attempt/'PROCESS_RETURN.json', dict(returncode=0, signal=None))
+        owner = dict(identity, pbs_job_id='101.pbs', token=allocation.name,
+                     allocation_dir=str(allocation), supervisor_pid=37, clock_id=stamp()['clock_id'])
+        atomic(attempt/OWNER, dict(owner, token='other-session') if scenario == 'wrong_owner' else owner)
+        atomic(allocation/'ALLOCATION.json', dict(job_id='101.pbs'))
+        atomic(distributed/'ENDPOINT.json', dict(pid=old.pid))
+        atomic(distributed/'LOCAL_DAEMON.json', dict(pid=25))
+        atomic(distributed/'LOCAL_WORKER_EXIT.json',
+               dict(pid=25, controller_pid=18 if scenario == 'wrong_poller' else old.pid,
+                    returncode=0, reason='CONTROLLER_ROLLOVER'))
+        old.code = 1 if scenario == 'other_exit' else CONTROLLER_QUEUE_BUSY_EXIT
+        if scenario == 'operator_stop':
+            atomic(allocation/'CONTROL.json', dict(stop=True))
+        with (spool/'WORKER.lock').open('a+b') as poller:
+            fcntl.flock(poller, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            assert search.advance(**options) and len(started) == 1
+        assert search.advance(**options)
+        assert search.claim is claim and search.part == part and not claim.closed
+        assert store.row('fixture')['attempt_id'] == row['attempt_id']
+        assert store.row('fixture')['state'] == 'RUNNING'
+        assert not (allocation/'SESSION_END.json').exists()
+        status = read(allocation/'CONTROLLER_ROLLOVER.json')
+        if scenario == 'matching':
+            assert search.process is successor
+            assert status['status'] == 'STARTING' and status['recovered_queue_contention'] is True
+            assert not (part/'STOP_REQUESTED.json').exists()
+            atomic(distributed/'ENDPOINT.json', dict(pid=successor.pid, local_poll_ready=True))
+            atomic(distributed/'LOCAL_DAEMON.json', dict(pid=43, worker_script='/new-release/scripts/run_rpe_q3_worker.py'))
+            assert search.advance(**options)
+            status = read(allocation/'CONTROLLER_ROLLOVER.json')
+            assert status['status'] == 'ACTIVE' and status['recovered_queue_contention'] is True
+        else:
+            assert len(started) == 1 and read(part/'STOP_REQUESTED.json') == marker
+            if scenario == 'operator_stop':
+                assert status['status'] == 'DRAINING'
+            else:
+                reason = 'PREDECESSOR_CONTROLLER_EXITED' if scenario == 'other_exit' else 'PREDECESSOR_QUEUE_OWNERS_UNVERIFIED'
+                assert (status['status'], status['reason']) == ('HOLD', reason)
+    finally:
+        claim.close()
+
+
+def test_controller_entry_classifies_queue_contention_only_during_rollover(tmp_path, monkeypatch):
+    import run_rpe_pbs_controller as launcher
+    from trottertracks import rpe_controller_context as context
+    from trottertracks.rpe_pbs_attempt_control import CONTROLLER_QUEUE_BUSY_EXIT, CONTROLLER_ROLLOVER_ENV
+    from trottertracks.rpe_q3_store import QueueConnectionBusy
+
+    monkeypatch.setattr(context, 'bind', lambda *args: None)
+    monkeypatch.setattr(launcher.subprocess, 'check_output', lambda *args, **kwargs: 'fixture')
+    monkeypatch.setattr(launcher.sys, 'path', launcher.sys.path.copy())
+    monkeypatch.setenv(CONTROLLER_ROLLOVER_ENV, str(tmp_path))
+    marker = tmp_path/'STOP_REQUESTED.json'
+
+    def fail(*args, **kwargs):
+        try:
+            raise QueueConnectionBusy('database is locked')
+        except QueueConnectionBusy as error:
+            raise RuntimeError('executor failure') from error
+
+    monkeypatch.setattr(launcher.runpy, 'run_path', fail)
+    monkeypatch.setattr(launcher.sys, 'argv',
+                        ['launcher', str(tmp_path), 'fixture', 'run_rpe_method_optimizer.py'])
+    with pytest.raises(RuntimeError, match='executor failure'):
+        launcher.main()
+    atomic(marker, dict(reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=1)))
+    monkeypatch.setattr(launcher.sys, 'argv',
+                        ['launcher', str(tmp_path), 'fixture', 'run_rpe_method_optimizer.py'])
+    with pytest.raises(SystemExit) as error:
+        launcher.main()
+    assert error.value.code == CONTROLLER_QUEUE_BUSY_EXIT
+
+
+def test_rollover_cannot_replace_concurrent_operator_stop(tmp_path, monkeypatch):
+    from trottertracks import rpe_pbs_offline as offline
+
+    search = object.__new__(OfflineSearch)
+    search.part, search.independent = tmp_path, True
+    marker = tmp_path/'STOP_REQUESTED.json'
+    stop = dict(reason='USER_REQUESTED_STOP')
+
+    def concurrent_stop(path, value, **kwargs):
+        atomic(marker, stop, publish_once=True)
+        atomic(path, value, **kwargs)
+
+    monkeypatch.setattr(offline, 'atomic', concurrent_stop)
+    search.request_stop(controller_rollover={'protocol':1})
+    assert read(marker) == stop
+
+
 def test_independent_fixed_validation_view_is_added_without_plan_change(tmp_path):
     from trottertracks.rpe_pbs_offline import fixed_validation_repositories, input_environment
 

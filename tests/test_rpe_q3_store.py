@@ -600,3 +600,58 @@ def test_short_claim_busy_timeout_rolls_back_and_restores_reused_connection(tmp_
     finally:
         db.close()
         store.close_connections()
+
+
+def test_connection_setup_retries_only_sqlite_contention(tmp_path, monkeypatch):
+    from trottertracks import rpe_q3_store as store_module
+    import sqlite3
+    import pytest
+
+    path = tmp_path/'QUEUE.sqlite3'
+    store = JobStore(path)
+    request = dict(request_id='job', route={'kind':'artificial'})
+    assert store.reserve('M', 'job', request, 1, True)
+    connect = sqlite3.connect
+    errors, opened, closed = [], [], []
+
+    class FaultyConnection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql == 'PRAGMA synchronous=FULL' and errors:
+                code = errors.pop(0)
+                error = sqlite3.OperationalError('fixture SQLite error')
+                error.sqlite_errorcode = code
+                raise error
+            return super().execute(sql, *args)
+
+        def close(self):
+            closed.append(self)
+            super().close()
+
+    def open_connection(*args, **kwargs):
+        connection = connect(*args, **kwargs, factory=FaultyConnection)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, 'connect', open_connection)
+    errors[:] = [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED]
+    with store._connection() as connection:
+        assert connection.execute('PRAGMA synchronous').fetchone()[0] == 2
+        assert connection.execute('PRAGMA busy_timeout').fetchone()[0] == 30000
+    assert len(opened) == 3 and closed == opened
+
+    errors[:] = [sqlite3.SQLITE_BUSY]
+    with store.bounded_busy_timeout(10), pytest.raises(sqlite3.OperationalError):
+        store.row('job')
+    assert len(opened) == 4
+
+    errors[:] = [sqlite3.SQLITE_IOERR]
+    with pytest.raises(sqlite3.OperationalError) as error:
+        store.row('job')
+    assert not isinstance(error.value, store_module.QueueConnectionBusy)
+    assert len(opened) == 5
+
+    monkeypatch.setattr(store_module, '_CONNECTION_TIMEOUT_SECONDS', .005)
+    errors[:] = [sqlite3.SQLITE_BUSY]
+    with pytest.raises(store_module.QueueConnectionBusy):
+        store.row('job')
+    assert len(opened) == 6 and closed == opened

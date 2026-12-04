@@ -5,6 +5,7 @@ import runpy
 from pathlib import Path
 import subprocess
 import sys
+import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,7 +46,19 @@ def main():
                               entry=entry, imports=[m.__name__ for m in modules],
                               controller_rollover_protocol=rpe_pbs_attempt_control.CONTROLLER_ROLLOVER_PROTOCOL)))
         return
-    runpy.run_path(str(path), run_name='__main__')
+    from trottertracks import rpe_pbs_attempt_control as attempt_control
+    from trottertracks.rpe_q3_store import QueueConnectionBusy
+    try:
+        runpy.run_path(str(path), run_name='__main__')
+    except Exception as error:
+        cause = error
+        while cause is not None and not isinstance(cause, QueueConnectionBusy):
+            cause = cause.__cause__
+        if cause is not None and attempt_control.controller_rollover_requested(
+                attempt_control.controller_rollover_part()):
+            traceback.print_exc()
+            raise SystemExit(attempt_control.CONTROLLER_QUEUE_BUSY_EXIT) from None
+        raise
 
 
 if __name__ == '__main__':

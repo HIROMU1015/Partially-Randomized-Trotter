@@ -82,6 +82,9 @@ class ControllerFailures(unittest.TestCase):
         first._controller_rollover_part = self.run
         (self.run/'STOP_REQUESTED.json').write_text(json.dumps(dict(
             reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=1))))
+        with patch('trottertracks.rpe_optimizer_concurrent.time.time', return_value=time.time()+600):
+            first._check_worker_contact()
+        self.assertFalse(old.event.is_set())
         self.assertIsNone(first.for_method('PR_PAULI').answer(self.proposal('running-on-old-controller')))
         self.assertEqual(self.poll(first)['assignments'], [])
         with ThreadPoolExecutor(max_workers=1) as pool:

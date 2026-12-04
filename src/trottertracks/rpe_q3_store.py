@@ -59,6 +59,46 @@ _TRANSITIONS = {
 }
 
 
+class QueueConnectionBusy(sqlite3.OperationalError):
+    """Exhausted the contention budget before starting a queue operation."""
+
+
+_CONNECTION_TIMEOUT_SECONDS = 30
+
+
+def _open_queue_connection(path, *, reuse, busy):
+    # SQLite may return BUSY without running its busy handler when loading
+    # the schema for PRAGMA synchronous. Retry only handle setup, before any
+    # caller SQL or transaction, and share one deadline across attempts.
+    deadline = time.monotonic() + _CONNECTION_TIMEOUT_SECONDS
+    delay = .01
+    timeout = _CONNECTION_TIMEOUT_SECONDS if busy is None else busy / 1000
+    while True:
+        db = None
+        try:
+            db = sqlite3.connect(path, timeout=timeout, isolation_level=None, check_same_thread=not reuse)
+            db.execute('PRAGMA synchronous=FULL')
+            if busy is None and timeout != _CONNECTION_TIMEOUT_SECONDS:
+                db.execute('PRAGMA busy_timeout='+str(int(_CONNECTION_TIMEOUT_SECONDS*1000)))
+            db.row_factory = sqlite3.Row
+            return db
+        except BaseException as error:
+            if db is not None:
+                db.close()
+            code = getattr(error, 'sqlite_errorcode', 0) or 0
+            if (busy is not None or not isinstance(error, sqlite3.OperationalError)
+                    or code & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_PROTOCOL)):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= delay:
+                exhausted = QueueConnectionBusy(str(error))
+                exhausted.sqlite_errorcode = code
+                raise exhausted from error
+            time.sleep(delay)
+            timeout = max(0., deadline - time.monotonic())
+            delay = min(delay * 2, .25)
+
+
 def proven_prelaunch_exit(row):
     """Existing exact non-scientific rejection receipt, never an ownership waiver."""
     if not row or row.get('state') != 'UNKNOWN' or not row.get('attempt_id'):
@@ -187,15 +227,11 @@ class JobStore:
             with self._idle_lock:
                 db, self._idle_db = self._idle_db, None
         if db is None:
-            db = sqlite3.connect(self.path, timeout=30 if busy is None else busy/1000,
-                                 isolation_level=None, check_same_thread=not reuse)
+            db = _open_queue_connection(self.path, reuse=reuse, busy=busy)
         clean = False
         try:
             if busy is not None:
                 db.execute('PRAGMA busy_timeout='+str(int(busy)))
-            if db.row_factory is None:
-                db.row_factory = sqlite3.Row
-                db.execute('PRAGMA synchronous=FULL')
             if write:
                 db.execute('BEGIN IMMEDIATE')
             elif snapshot:
@@ -208,7 +244,7 @@ class JobStore:
             # Closing an unsuccessful handle rolls back its transaction.
             if clean and reuse and busy is not None:
                 try:
-                    db.execute('PRAGMA busy_timeout=30000')
+                    db.execute('PRAGMA busy_timeout='+str(int(_CONNECTION_TIMEOUT_SECONDS*1000)))
                 except sqlite3.Error:
                     clean = False
             if clean and reuse:

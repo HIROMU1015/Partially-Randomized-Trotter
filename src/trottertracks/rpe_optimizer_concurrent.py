@@ -2443,6 +2443,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 return
             if not hasattr(state, 'allocation_epoch'):
                 return  # DistributedExecutor startup has not reached the worker setup.
+            if self._controller_rollover_requested():
+                return  # The poller is draining on purpose. The successor owns reconciliation.
             now = time.time()
             relay = self.distributed.get('relay') or {}
             pbs = self.distributed.get('pbs') or {}
@@ -8249,7 +8251,8 @@ class DistributedExecutor(ConcurrentExecutor):
             # attempt supervisors.
             worker.wait()
             Q.atomic_json(self.run_dir/'distributed'/'LOCAL_WORKER_EXIT.json',
-                          dict(pid=worker.pid, returncode=worker.returncode, reason='CONTROLLER_ROLLOVER'))
+                          dict(pid=worker.pid, controller_pid=os.getpid(),
+                               returncode=worker.returncode, reason='CONTROLLER_ROLLOVER'))
             return
         worker.terminate()
         if self._local_attempts_settled(profile_path):

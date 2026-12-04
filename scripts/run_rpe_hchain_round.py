@@ -932,7 +932,7 @@ def wait_partition(run, executor):
             return False
         with executor.state.cv:
             if executor.state.failure:
-                raise RuntimeError(executor.state.failure)
+                raise RuntimeError(executor.state.failure) from getattr(executor.state, 'primary_exception', None)
             executor.state.cv.wait(2)
     return False
 
@@ -1856,7 +1856,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             write(idle_marker,dict(queue_revision=revision,reason='NO_RESERVED_WORK'))
                 with executor.state.cv:
                     if executor.state.failure:
-                        raise RuntimeError(executor.state.failure)
+                        raise RuntimeError(executor.state.failure) from getattr(executor.state, 'primary_exception', None)
                     executor.state.cv.wait(.25)
             if future is not None:
                 results.update(future.result())
