@@ -3,6 +3,7 @@ from contextlib import nullcontext
 from fractions import Fraction
 from types import SimpleNamespace
 import json
+import pytest
 
 
 import run_rpe_hchain_round as runner
@@ -154,6 +155,7 @@ def test_verified_fixed_pf_floor_excludes_only_unowned_consumers(tmp_path):
     assert set(proofs)=={'dominated'}
     assert proofs['dominated']['lower_bound_RZ']==101
     assert proofs['dominated']['minimum_shots_per_axis']==1
+    assert proofs['dominated']['direct_price_contributions']==[dict(cell_id='measured',lower_bound_RZ=Fraction(101))]
     assert runner.exclusively_pruned_price_cells(plan,worker,proofs)=={'obsolete'}
     ceilings['FULL_PF']=101
     assert runner.fixed_pf_price_pruning(plan,worker,ordering,ceilings,rows,protected)=={}
@@ -163,26 +165,31 @@ def test_fixed_pf_price_pruning_reopens_exact_original_graph_request(tmp_path):
     from trottertracks.rpe_q3_store import JobStore
     store=JobStore(tmp_path/'QUEUE.sqlite3')
     requests={job:request('compile',*targets) for job,targets in {
-        'only': [('old',0)], 'mixed':[('old',1),('needed',0)], 'dynamic':[('old',2)]}.items()}
+        'only': [('old',0)], 'mixed':[('old',1),('needed',0)], 'dynamic':[('old',2)],
+        'held':[('old',3)],'readiness':[('old',4)]}.items()}
     for job,req in requests.items():
         req.update(request_id=job, artificial=True, original_contract={'scope_owner':'owner'})
         assert store.reserve('PREPARATION:compile',job,req,'UNLIMITED',True,contract='fixed')
     graph={job:dict(name=job,request=requests[job],budget='UNLIMITED',approved=True,contract='fixed')
-           for job in ('only','mixed')}
+           for job in ('only','mixed','held','readiness')}
     def submit(req,*,budget,approved,contract,eligibility):
         assert store.reserve('PREPARATION:compile',req['request_id'],req,budget,approved,contract=contract)
         return req['request_id']
+    readiness={'readiness':{'request':requests['readiness']}}
     executor=SimpleNamespace(store=store,run_dir=tmp_path,state=SimpleNamespace(cv=nullcontext(),tasks={}),
-        discard_pending_preparation=lambda job:None,log=lambda **_:None,submit_preparation=submit)
-    pending=set(requests);retired=set();withheld={}
+        preparation_pending=readiness,discard_pending_preparation=lambda job:readiness.pop(job,None),
+        log=lambda **_:None,submit_preparation=submit)
+    pending=set(requests)-{'held','readiness'};retired=set()
+    withheld={'held':{'status':'HOST_ELIGIBILITY_HOLD'}}
     cancelled,reopened=runner.reconcile_fixed_price_pruning(
         executor,graph,retired,pending,requests,withheld,{'old'})
-    assert cancelled==retired=={'only'} and not reopened
+    assert cancelled==retired=={'only','held','readiness'} and not reopened
+    assert not withheld and not readiness
     assert pending=={'mixed','dynamic'}
     assert store.row('only')['state']=='CANCELLED'
     cancelled,reopened=runner.reconcile_fixed_price_pruning(
         executor,graph,retired,pending,requests,withheld,set())
-    assert reopened=={'only'} and not cancelled and not retired
+    assert reopened=={'only','held','readiness'} and not cancelled and not retired
     assert pending==set(requests)
     assert store.row('only')['state']=='QUEUED' and store.row('only')['request']==requests['only']
 
@@ -195,3 +202,21 @@ def test_receipt_price_cutoff_accepts_only_feasible_same_horizon():
         {'FULL_PF':best(5), 'TRUNCATED_PF':best(3,m=11), 'PR_DF':best(2,hi=Fraction(3,10))},
         Fraction(1,4))
     assert result=={'FULL_PF':Fraction(5)}
+
+
+def test_pruning_history_census_is_bounded_and_connection_recovers(tmp_path, monkeypatch):
+    import sqlite3
+    from trottertracks import rpe_q3_store as store_module
+    store=store_module.JobStore(tmp_path/'QUEUE.sqlite3',reuse_connections=True)
+    requests=[dict(method='FULL_PF',job_id=str(i),
+        request=dict(request_id=str(i),configuration_id='old'+str(i),artificial=True),
+        budget='UNLIMITED',approved=True) for i in range(200)]
+    assert all(row is not None for row in store.reserve_many(requests))
+    ticks=iter((0.,2.))
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module.time,'monotonic',lambda:next(ticks,2.))
+        with pytest.raises(sqlite3.OperationalError,match='interrupted'):
+            store.registered_q3_configurations({'unknown'})
+    # The timed-out advisory query must not affect subsequent owner reads.
+    assert store.registered_q3_configurations({'old0','unknown'})=={'old0'}
+    assert store.row('0')['state']=='QUEUED'

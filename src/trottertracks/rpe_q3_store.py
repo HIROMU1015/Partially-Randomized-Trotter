@@ -265,12 +265,20 @@ class JobStore:
         candidates = sorted(set(candidates))
         if not candidates:
             return set()
-        with self._connection() as db:
-            return {row[0] for row in db.execute("""
-                SELECT DISTINCT json_extract(request, '$.configuration_id') FROM jobs
-                WHERE method IN ('FULL_PF','TRUNCATED_PF')
-                    AND json_extract(request, '$.configuration_id') IN (SELECT value FROM json_each(?))
-                """, (json.dumps(candidates),))}
+        # This optional pruning census must not delay the shared storage
+        # dispatcher on a large history of inline requests. The caller
+        # retains the candidates if the bounded query cannot finish.
+        deadline = time.monotonic() + 1.0
+        with self.bounded_busy_timeout(250), self._connection() as db:
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            try:
+                return {row[0] for row in db.execute("""
+                    SELECT DISTINCT json_extract(request, '$.configuration_id') FROM jobs
+                    WHERE method IN ('FULL_PF','TRUNCATED_PF')
+                        AND json_extract(request, '$.configuration_id') IN (SELECT value FROM json_each(?))
+                    """, (json.dumps(candidates),))}
+            finally:
+                db.set_progress_handler(None, 0)
 
     def attempt_owner(self, job_id):
         return self.attempt_owners([job_id]).get(job_id)

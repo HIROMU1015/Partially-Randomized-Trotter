@@ -2373,3 +2373,78 @@ def test_successor_seeds_same_node_type_peaks_of_another_host_only_as_provisiona
         central.write(prior/'worker/SLOT_STATE.json',other)
         assert seed_prior_worker_resources(*args)==0
         assert not (run/'worker/SLOT_STATE.json').exists()
+
+
+def test_receipt_pruning_reconciles_before_price_plan_and_reopens_candidate(tmp_path, monkeypatch):
+    """Exercise an actual runner wave transition using only artificial metadata."""
+    import rpe_hchain_preparation_reuse as reuse
+    from trottertracks import rpe_hchain_adaptive_price as adaptive_price
+    from copy import deepcopy
+    plan, options = fixed_scope(tmp_path)
+    a,b=HOSTS
+    c='third'
+    third=deepcopy(plan['cases'][1]);third['id']=c;third['rounds'][0]['id']='third-physical'
+    plan['cases'].append(third)
+    for case in plan['cases']:case['rounds'][0]['m']=0
+    options.update(adaptive_price_calibration=True,pbs_nodes=0)
+    problem=dict(accuracy=dict(epsilon_E_decimal='0.00159360010199040'))
+    spec=dict(hchain=options,methods=['FULL_PF'],science_approved=True,
+        max_new_q3_per_method={'FULL_PF':'UNLIMITED'},
+        executor=dict(distributed=dict(preparation={'budgets':{'signal':'UNLIMITED','compile':'UNLIMITED','audit':'UNLIMITED'}},
+            saved_price_ordering=True,fixed_pf_receipt_pruning=True)))
+    run=tmp_path/'run';run.mkdir()
+    monkeypatch.setattr(hchain,'selected_plan',lambda *_:(plan,plan['cases']))
+    monkeypatch.setattr(scope,'provider_root',lambda *_:ROOT)
+    provider=SimpleNamespace(select_cases=lambda p,cs:dict(p,cases=list(cs)))
+    worker=SimpleNamespace(group_key=lambda d:d['id'],design_key=lambda d:d['anchors'][0]['id'])
+    monkeypatch.setattr(hchain,'load_provider',lambda *_:(provider,worker))
+    monkeypatch.setattr(reuse,'seed_prior_worker_resources',lambda *_a,**_k:None)
+    monkeypatch.setattr(adaptive_price,'designs',lambda cs,*_: [
+        dict(mode='DIRECT',anchors=case['rounds'],holdout=None) for case in cs])
+    progress_calls=[]
+    def progress(provider,p,run,**kw):
+        progress_calls.append(set(case['id'] for case in p['cases']))
+        return p
+    monkeypatch.setattr(adaptive_price,'progress',progress)
+    monkeypatch.setattr(hchain,'adaptive_price_audits',lambda *_a,**_k:None)
+    ordering=SimpleNamespace(partial_prices={a+'-physical':Fraction(101)},observed_paths={},
+                             approximation=SimpleNamespace(estimates={}),refresh=lambda:False)
+    monkeypatch.setattr(hchain,'saved_price_ordering',lambda *_:ordering)
+    req={'preparation':dict(stage='compile',outputs=[f'prices/{a}-physical-0.json'])}
+    graph={'tasks':[dict(name='fixed-leaf',request=req,budget='UNLIMITED',approved=True,contract='fixed')]}
+    monkeypatch.setattr(hchain,'task_graph',lambda *_:graph)
+    monkeypatch.setattr(hchain,'preparation_priority_descriptors',lambda *_: [('leaf','compile',[(a+'-physical',0)])])
+    monkeypatch.setattr(hchain,'preparation_priorities',lambda *_a,**_k:{'leaf':(1,)})
+    monkeypatch.setattr(hchain,'publish_search_view',lambda *_a,**_k:None)
+    monkeypatch.setattr(hchain,'finish_block',lambda *_a,**_k:None)
+    reopened=[];discarded=[]
+    executor=SimpleNamespace(_user_stop_requested=lambda:False,state=SimpleNamespace(cv=Condition(),failure=None),
+        store=SimpleNamespace(row=lambda *_:None,failed_preparation_imports=lambda:[],rows_for=lambda *_:{},
+                              registered_q3_configurations=lambda _:set()),
+        configure_preparation_graph=lambda *_a,**_k:{'fixed-leaf':'leaf'},
+        discard_pending_preparation=lambda job:discarded.append(job),
+        submit_preparation=lambda *_a,**_k:reopened.append('leaf') or 'leaf',
+        ready_preparations=lambda jobs,**kw:sorted(jobs) if reopened else [],
+        log=lambda **_:None,finish=lambda:None)
+    monkeypatch.setattr(hchain,'publish_preparation',lambda *_a,**_k:{'status':'PREPARATION_COMPLETE'})
+    calls=[]
+    def install(provider,p,run,rows,*args,excluded,**kw):
+        target=next((cid for cid in (b,c,a) if not rows[cid]['ready'] and cid not in excluded),None)
+        if target is None: return set()
+        assert target in {case['id'] for case in p['cases']}, 'restored candidate must be in current price plan'
+        rows[target].update(ready=True,prices=[1,1],needs=[])
+        return {'FULL_PF'}
+    monkeypatch.setattr(hchain,'install_ready',install)
+    def optimize(root,problem,*,context,**kw):
+        calls.append(set(row['configuration_id'] for row in context['candidates']))
+        # The initially selected PASS cost is invalidated/replaced at the
+        # next wave. It is not a real MSE or cost evaluation.
+        cost=100 if len(calls)==1 else 200
+        return {'FULL_PF':dict(stop_reason='SCALED_SHOT_GRID_COMPLETE',
+             scaled_shots=dict(all_M_best=dict(M=0,cost=cost,MSE_lower=0,MSE_upper=0)))}
+    hchain.run_round(ROOT,run,problem,spec,[],make_executor=lambda *_:(executor,optimize))
+    assert calls==[{a,b,c},{b,c},{a,b,c}]
+    assert progress_calls[0]=={a,b,c}
+    assert progress_calls[1]=={c}  # the cost proof has already removed a
+    assert progress_calls[2]=={a}  # the restored case is admitted before READY installation
+    assert discarded==['leaf'] and reopened==['leaf']

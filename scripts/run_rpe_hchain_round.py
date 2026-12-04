@@ -529,10 +529,14 @@ def fixed_pf_price_pruning(plan, worker, ordering, ceilings, rows, protected=())
         if (method not in ('FULL_PF','TRUNCATED_PF') or ceiling is None or ceiling <= 0
                 or cid in protected or rows.get(cid, {}).get('ready') is not False):
             continue
-        lower = sum(ordering.partial_prices.get(cell['id'], 0) for cell in case['rounds'])
+        contributions = [(cell['id'], ordering.partial_prices.get(cell['id'], 0))
+                         for cell in case['rounds']]
+        lower = sum(cost for _, cost in contributions)
         if lower > ceiling:
             proofs[cid] = dict(method=method, M=plan['scope']['M'], lower_bound_RZ=lower,
-                               method_cost_cutoff=ceiling, minimum_shots_per_axis=1)
+                               method_cost_cutoff=ceiling, minimum_shots_per_axis=1,
+                               direct_price_contributions=[dict(cell_id=cell, lower_bound_RZ=cost)
+                                                           for cell, cost in contributions if cost > 0])
     return proofs
 
 
@@ -884,7 +888,10 @@ def reconcile_fixed_price_pruning(executor, graph_tasks, retired, pending, reque
         reopened.add(job)
         retired.remove(job)
         withheld.pop(job, None)
-    fixed_pending = pending.intersection(graph_tasks)
+    # Readiness probes publish asynchronously under this condition.
+    with executor.state.cv:
+        fixed_pending = (pending | set(withheld) |
+                         set(getattr(executor, 'preparation_pending', {}))).intersection(graph_tasks)
     removed = retire_pruned_batches(executor, fixed_pending, requests, skip_cells,
         reason='PROVEN_RECEIPT_COST_FLOOR', withheld=withheld)
     pending.difference_update(removed)
@@ -1606,8 +1613,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             # and ready-candidate installation all read the imported history.
             executor.prior_q3_holds.extend(apply_recovery(recovery.join(executor)))
             write(run / "HCHAIN_INHERITED.json", inherited)
+        receipt_pruning_enabled = ordering is not None and distributed.get('fixed_pf_receipt_pruning') is True
         receipt_protected_history = ({r.get('configuration_id') for r in extra}
-            if ordering is not None and distributed.get('fixed_pf_receipt_pruning') is True else set())
+                                     if receipt_pruning_enabled else set())
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool:
             future = None
             live_source = None
@@ -1669,6 +1677,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     results.update(observed)
                     if ordering is not None:
                         priority_dirty = True
+                    if receipt_pruning_enabled:
+                        # An adopted incumbent may have changed even if no
+                        # preparation receipt arrived during this wave.
+                        refresh = True
                     if optimizer.shared_stop(observed):
                         report()
                         break
@@ -1699,6 +1711,49 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         initial_ready.update(method for method in spec['methods'] if live_source.has_new(method))
                     future = None
                     live_source = None
+                if future is None and (refresh or initial_ready) and receipt_pruning_enabled:
+                    if any(hold.get('replay_exact') is True for hold in getattr(executor, 'prior_q3_holds', ())):
+                        executor.replay_prior_q3(wait=False)
+                    # Change the candidate set only at a selector boundary.
+                    # Never withdraw READY/Q3 candidates, even historical
+                    # rows whose prepared inputs have since become absent.
+                    price_plan = initial_price_plan or plan
+                    protected = set(receipt_protected_history)
+                    protected.update(r.get('configuration_id') for r in getattr(executor, 'prior_q3_holds', ()))
+                    ceilings = accepted_price_ceilings(price_plan, cost_incumbents, results, optimizer.tau(problem))
+                    proofs = fixed_pf_price_pruning(price_plan, worker, ordering, ceilings, rows, protected)
+                    new_ids = proofs.keys() - receipt_pruned.keys()
+                    if new_ids:
+                        # All Q3 registration takes place in a selector;
+                        # none is running at this boundary. The durable
+                        # ledger additionally protects earlier attempts.
+                        try:
+                            owned = executor.store.registered_q3_configurations(new_ids)
+                            receipt_protected_history.update(owned)
+                        except (OSError, ValueError, sqlite3.Error):
+                            # Do not repeat a costly advisory census at every
+                            # wave. Keeping these candidates is always safe.
+                            owned = new_ids
+                            receipt_protected_history.update(owned)
+                            executor.log(event='HCHAIN_RECEIPT_PRUNING_HISTORY_UNAVAILABLE', candidates=len(owned))
+                        proofs = {cid:proof for cid,proof in proofs.items() if cid not in owned}
+                    if proofs or receipt_pruned or receipt_retired_jobs:
+                        old_excluded = set(receipt_pruned)
+                        excluded.difference_update(old_excluded)
+                        receipt_pruned = proofs
+                        excluded.update(proofs)
+                        receipt_skip_cells = exclusively_pruned_price_cells(price_plan, worker, excluded)
+                        retired, reopened = reconcile_fixed_price_pruning(executor, fixed_graph_tasks,
+                            receipt_retired_jobs, pending, requests, withheld, receipt_skip_cells)
+                        if old_excluded != set(proofs) or retired or reopened:
+                            # Rebuild the selected price plan, including any
+                            # restored candidates, before new probe admission.
+                            refresh = True
+                            executor.log(event='HCHAIN_RECEIPT_COST_PRUNED', candidates=len(proofs),
+                                         unowned_jobs=len(retired), reopened_jobs=len(reopened),
+                                         method_scope='FIXED_PF_ONLY')
+                    else:
+                        receipt_pruned = proofs  # preserve the current exact ceiling evidence
                 if initial_price_plan is not None and refresh:
                     from trottertracks.rpe_hchain_adaptive_price import progress
                     selected = provider.select_cases(initial_price_plan, [c for c in initial_price_plan['cases']
@@ -1731,42 +1786,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     # Explicit inherited exact replays use the same ordinary
                     # nonblocking owner reconciliation as schedule searches.
                     # Legacy holds without replay permission are untouched.
-                    if any(hold.get('replay_exact') is True for hold in getattr(executor,'prior_q3_holds',())):
+                    if not receipt_pruning_enabled and any(hold.get('replay_exact') is True
+                            for hold in getattr(executor,'prior_q3_holds',())):
                         executor.replay_prior_q3(wait=False)
-                    if ordering is not None and distributed.get('fixed_pf_receipt_pruning') is True:
-                        # Change the candidate set only at a selector boundary.
-                        # Never withdraw READY/Q3 candidates, even historical
-                        # rows whose prepared inputs have since become absent.
-                        price_plan = initial_price_plan or plan
-                        protected = set(receipt_protected_history)
-                        protected.update(r.get('configuration_id') for r in getattr(executor, 'prior_q3_holds', ()))
-                        ceilings = accepted_price_ceilings(price_plan, cost_incumbents, results, optimizer.tau(problem))
-                        proofs = fixed_pf_price_pruning(price_plan, worker, ordering, ceilings, rows, protected)
-                        new_ids = proofs.keys() - receipt_pruned.keys()
-                        if new_ids:
-                            # All Q3 registration takes place in a selector;
-                            # none is running at this boundary. The durable
-                            # ledger additionally protects earlier attempts.
-                            try:
-                                owned = executor.store.registered_q3_configurations(new_ids)
-                                receipt_protected_history.update(owned)
-                            except (OSError, ValueError, sqlite3.Error):
-                                owned = new_ids  # advisory work reduction must fail open
-                            proofs = {cid:proof for cid,proof in proofs.items() if cid not in owned}
-                        if proofs or receipt_pruned or receipt_retired_jobs:
-                            old_excluded = set(receipt_pruned)
-                            excluded.difference_update(old_excluded)
-                            receipt_pruned = proofs
-                            excluded.update(proofs)
-                            receipt_skip_cells = exclusively_pruned_price_cells(price_plan, worker, excluded)
-                            retired, reopened = reconcile_fixed_price_pruning(executor, fixed_graph_tasks,
-                                receipt_retired_jobs, pending, requests, withheld, receipt_skip_cells)
-                            if old_excluded != set(proofs) or retired or reopened:
-                                executor.log(event='HCHAIN_RECEIPT_COST_PRUNED', candidates=len(proofs),
-                                             unowned_jobs=len(retired), reopened_jobs=len(reopened),
-                                             method_scope='FIXED_PF_ONLY')
-                        else:
-                            receipt_pruned = proofs  # preserve the current exact ceiling evidence
                     if screen is not None:
                         # The archived approximation and pruning provider own
                         # only the original fixed scope. Keep using verified
