@@ -1295,7 +1295,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     if held_results:
         distributed['pbs_held_methods'] = list(held_results)
     spec = dict(spec, executor=dict(spec["executor"], distributed=distributed))
+    startup_timing = os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+    executor_started = time.monotonic()
     executor, optimize = make_executor(root, run, routes, expected, problem, spec)
+    if startup_timing:
+        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='executor',
+                              seconds=round(time.monotonic()-executor_started, 3))), flush=True)
     if adaptive is not None:
         executor.adaptive_kappa_required = True
     if legacy is not None:
@@ -1357,6 +1362,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='preparation', reused=reused,
                                       seconds=round(time.monotonic()-reuse_started, 3))), flush=True)
         from trottertracks.rpe_preparation_queue import load_preparation_graph
+        priorities_started = time.monotonic()
         graph = (load_preparation_graph(graph_path) if graph_path.exists()
                  else task_graph(executor, preparation_plan, run, worker, settings, budgets)
                  if preparation_plan["cases"] else dict(tasks=[]))
@@ -1377,6 +1383,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             for task, (job, _, _) in zip(graph['tasks'], priority_descriptors)
         }
         install_preparation_priorities(executor, ranks)
+        if startup_timing:
+            # New claims, including restored QUEUED rows, start from here.
+            print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='priorities', tasks=len(graph['tasks']),
+                                  seconds=round(time.monotonic()-priorities_started, 3))), flush=True)
         last_priority_refresh = time.monotonic()
         priority_dirty = False
         skip = None
