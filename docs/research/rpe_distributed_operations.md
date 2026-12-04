@@ -1767,3 +1767,87 @@ worker受付枠は、成功で終わった試行の資源class別peakを `SLOT_S
   - 既存の厳格な照合（方式、M、要求digest、binding、OUTCOME、MSE≤τ、厳密なFraction費用）を通ったものだけを、単一Mのコスト上限を下げる方向に使う。
   - 先行RUNの台帳は変更せずに読む。結果は `PBS_STARTUP_HISTORY stage=cost_incumbents` に記録する。
   - 稼働中の他packageの台帳は読まない。同じRUNの相手packageの値は、これまでどおり版切替時に取り込む。
+
+### PBS独立探索の版切替・起動・再開の高速化（2026-12-04）
+
+#### 版切替時の実行中試行の扱い（D-01・D-08）
+
+- **中断しない試行**
+  - 版切替のdrainでは、次のどちらかに当たる実行中の試行を中断しない。
+    - 隔離実行中の未計測class（資源の実測がまだない）。
+    - 同じclassの実測の最大時間の半分以上を経過し、残り時間が下記の上限内に収まる見込みの試行。
+  - 中断しない期間は、切替要求から、次の短い方までとする。これを過ぎた試行は従来どおり中断する。
+    - 切替要求の時点での、その試行の経過時間。待っても、中断した場合の損失より多くは失わない。
+    - rolloutの待ち時間の既定値（600秒）。
+  - 損得の条件：試行を残すと、ほかの空いた枠は、残した試行の最長の残り時間だけ遊ぶ。この遊休量（空いた枠の数×最長の残り時間）が、残した試行の経過時間の合計（中断すると失う計算量）を上回る場合は、全部を中断する。
+- **idleの猶予**：中断後にworkerがidleになるのを待つ猶予を15秒から5秒にした。
+- **記録**：`RELEASE_INTERRUPTIONS.jsonl` に event `PBS_RELEASE_INTERRUPTIONS` を記録する。
+  - 記録する項目：中断件数と各試行の経過時間、中断しなかった試行と理由・期限。
+- **効果が出る時期**：drainは旧版のコードで動くため、この変更が効くのは、これを含む版から次の版へ切り替えるときからである。
+- **実行中の試行を新版へ引き継ぐこと（P3）は実装していない**。理由は次の2つである。
+  - keeperは、旧sessionの全processが終わってから新sessionを接続する。
+  - `SESSION_END` を、試行が終わった証拠として再試行の判定に使っている。
+
+#### H6・H8の起動（D-03・D-05）
+
+- **前段RUNの履歴の封印（seal）**
+  - 終了済みの前段RUNのQ3履歴を厳格に取り込んだ後、`PBS_PREDECESSOR_HISTORY_SEAL.json` に封印を書く。
+  - 封印のkeyは、台帳の内容（Q3の行、ADOPTの要約、再試行の課金、終端のhold）と対象seedから作る。deviceやinodeは含めないため、別ノードで同じRUNを再開しても有効である。
+  - 次の起動では、keyが一致する前段RUNを、ADOPTの要約から読む。転送ファイルの確認、receiptの再読込み、identityの再計算は省く。keyが一致しなければ従来の厳格な取込みに戻る。
+  - 封印した後に、前段RUNの台帳を変えずにファイルだけが改変・削除された場合は、再検出しない。終了済みRUNの台帳とファイルは変更しない運用を前提とする。
+- **履歴の取込みと起動の並行**
+  - 同じRUNの再開で、凍結した準備graphがあり、予算がすべてUNLIMITEDの場合に限り、前段のQ3履歴の取込みをexecutorの起動と並行して行う。
+  - 取込みは複製した候補行・route・期待identityの上で行い、最初の新しい提案の前に合流させる。
+  - 復元したQUEUEDの行は、rank表を入れた時点から実行を始める。
+  - 合流前に届いた結果は、合流後に完全なidentityで照合し直す。これは、このRUNで準備した候補が `install_ready` の前に届く場合と同じ扱いである。
+  - 最初の起動や、予算が有限の場合は、従来どおり先に取り込む。
+- **履歴の読込みの並列数**：16から32にした。
+- **ユーザー停止後の再開（D-05）**：`rpe_pbs_rollout.py` に `--reservation HOST=SLOT` を付けると、既存の `prepare_stopped_resume` を使い、新しいnamespaceを作らずに同じRUNを再開する。旧sessionのdrainや棚卸しは行わない。
+- **記録**：`PBS_STARTUP_HISTORY` に次の項目を追加した。
+  - `stage=q3`：`sealed_predecessors`、`unsealed_predecessors`、`background`、`join_wait_seconds`
+  - `stage=executor`、`stage=priorities`：独立準備のsessionで、executorの起動とrank表を入れるまでの時間
+
+#### H4の探索計画・入力情報の再構築（D-03・P7）
+
+- **原因**
+  - 版切替直後のPLAN（372秒）は、`plan()` と入力情報（context）の再構築を順番に実行した合計である。
+  - H4のPR_DFは `adaptive_absolute_kappa` を使うため、両者は並行しない。従来の `PLAN_END` の `base_context_overlapped: true` は実態と違っていたので、実際の値を出すように直した。
+- **固定版定数の読込み**
+  - 固定版D（full SHAのcommit）の定数を、1プロセスにつき1回だけ読む。呼出し元には毎回copyを渡す。
+  - 従来は、PF構成ごとに同じblobから定数を3回、`git show` とAST解析で読んでいた（contextあたり約2,000回）。
+  - full SHAでない指定（短縮SHAやbranch名）は、従来どおり毎回読む。
+- **PF構成本体の複製の削減**
+  - `enumerate_prefixes` で、構成本体の2回目のdeepcopyをやめた。
+  - snapshotでは、読取り専用の構成本体を共有する。生成構成と同じ扱いで、書き換えうる欄は従来どおり複製する。
+- **保存済みcatalogの再構築結果の再利用**
+  - 置き場所は `RUN/preparation/saved-catalog/<key>.json`（権限0600、atomicに書く）。同じRUNの再開ではこれを使う。
+  - keyは次から作る：固定INPUTSのfull commit SHA、path、selector、再構築codeのdigest。
+    - digestの対象：`load_catalog` と、`saved_rpe_cost_catalog.py`・`pf_optimizer_connection.py`・`baseline_signal_pipeline.py` の全体。
+  - 次の場合は、通常どおり再構築する。
+    - keyが一致しない、file・payloadのdigestが壊れている、権限がおかしい。
+    - 再構築で辿ったrevisionに16進でないものがある。
+- **記録**（`DRIVER_PROGRESS.jsonl`）
+  - `SAVED_CATALOG_READY`
+  - `CONTEXT_READY`：各段の秒数 `stages`
+  - `PLAN_END`：`plan_seconds`、`context_seconds`、`base_context_overlapped`
+
+#### H4の価格待ちの間の下方向の1点（A-4）
+
+- **動作**
+  - H4の格子を下方向へ延長する境界で、構成の価格準備を待つ間は、次の下の1点を最も低い優先度の待機候補として先に実行する。
+    - 次の下の1点は、全ショット数が減り、費用は上がらない。
+    - REQUEST.jsonのoriginに `boundary_lookahead=PRICE_PENDING_LOWER_STEP` が付く。
+  - 全成分が1の点からは延長しない。
+  - Q3予算が無制限で先読みが有効な場合（depth>1）だけ動く。
+- **採用の判断**
+  - 採用するかは、価格が付いた後の従来の境界判定（`LOWER_COST_FLOOR`、`BOUNDARY_COST_LIMIT`）だけで決まる。
+  - 判定がその点に達した場合だけ通常の延長行として登録し、既に実行したtaskの結果を使う。job IDはoriginに依存しない。
+  - 延長しないと決まった場合
+    - 待機中のものは `BOUNDARY_LOOKAHEAD_NOT_EXTENDED` で取り消す。
+    - 実行中・実行済みの結果は採用しない。
+  - 中断された場合も、格子外の技術回復点として登録しない。`scaled_shots.technical_recovery` には `NOT_SELECTED` と記録する。
+- **待機中のheadの答え直しを減らす（P5）**
+  - 選択器は、待機中のheadのうち、状態が変わりうるものだけを答え直す（`await_dispatch(selective=True)`）。
+  - 次の場合は、従来どおり全部を答え直す。
+    - 有限の予算、ステップ上限、drainのwork slice、STOPがある。
+    - 完了の通知や新しいREADY候補が待っている。
