@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import os
 import sqlite3
 import shlex
 import subprocess
@@ -1033,8 +1034,9 @@ print(json.dumps(dict(limit=getattr(sys,'get_int_max_str_digits',lambda:0)(),
     def test_polling_restart_adopts_live_supervisor_and_saved_exit(self):
         with tempfile.TemporaryDirectory() as temporary:
             profile, assignment = fixture(temporary)
-            assignment['request']['route']['artificial']['sleep_seconds'] = .3
+            assignment['request']['route']['artificial']['sleep_seconds'] = 1.0
             assignment['request_sha256'] = W.digest(assignment['request'])
+            profile['slots'] = 2
             remote = FakeController(assignment)
             worker = W.Worker(profile, 'http://127.0.0.1:1', transport=remote)
             worker.tick(); worker.tick(acquire=False)
@@ -1043,13 +1045,24 @@ print(json.dumps(dict(limit=getattr(sys,'get_int_max_str_digits',lambda:0)(),
             while not (attempt/'WORKER_LAUNCH.json').exists() and time.monotonic()<deadline:
                 time.sleep(.01)
             self.assertTrue((attempt/'WORKER_LAUNCH.json').exists())
-            worker.close()
+            part = Path(temporary)
+            stop = part/'STOP_REQUESTED.json'
+            W.atomic(stop, dict(reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(
+                protocol=W.PBSAttempt.CONTROLLER_ROLLOVER_PROTOCOL)))
+            with patch.dict(os.environ, {W.PBSAttempt.CONTROLLER_ROLLOVER_ENV:str(part)}):
+                worker.run(once=True)
+            self.assertIsNone(process.poll())
+            stop.unlink()
             resumed = W.Worker(profile, 'http://127.0.0.1:1', transport=remote)
-            finish(resumed)
-            process.wait(timeout=4)
-            self.assertEqual((attempt/'JOB_STAGES.jsonl').read_text().count('ARTIFICIAL_EVALUATION_START'), 1)
-            self.assertEqual(W.read(attempt/'PROCESS_RETURN.json')['returncode'], 0)
-            resumed.close()
+            try:
+                offer = resumed._resource_offer()
+                self.assertEqual((offer['occupied'], offer['slots']), (1, 1))
+                finish(resumed)
+                process.wait(timeout=4)
+                self.assertEqual((attempt/'JOB_STAGES.jsonl').read_text().count('ARTIFICIAL_EVALUATION_START'), 1)
+                self.assertEqual(W.read(attempt/'PROCESS_RETURN.json')['returncode'], 0)
+            finally:
+                resumed.close()
 
     def test_ssh_mailbox_submit_status_duplicate_and_ack(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -38,11 +38,12 @@ def main():
         if (entry_module['ROOT'] != context.fixed_root
                 or any(not Path(m.__file__).resolve().is_relative_to(ROOT) for m in modules)):
             raise ValueError('Common PBS controller imports differ from selected release')
-        from trottertracks import pr_candidate_completion
+        from trottertracks import pr_candidate_completion, rpe_pbs_attempt_control
         if pr_candidate_completion.ROOT != context.fixed_root:
             raise ValueError('Common PBS preparation evidence root differs')
         print(json.dumps(dict(status='PASS', source=source, fixed_root=str(context.fixed_root),
-                              entry=entry, imports=[m.__name__ for m in modules])))
+                              entry=entry, imports=[m.__name__ for m in modules],
+                              controller_rollover_protocol=rpe_pbs_attempt_control.CONTROLLER_ROLLOVER_PROTOCOL)))
         return
     runpy.run_path(str(path), run_name='__main__')
 

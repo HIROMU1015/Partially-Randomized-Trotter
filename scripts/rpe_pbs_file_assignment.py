@@ -202,7 +202,7 @@ def h4_saved_signal_repair(root):
     return runpy.run_path(str(path)) if path.is_file() else None
 
 
-def verify_assignment_runtime(spec, plan, launcher=None):
+def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=False):
     """Fixed runtime and launcher import checks; callers run on a compute node."""
     if launcher is not None:
         if launcher['path'] != spec['python'] or hashlib.sha256(Path(launcher['path']).read_bytes()).hexdigest() != launcher['sha256']:
@@ -218,9 +218,15 @@ def verify_assignment_runtime(spec, plan, launcher=None):
     if pbs.get('offline_common_controller'):
         common_root = Path(pbs['worker_root'])
         entry = ('run_rpe_method_optimizer.py' if plan['round'].get('hchain') else 'run_rpe_schedule_search.py')
-        subprocess.run([settings['interpreter'], '-B', str(common_root/'scripts/run_rpe_pbs_controller.py'),
+        result = subprocess.run([settings['interpreter'], '-B', str(common_root/'scripts/run_rpe_pbs_controller.py'),
                         str(code), spec['profile']['pbs']['worker_source'], entry, '--check-imports'],
-                       check=True, timeout=30, stdout=subprocess.DEVNULL)
+                       check=True, timeout=30, text=True,
+                       stdout=subprocess.PIPE if controller_rollover else subprocess.DEVNULL)
+        if controller_rollover:
+            from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_PROTOCOL
+
+            if json.loads(result.stdout).get('controller_rollover_protocol') != CONTROLLER_ROLLOVER_PROTOCOL:
+                raise ValueError('The selected controller cannot hand off live attempts')
     if launcher is not None:
         # The ordinary gateway's import probe now runs inside the allocation.
         with tempfile.TemporaryDirectory(prefix='rpe-node-launcher-') as temp:
@@ -1144,10 +1150,15 @@ def validate_release_update(update):
     """Only transport, queue supply and explicit storage watermarks may change."""
     if (not isinstance(update, dict)
             or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
-                              'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit'}
+                              'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit',
+                              'keep_running_attempts'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
+    if 'keep_running_attempts' in update and (
+            update['keep_running_attempts'] is not True
+            or set(update) != {'worker_source','worker_root','keep_running_attempts'}):
+        raise ValueError('A live controller update changes only the controller and its local poller')
     if 'launcher' in update:
         launcher = update['launcher']
         if (not isinstance(launcher, dict) or set(launcher) != {'path', 'sha256'}
@@ -1261,6 +1272,7 @@ def request_release_drain(plan_path, sessions, update):
     on_compute_node()
     import rpe_pbs_pilot as pilot
     validate_release_update(update)
+    rolling = update.get('keep_running_attempts') is True
     plan_path = Path(plan_path).resolve()
     plan = read(plan_path)
     root = plan_path.parent.parent
@@ -1285,12 +1297,31 @@ def request_release_drain(plan_path, sessions, update):
     if len({row[3] for row in rows.values()}) != len(rows):
         raise ValueError('Release drain reservations overlap')
     checked = set()
-    for directory,spec,physical,pool in rows.values():
+    verified_controllers = {}
+    if rolling:
+        from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_PROTOCOL
+    for host,(directory,spec,physical,pool) in rows.items():
         target = released_worker_spec(spec,spec['token'],physical,update)
-        key = (target['python'], target['transport_root'])
+        key = (target['python'], update['worker_source'], target['transport_root'])
         if key not in checked:
-            verify_assignment_runtime(target,plan,update.get('launcher'))
+            if rolling:
+                verify_assignment_runtime(target,plan,controller_rollover=True)
+            else:
+                verify_assignment_runtime(target,plan,update.get('launcher'))
             checked.add(key)
+        if rolling:
+            capability = pilot.read(directory/'CONTROLLER_ROLLOVER.json', {})
+            if (capability.get('protocol') != CONTROLLER_ROLLOVER_PROTOCOL
+                    or not isinstance(capability.get('worker_root'), str)
+                    or not re.fullmatch(r'[0-9a-f]{40}', capability.get('source') or '')):
+                raise ValueError('Live controller update requires a compatible running gateway: '+host)
+            prior = dict(worker_source=capability.get('source'),worker_root=capability.get('worker_root'))
+            verified_controllers[host] = prior
+            predecessor = updated_worker_spec(spec,spec['token'],prior)
+            key = (predecessor['python'], prior['worker_source'], prior['worker_root'])
+            if key not in checked:
+                verify_assignment_runtime(predecessor,plan,controller_rollover=True)
+                checked.add(key)
     with pilot.managed_pool_locks(*(pool for host,row in rows.items()
                                     for pool in (row[3],pilot.managed_pool(root,host)))):
         if (root/'independent-search'/'STOP_REQUESTED.json').exists():
@@ -1310,6 +1341,26 @@ def request_release_drain(plan_path, sessions, update):
             control = pilot.read(directory/'CONTROL.json', {})
             if (control.get('stop') is True and control.get('transport_release_update') != update):
                 raise ValueError('Release drain encountered a permanent session STOP: '+host)
+            if rolling:
+                capability = pilot.read(directory/'CONTROLLER_ROLLOVER.json', {})
+                selected = control.get('controller_release_update')
+                if ((directory/'SESSION_END.json').exists()
+                        or control.get('stop') is True or control.get('pause') is True
+                        or control.get('release_when_idle') is True
+                        or capability.get('protocol') != CONTROLLER_ROLLOVER_PROTOCOL):
+                    raise ValueError('Live controller update requires a compatible running gateway: '+host)
+                if selected == update:
+                    continue  # A retry observes the same already-published request.
+                if verified_controllers[host] != dict(worker_source=capability.get('source'),
+                                                      worker_root=capability.get('worker_root')):
+                    raise ValueError('Controller changed during release preflight: '+host)
+                if selected is not None and (capability.get('status') != 'ACTIVE'
+                        or capability.get('update') != selected):
+                    raise ValueError('Another controller release has not settled: '+host)
+                if capability.get('source') == update['worker_source']:
+                    raise ValueError('Controller release is already active: '+host)
+                writes.append((directory/'CONTROL.json',dict(control,controller_release_update=update)))
+                continue
             if (directory/'SESSION_END.json').exists():
                 end = read(directory/'SESSION_END.json')
                 if end.get('reason') != 'WORKER_EXIT' or end.get('returncode') != 0:
@@ -1319,7 +1370,7 @@ def request_release_drain(plan_path, sessions, update):
                                dict(control,stop=True,release_when_idle=True,transport_release_update=update)))
         for control, value in writes:
             pilot.atomic(control,value)
-    return dict(status='RELEASE_DRAIN_REQUESTED', sessions=sessions)
+    return dict(status='CONTROLLER_RELEASE_REQUESTED' if rolling else 'RELEASE_DRAIN_REQUESTED', sessions=sessions)
 
 
 def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
@@ -1330,6 +1381,8 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
     """
     if type(wait_seconds) not in (int,float) or not 0 <= wait_seconds < float('inf'):
         raise ValueError('Invalid release drain wait')
+    if update.get('keep_running_attempts') is True:
+        raise ValueError('Live controller updates retain the existing PBS session')
     request_release_drain(plan_path, sessions, update)
     root = Path(plan_path).resolve().parent.parent
     started = time.monotonic()
@@ -1493,6 +1546,8 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
     run = Path(read(prior/'DELIVERY.json')['run'])
     if release_update is not None:
         validate_release_update(release_update)
+        if release_update.get('keep_running_attempts') is True:
+            raise ValueError('Live controller updates do not prepare successor packets')
     with locked(Path(read(run/'CONTROLLER_CONFIG.json')['state_directory'])), locked(run):
         current = read(run/'LAUNCH.json')
         if any((run/name).exists() for name in ('STOP_REQUESTED.json','EXIT.json','PBS_FILE_ASSIGNMENT_RECOVERY.json')):
@@ -1625,6 +1680,8 @@ def prepare_stopped_resume(prior, output, reservations, remote_packet, remote_sc
     from trottertracks.rpe_pbs_state import read_pbs_state, StateJournal
     prior,output=Path(prior).resolve(),Path(output).resolve()
     validate_release_update(release_update)
+    if release_update.get('keep_running_attempts') is True:
+        raise ValueError('Stopped RUNs require the ordinary resume path')
     if prior==output or not Path(remote_script).is_absolute():
         raise ValueError('Use a distinct packet and fixed compute-site entry')
     run=Path(read(prior/'DELIVERY.json')['run'])

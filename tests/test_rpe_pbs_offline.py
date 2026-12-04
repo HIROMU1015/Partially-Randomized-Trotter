@@ -987,6 +987,7 @@ def test_refresh_includes_resource_validator_even_if_absent_in_legacy_package(tm
     refresh(base,output,ROOT)
     with zipfile.ZipFile(output) as archive:
         assert b'def valid_q3_execution_receipt' in archive.read('trottertracks/_pipeline_q3_resources.py')
+        assert b'def controller_rollover_requested' in archive.read('trottertracks/rpe_pbs_attempt_control.py')
 
 
 def test_sampling_survives_worker_child_drain(monkeypatch):
@@ -1832,6 +1833,98 @@ def test_common_controller_handoff_changes_only_operational_worker_script(tmp_pa
     assert read(path/'KAPPA_STATE.json')==preserved
     assert read(next((path/'technical-stop-history').glob('ROUND.before-transport-*.json')))==before
     assert commands[0][2]==str(ROOT/'scripts/run_rpe_pbs_controller.py')
+
+
+@pytest.mark.parametrize('shared_stop', [False, True])
+@pytest.mark.parametrize('handoff_end', ['running', 'finished', 'user_stop'])
+def test_live_controller_rollover_reuses_package_lock_and_waits_only_for_poller(tmp_path, shared_stop, handoff_end):
+    import fcntl
+    from trottertracks import rpe_pbs_offline as offline
+
+    run = tmp_path/'run'
+    plan = independent_fixture(run)
+    if shared_stop:
+        plan['settings']['file_assignment_shared_stop'] = True
+    allocation = tmp_path/'allocations'/'old-session'
+    profile = dict(host_id='pbs0', dp_workers=2, root='/fixed-provider', slot_policy={}, pbs=dict(
+        worker_root='/old-release', worker_source='a'*40, offline_common_controller=True,
+        independent_root=str(run/'independent-search'), allocation_dir=str(allocation)))
+    resources = dict(cpu_count=8, maximum_slots=8, memory_bytes=12*rpe_pbs.GIB)
+    calls = []
+    old = SimpleNamespace(pid=17, code=None, poll=lambda: old.code)
+    successor = SimpleNamespace(pid=42, code=None, poll=lambda: successor.code)
+
+    def launch(command, **kwargs):
+        calls.append((command, kwargs))
+        if len(calls) == 2:
+            raise OSError('fixture transient launch failure')
+        return old if len(calls) == 1 else successor
+
+    search = OfflineSearch(plan, profile, allocation, resources, popen=launch)
+    search.validated_entry = ROOT/'scripts/run_rpe_schedule_search.py'
+    assert search.advance(disconnected=False, runnable=True, batch=4)
+    part, claim = search.part, search.claim
+    update = dict(worker_source='b'*40, worker_root='/new-release', keep_running_attempts=True)
+    options = dict(disconnected=False, runnable=True, batch=4, controller_release=update)
+    assert search.advance(**options) and search.process is old
+    assert len(calls) == 1
+    marker = read(part/'STOP_REQUESTED.json')
+    assert marker['controller_rollover']['allocation'] == str(allocation)
+    assert read(allocation/'CONTROLLER_ROLLOVER.json')['status'] == 'DRAINING'
+
+    spool = part/'worker'
+    spool.mkdir(exist_ok=True)
+    receipt = spool/'live-artificial-attempt.json'
+    atomic(receipt, dict(state='RUNNING', attempt_id='same-attempt', source='fixed'))
+    old.code = 0
+    with (spool/'WORKER.lock').open('a+b') as poller:
+        fcntl.flock(poller, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert search.advance(**options) and len(calls) == 1
+    if handoff_end == 'user_stop':
+        if shared_stop:
+            atomic(search.directory/'STOP_REQUESTED.json', dict(reason='USER_REQUESTED_STOP'))
+        else:
+            atomic(allocation/'CONTROL.json', dict(stop=True))
+        search._start_rollover_part(update, batch=4)
+        assert len(calls) == 1
+        assert read(part/'STOP_REQUESTED.json') == marker
+        claim.close()
+        return
+    if handoff_end == 'finished':
+        atomic(part/'SEARCH_TERMINATION.json', dict(reason='ARTIFICIAL_COMPLETE'))
+        assert search.advance(**options) and len(calls) == 1
+        state = read(allocation/'CONTROLLER_ROLLOVER.json')
+        assert (state['status'], state['reason']) == ('HOLD', 'FINISHED_PACKAGE_HAS_OWNERS')
+        assert search.claim is claim and not claim.closed
+        claim.close()
+        return
+    with pytest.raises(OSError, match='transient launch'):
+        search.advance(**options)
+    assert read(part/'STOP_REQUESTED.json') == marker
+    assert search.advance(**options) and search.process is successor
+    assert search.part == part and search.claim is claim and not claim.closed
+    assert '/new-release/scripts/run_rpe_pbs_controller.py' in calls[-1][0]
+    assert calls[-1][1]['env']['RPE_PBS_CONTROLLER_ROLLOVER_PART'] == str(part)
+    assert read(receipt)['attempt_id'] == 'same-attempt'
+    assert not (part/'STOP_REQUESTED.json').exists()
+    assert not (allocation/'SESSION_END.json').exists()
+    (part/'distributed').mkdir(exist_ok=True)
+    atomic(part/'distributed'/'ENDPOINT.json', dict(pid=successor.pid))
+    atomic(part/'distributed'/'LOCAL_DAEMON.json',
+           dict(worker_script='/new-release/scripts/run_rpe_q3_worker.py'))
+    assert search.advance(**options)
+    assert read(allocation/'CONTROLLER_ROLLOVER.json')['status'] == 'STARTING'
+    atomic(part/'distributed'/'ENDPOINT.json', dict(pid=successor.pid, local_poll_ready=True))
+    assert search.advance(**options)
+    state = read(allocation/'CONTROLLER_ROLLOVER.json')
+    assert (state['status'], state['source']) == ('ACTIVE', update['worker_source'])
+    assert read(receipt)['state'] == 'RUNNING'
+    successor.code = 1
+    assert search.advance(**options) and len(calls) == 3
+    state = read(allocation/'CONTROLLER_ROLLOVER.json')
+    assert (state['status'], state['reason']) == ('HOLD', 'CONTROLLER_EXITED_WITH_OWNERS')
+    assert search.claim is claim and not claim.closed
+    claim.close()
 
 
 def test_independent_fixed_validation_view_is_added_without_plan_change(tmp_path):

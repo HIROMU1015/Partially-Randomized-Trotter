@@ -1882,6 +1882,103 @@ def test_fast_release_drain_one_entry_interrupts_and_reconciles_after_end(tmp_pa
             assignment.validate_release_update(dict(update,q3_drain_grace_seconds=invalid))
 
 
+def test_live_release_request_preserves_running_fleet_sessions(tmp_path, monkeypatch):
+    run, old, _ = prepare(tmp_path, monkeypatch, hosts=HOSTS)
+    plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _, _, packets = assignment.selected_packets(old)
+    sessions, controls = {}, {}
+    monkeypatch.setattr(assignment, 'on_compute_node', lambda: None)
+    checks = []
+    monkeypatch.setattr(assignment, 'verify_assignment_runtime', lambda *a, **kw: checks.append(kw))
+    for index, (_, _, _, spec, root) in enumerate(packets):
+        host, token = spec['profile']['host_id'], spec['token']
+        sessions[host] = token
+        directory = root/'allocations'/token
+        pilot_token = str(index)*32
+        slot = spec['managed_reservation']['slot']
+        pool = pilot.reserved_node_pool(root, slot)
+        generation = pool/'allocations'/pilot_token
+        put(pool/'CURRENT.json', dict(token=pilot_token))
+        put(generation/'SPEC.json', dict(resources=spec['resources'],run_managed=True))
+        put(pool/'OWNER.json', dict(namespace=root.name,session=token,reservation=slot,logical_host=host))
+        pilot.record_managed_origin(pilot.managed_pool(root,host), pool)
+        put(generation/'sessions'/(token+'.json'), dict(directory=str(directory)))
+        put(directory/'SPEC.json', spec)
+        put(directory/'PILOT.json', pilot.managed_binding(root,host,pool,pilot_token))
+        put(directory/'SESSION_START.json', dict(job_id=f'{index}.test',epoch=1))
+        controls[host] = directory/'CONTROL.json'
+    path = Path(spec['profile']['pbs']['offline_plan']['path'])
+    put(path, plan)
+    update = dict(worker_source='b'*40, worker_root='/new/fixed-release', keep_running_attempts=True)
+    for file in controls.values():
+        put(file.parent/'CONTROLLER_ROLLOVER.json', dict(protocol=1,status='READY',
+            source='a'*40,worker_root='/old/fixed-release'))
+    last = controls[HOSTS[-1]]
+    put(last, dict(stop=True))
+    with pytest.raises(ValueError, match='permanent session STOP'):
+        assignment.request_release_drain(path,sessions,update)
+    assert all(not file.exists() for file in controls.values() if file != last)
+    last.unlink()
+    with pytest.raises(ValueError, match='retains? the existing'):
+        assignment.drain_and_inventory(path,sessions,update,wait_seconds=0)
+    for _ in range(2):
+        assert assignment.request_release_drain(path,sessions,update) == dict(
+            status='CONTROLLER_RELEASE_REQUESTED',sessions=sessions)
+        for file in controls.values():
+            assert assignment.read(file) == dict(controller_release_update=update)
+            assert not (file.parent/'SESSION_END.json').exists()
+    assert all(check == dict(controller_rollover=True) for check in checks)
+    with pytest.raises(ValueError, match='changes only the controller'):
+        assignment.validate_release_update(dict(update,q3_drain_grace_seconds=5))
+
+
+def test_live_rollout_uses_original_packets_and_checks_each_controller(tmp_path, monkeypatch):
+    import rpe_pbs_rollout as rollout
+
+    run, prior, _ = prepare(tmp_path, monkeypatch, hosts=HOSTS)
+    original = assignment.read(run/'LAUNCH.json')
+    update = dict(worker_source='b'*40, worker_root='/fixed/new', keep_running_attempts=True)
+    release_file = tmp_path/'update.json'
+    put(release_file, update)
+    nodes = {host:(f'{i}.test',f'node{i}') for i,host in enumerate(HOSTS)}
+    rows = rollout.packet_rows(prior)
+    args = SimpleNamespace(prior=prior,output=tmp_path/'unused',release_file=release_file,
+        remote_release_file=Path('/fixed/update.json'),remote_packet=['/fixed/inbox'],
+        node=[h+'='+j+'@'+n for h,(j,n) in nodes.items()],execute=False,
+        drain_wait_seconds=30,attach_wait_seconds=30,stage_runtime=False)
+    requests = []
+    incompatible = {HOSTS[-1]}
+
+    def compute(_, alias, binding, *command, timeout):
+        host = next(host for host,node in nodes.items() if node == binding)
+        if '-c' in command:
+            assert command[5] == rows[host][3]['token']
+            assert '--apply' not in command
+            status = None if host in incompatible else dict(protocol=1,status='READY',source='a'*40)
+            if '--wait-attach' in command:
+                assert requests
+                status = dict(protocol=1,status='ACTIVE',source=update['worker_source'],update=update)
+            return json.dumps(dict(start=dict(job_id=binding[0]),fresh_heartbeat=True,
+                staged_release_ready=True,controller_rollover=status,state=dict(independent_active=True)))
+        assert '--drain-for-release-update' in command
+        assert all(h+'='+r[3]['token'] in command for h,r in rows.items())
+        requests.append(host)
+        return json.dumps(dict(status='CONTROLLER_RELEASE_REQUESTED'))
+
+    monkeypatch.setattr(rollout, 'compute', compute)
+    assert rollout.rollout(args)['mode'] == 'LIVE_CONTROLLER_UPDATE'
+    args.execute = True
+    assert rollout.rollout(args)['status'] == 'ATTACH_HOLD'
+    assert not requests
+    incompatible.clear()
+    summary = rollout.rollout(args)
+    assert summary['status'] == 'INDEPENDENT_ACTIVE'
+    assert set(summary['sessions']) == set(HOSTS)
+    assert len(requests) == 1
+    assert assignment.read(run/'LAUNCH.json') == original
+    assert not args.output.exists()
+
+
 @pytest.mark.parametrize('hosts',[('pbs-a',),('pbs-a','pbs-b')])
 def test_rollout_plan_hold_resume_and_attach(tmp_path,monkeypatch,hosts):
     import rpe_pbs_rollout as rollout
@@ -2174,7 +2271,8 @@ def test_rollout_probe_checks_actual_heartbeat_freshness(tmp_path,age,matching_j
     assert report['fresh_heartbeat'] is expected
 
 
-def test_rollout_probe_observes_only_new_session_task_on_its_clock(tmp_path):
+@pytest.mark.parametrize('rolling', [False, True])
+def test_rollout_probe_observes_only_new_controller_task_on_its_clock(tmp_path, rolling):
     import os, socket, sqlite3, time
     from rpe_pbs_rollout import PROBE
     root=tmp_path/'run';token='a'*32;job='123.fixture';node=socket.gethostname()
@@ -2183,8 +2281,12 @@ def test_rollout_probe_observes_only_new_session_task_on_its_clock(tmp_path):
     start=time.time()-30
     put(directory/'SESSION_START.json',dict(epoch=start,job_id=job))
     update=dict(worker_source='b'*40)
+    if rolling:
+        update['keep_running_attempts'] = True
+        put(directory/'CONTROLLER_ROLLOVER.json', dict(protocol=1,status='ACTIVE',
+            source=update['worker_source'],update=update,started_epoch=start+8))
     put(directory/'STATE.json',dict(state='READY',ready=True,independent_active=True,
-        source_sha=update['worker_source'],clock_id=clock,monotonic=time.monotonic(),
+        source_sha='a'*40 if rolling else update['worker_source'],clock_id=clock,monotonic=time.monotonic(),
         host_id='pbs-a',job_id=job,hostname=node))
     plan=root/'plan.json';put(plan,dict(packages=[dict(id='part')]))
     put(directory/'PROFILE.json',dict(pbs=dict(offline_plan=dict(path=str(plan)))))
@@ -2204,7 +2306,8 @@ def test_rollout_probe_observes_only_new_session_task_on_its_clock(tmp_path):
         str(root),token,'',json.dumps(update),job,node,str(packet),
         '--wait-attach','0','--wait-task','.1'],env=env))
     assert report['fresh_heartbeat'] is True
-    assert report['first_task']['seconds_from_session_start']==7
+    key = 'seconds_from_controller_start' if rolling else 'seconds_from_session_start'
+    assert report['first_task'][key] == (1 if rolling else 7)
     assert report['first_task']['method']=='PREPARATION:signal'
 
 

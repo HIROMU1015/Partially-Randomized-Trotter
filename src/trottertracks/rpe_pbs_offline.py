@@ -1239,12 +1239,14 @@ def held_methods_quiescent(path, methods):
     queue = path/'distributed/QUEUE.sqlite3'
     if not queue.is_file():
         return not (path/'worker').exists() and not (path/'jobs').exists()
+    selected, args = ('', ()) if methods is None else (
+        'method IN (SELECT value FROM json_each(?)) AND ', (json.dumps(methods),))
     with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
-        row = db.execute("""SELECT 1 FROM jobs WHERE method IN (SELECT value FROM json_each(?))
-            AND (state IN ('ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER')
+        row = db.execute(f"""SELECT 1 FROM jobs WHERE {selected}
+            (state IN ('ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER')
                  OR state='UNKNOWN' AND (json_extract(detail,'$.resource_released') IS NOT 1
                                        OR json_extract(detail,'$.collection_retry_pending') IS 1))
-            LIMIT 1""", (json.dumps(methods),)).fetchone()
+            LIMIT 1""", args).fetchone()
     if row is not None:
         return False
     # A local daemon also restores its own spool. A stale unlaunched
@@ -1253,7 +1255,7 @@ def held_methods_quiescent(path, methods):
         receipt = read(file.with_name('WORKER_STATE.json'))
         if receipt['state'] in ('TRANSFERRED','SUPERSEDED'):
             continue
-        if read(file)['request'].get('method') in methods:
+        if methods is None or read(file)['request'].get('method') in methods:
             detail = receipt.get('detail') or {}
             if (receipt['state'] != 'UNKNOWN' or detail.get('resource_released') is not True
                     or detail.get('collection_retry_pending')):
@@ -1337,10 +1339,14 @@ class OfflineSearch:
         self.recheck_at = 0.
         self.next_export_at = 0.
         self.storage_ready = self.independent or not bool(profile.get('storage_limit'))
+        self.controller_rollover_path = None
         if self.independent:
             pointer = Path(directory)/'offline-search'
             pointer.mkdir(parents=True, exist_ok=True)
             atomic(pointer/'INDEPENDENT.json', dict(root=str(self.directory)))
+            if profile['pbs'].get('offline_common_controller') is True:
+                self.controller_rollover_path = Path(directory)/'CONTROLLER_ROLLOVER.json'
+                self._record_controller_rollover('READY')
         self.revision = 0
         if self.independent:
             self.revision = self.shared_revision()
@@ -1444,12 +1450,120 @@ class OfflineSearch:
             raise ValueError('Durable PBS optimizer entry missing')
         return entry
 
-    def request_stop(self):
+    def _record_controller_rollover(self, status, **detail):
+        from .rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_PROTOCOL
+
+        record = dict(protocol=CONTROLLER_ROLLOVER_PROTOCOL, status=status,
+                      source=self.profile['pbs']['worker_source'],
+                      worker_root=self.profile['pbs']['worker_root'], **detail)
+        atomic(self.controller_rollover_path, record)
+        self.controller_rollover_record = record
+
+    def request_stop(self, *, controller_rollover=None):
         if self.part is not None and not (self.part/'STOP_REQUESTED.json').exists():
             from .rpe_q3_timing import stamp
             clock=stamp()
-            atomic(self.part/'STOP_REQUESTED.json', {'reason': 'PBS_BLOCK_HANDOFF' if self.independent else 'PBS_OFFLINE_HANDOFF',
-                                                   'requested_epoch':clock['epoch'],'clock_id':clock['clock_id']})
+            marker = dict(reason='PBS_BLOCK_HANDOFF' if self.independent else 'PBS_OFFLINE_HANDOFF',
+                          requested_epoch=clock['epoch'], clock_id=clock['clock_id'])
+            if controller_rollover is not None:
+                marker['controller_rollover'] = controller_rollover
+            atomic(self.part/'STOP_REQUESTED.json', marker)
+
+    def _advance_controller_rollover(self, update, *, runnable, batch):
+        """Switch the queue owner inside the same PBS session and package lock."""
+        from .rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_PROTOCOL
+
+        status = self.controller_rollover_record
+        if status.get('update') == update and status['status'] == 'HOLD':
+            return True
+        pbs = self.profile['pbs']
+        if status.get('update') == update and status['status'] in ('STARTING', 'ACTIVE'):
+            if status['status'] == 'STARTING':
+                if self.process is None and self.part is not None:
+                    if runnable:
+                        self._start_rollover_part(update, batch)
+                    return True
+                if self.process is None:
+                    return False  # No local package was running when the request arrived.
+                endpoint = self.part/'distributed'/'ENDPOINT.json'
+                daemon = self.part/'distributed'/'LOCAL_DAEMON.json'
+                if self.process.poll() is not None:
+                    self._record_controller_rollover('HOLD', update=update, reason='SUCCESSOR_CONTROLLER_EXITED')
+                    return True
+                observed = read(endpoint) if endpoint.is_file() else {}
+                if (observed.get('pid') == self.process.pid and observed.get('local_poll_ready') is True and daemon.is_file()
+                        and read(daemon).get('worker_script') ==
+                        str(Path(pbs['worker_root'])/'scripts/run_rpe_q3_worker.py')):
+                    self._record_controller_rollover('ACTIVE', update=update,
+                        started_epoch=status['started_epoch'], part=self.part.name)
+            return False
+        if (status.get('update') not in (None, update) and status['status'] not in ('READY', 'ACTIVE')):
+            raise ValueError('Another controller release is in progress')
+        scope = dict(protocol=CONTROLLER_ROLLOVER_PROTOCOL,
+                     allocation=str(self.controller_rollover_path.parent), source=update['worker_source'])
+        if self.part is not None:
+            if status['status'] != 'DRAINING':
+                self._record_controller_rollover('DRAINING', update=update)
+            self.request_stop(controller_rollover=scope)
+            marker = read(self.part/'STOP_REQUESTED.json')
+            if marker.get('reason') != 'PBS_BLOCK_HANDOFF' or marker.get('controller_rollover') != scope:
+                self._record_controller_rollover('HOLD', update=update, reason='PART_HAS_ANOTHER_STOP')
+                return True
+            if self.process is not None:
+                code = self.process.poll()
+                if code is None:
+                    return True
+                self.process = None
+                if code:
+                    self._record_controller_rollover('HOLD', update=update, reason='PREDECESSOR_CONTROLLER_EXITED')
+                    return True
+            # The retired poller must finish any writes to the existing
+            # spool. The supervisors use their own per-attempt locks.
+            spool_lock = self.part/'worker'/'WORKER.lock'
+            if spool_lock.is_file():
+                with spool_lock.open('a+b') as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return True
+            if not runnable:
+                return True
+        pbs.update(worker_source=update['worker_source'], worker_root=update['worker_root'])
+        self._record_controller_rollover('STARTING', update=update, started_epoch=time.time())
+        if self.part is None:
+            # Standard admission will claim the next eligible package.
+            self.recheck_at = 0.
+            return False
+        self._start_rollover_part(update, batch)
+        return True
+
+    def _rollover_stopped(self):
+        # Older fixed independent PLANs stop by per-session CONTROL, while
+        # newer plans can also share one STOP across the molecule.
+        if (self.directory/'STOP_REQUESTED.json').exists():
+            return True
+        allocation = (self.profile.get('pbs') or {}).get('allocation_dir')
+        if allocation is None:
+            return False
+        control = Path(allocation)/'CONTROL.json'
+        return (control.is_file() and read(control).get('stop') is True)
+
+    def _start_rollover_part(self, update, batch):
+        if self._rollover_stopped():
+            return
+        if (self.part/'SEARCH_TERMINATION.json').exists():
+            # Another package would not account for this package's detached
+            # work. Only release the claim after the established owner check.
+            if not held_methods_quiescent(self.part, None):
+                self._record_controller_rollover('HOLD', update=update, reason='FINISHED_PACKAGE_HAS_OWNERS')
+                return
+            self.claim.close()
+            self.claim, self.part = None, None
+            self.recheck_at = 0.
+            return
+        part = next(item for item in self.parts if item['id'] == self.part.name)
+        if not self._start_part(self.part, part, batch):
+            self._record_controller_rollover('HOLD', update=update, reason='SUCCESSOR_CONTROLLER_HELD')
 
     def _settled_release_child(self):
         """Only a quiescent, explicitly version-draining independent child."""
@@ -1770,9 +1884,16 @@ class OfflineSearch:
             reasons=sorted(r for r in reasons if r), input_revision=revision))
         self.input_holds[part.name] = revision
 
-    def advance(self, *, disconnected, runnable, batch, stop=False, contact=None, release_update=None):
+    def advance(self, *, disconnected, runnable, batch, stop=False, contact=None, release_update=None,
+                controller_release=None):
         shared_stop = self.independent and self.plan['settings'].get('file_assignment_shared_stop') is True
         stop = stop or (shared_stop and (self.directory/'STOP_REQUESTED.json').exists())
+        if controller_release and not stop and getattr(self, 'controller_rollover_path', None):
+            if self._advance_controller_rollover(controller_release, runnable=runnable, batch=batch):
+                return True
+        if stop and self.process is None and self.claim is not None:
+            self.claim.close()
+            self.claim, self.part = None, None
         if self.process is not None:
             if stop or (not self.independent and not disconnected):
                 self.request_stop()
@@ -1802,6 +1923,14 @@ class OfflineSearch:
                         if not stop:
                             self._rotate_waiting_part()
                     self.next_export_at = time.monotonic()+20
+                return True
+            rollover = getattr(self, 'controller_rollover_record', {})
+            if (controller_release and not stop and rollover.get('update') == controller_release
+                    and not held_methods_quiescent(self.part, None)):
+                # A different package would omit this package's still-owned
+                # attempts from admission. Retain this package and its ledger.
+                self._record_controller_rollover('HOLD', update=controller_release,
+                    reason='CONTROLLER_EXITED_WITH_OWNERS')
                 return True
             deferred = self._defer_release_export(self.part, release_update) if stop and release_update else None
             if deferred is False:
@@ -2020,6 +2149,16 @@ class OfflineSearch:
         return command+['-c',bootstrap,str(entry),str(entry.parents[1]),json.dumps(modules)]
 
     def _start_part(self, path, part, batch):
+        stop_marker = path/'STOP_REQUESTED.json'
+        if self.independent and stop_marker.is_file():
+            release = read(stop_marker).get('controller_rollover')
+            if release is not None:
+                owner = Path(release['allocation'])
+                if (str(owner) != self.profile['pbs'].get('allocation_dir')
+                        and not (owner/'SESSION_END.json').is_file()):
+                    self.claim.close()
+                    self.claim = None
+                    return False
         entry = self._entry()
         held_methods = []
         if self.plan['round'].get('hchain') and (path/'ROUND_RESULT.json').is_file():
@@ -2177,8 +2316,10 @@ class OfflineSearch:
             if not file.exists():
                 atomic(file, data)
         marker = path/'STOP_REQUESTED.json'
-        resuming_handoff = self.independent and marker.is_file() and read(marker).get('reason') == 'PBS_BLOCK_HANDOFF'
-        if marker.exists():
+        stopped = marker.exists()
+        handoff = read(marker) if self.independent and stopped else None
+        resuming_handoff = handoff is not None and handoff.get('reason') == 'PBS_BLOCK_HANDOFF'
+        if stopped:
             if self.independent and not resuming_handoff:
                 self.claim.close()
                 self.claim = None
@@ -2187,7 +2328,6 @@ class OfflineSearch:
             if self.independent and (path/'distributed/QUEUE.sqlite3').is_file():
                 from .rpe_q3_store import JobStore
                 JobStore(path/'distributed/QUEUE.sqlite3').restore_handoff_reservations(path,held_methods=held_methods)
-            marker.unlink()
         (path/'HCHAIN_IDLE_WAIT.json').unlink(missing_ok=True)
         command = self._controller_command(entry)+[
                    '--problem', str(path/'PROBLEM.json'), '--round', str(path/'ROUND.json'),
@@ -2203,6 +2343,9 @@ class OfflineSearch:
             environment = dict(self.environment or os.environ)
             if self.independent:
                 environment['RPE_PBS_INDEPENDENT_PREPARATION'] = '1'
+                if getattr(self, 'controller_rollover_path', None):
+                    from .rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_ENV
+                    environment[CONTROLLER_ROLLOVER_ENV] = str(path)
                 # Only explicitly selected sibling packages of the same
                 # independent H-chain RUN can offer provisional measurements.
                 environment.pop('RPE_PBS_PEER_RESOURCE_PARTS',None)
@@ -2239,8 +2382,23 @@ class OfflineSearch:
                 environment['RPE_PBS_Q3_ALLOCATION_DIR'] = allocation
                 if self.independent and spec.get('hchain'):
                     environment['RPE_HCHAIN_RESOURCE_ALLOCATION'] = allocation
-            self.process = self.popen(command, stdin=subprocess.DEVNULL,
-                                      stdout=log, stderr=subprocess.STDOUT, env=environment, **kwargs)
+            rolling_handoff = resuming_handoff and handoff.get('controller_rollover') is not None
+            if rolling_handoff and self._rollover_stopped():
+                return False
+            if stopped:
+                if self.independent and read(marker) != handoff:
+                    raise ValueError('PBS package stop changed before controller launch')
+                marker.unlink()
+            try:
+                self.process = self.popen(command, stdin=subprocess.DEVNULL,
+                                          stdout=log, stderr=subprocess.STDOUT, env=environment, **kwargs)
+            except OSError:
+                if rolling_handoff:
+                    try:
+                        atomic(marker, handoff, publish_once=True)
+                    except FileExistsError:
+                        pass  # Respect a stop published during the failed launch.
+                raise
         self.part = path
         self.release_idle_since=None
         self.release_idle_check=0
@@ -2794,6 +2952,8 @@ def advance_independent(worker, control):
                        batch=max(1,worker.slots),stop=stopping)
         if control.get('stop') is True and 'transport_release_update' in control:
             arguments['release_update']=control['transport_release_update']
+        if 'controller_release_update' in control:
+            arguments['controller_release']=control['controller_release_update']
         if search.plan['settings'].get('partition_start_requires_contact') is True:
             if search.plan['settings'].get('partition_contact_protocol',1)==2:
                 token=control.get('contact')

@@ -44,6 +44,7 @@ if (os.environ.get('PBS_JOBID') != job or
         or node.split('.')[0].lower() not in {n.split('.')[0].lower() for n in Path(os.environ['PBS_NODEFILE']).read_text().split()}):
     raise ValueError('Not the selected physical PBS allocation')
 update=json.loads(expected)
+rolling=update.get('keep_running_attempts') is True
 release_present=False
 if update_file:
     release=Path(update_file)
@@ -100,11 +101,26 @@ def observe():
     fresh=bool(age is not None and 0<=age<=60 and state.get('job_id')==job
         and isinstance(state.get('hostname'),str) and state['hostname'].split('.')[0].lower()==node.split('.')[0].lower()
         and state.get('ready') is True and state.get('state')!='EXITED')
-    return dict(start=start,end=read(directory/'SESSION_END.json'),
+    rollout=read(directory/'CONTROLLER_ROLLOVER.json') if rolling else None
+    control=(read(directory/'CONTROL.json') or {}) if rolling else {}
+    hold=read(Path(destination)/'HOLD.json')
+    if rolling and control.get('stop') is True:
+        hold={'reason':'PBS_SESSION_STOP'}
+    elif rollout and rollout.get('update')==update and rollout.get('status')=='HOLD':
+        hold=rollout
+    report=dict(start=start,end=read(directory/'SESSION_END.json'),
         state={k:state.get(k) for k in ('state','source_sha','ready','independent_active','clock_id','host_id')},
         fresh_heartbeat=fresh,heartbeat_age_seconds=age,staged_release_ready=staged_ready,
-        applied=read(Path(destination)/'APPLIED.json'),hold=read(Path(destination)/'HOLD.json'))
+        applied=read(Path(destination)/'APPLIED.json'),hold=hold)
+    if rolling:
+        report['controller_rollover']=rollout
+    return report
 def active(report):
+    if rolling:
+        status=report.get('controller_rollover') or {}
+        return (report['start'] and report['fresh_heartbeat'] and report['state'].get('independent_active') is True
+            and status.get('status')=='ACTIVE'
+            and status.get('source')==update['worker_source'] and status.get('update')==update)
     return (report.get('applied',{}).get('token')==token if report.get('applied') else False) and (
         report['start'] and report['fresh_heartbeat'] and report['state'].get('independent_active') is True
         and report['state'].get('source_sha')==update.get('worker_source'))
@@ -117,7 +133,8 @@ if task_wait and active(report) and not report['end'] and not report['hold']:
     # Observe the original queue, read-only, within this one attached
     # compute process. The session clock fences out all old RUN events.
     # Keep a per-queue high-water sequence after the initial indexed scan.
-    first=None;seen={};host=report['state']['host_id'];start=report['start']
+    first=None;seen={};host=report['state']['host_id']
+    start_epoch=report['controller_rollover']['started_epoch'] if rolling else report['start']['epoch']
     profile=read(directory/'PROFILE.json') or {}
     plan=read(Path(profile.get('pbs',{}).get('offline_plan',{}).get('path','/nonexistent'))) or {}
     deadline=time.monotonic()+task_wait
@@ -137,11 +154,12 @@ if task_wait and active(report) and not report['end'] and not report['hold']:
                         "JOIN jobs j ON j.job_id=e.job_id "
                         "WHERE e.sequence>? AND e.sequence<=? AND e.event='STARTING' "
                         "AND e.epoch>=? AND json_extract(e.detail,'$.clock_id')=? "
-                        "ORDER BY e.epoch LIMIT 1",(seen.get(path,0),high,start['epoch'],clock)).fetchone()
+                        "ORDER BY e.epoch LIMIT 1",(seen.get(path,0),high,start_epoch,clock)).fetchone()
                     seen[path]=high
                 if row and (first is None or row[0]<first['epoch']):
-                    first=dict(event='STARTING',epoch=row[0],job_id=row[1],method=row[2],package=pkg['id'],
-                               seconds_from_session_start=round(row[0]-start['epoch'],3))
+                    first=dict(event='STARTING',epoch=row[0],job_id=row[1],method=row[2],package=pkg['id'])
+                    key='seconds_from_controller_start' if rolling else 'seconds_from_session_start'
+                    first[key]=round(row[0]-start_epoch,3)
             except (OSError,sqlite3.Error,KeyError,TypeError):
                 continue  # Optional observation never changes an attachment.
         if first or time.monotonic()>=deadline:
@@ -260,6 +278,7 @@ def rollout(args):
         raise ValueError('Use a separate successor packet directory')
     update = assignment.read(args.release_file)
     assignment.validate_release_update(update)
+    rolling = update.get('keep_running_attempts') is True
     run = Path(assignment.read(prior/'DELIVERY.json')['run'])
     # New physical reservations resume the same user-stopped RUN through the
     # ordinary stopped-resume entry: no new namespace or history import.
@@ -268,12 +287,16 @@ def rollout(args):
         reservations = dict(item.split('=',1) for item in args.reservation)
         if len(reservations) != len(args.reservation) or not getattr(args,'remote_packet',None):
             raise ValueError('Stopped resume needs one HOST=SLOT and the new keeper inbox per host')
+    if rolling and reservations:
+        raise ValueError('A live controller update needs the original running reservation')
     stopped_names = ('EXIT.json','PBS_FILE_ASSIGNMENT_RECOVERY.json') if reservations else (
         'STOP_REQUESTED.json','EXIT.json','PBS_FILE_ASSIGNMENT_RECOVERY.json')
     if any((run/name).exists() for name in stopped_names):
         raise ValueError('Cannot roll out a stopped or finalized RUN')
     marker = assignment.read(run/'LAUNCH.json')
     prepared = marker.get('packet') == str(output)
+    if rolling and prepared:
+        raise ValueError('A live controller update uses the original selected packet')
     if prepared:
         if (marker.get('previous_packet') != str(prior) or marker.get('release_update') != update
                 or marker.get('phase') != ('STOPPED_RESUME_PREPARED' if reservations else 'RELEASE_UPDATE_PREPARED')
@@ -311,7 +334,7 @@ def rollout(args):
                 raise ValueError('Successor packet delivery differs from this rollout')
     if not args.execute:
         return dict(status='PLAN_ONLY',prepared=prepared,run=str(run),source=update['worker_source'],
-                    mode='STOPPED_RESUME' if reservations else 'RELEASE_UPDATE',
+                    mode='LIVE_CONTROLLER_UPDATE' if rolling else 'STOPPED_RESUME' if reservations else 'RELEASE_UPDATE',
                     nodes=nodes,sessions=sessions,remote_plan=remote_plan,output=str(output),
                     inventory=str(inventory_path),inboxes=parents,
                     stage_runtime=bool(getattr(args,'stage_runtime',False) and not prepared))
@@ -361,6 +384,35 @@ def rollout(args):
         if should_stage and not all(row.get('staged_release_ready') is True for row in probes.values()):
             timed('stage_runtime',lambda:stage_runtime(args,update,alias,nodes[hosts[0]],interpreter))
             probes = timed('staged_preflight',lambda:parallel(lambda h:probe(h,rows[h]),hosts))
+        if rolling:
+            from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_PROTOCOL
+
+            if any(row.get('end') or row.get('hold') or not row.get('fresh_heartbeat')
+                    or (row.get('controller_rollover') or {}).get('protocol') != CONTROLLER_ROLLOVER_PROTOCOL
+                    for row in probes.values()):
+                return dict(status='ATTACH_HOLD',sessions=probes,timings_seconds=timings)
+            session_args = [value for h in hosts for value in ('--session',h+'='+sessions[h])]
+            request = timed('controller_release', lambda: json.loads(at(hosts[0],interpreter,'-B',entry,
+                '--drain-for-release-update',remote_plan,'--release-file',args.remote_release_file,*session_args)))
+            if request.get('status') != 'CONTROLLER_RELEASE_REQUESTED':
+                raise ValueError('Live controller release was not selected')
+
+            def observe_controller(host):
+                try:
+                    return probe(host, rows[host], wait=True)
+                except (OSError,ValueError,subprocess.SubprocessError) as error:
+                    return dict(error=str(error))
+
+            reports = timed('controller_probe',lambda:parallel(observe_controller,hosts))
+            status = 'ATTACH_PENDING'
+            if any(row.get('error') or row.get('hold') or row.get('end') for row in reports.values()):
+                status = 'ATTACH_HOLD'
+            elif all(row.get('fresh_heartbeat') and row.get('state',{}).get('independent_active') is True
+                    and (current := row.get('controller_rollover') or {})
+                    and current.get('status') == 'ACTIVE' and current.get('update') == update
+                    and current.get('source') == update['worker_source'] for row in reports.values()):
+                status = 'INDEPENDENT_ACTIVE'
+            return dict(status=status,sessions=reports,timings_seconds=timings)
         if inventory_path.is_file():
             # Resume a stopped local orchestration without discarding the
             # already verified final inventory. The original start/end

@@ -13,6 +13,8 @@ OWNER = 'PBS_ATTEMPT_OWNER.json'
 REQUEST = 'PBS_ATTEMPT_STOP_REQUEST.json'
 INTERRUPTED = 'PBS_ATTEMPT_INTERRUPTED.json'
 IDENTITY = ('job_id', 'attempt_id', 'request_sha256')
+CONTROLLER_ROLLOVER_PROTOCOL = 1
+CONTROLLER_ROLLOVER_ENV = 'RPE_PBS_CONTROLLER_ROLLOVER_PART'
 STOP_GRACE_SECONDS = 10
 ATTEMPT_ENV = 'RPE_PBS_ATTEMPT_OWNER'
 
@@ -26,6 +28,21 @@ def read(path):
         return json.loads(path.read_bytes())
     except (FileNotFoundError, json.JSONDecodeError):
         return None
+
+
+def controller_rollover_part():
+    """Only a controller launched by the owning independent PBS gateway."""
+    directory = os.environ.get(CONTROLLER_ROLLOVER_ENV)
+    return Path(directory) if directory else None
+
+
+def controller_rollover_requested(part):
+    if part is None:
+        return False
+    marker = read(part/'STOP_REQUESTED.json')
+    release = marker.get('controller_rollover') if isinstance(marker, dict) else None
+    return (isinstance(release, dict) and marker.get('reason') == 'PBS_BLOCK_HANDOFF'
+            and release.get('protocol') == CONTROLLER_ROLLOVER_PROTOCOL)
 
 
 def unreleased_unknown(attempt, state):

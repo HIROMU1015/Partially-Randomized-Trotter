@@ -71,6 +71,48 @@ class ControllerFailures(unittest.TestCase):
         resumed=self.executor()
         self.assertEqual(resumed.store.row(job)['state'],'QUEUED')
 
+    def test_controller_rollover_admits_new_work_and_adopts_live_owner_once(self):
+        first = self.executor(capacity=2)
+        old = self.enqueue(first, 'running-on-old-controller')
+        queued = self.enqueue(first, 'queued-for-new-controller')
+        original, = self.poll(first)['assignments']
+        self.assertEqual(original['job_id'], old.job.name)
+        first.rpc('/v1/state', dict(host_id='server1', job_id=old.job.name,
+            attempt_id=original['attempt_id'], state='RUNNING', detail={}))
+        first._controller_rollover_part = self.run
+        (self.run/'STOP_REQUESTED.json').write_text(json.dumps(dict(
+            reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=1))))
+        self.assertIsNone(first.for_method('PR_PAULI').answer(self.proposal('running-on-old-controller')))
+        self.assertEqual(self.poll(first)['assignments'], [])
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            closing = pool.submit(first.finish)
+            try:
+                closing.result(timeout=5)
+            finally:
+                if not closing.done():
+                    first.rpc('/v1/complete', self.completion(original))
+        self.assertEqual(first.store.row(old.job.name)['state'], 'RUNNING')
+        self.assertEqual(first.store.row(queued.job.name)['state'], 'QUEUED')
+        (self.run/'STOP_REQUESTED.json').unlink()
+
+        successor = self.executor(capacity=2)
+        successor._controller_rollover_part = self.run
+        successor.rpc('/v1/poll', dict(host_id='local', slots=0, source_sha=self.source))
+        endpoint = json.loads((self.run/'distributed'/'ENDPOINT.json').read_bytes())
+        self.assertTrue(endpoint['local_poll_ready'])
+        live, = successor._owned_attempts()
+        self.assertEqual(live['attempt_id'], original['attempt_id'])
+        new, = self.poll(successor)['assignments']
+        self.assertEqual(new['job_id'], queued.job.name)
+        self.assertEqual(successor.store.row(old.job.name)['state'], 'RUNNING')
+        # The same old receipt remains attributable to the original attempt.
+        receipt = self.completion(original)
+        self.assertEqual(successor.rpc('/v1/complete', receipt), dict(ok=True, duplicate=False))
+        self.assertEqual(successor.rpc('/v1/complete', receipt), dict(ok=True, duplicate=True))
+        successor.rpc('/v1/complete', self.completion(new))
+        self.assertEqual(successor.store.counts('PR_PAULI'), 2)
+        self.assertEqual(successor.store.technical_retry_charges('PR_PAULI'), 0)
+
     def test_handoff_waking_unstarted_demand_is_not_an_unknown_result(self):
         executor=self.executor()
         view=executor.for_method('PR_PAULI');proposal=self.proposal('waiting-before-handoff')

@@ -1369,6 +1369,14 @@ class ConcurrentExecutor(O.Executor):
     def _can_take_ready_candidates(self):
         return self.has_spare_slot()
 
+    def _controller_rollover_requested(self):
+        part = getattr(self, '_controller_rollover_part', None)
+        if part is None:
+            return False
+        from .rpe_pbs_attempt_control import controller_rollover_requested
+
+        return controller_rollover_requested(part)
+
     def _wait_for_task(self, task):
         """Wake for fresh work when a slot is available, or for completed results."""
         s = self.state
@@ -1377,7 +1385,12 @@ class ConcurrentExecutor(O.Executor):
         self.log(event='DEPENDENCY_WAIT_START', job=task.job.name)
         try:
             if ready_pending is None and completion_pending is None and not getattr(self, 'standby', None):
-                task.event.wait()
+                if getattr(self, '_controller_rollover_part', None) is None:
+                    task.event.wait()
+                    return True
+                while not task.event.wait(.25):
+                    if self._controller_rollover_requested():
+                        return False
                 return True
 
             def fresh_ready():
@@ -1395,6 +1408,8 @@ class ConcurrentExecutor(O.Executor):
                 with s.cv:
                     if task.event.is_set():
                         return True
+                    if self._controller_rollover_requested():
+                        return False
                     remaining=next_advisory-time.monotonic()
                     if remaining>0:
                         s.cv.wait(remaining)
@@ -1411,7 +1426,7 @@ class ConcurrentExecutor(O.Executor):
                         s.cv.wait(.05)
                         continue
                     if not self._standby_can_fill():
-                        s.cv.wait()
+                        s.cv.wait(.25 if getattr(self, '_controller_rollover_part', None) else None)
                         continue
                 self._fill_standby()
             self.log(event=event, job=task.job.name)
@@ -1436,6 +1451,7 @@ class ConcurrentExecutor(O.Executor):
             if task and task.status=='CANCELLED':task=None
             if task:set_task_demand(s,task,True);s.cv.notify_all()
         if task and not task.event.is_set() and not self._wait_for_task(task):
+            if self._controller_rollover_requested():return None
             return dict(status='RESELECT_READY', job=str(job), calls=0)
         if self._unstarted_cancelled_by_stop(task):return None
         if task and task.error == 'HOST_ELIGIBILITY_HOLD':
@@ -1466,6 +1482,7 @@ class ConcurrentExecutor(O.Executor):
                     return dict(status='BUDGET_EXHAUSTED',job=None)
                 if task is None:return dict(status='NO_ROUTE',job=None)
                 if not self._wait_for_task(task):
+                    if self._controller_rollover_requested():return None
                     return dict(status='RESELECT_READY', job=str(job), calls=0)
                 if self._unstarted_cancelled_by_stop(task):return None
                 if task.error == 'HOST_ELIGIBILITY_HOLD':
@@ -1519,6 +1536,10 @@ class ConcurrentExecutor(O.Executor):
                     self._cancel(t, cancellation=dict(reason='EXECUTOR_CLOSE'))
             while (any(t.status=='RUNNING'and(self.method is None or t.view.method==self.method)for t in s.tasks.values())
                    or (self.wait_for_running and any(self.method is None or job.parent.name==self.method for job in s.external))):
+                # The independent distributed executor owns claims in SQLite.
+                # Its detached supervisors carry on under the same keeper.
+                if self._controller_rollover_requested():
+                    break
                 s.cv.wait(.1)
             if self.method is not None:return
             s.closed=True;s.cv.notify_all()
@@ -1836,6 +1857,12 @@ class DistributedExecutor(ConcurrentExecutor):
         self.pbs_manager = None
         self.rpc_server = None
         super().__init__(*args, **kwargs)
+        if (self.local_pbs_horizon and os.environ.get('RPE_PBS_CONTROLLER_ROLLOVER_PART')
+                and (distributed.get('local_worker') or {}).get('host_id') == 'local'):
+            from .rpe_pbs_attempt_control import controller_rollover_part
+
+            if controller_rollover_part() == self.run_dir:
+                self._controller_rollover_part = self.run_dir
         h2_mk = problem.get('search', {}).get('scaled_shots', {}).get('h2_mk_expansion') is True
         self.q3_time_priority = (self.distributed.get('q3_time_priority', h2_mk) is True
                                  and self._independent_local_host('local'))
@@ -6730,7 +6757,18 @@ class DistributedExecutor(ConcurrentExecutor):
             phases[phase] = now-checkpoint
             checkpoint = now
         try:
-            return self._poll_prepared(host, value, mark)
+            response = self._poll_prepared(host, value, mark)
+            if (host == 'local' and getattr(self, '_controller_rollover_part', None) is not None
+                    and not getattr(self, '_controller_poll_ready', False)
+                    and not value.get('observe_only') and not response.get('stop')):
+                from .rpe_q3_worker import diagnostic_atomic
+
+                try:
+                    self._controller_poll_ready = diagnostic_atomic(self.run_dir/'distributed'/'ENDPOINT.json',
+                        dict(url=self.controller_url, pid=os.getpid(), source=self.optimizer_source, local_poll_ready=True))
+                except OSError:
+                    pass  # The next poll can confirm readiness again.
+            return response
         finally:
             seconds = time.monotonic()-started
             if seconds >= 2:
@@ -8169,6 +8207,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 os.kill(self.local_worker_pid, signal.SIGTERM)
             return
         worker = self.local_worker
+        if self._controller_rollover_requested():
+            # Leave the RPC open while the old poller finishes in-flight
+            # spool writes and relinquishes WORKER.lock. Nobody signals its
+            # attempt supervisors.
+            worker.wait()
+            Q.atomic_json(self.run_dir/'distributed'/'LOCAL_WORKER_EXIT.json',
+                          dict(pid=worker.pid, returncode=worker.returncode, reason='CONTROLLER_ROLLOVER'))
+            return
         worker.terminate()
         if self._local_attempts_settled(profile_path):
             # The last poll depends on this endpoint. Once receipts are
