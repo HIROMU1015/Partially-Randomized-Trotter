@@ -1337,7 +1337,7 @@ def _measured_class_slots(waiting, offered, peaks, jobs, resources, cpu, memory,
     # though a Q3 is already host-compatible. Admit one such Q3 before
     # refilling preparation, using the same measured or trial footprint.
     # Do not drain for an impossible footprint or preempt existing jobs.
-    if (mixed and q3_headroom in counts and q3_headroom in offered
+    if (mixed and q3_headroom in counts and q3_headroom in offered and q3_headroom not in hold
             and not any((job.get('resource_class') or '').startswith('q3:') for job in occupied)):
         need, rss = footprint(q3_headroom)
         if need <= cpu and rss <= memory:
@@ -2119,6 +2119,13 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
         # until a local completion measures it (owners are never stopped).
         provisional_classes = (inherited_classes | cross_release_trials | preparation_trials
                                | q3_trials | coarse_preparation | inferred_classes)
+        # A running trial may enlarge its persisted reservation on the first
+        # overrun. That enlarged charge protects its existing owner; it is
+        # not a successful terminal measurement authorizing new attempts on
+        # the next poll. Keep the admission hold while the class is occupied
+        # and still lacks a local successful sample.
+        overrun.update(kind for kind in state.pop('provisional_overrun_classes', ())
+                       if kind in occupied_classes and not state['task_resource_peaks'].get(kind, {}).get('peak_rss_bytes'))
         for kind, sample in running_lower.items():
             if peaks.get(kind, {}).get('peak_rss_bytes'):
                 if kind in provisional_classes and sample.get('peak_rss_bytes', 0) > peaks[kind]['peak_rss_bytes']:
@@ -2130,6 +2137,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                     peaks[kind][metric] = max(peaks[kind].get(metric,0),value)
                 if kind in state.get('cold_q3_trials', {}) and 'trial_reservation_bytes' in peaks[kind]:
                     state['cold_q3_trials'][kind]['reservation_bytes'] = peaks[kind]['trial_reservation_bytes']
+        if overrun & occupied_classes:
+            state['provisional_overrun_classes'] = sorted(overrun & occupied_classes)
         # Keep single-class fields readable by older workers and diagnostics.
         if active_trials := state.get('cold_q3_trials'):
             kind = next(iter(active_trials))
@@ -2346,7 +2355,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                 stage = 'ISOLATED_RESOURCE_CLASS_TRIAL'
                 reasons = ['No measured class fits; sample one unmeasured class on the idle host']
     if isolated is not None and occupied and pack_classes and policy.get('separate_task_resources'):
-        dynamic_backfill=_growth_bounded_light_backfill(isolated,feedback.get('ready_task_class_order',()),
+        dynamic_backfill=_growth_bounded_light_backfill(isolated,
+            [kind for kind in feedback.get('ready_task_class_order',()) if kind not in overrun],
             measured_peaks,peaks,jobs,resources,policy,feedback,decision_clock)
         if dynamic_backfill:
             class_quotas=dynamic_backfill['quotas']

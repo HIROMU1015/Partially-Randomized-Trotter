@@ -1186,6 +1186,32 @@ def test_parallel_empirical_q3_trials_are_accounted_per_class_and_per_attempt():
     assert offer['admitted_task_class_slots']=={bb:1,a:1,b:1}
 
 
+def test_empirical_q3_overrun_holds_until_local_terminal_sample_across_polls():
+    base='q3:count_dp:FULL_PF:view:adapter:2:20:6'
+    kind=base[:-1]+'7'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,adjacent_q3_trial_memory=True)
+    r=resources(cpu=24,memory=100_000_000,free=100_000_000)
+    f=feedback(0,1,ready_task_class_order=[kind]*5+[base],
+               q3_trial_runtime_cpus={kind:3},mixed_task_class_quotas=True)
+    state,offer=R.decide_slots(p,dict(task_resource_peaks={base:dict(peak_rss_bytes=1_000_000,dp_workers=3)}),r,[],f,now=1)
+    assert offer['admitted_task_class_slots'][kind]==5
+    running=dict(state='RUNNING',attempt_id='A',resource_class=kind,dp_workers=3,
+                 peak_rss_bytes=8_000_000,current_rss_bytes=8_000_000)
+    for now in (2,3,4):
+        state,offer=R.decide_slots(p,json.loads(json.dumps(state)),r,[running],f,now=now)
+        assert offer['provisional_overrun_classes']==[kind]
+        assert offer['admitted_task_class_slots']=={base:1}
+        assert state['cold_q3_trials'][kind]['reservation_bytes']==12_000_000
+        assert kind not in state['task_resource_peaks']
+    # Successful local completion of a sibling establishes a measured class.
+    completed=dict(running,state='TRANSFERRED',attempt_id='B',terminal_success=True)
+    state,offer=R.decide_slots(p,state,r,[running,completed],f,now=5)
+    assert not state.get('provisional_overrun_classes')
+    assert not offer.get('provisional_overrun_classes')
+    assert state['task_resource_peaks'][kind]['peak_rss_bytes']==8_000_000
+    assert offer['admitted_task_class_slots'][kind]>0
+
+
 def test_pbs_compile_shape_trial_keeps_bounded_q3_and_other_work_running():
     gib=2**30
     old='preparation:compile:HCHAIN_SCOPED:fixed:1:::HCHAIN_PRICE_LOAD_V1:old:False:10:11:2:10'
