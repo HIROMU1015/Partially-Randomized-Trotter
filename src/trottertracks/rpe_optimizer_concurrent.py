@@ -2760,7 +2760,7 @@ class DistributedExecutor(ConcurrentExecutor):
         if type(slots) is int and slots > 0:
             lanes = min(lanes, slots)
         memory = resources.get('allowed_memory_bytes')
-        peak = report.get('peak_job_rss_bytes')
+        peak = report.get('peak_job_memory_bytes', report.get('peak_job_rss_bytes'))
         # The offer's memory_slots can itself be limited by today's empty
         # queue. Use measured RSS against the authorized memory instead.
         if type(memory) is int and memory > 0 and type(peak) in (int, float) and peak > 0:
@@ -3411,7 +3411,7 @@ class DistributedExecutor(ConcurrentExecutor):
             if not item.get('physical_host') or item['physical_host']!=physical_resource_host():
                 # Retain the original sample in the checkpoint for exact
                 # per-attempt recovery, but not its foreign/local-unknown RSS.
-                return {k:v for k,v in item.items() if k!='peak_rss_bytes'}
+                return {k:v for k,v in item.items() if k not in ('peak_rss_bytes','peak_pss_bytes','peak_pss_charge_bytes','pss_samples')}
         return item
 
     def _learn_preparation_resources(self, host, report):
@@ -3428,7 +3428,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 if (old.get('host') != host or old.get('job_id') != sample['job_id']
                         or old.get('request_sha256') != sample.get('request_sha256')):
                     return True
-                for key in ('peak_rss_bytes', 'cpu_count', 'unique_event_bytes', 'stored_path_units'):
+                for key in ('peak_rss_bytes', 'cpu_count', 'unique_event_bytes', 'stored_path_units', 'peak_pss_bytes', 'peak_pss_charge_bytes', 'pss_samples'):
                     value = sample.get(key)
                     if type(value) is int and value > old.get(key, 0):
                         return True
@@ -3457,7 +3457,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 if runtime:
                     from .rpe_preparation_worker import digest as profile_digest
                     record['runtime_profile_sha256'] = profile_digest(runtime)
-                for key in ('peak_rss_bytes', 'cpu_count', 'unique_event_bytes', 'stored_path_units'):
+                for key in ('peak_rss_bytes', 'cpu_count', 'unique_event_bytes', 'stored_path_units', 'peak_pss_bytes', 'peak_pss_charge_bytes', 'pss_samples'):
                     value = sample.get(key)
                     if type(value) is int and value > 0:record[key] = max(old.get(key, 0), value)
                 # A successful completion report is useful for operational
@@ -3510,7 +3510,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 if not record and isinstance(sample.get('job_id'),str) and isinstance(attempt,str):unmatched.append(sample)
                 continue
             if any(type(sample.get(k)) is int and sample[k] > record.get(k,0) for k in
-                   ('peak_rss_bytes','cpu_count','unique_event_bytes','stored_path_units')):
+                   ('peak_rss_bytes','cpu_count','unique_event_bytes','stored_path_units','peak_pss_bytes','peak_pss_charge_bytes','pss_samples')):
                 continue
             ack[attempt] = digest(sample)
         # A previous run's terminal telemetry has no current owner. Dispose
@@ -3534,7 +3534,9 @@ class DistributedExecutor(ConcurrentExecutor):
             cached = (observations, PreparationForecastIndex(observations))
             self._preparation_forecast_index = cached
         runtime = ((row.get('eligibility') or {}).get('execution_profiles') or {}).get(host) or {}
-        return cached[1].forecast(row['request'], cpu_count=runtime.get('task_cpu_count'), host=host)
+        prefer_pss=(self.hosts.get(host,{}).get('resource_report') or {}).get('memory_accounting')=='PSS_WHEN_COMPLETE_ELSE_RSS'
+        return cached[1].forecast(row['request'], cpu_count=runtime.get('task_cpu_count'), host=host,
+                                  prefer_pss=prefer_pss)
 
     @staticmethod
     def _preparation_storage_reservation(owned, old, forecast, excluded):
@@ -3620,6 +3622,9 @@ class DistributedExecutor(ConcurrentExecutor):
         q3_trial_memory = q3_trial_policy.get('q3_trial_memory_bytes')
         q3_trial_enabled = (type(q3_trial_memory) is int and q3_trial_memory > 0
                             or q3_trial_policy.get('adjacent_q3_trial_memory') is True)
+        growth_backfill = q3_trial_policy.get('dynamic_cold_q3_backfill') is True or report.get('memory_accounting') == 'PSS_WHEN_COMPLETE_ELSE_RSS'
+        class_seconds = {}
+        unknown_seconds = set()
         class_order = []
         pending_class_order = []
         upper_class_order = []
@@ -3652,8 +3657,19 @@ class DistributedExecutor(ConcurrentExecutor):
                 from .rpe_preparation_worker import digest as profile_digest
                 estimate=comparable_preparation_memory(row['request'],
                     self.distributed.get('preparation_resource_observations'), cpu_count=cpus, host=host,
-                    runtime_sha256=profile_digest(runtime))
+                    runtime_sha256=profile_digest(runtime),
+                    prefer_pss=report.get('memory_accounting')=='PSS_WHEN_COMPLETE_ELSE_RSS')
                 memory=max(memory,estimate or 0)
+            if growth_backfill:
+                predicted=None
+                if row['request'].get('preparation'):
+                    predicted=self._preparation_forecast(host,row).get('seconds')
+                elif runtime and host==local.get('host_id') and getattr(self,'q3_priority_timings',None) is not None:
+                    predicted=self.q3_priority_timings.estimate(row['request'], runtime)
+                if type(predicted) in (int,float) and math.isfinite(predicted) and predicted>0:
+                    class_seconds[kind]=max(predicted,class_seconds.get(kind,0))
+                else:
+                    unknown_seconds.add(kind)
             if type(memory) is int and memory>0 and type(cpus) is int and cpus>0:
                 old=declared_classes.get(kind,{})
                 declaration=dict(memory_bytes=max(memory,old.get('memory_bytes',0)),
@@ -3797,6 +3813,7 @@ class DistributedExecutor(ConcurrentExecutor):
             **({'ready_task_class_order': order, 'mixed_task_class_quotas': True,
                 **({'q3_headroom_class': headroom_class} if headroom_class else {}),
                 'declared_task_class_resources': declared_classes,
+                **({'ready_task_class_seconds_upper': {k:v for k,v in class_seconds.items() if k not in unknown_seconds}} if growth_backfill else {}),
                 **({'q3_trial_runtime_cpus': q3_trial_cpus} if q3_trial_enabled else {})} if class_admission else {}))
 
     def _restore_user_stop_q3(self, policy):

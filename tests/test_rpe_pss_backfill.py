@@ -1,0 +1,141 @@
+"""Synthetic process telemetry and scheduling tests, no scientific execution."""
+from pathlib import Path
+from trottertracks import rpe_q3_resources as R
+
+G=1024**3
+COLD='q3:count_dp:FULL_PF:view:adapter:3:18:10'
+LIGHT='preparation:audit:HCHAIN_SCOPED:fixed:2:::fixture'
+LONG='q3:count_dp:FULL_PF:view:adapter:3:20:8'
+
+
+def put(p,val):
+    p.parent.mkdir(parents=True,exist_ok=True);p.write_text(val)
+
+
+def test_pss_is_complete_tree_and_independent_of_rss(tmp_path):
+    for pid,rss,pss,swap,children in ((11,100,40,5,'12'),(12,100,40,3,'')):
+        p=tmp_path/str(pid)
+        put(p/'status',f'VmRSS: {rss} kB\nVmHWM: 120 kB\n')
+        put(p/'smaps_rollup',f'Rss: {rss} kB\nPss: {pss} kB\nSwapPss: {swap} kB\n')
+        vals=['R']+['0']*20
+        put(p/'stat',f'{pid} (owned) '+' '.join(vals))
+        put(p/'task'/str(pid)/'children',children)
+    sample=R.owned_tree_sample(11,proc_root=tmp_path,include_pss=True)
+    assert sample['rss_bytes']==200*1024
+    assert sample['pss_bytes']==80*1024 and sample['swap_pss_bytes']==8*1024
+    (tmp_path/'12/smaps_rollup').unlink()
+    partial=R.owned_tree_sample(11,proc_root=tmp_path,include_pss=True)
+    assert partial['rss_bytes']==200*1024 and partial['pss_bytes'] is None
+
+
+def test_pss_history_is_fresh_and_unmaterialized_swap_not_lost():
+    clock=lambda t:dict(clock_id='node:boot',monotonic=t)
+    p=R.owned_pss_observation(dict(pss_bytes=5*G,swap_pss_bytes=G),{},clock(0))
+    p=R.owned_pss_observation(dict(pss_bytes=6*G,swap_pss_bytes=G),p,clock(5))
+    assert p['peak_pss_bytes']==6*G and p['peak_pss_charge_bytes']==7*G
+    assert p['pss_history'][-1]['bytes']==7*G
+    x=R._allocation_memory_view(dict(p,peak_rss_bytes=99*G,current_rss_bytes=99*G),active=True,clock=clock(7))
+    assert x['peak_rss_bytes']==7*G and x['current_rss_bytes']==6*G
+    assert R._allocation_memory_view(dict(p,peak_rss_bytes=99*G),active=True,clock=clock(20))['peak_rss_bytes']==99*G
+    bad=R.owned_pss_observation(dict(pss_bytes=None),p,clock(10))
+    assert bad['current_pss_bytes'] is None and not bad['pss_history'] and bad['peak_pss_bytes']==6*G
+
+
+def profile():
+    return dict(dp_workers=4,slots=1,slot_policy=dict(mode='auto',initial_slots=1,
+        separate_task_resources=True,pack_measured_task_classes=True,
+        pss_memory_accounting=True,dynamic_cold_q3_backfill=True))
+
+
+def resources(free=45*G):
+    return dict(allowed_cpu_count=16,allowed_memory_bytes=64*G,
+                machine_mem_available_bytes=free,allocation_bounds_complete=True)
+
+
+def raw_peaks():
+    return {LIGHT:dict(peak_rss_bytes=8*G,peak_pss_bytes=G,peak_pss_charge_bytes=G,
+                       pss_samples=5,dp_workers=1,max_wall_seconds=10),
+            LONG:dict(peak_rss_bytes=4*G,dp_workers=4,max_wall_seconds=500)}
+
+
+def cold_job(times=(80,85,90,95), values=(8,8,9,9)):
+    history=[dict(clock_id='node:boot',monotonic=t,bytes=v*G) for t,v in zip(times,values)]
+    return dict(state='RUNNING',resource_class=COLD,attempt_id='owned',dp_workers=4,
+                peak_rss_bytes=150*G,current_rss_bytes=150*G,
+                peak_pss_bytes=max(values)*G,peak_pss_charge_bytes=max(values)*G,pss_samples=len(values),
+                current_pss_bytes=values[-1]*G,current_pss_charge_bytes=values[-1]*G,
+                pss_history=history,pss_last_attempt=dict(clock_id='node:boot',monotonic=times[-1]))
+
+
+def feedback():
+    return dict(ready_task_classes=[COLD,LIGHT,LONG],ready_task_class_order=[COLD,LIGHT,LIGHT,LONG],
+                mixed_task_class_quotas=True,usable_results=1,measurement_seconds=10,
+                controller_invocation='test',ready_task_class_seconds_upper={LIGHT:10,LONG:500})
+
+
+def test_growth_limited_light_parallelism_and_raw_rss_preservation(monkeypatch):
+    monkeypatch.setattr(R,'stamp',lambda:dict(clock_id='node:boot',monotonic=100,epoch=100))
+    previous=dict(task_resource_peaks=raw_peaks(),isolated_resource_class=COLD)
+    state,offer=R.decide_slots(profile(),previous,resources(),[cold_job()],feedback(),now=100)
+    assert offer['stage']=='GROWTH_BOUNDED_LIGHT_BACKFILL'
+    assert offer['admitted_task_class_slots']=={LIGHT:2}
+    assert offer['capacity']==3 and COLD not in offer['admitted_task_classes'] and LONG not in offer['admitted_task_classes']
+    assert state['task_resource_peaks'][LIGHT]['peak_rss_bytes']==8*G
+    assert state['task_resource_peaks'][LIGHT]['peak_pss_bytes']==G
+    assert COLD not in state['task_resource_peaks']  # running is not a measured class
+    assert offer['memory_accounting']=='PSS_WHEN_COMPLETE_ELSE_RSS'
+    # Growth or absence of a fresh complete sample suppresses new admissions.
+    for job in (cold_job(values=(8,12,20,35)),cold_job(times=(50,55,60,65))):
+        # An already running light job drains rather than being signalled.
+        active_light=dict(state='RUNNING',resource_class=LIGHT,dp_workers=1,peak_rss_bytes=G,current_rss_bytes=G)
+        new,off=R.decide_slots(profile(),state,resources(20*G),[job,active_light],feedback(),now=100)
+        assert off['slots']==0
+        assert off['occupied']==2
+
+
+def test_pss_class_forecast_preserves_old_rss_fallback(monkeypatch):
+    monkeypatch.setattr(R,'stamp',lambda:dict(clock_id='node:boot',monotonic=100,epoch=100))
+    state,offer=R.decide_slots(profile(),dict(task_resource_peaks=raw_peaks()),resources(50*G),[],
+        dict(ready_task_classes=[LIGHT],ready_task_class_order=[LIGHT]*6,mixed_task_class_quotas=True),now=100)
+    assert offer['admitted_task_class_slots']=={LIGHT:6}
+    assert offer['peak_job_rss_bytes']==8*G
+    assert offer['peak_job_memory_bytes']==G
+    assert state['task_resource_peaks'][LONG]['peak_rss_bytes']==4*G
+    assert 'peak_pss_bytes' not in state['task_resource_peaks'][LONG]
+    assert R._allocation_memory_view(dict(peak_rss_bytes=5*G))['peak_rss_bytes']==5*G
+
+
+def test_short_ready_classes_get_bounded_turn_before_isolated_start(monkeypatch):
+    monkeypatch.setattr(R,'stamp',lambda:dict(clock_id='node:boot',monotonic=100,epoch=100))
+    state,offer=R.decide_slots(profile(),dict(task_resource_peaks=raw_peaks()),resources(),[],feedback(),now=1)
+    assert offer['admitted_task_classes']==[LIGHT]
+    state,offer=R.decide_slots(profile(),state,resources(),[],feedback(),now=200)
+    assert offer['stage']=='ISOLATED_RESOURCE_CLASS_TRIAL'
+    assert offer['admitted_task_classes']==[COLD] and offer['capacity']==1
+
+
+def test_incomplete_pss_and_explicit_light_reservation(monkeypatch):
+    monkeypatch.setattr(R,'stamp',lambda:dict(clock_id='node:boot',monotonic=100,epoch=100))
+    incomplete=dict(peak_rss_bytes=8*G,peak_pss_bytes=G,peak_pss_charge_bytes=None,pss_samples=9)
+    assert R._allocation_memory_view(incomplete)['peak_rss_bytes']==8*G
+    assert R.terminal_memory_metrics(incomplete,{})=={}
+    f=feedback()
+    f['declared_task_class_resources']={LIGHT:dict(memory_bytes=12*G,cpu=1)}
+    state,offer=R.decide_slots(profile(),dict(task_resource_peaks=raw_peaks(),isolated_resource_class=COLD),
+                              resources(),[cold_job()],f,now=100)
+    assert offer['slots']==0
+
+
+def test_preparation_forecast_separates_pss_and_rss(monkeypatch):
+    target=dict(family='PF_STEP_COUNT_V1',shape=['H4','FULL'],provider='PF_COMPILE',
+                stage='compile',source='fixed',parallel_axes=False,
+                peak_units=10,total_units=20,path_units=20,axis_jobs=2)
+    monkeypatch.setattr(R,'preparation_workload',lambda request:target)
+    raw=dict(workload=target,cpu_count=2,peak_rss_bytes=8000,completed=True,host='local')
+    pss=dict(raw,peak_pss_bytes=1000,peak_pss_charge_bytes=1200,pss_samples=3)
+    index=R.PreparationForecastIndex([raw,pss])
+    a=index.forecast({},cpu_count=2,host='local')
+    b=index.forecast({},cpu_count=2,host='local',prefer_pss=True)
+    assert a['memory_bytes']==12000 and b['memory_bytes']==1800
+    assert R.comparable_preparation_memory({},[raw,pss],cpu_count=2,host='local',prefer_pss=True)==1800
+    assert index.forecast({},cpu_count=2,host='foreign',prefer_pss=True)['memory_bytes']==12000

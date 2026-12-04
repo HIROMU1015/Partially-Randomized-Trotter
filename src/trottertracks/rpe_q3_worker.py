@@ -444,7 +444,8 @@ def _run_adapter(profile, attempt, mode, output):
                 # A launched adapter still needs its exit receipt on marker/log failure.
                 launch_error = error
         try:
-            with Resources.sample_q3_execution(process.pid, measurement_assignment is not None) as sample:
+            with Resources.sample_q3_execution(process.pid, measurement_assignment is not None,
+                    measure_pss=(profile.get('slot_policy') or {}).get('pss_memory_accounting') is True) as sample:
                 code, stopped = PBSAttempt.wait_adapter(process, attempt, owner, exclusive)
         finally:
             process.wait()  # Retain ownership even if monitoring or marker publication fails.
@@ -897,7 +898,9 @@ class Worker:
                         job['average_cpu_cores'] = average
                 except (OSError, ValueError, TypeError, AttributeError):
                     pass  # optional telemetry, not ownership or outcome
-            observation = Resources.owned_preparation_observation(attempt, assignment, saved, job['peak_rss_bytes'])
+            if job.get('terminal_success') is True:
+                job.update(Resources.terminal_memory_metrics(previous, q3_sample, attempt))
+            observation = Resources.owned_preparation_observation(attempt, assignment, saved, job['peak_rss_bytes'], memory_sample=job)
             if observation is not None and observation.get('completed') is True:
                 if job.get('measurement_host'):
                     observation['physical_host']=job['measurement_host']
@@ -924,6 +927,8 @@ class Worker:
             summary=classes.setdefault(kind,dict(state='TRANSFERRED',resource_class=kind,terminal_success=True))
             for key in ('peak_rss_bytes','observed_cpu_cores','dp_workers'):
                 summary[key]=max(summary.get(key,0),job.get(key,0))
+            for key in ('peak_pss_bytes','peak_pss_charge_bytes','pss_samples','max_wall_seconds'):
+                if job.get(key,0)>0:summary[key]=max(summary.get(key,0),job[key])
             if (average := job.get('average_cpu_cores')) is not None:
                 summary['average_cpu_cores'] = max(summary.get('average_cpu_cores', 0), average)
         if prefix:self._terminal_prefixes.add(prefix)
@@ -1023,17 +1028,22 @@ class Worker:
             if state == 'SUPERSEDED':
                 continue
             saved = read(attempt / 'WORKER_PROFILE.json')
+            path = attempt / 'OWNED_RESOURCES.json'
+            previous = read(path) if path.exists() else {}
+            observed = stamp()
+            use_pss = (self.profile.get('slot_policy') or {}).get('pss_memory_accounting') is True
+            measure = use_pss and Resources.pss_sample_due(previous, observed)
             sample = dict(rss_bytes=0, cpu_seconds=0)
             for pid in launch_pids(attempt):
                 if process_alive(pid, attempt):
-                    sample = Resources.owned_tree_sample(pid)
+                    sample = Resources.owned_tree_sample(pid, include_pss=True) if measure else Resources.owned_tree_sample(pid)
                     break
-            path = attempt / 'OWNED_RESOURCES.json'
-            previous = read(path) if path.exists() else {}
+            if measure and 'pss_bytes' not in sample:
+                sample['pss_bytes']=None
             peak = max(previous.get('peak_rss_bytes', 0), sample['rss_bytes'])
-            q3_peak = Resources.terminal_q3_peak(attempt, assignment, saved) if state == 'COMPLETED_PENDING_TRANSFER' else 0
+            q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved) if state == 'COMPLETED_PENDING_TRANSFER' else {}
+            q3_peak = q3_sample.get('peak_rss_bytes',0)
             peak = max(peak, q3_peak)
-            observed = stamp()
             cpu_observation=Resources.owned_cpu_observation(sample,previous,observed,window_seconds=5.)
             resource = ('EXITED' if state == 'UNKNOWN' and persisted['detail'].get('resource_released') is True
                         and Preparation.is_preparation(assignment) else q3_resource_state(attempt,state,assignment))
@@ -1045,6 +1055,8 @@ class Worker:
                        peak_rss_bytes=peak,current_rss_bytes=sample['rss_bytes'],
                        rss_high_water_sum_bytes=max(previous.get('rss_high_water_sum_bytes',0),sample.get('rss_high_water_sum_bytes',0)),
                        **cpu_observation)
+            if use_pss:
+                job.update(Resources.owned_pss_observation(sample, previous, observed))
             job['attempt_id'] = assignment['attempt_id']
             if resource == 'EXITED' and state == 'UNKNOWN' and not Preparation.is_preparation(assignment):
                 detail = persisted['detail']
@@ -1065,13 +1077,15 @@ class Worker:
                     job['measurement_host']=Resources.terminal_execution_host(attempt/'TRANSPORT_TIMING.jsonl',
                         assignment['job_id'],assignment['attempt_id'])
                     job['terminal_success']=job['measurement_host']==self._resource_host
+            if job.get('terminal_success') is True:
+                job.update(Resources.terminal_memory_metrics(previous, q3_sample, attempt))
             if (state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN') and resource!='EXITED'
                     and Resources.owned_sample_changed(previous,job)):
                 diagnostic_atomic(path,dict(observed,**job))
             if type(saved.get('task_memory_bytes')) is int and saved['task_memory_bytes']>0:
                 job['declared_memory_bytes']=saved['task_memory_bytes']
             jobs.append(job)
-            observation = Resources.owned_preparation_observation(attempt, assignment, saved, peak)
+            observation = Resources.owned_preparation_observation(attempt, assignment, saved, peak, memory_sample=job)
             if observation is not None:
                 if observation.get('completed') is True and job.get('measurement_host'):
                     observation['physical_host']=job['measurement_host']
