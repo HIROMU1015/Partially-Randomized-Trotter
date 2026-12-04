@@ -841,16 +841,23 @@ def local_collection_pending(run, row):
 def prepare_collection_retry(directory, *, ended):
     """Release only a failed collect receipt; never relaunch the scientific body."""
     import os
-    import time
+    from .rpe_worker_storage import filesystem_clock
     directory = Path(directory)
     if not ended or not collection_retry_pending(directory):
         return False
     history=directory/'collection-history'
     retries=list(history.iterdir()) if history.is_dir() else []
     marker=directory/'WORKER_COLLECT_RETURN.json'
-    if time.time()-marker.stat().st_mtime < min(1800,30*2**min(len(retries),6)):
+    try:before=marker.stat()
+    except FileNotFoundError:return False
+    clock=filesystem_clock(directory)
+    # The failed receipt uses the filesystem's time, not this compute node's
+    # wall clock. An unavailable or changed receipt retains its cooldown.
+    if (clock is None or clock[0]!=before.st_dev
+            or clock[1]-before.st_mtime_ns < min(1800,30*2**min(len(retries),6))*10**9
+            or evidence_version(marker)!= (before.st_dev,before.st_ino,before.st_mtime_ns,before.st_ctime_ns,before.st_size)):
         return False
-    previous=history/str(marker.stat().st_mtime_ns)
+    previous=history/str(before.st_mtime_ns)
     previous.mkdir(parents=True,exist_ok=True)
     # Keep the old diagnostics. The ordinary collect path then recomputes
     # only the validation/publication of existing scientific artifacts.

@@ -177,6 +177,17 @@ def _referenced_hashes(value):
             yield from _referenced_hashes(item)
 
 
+def filesystem_clock(directory):
+    """One timestamp witness on the target filesystem; not the node clock."""
+    try:
+        with tempfile.NamedTemporaryFile(dir=Path(directory),prefix='.storage-clock-') as witness:
+            witness.write(b'1');witness.flush();os.fsync(witness.fileno())
+            clock=os.fstat(witness.fileno())
+            return clock.st_dev,max(clock.st_mtime_ns,clock.st_ctime_ns)
+    except (OSError,ValueError):
+        return None
+
+
 def shared_filesystem_age(path, before, *, max_age):
     """Compare a fixed receipt with a timestamp from the same filesystem.
 
@@ -184,15 +195,13 @@ def shared_filesystem_age(path, before, *, max_age):
     server. The tiny temporary witness never renews the receipt.
     """
     try:
-        with tempfile.NamedTemporaryFile(dir=Path(path).parent,prefix='.storage-clock-') as witness:
-            witness.write(b'1');witness.flush();os.fsync(witness.fileno())
-            clock=os.fstat(witness.fileno())
-            after=Path(path).stat()
-            identity=lambda info:(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
-            if identity(before)!=identity(after) or clock.st_dev!=before.st_dev:
-                return None
-            age=(max(clock.st_mtime_ns,clock.st_ctime_ns)-min(before.st_mtime_ns,before.st_ctime_ns))/1e9
-            return age if 0<=age<max_age else None
+        clock=filesystem_clock(Path(path).parent)
+        after=Path(path).stat()
+        identity=lambda info:(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+        if clock is None or identity(before)!=identity(after) or clock[0]!=before.st_dev:
+            return None
+        age=(clock[1]-min(before.st_mtime_ns,before.st_ctime_ns))/1e9
+        return age if 0<=age<max_age else None
     except (OSError,ValueError):
         return None
 

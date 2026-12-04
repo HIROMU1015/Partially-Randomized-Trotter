@@ -103,7 +103,7 @@ def test_independent_queue_survives_rank_change_and_explicit_prune():
     executor.job_dir = lambda p: Path(p['configuration_id'])
     executor._fill_standby = Mock()
     executor._enqueue_demand = Mock(return_value=True)
-    executor._cancel = Mock(side_effect=lambda task: setattr(task, 'status', 'CANCELLED'))
+    executor._cancel = Mock(side_effect=lambda task, *, cancellation=None: setattr(task, 'status', 'CANCELLED'))
     def task(cid, origin='INDEPENDENT_GRID'):
         p = dict(configuration_id=cid, vector=(1,2), origin=dict(kind=origin))
         t = SimpleNamespace(view=executor, job=Path(cid), owner=(executor.method,cid), demand=False,

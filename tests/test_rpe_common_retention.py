@@ -840,16 +840,24 @@ def test_ended_pbs_orphan_delivery_compaction(tmp_path,cold,active,monkeypatch):
     selected = [3,4] if cold else [1,2,3,4]
     if active:
         from trottertracks import rpe_pbs_delivery_retention as delivery
-        from types import SimpleNamespace
+        from trottertracks import rpe_worker_storage as storage
         import time
         # Synthetic old files, with no need to wait five real minutes.
-        monkeypatch.setattr(delivery,'time',SimpleNamespace(time=lambda:time.time()+600))
+        monkeypatch.setattr(storage,'filesystem_clock',lambda p:(Path(p).stat().st_dev,time.time_ns()+600*10**9))
         (allocation/'SESSION_END.json').unlink()
         (root/'STOP_REQUESTED.json').unlink()
         # Also test removal of a truly terminal shared cache hardlink.
         terminal_duplicate = root.parents[3]/'cache/artifacts'/hashes[3][:2]/hashes[3]
         terminal_duplicate.parent.mkdir(parents=True,exist_ok=True)
         __import__('os').link(cache.path(hashes[3]),terminal_duplicate)
+        # A node clock ten minutes ahead cannot make fresh bundles cold.
+        fresh=max(max(cache.path(sha).stat().st_mtime_ns,cache.path(sha).stat().st_ctime_ns) for sha in hashes)
+        with monkeypatch.context() as m:
+            m.setattr(storage,'filesystem_clock',lambda p:(Path(p).stat().st_dev,fresh+10*10**9))
+            m.setattr(delivery.time,'time',lambda: (fresh/10**9)+3600)
+            assert compact(root,active=True)['status']=='NO_UNREFERENCED_BUNDLES'
+            m.setattr(storage,'filesystem_clock',lambda p:None)
+            assert compact(root,active=True)['status']=='NO_UNREFERENCED_BUNDLES'
     before = compact(root,preserve_referenced=cold,active=active)
     assert before['status']=='CANDIDATES_ONLY' and set(before['hashes']) == {hashes[i] for i in selected}
     if active:

@@ -184,12 +184,15 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
             else:
                 refs.update(referenced_hashes(other))
     results = []
-    now = time.time()
+    now = time.monotonic()
     if active:
         for key, expires in list(_NO_SAVINGS_UNTIL.items()):
             if expires <= now:
                 _NO_SAVINGS_UNTIL.pop(key,None)
-    from .rpe_worker_storage import storage_stopping, _maintenance_output
+    from .rpe_worker_storage import storage_stopping, _maintenance_output, filesystem_clock
+    # One witness per candidate pass, rather than one write per bundle.
+    # A node's wall clock may be many minutes ahead of this shared FS.
+    clock = filesystem_clock(cache) if (active or shared_cache) and hashes-refs else None
     for sha in sorted(hashes-refs):
         if storage_stopping():
             break
@@ -200,7 +203,8 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
             info = path.lstat()
         except FileNotFoundError:
             continue
-        if (active or shared_cache) and time.time()-max(info.st_mtime,info.st_ctime) < (300 if sha in terminal else 3600):
+        if (active or shared_cache) and (clock is None or clock[0]!=info.st_dev
+                or clock[1]-max(info.st_mtime_ns,info.st_ctime_ns) < (300 if sha in terminal else 3600)*10**9):
             continue  # Unreferenced generation can precede a durable queue row.
         removable_links = info.st_nlink == 1 or (not shared_cache and preserve_referenced and worker_duplicate(part,path,info))
         if (stat.S_ISREG(info.st_mode) and removable_links and path.resolve() == path
@@ -356,7 +360,7 @@ def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, act
             # The usual completion path already shares new copies. Check
             # legacy leftovers on pressure, but do not repeat a no-op scan
             # of the shared cache on each active maintenance iteration.
-            now = time.time()
+            now = time.monotonic()
             if not throttle_shared or _SHARED_REPAIR_AFTER.get(part,0) <= now:
                 saved = _reconcile_shared_delivery(part,active=active,max_bundles=max_bundles)
                 if saved:
@@ -410,7 +414,7 @@ def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, act
             amount = stage.stat().st_blocks*512 + sum(p.stat().st_blocks*512 for p in stage.iterdir())
             if amount >= expected:
                 if active:
-                    _NO_SAVINGS_UNTIL.update({(str(cache),sha):time.time()+1800 for sha in shas})
+                    _NO_SAVINGS_UNTIL.update({(str(cache),sha):time.monotonic()+1800 for sha in shas})
                 return dict(status='NO_SAVINGS', bundles=len(shas), input_bytes=expected, archive_bytes=amount)
             # Preserve the original cache identity in the archive's own
             # receipt. An old frozen release can rebuild its cache normally;

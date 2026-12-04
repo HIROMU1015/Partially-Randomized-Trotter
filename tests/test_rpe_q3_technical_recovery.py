@@ -218,6 +218,26 @@ def test_collect_only_retries_after_technical_failure(tmp_path):
     assert worker_exit(directory,row,ended=True) is None
 
 
+def test_collect_retry_cooldown_uses_filesystem_not_node_clock(tmp_path,monkeypatch):
+    from trottertracks.rpe_q3_recovery import prepare_collection_retry
+    from trottertracks import rpe_worker_storage as storage
+    _,row,directory=assignment(tmp_path)
+    write(directory/'PROCESS_RETURN.json',dict(returncode=0,signal=None,automatic_retry=False))
+    marker=directory/'WORKER_COLLECT_RETURN.json'
+    write(marker,dict(returncode=3,signal=None,automatic_retry=False))
+    write(directory/'HCHAIN_RESULT.json',dict(artificial=True))
+    (directory/'WORKER_COLLECT.log').write_text('OSError: [Errno 28] No space left on device\n')
+    st=marker.stat()
+    monkeypatch.setattr(time,'time',lambda:st.st_mtime+3600)
+    monkeypatch.setattr(storage,'filesystem_clock',lambda _: (st.st_dev,st.st_mtime_ns+10*10**9))
+    assert not prepare_collection_retry(directory,ended=True) and marker.exists()
+    monkeypatch.setattr(storage,'filesystem_clock',lambda _:None)
+    assert not prepare_collection_retry(directory,ended=True) and marker.exists()
+    monkeypatch.setattr(time,'time',lambda:st.st_mtime-3600)
+    monkeypatch.setattr(storage,'filesystem_clock',lambda _: (st.st_dev,st.st_mtime_ns+60*10**9))
+    assert prepare_collection_retry(directory,ended=True) and not marker.exists()
+
+
 def test_priority_selector_continues_independent_point_during_recovery():
     from trottertracks.rpe_priority_search import run_priority
     candidates=[dict(method='PR_PAULI',family='PR',configuration_id=cid,name=cid,ready=True,
@@ -339,7 +359,9 @@ def test_previous_independent_block_prelaunch_failure_does_not_charge_new_run(tm
     assert result['spent'].get('FULL_PF',0)==0
 
 
-def test_unknown_without_exit_receipt_preserves_owner_until_worker_releases(tmp_path):
+def test_unknown_without_exit_receipt_preserves_owner_until_worker_releases(tmp_path,monkeypatch):
+    from trottertracks import rpe_q3_store as ledger
+    monkeypatch.setattr(ledger,'stamp',lambda:dict(clock_id='original:boot',monotonic=10,epoch=100))
     store,row,directory=assignment(tmp_path)
     detail=dict(automatic_retry=False,reason='LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT')
     store.update('host','job',row['attempt_id'],'UNKNOWN',detail)
@@ -349,10 +371,13 @@ def test_unknown_without_exit_receipt_preserves_owner_until_worker_releases(tmp_
     detail = dict(detail, resource_released=True)
     store.update('host','job',row['attempt_id'],'UNKNOWN',detail)
     age(store)
+    monkeypatch.setattr(ledger,'stamp',lambda:dict(clock_id='reconciler:boot',monotonic=500,epoch=10000))
     assert store.requeue_technical_q3('job',row['attempt_id'],3,directory)
     event=next(e for e in store.events() if e['event']=='Q3_TECHNICAL_REQUEUED')
     assert event['detail']['retry']['session_ended'] is None
     assert event['detail']['original']['detail']==detail
+    assert event['detail']['original']['start_observation']['clock_id']=='original:boot'
+    assert event['detail']['clock_id']=='reconciler:boot'
     new,=store.claim('host',1)
     assert new['attempt_id']!=row['attempt_id']
     assert store.counts('FULL_PF')==2

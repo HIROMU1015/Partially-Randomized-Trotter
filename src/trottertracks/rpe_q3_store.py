@@ -756,6 +756,23 @@ class JobStore:
             archive_attempt(directory, archive)
             previous_attempt = {k:row[k] for k in ('host_id','attempt_id','request_sha256','assigned_epoch',
                 'started_epoch','completed_epoch','adopted_epoch','completion_sha256','state','detail')}
+            # The requeue may be recorded on a different node. Preserve the
+            # clock of the exact assignment's first start observation, so
+            # its epoch is not mistaken for the requeue observer's clock.
+            try:
+                assigned=db.execute("SELECT sequence,detail FROM events WHERE job_id=? AND event='ASSIGN' ORDER BY sequence DESC LIMIT 1",
+                                    (job_id,)).fetchone()
+                if assigned and json.loads(assigned['detail']).get('attempt_id')==attempt_id:
+                    first=db.execute("SELECT event,detail FROM events WHERE job_id=? AND sequence>? AND event IN "
+                        "('STARTING','RUNNING','COMPLETED_PENDING_TRANSFER') ORDER BY sequence LIMIT 1",
+                        (job_id,assigned['sequence'])).fetchone()
+                    if first is not None:
+                        clock=json.loads(first['detail'])
+                        if isinstance(clock.get('clock_id'),str) and type(clock.get('monotonic')) in (int,float):
+                            previous_attempt['start_observation']=dict(event=first['event'],
+                                clock_id=clock['clock_id'],monotonic=clock['monotonic'],epoch=clock.get('epoch'))
+            except (ValueError,TypeError,AttributeError):
+                pass  # Older events may lack diagnostic clock data; no new recovery condition.
             self._event(db, job_id, event, dict(original=previous_attempt,
                         reason=proof['reason'], retry=proof, charged=charge, retry_number=previous_count+1))
             db.execute("""UPDATE jobs SET state='QUEUED',host_id=NULL,attempt_id=NULL,assigned_epoch=NULL,

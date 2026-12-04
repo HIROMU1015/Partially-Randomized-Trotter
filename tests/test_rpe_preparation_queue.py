@@ -314,7 +314,7 @@ class PreparationQueue(Base.ControllerFailures):
         kinds=dict(cancelled='CANCELLED',queued='QUEUED',running='RUNNING',assigned='ASSIGNED',attempted='QUEUED',fixed='QUEUED')
         states={k:('PREPARATION:signal',v)for k,v in kinds.items()}
         rows={k:dict(method='PREPARATION:signal',attempt_id='OWNER' if k in ('running','assigned','attempted') else None)for k in kinds}
-        calls=[];store=SimpleNamespace(row=rows.get,cancel=lambda m,j:calls.append(j)or True)
+        calls=[];store=SimpleNamespace(row=rows.get,cancel=lambda m,j,*,cancellation=None:calls.append(j)or True)
         self.assertEqual(stale_max_width_readiness(store,pending,states),['unreserved','cancelled','queued'])
         self.assertEqual(calls,['queued'])
 
