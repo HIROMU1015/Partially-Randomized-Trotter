@@ -30,6 +30,20 @@ def allocation():
 
 
 class AllocationTests(unittest.TestCase):
+    def test_untimed_local_reservation_accepts_fixed_signal_without_an_estimate(self):
+        from trottertracks.rpe_pbs import fits_local_pbs_request
+        signal = dict(route=dict(kind='preparation'),
+                      preparation=dict(stage='signal', provider='PF_SIGNALS', source=dict(commit='fixed')))
+        horizon = dict(deadline=None, host='pbs-0', minimum_task_seconds=60,
+                       rules=dict(preparation_task_seconds=[], drain_seconds=30))
+        with patch.object(P.time, 'monotonic', return_value=100):
+            assert fits_local_pbs_request(signal, horizon)
+            assert not fits_local_pbs_request(signal, dict(horizon, deadline=1000))
+            horizon['rules']['preparation_task_seconds'].append(dict(
+                stage='signal', provider='PF_SIGNALS', source='fixed', seconds=120))
+            assert not fits_local_pbs_request(signal, dict(horizon, deadline=249))
+            assert fits_local_pbs_request(signal, dict(horizon, deadline=250))
+
     def test_legacy_session_fallback_does_not_limit_independent_untimed_reservation(self):
         from trottertracks import rpe_pbs
         p = profile()

@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -274,6 +275,31 @@ class WorkerTests(unittest.TestCase):
         assert worker._poll_readiness({'slots': 2}, True)['host_fingerprints'] == {'first': {'verified': True}}
         assert submitted['next'][0] is not first_cache
         assert not submitted['second'][1].done()
+
+    def test_native_readiness_starts_next_wave_on_reply_without_repeating_probes(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        worker = object.__new__(W.Worker)
+        worker.profile = {'parallel_hchain_readiness': True}
+        worker.stop = threading.Event()
+        worker._native_proofs, worker._native_probes = {}, {}
+        worker.eligibility_challenges = [
+            dict(job_id=job, request={'route': {'kind': 'artificial'}})
+            for job in ('owned', 'light', 'failed')]
+        submitted = []
+        def submit(fn, item, report, cache):
+            submitted.append(item['job_id'])
+            return Future()
+        worker._native_readiness = SimpleNamespace(submit=submit)
+        response = dict(assignments=[dict(job_id='owned')])
+        offer = dict(slots=3)
+        worker._prefetch_delivered_readiness(dict(response, host_admission={'accepting':False}), offer)
+        assert submitted == []
+        worker._prefetch_delivered_readiness(response, offer, failed={'failed'})
+        assert submitted == ['light']
+        worker._prefetch_delivered_readiness(response, offer, failed={'failed'})
+        assert submitted == ['light']
 
     def test_native_resource_offer_does_not_reread_transferred_history(self):
         with tempfile.TemporaryDirectory() as directory:

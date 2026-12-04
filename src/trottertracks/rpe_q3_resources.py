@@ -1221,7 +1221,30 @@ def _measured_count_dp_cpu(kind, sample, measured):
             and max(sample.get('declared_cpu', 0), sample.get('dp_workers', 0)) <= workers + 1)
 
 
-def _adjacent_q3_trial_memory(measured, kind, configured):
+def _q3_bit_growth(local_peaks, kind, memory_basis):
+    """Learn one-bit growth from nearby successful peaks of the exact runtime."""
+    prefix, shot_bits = kind.rsplit(':', 1)
+    bits = int(shot_bits)
+    ratios = []
+    for upper in range(max(2, bits - 3), bits + 2):
+        small = local_peaks.get(f'{prefix}:{upper - 1}', {})
+        large = local_peaks.get(f'{prefix}:{upper}', {})
+        pair = (small, large)
+        if any(sample.get('memory_basis', 'RSS_FALLBACK') != memory_basis
+               or type(sample.get('terminal_samples')) is not int
+               or sample['terminal_samples'] < 5
+               or not _positive(sample.get('peak_rss_bytes')) for sample in pair):
+            continue
+        ratios.append((upper, large['peak_rss_bytes'] / small['peak_rss_bytes']))
+    peak_ratio = max((ratio for _, ratio in ratios), default=0)
+    if peak_ratio > 4:
+        return peak_ratio
+    if len(ratios) >= 3 and any(abs(upper - bits) <= 1 for upper, _ in ratios):
+        return max(2., peak_ratio)
+    return None
+
+
+def _adjacent_q3_trial_memory(measured, kind, configured, *, local_peaks=None):
     """A single provisional estimate from compatible, nearby Q3 measurements.
 
     An explicitly configured reservation remains available as a fallback.
@@ -1240,6 +1263,7 @@ def _adjacent_q3_trial_memory(measured, kind, configured):
     if workers < 1 or rounds < 2 or bits < 1:
         return baseline
     estimates, wider, physical, physical_wider = [], [], [], []
+    growth_by_basis = {}
     for previous, sample in measured.items():
         old = previous.split(':')
         peak = sample.get('peak_rss_bytes', 0)
@@ -1249,14 +1273,23 @@ def _adjacent_q3_trial_memory(measured, kind, configured):
         old_workers, old_rounds, old_bits = map(int, old[5:])
         if old_workers < workers or not rounds <= old_rounds <= rounds + 2 or old_bits < bits - 1:
             continue
-        # One bit of growth gives up to 4x table growth, including the
-        # existing 1.5x margin. A no-smaller measurement needs only that margin.
-        estimate=math.ceil(peak * (6 if old_bits < bits else 1.5))
-        if sample.get('memory_basis')=='PSS':
+        growth = None
+        basis = sample.get('memory_basis', 'RSS_FALLBACK')
+        local_anchor = (local_peaks or {}).get(previous, {})
+        if (old_bits == bits - 1 and old_workers == workers and old_rounds == rounds
+                and local_anchor.get('memory_basis', 'RSS_FALLBACK') == basis
+                and type(local_anchor.get('terminal_samples')) is int and local_anchor['terminal_samples'] >= 5):
+            if basis not in growth_by_basis:
+                growth_by_basis[basis] = _q3_bit_growth(local_peaks, kind, basis)
+            growth = growth_by_basis[basis]
+        # Keep the existing 1.5x margin on either empirical or default growth.
+        multiplier = (growth or 4) if old_bits < bits else 1
+        estimate = (math.ceil(peak * 1.5 * multiplier), growth is not None)
+        if basis == 'PSS':
             (physical if old_workers==workers else physical_wider).append(estimate)
         else:
             (estimates if old_workers==workers else wider).append(estimate)
-    estimate = max(physical or estimates or physical_wider or wider, default=0)
+    estimate, calibrated = max(physical or estimates or physical_wider or wider, default=(0, False))
     if not estimate:
         # Before the configured startup reservation, bound the class by any
         # sample of the same method/runtime with no smaller DP width and
@@ -1274,7 +1307,7 @@ def _adjacent_q3_trial_memory(measured, kind, configured):
             if old_workers >= workers and old_rounds >= rounds:
                 bounds.append(math.ceil(peak * 1.5 * 4**max(0, bits - old_bits)))
         estimate = min(bounds, default=0)
-    if baseline and estimate:
+    if baseline and estimate and not calibrated:
         return min(baseline, estimate)  # retain existing configured policy
     return estimate or baseline
 
@@ -1642,7 +1675,7 @@ def _coarse_hchain_reservations(measured, waiting):
 
 
 def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cpus, fallback,
-                   active_trials, *, adjacent_memory=False):
+                   active_trials, *, adjacent_memory=False, local_peaks=None):
     """Reserve cold classes independently, using bounded empirical estimates.
 
     A configured-only startup reservation still permits just one speculative
@@ -1676,12 +1709,14 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
         cpus = job.get('dp_workers') if job is not None else runtime_cpus.get(kind)
         if type(cpus) is not int or cpus <= 0:
             continue
-        empirical = _adjacent_q3_trial_memory(measured, kind, 0) if adjacent_memory else 0
+        empirical = (_adjacent_q3_trial_memory(measured, kind, 0, local_peaks=local_peaks)
+                     if adjacent_memory else 0)
         if not measured_work and not empirical and not (job is not None and previous):
             continue
         if job is None and result and (not adjacent_memory or not empirical or configured_only):
             continue
-        estimate = _adjacent_q3_trial_memory(measured, kind, memory) if adjacent_memory else memory
+        estimate = (_adjacent_q3_trial_memory(measured, kind, memory, local_peaks=local_peaks)
+                    if adjacent_memory else memory)
         if job is not None and previous:
             estimate = max(estimate, previous.get('reservation_bytes', 0))
         if (type(estimate) is not int or estimate <= 0
@@ -1918,25 +1953,36 @@ def _light_task_duration(kind, measured, forecasts, policy):
 
 
 def _growth_bounded_light_backfill(isolated, waiting, measured, effective, jobs, resources, policy, feedback, clock):
-    """Allow only measured short work beside one unknown, already-owned Q3.
+    """Allow measured short work beside one isolated Q3 or compile trial.
 
     Charge each light class's full peak and an upper estimate for growth over
     its duration. Actual host/cgroup available memory and CPU are rechecked
     on every offer. A declining offer drains; it never terminates an owner.
     """
-    if (not policy.get('pss_memory_accounting') or not policy.get('dynamic_cold_q3_backfill')
+    compile_trial = isolated.startswith('preparation:compile:')
+    enabled = 'dynamic_cold_compile_backfill' if compile_trial else 'dynamic_cold_q3_backfill'
+    if (not policy.get('pss_memory_accounting') or policy.get(enabled) is not True
             or resources.get('allocation_bounds_complete') is False
             or not feedback.get('mixed_task_class_quotas')):
         return None
     occupied=[j for j in jobs if j['state'] in OCCUPIED]
     unknown=[j for j in occupied if j.get('resource_class')==isolated]
-    if len(unknown)!=1 or not isolated.startswith('q3:') or unknown[0]['state']!='RUNNING':
+    if len(unknown) != 1 or not (compile_trial or isolated.startswith('q3:')) or unknown[0]['state'] != 'RUNNING':
         return None
     lead=unknown[0]
     if lead.get('memory_basis')!='PSS':return None
+    start = clock['monotonic'] - 40
+    if compile_trial:
+        # Dry-check/input staging PSS says little about the compiler body.
+        body = lead.get('compile_start_clock') or {}
+        body_start = body.get('monotonic')
+        if (body.get('clock_id') != clock['clock_id'] or type(body_start) not in (int, float)
+                or not math.isfinite(body_start) or body_start > clock['monotonic']):
+            return None
+        start = max(start, body_start)
     history=lead.get('pss_history') or ()
     recent=[x for x in history if x.get('clock_id')==clock['clock_id']
-            and 0<=clock['monotonic']-x.get('monotonic',-1)<=40
+            and start<=x.get('monotonic',-1)<=clock['monotonic']
             and type(x.get('bytes')) is int and x['bytes']>0]
     if len(recent)<3 or recent[-1]['monotonic']-recent[0]['monotonic']<8:
         return None
@@ -1952,10 +1998,15 @@ def _growth_bounded_light_backfill(isolated, waiting, measured, effective, jobs,
     if not total or not cpu or not available:return None
     forecasts=feedback.get('ready_task_class_seconds_upper') or {}
     # Keep an extra margin for phase changes/other host users, independent
-    # of the extrapolated incremental allocation. No artificial cap on the
-    # running Q3 or any scientific trial is imposed.
+    # of the extrapolated incremental allocation.
     safety=max(1024**3,.10*total)
     growth_floor=max(2*1024**3,.20*total,2*max(jumps,default=0))
+    if compile_trial:
+        # A later compiler phase can rebuild data released by an earlier
+        # phase, even if the recent PSS is flat or falling.
+        current = lead.get('current_pss_charge_bytes', lead.get('current_pss_bytes'))
+        regrowth = max(0, lead['peak_rss_bytes'] - current)
+        growth_floor = max(.30*total, growth_floor + regrowth)
     rate=2*max(rates,default=0.)
     free=min(min(available),total-sum(max(0,j.get('current_rss_bytes',0) or 0) for j in occupied))-safety
     free-=max(0,(lead.get('current_pss_charge_bytes') or lead['current_rss_bytes'])-lead['current_rss_bytes'])
@@ -2102,6 +2153,9 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                 entry=running_lower.setdefault(job['resource_class'],{})
                 for key in ('peak_rss_bytes','observed_cpu_cores','dp_workers'):
                     entry[key]=max(entry.get(key,0),job.get(key,0))
+        # Only successful peaks from this physical worker may calibrate
+        # shot growth. Peer envelopes can still provide ordinary estimates.
+        local_measured_peaks = measured_peaks
         if inherited:
             # Same-node-type measurements of another host are upper bounds
             # with a margin. They are packed like measured classes, never
@@ -2181,7 +2235,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                 # attempt proves external interruption within the next bound.
                 retry_memory = policy.get('q3_trial_memory_bytes', 0)
                 if policy.get('adjacent_q3_trial_memory') is True:
-                    retry_memory = _adjacent_q3_trial_memory(measured_peaks, kind, retry_memory)
+                    retry_memory = _adjacent_q3_trial_memory(
+                        measured_peaks, kind, retry_memory, local_peaks=local_measured_peaks)
                 interrupted = previous.get('attempt_id') and any(
                     job.get('attempt_id') == previous['attempt_id'] and job.get('resource_class') == kind
                     and job['state'] == 'EXITED' and job.get('external_trial_interruption') is True
@@ -2194,7 +2249,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                 feedback.get('ready_task_class_order', ()), jobs, resources,
                 policy.get('q3_trial_memory_bytes', 0), feedback.get('q3_trial_runtime_cpus') or {}, fallback,
                 dict.fromkeys(offers) | active_trials,
-                adjacent_memory=policy.get('adjacent_q3_trial_memory') is True)
+                adjacent_memory=policy.get('adjacent_q3_trial_memory') is True,
+                local_peaks=local_measured_peaks)
             peaks.update(provisional)
             q3_trials.update(provisional)
             for kind in q3_trials & occupied_classes:
@@ -2473,7 +2529,7 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
             target=occupied+dynamic_backfill['slots']
             stage='GROWTH_BOUNDED_LIGHT_BACKFILL'
             state.pop('trial',None)
-            reasons=['Measured short classes fit actual free memory after observed Q3 growth and phase headroom; existing owners drain on reduction']
+            reasons=['Measured short classes fit actual free memory after observed trial growth and phase headroom']
     offered_trials = [kind for kind in (class_quotas or {}) if kind in q3_trials and class_quotas[kind] > 0]
     if offered_trials:
         # Keep the exact offered classes across claim/feedback turnover.

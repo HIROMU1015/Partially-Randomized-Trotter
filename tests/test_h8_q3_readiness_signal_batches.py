@@ -6,6 +6,7 @@ import pytest
 import run_rpe_hchain_round as hchain
 from trottertracks.rpe_optimizer_concurrent import DistributedExecutor, hchain_q3_probe_window
 from trottertracks.rpe_host_profiles import digest, profile_core, select_host_profile
+from trottertracks.rpe_q3_store import JobStore
 
 
 @pytest.mark.parametrize("policy", [None, {"schema": "INVALID", "jobs": {}}])
@@ -86,7 +87,8 @@ def test_pbs_profile_binding_keeps_preparation_provider_through_round_start(tmp_
     spec = {"hchain": {}, "methods": [], "science_approved": True,
             "executor": {"distributed": {"live_q3_readiness": True, "pbs": pbs,
                                          "preparation": {"budgets": {}}}}}
-    executor = SimpleNamespace(configure_preparation_graph=Mock(return_value={}),
+    executor = SimpleNamespace(store=JobStore(tmp_path / "fixture.sqlite3"),
+                               configure_preparation_graph=Mock(return_value={}),
                                _user_stop_requested=lambda: True, finish=Mock())
     hchain.run_round(tmp_path, tmp_path, {}, spec, [], make_executor=lambda *a: (executor, None))
     preparation_worker.h8_preparation_priority.assert_called_once()

@@ -887,8 +887,13 @@ def fits_request(request, report, settings, host_id=None):
 
 def fits_local_pbs_request(request, horizon):
     deadline = horizon['deadline']
-    remaining = None if deadline is None else deadline - time.monotonic()
-    return fits_request(request, {'pbs': dict(accepting=remaining is None or remaining > 0,
+    if deadline is None:
+        # This horizon comes from the attached allocator's physical receipt.
+        # There is no walltime comparison to make. The queue and supervisor
+        # enforce the independent SOURCE, readiness and resource checks.
+        return True
+    remaining = deadline - time.monotonic()
+    return fits_request(request, {'pbs': dict(accepting=remaining > 0,
         remaining_seconds=remaining, minimum_task_seconds=horizon['minimum_task_seconds'])},
         horizon['rules'], horizon['host'])
 

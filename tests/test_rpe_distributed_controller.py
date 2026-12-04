@@ -569,6 +569,9 @@ class ControllerFailures(unittest.TestCase):
         hints=ex._independent_q3_challenge('local',{'first':{'current':True}},limit=2)
         self.assertEqual([item['job_id'] for item in hints],['second','third'])
         self.assertTrue(all('attempt_id' not in item for item in hints))
+        hints = ex._independent_q3_challenge('local', {'first': {'current': True}}, limit=2,
+                                             inflight={'second': 'fixture-second', 'third': 'stale'})
+        self.assertEqual([item['job_id'] for item in hints], ['third', 'fourth'])
 
     def test_local_second_slot_only_pairs_sized_price_calibrations(self):
         from types import SimpleNamespace

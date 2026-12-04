@@ -1657,6 +1657,26 @@ def test_unmeasured_q3_uses_same_method_bound_instead_of_configured_160_gib():
     assert R._adjacent_q3_trial_memory(peaks,wider,160*gib)==160*gib
 
 
+def test_adjacent_q3_growth_uses_nearby_successes_of_exact_class():
+    stem = 'q3:count_dp:TRUNCATED_PF:view:adapter:3:26:'
+    target = stem + '8'
+    local = {stem + str(bits): dict(peak_rss_bytes=peak,
+                                   terminal_samples=5, memory_basis='PSS')
+             for bits, peak in ((4, 100), (5, 180), (6, 350), (7, 700))}
+    assert R._adjacent_q3_trial_memory(local, target, 0, local_peaks=local) == 2100
+    assert R._adjacent_q3_trial_memory(local, target, 0) == 4200
+    thin = {k: dict(v, terminal_samples=4) if k.endswith(':5') else v for k, v in local.items()}
+    assert R._adjacent_q3_trial_memory(local, target, 0, local_peaks=thin) == 4200
+    foreign = {k.replace(':3:26:', ':7:26:'): v for k, v in local.items()}
+    assert R._adjacent_q3_trial_memory(local, target, 0, local_peaks=foreign) == 4200
+    rss = {k: dict(v, memory_basis='RSS_FALLBACK') for k, v in local.items()}
+    assert R._adjacent_q3_trial_memory(local, target, 0, local_peaks=rss) == 4200
+    high = dict(local, **{stem + '7': dict(local[stem + '7'], peak_rss_bytes=1575)})
+    assert R._adjacent_q3_trial_memory(high, target, 8000, local_peaks=high) == 10632
+    far = stem + '9'
+    assert R._adjacent_q3_trial_memory(local, far, 0, local_peaks=local) == 16800
+
+
 def test_hchain_mixed_packing_keeps_compile_lane_without_reserving_all_ram_for_compile():
     gib=2**30
     compile='preparation:compile:HCHAIN_SCOPED:fixed:2:::HCHAIN_PRICE_LOAD_V1:shape:False:9:10:2:9'

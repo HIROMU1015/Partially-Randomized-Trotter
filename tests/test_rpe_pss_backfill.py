@@ -105,6 +105,34 @@ def test_pss_class_forecast_preserves_old_rss_fallback(monkeypatch):
     assert R._allocation_memory_view(dict(peak_rss_bytes=5*G))['peak_rss_bytes']==5*G
 
 
+def test_isolated_compile_can_share_only_with_short_measured_work(monkeypatch):
+    monkeypatch.setattr(R, 'stamp', lambda: dict(clock_id='node:boot', monotonic=100, epoch=100))
+    compile_kind = 'preparation:compile:HCHAIN_SCOPED:fixed:2:::fixture'
+    job = dict(cold_job(values=(8, 8, 8, 8)), resource_class=compile_kind, dp_workers=2)
+    prior = dict(task_resource_peaks=raw_peaks(), isolated_resource_class=compile_kind)
+    f = dict(feedback(), ready_task_class_order=[compile_kind, LIGHT, LONG])
+    p = profile()
+    _, off = R.decide_slots(p, prior, resources(), [job], f, now=100)
+    assert off['slots'] == 0
+    p['slot_policy']['dynamic_cold_compile_backfill'] = True
+    _, off = R.decide_slots(p, prior, resources(), [job], f, now=100)
+    assert off['slots'] == 0  # only prelaunch PSS has been observed
+    start = dict(clock_id='node:boot', monotonic=84)
+    job['compile_start_clock'] = start
+    _, off = R.decide_slots(p, prior, resources(), [job], f, now=100)
+    assert off['admitted_task_class_slots'] == {LIGHT: 1}
+    assert off['stage'] == 'GROWTH_BOUNDED_LIGHT_BACKFILL'
+    # Preserve recent and previous phase headroom when memory climbs or drops.
+    for values in ((8, 12, 20, 35), (28, 25, 12, 8)):
+        observed = dict(cold_job(values=values), resource_class=compile_kind, compile_start_clock=start)
+        _, off = R.decide_slots(p, prior, resources(26*G), [observed], f, now=100)
+        assert off['slots'] == 0 and off['occupied'] == 1
+    # A waiting compile cannot share under the isolated-trial rule until its
+    # own process has started and yielded fresh PSS samples.
+    _, off = R.decide_slots(p, prior, resources(), [dict(job, state='STARTING')], f, now=100)
+    assert off['slots'] == 0
+
+
 def test_short_ready_classes_get_bounded_turn_before_isolated_start(monkeypatch):
     monkeypatch.setattr(R,'stamp',lambda:dict(clock_id='node:boot',monotonic=100,epoch=100))
     state,offer=R.decide_slots(profile(),dict(task_resource_peaks=raw_peaks()),resources(),[],feedback(),now=1)

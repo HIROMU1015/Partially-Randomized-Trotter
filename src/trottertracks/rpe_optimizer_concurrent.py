@@ -3486,7 +3486,7 @@ class DistributedExecutor(ConcurrentExecutor):
         return any(row['host_id'] == host and not row['method'].startswith('PREPARATION:')
                    and row['state'] in ('ASSIGNED', 'STARTING', 'RUNNING') for row in owned)
 
-    def _independent_q3_challenge(self, host, fingerprints, *, limit=1):
+    def _independent_q3_challenge(self, host, fingerprints, *, limit=1, inflight=None):
         """Preflight a bounded window of already queued Q3, even at saturation.
 
         The proof is metadata only. Actual assignment still needs the live
@@ -3505,6 +3505,7 @@ class DistributedExecutor(ConcurrentExecutor):
             for task in group:
                 row = rows.get(task.job.name)
                 if (row is None or row['state'] != 'QUEUED' or row['method'] in self.pbs_held_methods
+                        or (inflight or {}).get(row['job_id']) == row['request_sha256']
                         or host not in (row['eligibility'] or {}).get('eligible_host_ids', ())
                         or not self._host_supports_stage(host, row['request'])
                         or not self._fits_host_walltime(host, row['request'])):
@@ -3937,8 +3938,9 @@ class DistributedExecutor(ConcurrentExecutor):
         q3_trial_memory = q3_trial_policy.get('q3_trial_memory_bytes')
         q3_trial_enabled = (type(q3_trial_memory) is int and q3_trial_memory > 0
                             or q3_trial_policy.get('adjacent_q3_trial_memory') is True)
-        growth_backfill = q3_trial_policy.get('dynamic_cold_q3_backfill',
+        growth_backfill = (q3_trial_policy.get('dynamic_cold_q3_backfill',
             report.get('memory_accounting') == 'PSS_WHEN_COMPLETE_ELSE_RSS') is True
+            or q3_trial_policy.get('dynamic_cold_compile_backfill') is True)
         class_seconds = {}
         unknown_seconds = set()
         class_order = []
@@ -6757,6 +6759,9 @@ class DistributedExecutor(ConcurrentExecutor):
         errors = value.get('readiness_errors') or {}
         if not isinstance(fingerprints, dict) or not isinstance(errors, dict):
             raise ValueError('Host readiness must map job IDs to current facts or errors')
+        inflight = value.get('readiness_inflight') if self._independent_local_host(host) else None
+        if not isinstance(inflight, dict):
+            inflight = {}
         host_capacity = value.get('capacity')
         if host_capacity is not None and (type(host_capacity) is not int or host_capacity < 0):
             raise ValueError('Nonnegative host capacity required')
@@ -6813,7 +6818,9 @@ class DistributedExecutor(ConcurrentExecutor):
             # At saturation keep the next bounded metadata wave available;
             # the worker limits actual concurrent checks by its CPU/RAM.
             lookahead = max(1,min(self._host_readiness_limit(host), host_capacity or 1)) if not new_slots else 1
-            pending_challenges = self._independent_q3_challenge(host, fingerprints, limit=lookahead) + pending_challenges
+            pending_challenges = self._independent_q3_challenge(
+                host, fingerprints, limit=lookahead, **({'inflight': inflight} if inflight else {})
+            ) + pending_challenges
         mark("prepare_readiness_challenges")
         observed_only = value.get('observe_only') is True
         if observed_only:
@@ -6880,6 +6887,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 for row in probe_rows:
                     task = s.tasks.get(self.run_dir/'jobs'/row['method']/row['job_id'])
                     if (task is None or task.status != 'QUEUED' or row['state'] != 'QUEUED'
+                            or inflight.get(row['job_id']) == row['request_sha256']
                             or row['method'] in self.pbs_held_methods
                             or not self._fits_host_preparation_forecast(host, row)
                             or (task.rule['kind'] == 'preparation' and not self._task_ready(task, row, verify=False))):

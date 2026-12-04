@@ -2261,6 +2261,7 @@ def test_h4_large_shot_adapter_migrates_settled_round_at_normal_part_start(tmp_p
     d=expected['executor']['distributed']
     d['worker_script']=str(ROOT/'scripts/run_rpe_q3_worker.py')
     d['preparation_time_priority']=True
+    d['live_readiness_max_workers']=8
     for pr in (d['local_worker'],d['preparation_profiles']['local']):
         O.migrate_h4_large_shot_pf_adapter(pr,after['executor']['distributed']['local_worker'])
         pr['parallel_hchain_readiness']=True
@@ -2308,8 +2309,9 @@ def test_independent_common_hchain_start_selects_only_sibling_peer_resources(tmp
 
 
 @pytest.mark.parametrize('configured,expected',[
-    ({},(True,True)),({'pss_memory_accounting':False},(False,False)),
-    ({'dynamic_cold_q3_backfill':False},(True,False))])
+    ({},(True,True,True)),({'pss_memory_accounting':False},(False,False,False)),
+    ({'dynamic_cold_q3_backfill':False},(True,False,False)),
+    ({'dynamic_cold_compile_backfill':False},(True,True,False))])
 def test_common_independent_pss_policy_reaches_fresh_and_resumed_round(tmp_path,configured,expected):
     from trottertracks import rpe_pbs_offline as O
     plan=independent_fixture(tmp_path/'run')
@@ -2335,7 +2337,8 @@ def test_common_independent_pss_policy_reaches_fresh_and_resumed_round(tmp_path,
     for worker in (after['executor']['distributed']['local_worker'],
                    after['executor']['distributed']['preparation_profiles']['local']):
         policy=worker['slot_policy']
-        assert (policy['pss_memory_accounting'],policy['dynamic_cold_q3_backfill'])==expected
+        assert (policy['pss_memory_accounting'],policy['dynamic_cold_q3_backfill'],
+                policy['dynamic_cold_compile_backfill'])==expected
     assert search._start_part(part,unit,4)
     assert read(part/'ROUND.json')==after
     assert read(part/'PROBLEM.json')==problem and len(commands)==1

@@ -5,7 +5,7 @@ or polling daemon disappears. An ambiguous launch is never retried elsewhere.
 """
 from copy import deepcopy
 from .rpe_dry_check_recovery import dry_check_rejection, failed_dry_check_released
-from .rpe_q3_timing import stamp, append as timing_append
+from .rpe_q3_timing import stamp, append as timing_append, read_lines as timing_read
 from . import rpe_pbs_attempt_control as PBSAttempt
 from . import rpe_q3_resources as Resources
 from . import rpe_worker_storage as Storage
@@ -1083,6 +1083,22 @@ class Worker:
                        **cpu_observation)
             if use_pss:
                 job.update(Resources.owned_pss_observation(sample, previous, observed))
+            if kind.startswith('preparation:compile:') and (self.profile.get('slot_policy') or {}).get(
+                    'dynamic_cold_compile_backfill') is True:
+                start = previous.get('compile_start_clock') or {}
+                if start.get('clock_id') != observed['clock_id']:
+                    start = {}
+                    if measure and resource == 'RUNNING':
+                        try:
+                            stages = timing_read(attempt/'JOB_STAGES.jsonl', expand_queue=False)
+                            start = next(({'clock_id': row['clock_id'], 'monotonic': row['monotonic']}
+                                for row in stages if row.get('event') == 'PREPARATION_BODY_START'
+                                and row.get('stage') == 'compile' and row.get('clock_id') == observed['clock_id']
+                                and type(row.get('monotonic')) in (int, float)), {})
+                        except (OSError, ValueError, AttributeError):
+                            pass
+                if start:
+                    job['compile_start_clock'] = start
             job['attempt_id'] = assignment['attempt_id']
             if resource == 'EXITED' and state == 'UNKNOWN' and not Preparation.is_preparation(assignment):
                 detail = persisted['detail']
@@ -1433,56 +1449,60 @@ class Worker:
                 # the original TTL and request-change checks still apply.
                 return result
             result['host_fingerprints'] = {job: fact for job, (_,fact,_) in cache.items()}
-            # One metadata check per free slot; keep a replacement check in
-            # flight when all slots are occupied. Do not wait for a slow peer.
-            limit = max(1, int(report.get('slots') or 0))
-            preparation_limit = 1
-            if self.profile.get('parallel_hchain_readiness') is True:
-                preparation_limit = Resources.preparation_readiness_limit(self.profile, report)
-                limit = max(limit, preparation_limit)
-            preparation_pending = sum(Preparation.is_preparation(item) for item,_ in pending.values())
-            mixed_readiness = self.profile.get('parallel_hchain_readiness') is True
-            q3_pending = len(pending) - preparation_pending
-            runtime_cache = None
-            if mixed_readiness:
-                # Preparations may fill their entire metadata window while
-                # every execution slot is busy. A Q3 gets one independent
-                # check, not a new execution reservation.
-                challenges = list(challenges)
-                index = next((i for i,item in enumerate(challenges) if not Preparation.is_preparation(item)), None)
-                if index is not None:
-                    challenges.insert(0, challenges.pop(index))
-            for item in challenges:
-                job = item['job_id']
-                preparation = Preparation.is_preparation(item)
-                if len(pending) >= limit and not (mixed_readiness and not preparation and not q3_pending):
-                    # The Q3 head already had its turn. A full preparation
-                    # window must not queue an unbounded second batch.
-                    if not mixed_readiness or preparation:
-                        break
-                    continue
-                if job in cache or job in pending or job in result['readiness_errors']:
-                    continue
-                if preparation and preparation_pending >= preparation_limit:
-                    continue
-                if mixed_readiness and runtime_cache is None:
-                    from .rpe_plan_readiness import RuntimeProbeBatch
-
-                    # Reuse interpreter and fixed-view observations only for
-                    # checks launched by this poll. Each publishes on its own.
-                    view_cache = getattr(self, '_readiness_view_cache', None)
-                    try:
-                        if view_cache is None:
-                            view_cache = self._readiness_view_cache = RuntimeProbeBatch(view_ttl=30.)
-                        runtime_cache = RuntimeProbeBatch(shared_view=view_cache)
-                    except TypeError:  # legacy fixed metadata overlay
-                        runtime_cache = RuntimeProbeBatch()
-                args = (item, report, runtime_cache) if runtime_cache is not None else (item, report)
-                pending[job] = (item, self._native_readiness.submit(self._timed_readiness, *args))
-                preparation_pending += int(preparation)
-                q3_pending += int(not preparation)
+            self._submit_native_readiness(challenges, report, failed=result['readiness_errors'])
             return result
         return self._check_readiness_batch(challenges, report)
+
+    def _submit_native_readiness(self, challenges, report, *, failed=()):
+        cache, pending = self._native_proofs, self._native_probes
+        # One metadata check per free slot; keep a replacement check in
+        # flight when all slots are occupied. Do not wait for a slow peer.
+        limit = max(1, int(report.get('slots') or 0))
+        preparation_limit = 1
+        if self.profile.get('parallel_hchain_readiness') is True:
+            preparation_limit = Resources.preparation_readiness_limit(self.profile, report)
+            limit = max(limit, preparation_limit)
+        preparation_pending = sum(Preparation.is_preparation(item) for item,_ in pending.values())
+        mixed_readiness = self.profile.get('parallel_hchain_readiness') is True
+        q3_pending = len(pending) - preparation_pending
+        runtime_cache = None
+        if mixed_readiness:
+            # Preparations may fill their entire metadata window while
+            # every execution slot is busy. A Q3 gets one independent
+            # check, not a new execution reservation.
+            challenges = list(challenges)
+            index = next((i for i,item in enumerate(challenges) if not Preparation.is_preparation(item)), None)
+            if index is not None:
+                challenges.insert(0, challenges.pop(index))
+        for item in challenges:
+            job = item['job_id']
+            preparation = Preparation.is_preparation(item)
+            if len(pending) >= limit and not (mixed_readiness and not preparation and not q3_pending):
+                # The Q3 head already had its turn. A full preparation
+                # window must not queue an unbounded second batch.
+                if not mixed_readiness or preparation:
+                    break
+                continue
+            if job in cache or job in pending or job in failed:
+                continue
+            if preparation and preparation_pending >= preparation_limit:
+                continue
+            if mixed_readiness and runtime_cache is None:
+                from .rpe_plan_readiness import RuntimeProbeBatch
+
+                # Reuse interpreter and fixed-view observations only for
+                # checks launched by this poll. Each publishes on its own.
+                view_cache = getattr(self, '_readiness_view_cache', None)
+                try:
+                    if view_cache is None:
+                        view_cache = self._readiness_view_cache = RuntimeProbeBatch(view_ttl=30.)
+                    runtime_cache = RuntimeProbeBatch(shared_view=view_cache)
+                except TypeError:  # legacy fixed metadata overlay
+                    runtime_cache = RuntimeProbeBatch()
+            args = (item, report, runtime_cache) if runtime_cache is not None else (item, report)
+            pending[job] = (item, self._native_readiness.submit(self._timed_readiness, *args))
+            preparation_pending += int(preparation)
+            q3_pending += int(not preparation)
 
     def _receive_assignment(self, assignment):
         self._acquire(assignment)
@@ -1644,6 +1664,13 @@ class Worker:
                                durable_assignments=[[a['job_id'],a['attempt_id'],a['request_sha256']]
                                    for path,a in self.records.items() if path not in self._terminal_resources],
                                **self._poll_readiness(report, storage_accepting))
+                if storage_accepting and self.profile.get('parallel_hchain_readiness') is True:
+                    # Planning hints only. In-flight checks never count as proof.
+                    payload['readiness_inflight'] = {
+                        job: item['request_sha256']
+                        for job, (item, future) in getattr(self, '_native_probes', {}).items()
+                        if not future.done() and isinstance(item.get('request_sha256'), str)
+                    }
                 checked_at = time.monotonic()
                 response = self._post('/v1/poll', payload)
                 replied_at = time.monotonic()
@@ -1665,6 +1692,8 @@ class Worker:
                     self._receive_assignment(assignment)
                 if response.get('stop'):
                     self.stop.set()
+                elif storage_accepting and not self.inline_readiness_retry:
+                    self._prefetch_delivered_readiness(response, report, failed=payload.get('readiness_errors', ()))
                 elapsed = time.monotonic()-started
                 if elapsed >= 2:
                     event(self.profile, 'NATIVE_POLL_TIMING', seconds=elapsed,
@@ -1795,7 +1824,19 @@ class Worker:
         self.inline_readiness_retry = False
 
     def _readiness_delivered(self, response):
-        """The next poll sends any finished proof for its current challenges."""
+        """Allocation workers may schedule their own readiness after delivery."""
+
+    def _prefetch_delivered_readiness(self, response, report, *, failed=()):
+        """Start the next metadata wave during the existing poll interval."""
+        admission = response.get('host_admission') or {}
+        if (getattr(self, '_native_readiness', None) is None
+                or self.profile.get('parallel_hchain_readiness') is not True
+                or admission.get('accepting') is False or admission.get('max_slots') == 0
+                or self.stop.is_set()):
+            return
+        assigned = {item['job_id'] for item in response.get('assignments', ())}
+        self._submit_native_readiness(
+            [item for item in self.eligibility_challenges if item['job_id'] not in assigned], report, failed=failed)
 
     def run(self, *, once=False, drain=False, controller_owner_pid=None):
         polled = False

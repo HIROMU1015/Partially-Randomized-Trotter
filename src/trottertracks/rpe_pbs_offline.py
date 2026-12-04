@@ -1130,6 +1130,7 @@ def part_documents(plan, part, profile, path):
     if independent_plan(plan) and common_controller_root(plan,profile) is not None:
         if problem.get('problem', {}).get('system') in ('H4','H6','H8'):
             distributed.setdefault('preparation_time_priority', True)
+            distributed.setdefault('live_readiness_max_workers', 8)
         # The readiness pool is provider-independent despite its historic
         # flag name. H4 PF signals also need multiple independent checks.
         selected['parallel_hchain_readiness'] = True
@@ -1297,10 +1298,12 @@ class OfflineSearch:
                 configured = profile.get('slot_policy') or {}
                 pss=configured.get('pss_memory_accounting',True)
                 backfill=configured.get('dynamic_cold_q3_backfill',True)
-                if type(pss) is not bool or type(backfill) is not bool:
+                compile_backfill = configured.get('dynamic_cold_compile_backfill', backfill)
+                if any(type(value) is not bool for value in (pss, backfill, compile_backfill)):
                     raise ValueError('Invalid PSS/backfill resource policy')
                 self.profile['slot_policy'].update(pss_memory_accounting=pss,
-                    dynamic_cold_q3_backfill=pss and backfill)
+                    dynamic_cold_q3_backfill=pss and backfill,
+                    dynamic_cold_compile_backfill=pss and compile_backfill)
             sizing = (plan['round'].get('executor', {}).get('distributed', {}).get('pbs') or {}).get('allocation_sizing', {})
             q3_memory = sizing.get('q3_startup_memory_bytes_per_task')
             if type(q3_memory) is int and q3_memory > 0:
@@ -2131,10 +2134,11 @@ class OfflineSearch:
                         else:
                             for key in ('initial_slots','max_slots','resource_limits','measured_q3_cpu',
                                         'adjacent_q3_trial_memory','mixed_hchain_compile_shape_trials',
-                                        'pss_memory_accounting','dynamic_cold_q3_backfill'):
+                                        'pss_memory_accounting','dynamic_cold_q3_backfill','dynamic_cold_compile_backfill'):
                                 if key in new_profile['slot_policy']:
                                     old_profile.setdefault('slot_policy', {})[key] = new_profile['slot_policy'][key]
-                                elif key in ('mixed_hchain_compile_shape_trials','pss_memory_accounting','dynamic_cold_q3_backfill'):
+                                elif key in ('mixed_hchain_compile_shape_trials','pss_memory_accounting',
+                                            'dynamic_cold_q3_backfill','dynamic_cold_compile_backfill'):
                                     old_profile.get('slot_policy', {}).pop(key, None)
                         old_quota = old_profile.get('storage_limit') or {}
                         new_quota = new_profile.get('storage_limit') or {}
