@@ -270,11 +270,12 @@ def _q3_forecast_observations(db, history, wanted=None):
 class Q3PriorityTimings:
     """Shared, periodically refreshed advisory timing index for one local RUN."""
 
-    def __init__(self, run, history):
+    def __init__(self, run, history, *, class_only=False):
         from threading import Lock
 
         self.queue = Path(run).resolve() / 'distributed' / 'QUEUE.sqlite3'
         self.history = Path(history)
+        self.class_only = class_only
         self.lock = Lock()
         self.refreshed = float('-inf')
         self.observations = {}
@@ -286,8 +287,16 @@ class Q3PriorityTimings:
             if now - self.refreshed < 30:
                 return
             try:
-                with closing(sqlite3.connect(self.queue.as_uri() + '?mode=ro', uri=True, timeout=.1)) as db:
-                    samples = _q3_forecast_observations(db, self.history)
+                if self.class_only:
+                    # H6/H8 retain large historical requests (including
+                    # inline price/signal packets). For single-M ranking
+                    # reuse the existing lightweight accepted class index,
+                    # without re-reading every completed request.
+                    from .rpe_host_profiles import q3_timing_seconds
+                    samples = q3_timing_seconds(self.history)
+                else:
+                    with closing(sqlite3.connect(self.queue.as_uri() + '?mode=ro', uri=True, timeout=.1)) as db:
+                        samples = _q3_forecast_observations(db, self.history)
             except (OSError, sqlite3.Error, ValueError):
                 samples = None
             if samples is not None:
@@ -306,9 +315,13 @@ class Q3PriorityTimings:
 
         if profile is None:
             return None
+        cpu = profile.get('task_cpu_count') or profile.get('dp_workers')
+        if self.class_only:
+            key = q3_cpu_measurement_key(request, profile, timing_class=True)
+            with self.lock:
+                return self.observations.get(key, {}).get(cpu)
         work = _count_table_workload(request)
         family = q3_cpu_measurement_key(request, profile, timing_family=True)
-        cpu = profile.get('task_cpu_count') or profile.get('dp_workers')
         if work is None or family is None or type(cpu) is not int or cpu <= 0:
             return None
         with self.lock:

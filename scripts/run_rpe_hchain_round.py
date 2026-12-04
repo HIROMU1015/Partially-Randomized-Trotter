@@ -387,6 +387,103 @@ def approximate_price_priorities(plan, worker, screen):
     return result
 
 
+
+class SavedPriceOrdering:
+    """Read verified price receipts for queue ranking only.
+
+    The legacy screen can actually exclude candidates using an estimate and
+    has a fixed reference/comparison domain. This observer cannot retire any
+    candidate, leaf or attempt and does not write the legacy screen state.
+    """
+    def __init__(self, provider, plan, run):
+        from fractions import Fraction
+        from collections import defaultdict
+        from types import SimpleNamespace
+
+        self.provider, self.plan, self.run = provider, plan, run
+        self.state = {'excluded': {}}
+        self.partial_prices = defaultdict(Fraction)
+        self.observed_prices = defaultdict(Fraction)
+        self.observed_paths = Counter()
+        self.direct_ids = {cell['id'] for design in plan['designs'] if design['mode'] == 'DIRECT'
+                           for cell in design['anchors']}
+        # Adaptive grids can extend down to one shot per axis. Do not treat
+        # the initial grid's minimum as a proven eventual cost lower bound.
+        self.minimum_shots = (1,) * (plan['scope']['M'] + 1)
+        try:
+            policy = scaled.settings(dict(plan['scope']['scaled_shots'], M=[plan['scope']['M']]))
+            grid = policy['grid']
+            self.nominal_shots = tuple(scaled.dyadic_count(b, min(grid['min_k'], 0), grid['divisor'])
+                                       for b in scaled.base_shots(plan['scope']['M']))
+        except (ValueError, KeyError, TypeError):
+            self.nominal_shots = self.minimum_shots
+        self.receipt_inputs = {}
+        self.path_counts = {}
+        for stage in ('compile', 'audit'):
+            for cell in planned_inputs(plan, stage).values():
+                paths = provider.path_count(plan, cell)
+                self.path_counts[cell['id']] = paths
+                for index in range(paths):
+                    self.receipt_inputs[f"{cell['id']}-{index}.json"] = (cell, index, paths)
+        self.seen = set()
+        self.approximation = SimpleNamespace(estimates={})
+
+    def refresh(self, *, limit=256):
+        """Bound receipt parsing per priority refresh; missing evidence is neutral."""
+        from fractions import Fraction
+        remaining = False
+        count = 0
+        try:
+            with os.scandir(self.run / 'prices') as entries:
+                for entry in entries:
+                    if entry.name in self.seen or entry.name not in self.receipt_inputs:
+                        continue
+                    if count >= limit:
+                        remaining = True
+                        break
+                    count += 1
+                    # Published receipts are immutable. A corrupt receipt can
+                    # be ignored for advisory ranking without starving later
+                    # valid leaves; ordinary preparation still validates it.
+                    self.seen.add(entry.name)
+                    cell, index, paths = self.receipt_inputs[entry.name]
+                    try:
+                        axes = self.provider.receipt_counts(self.plan, cell, Path(entry.path), index)
+                        if set(axes) != {'X', 'Y'} or any(type(n) is not int or n <= 0 for n in axes.values()):
+                            continue
+                        value = Fraction(sum(axes.values()), paths)
+                        self.observed_prices[cell['id']] += value
+                        self.observed_paths[cell['id']] += 1
+                        if cell['id'] in self.direct_ids:
+                            self.partial_prices[cell['id']] += value
+                    except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError):
+                        # Never derive a price from an unverified file.
+                        continue
+        except OSError:
+            pass
+        # Compare nominal totals only if every round has a verified price
+        # observation. The observed-path mean is just a scheduling estimate
+        # until all sampled paths are known. Missing rounds use the existing
+        # size-based fallback; their exact partial floors still defer work.
+        self.approximation.estimates = {
+            case['id']: {'estimated_total_RZ': sum(
+                self.observed_prices[cell['id']] * self.path_counts[cell['id']]
+                * self.nominal_shots[cell['m']] / self.observed_paths[cell['id']]
+                for cell in case['rounds'])}
+            for case in self.plan['cases']
+            if case['rounds'] and all(self.observed_paths[cell['id']] for cell in case['rounds'])
+        }
+        return remaining
+
+
+def saved_price_ordering(provider, plan, run, distributed):
+    if (distributed.get('saved_price_ordering') is True
+            and callable(getattr(provider, 'receipt_counts', None))
+            and callable(getattr(provider, 'path_count', None))):
+        return SavedPriceOrdering(provider, plan, run)
+    return None
+
+
 def cost_floor_deferred_prices(plan, worker, screen, ceilings):
     """Price cells needed only by candidates whose proven cost floor exceeds the ceiling.
 
@@ -1376,6 +1473,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         if type(small_price_size) is not int or small_price_size < 1:
             raise ValueError("small_price_priority_size must be positive")
         priority_descriptors = preparation_priority_descriptors(graph, executor)
+        ordering = (saved_price_ordering(provider, initial_price_plan or plan, run, distributed)
+                    if screen is None else None)
         ranks = preparation_priorities(graph, executor, plan, run, worker, screen,
             small_price_size=small_price_size, descriptors=priority_descriptors,
             ceilings=method_cost_ceilings(plan, cost_incumbents, results))
@@ -1392,7 +1491,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='priorities', tasks=len(graph['tasks']),
                                   seconds=round(time.monotonic()-priorities_started, 3))), flush=True)
         last_priority_refresh = time.monotonic()
-        priority_dirty = False
+        priority_dirty = ordering is not None
+        last_ordering_report = None
         skip = None
         if screen is not None:
             def skip(request):
@@ -1461,15 +1561,26 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     elif receipt["status"] != "PREPARATION_COMPLETE":
                         withheld[job] = receipt
                 if priority_dirty and time.monotonic() - last_priority_refresh >= 30:
-                    ranks=preparation_priorities(graph, executor, initial_price_plan or plan, run, worker, screen,
+                    remaining_prices = ordering.refresh() if ordering is not None else False
+                    ranks=preparation_priorities(graph, executor, initial_price_plan or plan, run, worker,
+                        screen if screen is not None else ordering,
                         small_price_size=small_price_size, descriptors=priority_descriptors,
                         ceilings=method_cost_ceilings(plan, cost_incumbents, results))
                     install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
+                    if ordering is not None:
+                        facts = (sum(ordering.observed_paths.values()), len(ordering.approximation.estimates),
+                                 sum(rank[0] == 3 for rank in ranks.values()))
+                        if facts != last_ordering_report:
+                            executor.log(event='HCHAIN_SAVED_PRICE_ORDERING', verified_receipts=facts[0],
+                                         ranked_candidates=facts[1], deferred_jobs=facts[2], excluded=0)
+                            last_ordering_report = facts
                     last_priority_refresh = time.monotonic()
-                    priority_dirty = False
+                    priority_dirty = remaining_prices
                 if future is not None and future.done():
                     observed = future.result()
                     results.update(observed)
+                    if ordering is not None:
+                        priority_dirty = True
                     if optimizer.shared_stop(observed):
                         report()
                         break

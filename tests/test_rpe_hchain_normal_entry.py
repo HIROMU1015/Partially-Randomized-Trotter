@@ -999,6 +999,58 @@ def test_compile_order_defers_only_prices_proven_above_the_method_ceiling(tmp_pa
          'PR_PAULI': {'scaled_shots': {}}}) == {'PR_DF': Fraction(21, 2)}
 
 
+def test_saved_price_ordering_without_legacy_screen_retains_all_leaves(tmp_path):
+    from fractions import Fraction
+    from copy import deepcopy
+    def cell(name, m):
+        return dict(id=name, m=m, q=100, prefix=10, R_outer=100, method='PR')
+    observed, missing, cheap, shared = (cell(name, m) for name, m in (
+        ('observed', 0), ('missing', 1), ('cheap', 0), ('shared', 1)))
+    plan = dict(owner='fixed', scope=dict(M=1, price_paths=2),
+                cases=[dict(id='costly', method='PR_DF', rounds=[observed, missing, shared]),
+                       dict(id='cheap', method='PR_DF', rounds=[cheap, shared])],
+                designs=[dict(mode='DIRECT', anchors=[c], holdout=None)
+                         for c in (observed, missing, cheap, shared)])
+    provider = SimpleNamespace(path_count=lambda *_:2)
+    worker = SimpleNamespace(group_key=lambda c:c['id'], design_key=lambda d:d['anchors'][0]['id'],
+                             h8_preparation_priority=lambda *args: lambda job: (0, 1))
+    def receipt_counts(p, c, path, index):
+        assert p['owner']=='fixed'
+        if c['id']=='observed' and index==0:
+            return {'X':20,'Y':20}
+        if c['id'] in ('cheap','shared') and index==0:
+            return {'X':2,'Y':4}
+        raise ValueError('wrong owner')
+    provider.receipt_counts=receipt_counts
+    (tmp_path/'prices').mkdir()
+    for name in ('observed-0','observed-1','wrong-0'):
+        (tmp_path/'prices'/f'{name}.json').write_text('{}')
+    assert hchain.saved_price_ordering(provider,plan,tmp_path,{}) is None
+    before=deepcopy(plan)
+    screen=hchain.saved_price_ordering(provider,plan,tmp_path,{'saved_price_ordering':True})
+    assert screen.minimum_shots==(1,1)
+    assert screen.refresh(limit=1)
+    while screen.refresh(limit=1):
+        pass
+    assert screen.partial_prices=={'observed':Fraction(20)}
+    assert screen.refresh() is False
+    assert screen.partial_prices=={'observed':Fraction(20)}
+    assert screen.state=={'excluded':{}}
+    descriptors=[(c['id'],'compile',[(c['id'],0)]) for c in (missing,cheap,shared)]
+    ranks=hchain.preparation_priorities(None,None,plan,tmp_path,worker,screen,descriptors=descriptors,
+                                        ceilings={'PR_DF':Fraction(15)})
+    assert set(ranks)=={'missing','cheap','shared'}
+    assert ranks['missing'][0]==3 and ranks['shared'][0]!=3
+    assert not (tmp_path/'PRICE_PRUNING.json').exists()
+    assert plan==before
+    assert screen.approximation.estimates=={}  # partial total is not a full cost estimate
+    for name in ('cheap-0','shared-0'):
+        (tmp_path/'prices'/f'{name}.json').write_text('{}')
+    assert screen.refresh() is False
+    assert screen.approximation.estimates=={'cheap':{'estimated_total_RZ':Fraction(12)}}
+    assert screen.partial_prices['cheap']==3  # half of the two-path mean is a floor
+
+
 def test_new_local_only_scope_needs_no_pbs_gateway(tmp_path):
     _, options = fixed_scope(tmp_path)
     options['pbs_nodes'] = 0

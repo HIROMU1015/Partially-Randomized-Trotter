@@ -1025,7 +1025,7 @@ _H8_PARALLEL_PRICE_SOURCE = '9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
 
 def h8_parallel_compile_profile(problem, spec, selected):
     binding=(spec.get('hchain') or {}).get('provider_source')
-    if (problem.get('problem',{}).get('system')!='H8' or not isinstance(binding,dict)
+    if (problem.get('problem',{}).get('system') not in ('H6','H8') or not isinstance(binding,dict)
             or binding.get('commit')!=_H8_PARALLEL_PRICE_SOURCE):
         return
     if (selected.get('slot_policy') or {}).get('resource_limits',{}).get('cpu_count',0)<2:
@@ -1144,6 +1144,19 @@ def part_documents(plan, part, profile, path):
             distributed.setdefault('live_ready_refill', True)
             distributed.setdefault('ready_queue_waves', 2)
             distributed.setdefault('live_readiness_max_workers', 8)
+            if common_root is not None and problem.get('problem', {}).get('system') in ('H6','H8'):
+                # Old independent rounds froze the two-lane limit before the
+                # common metadata memory bound was available. Only an execution
+                # profile override below may retain that legacy limit.
+                if distributed['live_readiness_max_workers'] == 2:
+                    distributed['live_readiness_max_workers'] = 8
+                # Unlimited independent searches may rank identical candidates
+                # from saved operational evidence without changing their requests.
+                if all(v == 'UNLIMITED' for v in spec['max_new_q3_per_method'].values()):
+                    distributed.setdefault('saved_price_ordering', True)
+                    distributed.setdefault('q3_time_priority', True)
+                    distributed.setdefault('q3_incumbent_leverage_methods',
+                                           [m for m in spec['methods'] if m in ('PR_DF','FULL_PF','TRUNCATED_PF')])
         if selected.get('storage_limit'):
             # Host-specific sampler names cannot freeze a block to one node.
             # Keep the same quota roots and limit; only the cache path follows
@@ -2055,7 +2068,8 @@ class OfflineSearch:
                     # Same-node queue supply only changes how existing
                     # eligible work is fed to workers, not its science.
                     for key in ('controller_parallel', 'controller_queue_first', 'live_ready_refill',
-                                'ready_queue_waves', 'live_readiness_max_workers'):
+                                'ready_queue_waves', 'live_readiness_max_workers', 'saved_price_ordering',
+                                'q3_time_priority', 'q3_incumbent_leverage_methods'):
                         if key in current:
                             settings[key] = deepcopy(current[key])
                     if (spec.get('hchain') and 'offline_peer_cost_jobs' in self.profile.get('pbs',{})):

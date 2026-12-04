@@ -66,15 +66,17 @@ def h8_profiles():
     return problem,spec,selected
 
 
-def test_h8_parallel_compile_profile_and_handoff_are_exact():
+@pytest.mark.parametrize('system',['H6','H8'])
+def test_h8_parallel_compile_profile_and_handoff_are_exact(system):
     problem,spec,old=h8_profiles()
+    problem['problem']['system']=system
     new=deepcopy(old)
     P.h8_parallel_compile_profile(problem,spec,new)
     assert [r['profile']['task_cpu_count'] for r in new['preparation_profiles']]==[1,2,1]
     migrated=deepcopy(old)
     P.migrate_h8_parallel_compile_profile(migrated,new)
     assert migrated==new and old['preparation_profiles'][1]['profile']['task_cpu_count']==1
-    for bad_problem,bad_spec in (({'problem':{'system':'H6'}},spec),(problem,{'hchain':{'provider_source':{'commit':'other'}}})):
+    for bad_problem,bad_spec in (({'problem':{'system':'H4'}},spec),(problem,{'hchain':{'provider_source':{'commit':'other'}}})):
         copy=deepcopy(old);P.h8_parallel_compile_profile(bad_problem,bad_spec,copy)
         assert copy==old
 

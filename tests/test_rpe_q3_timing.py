@@ -91,6 +91,29 @@ class TimingTests(unittest.TestCase):
         self.assertEqual((estimate['basis'], estimate['seconds'], estimate['sample_count']),
                          ('MEASURED_SIZE', 99.0, 1))
 
+    def test_single_horizon_class_priority_does_not_open_request_history(self):
+        from trottertracks.rpe_host_profiles import (
+            initialize_q3_cpu_history, q3_cpu_measurement_key, record_q3_cpu_samples,
+        )
+        profile = dict(host_id='local', root='/worker', interpreter='/python',
+                       dp_workers=3, task_cpu_count=4)
+        request = dict(method='FULL_PF', route=dict(kind='hchain_scoped_q3',
+                       view_commit='view', binding=dict(system='H6')),
+                       optimizer_source='source', N_X=[2]*13, N_Y=[2]*13, origin=dict(M=12))
+        with tempfile.TemporaryDirectory() as d:
+            history=Path(d)/'history.sqlite3'
+            initialize_q3_cpu_history(history)
+            record_q3_cpu_samples(history,[dict(key=q3_cpu_measurement_key(request,profile),
+                timing_class=q3_cpu_measurement_key(request,profile,timing_class=True),
+                job_id=str(i),task_cpu_count=4,dp_workers=3,wall_seconds=seconds)
+                for i,seconds in enumerate((8.,12.))])
+            priority=T.Q3PriorityTimings(d,history,class_only=True)
+            priority.refresh()
+            self.assertFalse(priority.queue.exists())
+            self.assertEqual(priority.estimate(request,profile),10.)
+            self.assertIsNone(priority.estimate(dict(request,optimizer_source='other'),profile))
+            self.assertIsNone(priority.estimate(request,dict(profile,task_cpu_count=2,dp_workers=1)))
+
     def fixture(self, directory, worker_clock='worker:boot', worker_offset=1000000):
         run=Path(directory);job='job';attempt='attempt'
         def event(name,t,**kw):return dict(event=name,monotonic=t,clock_id='central:boot',invocation='run',**kw)

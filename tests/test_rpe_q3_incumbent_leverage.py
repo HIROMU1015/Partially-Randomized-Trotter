@@ -133,12 +133,16 @@ def test_no_mse_evidence_never_boosts_heavy_candidate():
     assert list(timing.balance_q3_horizons(items,lambda x:x,estimate=t,leverage=lambda _:fact()))[0] is short
 
 
-def test_distributed_queue_applies_bonus_without_changing_preparation_positions_or_requests():
+@pytest.mark.parametrize('single_horizon',[False,True])
+def test_distributed_queue_applies_bonus_without_changing_preparation_positions_or_requests(single_horizon):
     from types import MethodType
     from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
     fast=row('fast',90,k=1,m=1)
     candidate=row('candidate',20,k=1,m=1)
-    others=[row('long%d'%i,80,k=1,m=2) for i in range(5)]
+    others=[row('long%d'%i,80,k=1,m=1 if single_horizon else 2) for i in range(5)]
+    if single_horizon:
+        for proposal in [fast,candidate,*others]:
+            proposal['origin'].pop('balance_horizon_q3')
     def task(x, i):
         return SimpleNamespace(job=SimpleNamespace(name=x['configuration_id']), proposal=x, rule=dict(kind='q3'),
                                demand=True,status='QUEUED',owner=x['configuration_id'],enqueue=i,
@@ -155,6 +159,7 @@ def test_distributed_queue_applies_bonus_without_changing_preparation_positions_
     ex=SimpleNamespace(distributed=dict(independent_local_search=True,execution_hosts=['local'],
                                       q3_incumbent_leverage_methods=['FULL_PF']),
         local_pbs_horizon=False,state=state,pbs_held_methods=set(),q3_time_priority=True,
+        q3_priority_single_horizon=single_horizon,
         q3_priority_timings=SimpleNamespace(refresh=lambda:None,
             estimate=lambda request,profile:times[request['configuration_id']]),
         _fits_host_walltime=lambda *_:True,_task_ready=lambda *_,**__:True,log=lambda **event:logs.append(event))

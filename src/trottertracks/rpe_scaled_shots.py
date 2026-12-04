@@ -525,6 +525,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     balance_horizons = not walking and len(policy['M']) > 1 and search.get(
         'balance_horizon_q3', policy.get('balance_horizon_q3')) is True
     progressive = balance_horizons or search.get('progressive_scaled_q3') is True
+    # A single fixed horizon can use the same measured head ordering without
+    # changing the frozen allocation origin or enabling multi-M balancing.
+    single_time_order = (not walking and len(policy['M']) == 1 and progressive
+                         and science_approved and max_new is None and proposal_estimator is not None)
     feasibility_first = search.get('feasibility_first', False) is True and exploratory
     groups = {}
     registered = {}
@@ -1014,7 +1018,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     retire_allocations({key: dict(status='NOT_SELECTED', reason='BOUNDARY_LOOKAHEAD_NOT_EXTENDED')
                                         for key in withdrawn})
                 retired_lookaheads.update(withdrawn)
-            if leverage_evidence_sink is not None and balance_horizons:
+            if leverage_evidence_sink is not None and (balance_horizons or single_time_order):
                 leverage_evidence = incumbent_leverage_evidence(name, groups, cutoff, threshold)
                 published = leverage_evidence_sink(leverage_evidence)
                 if published is not None:
@@ -1063,8 +1067,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if not can_continue:
                 requested_stop = 'WORK_SLICE_YIELDED'
                 break
-        if balance_horizons:
-            estimate = proposal_estimator() if proposal_estimator is not None else None
+        estimate = (proposal_estimator() if proposal_estimator is not None
+                    and (balance_horizons or single_time_order) else None)
+        time_order = balance_horizons or (single_time_order and estimate is not None)
+        if time_order:
             from itertools import groupby
             from operator import itemgetter
             ranked = sorted(((reservation_priority(row), row) for row in proposals), key=itemgetter(0))

@@ -1839,11 +1839,14 @@ class DistributedExecutor(ConcurrentExecutor):
         h2_mk = problem.get('search', {}).get('scaled_shots', {}).get('h2_mk_expansion') is True
         self.q3_time_priority = (self.distributed.get('q3_time_priority', h2_mk) is True
                                  and self._independent_local_host('local'))
+        self.q3_priority_single_horizon = (self.q3_time_priority and not h2_mk
+            and len(problem.get('search', {}).get('scaled_shots', {}).get('M', ())) == 1)
         self.q3_priority_timings = None
         if (self.q3_time_priority
                 and (history := os.environ.get('RPE_NODE_Q3_CPU_DB'))):
             from .rpe_q3_timing import Q3PriorityTimings
-            self.q3_priority_timings = Q3PriorityTimings(self.run_dir, history)
+            self.q3_priority_timings = Q3PriorityTimings(self.run_dir, history,
+                class_only=self.q3_priority_single_horizon)
         try:
             self.state.allocation_auto = requested_capacity == 'auto'
             self.state.allocation_capacity = kwargs['max_concurrent']
@@ -2575,15 +2578,21 @@ class DistributedExecutor(ConcurrentExecutor):
                          and q3_horizon_lane(task.proposal) is None]
             balanced = [index for index, task in enumerate(queue)
                         if q3_horizon_lane(task.proposal) is not None]
+            # A single-M independent search has no balance_horizon_q3
+            # marker in its immutable request. Rank within its existing grid
+            # lane, not by adding a new origin field.
+            single = positions if (getattr(self, 'q3_priority_single_horizon', False)
+                                   and self.q3_priority_timings is not None) else []
+            timed = balanced + single
             estimate = None
-            if balanced and getattr(self, 'q3_time_priority', False):
+            if timed and getattr(self, 'q3_time_priority', False):
                 timing = self.q3_priority_timings
                 if timing is None:
                     estimate = lambda task: None
                 else:
                     timing.refresh()
                     forecast_rows = (rows if rows is not None else
-                                     self.store.rows_for(queue[index].job.name for index in balanced))
+                                     self.store.rows_for(queue[index].job.name for index in timed))
                     from .rpe_q3_timing import _q3_forecast_profile
 
                     def estimate(task):
@@ -2604,9 +2613,15 @@ class DistributedExecutor(ConcurrentExecutor):
                     leverage=candidate_evidence if evidence else None,
                     on_leverage=diagnostics.update if evidence else None), strict=True):
                 queue[index] = task
-            if evidence and balanced:
+            if single:
+                for index, task in zip(single, balance_q3_horizons(
+                        (queue[index] for index in single), lambda task: task.proposal, estimate=estimate,
+                        leverage=candidate_evidence if evidence else None,
+                        on_leverage=diagnostics.update if evidence else None), strict=True):
+                    queue[index] = task
+            if evidence and timed:
                 scored = [(index, queue[index], diagnostics[id(queue[index])])
-                          for index in balanced if id(queue[index]) in diagnostics]
+                          for index in timed if id(queue[index]) in diagnostics]
                 if scored:
                     promoted = [entry for entry in scored if entry[2]['priority_factor'] > 1.]
                     index, task, fact = (promoted[0] if promoted else max(scored, key=lambda x: x[2]['score']))
@@ -2618,7 +2633,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         self.log(event='Q3_INCUMBENT_LEVERAGE_PRIORITY', job=task.job.name,
                                  queue_position=index, promoted=bool(promoted),
                                  compared_candidates=len(scored), boosted_candidates=len(promoted), **fact)
-                elif (configured := [index for index in balanced
+                elif (configured := [index for index in timed
                                       if queue[index].view.method in self.distributed.get('q3_incumbent_leverage_methods', ())]):
                     index=configured[0]; task=queue[index]
                     signature=(task.job.name,False,'NO_COMPARABLE_CUTOFF_OR_GRID')
@@ -2629,6 +2644,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         self.log(event='Q3_INCUMBENT_LEVERAGE_PRIORITY',job=task.job.name,queue_position=index,
                                  promoted=False,compared_candidates=0,boosted_candidates=0,
                                  decision='NO_COMPARABLE_CUTOFF_OR_GRID',candidate_method=task.view.method)
+            positions = [] if single else positions
             ordered = sorted((queue[index] for index in positions),
                              key=lambda task: short_q3_order(task.proposal))
             for index, task in zip(positions, ordered):
@@ -4134,7 +4150,7 @@ class DistributedExecutor(ConcurrentExecutor):
         return self._eligibility_for(request,job,blocking=False,previous=saved,queued=True)
 
     def _parallel_compile_readiness_update(self,request,saved):
-        """Invalidate only the old one-CPU proof of the fixed H8 compile."""
+        """Invalidate only the old one-CPU proof of the fixed H6/H8 compile."""
         from .rpe_pbs_offline import _H8_PARALLEL_PRICE_SOURCE
         from .rpe_preparation_worker import select_preparation_profile,preparation_profile_core
         preparation=request.get('preparation') or {}
@@ -7641,8 +7657,8 @@ class DistributedExecutor(ConcurrentExecutor):
         # Reoffer already adopted results at every selector boundary for
         # independent time-priority searches. The selector registers all
         # currently visible series before it reads these results in bulk.
-        # Legacy/unrelated searches keep their existing unadopted-only mode.
-        replay=bool(getattr(self,'q3_time_priority',False))
+        # Single-M and legacy searches keep their existing unadopted-only mode.
+        replay=bool(getattr(self,'q3_time_priority',False) and not getattr(self,'q3_priority_single_horizon',False))
         adopted=self.store.adopted_scaled_results(self.method) if replay else {}
         with self.state.cv:
             if self.method not in self.state.scaled_recovered:

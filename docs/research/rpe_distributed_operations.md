@@ -1925,3 +1925,37 @@ worker受付枠は、成功で終わった試行の資源class別peakを `SLOT_S
   独立したserial/parallel見積りが揃う場合は実測parallelの下限を保持して
   小さい方を使う。これらは暫定的な資源見積りであり成功したlocal測定と
   混同しない。見積り超過時の新規受付停止と既存所有保全は従来どおり。
+
+### 2026-12-04：独立H6/H8の未使用だった運用優先機能の有効化
+
+- 共通controllerを使用する独立H6/H8の無制限Q3探索では、旧ROUNDの
+  2並列の実行適格性確認窓を最大8へ更新する。実際の並列数は現行の
+  controllerのCPU/RAM判定に従い、明示された `controller_supply` は保持する。
+  同じRUNの移行で変更するのは運用設定のみで、SOURCE、要求、予算、所有、
+  結果、STOPおよび固定価格・MSE条件は変更しない。
+- `saved_price_ordering`：旧 `saved_price_screen` を有効にすると、旧H8固有の
+  比較範囲と推定価格による候補除外を再導入してしまう。その経路は変更しない。
+  代わりに固定providerで照合した保存価格receiptを利用し、候補の未完了compileの
+  優先順だけを更新する。全roundに保存実測がある場合だけ、観測済みpathの平均を使う名目総額を
+  順序の目安とする。欠落roundのある候補には規模による優先順を維持する。直接価格の非負な寄与と各軸1shotから求める下限が
+  同一方式・Mの採用済み最良価格を超える場合は、その候補だけに必要な価格葉を
+  後回しにする。共有葉、未確認価格、適応κ系列の必要評価を永久除外しない。
+  先頭の登録を待たせず、運用中に30秒以上の間隔で新規receiptを最大256件ずつ
+  確認し、同じreceiptを繰り返し解析しない。
+  `HCHAIN_SAVED_PRICE_ORDERING` に順位変更のための確認件数を記録する。
+- `q3_time_priority` は単一Mでも先頭候補・登録済みQ3の順位に使う。
+  探索の格子レベル・既存試行の優先と所有を変えない。単一Mでは既存の
+  node CPU学習DBの同じ時間class・CPU幅の実測（2件以上）だけを利用し、
+  取込済みの巨大な要求原本を繰り返し走査しない。未知のclassは既存の規模指標を
+  使用する。対象方式（FULL_PF、TRUNCATED_PF、PR_DF）は
+  `q3_incumbent_leverage_methods` の既定に含め、既存の
+  近接MSE・減少傾向・実測時間に基づく条件をすべて満たす場合に順位を補正する。
+  この変更ではmulti-Mのoriginを追加せず、旧H4の固定境界歩行も変更しない。
+- 固定準備SOURCE `9aa6d186b45201fda02178edd62e2a5d89cc8d7c` はH6でも
+  H8と同じX/Y並列compile経路を持つので、H6の同一profileにも2 CPUを適用する。
+  旧1 CPUの未割当proofは通常の再確認へ戻し、所有済みattemptは変更しない。
+  他SOURCEの準備、signal、auditは対象外。
+- H6の固定Q3 adapter `5df1e9d52f52f55d6e4d8cc03d152eca156c5fd0` は
+  inline JSONを要求しCAS参照を読めないため、`hchain_cas_inputs=false` を
+  保持する。H8の既存CASは維持する。将来の別adapterとの互換性確認があっても、
+  既登録要求の原本は切替時に書き換えない。

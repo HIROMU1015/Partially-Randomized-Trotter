@@ -743,6 +743,52 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
         search._start_part(path,unit,1)
 
 
+@pytest.mark.parametrize('system', ['H6','H8'])
+def test_common_independent_priority_defaults_upgrade_old_round_only(tmp_path, monkeypatch, system):
+    from copy import deepcopy
+    from trottertracks import rpe_pbs_offline as offline
+    plan = independent_fixture(tmp_path/'run')
+    plan['problem']['problem']={'system':system}
+    unit = offline.pbs_units(plan)[0]
+    fixed = offline.restrict_round(plan, offline.unit_members(plan, unit))
+    fixed['hchain'] = {'case_ids':['fixed-case'], 'saved_price_screen':False}
+    fixed['methods']=['PR_DF','FULL_PF']
+    fixed['max_new_q3_per_method']={'PR_DF':'UNLIMITED','FULL_PF':'UNLIMITED'}
+    fixed['executor']['distributed'].update(live_readiness_max_workers=2,
+                                             hchain_cas_inputs=False)
+    monkeypatch.setattr(offline,'restrict_round',lambda *_:deepcopy(fixed))
+    plan['round']['hchain']=deepcopy(fixed['hchain'])
+    path=tmp_path/'part';path.mkdir()
+    profile=dict(host_id='pbs0',slots=12,dp_workers=7,root='/fixed',pbs={},
+                 slot_policy={'initial_slots':12,'max_slots':12,'mode':'auto'})
+    problem, old=offline.part_documents(plan,unit,profile,path)
+    atomic(path/'PROBLEM.json',problem);atomic(path/'ROUND.json',old)
+    profile['pbs'].update(offline_common_controller=True,worker_source='b'*40,worker_root='/common')
+    _, new=offline.part_documents(plan,unit,profile,path)
+    flags=new['executor']['distributed']
+    assert flags['live_readiness_max_workers']==8
+    assert flags['q3_time_priority'] is True
+    assert flags['saved_price_ordering'] is True
+    assert flags['q3_incumbent_leverage_methods']==['PR_DF','FULL_PF']
+    assert flags['hchain_cas_inputs'] is False  # keep separately pinned inline transport
+    assert new['hchain']==old['hchain']
+    assert new['max_new_q3_per_method']==old['max_new_q3_per_method']
+    search=object.__new__(offline.OfflineSearch)
+    search.plan=plan;search.profile=profile;search.independent=True;search.claim=None
+    search._entry=lambda:tmp_path/'entry.py';search._recover_fixed_input_failure=lambda *_:None
+    search._controller_command=lambda _:['artificial'];search.environment={}
+    search.popen=lambda *a,**k:SimpleNamespace()
+    assert search._start_part(path,unit,1)
+    assert read(path/'ROUND.json')==new
+    # An explicit operational override still wins; finite budget keeps the
+    # old ranking contract.
+    profile['pbs']['offline_controller_supply']={'live_readiness_max_workers':2}
+    fixed['max_new_q3_per_method']['PR_DF']=1
+    _, finite=offline.part_documents(plan,unit,profile,path)
+    assert finite['executor']['distributed']['live_readiness_max_workers']==2
+    assert 'q3_time_priority' not in finite['executor']['distributed']
+
+
 @pytest.mark.parametrize('bundled', [False, True])
 def test_resume_and_restore_storage_limit_with_explicit_cleanup_thresholds(tmp_path, monkeypatch, bundled):
     from copy import deepcopy

@@ -1746,6 +1746,8 @@ def test_release_profile_adds_peer_hints_and_readiness_supply_without_changing_s
     profile=deepcopy(spec['profile'])
     profile['slots']=4
     plan['round']['executor']['distributed']['live_readiness_max_workers']=2
+    # An explicit execution-only cap still wins over the upgraded common default.
+    profile['pbs']['offline_controller_supply']={'live_readiness_max_workers':2}
     problem,before=part_documents(plan,first,profile,path)
     assert before['executor']['distributed']['live_readiness_max_workers']==2
     put(path/'PROBLEM.json',problem);put(path/'ROUND.json',before)

@@ -321,6 +321,29 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(waves[0],('light',-1))
         self.assertFalse(any(r['configuration_id']=='light' and r['smallest_grid_k']==-2 for r in result['trace']))
 
+    def test_single_m_time_priority_orders_heads_without_changing_origin(self):
+        policy = S.settings(dict(M=[0], grid=dict(min_k=-2, max_k=0, divisor=1), compare_paper=False))
+        candidates=[self.candidate('cheap',[1,1]),self.candidate('quick',[2,2])]
+        search=dict(scaled_shots=policy,progressive_scaled_q3=True,work_conserving_search=True)
+        def order(estimate, cap=None):
+            heads=[]
+            def answer(p):
+                heads.append(p)
+                return dict(status=O.FAIL,MSE_lower=2*TAU,MSE_upper=3*TAU,calls=1,source='fixture')
+            S.run('PR_PAULI',candidates,{},None,search,TAU,cap,answer_now=answer,
+                proposal_estimator=estimate)
+            return heads
+        normal=order(None)
+        timed=order(lambda:lambda p:1. if p['configuration_id']=='quick' else 100.)
+        self.assertEqual(normal[0]['configuration_id'],'cheap')
+        self.assertEqual(timed[0]['configuration_id'],'quick')
+        self.assertEqual(timed[0]['smallest_grid_k'],normal[0]['smallest_grid_k'])
+        self.assertNotIn('balance_horizon_q3',timed[0]['origin'])
+        self.assertEqual({(p['configuration_id'],p['vector']) for p in normal},
+                         {(p['configuration_id'],p['vector']) for p in timed})
+        self.assertEqual(order(lambda:lambda p:1. if p['configuration_id']=='quick' else 100.,1)[0]
+                         ['configuration_id'],'cheap')
+
     def test_standby_visits_series_heads_before_deeper_points(self):
         policy = S.settings(dict(M=[0], grid=dict(min_k=-2, max_k=0, divisor=2), compare_paper=False))
         first, second = self.candidate('a', [1, 1]), self.candidate('b', [2, 2])
