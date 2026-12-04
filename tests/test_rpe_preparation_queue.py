@@ -176,7 +176,7 @@ class PreparationQueue(Base.ControllerFailures):
     def test_readiness_history_import_fences_new_poll_stop_and_other_owner(self):
         from unittest.mock import patch
         from trottertracks.rpe_q3_coordinator import digest
-        for reason in ('new-poll','stop','new-record','owner'):
+        for reason in ('new-poll','stop','new-record','contract','owner'):
             with self.subTest(reason=reason):
                 ex=self.executor();host='server1'
                 history=Path(self.tmp.name)/'offline-history'
@@ -199,6 +199,8 @@ class PreparationQueue(Base.ControllerFailures):
                                 stopped[0]=True
                             elif reason=='new-record':
                                 ex.preparation_pending[job]=dict(record)
+                            elif reason=='contract':
+                                record['contract']['fixed']=False
                             else:
                                 request=record['request']
                                 eligibility=dict(request_sha256=digest(request),eligible_host_ids=[host],

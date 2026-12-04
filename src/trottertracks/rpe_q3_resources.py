@@ -1537,7 +1537,19 @@ def peer_resource_samples(previous, current, peaks):
     return result
 
 
-def peer_trial_reservations(samples, waiting, known, occupied, previous, measured, resources):
+def _unsampled_terminal_attempts(jobs):
+    """Attempt IDs for exits that could not establish a local memory peak."""
+    result = defaultdict(set)
+    for job in jobs:
+        if (job.get('state') in ('EXITED','COMPLETED_PENDING_TRANSFER','TRANSFERRED')
+                and not (job.get('terminal_success') is True and job.get('peak_rss_bytes',0)>0)
+                and job.get('resource_class')
+                and isinstance(job.get('attempt_id'),str)):
+            result[job['resource_class']].add(job['attempt_id'])
+    return result
+
+
+def peer_trial_reservations(samples, waiting, known, jobs, previous, measured, resources):
     """Foreign terminal observations propose one trial per class, never a local peak.
 
     Persist reservations only for offers/owned attempts so losing a sibling
@@ -1547,9 +1559,15 @@ def peer_trial_reservations(samples, waiting, known, occupied, previous, measure
     saved = previous.get('peer_resource_trials') or {}
     fallback = {k for k in previous.get('peer_resource_fallback', ())
                 if not measured.get(k, {}).get('peak_rss_bytes')}
-    owners = {j['resource_class'] for j in occupied if j.get('resource_class')}
+    owners = {j['resource_class'] for j in jobs if j['state'] in OCCUPIED and j.get('resource_class')}
+    unsampled = _unsampled_terminal_attempts(jobs)
     for kind, trial in saved.items():
-        if trial.get('active') and kind not in owners and not measured.get(kind,{}).get('peak_rss_bytes'):
+        # A short failed attempt can finish between two resource polls, so
+        # it was never observed as active. Only a newly observed exit counts
+        # against this offer; earlier exits already existed at admission.
+        new_exit = unsampled.get(kind,set()) - set(trial.get('seen_attempts',()))
+        if ((trial.get('active') or new_exit) and kind not in owners
+                and not measured.get(kind,{}).get('peak_rss_bytes')):
             fallback.add(kind)
     reservations = {}
     if resources.get('allocation_bounds_complete') is False:
@@ -1850,11 +1868,15 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
             if cpus>sample.get('dp_workers',0):declared_classes.add(kind)
             sample['declared_cpu']=cpus
             sample['dp_workers']=max(cpus,sample.get('dp_workers',0))
-        if (pack_classes and feedback.get('mixed_task_class_quotas') is True
-                and (peer_peaks or state.get('peer_resource_trials') or state.get('peer_resource_fallback'))):
-            provisional,peer_fallback = peer_trial_reservations(peer_peaks or {},
-                feedback.get('ready_task_class_order',()),peaks,
-                [job for job in jobs if job['state'] in OCCUPIED],state,measured_peaks,resources)
+        mixed_peer = feedback.get('mixed_task_class_quotas') is True
+        if (pack_classes and (mixed_peer and peer_peaks
+                or state.get('peer_resource_trials') or state.get('peer_resource_fallback'))):
+            # A freshly reconnected worker has not negotiated mixed quotas
+            # on its first poll. Preserve existing owners/failure fallback,
+            # but do not create new peer trials until mixed admission returns.
+            provisional,peer_fallback = peer_trial_reservations((peer_peaks or {}) if mixed_peer else {},
+                feedback.get('ready_task_class_order',()) if mixed_peer else (),peaks,
+                jobs,state,measured_peaks,resources)
             peaks.update(provisional)
             peer_trials.update(provisional)
         if pack_classes and (policy.get('q3_trial_memory_bytes') or policy.get('adjacent_q3_trial_memory') is True):
@@ -2156,11 +2178,14 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
         # explicitly separate from task_resource_peaks and cannot become
         # peer evidence on a third node.
         retained = {}
+        unsampled = _unsampled_terminal_attempts(jobs) if peer_trials else {}
         for kind in peer_trials:
             active = kind in occupied_classes
             if active or (class_quotas or {}).get(kind,0)>0:
                 retained[kind]=dict(peak_rss_bytes=peaks[kind]['peak_rss_bytes'],
                     dp_workers=peaks[kind]['dp_workers'],active=active)
+                if not active and unsampled.get(kind):
+                    retained[kind]['seen_attempts']=sorted(unsampled[kind])
         if retained or state.get('peer_resource_trials'):
             state['peer_resource_trials']=retained
         if peer_fallback or state.get('peer_resource_fallback'):

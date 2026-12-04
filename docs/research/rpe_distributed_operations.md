@@ -1656,6 +1656,8 @@ H-chainの適応価格処理では、現在の非除外かつ未準備の候補�
 - 同じ独立H-chain RUNに複数packageを割り当てる場合のみ、各workerは固定PLANで選択された他packageの既存slot-stateから、物理hostが確認された成功終了済みcompile・count-DP計測を読み取れる。同じ固定runtime/profileと対象資源classを照合し、同class・同runtimeのより小さいshot classはRSSの2倍、近いcompile形状は従来の4倍推定（いずれも通常の1.5倍メモリ余裕を追加）で暫定予約する。別nodeの値は現nodeの実測・平均CPU・科学結果として登録しない。未計測classは同時1件ずつとし、既存のCPU/RAM・空き容量・所有・適格性を毎回照合する。実行中の予約はpeer receiptが読めなくなっても維持し、実測で増加を反映する。未計測のまま終了したclassのpeer借用は停止し、通常のローカル測定に戻る。
 - 旧Q3の終了・所有照合では、既に確認した成功終了・要求・結果receipt・必要なexport索引が変わっていない場合、同じcontroller invocation内の肯定的な終了確認だけを再利用する。新しいSTOP・holdは毎回確認し、科学route比較は通常どおり実行する。receiptまたはexport索引が変われば原本を完全に再照合する。未確定所有を解除する仕組みではない。
 
+- 上記peer資源の暫定予約は、worker再接続直後などmixed quotaの受付が一時的に無い場合にも、所属物理host・実行中所有・失敗後のpeer利用停止を保持する。新規peer試行はmixed受付の復帰後に限り、二つのpoll間で終了してローカルの資源測定を得られなかった試行もpeer失敗扱いにする。peer参照は現形式の明示した物理host（clockがある場合は一致）・変更されていない両ROUNDのruntime照合を要求する。通常の科学結果・再試行条件には変更を加えない。
+
 ### 実メモリ計測と未計測Q3の短時間並行投入（任意設定）
 
 - `slot_policy.pss_memory_accounting: true` では、所有試行のプロセス木の Linux PSS（共有ページを比例配分）と SwapPss を別々に測る。RSSの実測ピークは従来のまま保存し、予約推定にのみ完全なPSS計測の最大値（swapから復帰する分も含む）を利用する。未取得・不完全・実行中の古いサンプルは従来のRSSへ戻す。成功した互換クラスの実測だけを次回予約に使い、他物理ノードの実測は流用しない。

@@ -699,3 +699,35 @@ def test_finished_prior_owner_memo_checks_export_record_and_route_each_time(tmp_
         manifest.write_text('{}')
         assert view.prior_job(prop)==job  # not proven ended any more
         assert proof.call_count==2
+
+
+def test_finished_prior_owner_memo_rechecks_sqlite_wal_export_changes(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from trottertracks.rpe_plan_history_cache import HistoryInventory
+    root=tmp_path/'old';job=root/'jobs/FULL_PF/job';job.mkdir(parents=True)
+    (job/'REQUEST.json').write_text(json.dumps(dict(method='FULL_PF',request_id='job',
+        configuration_id='fixed',N_X=[1],N_Y=[2])))
+    (job/'OUTCOME.json').write_text(json.dumps(dict(request_id='job',status=O.PASS)))
+    (job/'PROCESS_RETURN.json').write_text('{"returncode":0,"signal":null}')
+    hashes={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in job.iterdir()}
+    view=C.ConcurrentExecutor.__new__(C.ConcurrentExecutor)
+    view.method='FULL_PF';view.exploratory_cost=True;view.prior_history_inventory=HistoryInventory()
+    view.route=lambda cid:{'kind':'fixture'};view.log=lambda **row:None
+    prop=dict(configuration_id='fixed',vector=(1,2))
+    with closing(sqlite3.connect(root/'RESULTS.sqlite3')) as db:
+        assert db.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal'
+        db.execute('CREATE TABLE results (key TEXT PRIMARY KEY,record TEXT NOT NULL)')
+        db.execute('INSERT INTO results VALUES (?,?)',('FULL_PF/job',json.dumps(dict(
+            accepted_owner=dict(attempt_id='attempt',completion_sha256='a'*64),
+            receipt_sha256=hashes))))
+        db.commit()
+        with patch.object(view,'_prior_completed_receipt',wraps=view._prior_completed_receipt) as proof:
+            assert view._ended_incompatible_prior(job,prop)
+            assert view._ended_incompatible_prior(job,prop)
+            assert proof.call_count==1
+            # Only the authoritative export index is altered; the job's
+            # REQUEST, outcome and exit receipt stay byte-identical.
+            db.execute('UPDATE results SET record=? WHERE key=?',('{}','FULL_PF/job'));db.commit()
+            assert not view._ended_incompatible_prior(job,prop)
+            assert proof.call_count==2

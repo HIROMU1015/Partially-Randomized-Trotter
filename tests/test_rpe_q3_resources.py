@@ -1395,3 +1395,60 @@ def test_peer_resource_samples_require_compatible_runtime_and_keep_only_memory_a
     changed=copy.deepcopy(base);changed['interpreter']='/different/python'
     changed['preparation_profiles'][0]['profile']['task_cpu_count']=2
     assert R.peer_resource_samples(base,changed,peaks)=={}
+
+
+def test_peer_reservations_and_failure_fallback_survive_worker_mixed_feedback_reconnect():
+    gib=1024**3
+    active='q3:count_dp:FULL_PF:fixed::7:26:7'
+    failed='q3:count_dp:FULL_PF:fixed::7:26:8'
+    other='q3:count_dp:FULL_PF:fixed::7:26:9'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True,pss_memory_accounting=True)
+    limits=resources(96,350*gib,330*gib)
+    peers={kind:dict(peak_rss_bytes=7*gib,dp_workers=8) for kind in (active,failed,other)}
+    state=dict(task_resource_peak_scope='SUCCESSFUL_TERMINAL_ONLY',task_resource_peaks={},
+               peer_resource_fallback=[failed],
+               peer_resource_trials={active:dict(peak_rss_bytes=14*gib,dp_workers=8,active=False)})
+    job=dict(state='RUNNING',resource_class=active,attempt_id='claimed-before-reconnect',
+             dp_workers=8,peak_rss_bytes=5*gib,current_rss_bytes=5*gib,observed_cpu_cores=4)
+    f=feedback(0,1,ready_task_classes=[failed,other],ready_task_class_order=[failed,other],
+               mixed_task_class_quotas=False)
+    state,offer=R.decide_slots(p,state,limits,[job],f,now=1,peer_peaks=peers)
+    assert state['peer_resource_fallback']==[failed]
+    assert state['peer_resource_trials']=={active:dict(peak_rss_bytes=14*gib,dp_workers=8,active=True)}
+    assert not state['task_resource_peaks']
+    # Peer receipt is now unavailable, but mixed feedback has recovered.
+    mixed=dict(f,mixed_task_class_quotas=True)
+    state,offer=R.decide_slots(p,state,limits,[job],mixed,now=2,peer_peaks={})
+    assert state['peer_resource_trials'][active]['peak_rss_bytes']==14*gib
+    # A nonmeasured exit during the next disconnected poll must not
+    # erase either the earlier failure or the latest failed trial.
+    state,offer=R.decide_slots(p,state,limits,[],f,now=3,peer_peaks=peers)
+    assert set(state['peer_resource_fallback'])=={active,failed}
+    assert not state['peer_resource_trials']
+    mixed['ready_task_class_order']=[active,failed,other]
+    state,offer=R.decide_slots(p,state,limits,[],mixed,now=4,peer_peaks=peers)
+    assert not {active,failed}&set(offer.get('peer_resource_trial_classes',()))
+    assert set(state['peer_resource_fallback'])=={active,failed}
+
+
+def test_peer_offer_detects_fast_failed_attempt_without_running_poll():
+    gib=2**30;kind='q3:count_dp:FULL_PF:fixed::7:26:7'
+    p=profile(separate_task_resources=True,pack_measured_task_classes=True)
+    limits=resources(96,350*gib,330*gib)
+    peers={kind:dict(peak_rss_bytes=7*gib,dp_workers=8)}
+    f=feedback(0,1,ready_task_classes=[kind],ready_task_class_order=[kind],
+               mixed_task_class_quotas=True)
+    old=dict(state='EXITED',resource_class=kind,attempt_id='earlier-failure',
+             dp_workers=8,peak_rss_bytes=0,terminal_success=False)
+    state,offer=R.decide_slots(p,{},limits,[old],f,now=1,peer_peaks=peers)
+    assert offer['admitted_task_class_slots']=={kind:1}
+    assert state['peer_resource_trials'][kind]['active'] is False
+    assert state['peer_resource_trials'][kind]['seen_attempts']==['earlier-failure']
+    state,offer=R.decide_slots(p,state,limits,[old],f,now=2,peer_peaks=peers)
+    assert offer['admitted_task_class_slots']=={kind:1}
+    assert not state.get('peer_resource_fallback')
+    failed=dict(old,attempt_id='claimed-and-failed-between-polls')
+    state,offer=R.decide_slots(p,state,limits,[old,failed],f,now=3,peer_peaks=peers)
+    assert kind in state['peer_resource_fallback']
+    assert kind not in offer.get('peer_resource_trial_classes',())
+    assert not state['task_resource_peaks']
