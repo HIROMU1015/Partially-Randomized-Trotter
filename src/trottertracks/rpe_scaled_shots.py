@@ -434,13 +434,23 @@ class MethodCostCutoff:
 
 
 def incumbent_leverage_evidence(name, groups, cutoff, threshold):
-    """Only a saved immediate-neighbour MSE failure justifies a priority bonus.
+    """A boost needs two adjacent, consistent failures near the MSE limit.
 
-    Include comparable pending grid allocations as possible savings even if
-    their own prior MSE is absent. Keep exact recovery requests out of the
-    hypothetical saving/boost pool; their ordinary route remains unchanged.
+    The saved bounds are operational evidence, not a prediction of PASS.
+    Pending comparable allocations still count as possible savings even if
+    their own MSE evidence is insufficient for a boost.
     """
     from . import rpe_method_optimizer as O
+
+    def failure_bounds(row):
+        if row.get('status') != O.FAIL or row.get('conflicting_results'):
+            return None
+        try:
+            lo,hi=(O.frac(row[k]) for k in ('MSE_lower','MSE_upper'))
+        except (KeyError,TypeError,ValueError,ArithmeticError):
+            return None
+        return (lo,hi) if 0 < threshold < lo <= hi else None
+
     evidence = {}
     for group in groups.values():
         if group['candidate'].get('technical_recovery_only'):
@@ -453,34 +463,37 @@ def incumbent_leverage_evidence(name, groups, cutoff, threshold):
             continue
         previous = {}
         for row in group['rows']:
-            if row['status'] != O.FAIL or row.get('conflicting_results') or row.get('MSE_lower') is None:
-                continue
+            bounds=failure_bounds(row)
             for a in row.get('aliases', ()):
                 if a.get('kind') == 'GRID':
-                    previous[a['divisor'], a['k']] = row
+                    key=(a['divisor'], a['k'])
+                    # Ambiguous duplicate grid evidence never supports promotion.
+                    previous[key]=bounds if key not in previous else None
         for row in pending:
             if ('recovery_job_id' in row or row['status'] != 'PENDING'
                     or row.get('cost') is None or row['cost'] >= limit or row.get('smallest_grid_k') is None):
                 continue
-            fact = dict(method=name, limit=limit, weight=0.)
-            # Only a series head may be promoted; do not leapfrog an
-            # unresolved cheaper k belonging to the same configuration.
+            fact = dict(method=name, limit=limit, mse_supported=False, mse_reason='NOT_SERIES_HEAD')
             if row is pending[0]:
                 grid = min((a for a in row['aliases'] if a.get('kind') == 'GRID'),
                            key=lambda a: (a['k'], -a['divisor']), default=None)
-                prior = previous.get((grid['divisor'], grid['k']-1)) if grid is not None else None
+                prior=previous.get((grid['divisor'],grid['k']-1)) if grid is not None else None
+                older=previous.get((grid['divisor'],grid['k']-2)) if grid is not None else None
+                fact['mse_reason']='MISSING_OR_CONFLICTING_PREVIOUS_FAILURE'
                 if prior is not None:
-                    lower = prior['MSE_lower']
-                    if not isinstance(lower, Fraction):
-                        try:
-                            lower = O.frac(lower)
-                        except (TypeError, ValueError, ZeroDivisionError):
-                            lower = None
-                    if lower is not None and lower > threshold > 0:
-                        weight = float(threshold/lower)
-                        if weight > 0:
-                            fact.update(weight=weight, mse_ratio=1./weight if weight >= 1e-300 else None,
-                                        previous_k=grid['k']-1)
+                    lo,hi=prior
+                    fact.update(previous_k=grid['k']-1, mse_ratio=float(hi/threshold),
+                                mse_lower_ratio=float(lo/threshold))
+                    if hi > Fraction(6,5)*threshold:
+                        fact['mse_reason']='PREVIOUS_MSE_UPPER_TOO_FAR'
+                    elif older is None:
+                        fact['mse_reason']='MISSING_OR_CONFLICTING_TREND'
+                    else:
+                        fact.update(trend_from_k=grid['k']-2,trend_from_upper_ratio=float(older[1]/threshold))
+                        if lo<older[0] and hi<older[1]:
+                            fact.update(mse_supported=True,mse_reason='NEAR_AND_DECREASING')
+                        else:
+                            fact['mse_reason']='MSE_BOUNDS_NOT_DECREASING'
             evidence[row['configuration_id'], row['vector']] = fact
     return evidence
 

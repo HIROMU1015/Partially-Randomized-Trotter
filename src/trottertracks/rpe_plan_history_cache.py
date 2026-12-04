@@ -22,11 +22,13 @@ from pathlib import Path
 import pickle
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+import weakref
 import zlib
 
 from . import rpe_method_optimizer as O
@@ -52,6 +54,35 @@ def ingest(self, job, proposal, calls):
 # This implementation only adds scope to UNKNOWN records, which the cache
 # never accepts. A changed implementation falls back to full source hashing.
 DISTRIBUTED_UNKNOWN_SCOPE_SHA256 = '92f6f5e832b03e5e323d594c7eab4e8a0ae10d2bcfd3543d91a3b0d66459547c'
+
+# History lanes share one DB per method. Serialize only connection setup and
+# short writes, not filesystem reads, decoding or scientific validation.
+_CACHE_LOCKS = weakref.WeakValueDictionary()
+_CACHE_LOCKS_GUARD = threading.Lock()
+
+
+def _cache_lock(path):
+    with _CACHE_LOCKS_GUARD:
+        lock = _CACHE_LOCKS.get(path)
+        if lock is None:
+            lock = _CACHE_LOCKS[path] = threading.Lock()
+        return lock
+
+
+def _cache_busy(exc):
+    code = getattr(exc, 'sqlite_errorcode', None)
+    return (code is not None and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            or code is None and str(exc) in ('database is locked', 'database table is locked'))
+
+
+def _trusted_local_cache(path, *, directory=False):
+    try:
+        info = path.lstat()
+        return ((stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
+                and info.st_uid == os.getuid() and not info.st_mode & 0o022
+                and path.resolve() == path)
+    except OSError:
+        return False
 
 
 def _json(value):
@@ -479,6 +510,17 @@ class HistoryInventory:
         self.route_equivalence = {}
         self.prior_finished = OrderedDict()
         self.decode_pool = None
+        self.seed_paths = {}
+
+    def index_seeds(self, history, executor):
+        key = history.path, tuple(executor.prior_run_dirs)
+        with self.lock:
+            cached = self.seed_paths.get(key)
+        if cached is not None:
+            return cached
+        seeds = history._pbs_index_seeds(executor)
+        with self.lock:
+            return self.seed_paths.setdefault(key, seeds)
 
     def decode_async(self, job, signature):
         with self.lock:
@@ -583,20 +625,65 @@ class HistoryCache:
             sys.set_int_max_str_digits(0)
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(self.path), timeout=30)
-        self.db.execute('PRAGMA journal_mode=WAL')
-        self.db.execute('CREATE TABLE IF NOT EXISTS evidence '
-                        '(job TEXT PRIMARY KEY, signature TEXT NOT NULL, context TEXT NOT NULL, payload BLOB NOT NULL)')
-        self.db.execute('CREATE TABLE IF NOT EXISTS history_directory '
-                        '(directory TEXT PRIMARY KEY, version TEXT NOT NULL)')
-        self.db.execute('CREATE TABLE IF NOT EXISTS history_job '
-                        '(directory TEXT NOT NULL, job TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, '
-                        'configuration TEXT, PRIMARY KEY (directory, job)) WITHOUT ROWID')
-        self.db.commit()
+        self._write_lock = _cache_lock(self.path)
+        self._busy_reads = self._busy_writes = 0
+        self._busy_open = False
+        def initialize(db):
+            db.execute('CREATE TABLE IF NOT EXISTS evidence '
+                       '(job TEXT PRIMARY KEY, signature TEXT NOT NULL, context TEXT NOT NULL, payload BLOB NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS history_directory '
+                       '(directory TEXT PRIMARY KEY, version TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS history_job '
+                       '(directory TEXT NOT NULL, job TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, '
+                       'configuration TEXT, PRIMARY KEY (directory, job)) WITHOUT ROWID')
+            db.commit()
+        with self._write_lock:
+            self.db = sqlite3.connect(str(self.path), timeout=5)
+            try:
+                if self.db.execute('PRAGMA journal_mode').fetchone()[0].lower() != 'wal':
+                    self.db.execute('PRAGMA journal_mode=WAL').fetchone()
+                initialize(self.db)
+            except BaseException as exc:
+                self.db.close()
+                if not isinstance(exc, sqlite3.OperationalError) or not _cache_busy(exc):
+                    raise
+                # Rare external/FS lock: retain the indexed validation path
+                # for this lane even if its persistent database cannot open.
+                # Never delete/replace the locked DB or skip validation.
+                self._busy_open = True
+                self.db = sqlite3.connect(':memory:')
+                initialize(self.db)
         self.stats_by_method = {}
 
     def close(self):
-        self.db.close()
+        with self._write_lock:
+            self.db.close()
+
+    def _read_optional(self, read, fallback=None):
+        try:
+            return read()
+        except sqlite3.OperationalError as exc:
+            if not _cache_busy(exc):
+                raise
+            self._busy_reads += 1
+            return fallback
+
+    def _write_optional(self, write):
+        if self._busy_open:
+            # The empty transient DB is only a read interface. Do not
+            # accumulate large evidence blobs in RAM on a persistent lock.
+            self._busy_writes += 1
+            return
+        try:
+            with self._write_lock, self.db:
+                write()
+        except sqlite3.OperationalError as exc:
+            if not _cache_busy(exc):
+                raise
+            # This DB is a derived optimization only. Retain validated
+            # results and the in-memory index rather than rerunning the full
+            # legacy history scan because a cache write was contended.
+            self._busy_writes += 1
 
     def __enter__(self):
         return self
@@ -612,22 +699,50 @@ class HistoryCache:
         run = executor.run_dir
         if run.parent.name != 'parts' or run.parent.parent.name != 'independent-search':
             return ()
-        return tuple(
+        legacy = tuple(
             base/'parts'/run.name/'cache'/'prior-q3'/self.path.name
             for base in reversed(executor.prior_run_dirs)
             if base.name == 'independent-search' and base != run.parent.parent)
+        # A change to validator code deliberately creates a new outcome DB.
+        # Its job-directory index, however, is just immutable REQUEST identity
+        # plus directory revision. Borrow that index from earlier validators
+        # on this physical host; never borrow the evidence payloads.
+        host = socket.gethostname().split('.')[0].lower()
+        host_base = run.parents[3]/'cache'/'prior-q3-v1'/host
+        siblings = []
+        try:
+            if (self.path.parent.parent != host_base or host_base.resolve() != host_base
+                    or host_base.stat().st_uid != os.getuid()):
+                return legacy
+            for namespace in host_base.iterdir():
+                if (namespace == self.path.parent or not re.fullmatch(r'[0-9a-f]{64}', namespace.name)
+                        or not _trusted_local_cache(namespace, directory=True)):
+                    continue
+                seed = namespace/self.path.name
+                if _trusted_local_cache(seed):
+                    try:
+                        siblings.append((seed.stat().st_mtime_ns, seed))
+                    except FileNotFoundError:
+                        continue
+        except OSError:
+            pass  # A concurrent cleanup is harmless; original scan remains.
+        return tuple(seed for _, seed in sorted(siblings, reverse=True)) + legacy
 
     @staticmethod
     def _saved_directory(db, key):
-        row = db.execute('SELECT version FROM history_directory WHERE directory=?', (key,)).fetchone()
-        if row is None:
+        # One statement observes a single snapshot of both index tables,
+        # including an empty directory, even across different connections.
+        rows = db.execute('SELECT d.version, j.job, j.device, j.inode, j.configuration '
+                          'FROM history_directory d LEFT JOIN history_job j ON d.directory=j.directory '
+                          'WHERE d.directory=?', (key,)).fetchall()
+        if not rows:
             return None
         try:
-            version = tuple(json.loads(row[0]))
+            version = tuple(json.loads(rows[0][0]))
         except (ValueError, TypeError):
             return None
-        rows = db.execute('SELECT job, device, inode, configuration FROM history_job WHERE directory=?', (key,))
-        return _DirectoryIndex.build(version, {name: ((dev, ino), cid) for name, dev, ino, cid in rows})
+        return _DirectoryIndex.build(version, {name: ((dev, ino), cid) for _, name, dev, ino, cid in rows
+                                              if name is not None})
 
     def refresh_directory(self, directory, version, current, stopped, *, seeds=()):
         from contextlib import closing
@@ -637,7 +752,7 @@ class HistoryCache:
         rebased = False
         stored_version = current.version if current is not None else None
         if current is None:
-            current = self._saved_directory(self.db, key)
+            current = self._read_optional(lambda: self._saved_directory(self.db, key))
             if current is not None:
                 stored_version = current.version
                 if seeds:
@@ -693,7 +808,7 @@ class HistoryCache:
                     modified[name] = names[name]
         if current is not None and current.version == version and not modified and not (inherited or rebased):
             return current
-        with self.db:
+        def publish_index():
             # Other controllers may share this disposable index. Do not
             # overwrite a different saved revision with deltas against a
             # stale revision. The current local index is still usable.
@@ -709,6 +824,7 @@ class HistoryCache:
                                         ((key, name, *identity, cid) for name, (identity, cid) in
                                          (names if inherited or rebased else modified).items()))
                     self.db.execute('INSERT OR REPLACE INTO history_directory VALUES (?, ?)', (key, _json(version)))
+        self._write_optional(publish_index)
         return _DirectoryIndex.build(version, names)
 
     def prior_records(self, executor, candidates, *, details=True):
@@ -724,7 +840,7 @@ class HistoryCache:
         stopped = None if details else getattr(executor, '_user_stop_requested', None)
         request_configurations = executor.prior_request_configurations
         inventory = None if details else getattr(executor, 'prior_history_inventory', None)
-        seeds = self._pbs_index_seeds(executor) if inventory is not None else ()
+        seeds = inventory.index_seeds(self, executor) if inventory is not None else ()
         validator = _validator(executor)
         contexts, comparisons = {}, {}
         known, refused = {}, []
@@ -732,9 +848,10 @@ class HistoryCache:
 
         def flush():
             if writes:
-                with self.db:
+                def publish():
                     self.db.executemany('INSERT OR REPLACE INTO evidence VALUES (?, ?, ?, ?)',
                                         ((job, *row) for job, row in writes.items()))
+                self._write_optional(publish)
                 writes.clear()
 
         def save(key, signature, context, payload):
@@ -766,9 +883,9 @@ class HistoryCache:
         def read_headers(batch):
             began = time.monotonic()
             keys = [str(resolved_job(job)) for job, _ in batch]
-            rows = self.db.execute(
+            rows = self._read_optional(lambda: self.db.execute(
                 'SELECT job, signature, context, rowid FROM evidence WHERE job IN (SELECT value FROM json_each(?))',
-                (json.dumps(keys),))
+                (json.dumps(keys),)).fetchall(), ())
             headers = {key: (signature, context, row_id) for key, signature, context, row_id in rows}
             timings['header_seconds'] += time.monotonic() - began
             return headers
@@ -898,7 +1015,8 @@ class HistoryCache:
                     if header is not None:
                         saved, row_id = header[:2], header[2]
                 elif saved is None:
-                    saved = self.db.execute('SELECT signature, context, payload FROM evidence WHERE job=?', (key,)).fetchone()
+                    saved = self._read_optional(lambda: self.db.execute(
+                        'SELECT signature, context, payload FROM evidence WHERE job=?', (key,)).fetchone())
                 cached = None
                 if saved is not None and saved[0] == _json(signature):
                     try:
@@ -906,9 +1024,9 @@ class HistoryCache:
                             cached = _unpack(saved[2])
                         else:
                             def read_payload():
-                                row = self.db.execute(
+                                row = self._read_optional(lambda: self.db.execute(
                                     'SELECT payload FROM evidence WHERE rowid=? AND job=? AND signature=? AND context=?',
-                                    (row_id, key, saved[0], saved[1])).fetchone()
+                                    (row_id, key, saved[0], saved[1])).fetchone())
                                 if row is None:
                                     raise ValueError('History cache entry replaced')
                                 return row[0]
@@ -1053,6 +1171,9 @@ class HistoryCache:
         flush()
         stats.update(known_records=len(known), refused_records=len(refused), wall_seconds=time.monotonic() - started)
         stats['lookup_timing'] = timings
+        stats['cache_busy_open'] = self._busy_open
+        stats['cache_busy_reads'] = self._busy_reads
+        stats['cache_busy_writes'] = self._busy_writes
         if inventory is not None and stats['wall_seconds'] >= 2:
             executor.log(event='PRIOR_HISTORY_LOOKUP_TIMING', seconds=stats['wall_seconds'],
                          scanned=stats['scanned_jobs'], memory_hits=stats['memory_hits'], **timings)

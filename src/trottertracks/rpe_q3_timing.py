@@ -76,16 +76,17 @@ def q3_horizon_lane(proposal):
         return horizon
 
 
-def q3_incumbent_leverage_scores(items, proposal, seconds, evidence):
-    """Estimate work a feasible candidate could spare, only in its own cutoff scope.
+def q3_incumbent_leverage_scores(items, proposal, seconds, evidence, *, estimated_ids=None):
+    """Count conservatively estimated savings within the shared cost scope.
 
-    Evidence is a scheduling heuristic, never a PASS prediction or pruning rule.
-    Inputs are the current unassigned pool, not speculative future allocations.
-    The same cost tier is counted inclusively (existing cutoff uses >=).
+    Require near/decreasing same-series MSE evidence and at least 3x potential
+    savings; never promote based solely on an uncalibrated count-table proxy.
+    This is a scheduling heuristic, not a PASS probability or a pruning rule.
     """
     scopes = defaultdict(list)
     adjusted = dict(seconds)
     diagnostics = {}
+    estimated_ids=set(seconds) if estimated_ids is None else estimated_ids
     for item in items:
         fact = evidence(item)
         cost = proposal(item).get('cost')
@@ -100,21 +101,31 @@ def q3_incumbent_leverage_scores(items, proposal, seconds, evidence):
         count = 0
         for _, same_cost in groupby(sorted(entries, key=lambda e: e[0], reverse=True), key=lambda e: e[0]):
             tier = list(same_cost)
-            cumulative += sum(e[1] for e in tier)
-            count += len(tier)
+            measured=[e for e in tier if id(e[2]) in estimated_ids]
+            cumulative += sum(e[1] for e in measured)
+            count += len(measured)
             for _, t, item, fact in tier:
-                weight = fact.get('weight', 0.)
-                if not 0 < weight <= 1:
-                    continue
-                saved = max(0., cumulative-t)
-                bonus = weight * saved/t
-                diagnostics[id(item)] = dict(score=bonus, own_seconds=t, saved_seconds=saved,
-                    competitors=count-1, mse_ratio=fact.get('mse_ratio'), previous_k=fact.get('previous_k'),
-                    candidate_method=fact['method'])
-                if bonus >= 1.:
-                    # A modest temporary priority adjustment, not a resource
-                    # cap. Retain ordinary k lanes and the time-based fallback.
-                    adjusted[id(item)] = t / (1. + min(bonus, 2.))
+                known=id(item) in estimated_ids
+                saved=max(0.,cumulative-(t if known else 0.))
+                ratio=saved/t if known else 0.
+                reason=fact.get('mse_reason','MISSING_MSE_EVIDENCE')
+                factor=1.
+                if fact.get('mse_supported') is True:
+                    if not known:
+                        reason='UNMEASURED_OWN_TIME'
+                    elif ratio<3.:
+                        reason='SAVINGS_BELOW_THREE_TIMES'
+                    else:
+                        factor=min(2.,1.+ratio/6.)
+                        reason='PROMOTED_NEAR_MSE_AND_SAVINGS'
+                        adjusted[id(item)]=t/factor
+                diagnostics[id(item)]=dict(score=ratio, own_seconds=t if known else None,
+                    saved_seconds=saved, competitors=count-int(known), priority_factor=factor,
+                    decision=reason, mse_supported=fact.get('mse_supported') is True,
+                    mse_ratio=fact.get('mse_ratio'), mse_lower_ratio=fact.get('mse_lower_ratio'),
+                    trend_from_upper_ratio=fact.get('trend_from_upper_ratio'), previous_k=fact.get('previous_k'),
+                    trend_from_k=fact.get('trend_from_k'), candidate_method=fact['method'],
+                    time_basis='SECONDS_ESTIMATE' if known else 'COUNT_TABLE_PROXY')
     return adjusted, diagnostics
 
 
@@ -130,16 +141,16 @@ def balance_q3_horizons(items, proposal, *, estimate=None, leverage=None, on_lev
             cells = q3_count_cells(tuple(row['vector']))
             seconds = estimate(item)
             scores[id(item)] = (cells, seconds)
-        rates = [seconds / cells for cells, seconds in scores.values()
-                 if seconds is not None and cells]
+        estimated_ids={key for key,(_,seconds) in scores.items()
+                       if type(seconds) in (int,float) and math.isfinite(seconds) and seconds>0}
+        rates = [scores[key][1]/scores[key][0] for key in estimated_ids if scores[key][0]]
         fallback_rate = statistics.median(rates) if rates else 1.
-        scores = {key: seconds if seconds is not None else cells * fallback_rate
+        scores = {key: seconds if key in estimated_ids else cells * fallback_rate
                   for key, (cells, seconds) in scores.items()}
         if leverage is not None:
-            scores, diagnostics = q3_incumbent_leverage_scores(items, proposal, scores, leverage)
+            scores, diagnostics = q3_incumbent_leverage_scores(items, proposal, scores, leverage,
+                                                              estimated_ids=estimated_ids)
             if on_leverage is not None:
-                for fact in diagnostics.values():
-                    fact['time_basis'] = 'SECONDS_ESTIMATE' if rates else 'COUNT_TABLE_PROXY'
                 on_leverage(diagnostics)
 
     lanes = defaultdict(deque)

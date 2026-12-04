@@ -2516,15 +2516,27 @@ class DistributedExecutor(ConcurrentExecutor):
                 scored = [(index, queue[index], diagnostics[id(queue[index])])
                           for index in balanced if id(queue[index]) in diagnostics]
                 if scored:
-                    promoted = [entry for entry in scored if entry[2]['score'] >= 1.]
+                    promoted = [entry for entry in scored if entry[2]['priority_factor'] > 1.]
                     index, task, fact = (promoted[0] if promoted else max(scored, key=lambda x: x[2]['score']))
-                    signature = (task.job.name, bool(promoted), round(fact['score'], 1), fact['competitors'])
+                    signature = (task.job.name, bool(promoted), fact['decision'], round(fact['score'], 1), fact['competitors'])
                     old, last = getattr(self.state, 'q3_incumbent_leverage_log', (None, float('-inf')))
                     now = time.monotonic()
                     if (signature != old and now-last >= 15) or now-last >= 300:
                         self.state.q3_incumbent_leverage_log = (signature, now)
                         self.log(event='Q3_INCUMBENT_LEVERAGE_PRIORITY', job=task.job.name,
-                                 queue_position=index, promoted=bool(promoted), **fact)
+                                 queue_position=index, promoted=bool(promoted),
+                                 compared_candidates=len(scored), boosted_candidates=len(promoted), **fact)
+                elif (configured := [index for index in balanced
+                                      if queue[index].view.method in self.distributed.get('q3_incumbent_leverage_methods', ())]):
+                    index=configured[0]; task=queue[index]
+                    signature=(task.job.name,False,'NO_COMPARABLE_CUTOFF_OR_GRID')
+                    old,last=getattr(self.state,'q3_incumbent_leverage_log',(None,float('-inf')))
+                    now=time.monotonic()
+                    if (signature!=old and now-last>=15) or now-last>=300:
+                        self.state.q3_incumbent_leverage_log=(signature,now)
+                        self.log(event='Q3_INCUMBENT_LEVERAGE_PRIORITY',job=task.job.name,queue_position=index,
+                                 promoted=False,compared_candidates=0,boosted_candidates=0,
+                                 decision='NO_COMPARABLE_CUTOFF_OR_GRID',candidate_method=task.view.method)
             ordered = sorted((queue[index] for index in positions),
                              key=lambda task: short_q3_order(task.proposal))
             for index, task in zip(positions, ordered):

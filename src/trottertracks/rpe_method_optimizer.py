@@ -956,6 +956,9 @@ class Executor:
                 self.log(event='PRIOR_HISTORY_CACHE', hits=stats['cache_hits'],
                          scanned=stats['scanned_jobs'], validated=stats['validated_jobs'],
                          process_decodes=stats['process_decodes'],
+                         cache_busy_open=stats.get('cache_busy_open', False),
+                         cache_busy_reads=stats.get('cache_busy_reads', 0),
+                         cache_busy_writes=stats.get('cache_busy_writes', 0),
                          unrelated_request_hits=stats['unrelated_request_hits'],
                          context_changes=stats['context_changes'],
                          seconds=stats['wall_seconds'])
