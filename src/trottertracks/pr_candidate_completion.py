@@ -290,12 +290,66 @@ def value(loc):
         try:raw=_fixed_json_locator(str(ROOT.resolve()),commit,path)
         except _LargeFixedLocator as error:raw=error.args[0]  # exceptions are never cached
     else:raw=subprocess.check_output(['git','show',commit+':'+path],cwd=ROOT)
+    return _select_locator_value(raw, loc)
+
+
+def _select_locator_value(raw, loc):
     x=json.loads(raw)
     for k in loc.get('selector',[]):x=x[k]
     return x
 
-def intake_locators(record):
+
+def _install_input_keys(locators):
+    for locator in locators:
+        if not isinstance(locator, dict):
+            continue
+        commit, path = locator.get('commit'), locator.get('path')
+        if (isinstance(path, str) and not any(c in path for c in '\n\r\0')
+                and isinstance(commit, str) and re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', commit)):
+            yield commit, path
+
+
+def _install_input_locators(record):
+    intake = record.get('intake') or {}
+    signal = record.get('signal') or {}
+    parent = (record.get('request') or {}).get('horizon_parent') or {}
+    return (record.get('configuration'), record.get('quote'), intake.get('configuration'), intake.get('signal_packet'),
+            signal.get('configuration_source'), signal.get('packet_source'), parent.get('configuration'),
+            parent.get('signal_packet'))
+
+
+def _ready_installation_inputs(records):
+    """Keep one slice of immutable inputs available even if the shared cache is full."""
+    ready = (record for record in records if record['status'] == 'READY_FOR_SEARCH')
+    if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') != '1':
+        yield from ((record, value) for record in ready)
+        return
+
+    from itertools import islice
+    from .rpe_method_optimizer import _read_git_blobs
+
+    root = str(ROOT.resolve())
+    while batch := list(islice(ready, 8)):
+        keys = dict.fromkeys(key for record in batch for key in _install_input_keys(_install_input_locators(record)))
+        with _fixed_locator_lock:
+            missing = [key for key in keys if (root, *key) not in _fixed_locator_cache]
+        blobs = {}
+        if len(missing) > 1:
+            try:
+                blobs = _read_git_blobs(root, missing, timeout=5)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass  # The canonical reader retains the diagnostic and all existing checks.
+
+        def read_value(locator):
+            raw = blobs.get((locator['commit'], locator['path']))
+            return value(locator) if raw is None else _select_locator_value(raw, locator)
+
+        yield from ((record, read_value) for record in batch)
+
+
+def intake_locators(record, read_value=None):
     """Keep the locators covered by the binding receipt after an input relocation."""
+    read_value = read_value or value
     intake = record['intake']
     signal = record['signal']
     configuration = intake['configuration']
@@ -305,8 +359,8 @@ def intake_locators(record):
             (signal['packet_source'], packet)):
         if supplied == checked:
             continue
-        expected = json.dumps(value(supplied), sort_keys=True, allow_nan=False)
-        observed = json.dumps(value(checked), sort_keys=True, allow_nan=False)
+        expected = json.dumps(read_value(supplied), sort_keys=True, allow_nan=False)
+        observed = json.dumps(read_value(checked), sort_keys=True, allow_nan=False)
         if observed != expected:
             raise ValueError('Prepared input differs from its canonical intake receipt')
     return configuration, packet
@@ -2589,12 +2643,13 @@ class Completion:
         return signals
 
     @staticmethod
-    def horizon_parent_bound(record):
+    def horizon_parent_bound(record, read_value=None):
         parent = record.get('request', {}).get('horizon_parent')
         if not parent:
             return True
-        packet = value(record['intake']['signal_packet'])
-        prefix = value(parent['signal_packet'])
+        read_value = read_value or value
+        packet = read_value(record['intake']['signal_packet'])
+        prefix = read_value(parent['signal_packet'])
         return len(packet['means']) == len(prefix['means'])+1 and all(
             old['m'] == new['m'] and (
                 old['normalization']['source'] == new['normalization']['source']
@@ -3775,32 +3830,22 @@ class Completion:
         """Warm immutable input bytes before the serial route and alias checks."""
         from .rpe_method_optimizer import _read_git_blobs
 
-        locators = set()
+        locators = []
         methods = set()
-
-        def add(locator):
-            if not isinstance(locator, dict):
-                return
-            commit, path = locator.get('commit'), locator.get('path')
-            if (isinstance(path, str) and not any(c in path for c in '\n\r\0')
-                    and isinstance(commit, str) and re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', commit)):
-                locators.add((commit, path))
 
         for record in records:
             if record['status'] != 'READY_FOR_SEARCH':
                 continue
             methods.add(record.get('method'))
-            intake = record.get('intake') or {}
-            for locator in (record.get('configuration'), record.get('quote'), intake.get('configuration'),
-                            (record.get('request', {}).get('horizon_parent') or {}).get('configuration')):
-                add(locator)
+            locators.extend(_install_input_locators(record))
         for candidate in candidates:
             if (candidate['method'] in methods and candidate.get('schedule_keys') is None
                     and not candidate.get('generated_configuration')):
-                add(candidate.get('configuration_source'))
+                locators.append(candidate.get('configuration_source'))
         root = str(ROOT.resolve())
         with _fixed_locator_lock:
-            missing = [item for item in sorted(locators) if (root, *item) not in _fixed_locator_cache]
+            missing = [item for item in dict.fromkeys(_install_input_keys(locators))
+                       if (root, *item) not in _fixed_locator_cache]
         if len(missing) < 2:
             return
 
@@ -4018,25 +4063,24 @@ class Completion:
              if rec.get('key') and getattr(self,'state',{}).get('records',{}).get(rec['key']) is rec}
         existing_q3_owners = None
         view_commits = {}
-        for rec in records:
-            if rec['status']!='READY_FOR_SEARCH':continue
-            config=value(rec['configuration']);method=rec['method'];binding=rec['intake'];cid=config['id']
+        for rec, read_value in _ready_installation_inputs(records):
+            config=read_value(rec['configuration']);method=rec['method'];binding=rec['intake'];cid=config['id']
             requested=(problem.get('methods',{}).get(method,{})or{}).get('requested_delta_pf_values')
             if requested is not None and dec(config['spec']['delta_pf'])not in{dec(v)for v in requested}:
                 continue
             declared_config, declared_id = config, cid
             try:
-                configuration, packet = intake_locators(rec)
+                configuration, packet = intake_locators(rec, read_value)
                 screening = {}
                 expected_screening = rec['signal'].get('closure_screening_rounds', ())
                 if expected_screening or screening_locator(packet):
-                    screening = packet_screening(value(packet))
+                    screening = packet_screening(read_value(packet))
                     if (method!='PR_DF' or not self.settings.get('closure_screening') or not screening
                             or set(screening)!={str(m) for m in expected_screening}):
                         raise ValueError('DF_CLOSURE_SCREENING_REQUIRES_EXPLICIT_PROVISIONAL_ROUTE')
                 # An immutable reused signal may be carried by another declaration.
                 # Bind the evaluator to the actual carrier, not the requested alias.
-                carrier = declared_config if configuration == rec['configuration'] else value(configuration)
+                carrier = declared_config if configuration == rec['configuration'] else read_value(configuration)
                 if carrier['id'] != declared_id:
                     if physical_evaluation_contract(carrier) != physical_evaluation_contract(declared_config):
                         raise ValueError('REUSED_SIGNAL_CARRIER_PHYSICAL_CONTRACT_DIFFERS')
@@ -4061,7 +4105,7 @@ class Completion:
                         rec['installation_hold'] = 'REUSED_SIGNAL_ALIAS_EXISTING_Q3_OWNER'
                         continue
                     config, cid = carrier, carrier['id']
-                if not self.horizon_parent_bound(rec):
+                if not self.horizon_parent_bound(rec, read_value):
                     raise ValueError('DF_HORIZON_PREFIX_REBIND_REQUIRED')
                 if screening and any(not r.get('closure_screening_rounds') and
                                      cid in (r.get('configuration_ids') or ()) for r in routes.get(method,())):
@@ -4074,7 +4118,7 @@ class Completion:
             # owns the equivalence/alias decision; no new schedule rule is defined.
             for candidate in context['candidates']:
                 if candidate['method']!=method or not candidate.get('configuration_id')or candidate.get('schedule_keys')is not None:continue
-                try:existing,_=Selection.configuration_for(context,candidate['configuration_id'],value)
+                try:existing,_=Selection.configuration_for(context,candidate['configuration_id'],read_value)
                 except ValueError:continue
                 candidate['schedule_keys']=O.schedule_keys(existing)
             def same_placeholder(candidate):
@@ -4098,7 +4142,7 @@ class Completion:
             hidden=[];new_keys=fixed_schedule_keys(configuration,config)
             for candidate in context['candidates']:
                 if candidate['method']!=method or candidate.get('schedule_keys')!=new_keys:continue
-                try:existing,_=Selection.configuration_for(context,candidate['configuration_id'],value)
+                try:existing,_=Selection.configuration_for(context,candidate['configuration_id'],read_value)
                 except (ValueError,KeyError):existing=None
                 if (existing is None or physical_evaluation_contract(existing)!=physical_evaluation_contract(config)
                         or (declared_id != cid and candidate.get('configuration_id') != cid)):
@@ -4143,7 +4187,7 @@ class Completion:
             cand.update(kappa_value=str(dec(config['spec']['kappa']['value'])),ready=True,needs=[],
                 generated=True,generated_configuration=config,configuration_source=configuration,
                 signal_source=packet,prices=None if rec['prices'] is None else [dec(x)for x in rec['prices']],
-                price_status=rec.get('price_status') or 'MODEL_REFERENCE',price_quote=value(rec['quote']),
+                price_status=rec.get('price_status') or 'MODEL_REFERENCE',price_quote=read_value(rec['quote']),
                 schedule_keys=deepcopy(new_keys),prepared_by='D2_COMMON_CANDIDATE_COMPLETION')
             if rec['prices'] is None and prior_price.get('prices') is not None:
                 cand.update(prior_price)
@@ -4160,7 +4204,7 @@ class Completion:
             parent = rec.get('request',{}).get('horizon_parent')
             if parent:
                 from run_rpe_optimizer_q3_job import M13_RISK
-                source_id = value(parent['configuration'])['id']
+                source_id = read_value(parent['configuration'])['id']
                 if config['spec']['M'] != 13:
                     raise ValueError('Native DF horizon requires a fixed M=13 input')
                 if not self.settings.get('exploratory_cost') and len(cand['prices'] or ()) != 28:

@@ -2819,9 +2819,10 @@ class WidthDriver:
 
             keys = accepted_keys()
             records = [dict(r) for r in comp.state['records'].values() if r.get('key') in keys]
+            first_ready = [r for r in records if r['status'] == 'READY_FOR_SEARCH'][:8]
             candidates = [dict(c) for c in context['candidates']]
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-startup-inputs') as pool:
-                warmed = pool.submit(comp.prefetch_install_inputs, records,
+                warmed = pool.submit(comp.prefetch_install_inputs, first_ready,
                                      controller_metadata_workers(concurrent_producers=3), candidates)
                 refresh_selected_prices(startup=True)
                 warmed.result()

@@ -521,6 +521,36 @@ def test_install_prefetch_batches_fixed_blobs_and_preserves_missing_lookup(tmp_p
         C._fixed_json_locator.cache_clear()
 
 
+def test_ready_installation_reads_carriers_with_a_full_shared_cache(tmp_path, monkeypatch):
+    commit = 'a' * 40
+    a = dict(commit=commit, path='CONFIGURATION.json')
+    b = dict(commit=commit, path='CARRIER.json', selector=['canonical'])
+    packet = dict(commit=commit, path='MEAN_HANDOFF.json')
+    record = dict(status='READY_FOR_SEARCH', configuration=a,
+                  intake=dict(configuration=b, signal_packet=packet), signal=dict(packet_source=packet))
+    seen = []
+
+    def blobs(root, missing, *, timeout):
+        assert root == str(tmp_path) and timeout == 5
+        seen.append(list(missing))
+        return {(commit, a['path']): b'{"id":"fixed"}', (commit, b['path']): b'{"canonical":{"id":"fixed"}}'}
+
+    def fallback(locator):
+        assert locator == packet
+        return {'means': []}
+
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+    monkeypatch.setattr(C, 'ROOT', tmp_path)
+    monkeypatch.setattr(C, '_FIXED_LOCATOR_BUDGET', 0)
+    monkeypatch.setattr(C, 'value', fallback)
+    monkeypatch.setattr(O, '_read_git_blobs', blobs)
+    for row, read in C._ready_installation_inputs([record] * 9):
+        assert C.intake_locators(row, read) == (b, packet)
+        assert read(a) == read(b) == {'id': 'fixed'}
+        assert read(packet) == {'means': []}
+    assert seen == [[(commit, loc['path']) for loc in (a,b,packet)]] * 2
+
+
 def test_df_metadata_prefers_completed_signals_over_new_plans():
     comp = C.Completion.__new__(C.Completion)
     comp.df_metadata_condition = threading.Condition()
