@@ -19,12 +19,13 @@ from trottertracks.rpe_q3_coordinator import digest
 
 
 def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports=False, retired_diagnostic=False,
-            extra_leaf=False, split_batches=False, mismatched_profile=False, leaf_override=None):
+            extra_leaf=False, split_batches=False, mismatched_profile=False, leaf_override=None,
+            validation_upgrade=False):
     prior=tmp_path/'prior';run=tmp_path/'new';prior.mkdir();run.mkdir()
     for name in ('LAUNCH.json','EXIT.json'):
         (prior/name).write_text(json.dumps({'invocation_id':'ended'}))
-    cell=dict(id='leaf',method='PR',R_outer=2)
-    another=dict(id='other',method='PR',R_outer=2)
+    cell=dict(id='leaf',method='PR',R_outer=2,prefix=1)
+    another=dict(id='other',method='PR',R_outer=2,prefix=1)
     plan=dict(owner='fixed-owner',binding={'system':'H8'},target=-1,compiler='fixed',
               scope={'system':'H8','price_paths':1},price_cohort='fixed-cohort',
               cases=[dict(rounds=[cell,another])],
@@ -35,6 +36,13 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
     settings=dict(plan={'sha256':'a'*64},provider_source={'commit':'b'*40,'files':{'source.py':'c'*64}},
                   assets={'kind':'directory','files':{'asset':'d'*64},'controller_path':'fixed'},
                   openblas_coretype='HASWELL')
+    if validation_upgrade:
+        from trottertracks.rpe_hchain_price_lowering import CONTROLLED_ZZ
+        plan['pr_df_price_lowering'] = packet['pr_df_price_lowering'] = CONTROLLED_ZZ
+        fixed = prior/'PLAN.json'
+        fixed.write_text(json.dumps(plan))
+        settings['plan'] = dict(path=str(fixed), sha256=hashlib.sha256(fixed.read_bytes()).hexdigest())
+        (prior/'ROUND.json').write_text(json.dumps(dict(hchain=settings)))
     old=ArtifactCache(prior/'distributed/artifacts')
     cache=ArtifactCache(run/'distributed/artifacts',prior_roots=[old.root])
     def put(raw):
@@ -47,6 +55,11 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
         basename = f"signals/{item['id']}.json" if stage == 'signal' else f"prices/{item['id']}-0.json"
         value={'owner':plan['owner'],'candidate':dict(item,id='wrong') if changed_candidate else item,
                'data':'saved exact bytes'}
+        if validation_upgrade and stage == 'signal':
+            value['signal'] = {'raw': {'real': .5, 'imag': 0}}
+        elif validation_upgrade:
+            value.update(preparation_hash='e'*64, pr_df_price_lowering=plan['pr_df_price_lowering'],
+                         axes={'X':{'rz':1}, 'Y':{'rz':2}})
         if stage!='signal':
             side = str(Path(basename).with_suffix('.events.json.xz'))
             events = ('artificial events for '+item['id']).encode()
@@ -109,6 +122,73 @@ def test_exact_leaf_reuse_without_new_owner(tmp_path,stage):
     for path,sha in manifest.items():
         assert (run/path).samefile(old.path(sha))
         assert not executor.artifact_cache.path(sha).exists()
+
+
+@pytest.mark.parametrize('stage,change', [
+    ('signal', None), ('compile', None), ('signal','invalid'), ('compile','invalid'),
+    ('signal','different_parent'), ('compile','different_parent')])
+def test_validation_upgrade_reuses_only_compatible_verified_leaves(tmp_path, stage, change):
+    from trottertracks.rpe_hchain_preparation_validation import bind_plan
+
+    override = None
+    if change == 'invalid':
+        override = ({'signal': {'raw':{'real':1.01,'imag':0}}} if stage == 'signal'
+                    else {'preparation_hash':'missing'})
+    executor, original, settings, run, _, name, manifest, old, _ = fixture(
+        tmp_path, stage=stage, validation_upgrade=True, leaf_override=override)
+    plan = bind_plan(original)
+    assert plan['owner'] == original['owner']
+    if change == 'different_parent':
+        plan['verifier_test_field'] = True
+    fixed = run/'PLAN.json'
+    fixed.write_text(json.dumps(plan))
+    settings['plan'] = dict(path=str(fixed), sha256=hashlib.sha256(fixed.read_bytes()).hexdigest())
+    assert reuse_prior_leaves(executor, plan, settings, {stage:1}, run) == int(change is None)
+    if change is None:
+        assert (run/name).samefile(old.path(manifest[name]))
+    else:
+        assert not (run/name).exists()
+
+
+def test_validation_upgrade_restores_pbs_q3_under_its_original_owner(tmp_path, monkeypatch):
+    import rpe_hchain_pbs_history as history
+    from trottertracks.rpe_hchain_preparation_validation import bind_plan
+
+    predecessor = tmp_path/'ended'
+    predecessor.mkdir()
+    original = dict(owner='fixed-owner', target=-1, binding={'system':'H8'}, scope={'system':'H8'},
+                    cases=[{'method':'PR_DF','id':'recorded'}])
+
+    def fixed(path, plan):
+        path.write_text(json.dumps(plan))
+        return dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    old = dict(plan=fixed(predecessor/'PLAN.json', original), adaptive_kappa=True,
+               provider_source={'commit':'fixture'}, case_ids=['recorded'])
+    (predecessor/'ROUND.json').write_text(json.dumps(dict(hchain=old)))
+    monkeypatch.setattr(history, 'ended_pbs_preparation_part', lambda _: predecessor)
+    read_checkpoints = []
+    monkeypatch.setattr(history, 'AdaptiveCases', lambda plan, seeds, worker, path, sha, **kw:
+                        read_checkpoints.append(sha))
+    plan = bind_plan(original)
+    settings = dict(old, plan=fixed(tmp_path/'PLAN.json', plan), pbs_q3_predecessors=[{}])
+    sources = list(history.predecessors(settings, plan, None))
+    assert len(sources) == 1 and read_checkpoints == [old['plan']['sha256']]
+    cid = 'recorded'
+    route = dict(binding=original['binding'], target_energy=original['target'],
+                 scope_owner=original['owner'], price_independent=True, configurations={cid:{}})
+    request = dict(method='PR_DF', configuration_id=cid, route=route)
+    record = dict(job='old-job', configuration_id=cid, N_X=[1], N_Y=[1], status='PASS')
+    monkeypatch.setattr(history, 'raw_history', lambda *a, **kw: [(cid, request, record, None, 1)])
+    rows, routes, expected = {cid:{'M':0}}, {'PR_DF':[]}, {}
+    recovered, held, charged = history.recover(plan, sources, rows, routes, expected, [])
+    assert (recovered, held, charged) == ([record], [], {'PR_DF':1})
+    assert routes['PR_DF'][0]['scope_owner'] == original['owner']
+    assert rows[cid]['ready'] and rows[cid]['signal_source'] == 'old-job/REQUEST.json#signal_packet'
+    for different in (dict(plan, target=-2), dict(plan, pr_df_price_lowering='other')):
+        settings['plan'] = fixed(tmp_path/'PLAN.json', different)
+        with pytest.raises(ValueError, match='different scientific conditions'):
+            list(history.predecessors(settings, different, None))
 
 
 @pytest.mark.parametrize('link_error', [errno.EXDEV, errno.EROFS])

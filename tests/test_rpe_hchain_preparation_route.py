@@ -603,7 +603,7 @@ def test_archived_provider_uses_common_receipt_verification_only_for_new_scope(w
     plan=bind_plan(dict(owner='old', compiler='fixture', pr_df_price_lowering='CONTROLLED_ZZ_CX_CRZ_CX_V1',
                         verified_saved_preparations={str(prefix):dict(saved='a'*64,scoped='b'*64)},
                         price_input_sources={str(prefix):'fixed-input'}))
-    receipt=dict(owner=plan['owner'], compiler='fixture', candidate=cell, index=0, cohort=plan['price_cohort'],
+    receipt=dict(owner=plan['owner'], compiler='fixture', candidate=cell, index=0, cohort='H6_SCOPE_old',
                  preparation_hash='b'*64, price_input_source='fixed-input',
                  pr_df_price_lowering=plan['pr_df_price_lowering'], axes={'X':dict(rz=3),'Y':dict(rz=4)})
     archived=SimpleNamespace(receipt_counts=lambda *_: {'X':1,'Y':1},read_price=lambda _: receipt)
@@ -614,3 +614,57 @@ def test_archived_provider_uses_common_receipt_verification_only_for_new_scope(w
     with pytest.raises(ValueError,match=wrong):
         archived.receipt_counts(plan,cell,None,0)
     assert archived.receipt_counts(dict(owner='old'),cell,None,0)=={'X':1,'Y':1}
+
+
+@pytest.mark.parametrize('cpus,error', [(1, False), (2, True)])
+def test_range_hold_publishes_valid_neighbors_and_keeps_original(tmp_path, cpus, error):
+    from trottertracks.rpe_hchain_preparation_validation import SIGNAL_RANGE_HOLD, bind_plan
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+    from trottertracks.rpe_preparation_worker import failed_preparation_outputs
+
+    cells = [dict(id=name, method='FULL', R_outer=None) for name in ('first', 'bad', 'last')]
+    plan = bind_plan(dict(cases=[dict(rounds=cells)], designs=[], scope=dict(system='H6', price_paths=1),
+                          owner='fixture', binding={'system':'H6'}, target=-1, compiler='fixed'))
+    state = SimpleNamespace(cases=plan['cases'], binding=plan['binding'], target=-1, compiler='fixed')
+
+    def evaluate(cell):
+        bad = cell['id'] == 'bad'
+        if bad and error:
+            raise ValueError('Invalid normalized H6 raw measurement mean')
+        return dict(candidate=cell, signal={'raw': {'real': 1.00000000001 if bad else .5, 'imag': 0}})
+
+    worker = SimpleNamespace(startup=lambda *_:state, signal=evaluate,
+                             write=lambda path, value: path.write_text(json.dumps(value)))
+    targets = [[cell['id'], 0] for cell in cells]
+    output = tmp_path/'attempt'
+    with pytest.raises(ValueError, match='RAW_OUTCOME_RANGE'):
+        hchain.run(plan, 'signal', targets, tmp_path, output, worker, cpus=cpus)
+    assert json.loads((output/SIGNAL_RANGE_HOLD).read_text()) == ['signals/bad.json']
+    cache = ArtifactCache(tmp_path/'cas')
+    fixed = tmp_path/'plan.json'
+    fixed.write_text(json.dumps(plan))
+    request = hchain.preparation_request(plan, cache.put_file(fixed), 'signal', targets,
+                                         source={'commit':'fixture', 'files':{}}, assets={})
+    spec = request['preparation']
+    captured = failed_preparation_outputs(output, spec)
+    assert set(captured) == {'signals/first.json', 'signals/last.json', SIGNAL_RANGE_HOLD}
+    result = dict(status='PREPARATION_FAILED', artifacts={name:cache.put_file(output/name) for name in captured})
+    adopted = []
+    executor = SimpleNamespace(store=SimpleNamespace(row=lambda _:dict(request=request)),
+        preparation_result=lambda *args, **kwargs: result, artifact_cache=cache, adopt_preparation=adopted.append)
+    destination = tmp_path/'adopted'
+    # An incomplete or inconsistent declaration must not admit any leaves.
+    marker = output/SIGNAL_RANGE_HOLD
+    marker.write_text(json.dumps(['signals/first.json','signals/bad.json']))
+    correct_hash = result['artifacts'][SIGNAL_RANGE_HOLD]
+    result['artifacts'][SIGNAL_RANGE_HOLD] = cache.put_file(marker)
+    assert hchain.publish_preparation(executor, 'test', destination) == result
+    assert not adopted and not destination.exists()
+    result['artifacts'][SIGNAL_RANGE_HOLD] = correct_hash
+    for _ in range(2):
+        published = hchain.publish_preparation(executor, 'test', destination)
+        assert published['status'] == 'PREPARATION_SIGNAL_RANGE_HOLD'
+        assert published['held_signal_ids'] == ['bad']
+    assert {path.stem for path in (destination/'signals').iterdir()} == {'first','last'}
+    assert not (destination/SIGNAL_RANGE_HOLD).exists()
+    assert result['status'] == 'PREPARATION_FAILED' and adopted == ['test', 'test']

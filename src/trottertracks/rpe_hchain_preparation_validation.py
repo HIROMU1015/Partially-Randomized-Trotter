@@ -1,10 +1,10 @@
 """Common receipt validation for newly prepared H-chain scopes."""
 from functools import wraps
-import hashlib
 import re
 
 
 COMMON = 'HCHAIN_PREPARATION_VALIDATION_V1'
+SIGNAL_RANGE_HOLD = 'HCHAIN_SIGNAL_RANGE_HOLD.json'
 
 
 def enabled(plan):
@@ -17,10 +17,18 @@ def enabled(plan):
 def bind_plan(plan):
     if enabled(plan):
         return plan
-    owner = plan['owner']
-    revised = hashlib.sha256(f'{owner}:{COMMON}'.encode()).hexdigest()
-    return dict(plan, owner='HCHAIN_INPUT_'+revised[:24], preparation_validation=COMMON,
-                price_cohort=plan.get('price_cohort', 'H6_SCOPE_'+owner))
+    # Scientific inputs, sampling and result ownership are unchanged.
+    return dict(plan, preparation_validation=COMMON)
+
+
+def fixed_validation_upgrade(previous, current, current_plan):
+    """Allow an ended predecessor only when the verified PLAN adds this check."""
+    from .rpe_hchain_scope import fixed_plan
+
+    if not enabled(current_plan) or previous['plan']['sha256'] == current['plan']['sha256']:
+        return False
+    _, original = fixed_plan(previous)
+    return 'preparation_validation' not in original and bind_plan(original) == current_plan
 
 
 def price_counts(plan, cell, receipt, index):

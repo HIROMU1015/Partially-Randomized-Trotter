@@ -37,8 +37,11 @@ def _positive_end(run):
         return False
 
 
-def _matching_packet(packet,plan):
-    return {k:packet[k] for k in PLAN_FIELDS if k in packet}=={k:plan[k] for k in PLAN_FIELDS if k in plan}
+def _matching_packet(packet, plan, *, validation_upgrade=False):
+    fields = PLAN_FIELDS
+    if validation_upgrade and 'preparation_validation' not in packet:
+        fields = tuple(key for key in fields if key != 'preparation_validation')
+    return {k: packet[k] for k in fields if k in packet} == {k: plan[k] for k in fields if k in plan}
 
 
 def _completion(prior,row):
@@ -683,6 +686,24 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
     staged = {}
     provenance = run/'distributed/HCHAIN_PREPARATION_REUSE.jsonl'
     stopped = getattr(executor, '_user_stop_requested', lambda: False)
+    current_fixed = None
+
+    def predecessor_validation_sha(prior):
+        nonlocal current_fixed
+        if not validation.enabled(plan):
+            return None
+        try:
+            previous = _read(prior/'ROUND.json')['hchain']
+            if previous['plan']['sha256'] == settings['plan']['sha256']:
+                return None
+            if current_fixed is None:
+                from trottertracks.rpe_hchain_scope import fixed_plan
+                _, current_fixed = fixed_plan(settings)
+            if validation.fixed_validation_upgrade(previous, settings, current_fixed):
+                return previous['plan']['sha256']
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
 
     def publish_staged(source_cache):
         nonlocal reused
@@ -732,6 +753,7 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
         if not terminal_pbs and wal.is_file() and wal.stat().st_size:
             rejected['LIVE_WAL']+=1;continue  # immutable SQLite must not ignore committed WAL rows
         old=ArtifactCache(root)
+        validation_sha = predecessor_validation_sha(prior)
         last_packet_sha = None
         packet = None
         for record in _accepted_rows(db, stages, terminal_pbs=terminal_pbs):
@@ -754,8 +776,10 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                     continue
                 if ('--spectral-signals' in command)!=(stage=='signal' and bool(settings.get('spectral_signals'))):
                     rejected['SPECTRAL_SIGNALS_DIFFERS']+=1;continue
+                fixed_sha = json.loads(row['contract'])['evaluation'].get('fixed_plan_sha256')
+                upgrade = validation_sha is not None and fixed_sha == validation_sha
                 if (digest(request)!=row['request_sha256'] or
-                        json.loads(row['contract'])['evaluation'].get('fixed_plan_sha256')!=settings['plan']['sha256'] or
+                        (fixed_sha != settings['plan']['sha256'] and not upgrade) or
                         prep['source']!=settings['provider_source'] or
                         prep['required_paths']!={'hchain_assets':settings['assets']} or
                         prep['runtime_requirements'].get('openblas_coretype')!=core):
@@ -773,7 +797,9 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                         rejected['PACKET_MISSING'] += 1
                         continue
                     last_packet_sha = packet_sha
-                if not _matching_packet(packet,plan):rejected['PACKET_DIFFERS']+=1;continue
+                if not _matching_packet(packet, plan, validation_upgrade=upgrade):
+                    rejected['PACKET_DIFFERS'] += 1
+                    continue
                 matching=[];present=False
                 for cell,index,name in leaves(packet,stage,batch):
                     key=(stage,cell['id'],index)

@@ -20,6 +20,7 @@ from rpe_hchain_q3 import (Q3HistoryInputCache, declared_provider_contract, inst
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
 from trottertracks.rpe_hchain_mapper import family_key
+from trottertracks.rpe_hchain_preparation_validation import fixed_validation_upgrade
 from trottertracks.rpe_q3_coordinator import verified_staged_result, _same_artifact
 from trottertracks.rpe_q3_store import digest
 
@@ -313,10 +314,11 @@ def predecessors(settings, plan, worker):
                 raise ValueError('Previous PBS package is missing its fixed ROUND')
             continue
         old = read(part/'ROUND.json')['hchain']
-        if (old['plan']['sha256'] != settings['plan']['sha256']
-                or any(old.get(k) != settings.get(k) for k in
+        if (any(old.get(k) != settings.get(k) for k in
                        ('provider_source', 'adaptive_kappa', 'adaptive_shots',
-                        'adaptive_price_calibration', 'spectral_signals'))):
+                        'adaptive_price_calibration', 'spectral_signals'))
+                or (old['plan']['sha256'] != settings['plan']['sha256']
+                    and not fixed_validation_upgrade(old, settings, plan))):
             raise ValueError('Previous PBS Q3 package has different scientific conditions')
         ids = set(old['case_ids'])
         seeds = [c for c in plan['cases'] if c['id'] in ids]
@@ -325,7 +327,7 @@ def predecessors(settings, plan, worker):
         adaptive = None
         if old.get('adaptive_kappa') and any(c['method']=='PR_DF' for c in seeds):
             adaptive = AdaptiveCases(plan, seeds, worker, part/'ADAPTIVE_CASES.json',
-                                     settings['plan']['sha256'], preserve_seed=bool(old.get('legacy')))
+                                     old['plan']['sha256'], preserve_seed=bool(old.get('legacy')))
         elif (part/'ADAPTIVE_CASES.json').exists():
             raise ValueError('Unexpected adaptive checkpoint in previous PBS package')
         yield ref, part, seeds, adaptive

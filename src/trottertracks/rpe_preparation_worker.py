@@ -1285,6 +1285,9 @@ def failed_preparation_outputs(directory, spec):
     """Return small failure evidence from owned output paths. Keep it unadmitted."""
     provider = spec.get('provider')
     paths = set()
+    if provider == 'HCHAIN_SCOPED' and spec.get('stage') == 'signal':
+        from .rpe_hchain_preparation_validation import SIGNAL_RANGE_HOLD
+        paths.add(directory / SIGNAL_RANGE_HOLD)
     for output in spec['outputs']:
         base = directory/artifact_path(output)
         if provider == 'DF_CALIBRATION':

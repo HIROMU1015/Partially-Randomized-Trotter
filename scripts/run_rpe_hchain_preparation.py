@@ -279,6 +279,8 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
 def publish_preparation(executor, job_id, directory, *, wait=False):
     """Expose an accepted batch to the existing scoped candidate assembler."""
     result = executor.preparation_result(job_id, wait=wait, adopt=False)
+    if result is not None and result['status'] == 'PREPARATION_FAILED':
+        return publish_signal_range_hold(executor, job_id, directory, result)
     if result is None or result["status"] != "PREPARATION_COMPLETE":
         return result
     spec = executor.store.row(job_id)["request"]["preparation"]
@@ -292,6 +294,45 @@ def publish_preparation(executor, job_id, directory, *, wait=False):
     executor.artifact_cache.materialize({name: artifacts[name] for name in names}, directory, immutable=True)
     executor.adopt_preparation(job_id)
     return result
+
+
+def publish_signal_range_hold(executor, job_id, directory, result):
+    """Adopt only the verified outputs from a completed batch with range holds."""
+    checks = transport_module('rpe_hchain_preparation_validation')
+    artifacts = result.get('artifacts', {})
+    if checks.SIGNAL_RANGE_HOLD not in artifacts:
+        return result
+    spec = executor.store.row(job_id)['request']['preparation']
+    if spec['provider'] != 'HCHAIN_SCOPED' or spec['stage'] != 'signal':
+        return result
+    cache = executor.artifact_cache
+    try:
+        plan = json.loads(cache.read_verified_bytes(spec['inputs']['PLAN.json']))
+        if not checks.enabled(plan):
+            return result
+        command = spec['command']
+        targets = json.loads(command[command.index('--targets') + 1])
+        selected = {name: cell for cell, _, name in leaves(plan, 'signal', targets)}
+        held = json.loads(cache.read_verified_bytes(artifacts[checks.SIGNAL_RANGE_HOLD]))
+        if (not isinstance(held, list) or not held or not all(isinstance(name, str) for name in held)
+                or len(set(held)) != len(held) or not set(held) <= selected.keys()
+                or set(selected) != set(spec['outputs'])):
+            return result
+        accepted = selected.keys() - set(held)
+        if set(artifacts) != accepted | {checks.SIGNAL_RANGE_HOLD}:
+            return result
+        validate = transport_module('rpe_q3_evaluation').validate_prepared_signal
+        for name in accepted:
+            value = json.loads(cache.read_verified_bytes(artifacts[name]))
+            if value.get('owner') != plan['owner']:
+                return result
+            validate(value, selected[name])
+    except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
+        return result
+    cache.materialize({name: artifacts[name] for name in sorted(accepted)}, directory, immutable=True)
+    executor.adopt_preparation(job_id)
+    return dict(result, status='PREPARATION_SIGNAL_RANGE_HOLD',
+                held_signal_ids=[selected[name]['id'] for name in held])
 
 
 # The provider's fixed state (including H8 shared TailSpectrum buffers) is
@@ -332,6 +373,18 @@ def declared_signal(provider, contract, inputs, cell):
         evaluator = import_module(h4_raw_adapter().__package__ + '.baseline_signal_numerics')
         return evaluator.scoped_exploratory_pf_signal(inputs(cell), cell)
     return provider.signal(cell)
+
+
+def validate_signal_leaf(evaluate, system, cell):
+    """Keep a range failure local while other errors still fail the batch."""
+    try:
+        value = evaluate(cell)
+        transport_module('rpe_q3_evaluation').validate_prepared_signal(value, cell)
+        return value
+    except ValueError as error:
+        if str(error) in ('RAW_OUTCOME_RANGE', f'Invalid normalized {system} raw measurement mean'):
+            return None
+        raise
 
 
 @contextmanager
@@ -522,13 +575,21 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                     raise ValueError('Declared H4 PR-DF recipe requires fixed worker inputs')
             if inputs is not None:
                 evaluate = partial(declared_signal, provider, contract, inputs)
+        if validation is not None:
+            evaluate = partial(validate_signal_leaf, evaluate or provider.signal, plan['scope'].get('system'))
         values = signal_results(provider, [cell for cell, _, _ in selected], cpus, evaluate=evaluate)
-        for (cell, _, name), value in zip(selected, values, strict=True):
-            if validation is not None:
-                transport_module('rpe_q3_evaluation').validate_prepared_signal(value, cell)
+        held = []
+        for (_, _, name), value in zip(selected, values, strict=True):
+            if validation is not None and value is None:
+                held.append(name)
+                continue
             path = output / name
             path.parent.mkdir(parents=True, exist_ok=True)
             provider.write(path, dict(value, owner=owner))
+        if held:
+            output.mkdir(parents=True, exist_ok=True)
+            provider.write(output / validation.SIGNAL_RANGE_HOLD, held)
+            raise ValueError('RAW_OUTCOME_RANGE')
     else:
         from contextlib import nullcontext
 
