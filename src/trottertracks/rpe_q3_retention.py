@@ -1,5 +1,6 @@
 """Lossless storage for proofs of accepted attempts in handed-off PBS runs."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import gzip
 import hashlib
@@ -9,6 +10,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import zlib
 
 NAMES = frozenset(('RESULT.json', 'HCHAIN_RESULT.json'))
 ARCHIVE = 'q3-proof-archive'
@@ -24,8 +26,14 @@ class RetainedProof:
     mode: int
     paths: tuple
 
+    @contextmanager
     def open(self):
-        return gzip.open(self.blob, 'rb')
+        """Report truncated or invalid compressed data as a proof read error."""
+        try:
+            with gzip.open(self.blob, 'rb') as stream:
+                yield stream
+        except (EOFError, zlib.error) as error:
+            raise gzip.BadGzipFile(f'Cannot read retained Q3 proof {self.blob}: {error}') from error
 
 
 def _layout(stage, job):
