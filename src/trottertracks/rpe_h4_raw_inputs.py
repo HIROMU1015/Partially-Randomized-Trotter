@@ -6,10 +6,12 @@ import math
 from pathlib import Path, PurePosixPath
 import re
 
+from .rpe_hchain_mapper import _frac
 from .rpe_q3_evaluation import EXPLORATORY_PF_RECIPE, EXPLORATORY_RAW_RECIPE
 
 H4_B0I_SCALAR_SOURCE = '5e6f9fd214631f7ce92fad0e9c0d273dfb479533'
 REQUEST_INDEX = 'H4_SIGNAL_REQUESTS.json'
+SCOPED_REQUEST = 'H4_SCOPED_PR_DF_SIGNAL_V1'
 
 def signal_index_name(value):
     if (not isinstance(value, str) or not value or PurePosixPath(value).name != value
@@ -18,7 +20,25 @@ def signal_index_name(value):
     return value
 
 
-def exploratory_plan(plan, requests):
+def fixed_locator(locator):
+    path = PurePosixPath(locator['path'])
+    if (not re.fullmatch(r'[0-9a-f]{40}', locator['commit'])
+            or path.is_absolute() or '..' in path.parts or path == PurePosixPath('.')):
+        raise ValueError('H4 PR-DF signal inputs require fixed Git locators')
+
+
+def scoped_prefixes(plan, sources):
+    cases = [case for case in plan['cases'] if case['method'] == 'PR_DF']
+    prefixes = {str(case['prefix']) for case in cases}
+    mapping = plan.get('adaptive_kappa_mapper')
+    if not prefixes or prefixes != sources.keys() or not isinstance(mapping, dict) or not prefixes <= mapping.keys():
+        raise ValueError('H4 scoped PR-DF requires fixed prefix inputs and exact PLAN mapper values')
+    if any(case['formula'] not in ('2nd', '4th(m5_best)') or case['K'] not in (2, 4, 6) for case in cases):
+        raise ValueError('Unsupported H4 scoped PR-DF formula or K')
+    return {prefix: mapping[prefix] for prefix in sorted(prefixes)}
+
+
+def exploratory_plan(plan, requests, *, prefix_inputs=None):
     """Select raw signal preparation for a new fixed H4 scope, using metadata only."""
     plan = deepcopy(plan)
     contract = plan['provider_contract']
@@ -28,15 +48,19 @@ def exploratory_plan(plan, requests):
             or methods - {'PR_DF', 'FULL_PF', 'TRUNCATED_PF'}):
         raise ValueError('Select a fixed H4 PLAN for Full PF, B0I or PR-DF, with M at most 12')
     raw_ids = {cell['id'] for case in plan['cases'] if case['method'] == 'PR_DF' for cell in case['rounds']}
-    if raw_ids != requests.keys():
-        raise ValueError('The fixed request index must cover exactly the planned PR-DF cells')
     index = dict(binding=plan['binding'], requests=requests)
+    if prefix_inputs is not None:
+        if not requests.keys() <= raw_ids:
+            raise ValueError('H4 fixed request index contains an unplanned PR-DF cell')
+        mapping = scoped_prefixes(plan, prefix_inputs)
+        index['prefix_inputs'] = {prefix: dict(prefix_inputs[prefix], lambda_R=value)
+                                  for prefix, value in mapping.items()}
+        contract['h4_scoped_pr_df_requests'] = True
+    elif raw_ids != requests.keys():
+        raise ValueError('The fixed request index must cover exactly the planned PR-DF cells')
     if raw_ids:
         for locator in requests.values():
-            path = PurePosixPath(locator['path'])
-            if (not re.fullmatch(r'[0-9a-f]{40}', locator['commit'])
-                    or path.is_absolute() or '..' in path.parts or path == PurePosixPath('.')):
-                raise ValueError('H4 PR-DF signal inputs require fixed request locators')
+            fixed_locator(locator)
         contract.update(pr_df_signal_recipe=EXPLORATORY_RAW_RECIPE, h4_signal_request_index=REQUEST_INDEX)
         assets = contract.setdefault('startup_asset_files', [])
         if REQUEST_INDEX not in assets:
@@ -48,30 +72,130 @@ def exploratory_plan(plan, requests):
     return plan, index if raw_ids else None
 
 
+def prefix_configuration(root, binding, prefix, source, fixed_lambda):
+    """Check the fixed Git metadata without opening the snapshot or running startup."""
+    from . import pr_df_descriptor_extension as descriptor
+
+    locator = source['configuration']
+    fixed_locator(locator)
+    config = descriptor.read(root, locator)
+    spec = config['spec']
+    split = spec['split']
+    if (config['schema'] != 'PR_RPE_RMSE_V2' or spec['binding'] != binding or spec['method'] != 'PR'
+            or spec['law'].get('model') != 'ideal_finite_RTE_law' or not spec['law'].get('source')
+            or spec['L_D'] != prefix or split['L_D'] != prefix
+            or split.get('tail_dictionary') is not None
+            or split['deterministic_scope'] != 'PREFIX' or split['randomized_scope'] != 'TAIL_AFTER_PREFIX'
+            or split.get('one_body_policy') not in (None, 'DETERMINISTIC')
+            or _frac(split['lambda_R']) != _frac(fixed_lambda) or _frac(fixed_lambda) <= 0):
+        raise ValueError('H4 scoped PR-DF prefix input differs from the fixed binding, law or lambda')
+    tail = source.get('tail_descriptor')
+    if tail is not None:
+        fixed_locator(tail)
+        value = descriptor.validate(descriptor.read(root, tail), tail, config)
+        if split['lambda_source'] != tail or _frac(value['lambda_R']) != _frac(fixed_lambda):
+            raise ValueError('H4 scoped PR-DF descriptor differs from the fixed prefix input')
+    if prefix == 0 and (tail is None or split.get('one_body_policy') != 'DETERMINISTIC'):
+        raise ValueError('H4 scoped PR-DF prefix zero requires the fixed deterministic one-body endpoint')
+    return config
+
+
+def verify_scoped_index(plan, index, root, *, asset_files=None):
+    from . import pr_df_descriptor_extension as descriptor
+
+    if index['binding'] != plan['binding']:
+        raise ValueError('H4 signal request index belongs to a different binding')
+    original = descriptor.read(root, descriptor.INDEX)
+    saved = original['T20_reference_files']['H4']
+    inputs = original['saved_inputs']['H4']['inputs']
+    if asset_files is not None:
+        for record in (saved, *inputs.values()):
+            if asset_files.get(Path(record['path']).name) != record['sha256']:
+                raise ValueError('H4 scoped PR-DF requires the fixed snapshot, receipt and context assets')
+    sources = index['prefix_inputs']
+    for prefix, fixed_lambda in scoped_prefixes(plan, sources).items():
+        if _frac(sources[prefix]['lambda_R']) != _frac(fixed_lambda):
+            raise ValueError('H4 scoped PR-DF index lambda differs from the fixed PLAN')
+        source = sources[prefix]
+        config = prefix_configuration(root, plan['binding'], int(prefix), source, fixed_lambda)
+        expected = dict(index=descriptor.INDEX, context_sha256=saved['sha256'], selector=['prefixes', prefix])
+        if source.get('tail_descriptor') is None and config['spec']['split']['lambda_source'] != expected:
+            raise ValueError('H4 scoped PR-DF requires the original saved tail source or a fixed descriptor')
+
+
 class FixedH4RawInputs:
     """Load one saved context per prefix and original tail descriptor."""
 
-    def __init__(self, root, assets, binding, index_name=None):
+    def __init__(self, root, assets, binding, index_name=None, *, lambdas=None):
         self.root, self.assets, self.binding = root, Path(assets), binding
         self.pf_context = None
         self.pf_scalar_prefixes = set()
         self.df_contexts = {}
         self.requests = {}
         self.loaded_requests = {}
+        self.prefix_inputs = {}
+        self.lambdas = lambdas
+        self.prefix_configs = {}
         if index_name is not None:
             index = json.loads(self.asset_path(signal_index_name(index_name)).read_bytes())
             if index['binding'] != binding:
                 raise ValueError('H4 signal request index belongs to a different binding')
             self.requests = index['requests']
+            if lambdas is not None:
+                self.prefix_inputs = index['prefix_inputs']
 
     def asset_path(self, original):
         return self.assets / Path(original).name
 
+    def _df_context(self, config, tail):
+        from . import pr_df_descriptor_extension as descriptor, pr_rpe_signal_provider as provider
+
+        spec = config['spec']
+        key = json.dumps([spec['L_D'], spec['split'], tail], sort_keys=True)
+        if key not in self.df_contexts:
+            loader = provider
+            if spec['L_D'] == 0 and spec['split'].get('one_body_policy') == 'DETERMINISTIC':
+                from .pr_df_max_width import enable_endpoint
+                loader = enable_endpoint(provider)
+            self.df_contexts[key] = descriptor.context(self.root, config, tail, loader,
+                                                        path_for=self.asset_path)
+        return self.df_contexts[key]
+
+    def _scoped_prefix(self, prefix):
+        source = self.prefix_inputs[str(prefix)]
+        fixed_lambda = source['lambda_R']
+        if _frac(self.lambdas[prefix]) != _frac(fixed_lambda):
+            raise ValueError('H4 scoped PR-DF worker lambda differs from the fixed PLAN')
+        if prefix not in self.prefix_configs:
+            self.prefix_configs[prefix] = prefix_configuration(self.root, self.binding, prefix, source, fixed_lambda)
+        return source, self.prefix_configs[prefix]
+
+    def _scoped_job(self, cell):
+        from . import pr_rpe_signal_provider as provider
+
+        source, config = self._scoped_prefix(cell['prefix'])
+        spec = config['spec']
+        # The worker has already reproduced this cell from the fixed scope
+        # and, for an adaptive case, the selected family's exact κ mapper.
+        candidate = {key: cell[key] for key in ('id', 'system', 'method', 'formula', 'prefix', 'T',
+                                                'delta', 'q', 'R_outer', 'K')}
+        context = dict(physical_candidate=candidate, structure=provider.common.structure(candidate),
+                       binding=self.binding, split=spec['split'], law=spec['law'],
+                       numerical_recipe=provider.numerical_recipe(spec['law']['source']))
+        job = dict(kind=SCOPED_REQUEST, m=cell['m'], physical_context=context,
+                   prefix_configuration=source['configuration'], prefix_configuration_id=config['id'],
+                   tail_descriptor=source.get('tail_descriptor'))
+        return self._df_context(config, source.get('tail_descriptor')), job
+
     def __call__(self, cell):
         if cell['method'] == 'PR':
-            from . import pr_df_descriptor_extension as descriptor, pr_rpe_signal_provider as provider
+            from . import pr_df_descriptor_extension as descriptor
 
-            locator = self.requests[cell['id']]
+            locator = self.requests.get(cell['id'])
+            if locator is None and self.prefix_inputs:
+                return self._scoped_job(cell)
+            if locator is None:
+                raise ValueError('Missing fixed PR-DF signal request for cell '+cell['id'])
             source = json.dumps(locator, sort_keys=True)
             if source not in self.loaded_requests:
                 request = descriptor.read(self.root, locator)
@@ -89,11 +213,12 @@ class FixedH4RawInputs:
                     or row['job']['B_configuration_id'] != config['id']):
                 raise ValueError('H4 exploratory input requires a fixed PR-DF round request')
             tail = request.get('tail_descriptor')
-            key = json.dumps([config['spec']['L_D'], config['spec']['split'], tail], sort_keys=True)
-            if key not in self.df_contexts:
-                self.df_contexts[key] = descriptor.context(self.root, config, tail, provider,
-                                                            path_for=self.asset_path)
-            return self.df_contexts[key], row['job']
+            if self.prefix_inputs:
+                source, fixed = self._scoped_prefix(cell['prefix'])
+                if (config['spec']['split'] != fixed['spec']['split'] or config['spec']['law'] != fixed['spec']['law']
+                        or tail != source.get('tail_descriptor')):
+                    raise ValueError('Fixed cell request differs from the scoped PR-DF prefix input')
+            return self._df_context(config, tail), row['job']
 
         if self.pf_context is None:
             from . import baseline_signal_numerics as pf

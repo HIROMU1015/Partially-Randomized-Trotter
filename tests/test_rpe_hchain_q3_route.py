@@ -208,6 +208,101 @@ def test_h4_raw_signal_uses_normal_scoped_q3_and_resume(tmp_path, monkeypatch):
     assert restored['signal_closure'] == resumed['signal_closure']
 
 
+def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatch):
+    from h2_df import h2_df_schedule as schedule
+    from run_rpe_hchain_preparation import StartupMismatch, run as prepare
+    from run_rpe_hchain_round import batch_definition
+    from test_pr_df_candidate_signal_jobs import ExploratoryRawSignalTests as fixture
+    from trottertracks import pr_df_descriptor_extension as descriptor
+    from trottertracks.rpe_h4_raw_inputs import REQUEST_INDEX, SCOPED_REQUEST, exploratory_plan
+    from trottertracks.rpe_hchain_mapper import mapped_case
+    from trottertracks.rpe_hchain_scope import verify_startup_contract
+
+    context = fixture.artificial_context()
+    binding = context.binding
+    lam = context.tails[1]['lambda_R']
+    physical = fixture.artificial_job(context, 1, '2nd')['physical_context']
+    saved = dict(path='H4_context.json', sha256='b'*64)
+    context.tails[1]['source'] = dict(index=descriptor.INDEX, context_sha256=saved['sha256'],
+                                     selector=['prefixes', '1'])
+    physical['split']['lambda_source'] = context.tails[1]['source']
+    law = dict(physical['law'], source={'fixture': 'finite DF law'})
+    config = dict(schema='PR_RPE_RMSE_V2', id='saved-configuration',
+                  spec=dict(binding=binding, L_D=1, method='PR', split=physical['split'], law=law))
+    locator = dict(commit='a'*40, path='fixed/CONFIGURATION.json')
+    prefix_inputs = {'1': dict(configuration=locator)}
+    sources = {locator['path']: config, descriptor.INDEX['path']: dict(
+        T20_reference_files={'H4': saved}, saved_inputs={'H4': dict(inputs={})})}
+    reads = []
+    monkeypatch.setattr(descriptor, 'read', lambda root, ref: sources[ref['path']])
+
+    def context_for(root, configuration, tail, provider, *, path_for):
+        reads.append(configuration['id'])
+        assert configuration == config and tail is None
+        return context
+
+    monkeypatch.setattr(descriptor, 'context', context_for)
+    context.compiler, context.target, context.lambdas = 'fixture', -.1, {1: lam}
+    provider = SimpleNamespace(read=lambda p: json.loads(p.read_bytes()), write=write, retain=write,
+                               sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest(),
+                               rounds=schedule.rounds, digest=schedule.digest, startup=lambda *_: context,
+                               __file__=__file__)
+    setup = dict(owner='fixture', binding=binding, target=context.target, compiler=context.compiler,
+                 provider_contract=dict(system='H4', rank=2, packages=dict(numpy='test', qiskit='test')),
+                 scope=dict(system='H4', M=1, h=1.0), adaptive_kappa_mapper={'1': schedule.enc(lam)})
+    family = dict(method='PR_DF', prefix=1, formula='2nd', K=2, width_over_h=1)
+    setup['cases'] = [mapped_case(setup, family, k, provider, setup['adaptive_kappa_mapper']) for k in (1, 2, 4)]
+    plan, index = exploratory_plan(setup, {}, prefix_inputs=prefix_inputs)
+    context.cases = setup['cases']
+    assert plan['provider_contract']['h4_scoped_pr_df_requests'] is True and not index['requests']
+    asset_path = tmp_path / REQUEST_INDEX
+    assets = dict(controller_path=str(tmp_path), files={REQUEST_INDEX: write(asset_path, index),
+                                                        saved['path']: saved['sha256']})
+    settings = dict(exploratory_cost=True, adaptive_kappa=True, assets=assets, provider_root=ROOT,
+                    provider_source={}, plan={'sha256': 'a'*64})
+    verify_startup_contract(settings, plan, {})
+    assert not reads
+    write(asset_path, dict(index, binding={'system': 'H8'}))
+    with pytest.raises(ValueError, match='differs from the fixed assets'):
+        verify_startup_contract(settings, plan, {})
+    assets['files'][REQUEST_INDEX] = write(asset_path, index)
+    sources[locator['path']] = dict(config, spec=dict(config['spec'], split=dict(physical['split'], lambda_R=.5)))
+    with pytest.raises(ValueError, match='fixed binding, law or lambda'):
+        verify_startup_contract(settings, plan, {})
+    sources[locator['path']] = config
+
+    adaptive = mapped_case(plan, family, Fraction(51, 10), provider, plan['adaptive_kappa_mapper'])
+    fresh = adaptive['rounds'][1]
+    assert fresh['id'] not in {c['id'] for seed in setup['cases'] for c in seed['rounds']}
+    plan['adaptive_case_definitions'] = [adaptive]
+    packets = {}
+    executor = SimpleNamespace(artifact_cache=SimpleNamespace(put=packets.update))
+    batch = [('signal', cell, 0) for cell in adaptive['rounds']]
+    request = batch_definition(executor, plan, batch, settings, {'signal': 2})['request']
+    packet = json.loads(base64.b64decode(packets[request['original_contract']['plan_sha256']]))
+    assert packet['adaptive_cases'] == [adaptive]
+    targets = [(cell['id'], 0) for cell in adaptive['rounds']]
+    prepare(packet, 'signal', targets, tmp_path, tmp_path, provider, cpus=2)
+    assert reads == ['saved-configuration']
+    receipt = provider.read(tmp_path/'signals'/(fresh['id']+'.json'))
+    assert receipt['scoped_request']['kind'] == SCOPED_REQUEST
+    assert receipt['scoped_request']['prefix_configuration'] == locator
+    assert receipt['candidate'] == fresh and receipt['signal_closure']['status'] == 'UNMEASURED'
+    assert 'B_candidate_id' not in receipt
+    _, route = hchain.prepared_signals(provider, tmp_path, plan, adaptive, interpreter=sys.executable)
+    config = route['configurations'][adaptive['id']]
+    packet_rows = json.loads(config['signal_packet']['json'])['methods']['PR-DF']
+    assert packet_rows[1]['scoped_request'] == receipt['scoped_request']
+    assert packet_rows[1]['signal'] == receipt['signal']
+
+    context.lambdas = {1: .5}
+    with pytest.raises(StartupMismatch, match='adaptive_case'):
+        prepare(packet, 'signal', targets, tmp_path, tmp_path, provider)
+    seed = setup['cases'][0]
+    with pytest.raises(ValueError, match='worker lambda differs'):
+        prepare(dict(plan, cases=[seed]), 'signal', [(seed['rounds'][0]['id'], 0)], tmp_path, tmp_path, provider)
+
+
 @pytest.mark.parametrize(('method', 'physical', 'prefix'), [('FULL_PF', 'FULL', 2), ('TRUNCATED_PF', 'B0I', 1)])
 def test_h4_raw_pf_worker_reuses_the_fixed_signal_and_q3_intake(tmp_path, monkeypatch, method, physical, prefix):
     from run_rpe_hchain_preparation import run as prepare

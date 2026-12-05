@@ -99,8 +99,8 @@ def entry(root,locator,base_class,*,runtime=None):
 
 def context(root,config,locator,provider,*,path_for=None):
     """Relocate saved-H inputs while preserving supplied or saved tail SOURCE."""
-    from trottertracks.rpe_preparation_paths import resolve
     if path_for is None:
+        from trottertracks.rpe_preparation_paths import resolve
         path_for = resolve
     split=config['spec']['split']
     if locator is not None:

@@ -176,6 +176,10 @@ def _validated_job(ctx,job):
             or (bc['prefix'],bc['formula'],bc['K'],bc['R_outer'])!=(c['prefix'],c['formula'],c['K'],c['R_outer'])
             or _scalar(bc['T'])!=_scalar(c['T']) or _scalar(bc['delta'])!=_scalar(c['delta'])):
         raise ValueError('Foreign B whole-schedule identity')
+    return context,c,st,_validated_tail(ctx, context, c)
+
+
+def _validated_tail(ctx, context, c):
     if (c['prefix']!=context['split']['L_D'] or context['law']['model']!='ideal_finite_RTE_law'
             or context['split'].get('one_body_policy') not in (None,'DETERMINISTIC')
             or context['split']['randomized_scope']!='TAIL_AFTER_PREFIX'
@@ -189,18 +193,25 @@ def _validated_job(ctx,job):
     if (not common.same(tail['source'],split['lambda_source']) or
             tail['lambda_R']!=float(_scalar(split['lambda_R']))):
         raise ValueError('Prefix-specific tail lambda/SOURCE mismatch')
-    return context,c,st,tail
+    return tail
 
 
 def evaluate_exploratory_raw(ctx, job):
-    """Prototype for one bound H4 PR-DF round, with closure left unmeasured."""
+    """Evaluate one historical B-bound H4 PR-DF round with closure unmeasured."""
+    context, candidate, structure, tail = _validated_job(ctx, job)
+    if candidate['system'] != 'H4' or context.get('dictionary_identity') is not None:
+        raise ValueError('Exploratory raw signal requires an H4 PR-DF candidate')
+    return dict(_exploratory_raw_mean(ctx, candidate, structure, tail),
+                m=job['m'], B_configuration_id=job['B_configuration_id'],
+                B_candidate_id=job['B_candidate_id'], B_identity=deepcopy(job['B_identity']),
+                B_law_binding=deepcopy(job['B_law_binding']), physical_context=deepcopy(context))
+
+
+def _exploratory_raw_mean(ctx, candidate, structure, tail):
     import numpy as np
     from .rpe_df_closure_screening import closure_observation
     from .rpe_q3_evaluation import EXPLORATORY_RAW_RECIPE, valid_raw_mean
 
-    context, candidate, structure, tail = _validated_job(ctx, job)
-    if candidate['system'] != 'H4' or context.get('dictionary_identity') is not None:
-        raise ValueError('Exploratory raw prototype requires an H4 PR-DF candidate')
     q = candidate['q']
     with np.errstate(over='raise', invalid='raise', divide='raise'):
         macro, cache_hit = _macros(ctx, candidate, structure, raw_only=True)
@@ -220,9 +231,6 @@ def evaluate_exploratory_raw(ctx, job):
     if not valid_raw_mean(raw) or abs(value) > 1 + 1e-9:
         raise ValueError('RAW_OUTCOME_RANGE')
     return dict(status='EXPLORATORY_RAW_MEAN', recipe=EXPLORATORY_RAW_RECIPE,
-                m=job['m'], B_configuration_id=job['B_configuration_id'],
-                B_candidate_id=job['B_candidate_id'], B_identity=deepcopy(job['B_identity']),
-                B_law_binding=deepcopy(job['B_law_binding']), physical_context=deepcopy(context),
                 input_source=deepcopy(ctx.source), signal=dict(raw=raw),
                 signal_closure=closure_observation(), macro_cache_hit=cache_hit,
                 scalar_once=True, raw_corrected_independent_propagation=False)
@@ -230,13 +238,30 @@ def evaluate_exploratory_raw(ctx, job):
 
 def scoped_exploratory_signal(ctx, job, cell):
     """Expose a fixed H4 job through the H-chain provider's signal(cell) interface."""
-    candidate = job['physical_context']['physical_candidate']
+    from .rpe_h4_raw_inputs import SCOPED_REQUEST
+
+    context = job['physical_context']
+    candidate = context['physical_candidate']
     if (candidate['system'] != cell.get('system', ctx.binding['system'])
             or cell['method'] != 'PR' or job['m'] != cell['m']
             or any(candidate[key] != cell[key] for key in ('prefix', 'formula', 'q', 'R_outer', 'K'))
             or _scalar(candidate['T']) != _scalar(cell['T'])
             or float(_scalar(candidate['delta'])) != float(_scalar(cell['actual_step']))):
         raise ValueError('H4 exploratory signal differs from the fixed scoped cell')
+    if job.get('kind') == SCOPED_REQUEST:
+        if (candidate['system'] != 'H4' or context['binding'] != ctx.binding
+                or candidate['id'] != cell['id']
+                or candidate['K'] not in (2, 4, 6) or candidate['prefix'] not in ctx.tails):
+            raise ValueError('H4 scoped PR-DF request identity differs')
+        structure = common.structure(candidate)
+        if context['structure'] != structure:
+            raise ValueError('H4 scoped PR-DF request structure differs')
+        tail = _validated_tail(ctx, context, candidate)
+        provenance = {key: deepcopy(job[key]) for key in ('kind', 'prefix_configuration',
+                                                          'prefix_configuration_id', 'tail_descriptor')}
+        return dict(_exploratory_raw_mean(ctx, candidate, structure, tail),
+                    m=cell['m'], physical_context=deepcopy(context), candidate=deepcopy(cell),
+                    scoped_request=provenance)
     return dict(evaluate_exploratory_raw(ctx, job), candidate=deepcopy(cell))
 
 

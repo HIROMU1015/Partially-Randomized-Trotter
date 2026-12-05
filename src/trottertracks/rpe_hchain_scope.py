@@ -85,9 +85,18 @@ def verify_startup_contract(settings,plan,distributed):
                 or settings.get('exploratory_cost') is not True or plan['scope']['M'] > 12):
             raise ValueError('H4 raw signal recipes require a scoped exploratory run with M at most 12')
     if index := declaration.get('h4_signal_request_index'):
-        if index not in settings.get('assets', {}).get('files', {}):
+        from .rpe_h4_raw_inputs import signal_index_name, verify_scoped_index
+
+        index = signal_index_name(index)
+        assets = settings.get('assets', {})
+        if index not in assets.get('files', {}):
             raise ValueError('The H4 signal request index is missing from the fixed assets')
-        if settings.get('adaptive_kappa') is True:
+        if declaration.get('h4_scoped_pr_df_requests') is True:
+            raw = (Path(assets['controller_path']) / index).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != assets['files'][index]:
+                raise ValueError('The H4 signal request index differs from the fixed assets')
+            verify_scoped_index(plan, json.loads(raw), Path(settings['provider_root']), asset_files=assets['files'])
+        elif settings.get('adaptive_kappa') is True:
             raise ValueError('Adaptive H4 κ needs a provider that binds new PR-DF requests beyond the fixed index')
     core=declaration.get('openblas_coretype',settings.get('openblas_coretype'))
     if plan['scope'].get('system')=='H8' and plan.get('verified_saved_preparations') and core is None:

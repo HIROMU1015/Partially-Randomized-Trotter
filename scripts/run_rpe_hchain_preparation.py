@@ -28,6 +28,23 @@ def transport_module(name):
     return module
 
 
+@lru_cache(maxsize=1)
+def h4_raw_adapter():
+    from importlib import import_module
+    from types import ModuleType
+
+    directory = Path(__file__).resolve().parents[1] / 'src' / 'trottertracks'
+    loaded = sys.modules.get('trottertracks')
+    if loaded is not None and str(directory) in loaded.__path__:
+        return import_module('trottertracks.rpe_h4_raw_inputs')
+    # A pinned older provider can import its own trottertracks package during
+    # startup. Load transport-relative modules without altering that package.
+    package = ModuleType('_rpe_h4_transport')
+    package.__path__ = [str(directory)]
+    sys.modules[package.__name__] = package
+    return import_module(package.__name__ + '.rpe_h4_raw_inputs')
+
+
 def planned_inputs(plan, stage):
     if stage == "signal":
         return {cell["id"]: cell for case in plan["cases"] for cell in case["rounds"]}
@@ -296,12 +313,14 @@ def signal_results(provider, cells, cpus, *, evaluate=None):
 def declared_signal(provider, contract, inputs, cell):
     """Run the shared lightweight checks with the provider's fixed H4 inputs."""
     if cell['method'] == 'PR' and contract.get('pr_df_signal_recipe'):
-        from trottertracks.pr_rpe_signal_provider import scoped_exploratory_signal
+        from importlib import import_module
+        evaluator = import_module(h4_raw_adapter().__package__ + '.pr_rpe_signal_provider')
         context, job = inputs(cell)
-        return scoped_exploratory_signal(context, job, cell)
+        return evaluator.scoped_exploratory_signal(context, job, cell)
     if cell['method'] in ('FULL', 'B0I') and contract.get('pf_signal_recipe'):
-        from trottertracks.baseline_signal_numerics import scoped_exploratory_pf_signal
-        return scoped_exploratory_pf_signal(inputs(cell), cell)
+        from importlib import import_module
+        evaluator = import_module(h4_raw_adapter().__package__ + '.baseline_signal_numerics')
+        return evaluator.scoped_exploratory_pf_signal(inputs(cell), cell)
     return provider.signal(cell)
 
 
@@ -457,17 +476,19 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         if contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'):
             inputs = getattr(provider, 'h4_raw_signal_input', None)
             index = contract.get('h4_signal_request_index')
-            if inputs is None and (index or contract.get('pf_signal_recipe')):
-                from trottertracks.rpe_h4_raw_inputs import FixedH4RawInputs
+            if index or (inputs is None and contract.get('pf_signal_recipe')):
                 source_root = Path(subprocess.check_output(['git', 'rev-parse', '--show-toplevel'],
                     cwd=Path(provider.__file__).resolve().parent, text=True).strip())
-                inputs = FixedH4RawInputs(source_root, assets, plan['binding'], index)
-                if not index:
-                    contract.pop('pr_df_signal_recipe', None)
+                lambdas = state.lambdas if contract.get('h4_scoped_pr_df_requests') is True else None
+                inputs = h4_raw_adapter().FixedH4RawInputs(source_root, assets, plan['binding'], index,
+                                                          lambdas=lambdas)
                 for cell, _, _ in selected:
                     if ((cell['method'] == 'PR' and index)
                             or (cell['method'] in ('FULL', 'B0I') and contract.get('pf_signal_recipe'))):
                         inputs(cell)  # Share the validated contexts with forked workers.
+            if contract.get('pr_df_signal_recipe') and any(c['method'] == 'PR' for c, _, _ in selected):
+                if inputs is None or (not index and not callable(getattr(provider, 'h4_raw_signal_input', None))):
+                    raise ValueError('Declared H4 PR-DF recipe requires fixed worker inputs')
             if inputs is not None:
                 evaluate = partial(declared_signal, provider, contract, inputs)
         values = signal_results(provider, [cell for cell, _, _ in selected], cpus, evaluate=evaluate)

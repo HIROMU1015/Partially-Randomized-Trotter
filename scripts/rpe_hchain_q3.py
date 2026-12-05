@@ -107,7 +107,7 @@ def declared_provider_contract(binding, contract):
     required={'system','rank','packages'}
     optional={'openblas_coretype','provider_directory','entry_module','worker_module','priority_function',
               'startup_source_files','startup_asset_files','signal_phase_cache_policy','saved_preparation_export','startup_prefixes',
-              *EVALUATION.EXPLORATORY_SIGNAL_RECIPES, 'h4_signal_request_index'}
+              *EVALUATION.EXPLORATORY_SIGNAL_RECIPES, 'h4_signal_request_index', 'h4_scoped_pr_df_requests'}
     if not isinstance(contract,dict) or not required<=contract.keys() or set(contract)-required-optional:
         raise ValueError('H-chain provider contract must declare system, rank and runtime packages')
     if (not isinstance(contract['system'],str) or not contract['system']
@@ -141,6 +141,8 @@ def declared_provider_contract(binding, contract):
                     or not isinstance(value, str) or not value or PurePosixPath(value).name != value
                     or value in ('.', '..')):
                 raise ValueError('H4 signal request index must name a fixed PR-DF asset')
+        if key == 'h4_scoped_pr_df_requests' and (value is not True or not contract.get('h4_signal_request_index')):
+            raise ValueError('H4 scoped PR-DF requests require a fixed signal input index')
         if key=='saved_preparation_export':
             if (not isinstance(value,dict) or set(value)!={'path','key_prefix','hash_field'}
                     or any(not isinstance(v,str) or not v for v in value.values())
@@ -219,7 +221,12 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
             closure[str(cell['m'])] = recorded_closure(raw)
             if closure[str(cell['m'])]['status'] not in ('UNMEASURED', 'WITHIN_STRICT_TOLERANCE'):
                 raise ValueError('Scoped Q3 requires a provider-bound allowance for a non-strict closure')
-        signals.append(dict(m=cell['m'], candidate=cell, signal=raw['signal']))
+        signal_row = dict(m=cell['m'], candidate=cell, signal=raw['signal'])
+        if 'scoped_request' in raw:
+            if method != 'PR_DF' or not (provider_contract or {}).get('h4_scoped_pr_df_requests'):
+                raise ValueError('Unexpected H4 scoped PR-DF signal receipt')
+            signal_row['scoped_request'] = raw['scoped_request']
+        signals.append(signal_row)
         rounds.append(dict(m=cell['m'], q_PF=cell['q'], R_outer=cell['R_outer'],
                            actual_delta_pf=cell['actual_step']))
     if [row['m'] for row in rounds] != list(range(horizon + 1)):
