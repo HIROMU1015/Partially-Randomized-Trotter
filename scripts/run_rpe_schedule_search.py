@@ -3383,6 +3383,11 @@ class WidthDriver:
                             live_price.pending.clear()
                         with K.CLI.round_phase(self.run,'WIDTH_READY_DURING_PREPARATION',on_error=lambda error:stop_preparing()):
                             interim=optimize_with_price_watch(search_options)
+                        if independent:
+                            self.log(event='WIDTH_READY_SELECTOR_RESULT', methods={
+                                method: dict(stop=row['stop_reason'], new_calls=row['new_calls'],
+                                             work_slice=(row.get('scaled_shots') or {}).get('work_slice'))
+                                for method, row in interim.items()})
                         if O.shared_stop(interim):
                             stop_preparing()
                             pending.result()

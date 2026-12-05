@@ -681,6 +681,27 @@ def test_answer_now_checks_old_ownership_only_when_the_queue_is_full():
     assert owner_checks == [proposal]
 
 
+def test_answer_now_marks_only_an_already_adopted_completion_as_replay():
+    row = dict(state='ACCEPTED', adopted_epoch=1)
+    answer = dict(status=O.PASS, calls=0)
+    ex = types.SimpleNamespace(
+        state=types.SimpleNamespace(cv=threading.Condition()),
+        store=types.SimpleNamespace(row=lambda job_id: row),
+        _user_stop_requested=lambda: False,
+        _wait_candidate_preparation=lambda *_, **__: None,
+        route=lambda cid: {},
+        job_dir=lambda proposal: Path('job'),
+        _technical_q3_waiting=lambda row, job: False,
+        _enqueue_demand=lambda proposal: None,
+        answer=lambda proposal, allow_new: answer,
+    )
+    proposal = dict(configuration_id='fixture')
+    assert C.DistributedExecutor.answer_now(ex, proposal)['same_run_adopted_history']
+    assert 'same_run_adopted_history' not in answer
+    row['adopted_epoch'] = None
+    assert C.DistributedExecutor.answer_now(ex, proposal) == answer
+
+
 def test_finished_prior_owner_memo_revalidates_changed_receipts_and_respects_new_holds(tmp_path):
     from trottertracks.rpe_plan_history_cache import HistoryInventory
     from types import SimpleNamespace

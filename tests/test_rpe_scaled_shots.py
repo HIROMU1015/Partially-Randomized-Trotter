@@ -999,6 +999,45 @@ class ScaleTests(unittest.TestCase):
                   submit_standby=supply, free=lambda row: row['configuration_id'] in owned)
             self.assertEqual(''.join(choices), expected)
 
+    def test_adaptive_drain_can_offer_new_q3_after_replaying_old_results(self):
+        policy = S.settings(dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False))
+        first, late = self.candidate('a', [1, 1]), self.candidate('b', [2, 2])
+        search = dict(scaled_shots=policy, ready_work_at_slice='drain', work_slice_steps=1,
+                      work_conserving_search=True, lookahead=2)
+        for source in ('SAVED', 'PRIOR_ROUND_JOB', 'ACCEPTED_CENTRAL_SUMMARY', 'Q3_JOB'):
+            for limits, expected in (({}, ['a', 'b']), ({'max_steps_per_method': 1}, ['a'])):
+                chosen = []
+                offered = []
+                delivered = False
+
+                def answer(proposal):
+                    cid = proposal['configuration_id']
+                    chosen.append(cid)
+                    return dict(status=O.PASS, MSE_lower=0, MSE_upper=TAU/2,
+                                source=source if cid == 'a' else 'ARTIFICIAL_FIXTURE',
+                                calls=0 if cid == 'a' else 1,
+                                same_run_adopted_history=cid == 'a' and source == 'Q3_JOB')
+
+                def refresh():
+                    nonlocal delivered
+                    if chosen and not delivered:
+                        delivered = True
+                        return [late], {}
+                    return [], {}
+
+                def offer(head, _remaining):
+                    if head is not None:
+                        offered.append(head['configuration_id'])
+
+                result = S.run('PR_PAULI', [first], {}, None, dict(search, **limits), TAU, None,
+                               free=lambda row: row['configuration_id'] == 'a', answer_now=answer,
+                               refresh_ready=refresh, submit_standby=offer)
+                self.assertEqual(chosen, expected)
+                self.assertEqual(offered, expected)
+                self.assertEqual(result['new_calls'], int('b' in expected))
+                self.assertEqual(result['scaled_shots']['work_slice'],
+                                 {'completed': int('b' in expected), 'replayed': 1})
+
     def test_received_point_prunes_only_costlier_allocations_of_its_own_configuration(self):
         policy = S.settings(dict(M=[0], grid=dict(min_k=-2, max_k=0, divisor=2), compare_paper=False))
         first = self.candidate('a', [1, 1])

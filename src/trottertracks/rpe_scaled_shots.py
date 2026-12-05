@@ -546,11 +546,13 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     held_keys = indexed_holds(held)
     trace, holds = [], []
     used, steps, completed_steps = 0, 0, 0
+    replayed_steps = 0
     pending, fatal, requested_stop = None, False, None
     step_limit = search.get('max_steps_per_method')
     work_slice = search.get('work_slice_steps')
     evaluated = (O.PASS, O.FAIL, 'INCONCLUSIVE')
     budget = 0 if not science_approved else max_new
+    drain_after_new_results = (budget is None and search.get('ready_work_at_slice') == 'drain')
     # The queue spends no finite budget on optional points within a series.
     # For an unlimited run, preflight/dispatch can fill spare capacity ahead
     # of the next decision. Selection still takes one head per series. A
@@ -1174,7 +1176,17 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         steps += 1
         record(c, choice, answer, selected=True)
         if choice['status'] in evaluated:
-            completed_steps += 1
+            # Adaptive width search drains the current allocation wave at
+            # this soft boundary. Replaying a durable evaluation can
+            # establish an incumbent, but must not repeatedly close an
+            # empty queue before its first new candidate is offered.
+            replayed = not answer.get('calls', 0) and (
+                answer.get('same_run_adopted_history') is True or
+                answer.get('source') in ('SAVED', 'PRIOR_ROUND_JOB', 'ACCEPTED_CENTRAL_SUMMARY'))
+            if drain_after_new_results and replayed:
+                replayed_steps += 1
+            else:
+                completed_steps += 1
         if fatal:
             break
 
@@ -1412,7 +1424,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                         all_M_best=external(winning), all_M_minimum_status=scope_status(winning, rows),
                         comparison_only_best=reference,
                         comparison_only_delta_RZ=None if reference is None or winning is None else reference['cost']-winning['cost'],
-                        legacy_free_allocation_reference=external(legacy), **shortlist))
+                        legacy_free_allocation_reference=external(legacy),
+                        **({'work_slice': {'completed': completed_steps, 'replayed': replayed_steps}}
+                           if drain_after_new_results else {}), **shortlist))
 
     if after_drain is not None:
         def finalize():

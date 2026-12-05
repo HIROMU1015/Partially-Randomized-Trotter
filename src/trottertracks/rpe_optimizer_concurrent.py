@@ -8098,6 +8098,12 @@ class DistributedExecutor(ConcurrentExecutor):
         result = self.answer(proposal, allow_new=False)
         if result is None and self._user_stop_requested():
             return dict(status='STOP_REQUESTED', calls=0)
+        if (result is not None and result['status'] in (O.PASS, O.FAIL, 'INCONCLUSIVE')
+                and not result.get('calls', 0) and row and row['state'] == 'ACCEPTED'
+                and row.get('adopted_epoch') is not None):
+            # A directly requested answer can also be an already-adopted
+            # evaluation, even when the streaming history has not yielded it.
+            result = dict(result, same_run_adopted_history=True)
         return result if result is not None else dict(status='TECHNICAL_HOLD', reason='Q3_NOT_AVAILABLE', calls=0)
 
     def _technical_q3_waiting(self, row, job):
