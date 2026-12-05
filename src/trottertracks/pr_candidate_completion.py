@@ -3,7 +3,7 @@
 Scientific leaves are the published method-specific providers/acquisition paths.
 The public API accepts the optimizer's input request/canonical configuration.
 """
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections import defaultdict
 from contextlib import ExitStack, nullcontext
 from copy import deepcopy
@@ -203,6 +203,7 @@ class _LargeFixedLocator(Exception):
 
 
 _fixed_locator_cache = {}
+_fixed_locator_reads = {}
 _fixed_locator_bytes = 0
 _fixed_locator_lock = threading.Lock()
 # Retain the previous 512*256KiB maximum payload memory, but keep small
@@ -215,15 +216,30 @@ def _fixed_json_locator(root,commit,path):
     key_ = (root,commit,path)
     with _fixed_locator_lock:
         cached = _fixed_locator_cache.get(key_)
-    if cached is not None:return cached
-    raw=subprocess.check_output(['git','show',commit+':'+path],cwd=root)
-    if len(raw)>_FIXED_LOCATOR_BUDGET:raise _LargeFixedLocator(raw)
-    cost=len(raw)+sum(map(len,key_))+128
-    with _fixed_locator_lock:
-        if key_ not in _fixed_locator_cache and _fixed_locator_bytes+cost<=_FIXED_LOCATOR_BUDGET:
-            _fixed_locator_cache[key_]=raw
-            _fixed_locator_bytes+=cost
-    return raw
+        if cached is not None:
+            return cached
+        pending = _fixed_locator_reads.get(key_)
+        owner = pending is None
+        if owner:
+            pending = _fixed_locator_reads[key_] = Future()
+    if not owner:
+        return pending.result()
+    try:
+        raw=subprocess.check_output(['git','show',commit+':'+path],cwd=root)
+        if len(raw)>_FIXED_LOCATOR_BUDGET:raise _LargeFixedLocator(raw)
+        cost=len(raw)+sum(map(len,key_))+128
+        with _fixed_locator_lock:
+            if _fixed_locator_bytes+cost<=_FIXED_LOCATOR_BUDGET:
+                _fixed_locator_cache[key_]=raw
+                _fixed_locator_bytes+=cost
+        pending.set_result(raw)
+        return raw
+    except BaseException as error:
+        pending.set_exception(error)
+        raise
+    finally:
+        with _fixed_locator_lock:
+            del _fixed_locator_reads[key_]
 
 
 _fixed_schedule_cache={}
@@ -1847,17 +1863,23 @@ class Completion:
             physical_guard=self.shared_preparation_lock(dict(method=request['method'],physical=physical))
             physical_guard.acquire()
             if request.get('design')and dec(config['spec']['kappa']['value'])!=dec(request['design']['kappa']):raise Held('ABSOLUTE_KAPPA_MISMATCH')
+            began = time.monotonic()
             put(d/'CONFIGURATION.json',config);commit=publish([d],'Fix selected PR candidate configuration')
             cref=dict(commit=commit,path=rel(d/'CONFIGURATION.json'));rec.update(configuration=cref,configuration_id=config['id'])
+            self.log(event='STAGE_TIMING', stage='configuration_publish', method=request['method'],
+                     key=rec['key'], seconds=time.monotonic()-began)
             # A declaration can differ while the complete physical schedule and
             # evaluation contract are identical. Reuse READY inputs before any
             # scientific leaf; install() retains both declarations as aliases.
             with self.lock:
                 records=list(self.state['records'].values())
+            began = time.monotonic()
             twin=next((old for old in records
                 if old is not rec and old.get('method')==request['method']and old.get('status')=='READY_FOR_SEARCH'
                 and old.get('configuration') and matching_physical_configuration(fixed_root, old['configuration'], rounds, physical)),None)
             if twin is not None:
+                self.log(event='STAGE_TIMING', stage='configuration_history', method=request['method'],
+                         key=rec['key'], seconds=time.monotonic()-began, reused=True)
                 rec.update(status='READY_FOR_SEARCH',signal=deepcopy(twin['signal']),intake=deepcopy(twin['intake']),
                     quote=deepcopy(twin['quote']),prices=deepcopy(twin['prices']),price_policy=twin.get('price_policy','MODEL'),
                     reused_physical_configuration=twin['configuration'],new_scientific_calls=0,
@@ -1876,6 +1898,8 @@ class Completion:
                 if old is not rec and old.get('method')==request['method']and preparation_retry_protected(old)
                 and not repaired_twin(old)
                 and old.get('configuration') and matching_physical_configuration(fixed_root, old['configuration'], rounds, physical)),None)
+            self.log(event='STAGE_TIMING', stage='configuration_history', method=request['method'],
+                     key=rec['key'], seconds=time.monotonic()-began, reused=False)
             if failed_twin is not None:
                 raise Held('PRIOR_PHYSICAL_PREPARATION_FAILED_NO_AUTOMATIC_RETRY:'+failed_twin['key'])
             initial_registry = self.price_registry_digest()

@@ -1,5 +1,6 @@
 """Common B2 callback tests with artificial acquisition; no scientific providers."""
 from copy import deepcopy
+from concurrent.futures import Future, ThreadPoolExecutor
 from fractions import Fraction
 import importlib.util
 import json
@@ -417,6 +418,37 @@ def test_fixed_large_locator_reuses_blob_within_total_byte_budget():
             for _ in range(5):
                 assert C._fixed_json_locator('/synthetic','a'*40,'fixture.json')==raw
             assert git.call_count==1
+    finally:
+        C._fixed_json_locator.cache_clear()
+
+
+def test_concurrent_preparation_shares_the_same_immutable_git_read():
+    entered, waiting, release = (threading.Event() for _ in range(3))
+    key = ('/synthetic', 'a'*40, 'fixture.json')
+
+    class ObservedFuture(Future):
+        def result(self):
+            waiting.set()
+            return super().result(timeout=3)
+
+    def read(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(3)
+        return b'{"source":"same"}'
+
+    C._fixed_json_locator.cache_clear()
+    try:
+        with patch.object(C.subprocess, 'check_output', side_effect=read) as git, \
+                patch.object(C, 'Future', ObservedFuture), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(C._fixed_json_locator, *key)
+            try:
+                assert entered.wait(3)
+                second = pool.submit(C._fixed_json_locator, *key)
+                assert waiting.wait(3)
+            finally:
+                release.set()
+            assert second.result(3) == first.result(3) == b'{"source":"same"}'
+            assert git.call_count == 1
     finally:
         C._fixed_json_locator.cache_clear()
 
