@@ -106,17 +106,38 @@ class FixedGitBlobMissing(ValueError):
     """The local fixed checkout lacks a requested Git input."""
 
 
+def _fixed_blob_locations(root, locators):
+    """Resolve and verify fixed blob availability with one Git process."""
+    names = ''.join(commit + ':' + path + '\n' for commit, path in locators)
+    result = subprocess.check_output(
+        ['git', '--no-replace-objects', 'cat-file', '--batch-check=%(objectname) %(objecttype)'],
+        cwd=root, text=True, input=names,
+    )
+    lines = result.splitlines()
+    if len(lines) != len(locators):
+        raise FixedGitBlobMissing('Fixed Git input blob lookup incomplete')
+    objects = {}
+    for locator, line in zip(locators, lines, strict=True):
+        item = line.split()
+        if len(item) != 2 or item[1] != 'blob':
+            raise FixedGitBlobMissing('Fixed Git input blob is missing: '+locator[1])
+        objects[locator] = item[0]
+    return objects
+
+
+def _can_batch_fixed_locator(commit, path):
+    return (len(commit) in (40,64) and all(c in '0123456789abcdef' for c in commit)
+            and not any(c in path for c in '\n\r\x00'))
+
+
 def fixed_git_blob_sha(root, commit, path):
     root = str(Path(root).resolve())
     locator = commit+':'+path
-    if len(commit) in (40,64) and all(c in '0123456789abcdef' for c in commit) and '\n' not in path:
+    if _can_batch_fixed_locator(commit, path):
         # One batch-check resolves the locator and verifies that the blob
         # exists even on a cache hit (sparse/promisor roots).
-        result = subprocess.check_output(['git','--no-replace-objects','cat-file','--batch-check=%(objectname) %(objecttype)'],
-                                         cwd=root,text=True,input=locator+'\n').strip().split()
-        if len(result)!=2 or result[1]!='blob':
-            raise FixedGitBlobMissing('Fixed Git input blob is missing: '+path)
-        return _immutable_git_blob_sha(root,result[0])
+        key = (commit, path)
+        return _immutable_git_blob_sha(root, _fixed_blob_locations(root, [key])[key])
     return hashlib.sha256(subprocess.check_output(['git','show',locator],cwd=root)).hexdigest()
 
 
@@ -130,10 +151,7 @@ def input_hashes(root, request, cache=None):
         elif isinstance(value, dict):
             if isinstance(value.get('commit'), str) and isinstance(value.get('path'), str):
                 key = (value['commit'], value['path'])
-                if key not in found:
-                    if key not in cache:
-                        cache[key] = dict(commit=key[0], path=key[1], sha256=fixed_git_blob_sha(root,*key))
-                    found[key] = cache[key]
+                found[key] = None
             for item in value.values(): visit(item)
     if request['route']['kind'] != 'artificial':
         effective = dict(request['route'])
@@ -154,7 +172,18 @@ def input_hashes(root, request, cache=None):
                     # referenced inside the canonical Pauli dictionary identity.
                     cache[dependency_key] = selected['spec']['split'].get('tail_dictionary')
                 visit(cache[dependency_key])
-    return list(found.values())
+    missing = [key for key in found if key not in cache]
+    batch = [key for key in missing if _can_batch_fixed_locator(*key)]
+    if len(batch) > 1:
+        fixed_root = str(Path(root).resolve())
+        for (commit, path), object_id in _fixed_blob_locations(fixed_root, batch).items():
+            key = (commit, path)
+            cache[key] = dict(commit=commit, path=path, sha256=_immutable_git_blob_sha(fixed_root, object_id))
+    for commit, path in missing:
+        key = (commit, path)
+        if key not in cache:
+            cache[key] = dict(commit=commit, path=path, sha256=fixed_git_blob_sha(root, *key))
+    return [cache[key] for key in found]
 
 
 def prefix_key(request):

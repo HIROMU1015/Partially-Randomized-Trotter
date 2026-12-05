@@ -1,4 +1,5 @@
 """Fixed input hashes follow the actual selected route, across repeated jobs."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -8,10 +9,28 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src'))
-from trottertracks.rpe_q3_coordinator import input_hashes
+from trottertracks.rpe_q3_coordinator import FixedGitBlobMissing, input_hashes
 
 
 class FixedRouteInputs(unittest.TestCase):
+    def test_fixed_locators_share_availability_probe_and_keep_blob_hashes(self):
+        source = subprocess.check_output(['git','rev-parse','HEAD'], cwd=ROOT, text=True).strip()
+        paths = ['AGENTS.md', 'PROJECT_MAP.md']
+        locators = [dict(commit=source, path=path) for path in paths]
+        request = dict(route=dict(kind='prdf_d2_split', sources=locators))
+        original = subprocess.check_output
+        with patch('trottertracks.rpe_q3_coordinator.subprocess.check_output', wraps=original) as git:
+            observed = input_hashes(ROOT, request)
+        probes = [args[0] for args, kwargs in git.call_args_list
+                  if '--batch-check=%(objectname) %(objecttype)' in args[0]]
+        self.assertEqual(len(probes), 1)
+        for locator, result in zip(locators, observed, strict=True):
+            raw = original(['git','show',locator['commit']+':'+locator['path']], cwd=ROOT)
+            self.assertEqual(result, dict(locator, sha256=hashlib.sha256(raw).hexdigest()))
+        locators.append(dict(commit=source, path='missing-fixed-input.json'))
+        with self.assertRaisesRegex(FixedGitBlobMissing, 'missing-fixed-input.json'):
+            input_hashes(ROOT, request)
+
     def test_unselected_route_does_not_require_foreign_input_and_cache_reuses_blob(self):
         source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
         request = dict(configuration_id='chosen', route=dict(kind='pauli_b_common_entry',

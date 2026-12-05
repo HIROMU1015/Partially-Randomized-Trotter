@@ -248,7 +248,7 @@ with tempfile.TemporaryDirectory(prefix='rpe-q3-live-') as directory:
 """
 
 
-def run_local_readiness_probe(command, payload, *, timeout=120):
+def run_local_readiness_probe(command, payload, *, timeout=120, stopped=None):
     """A timed-out read-only probe must not leave adapter/Git children behind."""
     if os.name != 'posix' or not payload.get('local_probe_group'):
         return subprocess.run(command,input=json.dumps(payload),text=True,
@@ -257,8 +257,22 @@ def run_local_readiness_probe(command, payload, *, timeout=120):
     process = subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE,text=True,start_new_session=True)
     try:
-        stdout, stderr = process.communicate(json.dumps(payload),timeout=timeout)
-    except subprocess.TimeoutExpired:
+        message = json.dumps(payload)
+        deadline = time.monotonic() + timeout
+        while True:
+            if stopped is not None and stopped():
+                raise InterruptedError('Local Q3 readiness probe stopped with its controller')
+            remaining = deadline-time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            try:
+                stdout, stderr = process.communicate(message,timeout=min(remaining, 1) if stopped else remaining)
+                break
+            except subprocess.TimeoutExpired:
+                if stopped is None:
+                    raise
+                message = None
+    except (InterruptedError, subprocess.TimeoutExpired):
         try:os.killpg(process.pid,signal.SIGKILL)
         except ProcessLookupError:pass
         try:process.communicate(timeout=5)
@@ -520,6 +534,11 @@ def accepts_probe(executor, host, policy, error):
 
 def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, targets=None):
     """Obtain real-input dry checks for new jobs before reserving a slot."""
+    def check_open():
+        if executor.state.closed:
+            raise InterruptedError('Q3 readiness probe stopped with its controller')
+
+    check_open()
     assignment = dict(job_id=job_id, method=request['method'], request=request,
                       request_sha256=Q.digest(request), source_manifest=executor.source_manifest)
     if executor.distributed.get('required_release'):
@@ -539,9 +558,11 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
                 Q.atomic_json(record.with_name('CONTROLLER_SCOPE.json'), dict(assignment=assignment, scope=hold))
         return dict(decision, decision_sha256=Q.digest(decision))
     assignment['input_hashes'] = controller_input_hashes(executor, request)
+    check_open()
     existing = {(row['commit'], row['path']) for row in assignment['input_hashes']}
     dependencies = [row for row in q3_input_dependencies(executor, request)
                     if (row['commit'], row['path']) not in existing]
+    check_open()
     configured = []
     # The manager selects the current operational transport separately from
     # the run's immutable PBS contract. Probe the same profile and Git view
@@ -574,6 +595,7 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
     def check_host(item):
         host, worker = item
         try:
+            check_open()
             anchors = [executor.computation_source, (request.get('route') or {}).get('view_commit')]
             provider = executor.distributed.get('live_q3_input_base')
             if provider:
@@ -619,7 +641,8 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
                 def invoke(data):
                     if getattr(executor,'local_pbs_horizon',None) and os.name=='posix':
                         data=dict(data,local_probe_group=True)
-                    checked = run_local_readiness_probe([sys.executable, '-B', '-c', _HOST_PROBE],data)
+                    options = {'stopped': lambda: executor.state.closed} if data.get('local_probe_group') else {}
+                    checked = run_local_readiness_probe([sys.executable, '-B', '-c', _HOST_PROBE],data,**options)
                     if checked.returncode:
                         if data.get('local_probe_group'):
                             try:
