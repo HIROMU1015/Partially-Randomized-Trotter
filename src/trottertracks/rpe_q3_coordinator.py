@@ -4,10 +4,10 @@ SSH supplies the connection boundary. This module never chooses scientific
 candidates, creates approvals, expires leases, or starts a numerical worker.
 """
 import base64
+from collections import OrderedDict
 from concurrent.futures import Future
 import errno
 import hashlib
-from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -95,41 +95,78 @@ def source_manifest(root, commit):
     return dict(commit=commit, files={p: fixed_file_sha(Path(root)/p) for p in paths})
 
 
-@lru_cache(maxsize=16384)
-def _immutable_git_blob_sha(root, object_id):
-    # Git objects are content-addressed. Keep the scientific SHA-256 of
-    # the complete blob, not just the Git (possibly SHA-1) object name.
-    blob = subprocess.check_output(['git','--no-replace-objects','cat-file','blob',object_id],cwd=root)
-    return hashlib.sha256(blob).hexdigest()
+def _read_git_blob_hashes(root, object_ids):
+    """Hash full blobs with one pack reader, keeping memory bounded per blob."""
+    hashes = {}
+    command = ['git', '--no-replace-objects', 'cat-file', '--batch']
+    with subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as git:
+        for object_id in object_ids:
+            name = object_id.encode('ascii')
+            git.stdin.write(name + b'\n')
+            git.stdin.flush()
+            header = git.stdout.readline().split()
+            if len(header) != 3 or header[:2] != [name, b'blob'] or not header[2].isdigit():
+                raise FixedGitBlobMissing('Fixed Git blob is unavailable: ' + object_id)
+            remaining = int(header[2])
+            sha = hashlib.sha256()
+            while remaining:
+                chunk = git.stdout.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise ValueError('Truncated fixed Git blob: ' + object_id)
+                remaining -= len(chunk)
+                sha.update(chunk)
+            if git.stdout.read(1) != b'\n':
+                raise ValueError('Missing fixed Git blob boundary: ' + object_id)
+            hashes[object_id] = sha.hexdigest()
+        git.stdin.close()
+        if git.wait():
+            raise subprocess.CalledProcessError(git.returncode, command)
+    return hashes
 
 
 _blob_reads = {}
 _blob_reads_lock = threading.Lock()
+_blob_hashes = OrderedDict()
+_BLOB_HASH_CACHE_SIZE = 16384
+
+
+def _shared_git_blob_hashes(root, object_ids):
+    """Claim the cold reads together and share their results with other requests."""
+    hashes, waiting, owned = {}, {}, {}
+    with _blob_reads_lock:
+        for object_id in dict.fromkeys(object_ids):
+            key = root, object_id
+            if key in _blob_hashes:
+                hashes[object_id] = _blob_hashes[key]
+                _blob_hashes.move_to_end(key)
+            elif key in _blob_reads:
+                waiting[object_id] = _blob_reads[key]
+            else:
+                owned[object_id] = _blob_reads[key] = Future()
+    if owned:
+        try:
+            hashes.update(_read_git_blob_hashes(root, owned))
+        except BaseException as error:
+            with _blob_reads_lock:
+                for object_id, reading in owned.items():
+                    reading.set_exception(error)
+                    del _blob_reads[root, object_id]
+            raise
+        else:
+            with _blob_reads_lock:
+                for object_id, reading in owned.items():
+                    key = root, object_id
+                    _blob_hashes[key] = hashes[object_id]
+                    reading.set_result(hashes[object_id])
+                    del _blob_reads[key]
+                while len(_blob_hashes) > _BLOB_HASH_CACHE_SIZE:
+                    _blob_hashes.popitem(last=False)
+    hashes.update((object_id, reading.result()) for object_id, reading in waiting.items())
+    return hashes
 
 
 def _shared_immutable_git_blob_sha(root, object_id):
-    """Let concurrent Q3 preflights share the same cold, exact object read."""
-    key = root, object_id
-    with _blob_reads_lock:
-        reading = _blob_reads.get(key)
-        if reading is None:
-            reading = _blob_reads[key] = Future()
-            first = True
-        else:
-            first = False
-    if not first:
-        return reading.result()
-    try:
-        value = _immutable_git_blob_sha(*key)
-    except BaseException as error:
-        reading.set_exception(error)
-        raise
-    else:
-        reading.set_result(value)
-        return value
-    finally:
-        with _blob_reads_lock:
-            del _blob_reads[key]
+    return _shared_git_blob_hashes(root, [object_id])[object_id]
 
 
 class FixedGitBlobMissing(ValueError):
@@ -178,8 +215,9 @@ def fixed_git_blob_hashes(root, locators):
     hashes = {}
     if len(batch) > 1:
         fixed_root = str(Path(root).resolve())
-        for key, object_id in _fixed_blob_locations(fixed_root, batch).items():
-            hashes[key] = _shared_immutable_git_blob_sha(fixed_root, object_id)
+        objects = _fixed_blob_locations(fixed_root, batch)
+        bodies = _shared_git_blob_hashes(fixed_root, objects.values())
+        hashes.update((key, bodies[object_id]) for key, object_id in objects.items())
     for key in keys:
         if key not in hashes:
             hashes[key] = fixed_git_blob_sha(root, *key)

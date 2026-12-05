@@ -1235,15 +1235,24 @@ def test_artifact_inventory_worker_sends_full_after_ack_loss(tmp_path,monkeypatc
     assert worker._artifact_inventory_payload()['cached_artifact_sha256']==hashes
 
 
-def test_fixed_git_blob_cache_keeps_full_sha_and_resolves_locator():
+def test_fixed_git_blob_cache_keeps_full_sha_and_resolves_locator(monkeypatch):
+    from collections import OrderedDict
     from trottertracks import rpe_q3_coordinator as Q
     commit = W.head(ROOT)
     path = 'AGENTS.md'
     expected = hashlib.sha256(subprocess.check_output(['git','show',commit+':'+path],cwd=ROOT)).hexdigest()
-    Q._immutable_git_blob_sha.cache_clear()
+    monkeypatch.setattr(Q, '_blob_hashes', OrderedDict())
+    reads = []
+    original = Q._read_git_blob_hashes
+
+    def read(root, objects):
+        reads.append(tuple(objects))
+        return original(root, objects)
+
+    monkeypatch.setattr(Q, '_read_git_blob_hashes', read)
     assert Q.fixed_git_blob_sha(ROOT,commit,path)==expected
     assert Q.fixed_git_blob_sha(ROOT,commit,path)==expected
-    assert Q._immutable_git_blob_sha.cache_info().hits==1
+    assert len(reads) == 1
 
 
 def test_concurrent_fixed_blob_read_keeps_single_exact_result_and_retries_errors(monkeypatch):
@@ -1261,16 +1270,16 @@ def test_concurrent_fixed_blob_read_keeps_single_exact_result_and_retries_errors
             sharing.set()
             return super().result(timeout)
 
-    def read(root, object_id):
-        reads.append((root, object_id))
+    def read(root, objects):
+        reads.append((root, *objects))
         reading.set()
         assert release.wait(5)
         if len(reads) == 1:
             raise OSError('temporary fixture read error')
-        return 'f' * 64
+        return {object_id: 'f' * 64 for object_id in objects}
 
     monkeypatch.setattr(Q, 'Future', ObservedFuture)
-    monkeypatch.setattr(Q, '_immutable_git_blob_sha', read)
+    monkeypatch.setattr(Q, '_read_git_blob_hashes', read)
     key = ('fixture-root', 'a' * 40)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(Q._shared_immutable_git_blob_sha, *key)
@@ -1289,6 +1298,7 @@ def test_concurrent_fixed_blob_read_keeps_single_exact_result_and_retries_errors
 
 
 def test_assignment_verifies_fixed_inputs_with_one_git_locator_read(tmp_path, monkeypatch):
+    from collections import OrderedDict
     import pytest
     from trottertracks import rpe_q3_coordinator as Q
     profile, assignment = fixture(str(tmp_path))
@@ -1304,11 +1314,23 @@ def test_assignment_verifies_fixed_inputs_with_one_git_locator_read(tmp_path, mo
         calls.append(tuple(locators))
         return original(root, locators)
     monkeypatch.setattr(Q, '_fixed_blob_locations', resolve)
+    monkeypatch.setattr(Q, '_blob_hashes', OrderedDict())
+    original_popen = subprocess.Popen
+    body_calls = []
+
+    def popen(command, *args, **kwargs):
+        if command == ['git', '--no-replace-objects', 'cat-file', '--batch']:
+            body_calls.append(command)
+        return original_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'Popen', popen)
     assert W.validate_assignment(profile, assignment)['request_id'] == assignment['job_id']
     assert calls == [tuple((commit, path) for path in paths)]
+    assert len(body_calls) == 1
     assignment['input_hashes'][1]['sha256'] = '0' * 64
     with pytest.raises(ValueError, match='Fixed input hash differs: PROJECT_MAP.md'):
         W.validate_assignment(profile, assignment)
+    assert len(body_calls) == 1
     with pytest.raises(Q.FixedGitBlobMissing, match='missing'):
         Q.fixed_git_blob_hashes(ROOT, [(commit, paths[0]), (commit, 'missing')])
 
