@@ -21,7 +21,7 @@ def main():
     context.bind(fixed, source)
     path = ROOT/'scripts'/entry
     sys.argv = [str(path), *args]
-    if args == ['--check-imports']:
+    if args in (['--check-imports'], ['--check-imports', '--check-q3-storage-profile']):
         # The ordinary entry imports the optimizer; the rest are loaded
         # lazily during preparation, selection and dispatch.
         import importlib
@@ -43,6 +43,10 @@ def main():
         from trottertracks import pr_candidate_completion, rpe_pbs_attempt_control
         if pr_candidate_completion.ROOT != context.fixed_root:
             raise ValueError('Common PBS preparation evidence root differs')
+        if '--check-q3-storage-profile' in args:
+            from trottertracks.rpe_pbs_offline import verify_q3_storage_adapter
+
+            verify_q3_storage_adapter(json.load(sys.stdin))
         print(json.dumps(dict(status='PASS', source=source, fixed_root=str(context.fixed_root),
                               entry=entry, imports=[m.__name__ for m in modules],
                               controller_rollover_protocol=rpe_pbs_attempt_control.CONTROLLER_ROLLOVER_PROTOCOL)))

@@ -2728,6 +2728,87 @@ def test_h4_large_shot_adapter_migrates_settled_round_at_normal_part_start(tmp_p
     assert after['executor']['distributed']['local_worker']['route_profiles'][0]['profile']['adapter_manifest']==O._H4_LARGE_SHOT_MANIFEST
 
 
+@pytest.mark.parametrize('system, kind, helper', [
+    ('H4', 'pf_b_pf6', 'src/trottertracks/rpe_q3_evidence.py'),
+    ('H6', 'hchain_scoped_q3', 'scripts/rpe_hchain_q3.py'),
+])
+def test_q3_storage_release_only_rebinds_the_selected_adapter(tmp_path, monkeypatch, system, kind, helper):
+    import rpe_pbs_file_assignment as assignment
+    from trottertracks import rpe_pbs_offline as offline
+    from trottertracks import rpe_host_profiles as hosts
+
+    plan = independent_fixture(tmp_path/'run')
+    plan['problem']['problem'] = {'system': system}
+    unit = offline.pbs_units(plan)[0]
+    fixed = offline.restrict_round(plan, offline.unit_members(plan, unit))
+    if system == 'H6':
+        fixed['hchain'] = plan['round']['hchain'] = {'case_ids': ['fixed-case']}
+        fixed['executor']['distributed']['hchain_compressed_proof'] = True
+        monkeypatch.setattr(offline, 'restrict_round', lambda *_: deepcopy(fixed))
+
+    part = tmp_path/'part'
+    part.mkdir()
+    wrapper = 'scripts/run_rpe_optimizer_q3_job.py'
+    original = {'adapter_root': '/old-adapter', 'adapter_manifest': {
+        'commit': 'b'*40, 'files': {wrapper: '1'*64, helper: '2'*64}}}
+    replacement = {'adapter_root': '/new-adapter', 'adapter_manifest': {
+        'commit': 'c'*40, 'files': {wrapper: '1'*64, helper: '3'*64}}}
+    upgrade = dict(replacement, route_kind=kind, previous_commit='b'*40)
+    unaffected = {'route_kind': 'prdf_d2_common_entry', 'profile': {'host_id': 'pbs0', **original}}
+    profile = {
+        'host_id': 'pbs0', 'slots': 4, 'dp_workers': 2, 'root': '/fixed-science', 'slot_policy': {},
+        'route_profiles': [unaffected],
+        'pbs': {'worker_root': str(ROOT), 'worker_source': 'a'*40, 'offline_common_controller': True},
+    }
+    if system == 'H4':
+        profile['route_profiles'].append({
+            'route_kind': kind, 'view_commit': offline._H4_PF_VIEW, 'profile': {
+                'host_id': 'pbs0', 'root': '/fixed-PF-science', **original}})
+    else:
+        profile['pbs']['offline_controller_overlay'] = {
+            'base_source': plan['settings']['source'], 'q3_adapter': original}
+    problem, before = offline.part_documents(plan, unit, profile, part)
+    atomic(part/'PROBLEM.json', problem)
+    atomic(part/'ROUND.json', before)
+    atomic(part/'STOP_REQUESTED.json', {'reason': 'PBS_BLOCK_HANDOFF'})
+    owned = part/'worker'/'job'/'attempt'/'WORKER_PROFILE.json'
+    owned.parent.mkdir(parents=True)
+    atomic(owned, original)
+
+    update = {'worker_source': 'd'*40, 'worker_root': str(ROOT), 'q3_storage_adapter': upgrade}
+    with pytest.raises(ValueError, match='live controller update'):
+        assignment.validate_release_update(dict(update, keep_running_attempts=True))
+    spec = {'profile': profile, 'transport_root': str(ROOT)}
+    successor = assignment.updated_worker_spec(spec, 'e'*32, update)['profile']
+    checks = []
+    monkeypatch.setattr(hosts, 'validate_adapter_profile', lambda target: checks.append(target))
+    offline.verify_q3_storage_adapter(successor)
+    assert [checked['adapter_manifest'] for checked in checks] == [replacement['adapter_manifest']]
+    wrong = deepcopy(successor)
+    wrong['pbs']['q3_storage_adapter']['previous_commit'] = 'f'*40
+    with pytest.raises(ValueError, match='does not match the fixed route adapter'):
+        offline.verify_q3_storage_adapter(wrong)
+
+    search = object.__new__(OfflineSearch)
+    search.plan, search.profile, search.independent = plan, successor, True
+    search.claim, search.slots, search.environment = None, 4, {}
+    search._entry = lambda: ROOT/'scripts/run_rpe_schedule_search.py'
+    search._recover_fixed_input_failure = lambda *_: None
+    search._controller_command = lambda _: ['artificial']
+    search.popen = lambda *args, **kwargs: SimpleNamespace()
+    assert search._start_part(part, unit, 4)
+    after = read(part/'ROUND.json')
+    worker = after['executor']['distributed']['local_worker']
+    assert worker['root'] == '/fixed-science'
+    assert worker['route_profiles'][0] == before['executor']['distributed']['local_worker']['route_profiles'][0]
+    installed = worker['route_profiles'][1]['profile'] if system == 'H4' else worker
+    assert {key: installed[key] for key in replacement} == replacement
+    assert read(part/'PROBLEM.json') == problem
+    assert read(owned) == original
+    assert after['max_new_q3_per_method'] == before['max_new_q3_per_method']
+    assert read(next((part/'technical-stop-history').glob('ROUND.before-transport-*.json'))) == before
+
+
 def test_independent_common_hchain_start_selects_only_sibling_peer_resources(tmp_path,monkeypatch):
     from copy import deepcopy
     from trottertracks import rpe_pbs_offline as O

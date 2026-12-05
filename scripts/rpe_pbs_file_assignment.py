@@ -112,6 +112,13 @@ def validate(root, spec, plan):
                 or Path(pbs['worker_root']) != Path(spec['transport_root'])
                 or set(overlay) - {'base_source','q3_adapter'}):
             raise ValueError('Invalid common controller release binding')
+    if 'q3_storage_adapter' in pbs:
+        adapter = pbs['q3_storage_adapter']
+        validate_q3_storage_adapter(adapter)
+        expected_route = 'hchain_scoped_q3' if plan['round'].get('hchain') else 'pf_b_pf6'
+        if (not pbs.get('offline_common_controller') or adapter['route_kind'] != expected_route
+                or expected_route == 'pf_b_pf6' and plan['problem']['problem'].get('system') != 'H4'):
+            raise ValueError('Q3 storage update does not match the fixed PBS plan')
     reference = pbs['offline_plan']
     if (reference['sha256'] != hashlib.sha256(encode(plan)).hexdigest()
             or Path(reference['path']) != root/'offline-plans'/(reference['sha256']+'.json')
@@ -218,10 +225,15 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
     if pbs.get('offline_common_controller'):
         common_root = Path(pbs['worker_root'])
         entry = ('run_rpe_method_optimizer.py' if plan['round'].get('hchain') else 'run_rpe_schedule_search.py')
+        options = ['--check-imports']
+        probe = {}
+        if 'q3_storage_adapter' in pbs:
+            options.append('--check-q3-storage-profile')
+            probe['input'] = json.dumps(spec['profile'])
         result = subprocess.run([settings['interpreter'], '-B', str(common_root/'scripts/run_rpe_pbs_controller.py'),
-                        str(code), spec['profile']['pbs']['worker_source'], entry, '--check-imports'],
+                        str(code), spec['profile']['pbs']['worker_source'], entry, *options],
                        check=True, timeout=30, text=True,
-                       stdout=subprocess.PIPE if controller_rollover else subprocess.DEVNULL)
+                       stdout=subprocess.PIPE if controller_rollover else subprocess.DEVNULL, **probe)
         if controller_rollover:
             from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_PROTOCOL
 
@@ -1168,12 +1180,36 @@ def runtime_inputs(update):
     return files, locators
 
 
+def validate_q3_storage_adapter(adapter):
+    if (not isinstance(adapter, dict)
+            or set(adapter) != {'route_kind', 'previous_commit', 'adapter_root', 'adapter_manifest'}
+            or adapter['route_kind'] not in ('hchain_scoped_q3', 'pf_b_pf6')
+            or not isinstance(adapter['previous_commit'], str)
+            or not re.fullmatch(r'[0-9a-f]{40}', adapter['previous_commit'])
+            or not isinstance(adapter['adapter_root'], str)
+            or not Path(adapter['adapter_root']).is_absolute()):
+        raise ValueError('Invalid fixed Q3 storage adapter')
+    manifest = adapter['adapter_manifest']
+    if (not isinstance(manifest, dict) or set(manifest) != {'commit', 'files'}
+            or not isinstance(manifest['commit'], str) or not re.fullmatch(r'[0-9a-f]{40}', manifest['commit'])
+            or manifest['commit'] == adapter['previous_commit'] or not isinstance(manifest['files'], dict)):
+        raise ValueError('Invalid Q3 storage adapter manifest')
+    required = ('scripts/rpe_hchain_q3.py' if adapter['route_kind'] == 'hchain_scoped_q3'
+                else 'src/trottertracks/rpe_q3_evidence.py')
+    if (not {'scripts/run_rpe_optimizer_q3_job.py', required} <= manifest['files'].keys()
+            or any(not isinstance(name, str) or not name or str(PurePosixPath(name)) != name
+                   or PurePosixPath(name).is_absolute() or '..' in PurePosixPath(name).parts
+                   or not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha)
+                   for name, sha in manifest['files'].items())):
+        raise ValueError('Q3 storage adapter source hashes are incomplete')
+
+
 def validate_release_update(update):
     """Only transport, queue supply and explicit storage watermarks may change."""
     if (not isinstance(update, dict)
             or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
                               'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit',
-                              'keep_running_attempts', 'runtime_inputs'}
+                              'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
@@ -1182,6 +1218,8 @@ def validate_release_update(update):
             or set(update) - {'runtime_inputs'} != {'worker_source','worker_root','keep_running_attempts'}):
         raise ValueError('A live controller update changes only the controller and its local poller')
     runtime_inputs(update)
+    if 'q3_storage_adapter' in update:
+        validate_q3_storage_adapter(update['q3_storage_adapter'])
     if 'launcher' in update:
         launcher = update['launcher']
         if (not isinstance(launcher, dict) or set(launcher) != {'path', 'sha256'}
@@ -1238,6 +1276,8 @@ def updated_worker_spec(before, token, update, *, peers=None):
     if pbs.get('offline_common_controller') is not True:
         raise ValueError('Release update requires an already selected common controller')
     pbs.update(worker_source=update['worker_source'], worker_root=update['worker_root'])
+    if 'q3_storage_adapter' in update:
+        pbs['q3_storage_adapter'] = deepcopy(update['q3_storage_adapter'])
     if 'storage_limit' in update:
         quota = result['profile'].get('storage_limit')
         if (not isinstance(quota,dict) or not quota.get('roots')
@@ -1315,7 +1355,9 @@ def request_release_drain(plan_path, sessions, update):
         physical = release_binding(root, host, binding, start)
         # Validate this release against every fixed profile before stopping
         # even a single worker.
-        released_worker_spec(spec, token, physical, update)
+        target = released_worker_spec(spec, token, physical, update)
+        if 'q3_storage_adapter' in update:
+            validate(root, target, plan)
         rows[host] = (directory, spec, physical, pilot.session_pool(root,binding))
     if len({row[3] for row in rows.values()}) != len(rows):
         raise ValueError('Release drain reservations overlap')
@@ -1326,7 +1368,7 @@ def request_release_drain(plan_path, sessions, update):
     for host,(directory,spec,physical,pool) in rows.items():
         target = released_worker_spec(spec,spec['token'],physical,update)
         key = (target['python'], update['worker_source'], target['transport_root'])
-        if key not in checked:
+        if key not in checked or 'q3_storage_adapter' in update:
             if rolling:
                 verify_assignment_runtime(target,plan,controller_rollover=True)
             else:

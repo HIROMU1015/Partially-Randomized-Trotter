@@ -1062,6 +1062,41 @@ def migrate_h4_large_shot_pf_adapter(previous, current):
             a.update(adapter_root=b['adapter_root'],adapter_manifest=deepcopy(b['adapter_manifest']))
 
 
+def bind_q3_storage_adapter(profile, update):
+    """Replace only the named Q3 adapter, keeping the fixed evaluation profile."""
+    kind = update['route_kind']
+    targets = [rule['profile'] for rule in profile.get('route_profiles', ())
+               if rule.get('route_kind') == kind and not rule.get('horizon_risk_commit')
+               and (kind != 'pf_b_pf6' or _h4_legacy_pf_rule(rule))]
+    if kind == 'hchain_scoped_q3' and not targets:
+        targets = [profile]
+    replacement = {key: update[key] for key in ('adapter_root', 'adapter_manifest')}
+    if not targets:
+        raise ValueError('Q3 storage update does not match the fixed route adapter')
+    for target in targets:
+        if all(target.get(key) == value for key, value in replacement.items()):
+            continue
+        previous = target.get('adapter_manifest') or {}
+        if (previous.get('commit') != update['previous_commit']
+                or set(previous.get('files', ())) - replacement['adapter_manifest']['files'].keys()):
+            raise ValueError('Q3 storage update does not match the fixed route adapter')
+    for target in targets:
+        target.update(deepcopy(replacement))
+    return targets
+
+
+def verify_q3_storage_adapter(profile):
+    """Check the proposed fixed adapter before draining the reservation."""
+    from .rpe_host_profiles import validate_adapter_profile
+
+    selected = deepcopy(profile)
+    pbs = selected['pbs']
+    if existing := (pbs.get('offline_controller_overlay') or {}).get('q3_adapter'):
+        selected.update(existing)
+    for target in bind_q3_storage_adapter(selected, pbs['q3_storage_adapter']):
+        validate_adapter_profile(target)
+
+
 # This pinned H8 provider already implements a two-axis fork using the
 # reserved CPU slot; no change to compiler, path seeds or fixed provider.
 _H8_PARALLEL_PRICE_SOURCE = '9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
@@ -1166,6 +1201,10 @@ def part_documents(plan, part, profile, path):
             # The existing adapter profile validates its own fixed checkout and
             # bytes at readiness and launch; the request SOURCE stays pinned.
             selected.update(deepcopy(adapter))
+        if storage_adapter := nested.get('q3_storage_adapter'):
+            if common_root is None:
+                raise ValueError('Q3 storage update requires the common controller')
+            bind_q3_storage_adapter(selected, storage_adapter)
         if selected.get('storage_limit') and nested.get('independent_storage_sample'):
             selected['storage_limit']['parent_compute_sample'] = nested['independent_storage_sample']
             if overlay.get('worker_script'):
@@ -2433,12 +2472,18 @@ class OfflineSearch:
                                     old_quota[key] = deepcopy(new_quota[key])
                                 else:
                                     old_quota.pop(key, None)
-                    if spec.get('hchain') and (adapter := (self.profile.get('pbs', {}).get('offline_controller_overlay') or {}).get('q3_adapter')):
+                    pbs = self.profile.get('pbs', {})
+                    storage_adapter = pbs.get('q3_storage_adapter')
+                    if (not storage_adapter and spec.get('hchain')
+                            and (adapter := (pbs.get('offline_controller_overlay') or {}).get('q3_adapter'))):
                         for old_profile,new_profile in ((settings['local_worker'],current['local_worker']),
                                 (settings['preparation_profiles']['local'],current['preparation_profiles']['local'])):
                             if any(new_profile.get(key) != value for key,value in adapter.items()):
                                 raise ValueError('Selected Q3 adapter differs from the resumed profile')
                             old_profile.update(deepcopy(adapter))
+                    if storage_adapter:
+                        bind_q3_storage_adapter(settings['local_worker'], storage_adapter)
+                        bind_q3_storage_adapter(settings['preparation_profiles']['local'], storage_adapter)
                     if migrated == data:
                         archive = path/'technical-stop-history'/('ROUND.before-transport-'+digest(previous)[:12]+'.json')
                         archive.parent.mkdir(exist_ok=True)
