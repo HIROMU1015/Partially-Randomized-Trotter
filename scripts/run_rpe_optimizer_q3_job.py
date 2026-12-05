@@ -301,12 +301,13 @@ def finite_support_outcome(request, case, inputs, route, out, source, metadata, 
         evidence.parent.mkdir()
         write(evidence, dict(input_sha256=fingerprint, certificates=certificates))
         stage(out, 'SCIENTIFIC_ROUTE_RETURNED', evaluator=kernel.SCHEMA)
-    elif not (evidence.is_file() and (out/'OUTCOME.json').is_file()):
+    elif not (EVIDENCE.proof_path(evidence).is_file() and (out/'OUTCOME.json').is_file()):
         return dict(status='UNKNOWN', reason='NO_WORKER_ARTIFACT_TO_COLLECT', scientific_evaluation_calls=0,
                     MSE_lower=None, MSE_upper=None, identity=None)
     elif json.loads((out/'CASE_INPUTS.json').read_text()) != inputs:
         raise ValueError('Collected finite support case inputs differ')
-    observed = json.loads(evidence.read_text())
+    proof = EVIDENCE.read_proof(evidence)
+    observed = json.loads(proof)
     if observed['input_sha256'] != fingerprint:
         raise ValueError('Finite support evidence inputs differ')
     certificates = observed['certificates']
@@ -319,7 +320,7 @@ def finite_support_outcome(request, case, inputs, route, out, source, metadata, 
                           signal_packet=case['signal_packet'], allocation=case['allocation']['shots'],
                           evaluation_target=case['evaluation_target'], contract_matches=True)
     outcome = dict(report, evaluator=kernel.SCHEMA, identity=identity_value, scientific_evaluation_calls=1,
-                   evidence_sha256=hashlib.sha256(evidence.read_bytes()).hexdigest())
+                   evidence_sha256=hashlib.sha256(proof).hexdigest())
     if mode == 'collect':
         original = json.loads((out/'OUTCOME.json').read_text())
         if any(original.get(key) != value for key, value in outcome.items()):
@@ -526,10 +527,10 @@ def outcome_from(view, request, case, inputs, r, out, source, supervision=None):
             bad = not gate['all_exit_codes_zero'] or supervision.get('errors') or supervision.get('monitor_errors')
         else:
             bad = True  # An artifact alone cannot prove that its worker exited cleanly.
-        result = json.loads((folder / 'RESULT.json').read_text())
+        artifacts = EVIDENCE.ValidatorDirectory(folder)
+        result = json.loads((artifacts / 'RESULT.json').read_text())
         if result.get('status') == 'UNKNOWN':
             raise ValueError('Worker reported UNKNOWN: ' + str(result.get('reason')))
-        artifacts = EVIDENCE.ValidatorDirectory(folder)
         value = r.validate(case, inputs, artifacts if artifacts.payloads else folder, source)
         status = 'UNKNOWN' if bad else value['status']
         return dict(status=status, reason='SUPERVISOR_OR_PROCESS_GATE' if bad else None,
@@ -746,7 +747,7 @@ def main():
                 if getattr(r, 'source_resolution', None) is not None:
                     outcome['source_resolution'] = r.source_resolution
             elif a.mode == 'collect':
-                if not (out / case['label'] / 'RESULT.json').exists() or not (out / 'SOURCE.json').exists():
+                if not EVIDENCE.proof_path(out / case['label'] / 'RESULT.json').is_file() or not (out / 'SOURCE.json').is_file():
                     outcome = dict(status='UNKNOWN', reason='NO_WORKER_ARTIFACT_TO_COLLECT', MSE_lower=None, MSE_upper=None,
                                    scientific_evaluation_calls=0, identity=None)
                 else:
@@ -777,7 +778,10 @@ def main():
     write(out / name, outcome)
     if kind != 'artificial' and a.mode == 'execute' and outcome['status'] in EVIDENCE.COMPLETE:
         try:
-            if EVIDENCE.compact(out / case['label'], out / name):
+            if kind == 'pf_b_pf6':
+                if EVIDENCE.compact_pf_proof(out / case['label'], out / name, finite_support=finite_support):
+                    stage(out, 'Q3_PF_PROOF_COMPRESSED')
+            elif EVIDENCE.compact(out / case['label'], out / name):
                 stage(out, 'Q3_SIDECARS_COMPACTED')
         except (OSError, ImportError, ValueError, KeyError) as exc:
             stage(out, 'Q3_CHECKPOINTS_RETAINED', reason=str(exc))

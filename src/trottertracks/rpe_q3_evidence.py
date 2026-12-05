@@ -1,10 +1,11 @@
-"""Lossless optimizer-only storage for sidecars embedded in a completed Q3 result."""
+"""Lossless optimizer storage for completed Q3 proofs and sidecars."""
 from contextlib import closing, contextmanager
 import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
+import tempfile
 from unittest.mock import patch
 import zlib
 
@@ -87,12 +88,32 @@ def verified_sidecars(result_bytes, witness):
     return payloads
 
 
+def proof_path(path):
+    if path.is_file():
+        return path
+    return path.with_suffix(path.suffix + '.gz')
+
+
+def read_proof(path):
+    saved = proof_path(path)
+    if saved == path:
+        return path.read_bytes()
+    try:
+        with gzip.open(saved, 'rb') as stream:
+            return stream.read()
+    except (EOFError, zlib.error) as exc:
+        raise ValueError(f'Corrupt Q3 gzip proof: {saved}') from exc
+
+
 class ReadableArtifact:
-    def __init__(self, data):
-        self.data = data
+    def __init__(self, path, data):
+        self.path, self.data = path, data
 
     def read_text(self):
         return self.data.decode()
+
+    def relative_to(self, root):
+        return self.path.relative_to(root)
 
 
 class ValidatorDirectory:
@@ -100,17 +121,76 @@ class ValidatorDirectory:
     def __init__(self, folder):
         self.folder = folder
         self.payloads = {}
+        for name in ('RESULT.json', 'FINITE_SUPPORT.json'):
+            path = folder / name
+            saved = proof_path(path)
+            if saved != path and saved.is_file():
+                self.payloads[name] = read_proof(path)
         if (folder / CHECKPOINTS).is_file():
-            self.payloads = checkpoints(folder)
+            self.payloads.update(checkpoints(folder))
         elif (folder / WITNESS).is_file():
-            self.payloads = verified_sidecars((folder / 'RESULT.json').read_bytes(),
-                                             json.loads((folder / WITNESS).read_bytes()))
+            raw = self.payloads.get('RESULT.json')
+            if raw is None:
+                raw = (folder / 'RESULT.json').read_bytes()
+            self.payloads.update(verified_sidecars(raw, json.loads((folder / WITNESS).read_bytes())))
 
     def __truediv__(self, filename):
         path = self.folder / filename
         if path.is_file() or filename not in self.payloads:
             return path
-        return ReadableArtifact(self.payloads[filename])
+        return ReadableArtifact(path, self.payloads[filename])
+
+
+def publish_bytes(path, data):
+    """Publish one durable file without replacing a previous copy."""
+    with tempfile.NamedTemporaryFile(dir=path.parent) as pending:
+        pending.write(data)
+        pending.flush()
+        os.fsync(pending.fileno())
+        try:
+            os.link(pending.name, path)
+        except FileExistsError:
+            if path.is_symlink() or path.read_bytes() != data:
+                raise ValueError(f'Existing Q3 storage artifact differs: {path}')
+
+
+def compact_pf_proof(folder, outcome_path, *, finite_support):
+    """Compress a completed PF proof before the worker transfers its attempt."""
+    source = folder / ('FINITE_SUPPORT.json' if finite_support else 'RESULT.json')
+    if source.is_symlink() or not source.is_file():
+        return False
+    raw = source.read_bytes()
+    compressed = gzip.compress(raw, compresslevel=3, mtime=0)
+    if len(compressed) >= len(raw):
+        return False
+
+    sidecars = {}
+    if not finite_support:
+        expected = {name: encode(value) for name, value in source_sidecars(json.loads(raw)).items()}
+        if all((folder / name).is_file() and not (folder / name).is_symlink()
+               and (folder / name).read_bytes() == payload for name, payload in expected.items()):
+            sidecars = expected
+
+    destination = source.with_suffix(source.suffix + '.gz')
+    if gzip.decompress(compressed) != raw:
+        raise ValueError('Compressed Q3 proof bytes differ')
+    publish_bytes(destination, compressed)
+    if sidecars:
+        receipt = dict(schema=SCHEMA, result_sha256=sha(raw),
+                       sha256={name: sha(payload) for name, payload in sidecars.items()})
+        publish_bytes(folder / WITNESS, encode(receipt))
+    with outcome_path.open('rb') as stream:
+        os.fsync(stream.fileno())
+    for directory in (outcome_path.parent, folder):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    source.unlink()
+    for name in sidecars:
+        (folder / name).unlink()
+    return True
 
 
 def compact(folder, outcome_path):

@@ -1,5 +1,6 @@
 """Artificial Q3 artifacts through the ordinary worker adapter and pinned validator."""
 from contextlib import nullcontext, redirect_stdout
+import gzip
 import importlib.util
 import io
 import json
@@ -68,14 +69,14 @@ class EvidenceTests(unittest.TestCase):
             proc.join(15)
             self.assertEqual(proc.exitcode, 0)
             row = dict(exitcode=0, signal=None)
-            if kind == 'pauli_b_common_entry':
+            if kind in ('pauli_b_common_entry', 'pf_b_pf6'):
                 (out/'PROCESS_EXITS_fixture.jsonl').write_text(json.dumps(dict(children=[row]))+'\n')
             return dict(receipts=[{}], errors=[], monitor_errors=[], process_exitcodes=[row])
 
         validate=A.pinned_validator(ROOT,SimpleNamespace(assess=lambda *_:dict(status=A.PASS)),lambda value:value)
         route=SimpleNamespace(metadata=lambda _:None, runtime=None, installed=lambda _:nullcontext(),
                 supervise=supervise, bounds=lambda _:dict(maximum_round_outcomes=1,verification_pairs_upper=1,
-                transition_pairs_upper=1), validate=validate,evidence_writer=writer)
+                transition_pairs_upper=1), validate=validate,evidence_writer=None if kind=='pf_b_pf6' else writer)
         request=dict(request_id=label,configuration_id='cfg',route=dict(kind=kind,view=str(ROOT),view_commit='fixture'),
                      execution_profile=dict(compact_q3_evidence=compact))
         request_path=output.parent/(output.name+'_request.json')
@@ -160,6 +161,74 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(result['status'],'UNKNOWN')
             self.assertIn('checksum differs',result['reason'])
             self.assertEqual((out/'OUTCOME.json').read_bytes(),original)
+
+    def test_pf_proof_gzip_collect_and_export_keep_exact_legacy_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            legacy, target = folder/'legacy', folder/'gzip'
+            kind = 'pf_b_pf6'
+            with patch.object(E, 'compact_pf_proof', return_value=False):
+                self.assertEqual(self.exercise(legacy, kind, False)[0], 0)
+            self.assertEqual(self.exercise(target, kind, False)[0], 0)
+            case = target/'fixture-job'
+            self.assertTrue((case/'RESULT.json.gz').is_file())
+            self.assertFalse((case/'RESULT.json').exists())
+            self.assertFalse(any((case/name).exists() for name in E.SIDECARS))
+
+            export = folder/'export'
+            self.assertEqual(self.exercise(target, kind, False, 'export-evidence', export_directory=export)[0], 0)
+            for name in E.SIDECARS | {'RESULT.json'}:
+                self.assertEqual((export/name).read_bytes(), (legacy/'fixture-job'/name).read_bytes())
+            for out in (legacy, target):
+                status, recovered = self.exercise(out, kind, False, 'collect')
+                original = (out/'OUTCOME.json').read_bytes()
+                self.assertEqual((status, recovered['status']), (0, A.PASS))
+                self.assertEqual(recovered['MSE_upper'], 1)
+                self.assertEqual(recovered['original_outcome_sha256'], E.sha(original))
+
+    def test_pf_distinct_and_unfinished_sidecars_remain_original(self):
+        for fault, status, proof in (('extra_sidecar', A.PASS, True), ('interrupted', 'UNKNOWN', False),
+                                     ('bad_api', 'UNKNOWN', False)):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)/'attempt'
+                _, report = self.exercise(out, 'pf_b_pf6', False, fault=fault)
+                self.assertEqual(report['status'], status)
+                case = out/'fixture-job'
+                self.assertEqual((case/'RESULT.json.gz').is_file(), proof)
+                self.assertFalse((case/E.WITNESS).exists())
+                self.assertTrue((case/'API_RETURN.json').is_file())
+                if fault == 'extra_sidecar':
+                    self.assertEqual((case/'PARTIAL_LEMMA.json').read_bytes(),
+                                     E.encode(dict(audit='other worker evidence')))
+
+    def test_pf_finite_support_collect_checks_original_certificate_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            case = dict(label='fixture-job', signal_packet='packet', allocation=dict(shots=[]),
+                        evaluation_target='target')
+            request = dict(configuration_id='candidate')
+            inputs = dict(template_source='synthetic', statistical_contract={}, options=dict(probability_rule='rule'),
+                          adopted_evaluation={})
+            source = dict(source='synthetic')
+            binding = dict(total_configuration={'id': 'configuration'}, id='binding')
+            report = dict(status=A.PASS, MSE_lower=0, MSE_upper=1)
+            kernel = SimpleNamespace(SCHEMA='synthetic', evaluate=lambda *_, **__: dict(
+                report, certificate=dict(loss_cap=1, padding='proof'*128)), _decode=int,
+                combine=lambda *_, **__: report)
+            route = SimpleNamespace(binding=SimpleNamespace(Q=SimpleNamespace(D=None, loss_range=lambda *_: [1])))
+            A.write(out/'CASE_INPUTS.json', inputs)
+            with (patch.object(A, 'finite_support_kernel', return_value=kernel),
+                  patch.object(A, 'finite_support_input', return_value=([], 1., 0., 1))):
+                args = (request, case, inputs, route, out, source, (binding, None))
+                complete = A.finite_support_outcome(*args, 'execute')
+                outcome = out/'OUTCOME.json'
+                A.write(outcome, complete)
+                self.assertTrue(E.compact_pf_proof(out/case['label'], outcome, finite_support=True))
+                proof = out/case['label']/'FINITE_SUPPORT.json.gz'
+                with gzip.open(proof, 'rb') as stream:
+                    self.assertEqual(E.sha(stream.read()), complete['evidence_sha256'])
+                recovered = A.finite_support_outcome(*args, 'collect')
+                self.assertEqual(recovered, dict(complete, original_outcome_sha256=E.sha(outcome.read_bytes())))
 
 
 if __name__=='__main__':
