@@ -3035,9 +3035,14 @@ class WidthDriver:
                               (13 in scaled_settings(search['scaled_shots'])['M']
                                or (exploratory and shortlist.get('PR_DF'))) else None)
                 parallel_families = runtime is not None and search.get('controller_parallel') is True
+                warm_history = (independent and reuse_installation and prior_installation is None
+                                and hasattr(comp, 'prefetch_preparation_history'))
                 preparation_pool=ThreadPoolExecutor(max_workers=1 + bool(pf_enabled)
-                    + bool(df_context is not None or live_price_watch and df_enabled()) + parallel_families)
+                    + bool(df_context is not None or live_price_watch and df_enabled()) + parallel_families
+                    + warm_history)
                 stopped = lambda: stop_preparation.is_set() or user_stopped()
+                if warm_history:
+                    preparation_pool.submit(comp.prefetch_preparation_history, stop_requested=stopped)
                 notify_df = prepare_options.get('announce_ready')
                 df_future = None
                 if df_context is not None:

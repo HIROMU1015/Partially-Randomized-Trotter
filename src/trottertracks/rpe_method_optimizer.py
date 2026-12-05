@@ -1520,7 +1520,7 @@ def run_generator(root, g, items):
         return json.loads(out.read_text())
 
 
-def _read_price_registry_batch(reader, locators):
+def _read_price_registry_batch(reader, locators, *, timeout=None, fallback=True):
     """Read small immutable metadata documents with one Git pack lookup.
 
     This is a routing/metadata optimization; non-blob responses or an
@@ -1536,7 +1536,7 @@ def _read_price_registry_batch(reader, locators):
         if any('\n' in value or '\r' in value for value in expressions):
             raise ValueError('Non-line Git blob locator')
         raw = subprocess.check_output(['git','cat-file','--batch'], cwd=reader.root,
-            input=('\n'.join(expressions)+'\n').encode())
+            input=('\n'.join(expressions)+'\n').encode(), timeout=timeout)
         documents, offset = {}, 0
         for key in unique:
             end = raw.index(b'\n', offset)
@@ -1557,6 +1557,8 @@ def _read_price_registry_batch(reader, locators):
             values.append(value)
         return values
     except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.CalledProcessError):
+        if not fallback:
+            raise
         return [reader.read(loc) for loc in locators]
 
 

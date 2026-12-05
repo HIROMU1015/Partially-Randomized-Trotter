@@ -244,6 +244,7 @@ def _fixed_json_locator(root,commit,path):
 
 _fixed_schedule_cache={}
 _fixed_schedule_bytes=0
+_prefetched_round_orders = {}
 
 
 def fixed_schedule_keys(locator,config):
@@ -268,6 +269,7 @@ def _clear_fixed_locator_cache():
     with _fixed_locator_lock:
         _fixed_locator_cache.clear();_fixed_locator_bytes=0
         _fixed_schedule_cache.clear();_fixed_schedule_bytes=0
+        _prefetched_round_orders.clear()
     fixed_physical_round_order.cache_clear()
 
 
@@ -366,6 +368,10 @@ def physical_round_order(config):
 
 @lru_cache(maxsize=2048)
 def fixed_physical_round_order(root, commit, path, selector):
+    with _fixed_locator_lock:
+        warmed = _prefetched_round_orders.get((root, commit, path, selector))
+    if warmed is not None:
+        return warmed
     try:
         raw = _fixed_json_locator(root, commit, path)
     except _LargeFixedLocator as error:
@@ -3630,6 +3636,53 @@ class Completion:
             except (KeyError,ValueError,TypeError,OSError,subprocess.CalledProcessError)as exc:
                 c['execution_binding_hold']=str(exc)
         return routes
+
+    def prefetch_preparation_history(self, *, stop_requested):
+        """Warm schedule comparisons from immutable configuration blobs in batches."""
+        from itertools import islice
+        from types import SimpleNamespace
+        from .rpe_method_optimizer import _read_price_registry_batch
+
+        root = str(ROOT.resolve())
+        with self.lock:
+            history = list(self.state['records'].values())
+        locators = {}
+        for record in history:
+            if record['status'] != 'READY_FOR_SEARCH' and not preparation_retry_protected(record):
+                continue
+            locator = record.get('configuration') or {}
+            commit, path = locator.get('commit'), locator.get('path')
+            selector = tuple(locator.get('selector') or ())
+            if (not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit)
+                    or not isinstance(path, str) or any(c in path for c in '\r\n\x00')
+                    or any(type(key) not in (str, int) for key in selector)):
+                continue
+            identity = (root, commit, path, selector)
+            if identity not in _prefetched_round_orders:
+                locators[identity] = locator
+        reader = SimpleNamespace(root=root, commit=lambda fixed: fixed, read=value)
+        pending = iter(locators.items())
+        began, warmed = time.monotonic(), 0
+        while not stop_requested() and (batch := list(islice(pending, 16))):
+            try:
+                # Bound optional warming so STOP never joins a long Git scan.
+                documents = _read_price_registry_batch(reader, (
+                    dict(commit=locator['commit'], path=locator['path']) for _, locator in batch),
+                    timeout=5, fallback=False)
+                orders = {}
+                for (identity, _), document in zip(batch, documents, strict=True):
+                    for key in identity[-1]:
+                        document = document[key]
+                    orders[identity] = physical_round_order(document)
+            except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
+                continue  # Foreground exact lookup still enforces the same checks.
+            with _fixed_locator_lock:
+                for identity, order in orders.items():
+                    if len(_prefetched_round_orders) >= 4096:
+                        _prefetched_round_orders.pop(next(iter(_prefetched_round_orders)))
+                    _prefetched_round_orders[identity] = order
+                warmed += len(orders)
+        self.log(event='CONFIGURATION_HISTORY_WARMED',entries=warmed,seconds=time.monotonic()-began)
 
     def prefetch_install_inputs(self, records, workers):
         """Read immutable input bytes in parallel before the serial route/alias checks."""

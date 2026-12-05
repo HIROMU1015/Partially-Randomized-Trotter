@@ -453,6 +453,39 @@ def test_concurrent_preparation_shares_the_same_immutable_git_read():
         C._fixed_json_locator.cache_clear()
 
 
+def test_preparation_history_warms_round_keys_from_fixed_configuration_bytes(tmp_path):
+    comp = C.Completion.__new__(C.Completion)
+    comp.lock = threading.RLock()
+    comp.log = lambda **row: None
+    commit = 'a'*40
+    first = dict(commit=commit, path='ready.json')
+    second = dict(commit=commit, path='protected.json', selector=['configuration'])
+    first_config = {'rounds': [{'m': 0, 'q_PF': 2, 'R_outer': 3}]}
+    second_config = {'rounds': [{'m': 0, 'q_PF': 4, 'R_outer': 5}]}
+    comp.state = {'records': {
+        'ready': dict(status='READY_FOR_SEARCH', configuration=first),
+        'protected': dict(status='HELD_WITH_REASON', retry_protected=True, configuration=second),
+        'unrelated': dict(status='WAITING_INPUTS', configuration=dict(commit=commit, path='unrelated.json')),
+    }}
+
+    def batch(reader, locators, *, timeout, fallback):
+        assert reader.root == str(tmp_path)
+        assert list(locators) == [first, dict(commit=commit, path='protected.json')]
+        assert timeout == 5 and not fallback
+        return [first_config, {'configuration': second_config}]
+
+    C._fixed_json_locator.cache_clear()
+    try:
+        with patch.object(C, 'ROOT', tmp_path), patch.object(O, '_read_price_registry_batch', side_effect=batch):
+            comp.prefetch_preparation_history(stop_requested=lambda: False)
+            with patch.object(C, '_fixed_json_locator', side_effect=AssertionError('config should be warm')):
+                assert C.fixed_physical_round_order(str(tmp_path), commit, 'ready.json', ()) == ((0, 2, 3),)
+                assert C.fixed_physical_round_order(str(tmp_path), commit, 'protected.json',
+                                                    ('configuration',)) == ((0, 4, 5),)
+    finally:
+        C._fixed_json_locator.cache_clear()
+
+
 def test_held_quote_does_not_hold_global_lock_and_is_candidate_local(tmp_path):
     c=object.__new__(C.Completion);c.lock=threading.RLock()
     a={'key':'a','status':'HELD_WITH_REASON'}; b={'key':'b','status':'HELD_WITH_REASON'}
