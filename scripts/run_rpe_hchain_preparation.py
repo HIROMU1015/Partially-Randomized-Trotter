@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=8)
 def transport_module(name):
     """Load pure transport helpers without shadowing the scientific package.
 
@@ -122,9 +122,11 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     h4_raw = stage == 'signal' and bool(declaration.get('pr_df_signal_recipe') or declaration.get('pf_signal_recipe'))
     lowering = (stage != 'signal' and bool(plan.get('pr_df_price_lowering'))
                 and any(cell['method'] == 'PR' for cell, _, _ in selected))
-    if mapper or price or h4_raw or lowering:
+    validate = ('preparation_validation' in plan
+                and transport_module('rpe_hchain_preparation_validation').enabled(plan))
+    if mapper or price or h4_raw or lowering or validate:
         request['preparation']['required_adapter_files'] = transport_module('rpe_hchain_mapper').adapter_capability_files(
-            Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering)
+            Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering, validate=validate)
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
     # H8 startup also compares a reconstructed numerical identity. Its
@@ -232,7 +234,7 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
     if not set(saved) <= set(spec['outputs']):
         return None
     missing, reused, remaining = [], {}, []
-    for target, (_, _, name) in zip(targets, selected, strict=True):
+    for target, (cell, index, name) in zip(targets, selected, strict=True):
         event_name = str(Path(name).with_suffix('.events.json.xz'))
         outputs = [name, event_name] if event_name in spec['outputs'] else [name]
         if all(path in saved for path in outputs):
@@ -240,7 +242,12 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
                 value = json.loads(executor.artifact_cache.read_verified_bytes(saved[name]))
                 if value.get('owner') != plan['owner']:
                     return None
-            except (OSError, ValueError, AttributeError):
+                if plan.get('preparation_validation'):
+                    if spec['stage']=='signal':
+                        transport_module('rpe_q3_evaluation').validate_prepared_signal(value, cell)
+                    else:
+                        transport_module('rpe_hchain_preparation_validation').price_counts(plan, cell, value, index)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 return None
             reused.update((path, saved[path]) for path in reversed(outputs))
         else:
@@ -368,6 +375,11 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     if check_full_startup and (stage is not None or targets is not None or not check_startup):
         raise ValueError('Full startup check is identity-only and has no individual targets')
     selected = [] if check_full_startup else list(leaves(plan, stage, targets))
+    validation = None
+    if 'preparation_validation' in plan:
+        checks = transport_module('rpe_hchain_preparation_validation')
+        if checks.enabled(plan):
+            validation = checks
     # Only a new provider explicitly declaring this interface may choose a
     # prefix-scoped startup. Full identity checks and historical providers
     # retain the existing complete startup path and comparisons.
@@ -511,7 +523,9 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             if inputs is not None:
                 evaluate = partial(declared_signal, provider, contract, inputs)
         values = signal_results(provider, [cell for cell, _, _ in selected], cpus, evaluate=evaluate)
-        for (_, _, name), value in zip(selected, values, strict=True):
+        for (cell, _, name), value in zip(selected, values, strict=True):
+            if validation is not None:
+                transport_module('rpe_q3_evaluation').validate_prepared_signal(value, cell)
             path = output / name
             path.parent.mkdir(parents=True, exist_ok=True)
             provider.write(path, dict(value, owner=owner))
@@ -528,7 +542,13 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                 value = provider.price(cell, index, cohort)
             if lowering is not None:
                 value['pr_df_price_lowering'] = lowering
-            provider.write_price(path, dict(value, owner=owner))
+            receipt = dict(value, owner=owner)
+            if validation is not None:
+                prepared = state.preparations[cell['prefix']]
+                if receipt.get('preparation_hash') != prepared.preparation_hash:
+                    raise ValueError('Scoped price receipt differs from the worker preparation')
+                validation.price_counts(plan, cell, receipt, index)
+            provider.write_price(path, receipt)
 
 
 def write_startup_failure(output, plan_bytes, stage, field, *, numerical_startup):

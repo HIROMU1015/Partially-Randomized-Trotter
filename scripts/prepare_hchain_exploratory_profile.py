@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT/'src'))
 from trottertracks import rpe_hchain_scope as scope
 from trottertracks.rpe_hchain_mapper import adapter_capability_files
 from trottertracks.rpe_hchain_price_lowering import exploratory_plan
+from trottertracks.rpe_hchain_preparation_validation import bind_plan
 
 
 FIXED_PROVIDER = '9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
@@ -32,13 +33,13 @@ def prepare(prior, directory, remote_plan, remote_transport):
     if not remote_plan.is_absolute() or not remote_transport.is_absolute():
         raise ValueError('Use absolute compute-node paths')
     scope.provider_root(original)
-    plan = exploratory_plan(plan)
+    plan = bind_plan(exploratory_plan(plan))
     directory.mkdir(parents=True)
     plan_path = directory/'PLAN.json'
     plan_path.write_bytes(encode(plan))
     commit = subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     adapter = source_manifest(commit, (*PREPARATION,
-        *adapter_capability_files(ROOT, mapper=True, price=True, lowering=True)))
+        *adapter_capability_files(ROOT, mapper=True, price=True, lowering=True, validate=True)))
     q3 = source_manifest(commit,Q3)
     distributed = deepcopy(old['executor']['distributed'])
     pbs = distributed['pbs']

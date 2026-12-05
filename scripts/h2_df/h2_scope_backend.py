@@ -27,7 +27,8 @@ SOURCE_FILES = [RECORD, f"{ARCHIVED_SRC}/trottertracks/resource_applicability/h6
                     "h2_scope_backend", "h2_df_schedule", "h2_df_worker", "h2_df_circuits",
                     "h2_df_prices", "h2_df_axes")),
                 "scripts/h46_b3_fast_fingerprint.py", "scripts/h46_long_time_native.py",
-                "scripts/h46_new2_native.py", "scripts/h46_new2_core.py", "src/trotterlib/h46_m5_plan.py"]
+                "scripts/h46_new2_native.py", "scripts/h46_new2_core.py", "src/trotterlib/h46_m5_plan.py",
+                "src/trottertracks/rpe_hchain_preparation_validation.py"]
 PACKAGES = {"numpy": "1.26.4", "qiskit": "1.3.0"}
 
 
@@ -166,12 +167,13 @@ def fixed_plan(scope, state):
     source = source_hashes()
     owner = digest(dict(scope=scope, binding=state.binding, preparations=prep_ids, contract=contract, source=source))
     from trottertracks.rpe_hchain_price_lowering import exploratory_plan
+    from trottertracks.rpe_hchain_preparation_validation import bind_plan
 
     plan = dict(scope=scope, cases=state.cases, designs=list(calibration_design(state.cases, scope).values()),
                 provider_contract=contract, verified_saved_preparations=prep_ids, owner=owner, price_cohort="H2_SCOPE_" + owner, binding=state.binding,
                 target=state.target, compiler=state.compiler, provider_files=source,
                 adaptive_kappa_mapper={str(p): enc(value) for p, value in state.lambdas.items()})
-    return exploratory_plan(plan)
+    return bind_plan(exploratory_plan(plan))
 
 
 def deployment_profile(plan_path, assets, round_path, pbs_settings_path):

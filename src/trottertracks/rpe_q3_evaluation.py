@@ -23,6 +23,14 @@ def valid_raw_mean(mean):
             and all(type(value) in (int, float) and -1 <= value <= 1 for value in mean.values()))
 
 
+def validate_prepared_signal(value, cell):
+    if value.get('candidate') != cell:
+        raise ValueError('Scoped signal receipt differs from the selected round')
+    signal = value.get('signal')
+    if not isinstance(signal, dict) or not valid_raw_mean(signal.get('raw')):
+        raise ValueError('RAW_OUTCOME_RANGE')
+
+
 def signal_recipe(contract, method):
     if method == 'PR_DF':
         return contract.get('pr_df_signal_recipe')

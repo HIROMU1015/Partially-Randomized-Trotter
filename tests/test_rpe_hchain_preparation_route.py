@@ -572,3 +572,45 @@ def test_adaptive_audit_can_share_probe_with_matched_price_anchor(tmp_path, monk
     forged = dict(plan, designs=[dict(anchors=[], holdout=dict(shared, R_outer=3))])
     with pytest.raises(hchain.StartupMismatch, match='schedule:same-probe'):
         hchain.run(forged, 'audit', [(shared['id'], 0)], tmp_path, tmp_path, worker, check_startup=True)
+
+
+@pytest.mark.parametrize('system', ['H2','H6','H8'])
+def test_new_scoped_signal_rejects_out_of_range_before_publish(tmp_path, system):
+    from trottertracks.rpe_hchain_preparation_validation import bind_plan
+
+    cell = dict(id='raw', method='PR', R_outer=1)
+    cases = [dict(rounds=[cell])]
+    original = dict(owner='fixture', cases=cases, scope=dict(price_paths=1),
+                    binding=dict(system=system), compiler='compiler', target=-1)
+    plan = bind_plan(original)
+    state = SimpleNamespace(cases=cases, binding=plan['binding'], compiler='compiler', target=-1)
+    worker = SimpleNamespace(startup=lambda *_: state, write=lambda path, value: path.write_text(json.dumps(value)),
+                             signal=lambda _: dict(candidate=cell, signal=dict(raw=dict(real=1.00000000001, imag=0))))
+    with pytest.raises(ValueError, match='RAW_OUTCOME_RANGE'):
+        hchain.run(plan, 'signal', [(cell['id'], 0)], tmp_path, tmp_path, worker)
+    path=tmp_path/'signals/raw.json'
+    assert not path.exists()
+    hchain.run(original, 'signal', [(cell['id'], 0)], tmp_path, tmp_path, worker)
+    assert json.loads(path.read_bytes())['owner']=='fixture'
+
+
+@pytest.mark.parametrize('wrong', ['cohort','preparation_hash','pr_df_price_lowering','price_input_source'])
+def test_archived_provider_uses_common_receipt_verification_only_for_new_scope(wrong):
+    from trottertracks.rpe_hchain_preparation_validation import bind_archived_prices, bind_plan
+
+    prefix=4
+    cell=dict(id='pr', method='PR', prefix=prefix, R_outer=3)
+    plan=bind_plan(dict(owner='old', compiler='fixture', pr_df_price_lowering='CONTROLLED_ZZ_CX_CRZ_CX_V1',
+                        verified_saved_preparations={str(prefix):dict(saved='a'*64,scoped='b'*64)},
+                        price_input_sources={str(prefix):'fixed-input'}))
+    receipt=dict(owner=plan['owner'], compiler='fixture', candidate=cell, index=0, cohort=plan['price_cohort'],
+                 preparation_hash='b'*64, price_input_source='fixed-input',
+                 pr_df_price_lowering=plan['pr_df_price_lowering'], axes={'X':dict(rz=3),'Y':dict(rz=4)})
+    archived=SimpleNamespace(receipt_counts=lambda *_: {'X':1,'Y':1},read_price=lambda _: receipt)
+    bind_archived_prices(archived)
+    bind_archived_prices(archived)
+    assert archived.receipt_counts(plan,cell,None,0)=={'X':3,'Y':4}
+    receipt[wrong]='a'*64 if wrong=='preparation_hash' else 'different'
+    with pytest.raises(ValueError,match=wrong):
+        archived.receipt_counts(plan,cell,None,0)
+    assert archived.receipt_counts(dict(owner='old'),cell,None,0)=={'X':1,'Y':1}

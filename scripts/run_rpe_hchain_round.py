@@ -98,6 +98,9 @@ def load_provider(directory,contract=None):
         worker = importlib.import_module((contract or {}).get("worker_module","h6_scope_worker"))
         if any(Path(module.__file__).resolve().parent != directory for module in (provider, worker)):
             raise ValueError("Imported H-chain provider differs from its fixed checkout")
+        if provider.__name__ == "run_h6_scope" and hasattr(provider, "receipt_counts"):
+            from trottertracks.rpe_hchain_preparation_validation import bind_archived_prices
+            bind_archived_prices(provider)
         return provider, worker
     finally:
         sys.path[:] = original
@@ -175,7 +178,8 @@ def batches(plan, run, worker, sizes, budgets):
 def batch_definition(executor, plan, batch, settings, budgets):
     metadata = {k: plan[k] for k in (
         "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations", "provider_contract",
-        "adaptive_price_calibration", "matched_pr_price", "pr_df_price_lowering") if k in plan}
+        "adaptive_price_calibration", "matched_pr_price", "pr_df_price_lowering",
+        "preparation_validation", "price_input_sources") if k in plan}
     stage = batch[0][0]
     cells = {cell["id"]: cell for _, cell, _ in batch}
     packet = dict(metadata, cases=[], designs=[])

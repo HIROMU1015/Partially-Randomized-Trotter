@@ -148,9 +148,7 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
                     expected *= ((1 + z + z*z/2 + z**3/6) / norm)**(count * cell["q"])
             assert complex(raw["real"], raw["imag"]) == pytest.approx(expected, abs=2e-12)
             worker.write(tmp_path / "signals" / (cell["id"] + ".json"), dict(signal, owner=plan["owner"]))
-            monkeypatch.setattr(worker.pool, "use_spare_axis", lambda: case["method"] == "PR_DF")
-            price = worker.price(cell, 0, plan["price_cohort"])
-            worker.write_price(tmp_path / "prices" / (cell["id"] + "-0.json"), dict(price, owner=plan["owner"]))
+            preparation.run(plan, "compile", [[cell["id"], 0]], tmp_path, tmp_path, worker)
     models, errors = entry.price_models(plan, tmp_path)
     assert not errors
     for case in plan["cases"]:
@@ -265,7 +263,9 @@ def test_adaptive_prices_require_matching_cohort_and_holdout(tmp_path, monkeypat
             base = 7 + c["q"] + c["q"] * c["R_outer"] + index
             last = tmp_path / "prices" / f"{c['id']}-{index}.json"
             receipt = dict(candidate=c, owner=plan["owner"], cohort=plan["price_cohort"], compiler=plan["compiler"],
-                           preparation_hash=state.preparation_sources["1"], index=index, axes={"X": {"rz": base}, "Y": {"rz": base+2}})
+                           preparation_hash=state.preparation_sources["1"], index=index,
+                           pr_df_price_lowering=plan["pr_df_price_lowering"],
+                           axes={"X": {"rz": base}, "Y": {"rz": base+2}})
             worker.write(last, receipt)
     worker.write(last, dict(receipt, cohort="foreign"))
     rejected = calibration.progress(entry, plan, tmp_path)

@@ -19,6 +19,7 @@ from h2_df_prices import candidate_inputs, features, price_models, ready_batch, 
 from trottertracks import pr_df_descriptor_extension as descriptor
 from trottertracks.rpe_h4_raw_inputs import H4_B0I_SCALAR_SOURCE, prefix_configuration
 from trottertracks.rpe_hchain_price_lowering import CONTROLLED_ZZ, controlled_zz, exploratory_plan as priced_plan
+from trottertracks.rpe_hchain_preparation_validation import bind_plan
 
 WORKER_DIR = 'scripts/h2_df'
 PACKAGES = {'numpy': '1.26.4', 'qiskit': '1.3.0'}
@@ -127,7 +128,7 @@ def scoped_plan(assets, scope, provider_files):
                 adaptive_kappa_mapper={str(p): enc(value) for p, value in state.lambdas.items()})
     plan, index = exploratory_plan(plan, requests={}, prefix_inputs=state.raw_sources or None)
     plan['price_cohort'] = 'H4_SCOPE_' + plan['owner']
-    return priced_plan(plan), index
+    return bind_plan(priced_plan(plan)), index
 
 
 def price(cell, index, cohort):

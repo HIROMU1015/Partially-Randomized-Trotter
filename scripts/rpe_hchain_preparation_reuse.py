@@ -17,9 +17,11 @@ from run_rpe_hchain_preparation import leaves, planned_inputs, preparation_reque
 from trottertracks.rpe_preparation_artifacts import ArtifactCache
 from trottertracks.rpe_q3_coordinator import digest
 from trottertracks.rpe_completion_acceptance import preparation_result_manifest
+from trottertracks import rpe_hchain_preparation_validation as validation
+from trottertracks.rpe_q3_evaluation import validate_prepared_signal
 
 PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort","pr_df_price_lowering",
-             "verified_saved_preparations","provider_contract")
+             "verified_saved_preparations","provider_contract","price_input_sources","preparation_validation")
 
 
 def _read(path):
@@ -829,6 +831,15 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                     differs=next((field for field,expected in expected_fields if value.get(field)!=expected),None)
                     if differs is not None:
                         rejected['LEAF_'+differs.upper()+'_DIFFERS']+=1;continue
+                    if validation.enabled(plan):
+                        try:
+                            if stage == 'signal':
+                                validate_prepared_signal(value, cell)
+                            else:
+                                validation.price_counts(plan, cell, value, key[2])
+                        except (KeyError, TypeError, ValueError):
+                            rejected['INVALID_OR_UNAVAILABLE_RECEIPT'] += 1
+                            continue
                     if sidecar is not None:
                         event=value.get('events',{})
                         if (event.get('sha256')!=manifest[sidecar] or event.get('file')!=Path(sidecar).name

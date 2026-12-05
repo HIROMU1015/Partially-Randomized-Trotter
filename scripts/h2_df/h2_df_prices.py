@@ -3,6 +3,7 @@ from collections import Counter
 from fractions import Fraction
 import hashlib
 from trottertracks import price_model_validation as linear
+from trottertracks import rpe_hchain_preparation_validation as validation
 from h2_df_schedule import AXES, LABELS, design_key, digest, enc, exact, group_key, path_count, read, requested_width, select_cases
 from h2_df_worker import read_price, write
 
@@ -18,6 +19,8 @@ def features(cell):
 
 def receipt_counts(plan, cell, path, index):
     receipt = read_price(path)
+    if validation.enabled(plan):
+        return validation.price_counts(plan, cell, receipt, index)
     prefix = str(cell["prefix"])
     if "price_input_sources" in plan:
         identity = (receipt.get("price_input_source") == plan["price_input_sources"][prefix]
