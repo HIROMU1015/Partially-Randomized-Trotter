@@ -2302,6 +2302,7 @@ class WidthDriver:
                             busy = {by_point[id(p)] for p in active.values()}
                             used = Counter(method for method, _ in busy)
                             limit_now=max_active
+                            waiting_dependency = False
                             if self.spec.get('search_overrides',{}).get('controller_parallel') is True:
                                 # Already running metadata/worker attempts are
                                 # preserved; throttle only new candidate
@@ -2320,6 +2321,9 @@ class WidthDriver:
                                     split = resolved
                                     by_point[id(point)] = (method, split)
                                 if used[method] >= lanes[method] or (method, split) in busy:
+                                    if (dynamic_dependencies is not None and used[method] < lanes[method]
+                                            and (method, split) in busy):
+                                        waiting_dependency = True
                                     backlog.append(point)
                                     continue
                                 active[pools[method].submit(prepare_points, [point])] = point
@@ -2342,8 +2346,10 @@ class WidthDriver:
                                             continue
                                 break
                             if active:
+                                # A shared descriptor can become available while its
+                                # producer still owns a long signal or price task.
                                 finished, _ = wait(active, return_when=FIRST_COMPLETED,
-                                                   timeout=1 if watching else None)
+                                                   timeout=1 if watching or waiting_dependency else None)
                                 for task in finished:
                                     point = active.pop(task)
                                     task.result()
@@ -2787,16 +2793,22 @@ class WidthDriver:
                     self.checkpoint_point(p)
             return current_routes
         refresh_selected_prices(startup=True)
+        install_began = time.monotonic()
         base=None
+        independent = os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
         if (prepare_during and search.get('controller_parallel') is True
                 and hasattr(comp,'restore_cycle_installation')):
             base=comp.installation_base(context,problem,routes)
             keys=accepted_keys()
             records=[r for r in comp.state['records'].values() if r.get('key') in keys]
-            restored=comp.restore_cycle_installation(base,context,records,getattr(self,'_cycle_installation_cache',None))
+            prior_installation = getattr(self, '_cycle_installation_cache', None)
+            restored=comp.restore_cycle_installation(base,context,records,prior_installation)
             if restored is not None:
                 routes,persisted_installs=restored
                 self.log(event='CONTROLLER_CYCLE_READY_INSTALL_REUSED',records=len(persisted_installs))
+            elif independent and prior_installation is None:
+                from trottertracks.rpe_q3_resources import controller_metadata_workers
+                comp.prefetch_install_inputs(records, controller_metadata_workers(concurrent_producers=3))
         routes=install_ready(routes)
         if base is not None:
             keys=accepted_keys()
@@ -2804,14 +2816,20 @@ class WidthDriver:
             self._cycle_installation_cache=comp.capture_cycle_installation(base,context,routes,persisted_installs,records)
         else:self._cycle_installation_cache=None
         O.apply_published(context['candidates'],routes, exploratory=exploratory)
+        if independent:
+            self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='ready_route_installation',
+                     seconds=time.monotonic()-install_began)
         options=self.spec.get('executor',{})
-        launched={m:sum((job/'LAUNCH.json').exists()or(job/'STARTING.json').exists()
-            for job in(self.run/'jobs'/m).glob('*'))for m in self.methods}
-        budgets={m:launched[m]+self.a.batch for m in self.methods}
-        for method,budget in budgets.items():
+        budgets = {}
+        for method in self.methods:
             maximum=self.spec.get('max_new_q3_per_method',{}).get(method)
-            if maximum=='UNLIMITED' and getattr(self,'rule_stop',False):budgets[method]='UNLIMITED'
-            elif maximum not in(None,'UNLIMITED'):budgets[method]=min(budget,maximum)
+            if maximum == 'UNLIMITED' and getattr(self, 'rule_stop', False):
+                budgets[method] = 'UNLIMITED'
+                continue
+            launched = sum((job/'LAUNCH.json').exists() or (job/'STARTING.json').exists()
+                           for job in (self.run/'jobs'/method).glob('*'))
+            budget = launched + self.a.batch
+            budgets[method] = budget if maximum in (None, 'UNLIMITED') else min(budget, maximum)
         if getattr(self,'rule_stop',False):
             search['max_steps_per_method']=self.spec.get('max_steps_per_method')
             search['work_slice_steps']=W.settings(self.wide)['per_decision']
@@ -2851,7 +2869,10 @@ class WidthDriver:
             active_spec['pf_completion'] = dict(active_spec.get('pf_completion') or pf_settings,
                                                 max_candidates=controller_metadata_workers(concurrent_producers=3),
                                                 refill_candidate_preparation=True)
+        executor_began = time.monotonic()
         executor,optimize = self.cycle_executor(routes, context['expected'], problem, active_spec, budgets)
+        if independent:
+            self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='executor', seconds=time.monotonic()-executor_began)
         # Keep the bounded history inventory when a nonpersistent caller
         # still needs a new executor or a normal cycle reuses the existing one.
         inventory = getattr(executor, 'prior_history_inventory', None)
@@ -2908,6 +2929,7 @@ class WidthDriver:
                     shortlist = price_targets()
                     active_spec['exploratory_price_candidates'] = [
                         cid for method in ('FULL_PF','TRUNCATED_PF') for cid in shortlist.get(method, ())]
+            runtime_began = time.monotonic()
             runtime=K.CLI.preparation_runtime(executor,self.run,active_spec)
             if runtime is not None:
                 comp.bind_stage_executor(runtime)
@@ -2926,6 +2948,9 @@ class WidthDriver:
                     dict(scaled_settings(search['scaled_shots']), exploratory_cost=exploratory), problem['rpe']['M'])
                 if early:
                     save_horizon_preparation(self.run/'HORIZON_PREPARATION.json', early, runtime.executor.store)
+            if independent:
+                self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='preparation_recovery',
+                         seconds=time.monotonic()-runtime_began)
             def user_stopped():
                 return (self.run/'STOP_REQUESTED.json').exists()
 

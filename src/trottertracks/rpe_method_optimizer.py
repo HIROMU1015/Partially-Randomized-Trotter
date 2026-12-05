@@ -1045,6 +1045,9 @@ class Executor:
     def prior_records(self, candidates):
         """Every completed prior-round job of this method for a ready candidate, validated like a new job (same key,
         same route, identity checks).  Returns ({(cid, vector): record}, refused rows)."""
+        cancelled = getattr(self, 'prior_ready_history_cancelled', None)
+        if cancelled is not None and cancelled():
+            return {}, []
         cache = getattr(self, 'preparation_history_cache', None)
         if cache is not None:
             return cache.prior_records(self, candidates)[:2]
@@ -1073,8 +1076,12 @@ class Executor:
         from .rpe_q3_recovery import prior_history_holds
         held_jobs = prior_history_holds(getattr(self, 'prior_q3_holds', ()))
         for base in self.prior_run_dirs:
+            if cancelled is not None and cancelled():
+                break
             directory=base/'jobs'/self.method
             for job in sorted({p.parent for marker in ('*/OUTCOME.json','*/LAUNCH.json') for p in directory.glob(marker)}):
+                if cancelled is not None and cancelled():
+                    return known, refused
                 if held_jobs and job.resolve() in held_jobs:
                     refused.append(dict(job=str(job), reason='PRIOR_Q3_PERSISTENCE_HOLD'))
                     continue
@@ -2022,6 +2029,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             refresh_ready = None
             history_pool = None
             ready_history = {}
+            from threading import Event
+            abandon_history = Event()
             initial_batches = deque()
             late_batches = deque()
             remaining = iter(initial_ready)
@@ -2066,6 +2075,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 def stage_history(lane, added, saved_snapshot=None):
                     view = ex.for_method(name)
                     view.routes, view.expected = dict(ex.routes), dict(ex.expected)
+                    view.prior_ready_history_cancelled = abandon_history.is_set
                     view.log(event='PRIOR_READY_INGEST_START', configurations=len(added), lane=lane[0])
                     future = history_pool.submit(validate_ready, view, added, saved_snapshot, lane[0] == 'initial')
                     ready_history[lane] = future
@@ -2224,7 +2234,12 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     if leverage_sink is not None:
                         leverage_sink({})
                     track_recovery(result)
-                    if executor is not None and (ex.run_dir/'STOP_REQUESTED.json').exists():
+                    if ready_history and (result['stop_reason'] == 'WORK_SLICE_YIELDED'
+                            or (ex.run_dir/'STOP_REQUESTED.json').exists()):
+                        # These unfinished cohorts can no longer feed this
+                        # selector. Keep its durable prefix and let the next
+                        # slice start with the newly available inputs or prices.
+                        abandon_history.set()
                         for future in ready_history.values():
                             future.cancel()
                     for future in ready_history.values():

@@ -5,6 +5,7 @@ constructor is bypassed only to install synthetic family metadata; its actual
 plan() and the existing wide-schedule planner run unchanged.
 """
 from copy import deepcopy
+from concurrent.futures import wait
 from fractions import Fraction
 import importlib.util
 import json
@@ -323,6 +324,49 @@ class IndependentMethodLaunchContract(unittest.TestCase):
         self.assertLess(calls.index('next'), calls.index('shared'))
         self.assertEqual(d.state['cycle'], 1)
 
+    def test_continuous_preparation_refills_when_shared_descriptor_arrives(self):
+        driver = ENTRY.WidthDriver.__new__(ENTRY.WidthDriver)
+        driver.work_conserving_search = True
+        driver.methods = ['PR_DF']
+        driver.wide = dict(per_decision=2)
+        driver.a = SimpleNamespace(plan_only=False)
+        driver.spec = dict(science_approved=True, candidate_completion=dict(parallel=2))
+        driver.log = lambda **event: None
+        driver.check_completed_configuration = lambda *args: None
+        families = ('first', 'peer')
+        driver.state = dict(cycle=1, families={name:dict(L_D=7, requested_delta_pf='1') for name in families},
+            points=[dict(method='PR_DF', family=name, kappa='1', status='COMPLETION',
+                         completion_request=dict(family=name)) for name in families])
+        dependency_ready, peer_started, first_blocked = (threading.Event() for _ in range(3))
+        check = self.assertTrue
+
+        class Completion:
+            def preparation_dependency_key(self, request):
+                return None if dependency_ready.is_set() else ('descriptor', 7)
+
+            def complete(self, request):
+                name = request['family']
+                if name == 'first':
+                    # Force availability through a later pass while the
+                    # first candidate keeps running a dependent stage.
+                    check(first_blocked.wait(4))
+                    dependency_ready.set()
+                    check(peer_started.wait(4))
+                else:
+                    peer_started.set()
+                return dict(status='READY_FOR_SEARCH', key=name, configuration_id=name)
+
+        completion = Completion()
+        driver.completion_api = lambda: completion
+
+        def wait_for_candidates(*args, **kwargs):
+            first_blocked.set()
+            return wait(*args, **kwargs)
+
+        with patch('concurrent.futures.wait', side_effect=wait_for_candidates):
+            driver.complete_points(announce_ready=lambda *_: None, continuous=True)
+        self.assertTrue(peer_started.is_set())
+
     def test_pf_wave_notifies_selector_without_waiting_for_another_method(self):
         d = driver(['PR_DF'])
         d.methods = ['PR_DF', 'FULL_PF', 'TRUNCATED_PF']
@@ -384,7 +428,7 @@ class IndependentMethodLaunchContract(unittest.TestCase):
             return updated, routes, {'status': status}
 
         with patch.object(PF, 'prepare_next', next_wave):
-            answer = PF.prepare_available(None, None, 0, None, None, {}, None, stop_requested=lambda: False,
+            answer = PF.prepare_available(None, None, 0, {}, None, {}, None, stop_requested=lambda: False,
                                           announce=lambda snapshot, routes: events.append(('ready', snapshot)))
         self.assertEqual(answer[2]['status'], 'NO_INCOMPLETE_PF_CANDIDATE')
         self.assertEqual(events, [('ready', 0), ('prepare', 0), ('ready', 1), ('prepare', 1), ('ready', 2),

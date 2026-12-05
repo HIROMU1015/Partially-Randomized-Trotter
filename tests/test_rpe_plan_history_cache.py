@@ -371,6 +371,16 @@ class SavedHistoryDeltas(unittest.TestCase):
         self.assertFalse(refused)
         self.assertEqual((stats['cache_hits'], stats['validated_jobs']), (15, 1))
 
+        # A changed outcome cannot reuse the batch's owner observation for
+        # the old outcome, even when the cached route still matches.
+        self.write_outcome(jobs[0], 1, O.FAIL)
+        with patch.object(self.executor, 'prior_export_record', wraps=self.executor.prior_export_record) as owner:
+            known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertFalse(refused)
+        self.assertEqual(known['cfg', (1, 1)]['status'], O.FAIL)
+        self.assertEqual((stats['cache_hits'], stats['validated_jobs']), (15, 1))
+        owner.assert_called_once_with(jobs[0])
+
     def test_history_rejects_incompatible_prdf_paths_before_checking_receipts(self):
         self.executor = self.executor.for_method('PR_DF')
         self.executor.routes = {'PR_DF': [self.rule]}
@@ -394,7 +404,7 @@ class SavedHistoryDeltas(unittest.TestCase):
         executor.retired_pbs_history_roots = set()
         events = []
         executor.log = lambda **event: events.append(event)
-        current_route = executor.prior_route_fields(self.rule, 'cfg')['route']
+        context = dict(executor.prior_route_fields(self.rule, 'cfg'), expected=executor.expected_for('cfg', self.rule))
 
         with patch.object(executor, '_prior_completed_receipt', wraps=executor._prior_completed_receipt) as receipt:
             with patch.object(executor, 'prior_history_route_excluded', None):
@@ -410,8 +420,25 @@ class SavedHistoryDeltas(unittest.TestCase):
             self.assertEqual(events[-1]['route_early_rejections'], 16)
 
         executor.retired_pbs_history_roots = {self.prior.resolve()}
-        self.assertFalse(executor.prior_history_route_excluded(request, current_route, self.prior.resolve()))
+        self.assertFalse(executor.prior_history_route_excluded(request, context, self.prior.resolve()))
         self.assertTrue(executor.same_route(jobs[-1], 'cfg', request=request))
+
+        # Some exported job receipts have no original LAUNCH marker. A
+        # relocated route or changed binding still needs the exact match,
+        # but rejected records need no exported-owner lookup.
+        for job in jobs:
+            (job/'LAUNCH.json').unlink()
+            path = job/'REQUEST.json'
+            request = json.loads(path.read_bytes())
+            request['route']['configurations']['cfg']['signal_packet']['path'] = 'different.json'
+            path.write_text(json.dumps(request))
+        self.assertFalse(executor.prior_same_route(jobs[-1], 'cfg', request=request))
+        self.assertTrue(executor.prior_history_route_excluded(request, context, self.prior.resolve()))
+        with patch.object(executor, 'prior_export_record', return_value=None) as owner:
+            known, refused, stats = self.cache.prior_records(executor, self.candidates, details=False)
+            self.assertEqual((known, refused), (expected, expected_refused))
+            self.assertEqual(stats['lookup_timing']['route_early_rejections'], 16)
+            owner.assert_not_called()
 
     def test_persistent_warm_results_exact_and_current_prices(self):
         self.evidence(4)

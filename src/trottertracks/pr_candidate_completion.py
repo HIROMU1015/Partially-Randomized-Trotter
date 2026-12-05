@@ -3498,6 +3498,39 @@ class Completion:
                 c['execution_binding_hold']=str(exc)
         return routes
 
+    def prefetch_install_inputs(self, records, workers):
+        """Read immutable input bytes in parallel before the serial route/alias checks."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        locators = set()
+        for record in records:
+            if record['status'] != 'READY_FOR_SEARCH':
+                continue
+            intake = record.get('intake') or {}
+            for locator in (record.get('configuration'), record.get('quote'), intake.get('configuration'),
+                            (record.get('request', {}).get('horizon_parent') or {}).get('configuration')):
+                if not isinstance(locator, dict):
+                    continue
+                commit, path = locator.get('commit'), locator.get('path')
+                if (isinstance(path, str) and isinstance(commit, str) and len(commit) in (40, 64)
+                        and all(c in '0123456789abcdef' for c in commit)):
+                    locators.add((commit, path))
+        root = str(ROOT.resolve())
+        with _fixed_locator_lock:
+            missing = [item for item in sorted(locators) if (root, *item) not in _fixed_locator_cache]
+        if len(missing) < 2:
+            return
+
+        def preload(item):
+            try:
+                _fixed_json_locator(root, *item)
+            except (OSError, subprocess.CalledProcessError, _LargeFixedLocator):
+                pass  # The usual installation supplies any candidate-specific diagnostic.
+
+        with ThreadPoolExecutor(max_workers=min(16, workers, len(missing))) as pool:
+            for _ in pool.map(preload, missing):
+                pass
+
     def install_snapshot(self,context,problem,keys):
         """Install immutable READY rows while the producer continues elsewhere.
 

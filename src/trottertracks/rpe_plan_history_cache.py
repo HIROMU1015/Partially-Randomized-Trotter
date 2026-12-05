@@ -873,12 +873,14 @@ class HistoryCache:
         from .rpe_q3_recovery import prior_history_holds
         held = prior_history_holds(getattr(executor, 'prior_q3_holds', ()))
         record_reuse = None if details else getattr(executor, 'record_prior_result_reuse', None)
-        stopped = None if details else getattr(executor, '_user_stop_requested', None)
+        run_stopped = None if details else getattr(executor, '_user_stop_requested', None)
+        cancelled = None if details else getattr(executor, 'prior_ready_history_cancelled', None)
+        stopped = None
         request_configurations = executor.prior_request_configurations
         inventory = None if details else getattr(executor, 'prior_history_inventory', None)
         seeds = inventory.index_seeds(self, executor) if inventory is not None else ()
         validator = _validator(executor)
-        contexts, current_routes, comparisons = {}, {}, {}
+        contexts, route_contexts, comparisons = {}, {}, {}
         known, refused = {}, []
         writes = {}
 
@@ -912,13 +914,12 @@ class HistoryCache:
         early_route_rejection = None
         if inventory is not None and executor.method == 'PR_DF':
             early_route_rejection = getattr(executor, 'prior_history_route_excluded', None)
-        if stopped is not None:
-            stop_requested = stopped
-
+        if run_stopped is not None or cancelled is not None:
             def stopped():
                 began = time.monotonic()
                 try:
-                    return stop_requested()
+                    return ((cancelled is not None and cancelled())
+                            or (run_stopped is not None and run_stopped()))
                 finally:
                     timings['stop_seconds'] += time.monotonic() - began
 
@@ -968,8 +969,17 @@ class HistoryCache:
         def cache_context(cid):
             data = _context(executor, cid)
             if early_route_rejection is not None:
-                current_routes[cid] = data['route']
+                route_contexts[cid] = data
             contexts[cid] = _json(dict(schema=SCHEMA, validator=validator, context=data))
+
+        def read_export_owner(job, export_owners=None):
+            if export_owners is not None and job in export_owners:
+                return export_owners[job]
+            began = time.monotonic()
+            try:
+                return export_reader(job)
+            finally:
+                timings['export_owner_seconds'] += time.monotonic() - began
 
         def prefetch(batch, headers, signatures):
             pending = {}
@@ -1028,6 +1038,9 @@ class HistoryCache:
                     owners = {job: evidence.get(job) for job in export_jobs}
             return pending, owners
         for base in executor.prior_run_dirs:
+            if cancelled is not None and cancelled():
+                stats['interrupted'] = True
+                break
             directory = Path(base) / 'jobs' / executor.method
             resolved_root = None
             if inventory is None and not directory.exists():
@@ -1036,7 +1049,9 @@ class HistoryCache:
                 jobs = [(p, None) for p in sorted(directory.iterdir()) if p.is_dir()]
             elif inventory is not None:
                 began = time.monotonic()
-                index = inventory.index(directory, self, stopped=stopped, seeds=seeds)
+                # The index is shared with other consumers, even when this
+                # selector abandons its own receipt validation.
+                index = inventory.index(directory, self, stopped=run_stopped, seeds=seeds)
                 timings['index_seconds'] += time.monotonic() - began
                 if index is None:
                     if stopped is not None and stopped():
@@ -1203,14 +1218,9 @@ class HistoryCache:
                         hit = not comparisons[pair]
                         for field in comparisons[pair]:
                             stats['context_changes'][field] = stats['context_changes'].get(field, 0) + 1
-                    exported_owner = None
-                    if export_reader is not None and 'LAUNCH.json' not in present:
-                        if hit and job in export_owners:
-                            exported_owner = export_owners[job]
-                        else:
-                            began = time.monotonic()
-                            exported_owner = export_reader(job)
-                            timings['export_owner_seconds'] += time.monotonic() - began
+                    needs_export = export_reader is not None and 'LAUNCH.json' not in present
+                    export_checked = hit and needs_export
+                    exported_owner = read_export_owner(job, export_owners) if export_checked else None
                     if hit and cached.get('exported_owner') != exported_owner:
                         hit = False
                     if hit:
@@ -1224,7 +1234,7 @@ class HistoryCache:
                             if early_route_rejection is not None:
                                 if resolved_root is None:
                                     resolved_root = directory.parent.parent.resolve()
-                                if early_route_rejection(request, current_routes[cid], resolved_root):
+                                if early_route_rejection(request, route_contexts[cid], resolved_root):
                                     timings['route_early_rejections'] += 1
                                     refused.append(dict(job=str(job), reason='DIFFERENT_JOB_KEY_OR_ROUTE'))
                                     continue
@@ -1235,6 +1245,8 @@ class HistoryCache:
                         if not route_matches:
                             refused.append(dict(job=str(job), reason='DIFFERENT_JOB_KEY_OR_ROUTE'))
                             continue
+                        if needs_export and not export_checked:
+                            exported_owner = read_export_owner(job)
                         prepared = pending.pop(job, None)
                         decoded = None
                         if prepared is not None and prepared[0] == signature:

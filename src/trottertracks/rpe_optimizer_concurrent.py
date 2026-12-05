@@ -652,7 +652,7 @@ class ConcurrentExecutor(O.Executor):
         except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.CalledProcessError):
             return False
 
-    def prior_history_route_excluded(self, request, current_route, resolved_root):
+    def prior_history_route_excluded(self, request, current_context, resolved_root):
         """Reject a PR-DF path mismatch before invoking the ownership reader."""
         # The ordinary validator still decides every positive match. Keep its
         # existing path-relocation exception for verified retired PBS roots.
@@ -661,16 +661,30 @@ class ConcurrentExecutor(O.Executor):
                 or getattr(self.prior_route_fields, '__func__', None) is not O.Executor.prior_route_fields):
             return False
         previous_route = request.get('route') or {}
+        current_route = current_context['route']
         if previous_route.get('kind') != 'prdf_d2_common_entry' or current_route.get('kind') != 'prdf_d2_common_entry':
             return False
-        if (resolved_root in getattr(self, 'retired_pbs_history_roots', ())
-                and previous_route.get('view_commit')
-                and previous_route['view_commit'] == current_route.get('view_commit')):
+        host_paths = ('interpreter', 'view')
+        if not any(isinstance(previous_route.get(field), str) and isinstance(current_route.get(field), str)
+                   and previous_route[field] != current_route[field] for field in host_paths):
             return False
         # The exploratory comparison can resolve Git locators, but does
         # not normalize these two scalar paths.
-        return any(isinstance(previous_route.get(field), str) and isinstance(current_route.get(field), str)
-                   and previous_route[field] != current_route[field] for field in ('interpreter', 'view'))
+        if (resolved_root not in getattr(self, 'retired_pbs_history_roots', ())
+                or not previous_route.get('view_commit')
+                or previous_route['view_commit'] != current_route.get('view_commit')):
+            return True
+        # The ordinary exact comparison may ignore relocated host paths,
+        # but in that case all the remaining fields still have to match.
+        try:
+            cid = current_context['expected']['configuration_id']
+            previous = self.prior_route_fields(previous_route, cid)
+            expected = json.loads(json.dumps(current_context['expected'], default=str))
+            return (request.get('expected') != expected or previous['entry'] != current_context['entry']
+                    or {k: v for k, v in previous['route'].items() if k not in host_paths}
+                    != {k: v for k, v in current_route.items() if k not in host_paths})
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return False  # Preserve the normal diagnostic for malformed metadata.
 
     @staticmethod
     def prior_export_record(job):
