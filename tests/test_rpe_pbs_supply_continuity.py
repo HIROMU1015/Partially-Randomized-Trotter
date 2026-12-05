@@ -378,6 +378,23 @@ def test_unexpected_readiness_error_releases_the_request(monkeypatch):
         ex.live_readiness_pool.shutdown(wait=True)
 
 
+def test_preparation_eligibility_does_not_wait_for_a_full_q3_readiness_lane():
+    """Signal/compile/audit preparations never queue behind Q3 dry checks."""
+    ex = _executor(window=1)
+    ex.live_readiness_host_counts['local'] = 1  # a fresh, ordinary Q3 check
+    ex.live_readiness_check_started['q3'] = ('local', time.monotonic(), 'TRUNCATED_PF')
+    decided = []
+    ex._preparation_eligibility_for = lambda request, job_id: decided.append(job_id) or dict(
+        eligible_host_ids=['local'], reasons=[])
+    with patch.object(ex, '_independent_q3_supply_lanes', return_value=0):
+        assert not ex._live_readiness_has_room()
+        for stage in ('signal', 'compile', 'audit'):
+            request = dict(method='PREPARATION', route=dict(kind='preparation'),
+                           preparation=dict(stage=stage))
+            assert ex._eligibility_for(request, 'prep-'+stage)['eligible_host_ids'] == ['local']
+    assert decided == ['prep-signal', 'prep-compile', 'prep-audit']
+
+
 # --------------------------------------------------------------------------
 # Prior owners: the ownership check repeats, its diagnostic record does not.
 # --------------------------------------------------------------------------
