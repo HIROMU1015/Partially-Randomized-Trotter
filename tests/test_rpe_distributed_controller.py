@@ -41,6 +41,11 @@ def test_rollover_report_reduction_preserves_unresolved_and_terminal_stops():
                    scaled_shots=dict(scope_wait_is_replayable=True))
     assert defer_rollover_reports({'PR_DF': yielded, 'FULL_PF': waiting})
     assert not defer_rollover_reports({'PR_DF': dict(yielded, new_calls=1)})
+    assert defer_rollover_reports({'PR_DF': dict(yielded, new_calls=23)}, progress_saved=True)
+    assert not defer_rollover_reports({'PR_DF': dict(yielded, new_calls=23, prior_q3_holds=[{'status':'HELD'}])},
+                                      progress_saved=True)
+    assert not defer_rollover_reports({'PR_DF': {'stop_reason':'Q3_BUDGET_EXHAUSTED', 'new_calls':23}},
+                                      progress_saved=True)
     assert not defer_rollover_reports({'FULL_PF': dict(waiting, scaled_shots={})})
     assert not defer_rollover_reports({'FULL_PF': dict(waiting, prior_q3_holds=[{'status':'HELD'}])})
     assert not defer_rollover_reports({'FULL_PF': dict(waiting,

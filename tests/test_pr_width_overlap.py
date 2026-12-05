@@ -3,6 +3,7 @@ from contextlib import redirect_stdout
 from fractions import Fraction
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -167,6 +168,64 @@ class WidthOverlap(unittest.TestCase):
             phases = records(run/'ROUND_STAGES.jsonl')
             self.assertFalse(any(row['phase'] in ('WIDTH_SEARCH_AND_Q3', 'WIDTH_RESULT_BOUNDS') for row in phases))
             self.assertTrue(list(run.glob('jobs/*/*/OUTCOME.json')))
+
+    def test_rollover_checkpoints_new_q3_before_deferring_the_width_report(self):
+        from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_ENV, CONTROLLER_ROLLOVER_PROTOCOL
+
+        with tempfile.TemporaryDirectory(prefix='pr-width-rollover-new-calls-') as tmp:
+            args, Driver, _ = setup(tmp, True)
+            run = Path(tmp)/'run'
+            path = Path(tmp)/'ROUND.json'
+            spec = json.loads(path.read_text())
+            spec['max_new_q3_per_method']['PR_DF'] = 20
+            F.write(path, spec)
+            marker = run/'STOP_REQUESTED.json'
+            pending = run/E.ROLLOVER_WIDTH_REPORT
+            original = E.K.CLI.make_executor
+
+            def make_executor(*args, **kwargs):
+                executor, optimize = original(*args, **kwargs)
+
+                def select(*args, **kwargs):
+                    result = optimize(*args, **kwargs)
+                    result['PR_DF'].update(stop_reason='WORK_SLICE_YIELDED')
+                    result['PR_PAULI'].update(stop_reason='USER_REQUESTED_STOP')
+                    self.assertGreater(result['PR_DF']['new_calls'], 0)
+                    F.write(marker, dict(reason='PBS_BLOCK_HANDOFF',
+                                        controller_rollover=dict(protocol=CONTROLLER_ROLLOVER_PROTOCOL)))
+                    return result
+
+                return executor, select
+
+            with (patch.dict(os.environ, {CONTROLLER_ROLLOVER_ENV: str(run)}),
+                  patch.object(E.K.CLI, 'make_executor', side_effect=make_executor)):
+                predecessor = call(args, Driver)
+            self.assertTrue(pending.is_file())
+            self.assertFalse((run/'ROUND_RESULT.json').exists())
+            phases = records(run/'ROUND_STAGES.jsonl')
+            self.assertTrue(any(row['phase'] == 'WIDTH_UPDATE_CANDIDATE_STATE' for row in phases))
+            self.assertFalse(any(row['phase'] == 'WIDTH_RESULT_BOUNDS' for row in phases))
+            state = json.loads(predecessor.state_file.read_text())
+            launched = state['q3_launched']['PR_DF']
+            self.assertGreater(launched, 0)
+            outcomes = {path: path.read_bytes() for path in run.glob('jobs/*/*/OUTCOME.json')}
+            self.assertTrue(outcomes)
+
+            marker.unlink()
+            endpoint = run/'distributed/ENDPOINT.json'
+            endpoint.parent.mkdir(exist_ok=True)
+            F.write(endpoint, dict(pid=os.getpid()))
+            successor = E.WidthDriver.__new__(E.WidthDriver)
+            successor.run, successor.spec = run, predecessor.spec
+            with patch.dict(os.environ, {CONTROLLER_ROLLOVER_ENV: str(run)}):
+                successor.resume_rollover_report()
+                successor.finish_report()
+            self.assertFalse(pending.exists())
+            report = json.loads((run/'ROUND_RESULT.json').read_text())
+            self.assertEqual(report['methods']['PR_DF']['stop_reason'], 'WORK_SLICE_YIELDED')
+            self.assertGreater(report['methods']['PR_DF']['new_calls'], 0)
+            self.assertEqual(json.loads(predecessor.state_file.read_text())['q3_launched']['PR_DF'], launched)
+            self.assertEqual({path: path.read_bytes() for path in outcomes}, outcomes)
 
     def test_explicit_overlap_advances_ready_queue_and_keeps_late_work_same_invocation_and_budget(self):
         with tempfile.TemporaryDirectory(prefix='pr-width-overlap-')as tmp:

@@ -30,6 +30,7 @@ from functools import lru_cache, wraps
 import hashlib
 import json
 import os
+import stat
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -105,7 +106,10 @@ def equivalent_df_descriptor(config, base):
     return json.dumps(compared[0], sort_keys=True) == json.dumps(compared[1], sort_keys=True)
 
 
-def write_width_report(run, cli, spec, result, optimizer_source, *, owner=None):
+ROLLOVER_WIDTH_REPORT = 'WIDTH_ROLLOVER_REPORT.pickle'
+
+
+def write_width_report(run, cli, spec, result, optimizer_source, *, owner=None, pending=None):
     import fcntl
 
     bounds_path = run/'ROUND_REPORT_BOUNDS_V1.json'
@@ -140,6 +144,13 @@ def write_width_report(run, cli, spec, result, optimizer_source, *, owner=None):
         summary = json.dumps(O.jsonable(summary), ensure_ascii=False, separators=(',', ':'))
     with (run/'ROUND_REPORT.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        pending_path = run/ROLLOVER_WIDTH_REPORT
+        if pending is not None:
+            try:
+                if not os.path.samestat(pending_path.lstat(), pending):
+                    return
+            except FileNotFoundError:
+                return
         if owner is not None:
             owner_file, owner_pid = owner if isinstance(owner, tuple) else ('NORMAL_DRIVER.json', owner)
             try:
@@ -167,6 +178,8 @@ def write_width_report(run, cli, spec, result, optimizer_source, *, owner=None):
             staging = path.with_suffix('.csv.tmp')
             cli.table(result, staging)
             staging.replace(path)
+        if pending is not None:
+            pending_path.unlink()
 
 
 def bind_pf_continuation_release(distributed, provider, root):
@@ -2658,6 +2671,7 @@ class WidthDriver:
         else:
             self.finish_waiting_executor()
             executor,optimize=K.CLI.make_executor(ROOT,self.run,routes,expected,problem,active_spec)
+            self.resume_rollover_report()
         if persistent and hasattr(executor, 'state'):
             with executor.state.cv:
                 executor.state.retain_between_cycles = True
@@ -3547,12 +3561,72 @@ class WidthDriver:
                                                    for method, ids in current.items())
                 self.state['shortlist_price_candidates'] = current
             self.save()
+        if rollover_requested() and self.defer_saved_width_report(result):
+            return None
         self.report(result)
         if str(self.run).startswith(str(ROOT/'docs/research')):
             K.CLI.write(self.run/'NEEDS.json',dict(candidates=K.CLI.candidate_rows(context)))
             from publish_h4_search_run import prepare as publish_search
             publish_search(ROOT,self.run,self.run.parent/'SEARCH_PUBLICATION.json',run_id=self.spec['round_id'])
         return result
+
+    def defer_saved_width_report(self, result):
+        """Hand off a derived report after the normal resume checkpoints are saved."""
+        import fcntl
+        import pickle
+        import tempfile
+        from trottertracks.rpe_pbs_attempt_control import defer_rollover_reports
+        from trottertracks.rpe_q3_coordinator import _sync_directory
+
+        if (getattr(self, 'partition_plan', None) or not defer_rollover_reports(result, progress_saved=True)
+                or any(row.get('executor_metrics', {}).get('unresolved_q3_attempts') for row in result.values())):
+            return False
+        caps = self.spec['max_new_q3_per_method']
+        launched = self.state['q3_launched']
+        if all(type(caps.get(method)) is int and launched.get(method, 0) >= caps[method] for method in result):
+            return False
+        # The ordinary executor reads its execution holds from ROUND_RESULT.
+        # Keep that report authoritative when this batch changed any hold.
+        previous = saved_report_path(self.run/'ROUND_RESULT.json')
+        saved = O.load_json(previous).get('methods', {}) if previous.is_file() else {}
+
+        def holds(methods):
+            return {method: row['execution_holds'] for method, row in methods.items() if row.get('execution_holds')}
+
+        if holds(saved) != holds(result):
+            return False
+        with tempfile.NamedTemporaryFile(dir=self.run, prefix='.width-report-', delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                pickle.dump((str(self.run), self.spec, result, K.CLI.head(), None),
+                            stream, protocol=pickle.HIGHEST_PROTOCOL)
+                stream.flush()
+                os.fsync(stream.fileno())
+                with (self.run/'ROUND_REPORT.lock').open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    temporary.replace(self.run/ROLLOVER_WIDTH_REPORT)
+                    _sync_directory(self.run)
+            finally:
+                temporary.unlink(missing_ok=True)
+        self.log(event='WIDTH_ROLLOVER_REPORT_SAVED', methods=list(result))
+        return True
+
+    def resume_rollover_report(self):
+        from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run, controller_rollover_part
+
+        pending = self.run/ROLLOVER_WIDTH_REPORT
+        if (controller_rollover_part() != self.run or controller_rollover_for_run(self.run)
+                or not pending.exists() or getattr(self, '_report', None) is not None):
+            return
+        snapshot = os.fdopen(os.open(pending, os.O_RDONLY | os.O_NOFOLLOW), 'rb')
+        try:
+            identity = os.fstat(snapshot.fileno())
+            if not stat.S_ISREG(identity.st_mode) or identity.st_uid != os.geteuid() or identity.st_mode & 0o077:
+                raise ValueError('Expected a private, locally written width report snapshot')
+            self.start_report(snapshot, pending_owner=os.getpid())
+        except BaseException:
+            snapshot.close()
+            raise
 
     def finish_report(self, *, include_deferred=True):
         from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run
@@ -3561,10 +3635,15 @@ class WidthDriver:
         report = getattr(self, '_report', None)
         if report is not None:
             self._report = None
-            process, snapshot = report
+            process, snapshot, pending_owner = report
             with snapshot:
+                if rollover and (self.run/ROLLOVER_WIDTH_REPORT).is_file() and process.poll() is None:
+                    try:
+                        process.terminate()
+                    except ProcessLookupError:
+                        pass
                 if process.wait() and not rollover:
-                    self.render_snapshot(snapshot)
+                    self.render_snapshot(snapshot, pending_owner=pending_owner)
         deferred = getattr(self, '_deferred_report', None)
         if (include_deferred or rollover) and deferred is not None:
             self._deferred_report = None
@@ -3572,12 +3651,15 @@ class WidthDriver:
                 if not rollover:
                     self.render_snapshot(deferred)
 
-    def render_snapshot(self, snapshot):
+    def render_snapshot(self, snapshot, *, pending_owner=None):
         from trottertracks.rpe_plan_history_cache import read_local_exact_snapshot
 
         snapshot.seek(0)
         run, spec, result, source, owner = read_local_exact_snapshot(snapshot)
-        write_width_report(Path(run), self.report_cli(), spec, result, source, owner=owner)
+        pending = os.fstat(snapshot.fileno()) if pending_owner is not None else None
+        if pending is not None:
+            owner = ('distributed/ENDPOINT.json', pending_owner)
+        write_width_report(Path(run), self.report_cli(), spec, result, source, owner=owner, pending=pending)
 
     def report_cli(self):
         trial = selected_worker_policy(self.spec)
@@ -3620,36 +3702,17 @@ class WidthDriver:
                         owner = (endpoint, os.getpid())
                 except (OSError, ValueError, KeyError, TypeError):
                     pass  # The first durable report is synchronous.
-        if (not same_holds or not getattr(self, 'scaled_shots', False) or owner is None
+        pending = self.run/ROLLOVER_WIDTH_REPORT
+        if (pending.is_file() or not same_holds or not getattr(self, 'scaled_shots', False) or owner is None
                 or str(self.run).startswith(str(ROOT/'docs/research'))):
             self.finish_report()
             write_width_report(self.run, self.report_cli(), self.spec, result, source)
+            pending.unlink(missing_ok=True)
             return
 
         import pickle
         import tempfile
 
-        # A single child renders an immutable snapshot from a private file
-        # descriptor while the controller advances its saved checkpoint.
-        script = (
-            'import importlib.util,runpy,sys\n'
-            'from pathlib import Path\n'
-            'root,driver,entry,controller_source=sys.argv[1:]\n'
-            'if controller_source:\n'
-            '    code=Path(driver).parents[1]\n'
-            '    sys.path[:0]=[str(code/"src"),str(code/"scripts")]\n'
-            '    from trottertracks import rpe_controller_context as context\n'
-            '    context.bind(root,controller_source)\n'
-            'report=runpy.run_path(driver,init_globals={"FIXED_RUN_CODE_ROOT":root})\n'
-            'from types import SimpleNamespace\n'
-            'cli=SimpleNamespace(**runpy.run_path(entry))\n'
-            'codec=Path(driver).parents[1]/"src/trottertracks/rpe_plan_history_cache.py"\n'
-            'loader=importlib.util.spec_from_file_location("trottertracks._report_codec",codec)\n'
-            'history=importlib.util.module_from_spec(loader)\n'
-            'sys.modules[loader.name]=history\n'
-            'loader.loader.exec_module(history)\n'
-            'run,spec,result,source,owner=history.read_local_exact_snapshot(sys.stdin.buffer)\n'
-            'report["write_width_report"](Path(run),cli,spec,result,source,owner=owner)\n')
         with K.CLI.round_phase(self.run, 'WIDTH_QUEUE_REPORT'):
             snapshot = None
             try:
@@ -3666,10 +3729,7 @@ class WidthDriver:
                     self._deferred_report = snapshot
                     return
                 self.finish_report(include_deferred=False)
-                process = subprocess.Popen(
-                    [sys.executable, '-B', '-c', script, str(ROOT), str(Path(__file__).resolve()),
-                     self.report_cli().__file__, COMMON_CONTROLLER_SOURCE or ""],
-                    stdin=snapshot, cwd=ROOT)
+                self.start_report(snapshot)
             except OSError as error:
                 if snapshot is not None:
                     snapshot.close()
@@ -3682,7 +3742,35 @@ class WidthDriver:
                 if snapshot is not None:
                     snapshot.close()
                 raise
-            self._report = process, snapshot
+
+    def start_report(self, snapshot, *, pending_owner=None):
+        # Render derived data from a private snapshot outside the planner.
+        script = (
+            'import importlib.util,os,runpy,sys\n'
+            'from pathlib import Path\n'
+            'root,driver,entry,controller_source,pending_owner=sys.argv[1:]\n'
+            'if controller_source:\n'
+            '    code=Path(driver).parents[1]\n'
+            '    sys.path[:0]=[str(code/"src"),str(code/"scripts")]\n'
+            '    from trottertracks import rpe_controller_context as context\n'
+            '    context.bind(root,controller_source)\n'
+            'report=runpy.run_path(driver,init_globals={"FIXED_RUN_CODE_ROOT":root})\n'
+            'from types import SimpleNamespace\n'
+            'cli=SimpleNamespace(**runpy.run_path(entry))\n'
+            'codec=Path(driver).parents[1]/"src/trottertracks/rpe_plan_history_cache.py"\n'
+            'loader=importlib.util.spec_from_file_location("trottertracks._report_codec",codec)\n'
+            'history=importlib.util.module_from_spec(loader)\n'
+            'sys.modules[loader.name]=history\n'
+            'loader.loader.exec_module(history)\n'
+            'run,spec,result,source,owner=history.read_local_exact_snapshot(sys.stdin.buffer)\n'
+            'pending=os.fstat(sys.stdin.fileno()) if pending_owner else None\n'
+            'if pending is not None: owner=("distributed/ENDPOINT.json",int(pending_owner))\n'
+            'report["write_width_report"](Path(run),cli,spec,result,source,owner=owner,pending=pending)\n')
+        process = subprocess.Popen(
+            [sys.executable, '-B', '-c', script, str(ROOT), str(Path(__file__).resolve()),
+             self.report_cli().__file__, COMMON_CONTROLLER_SOURCE or '',
+             str(pending_owner) if pending_owner is not None else ''], stdin=snapshot, cwd=ROOT)
+        self._report = process, snapshot, pending_owner
 
     def update_evaluated_points(self, context, search, result):
         priced={c['configuration_id']:c['prices'] for c in context['candidates']

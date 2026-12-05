@@ -123,6 +123,19 @@ def test_width_report_defers_only_pending_display_on_live_rollover(tmp_path, mon
         render.assert_called_once()
 
 
+def test_retired_rollover_snapshot_cannot_publish_over_its_replacement(tmp_path):
+    pending = tmp_path/entry.ROLLOVER_WIDTH_REPORT
+    pending.write_bytes(b'older snapshot')
+    newer = tmp_path/'replacement'
+    newer.write_bytes(b'newer snapshot')
+    with pending.open('rb') as snapshot:
+        newer.replace(pending)
+        entry.write_width_report(tmp_path, entry.K.CLI, {}, {}, 'fixed',
+                                 pending=os.fstat(snapshot.fileno()))
+    assert pending.read_bytes() == b'newer snapshot'
+    assert not (tmp_path/'ROUND_RESULT.json').exists()
+
+
 def test_report_cache_keeps_working_set_above_old_limit():
     cli = entry.K.CLI
     # The synthetic values exercise a working set larger than the old FIFO.

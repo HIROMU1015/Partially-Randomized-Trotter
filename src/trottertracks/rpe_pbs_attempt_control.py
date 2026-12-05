@@ -53,7 +53,7 @@ def controller_rollover_for_run(run):
     return part == Path(run) and controller_rollover_requested(part)
 
 
-def defer_rollover_reports(results):
+def defer_rollover_reports(results, *, progress_saved=False):
     """Keep normal reporting for terminal decisions and unresolved evidence."""
     for result in results.values():
         reason = result.get('stop_reason')
@@ -62,7 +62,12 @@ def defer_rollover_reports(results):
             if any(row.get('status') == 'UNKNOWN' for row in holds):
                 return False
             continue
-        if holds or result.get('prior_q3_holds') or result.get('new_calls') != 0:
+        if holds or result.get('prior_q3_holds'):
+            return False
+        if (reason == 'WORK_SLICE_YIELDED' and progress_saved
+                and type(result.get('new_calls')) is int and result['new_calls'] > 0):
+            continue
+        if result.get('new_calls') != 0:
             return False
         if reason == 'WORK_SLICE_YIELDED':
             continue
