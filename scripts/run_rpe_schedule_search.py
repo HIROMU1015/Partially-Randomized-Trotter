@@ -2709,6 +2709,13 @@ class WidthDriver:
     def batch(self, prepare_during=False):
         # Same V2/Executor and risk contract as the old ordinary round entry.
         # Completion selects no new designs here: the width planner already did.
+        from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run, defer_rollover_reports
+
+        def rollover_requested():
+            return controller_rollover_for_run(self.run)
+
+        if rollover_requested():
+            return None
         problem=self.batch_problem()
         search=dict(problem['search'],**self.spec.get('search_overrides',{}))
         exploratory=search.get('exploratory_cost') is True
@@ -2862,7 +2869,10 @@ class WidthDriver:
             self.run_pbs_manager = manager
         preparation_pool=None
         close_accepted_recovery=None
+        result = {}
         try:
+            if rollover_requested():
+                return None
             # Use the normal producers and their ownership checks for in-scope recovery
             # inputs. An old ID alone cannot introduce another design or horizon.
             holds = getattr(executor, 'prior_q3_holds', ())
@@ -2964,10 +2974,13 @@ class WidthDriver:
                     with executor.state.cv:
                         executor.state.cv.notify_all()
 
+                def preparation_stopped():
+                    return stop_preparation.is_set() or rollover_requested()
+
                 executor.state.failure_callback=lambda error:stop_preparing()
-                comp.stop_requested=stop_preparation.is_set
+                comp.stop_requested=preparation_stopped
                 supports_stop='stop_requested'in inspect.signature(self.complete_points).parameters
-                prepare_options = {'stop_requested': stop_preparation.is_set} if supports_stop else {}
+                prepare_options = {'stop_requested': preparation_stopped} if supports_stop else {}
                 # Overlap mode has producer lanes even when late READY
                 # streaming is disabled. Prices must not yield every selector.
                 live_price_watch = bool(live_price)
@@ -3236,6 +3249,9 @@ class WidthDriver:
                         df_future.result(); df_future = None
                     if pf_future is not None and pf_future.done():
                         install_pf()
+                    if rollover_requested():
+                        stop_preparing()
+                        return False
                     return refill_price_work()
 
                 def optimize_with_price_watch(options):
@@ -3266,6 +3282,8 @@ class WidthDriver:
                         install_pf()
                         can_search=any(c['ready']for c in context['candidates'])
                         self.log(event='PF_READY_INSTALLED_DURING_PREPARATION',pr_pending=not pending.done())
+                    if rollover_requested():
+                        break
                     if can_search:
                         if any(hold.get('replay_exact') is True for hold in getattr(executor, 'prior_q3_holds', ())):
                             executor.replay_prior_q3(wait=False)
@@ -3278,6 +3296,8 @@ class WidthDriver:
                             pending.result()
                             if df_future is not None:
                                 df_future.result()
+                            break
+                        if rollover_requested():
                             break
                     live_refill = refill_price_work()
                     if pending.done():
@@ -3309,18 +3329,23 @@ class WidthDriver:
                         producers=[f for f in (pending,pf_future,df_future,bootstrap) if f is not None and not f.done()]
                         wait(producers,timeout=1,return_when=FIRST_COMPLETED)
                 # No other thread now changes Completion or its registry.
-                refresh_selected_prices()
-                routes=install_ready(routes);executor.routes=routes;executor.expected=context['expected']
-                if pf_future is not None:
-                    install_pf()
-                O.apply_published(context['candidates'],routes, exploratory=exploratory)
-            if not prepare_during:
+                if not rollover_requested():
+                    refresh_selected_prices()
+                    routes=install_ready(routes);executor.routes=routes;executor.expected=context['expected']
+                    if pf_future is not None:
+                        install_pf()
+                    O.apply_published(context['candidates'],routes, exploratory=exploratory)
+            if not prepare_during and not rollover_requested():
                 prepare_df(context['candidates'])
                 if horizon_keys:
                     routes=install_ready(routes)
                     executor.routes=routes;executor.expected=context['expected']
                     O.apply_published(context['candidates'],routes, exploratory=exploratory)
-            if interim and O.shared_stop(interim):result=interim
+            if rollover_requested():
+                if not interim or defer_rollover_reports(interim):
+                    return None
+                result = interim
+            elif interim and O.shared_stop(interim):result=interim
             else:
                 with K.CLI.round_phase(self.run,'WIDTH_SEARCH_AND_Q3'):
                     if prepare_during and live_price_watch:
@@ -3338,14 +3363,16 @@ class WidthDriver:
                             science_approved=self.spec.get('science_approved')is True,
                             **(dict(on_feasible=live_price.observe, price_work_pending=live_price.pending.is_set)
                                if live_price else {}))
+            if rollover_requested() and defer_rollover_reports(result):
+                return None
             actionable = any(req['kind'] != 'HORIZON_INPUTS_MISSING'
                              for r in result.values() for req in r.get('input_requests', []))
-            if not O.shared_stop(result) and actionable:
+            if not rollover_requested() and not O.shared_stop(result) and actionable:
                 from trottertracks.pr_candidate_completion import continue_selected_preparation
                 with K.CLI.round_phase(self.run,'WIDTH_PREPARATION_CONTINUATION'):
                     result=continue_selected_preparation(ROOT,dict(problem,search=search),context,
                         active_spec,self.run,comp,executor,result,optimizer=optimize)
-            if runtime is not None and not O.shared_stop(result):
+            if runtime is not None and not rollover_requested() and not O.shared_stop(result):
                 from trottertracks.rpe_preparation_queue import save_horizon_preparation, submit_horizon_preparation
                 requests = [req for r in result.values() for req in r.get('input_requests', [])
                             if req['kind'] == 'HORIZON_INPUTS_MISSING']
@@ -3371,12 +3398,12 @@ class WidthDriver:
             original_error=sys.exc_info()[1];cleanup_error=None
             preparation_count = getattr(executor, 'queued_preparation_count', None)
             if (original_error is None and preparation_count is not None and self.work_conserving_search
-                    and not O.shared_stop(result)):
+                    and not rollover_requested() and not O.shared_stop(result)):
                 # The next planning cycle uses the same durable queue.
                 executor.state.retain_queued_preparation = True
             keep_connected = (original_error is None and (self.work_conserving_search or self.exact_replay_active(executor))
                               and getattr(executor, 'rpc_server', None) is not None
-                              and not executor._user_stop_requested() and not O.shared_stop(result)
+                              and not rollover_requested() and not executor._user_stop_requested() and not O.shared_stop(result)
                               and getattr(executor.state,'failure',None) is None)
             if keep_connected:
                 self.waiting_executor = executor
@@ -3388,7 +3415,7 @@ class WidthDriver:
             if close_accepted_recovery is not None:
                 actions.insert(0,('ACCEPTED_PREPARATION_RECOVERY_DRAIN',close_accepted_recovery))
             if preparation_pool is not None:
-                interrupted = stop_preparation.is_set() or executor._user_stop_requested()
+                interrupted = stop_preparation.is_set() or rollover_requested() or executor._user_stop_requested()
                 if interrupted:
                     stop_preparing()
                 preparation_drain = ('PREPARATION_DRAIN',
@@ -3689,6 +3716,11 @@ class WidthDriver:
                 self.state['stop']=dict(reason='REQUESTED_WIDTH_METADATA_ONLY',UTC=K.now());self.save();return
             started=time.monotonic();self.log(event='V2_BATCH_START')
             result=self.batch(prepare_during=True)if overlap else self.batch()
+            if result is None:
+                self.state['stop']=dict(reason='USER_REQUESTED_STOP',UTC=K.now())
+                self.save()
+                self.log(event='WIDTH_BATCH_ROLLOVER_DEFERRED',wall_seconds=time.monotonic()-started)
+                return
             self.save();self.log(event='V2_BATCH_END',wall_seconds=time.monotonic()-started,
                 methods={m:dict(stop=r['stop_reason'],new_calls=r['new_calls'])for m,r in result.items()})
             if O.shared_stop(result):

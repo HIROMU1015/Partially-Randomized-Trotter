@@ -84,6 +84,40 @@ def records(path):
 
 
 class WidthOverlap(unittest.TestCase):
+    def test_rollover_after_ready_selector_skips_the_next_width_pass(self):
+        from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_ENV, CONTROLLER_ROLLOVER_PROTOCOL
+
+        with tempfile.TemporaryDirectory(prefix='pr-width-rollover-') as tmp:
+            args, Driver, _ = setup(tmp, True)
+            run = Path(tmp)/'run'
+            original = E.K.CLI.make_executor
+            selections = []
+
+            def make_executor(*a, **kw):
+                executor, optimize = original(*a, **kw)
+
+                def select(*args, **kwargs):
+                    selections.append(True)
+                    result = optimize(*args, **kwargs)
+                    for report in result.values():
+                        report['stop_reason'] = 'WAITING_FOR_INPUTS'
+                    F.write(run/'STOP_REQUESTED.json',
+                            dict(reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=CONTROLLER_ROLLOVER_PROTOCOL)))
+                    return result
+
+                return executor, select
+
+            with (patch.dict('os.environ', {CONTROLLER_ROLLOVER_ENV: str(run)}),
+                  patch.object(E.K.CLI, 'make_executor', side_effect=make_executor)):
+                driver = call(args, Driver)
+            self.assertEqual(len(selections), 1)
+            self.assertEqual(driver.state['stop']['reason'], 'USER_REQUESTED_STOP')
+            self.assertTrue(any(row['event'] == 'WIDTH_BATCH_ROLLOVER_DEFERRED'
+                                for row in records(run/'DRIVER_PROGRESS.jsonl')))
+            phases = records(run/'ROUND_STAGES.jsonl')
+            self.assertFalse(any(row['phase'] == 'WIDTH_SEARCH_AND_Q3' for row in phases))
+            self.assertTrue(list(run.glob('jobs/*/*/OUTCOME.json')))
+
     def test_explicit_overlap_advances_ready_queue_and_keeps_late_work_same_invocation_and_budget(self):
         with tempfile.TemporaryDirectory(prefix='pr-width-overlap-')as tmp:
             args,Driver,observations=setup(tmp,True)
