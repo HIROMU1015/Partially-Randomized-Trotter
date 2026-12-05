@@ -83,6 +83,14 @@ class ReadinessObservationCache:
         return [info.st_dev, info.st_ino, info.st_mode, info.st_size,
                 info.st_mtime_ns, info.st_ctime_ns]
 
+    @staticmethod
+    def _read(path):
+        try:
+            value = json.loads(path.read_bytes())
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
     def _locked(self, key, action, fallback):
         import fcntl
         path = self.directory/(key+'.json')
@@ -95,13 +103,7 @@ class ReadinessObservationCache:
                 fcntl.flock(lock, fcntl.LOCK_EX)
             except OSError:
                 return fallback()
-            try:
-                value = json.loads(path.read_bytes())
-                if not isinstance(value, dict):
-                    value = {}
-            except (OSError, ValueError):
-                value = {}
-            result, updated = action(value)
+            result, updated = action(self._read(path))
             if updated is not None:
                 temp = None
                 try:
@@ -122,20 +124,45 @@ class ReadinessObservationCache:
         rows = list(rows)
         if not rows:
             return []
+        repository_key = _key(['git-availability', str(Path(repository).resolve())])
+        observations = self.directory/(repository_key+'.json')
+
         def identity(row):
             return _key([row['commit'],row['path'],row.get('sha256')])
-        def action(old):
+
+        def recent(old):
             now = time.monotonic()
-            recent = {k:v for k,v in old.items() if type(v) in (int,float) and 0 <= now-v < HINT_SECONDS}
-            pending = [r for r in rows if identity(r) not in recent]
-            if not pending:
+            return {k:v for k,v in old.items() if type(v) in (int,float) and 0 <= now-v < HINT_SECONDS}
+
+        def unchecked():
+            verified = recent(self._read(observations))
+            return [row for row in rows if identity(row) not in verified]
+
+        pending = unchecked()
+        if not pending:
+            return []
+
+        # Coalesce identical cold batches. Never hold the repository's
+        # observation lock while Git is reading from a shared checkout.
+        batch = _key(['git-availability-batch', repository_key, sorted({identity(row) for row in pending})])
+
+        def check_batch(_):
+            remaining = unchecked()
+            if not remaining:
                 return [], None
-            missing = check(pending)
-            missing_keys = {identity(r) for r in missing}
+            missing = check(remaining)
             checked = time.monotonic()
-            recent.update({identity(r):checked for r in pending if identity(r) not in missing_keys})
-            return missing, recent
-        return self._locked(_key(['git-availability',str(Path(repository).resolve())]), action, lambda:check(rows))
+            verified = {identity(row) for row in remaining} - {identity(row) for row in missing}
+            if verified:
+                def publish(old):
+                    hints = recent(old)
+                    hints.update(dict.fromkeys(verified, checked))
+                    return None, hints
+
+                self._locked(repository_key, publish, lambda: None)
+            return missing, None
+
+        return self._locked(batch, check_batch, lambda: check(rows))
 
     def _file_observation(self, path, kind, verify):
         path = Path(path)

@@ -82,6 +82,34 @@ def test_git_hint_expiry_and_missing_inputs_are_not_cached(tmp_path):
     assert calls[-1]==[row('one')]
 
 
+def test_slow_git_batch_does_not_block_other_inputs_in_the_same_checkout(tmp_path):
+    cache = ReadinessObservationCache(tmp_path)
+    warm, slow, other = (row(name) for name in ('warm', 'slow', 'other'))
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+    cache.missing_git_inputs(tmp_path, [warm], lambda rows: [])
+
+    def slow_lookup(rows):
+        assert rows == [slow]
+        slow_started.set()
+        assert release_slow.wait(5)
+        return []
+
+    with ThreadPoolExecutor(3) as pool:
+        slow_future = pool.submit(cache.missing_git_inputs, tmp_path, [slow], slow_lookup)
+        try:
+            assert slow_started.wait(2)
+            cached = pool.submit(cache.missing_git_inputs, tmp_path, [warm],
+                                 lambda rows: pytest.fail('Repeated a cached lookup'))
+            fast = pool.submit(cache.missing_git_inputs, tmp_path, [warm, other], lambda rows: rows)
+            assert cached.result(timeout=2) == []
+            assert fast.result(timeout=2) == [other]
+            assert not slow_future.done()
+        finally:
+            release_slow.set()
+        assert slow_future.result() == []
+
+
 def test_file_and_view_observations_revalidate_on_actual_change_or_expiry(tmp_path):
     cache=ReadinessObservationCache(tmp_path);p=tmp_path/'fixed.py';p.write_bytes(b'old')
     time.sleep(1.05)  # a stable, not recently modified fixed file
