@@ -587,6 +587,36 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(reply['assignments'],[])
         self.assertEqual(reply['eligibility_challenges'],[challenge])
 
+    def test_independent_first_q3_poll_prefetches_a_bounded_wave(self):
+        ex = self.executor()
+        ex.local_pbs_horizon = {'deadline':1}
+        ex.hchain_preparation_priority = {}
+        with patch.object(ex, '_independent_q3_challenge', return_value=[]) as q3, \
+             patch.object(ex, '_pending_preparation_challenges', return_value=[]) as preparation, \
+             patch.object(ex, '_host_readiness_limit', return_value=4), \
+             patch.object(ex, '_recover_technical_q3'), patch.object(ex, '_timing_queue'):
+            reply = ex.rpc('/v1/poll', dict(host_id='local', source_sha=self.source, slots=3,
+                                           capacity=8, readiness_inflight={'compiling':'exact'}))
+        q3.assert_called_once_with('local', {}, limit=4, inflight={'compiling':'exact'})
+        preparation.assert_called_once_with('local', 3, fingerprints={}, inflight={'compiling':'exact'})
+        self.assertEqual(reply['assignments'], [])
+
+    def test_preparation_skips_an_exact_inflight_check_and_refills_its_window(self):
+        ex = object.__new__(DistributedExecutor)
+        ex.distributed = {}
+        ex.preparation_probe_offsets = {}
+        ex._preparation_probe_targets = lambda: {'local'}
+        ex._host_supports_stage = lambda *_: True
+        ex.store = SimpleNamespace(preparation_states=lambda _: {})
+        ex.preparation_pending = {
+            job:dict(request={'request_id':job}, decision={'request_sha256':job+'-current'})
+            for job in ('first','next','other')}
+        ex._pending_preparation_assignment = lambda record,host: dict(job_id=record['request']['request_id'])
+        self.assertEqual(ex._pending_preparation_challenges('local', 1,
+            inflight={'first':'first-current', 'next':'stale'}), [{'job_id':'next'}])
+        self.assertEqual(ex._pending_preparation_challenges('local', 1,
+            inflight={'first':'first-current', 'next':'stale'}), [{'job_id':'other'}])
+
     def test_independent_q3_proof_is_metadata_only_and_requires_compatible_saved_owner(self):
         ex=object.__new__(DistributedExecutor)
         ex.state=SimpleNamespace(cv=threading.Condition(),tasks={})

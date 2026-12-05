@@ -4979,7 +4979,7 @@ class DistributedExecutor(ConcurrentExecutor):
             reason='ALL_PARTICIPATING_PREPARATION_HOSTS_FAIL_OR_UNCHECKED'if targets else'NO_PARTICIPATING_PREPARATION_HOST',
             host_reasons=reasons,probe_host_ids=sorted(targets))
 
-    def _pending_preparation_challenges(self, host, free_slots, *, fingerprints=None):
+    def _pending_preparation_challenges(self, host, free_slots, *, fingerprints=None, inflight=None):
         if host not in self._preparation_probe_targets():return []
         pending = self.preparation_pending.copy()
         ids = list(pending)
@@ -5004,6 +5004,11 @@ class DistributedExecutor(ConcurrentExecutor):
             for job_id in rotated[offset:offset+batch]:
                 examined += 1
                 record = pending[job_id]
+                # An identical request under an active worker check should
+                # leave room for the next candidate to be prepared.
+                request_sha = (record.get('decision') or {}).get('request_sha256')
+                if request_sha and (inflight or {}).get(job_id) == request_sha:
+                    continue
                 state = states.get(job_id, (None, None))[1]
                 if state not in (None, 'QUEUED', 'CANCELLED'):
                     continue
@@ -6942,7 +6947,8 @@ class DistributedExecutor(ConcurrentExecutor):
             self._refresh_resume_q3_rechecks(host)
         mark("resume_q3_rechecks")
         if may_probe and self._independent_local_host(host):
-            pending_challenges = self._pending_preparation_challenges(host, probe_slots, fingerprints=fingerprints)
+            pending_challenges = self._pending_preparation_challenges(host, probe_slots, fingerprints=fingerprints,
+                                                                     inflight=inflight)
         else:
             pending_challenges = self._pending_preparation_challenges(host, probe_slots) if may_probe else []
         if (may_probe and self._independent_local_host(host)
@@ -6951,7 +6957,7 @@ class DistributedExecutor(ConcurrentExecutor):
                      and not self._host_has_executing_q3(host, owned))):
             # At saturation keep the next bounded metadata wave available;
             # the worker limits actual concurrent checks by its CPU/RAM.
-            lookahead = max(1,min(self._host_readiness_limit(host), host_capacity or 1)) if not new_slots else 1
+            lookahead = max(1, min(self._host_readiness_limit(host), max(new_slots, host_capacity or 1)))
             pending_challenges = self._independent_q3_challenge(
                 host, fingerprints, limit=lookahead, **({'inflight': inflight} if inflight else {})
             ) + pending_challenges

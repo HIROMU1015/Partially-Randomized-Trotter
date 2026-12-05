@@ -269,6 +269,54 @@ def resource_snapshot(profile, *, proc_root='/proc', cgroup_root='/sys/fs/cgroup
         observational_only=True)
 
 
+def node_cpu_ticks(proc_root='/proc'):
+    """Return aggregate Linux busy and total CPU ticks for the node."""
+    raw = _read(Path(proc_root)/'stat')
+    values = raw.partition('\n')[0].split() if raw else []
+    if not values or values[0] != 'cpu' or len(values) < 5:
+        return None
+    try:
+        # Guest time is already included in user/nice. I/O wait is idle CPU.
+        ticks = [int(value) for value in values[1:9]]
+    except ValueError:
+        return None
+    total = sum(ticks)
+    return total - sum(ticks[3:5]), total
+
+
+def pbs_utilization(resources, jobs, observed, previous_cpu, cpu):
+    """Summarize observed node use and the owned attempts' fresh PSS."""
+    cpu_percent = None
+    if cpu is not None and previous_cpu is not None:
+        busy = cpu[0] - previous_cpu[0]
+        total = cpu[1] - previous_cpu[1]
+        if 0 <= busy <= total and total > 0:
+            cpu_percent = round(100 * busy / total, 1)
+    total_memory = _positive(resources.get('machine_mem_total_bytes'))
+    free_memory = resources.get('machine_mem_available_bytes')
+    memory_percent = (round(100 * (total_memory-free_memory) / total_memory, 1)
+                      if total_memory and type(free_memory) is int and 0 <= free_memory <= total_memory else None)
+    owners = [job for job in jobs if job['state'] in OCCUPIED]
+    pss = []
+    for job in owners:
+        last = job.get('pss_last_attempt') or {}
+        value = job.get('current_pss_bytes')
+        if (type(value) is int and value > 0 and last.get('clock_id')==observed['clock_id']
+                and 0 <= observed['monotonic']-last.get('monotonic',-math.inf) <= PSS_SAMPLE_MAX_AGE):
+            pss.append(value)
+    allowed = _positive(resources.get('allowed_memory_bytes'))
+    owned_percent = round(100 * sum(pss) / allowed, 1) if allowed and len(pss)==len(owners) else None
+    node_percent = max((v for v in (cpu_percent, memory_percent) if v is not None), default=None)
+    running = Counter(job['resource_class'].split(':')[1]
+                      if job.get('resource_class','').startswith('preparation:') else 'q3'
+                      for job in owners if job['state']=='RUNNING')
+    return dict(node_cpu_percent=cpu_percent, node_memory_percent=memory_percent,
+                node_max_resource_percent=node_percent, allocation_memory_bytes=resources.get('allowed_memory_bytes'),
+                owned_pss_memory_scope=resources.get('memory_scope'),
+                owned_pss_bytes=sum(pss), owned_pss_percent=owned_percent,
+                owned_pss_observed_jobs=len(pss), owned_jobs=len(owners), running_by_stage=dict(running))
+
+
 def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False):
     """Sample only explicitly owned supervisor/child PIDs, without process scans."""
     proc = Path(proc_root); todo = [pid]; seen = set(); rss = 0; hwm = 0; cpu = 0.

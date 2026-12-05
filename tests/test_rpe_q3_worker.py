@@ -302,6 +302,43 @@ class WorkerTests(unittest.TestCase):
         worker._prefetch_delivered_readiness(response, offer, failed={'failed'})
         assert submitted == ['light']
 
+    def test_native_readiness_keeps_a_preparation_check_moving_during_q3_refill(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        worker = object.__new__(W.Worker)
+        worker.profile = {'parallel_hchain_readiness': True}
+        worker._native_proofs, worker._native_probes = {}, {}
+        worker._native_readiness = SimpleNamespace(submit=lambda *_: Future())
+        challenges = [dict(job_id=job, request=dict(route=dict(kind=kind)))
+                      for job,kind in (('q1','hchain_scoped_q3'), ('q2','hchain_scoped_q3'),
+                                       ('compile1','preparation'), ('compile2','preparation'))]
+        worker._submit_native_readiness(challenges, {'slots':2})
+        self.assertEqual(list(worker._native_probes), ['q1','q2','compile1'])
+        worker._submit_native_readiness(challenges, {'slots':2})
+        self.assertEqual(list(worker._native_probes), ['q1','q2','compile1'])
+
+    def test_independent_pbs_utilization_records_periodic_counts_with_stable_capacity(self):
+        worker = object.__new__(W.Worker)
+        worker._resource_host = 'fixture-node'
+        worker.profile = {'host_id':'local'}
+        report = dict(resources=dict(machine_mem_total_bytes=100, machine_mem_available_bytes=25),
+                      feedback=dict(ready_jobs_now=3, wait_counts={'WORKER_READINESS_CHECK_WAIT':4}),
+                      stage='MEASURED_TASK_HEADROOM')
+        with patch.dict(os.environ, {'PBS_JOBID':'fixture-job'}), \
+             patch.object(W.time, 'monotonic', side_effect=[10., 59., 70.]), \
+             patch.object(W, 'stamp', return_value={'clock_id':'fixture','monotonic':80.}), \
+             patch.object(W.Resources, 'node_cpu_ticks', side_effect=[(10,100),(60,160)]), \
+             patch.object(W, 'event') as emit:
+            for _ in range(3):
+                worker._record_pbs_utilization(report, [])
+        self.assertEqual(emit.call_count, 2)
+        record = emit.call_args.kwargs
+        self.assertEqual(record['interval_seconds'], 60.)
+        self.assertEqual(record['node_cpu_percent'], 83.3)
+        self.assertEqual(record['node_max_resource_percent'], 83.3)
+        self.assertEqual(record['wait_counts'], {'WORKER_READINESS_CHECK_WAIT':4})
+
     def test_native_resource_offer_does_not_reread_transferred_history(self):
         with tempfile.TemporaryDirectory() as directory:
             profile,assignment=fixture(directory)

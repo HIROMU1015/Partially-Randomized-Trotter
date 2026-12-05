@@ -37,6 +37,36 @@ def feedback(count,seconds,wait=0,**extra):
 
 
 class ResourceTests(unittest.TestCase):
+    def test_pbs_utilization_uses_cpu_intervals_and_fresh_pss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'stat'
+            write(path, 'cpu  14 0 5 52 3 1 0 0 4 0\n')
+            before = R.node_cpu_ticks(tmp)
+            write(path, 'cpu  26 0 7 55 6 2 0 0 9 0\n')
+            after = R.node_cpu_ticks(tmp)
+        self.assertEqual((before, after), ((20, 75), (35, 96)))
+        snapshot = dict(machine_mem_total_bytes=400, machine_mem_available_bytes=300,
+                        allowed_memory_bytes=200)
+        observed = dict(clock_id='node-boot', monotonic=40.)
+        active = [
+            dict(state='RUNNING', resource_class='q3:PR_DF', current_pss_bytes=60,
+                 pss_last_attempt=dict(observed, monotonic=38.)),
+            dict(state='RUNNING', resource_class='preparation:compile:provider', current_pss_bytes=40,
+                 pss_last_attempt=dict(observed, monotonic=35.)),
+            dict(state='TRANSFERRED', current_pss_bytes=600, pss_last_attempt=observed),
+        ]
+        report = R.pbs_utilization(snapshot, active, observed, before, after)
+        self.assertEqual(report['node_cpu_percent'], 71.4)
+        self.assertEqual(report['node_memory_percent'], 25.0)
+        self.assertEqual(report['node_max_resource_percent'], 71.4)
+        self.assertEqual(report['owned_pss_percent'], 50.0)
+        self.assertEqual(report['running_by_stage'], {'q3':1, 'compile':1})
+        active[1]['pss_last_attempt'] = dict(observed, clock_id='previous-boot')
+        partial = R.pbs_utilization(snapshot, active, observed, None, after)
+        self.assertIsNone(partial['node_cpu_percent'])
+        self.assertIsNone(partial['owned_pss_percent'])
+        self.assertEqual(partial['owned_pss_observed_jobs'], 1)
+
     def test_mixed_owners_do_not_each_consume_the_q3_peak_for_readiness(self):
         p = profile(separate_task_resources=True, pack_measured_task_classes=True, max_slots=96,
                     resource_limits={'cpu_count':96})

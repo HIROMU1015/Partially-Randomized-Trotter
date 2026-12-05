@@ -922,6 +922,31 @@ class Worker:
     def resource_snapshot(self):
         return Resources.resource_snapshot(self.profile)
 
+    def _record_pbs_utilization(self, report, jobs, *, overlap_enabled=False):
+        job_id = os.environ.get('PBS_JOBID')
+        if not getattr(self, '_resource_host', None) or not job_id:
+            return
+        now = time.monotonic()
+        previous_at = getattr(self, '_last_utilization_at', None)
+        if previous_at is not None and now-previous_at < 60:
+            return
+        self._last_utilization_at = now
+        previous_cpu = getattr(self, '_previous_utilization_cpu', None)
+        self._previous_utilization_cpu = cpu = Resources.node_cpu_ticks()
+        resources = report.get('resources') or self.resource_snapshot()
+        usage = Resources.pbs_utilization(resources, jobs, stamp(), previous_cpu, cpu)
+        feedback = report.get('feedback') or {}
+        try:
+            event(self.profile, 'PBS_RESOURCE_USAGE', pbs_job_id=job_id,
+                  interval_seconds=None if previous_at is None else round(now-previous_at, 1),
+                  ready_jobs=feedback.get('ready_jobs_now'), wait_counts=feedback.get('wait_counts', {}),
+                  readiness_inflight=len(getattr(self, '_native_probes', ())),
+                  memory_overlap_enabled=overlap_enabled,
+                  overlap_offered_slots=(report.get('pbs_overlap_pilot') or {}).get('slots', 0),
+                  stage=report.get('stage'), **usage)
+        except OSError:
+            pass  # An unavailable advisory log does not interrupt the worker.
+
     def _storage_offer(self, report):
         background = getattr(self, '_background_storage', None)
         storage = background.poll() if background is not None else Storage.report(
@@ -1107,7 +1132,9 @@ class Worker:
                 jobs.append(dict(state=state))
             _, report = Resources.decide_slots(self.profile, {}, {}, jobs)
             self.slots = report['capacity']
-            return self._storage_offer(report)
+            self._storage_offer(report)
+            self._record_pbs_utilization(report, jobs)
+            return report
         jobs = []
         preparation_observations = []
         for attempt, assignment in self.records.items():
@@ -1228,6 +1255,7 @@ class Worker:
         report['preparation_class_version'] = 3
         self.slots = report['capacity']
         self._storage_offer(report)
+        self._record_pbs_utilization(report, jobs, overlap_enabled=tuning.get('pbs_overlap_pilot') is True)
         if report['mode'] == 'AUTO':
             if previous.get('target_slots') != report['capacity'] or previous.get('stage') != report['stage']:
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
@@ -1547,9 +1575,8 @@ class Worker:
         q3_pending = len(pending) - preparation_pending
         runtime_cache = None
         if mixed_readiness:
-            # Preparations may fill their entire metadata window while
-            # every execution slot is busy. A Q3 gets one independent
-            # check, not a new execution reservation.
+            # Give the first Q3 check priority, while keeping a check for
+            # the other kind moving during a burst of work.
             challenges = list(challenges)
             index = next((i for i,item in enumerate(challenges) if not Preparation.is_preparation(item)), None)
             if index is not None:
@@ -1557,12 +1584,12 @@ class Worker:
         for item in challenges:
             job = item['job_id']
             preparation = Preparation.is_preparation(item)
-            if len(pending) >= limit and not (mixed_readiness and not preparation and not q3_pending):
-                # The Q3 head already had its turn. A full preparation
-                # window must not queue an unbounded second batch.
-                if not mixed_readiness or preparation:
+            if len(pending) >= limit:
+                if not mixed_readiness:
                     break
-                continue
+                pending_of_kind = preparation_pending if preparation else q3_pending
+                if pending_of_kind:
+                    continue
             if job in cache or job in pending or job in failed:
                 continue
             if preparation and preparation_pending >= preparation_limit:
