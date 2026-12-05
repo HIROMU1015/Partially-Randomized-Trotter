@@ -1868,10 +1868,26 @@ class Completion:
             if metadata_stopped():
                 raise PreparationYield('CONFIGURATION_PUBLISH')
             began = time.monotonic()
-            put(d/'CONFIGURATION.json',config);commit=publish([d],'Fix selected PR candidate configuration')
-            cref=dict(commit=commit,path=rel(d/'CONFIGURATION.json'));rec.update(configuration=cref,configuration_id=config['id'])
+            configuration_file = d/'CONFIGURATION.json'
+            configuration_path = rel(configuration_file)
+            put(configuration_file, config)
+            cref = None
+            previous = (old or {}).get('configuration')
+            if (previous and previous.get('path') == configuration_path and not previous.get('selector')
+                    and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', str(previous.get('commit')))):
+                try:
+                    if (json.dumps(value(previous), sort_keys=True, allow_nan=False)
+                            == json.dumps(config, sort_keys=True, allow_nan=False)):
+                        cref = previous
+                except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+                    pass  # Publish and bind the configuration through the normal path.
+            reused = cref is not None
+            if not reused:
+                commit = publish([d], 'Fix selected PR candidate configuration')
+                cref = dict(commit=commit, path=configuration_path)
+            rec.update(configuration=cref, configuration_id=config['id'])
             self.log(event='STAGE_TIMING', stage='configuration_publish', method=request['method'],
-                     key=rec['key'], seconds=time.monotonic()-began)
+                     key=rec['key'], seconds=time.monotonic()-began, reused=reused)
             # A declaration can differ while the complete physical schedule and
             # evaluation contract are identical. Reuse READY inputs before any
             # scientific leaf; install() retains both declarations as aliases.
