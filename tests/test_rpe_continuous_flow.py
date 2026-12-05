@@ -230,6 +230,67 @@ def test_same_split_independent_candidates_run_concurrently():
     assert set(seen)=={'a','b'}
 
 
+def test_late_preparation_enters_the_current_wave_with_an_active_peer():
+    peer_started = threading.Event()
+    late_finished = threading.Event()
+
+    class Completion:
+        def preparation_dependency_key(self, request):
+            return None
+
+        def complete(self, request):
+            name = request['family']
+            if name == 'peer':
+                peer_started.set()
+                assert late_finished.wait(5), 'Late candidate did not enter the open wave'
+            else:
+                late_finished.set()
+            return dict(status='READY_FOR_SEARCH', key=name, configuration_id=name)
+
+    driver = make_width_fixture(['peer','late'], Completion())
+    late = driver.state['points'].pop()
+    seen = []
+
+    def refresh():
+        if not peer_started.is_set():
+            return [], True
+        driver.state['points'].append(late)
+        return [late], False
+
+    driver.complete_points(announce_ready=lambda _, record:seen.append(record['key']),
+                           continuous=True, refresh_candidates=refresh)
+    assert set(seen) == {'peer','late'}
+    assert driver.state['preparation_wave']['dispatched'] == {'PR_DF':2}
+
+
+def test_late_width_plan_uses_remaining_allowance_and_saves_before_publication():
+    driver = make_width_fixture([], object())
+    driver.wide.update(adaptive_absolute_kappa=True, per_decision=2)
+    driver.widths = {'PR_DF':[]}
+    driver.spec['science_approved'] = True
+    driver.problem = {'methods':{'PR_DF':{}}, 'search':{}}
+    driver.state['history'] = []
+    driver.scaled_shots = True
+    for name in ('original','ready','next'):
+        driver.state['families'][name] = dict(method='PR_DF', L_D=4, formula='2nd', K=2,
+            requested_delta_pf='1', status='FAMILY_PREPARATION_PENDING' if name == 'next' else 'READY_METADATA')
+    problem = driver.batch_problem()
+    def checkpoint():
+        assert len(driver.state['points']) == 1
+        assert 'ready' not in problem['methods']['PR_DF']['adaptive_kappa_selected']
+
+    driver.save = Mock(side_effect=checkpoint)
+    previously_ready = {'original'}
+    selected = [dict(family='original', kappa=1)]
+    late = driver.prepare_late_families(problem, previously_ready, selected)
+    assert [(p['family'],p['kappa']) for p in late] == [('ready','1')]
+    assert problem['methods']['PR_DF']['adaptive_kappa_selected'] == {'ready':['1']}
+    assert len(selected) == 2
+    driver.state['families']['next']['status'] = 'READY_METADATA'
+    assert driver.prepare_late_families(problem, previously_ready, selected) == []
+    driver.save.assert_called_once()
+
+
 def test_accepted_return_reenters_same_wave_while_peer_is_still_running():
     from contextlib import nullcontext
     peer=threading.Event()

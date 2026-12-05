@@ -2311,24 +2311,27 @@ class DistributedPreparationBridge:
         if script.is_relative_to(root) or df_transport:
             script_relative = ('scripts/run_pr_df_candidate_signal_jobs.py' if df_transport
                                else script.relative_to(root).as_posix())
-            expected = subprocess.check_output(['git', 'show', source + ':' + script_relative], cwd=root)
-            source_files = {script_relative: hashlib.sha256(expected).hexdigest()}
-            if not df_transport and expected != script.read_bytes():
-                raise ValueError('Preparation leaf script differs from its declared SOURCE')
-            for name in ('src/trottertracks/rpe_preparation_paths.py',
-                         'scripts/run_pr_pauli_candidate_signals.py',
-                         *(['src/trottertracks/pr_df_descriptor_extension.py']
-                           if script.name=='run_pr_df_candidate_signal_jobs.py' else []),
-                         *(['src/trottertracks/rpe_saved_signal_index.py']
-                           if script.name=='run_pr_pauli_candidate_signals.py' else [])):
-                item=root/name
-                if item.is_file():
-                    raw=subprocess.check_output(['git','show',source+':'+name],cwd=root)
-                    # Dependencies such as the Pauli price helper are read
-                    # from the selected leaf SOURCE in the worker checkout.
-                    if raw!=item.read_bytes() and name==script_relative:
-                        raise ValueError('Preparation helper differs from fixed SOURCE: '+name)
-                    source_files[name]=hashlib.sha256(raw).hexdigest()
+            helpers = ['src/trottertracks/rpe_preparation_paths.py',
+                       'scripts/run_pr_pauli_candidate_signals.py']
+            if script.name == 'run_pr_df_candidate_signal_jobs.py':
+                helpers.append('src/trottertracks/pr_df_descriptor_extension.py')
+            if script.name == 'run_pr_pauli_candidate_signals.py':
+                helpers.append('src/trottertracks/rpe_saved_signal_index.py')
+            names = [script_relative, *(name for name in helpers if (root/name).is_file())]
+            from .rpe_method_optimizer import _read_git_blobs
+
+            try:
+                fixed_scripts = _read_git_blobs(root, [(source, name) for name in names])
+            except (ValueError, OSError, subprocess.CalledProcessError):
+                fixed_scripts = {}  # Use the ordinary per-locator error path.
+            source_files = {}
+            for name in dict.fromkeys(names):
+                raw = fixed_scripts.get((source, name))
+                if raw is None:
+                    raw = subprocess.check_output(['git', 'show', source+':'+name], cwd=root)
+                if name == script_relative and not df_transport and raw != script.read_bytes():
+                    raise ValueError('Preparation leaf script differs from its declared SOURCE')
+                source_files[name] = hashlib.sha256(raw).hexdigest()
         else:
             # PF's source-frozen provider is invoked by the new transport
             # wrapper. The provider manifest is explicit and separately fixed.
@@ -2338,6 +2341,7 @@ class DistributedPreparationBridge:
                     (stage == 'PF_SIGNALS' and script == terminal_wrapper)):
                 raise ValueError('External preparation wrapper requires a fixed provider manifest')
         inputs, outputs, optional_outputs = {}, ['workspace/' + relative], []
+        captured_documents = {}
         bindings = {str(root): '@SOURCE@', command[0]: '@PYTHON@'}
         if root != self.root:
             bindings[str(self.root)] = '@TRANSPORT@'
@@ -2513,14 +2517,14 @@ class DistributedPreparationBridge:
                         remote = 'workspaces/' + alias + '/' + leaf_directory
                         outputs.append(remote)
                         if target.exists():
-                            inputs.update(self._capture(target, remote))
+                            inputs.update(self._capture(target, remote, documents=captured_documents))
             private = value.get('private_root')
             if private:
                 bindings[str(Path(private).resolve())] = '@WORK@/private'
                 optional_outputs.append('private')
                 if Path(private).exists():
-                    inputs.update(self._capture(Path(private), 'private'))
-        inputs.update(self._capture(directory, 'workspace/' + relative))
+                    inputs.update(self._capture(Path(private), 'private', documents=captured_documents))
+        inputs.update(self._capture(directory, 'workspace/' + relative, documents=captured_documents))
         original_documents=[*pauli_locators, *df_locators]
         if df_max_width:
             # The command checks its own frozen request via git show. This
@@ -2582,8 +2586,12 @@ class DistributedPreparationBridge:
                 original_documents.extend(_PF_PRICE_GUARD_INPUTS)
         for name,sha in inputs.items():
             if name.endswith('.json'):
-                try:document=json.loads(self.executor.artifact_cache.path(sha).read_bytes())
-                except (ValueError,UnicodeError):raise ValueError('Original preparation JSON is incomplete or invalid: '+name)
+                if sha not in captured_documents:
+                    try:
+                        captured_documents[sha] = json.loads(self.executor.artifact_cache.path(sha).read_bytes())
+                    except (ValueError, UnicodeError) as error:
+                        raise ValueError('Original preparation JSON is incomplete or invalid: '+name) from error
+                document = captured_documents[sha]
                 original_documents.append(document)
                 if stage == 'PAULI_AUDIT' and isinstance(document, dict):
                     original_documents.extend(pauli_audit_raw_inputs(name, document))
@@ -2691,7 +2699,7 @@ class DistributedPreparationBridge:
         return dict(schema='RPE_PREPARATION_REQUEST_V1', route=dict(kind='preparation'), preparation=prep,
                     original_contract=contract)
 
-    def _capture(self, path, prefix):
+    def _capture(self, path, prefix, *, documents=None):
         path = Path(path).resolve()
         files = sorted(path.rglob('*')) if path.is_dir() else [path]
         result = {}
@@ -2702,7 +2710,14 @@ class DistributedPreparationBridge:
                 continue
             name = prefix + ('/' + item.relative_to(path).as_posix() if path.is_dir() else '')
             artifact_path(name)
-            result[name] = self._blob(item.read_bytes())
+            raw = item.read_bytes()
+            sha = self._blob(raw)
+            result[name] = sha
+            if documents is not None and name.endswith('.json') and sha not in documents:
+                try:
+                    documents[sha] = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    pass  # Validate final payload paths in build_request.
         return result
 
     def inspect_prior_owner(self, command, directory, stage):
@@ -2908,6 +2923,7 @@ class DistributedPreparationBridge:
         directory = Path(directory)
         marker = directory / (stage + '.DISTRIBUTED.json')
         inherited_workspace = None
+        request_times = None
         if marker.exists():
             submitted = self.repair_compile_context(directory, stage, read(marker))
             repair = self.repair_max_width_signal_input(directory,stage,submitted)
@@ -2955,16 +2971,22 @@ class DistributedPreparationBridge:
                         submitted = dict(request=request, source=request['preparation']['source']['commit'],
                                          automatic_retry=False)
         else:
+            began = time.monotonic()
             prior=self.inspect_prior_owner(command,directory,stage)
             put(directory/(stage+'.PRIOR_OWNER.json'),prior)
             if prior['failed']:
                 raise Held('STAGE_FAILED:'+stage+':ORIGINAL_OWNER_STOP_OR_FAILURE:NO_AUTOMATIC_RETRY:'+str(prior))
             if prior['pending']:
                 raise PreparationWait('DISTRIBUTED_PREPARATION_OPERATIONAL_HOLD:'+stage+':ORIGINAL_OWNER_RUNNING_OR_UNKNOWN:'+str(prior))
+            build_began = time.monotonic()
             try:request = self.build_request(completion, command, directory, stage, output)
             except (OSError,ValueError,subprocess.CalledProcessError)as error:
                 raise PreparationWait('DISTRIBUTED_PREPARATION_OPERATIONAL_HOLD:'+stage+':INPUT_OR_SOURCE_METADATA_UNAVAILABLE:'+str(error))from error
             submitted = dict(request=request, source=request['preparation']['source']['commit'], automatic_retry=False)
+            if stage == 'DF_SIGNALS':
+                queue_began = time.monotonic()
+                request_times = dict(prior_owner_seconds=build_began-began,
+                                     input_seconds=queue_began-build_began)
         # A Q3 approval/budget does not open signal/compile scope. The round
         # must separately bound preparation tasks and retain leaf input caps.
         budget = self.settings.get('budgets', {}).get(STAGES[stage], 0)
@@ -2986,6 +3008,9 @@ class DistributedPreparationBridge:
                 submitted = dict(request=owned, source=owned['preparation']['source']['commit'],
                                  automatic_retry=False)
         put(marker, dict(submitted, job_id=job_id))
+        if request_times is not None and (log := getattr(completion, 'log', None)) is not None:
+            log(event='DF_SIGNAL_REQUEST_TIMING', job_id=job_id,
+                queue_seconds=time.monotonic()-queue_began, **request_times)
         result = self.executor.preparation_result(job_id, wait=wait, adopt=False)
         if result is None and not wait:
             raise PreparationWait('DISTRIBUTED_PREPARATION_IN_PROGRESS:'+stage+':'+job_id, job_id=job_id)

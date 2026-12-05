@@ -1803,7 +1803,21 @@ class WidthDriver:
         pending=[f for f in self.state['families'].values()if f['status']=='FAMILY_PREPARATION_PENDING']
         if not pending:return
         comp=self.completion_api();approved=self.spec.get('science_approved')is True and not self.a.plan_only
-        def prepare_family(f):
+        from contextlib import nullcontext
+        journal = getattr(self, 'point_journal', None)
+        guard = journal.lock if journal is not None else nullcontext()
+
+        def prepare_family(family):
+            # A checkpoint for a newly eligible point may run beside another
+            # family's metadata tool. Publish each family as one state update.
+            prepared = dict(family)
+            run_family_bootstrap(prepared)
+            with guard:
+                family.update(prepared)
+                if 'reason' not in prepared:
+                    family.pop('reason', None)
+
+        def run_family_bootstrap(f):
             request=f['preparation_request'];started=time.monotonic()
             self.log(event='FAMILY_BOOTSTRAP_START',family=request['selection']['family'])
             if hasattr(comp,'prepare_family'):result=comp.prepare_family(request,allow_science=approved)
@@ -1921,7 +1935,7 @@ class WidthDriver:
             return None,None
         return lambda key,R:sum(prices(key,R)) if key in terms else None,min(feasible)
 
-    def plan(self):
+    def plan(self, *, late_families=None, already_selected=()):
         families=self.families();points=[];point_index={}
         for p in self.state['points']:
             point_index.setdefault((p['family'],Fraction(p['kappa'])),p)
@@ -1946,6 +1960,8 @@ class WidthDriver:
         methods=list(dict.fromkeys(self.state['families'][key]['method']for key in families))
         for method in methods:
             scoped={key:f for key,f in families.items()if self.state['families'][key]['method']==method}
+            if late_families is not None and not late_families.intersection(scoped):
+                continue
             scaled = getattr(self, 'scaled_shots', False)
             selection = self.wide_for(method)
             uses_floor=(selection.get('adaptive_kappa') is not True and
@@ -1964,6 +1980,15 @@ class WidthDriver:
                 selection = dict(selection, per_decision=len(scoped) * len(grid))
             chosen,why,summary=W.plan_wide(scoped,[p for p in points if p['family']in scoped],selection,
                                           floor,price_floor_best=verified_best)
+            if late_families is not None:
+                # Keep the original per-decision allowance and all method-wide
+                # pruning evidence when adding members of a late-ready family.
+                used = sum(self.state['families'][p['family']]['method'] == method for p in already_selected)
+                room = max(0, W.settings(selection)['per_decision'] - used)
+                chosen = [p for p in chosen if p['family'] in late_families][:room]
+                accepted = {(p['family'], p['kappa']) for p in chosen}
+                why = [row for row in why if 'kappa' in row
+                       and (row['family'], Fraction(row['kappa'])) in accepted]
             proposals.extend(chosen);decisions.extend(why);reports[method]=summary;family_reports.update(summary['families'])
         report=dict(per_method=reports,global_best_by_method={m:r['global_best']for m,r in reports.items()},
             global_best=next(iter(reports.values()))['global_best']if len(reports)==1 else None,families=family_reports,
@@ -1997,8 +2022,9 @@ class WidthDriver:
                 status='COMPLETION',completion_request=request,request_reason=proposal['reason'])
             self.state['points'].append(point)
             point_index[point_key]=point
-        self.state['history'].append(dict(cycle=self.state['cycle'],decisions=decisions,report=report,
-            proposals=[dict(family=p['family'],kappa=str(p['kappa']),reason=p['reason'])for p in proposals]))
+        if late_families is None or proposals:
+            self.state['history'].append(dict(cycle=self.state['cycle'],decisions=decisions,report=report,
+                proposals=[dict(family=p['family'],kappa=str(p['kappa']),reason=p['reason'])for p in proposals]))
         return proposals,report
 
     def completion_api(self):
@@ -2046,64 +2072,8 @@ class WidthDriver:
             self.save()
             self.log(event='ARCHIVED_PREPARATION_POINTS_RESTORED',keys=added)
 
-    def complete_points(self, stop_requested=None, announce_ready=None, stop_on_error=None,
-                        wait_for_preparation=None, *, continuous=False):
-        comp=self.completion_api()
-        comp.nonblocking_distributed_preparation = bool(announce_ready is not None and
-            self.spec.get('search_overrides',{}).get('controller_parallel') is True)
-        if (not self.a.plan_only and self.spec.get('science_approved') is True
-                and not (stop_requested is not None and stop_requested())
-                and (archived := getattr(comp,'archived_df_recovery_records',None))):
-            self.restore_archived_preparation_points(archived())
-        if hasattr(comp,'ingest_price_results'):comp.ingest_price_results()
-        if hasattr(comp,'reconcile_committed_df_holdout'):
-            from trottertracks.pr_candidate_completion import Held
-            for point in self.state['points']:
-                completion = point.get('completion') or {}
-                record = comp.state['records'].get(completion.get('key'))
-                if (point['status'] == 'HELD' and point.get('reason') ==
-                        'COMPLETED_CONFIGURATION_MISMATCH:DIFFERENT_SPLIT_LAMBDA_SOURCE'
-                        and record and record['status'] == 'READY_FOR_SEARCH' and record['method'] == 'PR_DF'
-                        and record['request'] == point.get('completion_request')):
-                    try:
-                        self.check_completed_configuration(point, record)
-                        comp.verify_continuation_inputs(record)
-                    except (Held, ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as error:
-                        point['descriptor_recheck'] = str(error)
-                        continue
-                    point.update(status='REGISTERED', previous_hold=point.pop('reason'),
-                                 configuration_id=record['configuration_id'])
-                    self.checkpoint_point(point)
-                    self.log(event='CONTINUATION_INPUT_READY', family=point['family'], key=record['key'],
-                             configuration_id=record['configuration_id'])
-                    if announce_ready is not None:
-                        announce_ready(point['method'], record)
-                    continue
-                if point['status'] == 'HELD' and record and (
-                        comp.reconcile_committed_df_holdout(record)
-                        or getattr(comp, 'recoverable_transport', lambda _: False)(record)):
-                    point.update(status='WAITING_INPUTS',reason=record['reason'])
-        # INIT may expose a whole far-kappa ladder at once. Distributed
-        # preparation refills bounded lanes as candidates finish; other callers
-        # keep a single per-decision wave.
-        pending=[p for p in self.state['points']if p['status']in(
-            'COMPLETION','WAITING_INPUTS','PRICE_ACTION_UNAVAILABLE','PRICE_NOT_EVALUATED')]
-        total_pending = len(pending)
-        priced_rechecks = (
-            getattr(comp, 'priced_pauli_recheck_keys', set)() if continuous else set())
-        blocked = comp.price_deferred_keys() if hasattr(comp, 'price_deferred_keys') else set()
-        owned = comp.deferred_stage_keys() if hasattr(comp, 'deferred_stage_keys') else set()
-        excluded = blocked | owned
-        if excluded:
-            from trottertracks.pr_candidate_completion import key
-            pending = [p for p in pending if key(p['completion_request']) not in excluded
-                       and (p.get('completion') or {}).get('key') not in excluded]
-        cycle=self.state['cycle'];limit=W.settings(self.wide)['per_decision']
-        if continuous:
-            pending = [p for p in pending if p.get('input_dispatch_cycle') != cycle]
-        wave=self.state.get('preparation_wave')
-        if wave is None or wave['cycle']!=cycle:
-            wave=self.state['preparation_wave']=dict(cycle=cycle,dispatched={})
+    def select_preparation_points(self, comp, pending, *, continuous, limit, wave):
+        priced_rechecks = getattr(comp, 'priced_pauli_recheck_keys', set)() if continuous else set()
         selected=[];counts={}
         review_order=self.spec.get('search_overrides',{}).get('review_search_order') is True
         for method in self.methods:
@@ -2174,6 +2144,66 @@ class WidthDriver:
         recovery = getattr(comp, 'selected_signal_recovery_requests', lambda: ())()
         if recovery:
             selected.sort(key=lambda p: p.get('completion_request') not in recovery)
+        return selected, counts, priced_points
+
+    def complete_points(self, stop_requested=None, announce_ready=None, stop_on_error=None,
+                        wait_for_preparation=None, *, continuous=False, refresh_candidates=None):
+        comp=self.completion_api()
+        comp.nonblocking_distributed_preparation = bool(announce_ready is not None and
+            self.spec.get('search_overrides',{}).get('controller_parallel') is True)
+        if (not self.a.plan_only and self.spec.get('science_approved') is True
+                and not (stop_requested is not None and stop_requested())
+                and (archived := getattr(comp,'archived_df_recovery_records',None))):
+            self.restore_archived_preparation_points(archived())
+        if hasattr(comp,'ingest_price_results'):comp.ingest_price_results()
+        if hasattr(comp,'reconcile_committed_df_holdout'):
+            from trottertracks.pr_candidate_completion import Held
+            for point in self.state['points']:
+                completion = point.get('completion') or {}
+                record = comp.state['records'].get(completion.get('key'))
+                if (point['status'] == 'HELD' and point.get('reason') ==
+                        'COMPLETED_CONFIGURATION_MISMATCH:DIFFERENT_SPLIT_LAMBDA_SOURCE'
+                        and record and record['status'] == 'READY_FOR_SEARCH' and record['method'] == 'PR_DF'
+                        and record['request'] == point.get('completion_request')):
+                    try:
+                        self.check_completed_configuration(point, record)
+                        comp.verify_continuation_inputs(record)
+                    except (Held, ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as error:
+                        point['descriptor_recheck'] = str(error)
+                        continue
+                    point.update(status='REGISTERED', previous_hold=point.pop('reason'),
+                                 configuration_id=record['configuration_id'])
+                    self.checkpoint_point(point)
+                    self.log(event='CONTINUATION_INPUT_READY', family=point['family'], key=record['key'],
+                             configuration_id=record['configuration_id'])
+                    if announce_ready is not None:
+                        announce_ready(point['method'], record)
+                    continue
+                if point['status'] == 'HELD' and record and (
+                        comp.reconcile_committed_df_holdout(record)
+                        or getattr(comp, 'recoverable_transport', lambda _: False)(record)):
+                    point.update(status='WAITING_INPUTS',reason=record['reason'])
+        # INIT may expose a whole far-kappa ladder at once. Distributed
+        # preparation refills bounded lanes as candidates finish; other callers
+        # keep a single per-decision wave.
+        pending=[p for p in self.state['points']if p['status']in(
+            'COMPLETION','WAITING_INPUTS','PRICE_ACTION_UNAVAILABLE','PRICE_NOT_EVALUATED')]
+        total_pending = len(pending)
+        blocked = comp.price_deferred_keys() if hasattr(comp, 'price_deferred_keys') else set()
+        owned = comp.deferred_stage_keys() if hasattr(comp, 'deferred_stage_keys') else set()
+        excluded = blocked | owned
+        if excluded:
+            from trottertracks.pr_candidate_completion import key
+            pending = [p for p in pending if key(p['completion_request']) not in excluded
+                       and (p.get('completion') or {}).get('key') not in excluded]
+        cycle=self.state['cycle'];limit=W.settings(self.wide)['per_decision']
+        if continuous:
+            pending = [p for p in pending if p.get('input_dispatch_cycle') != cycle]
+        wave=self.state.get('preparation_wave')
+        if wave is None or wave['cycle']!=cycle:
+            wave=self.state['preparation_wave']=dict(cycle=cycle,dispatched={})
+        selected, counts, priced_points = self.select_preparation_points(
+            comp, pending, continuous=continuous, limit=limit, wave=wave)
         reason = ('CONTINUOUS_PER_METHOD_WIDTH_INTERLEAVED_FAMILY_ROUND_ROBIN' if continuous else
                   'PER_DECISION_PER_METHOD_WIDTH_INTERLEAVED_FAMILY_ROUND_ROBIN' if self.work_conserving_search else
                   'EXISTING_PER_DECISION_PER_METHOD_FAMILY_ROUND_ROBIN')
@@ -2181,14 +2211,19 @@ class WidthDriver:
             selected_by_method=counts,pending_before=total_pending,deferred=total_pending-len(selected),
             waiting_unchanged_price=len(blocked), waiting_original_attempt=len(owned),
             selected=[dict(method=p['method'],family=p['family'],kappa=p['kappa'])for p in selected])
+        from contextlib import nullcontext
+        journal = getattr(self, 'point_journal', None)
+        point_guard = journal.lock if journal is not None else nullcontext()
+
         def prepare_points(points):
             for p in points:
                 if ((wait_for_preparation is not None and not wait_for_preparation())
                     or (stop_requested is not None and stop_requested())):
                     self.log(event='PREPARATION_YIELD_AFTER_FATAL');break
-                p['input_dispatches']=p.get('input_dispatches',0)+1
-                if continuous:
-                    p['input_dispatch_cycle'] = cycle
+                with point_guard:
+                    p['input_dispatches']=p.get('input_dispatches',0)+1
+                    if continuous:
+                        p['input_dispatch_cycle'] = cycle
                 started=time.monotonic();self.log(event='CANDIDATE_INPUTS_START',family=p['family'],kappa=p['kappa'])
                 try:
                     if self.a.plan_only or self.spec.get('science_approved')is not True:
@@ -2197,71 +2232,82 @@ class WidthDriver:
                 except subprocess.CalledProcessError as error:
                     # An inaccessible candidate-specific Git/tool input is a
                     # hold, not permission to retry a possibly started leaf.
-                    p.update(status='HELD', reason='CANDIDATE_INPUT_COMMAND_FAILED:'+str(error))
-                    self.checkpoint_point(p)
+                    with point_guard:
+                        p.update(status='HELD', reason='CANDIDATE_INPUT_COMMAND_FAILED:'+str(error))
+                        self.checkpoint_point(p)
                     self.log(event='CANDIDATE_INPUTS_HELD',family=p['family'],kappa=p['kappa'],reason=p['reason'])
                     continue
                 self.log(event='CANDIDATE_INPUTS_END',family=p['family'],kappa=p['kappa'],status=record['status'],
                     reason=record.get('reason'),wall_seconds=time.monotonic()-started)
-                p['completion']=dict(status=record['status'],key=record.get('key'),reason=record.get('reason'),
-                                     configuration_id=record.get('configuration_id'),
-                                     signal_plan=record.get('signal_plan'),price_plan=record.get('price_plan',record.get('price_quote')),
-                                     calibration_requests=record.get('calibration_requests'),readiness=record.get('readiness'),
-                                     rounds=record.get('rounds'))
-                if record.get('conflicting_signal_rounds'):
-                    p['completion']['conflicting_signal_rounds']=record['conflicting_signal_rounds']
-                if record.get('price_actions'):
-                    p['completion']['price_actions']=record['price_actions']
-                if record.get('preparation_recovery'):
-                    p['completion']['preparation_recovery']=record['preparation_recovery']
-                for field in ('failure_class','retry_protected'):
-                    if field in record:p['completion'][field]=record[field]
-                if record['status']=='READY_FOR_SEARCH':
-                    try:self.check_completed_configuration(p,record)
-                    except (ValueError,KeyError,TypeError) as exc:
-                        p.update(status='HELD',reason='COMPLETED_CONFIGURATION_MISMATCH:'+str(exc));self.checkpoint_point(p);continue
-                    p.update(status='REGISTERED',configuration_id=record['configuration_id'])
+                ready = record['status'] == 'READY_FOR_SEARCH'
+                mismatch = None
+                if ready:
+                    try:
+                        self.check_completed_configuration(p, record)
+                    except (ValueError, KeyError, TypeError) as error:
+                        mismatch = 'COMPLETED_CONFIGURATION_MISMATCH:'+str(error)
+                yielded = (record['status'] == 'SELECTED'
+                           and str(record.get('reason','')).startswith('ORCHESTRATOR_YIELD_BEFORE_STAGE:'))
+                with point_guard:
+                    p['completion']=dict(status=record['status'],key=record.get('key'),reason=record.get('reason'),
+                                         configuration_id=record.get('configuration_id'),
+                                         signal_plan=record.get('signal_plan'),price_plan=record.get('price_plan',record.get('price_quote')),
+                                         calibration_requests=record.get('calibration_requests'),readiness=record.get('readiness'),
+                                         rounds=record.get('rounds'))
+                    if record.get('conflicting_signal_rounds'):
+                        p['completion']['conflicting_signal_rounds']=record['conflicting_signal_rounds']
+                    if record.get('price_actions'):
+                        p['completion']['price_actions']=record['price_actions']
+                    if record.get('preparation_recovery'):
+                        p['completion']['preparation_recovery']=record['preparation_recovery']
+                    for field in ('failure_class','retry_protected'):
+                        if field in record:p['completion'][field]=record[field]
+                    if mismatch is not None:
+                        p.update(status='HELD', reason=mismatch)
+                    elif ready:
+                        p.update(status='REGISTERED',configuration_id=record['configuration_id'])
+                    elif yielded:
+                        p.update(status='COMPLETION',reason=record['reason'])
+                    elif record['status'] in ('PRICE_ACTION_UNAVAILABLE', 'PRICE_NOT_EVALUATED'):
+                        p.update(status=record['status'],reason=record['reason'])
+                    elif (record.get('conflicting_signal_rounds') or record['status'].startswith('STOP')
+                          or str(record.get('reason','')).startswith(('PREPARATION_REQUEST_MISMATCH:',
+                                                                     'PREPARATION_RESULT_MISMATCH:'))
+                          or 'NUMERICAL_GATE' in str(record.get('reason','')) or
+                          getattr(self,'rule_stop',False) and (record.get('retry_protected',record.get('scientific_failure')))):
+                        p.update(status='HELD',reason=record.get('reason',record['status']))
+                    else:
+                        p.update(status='WAITING_INPUTS',reason=record.get('reason',record['status']))
                     self.checkpoint_point(p)
-                    if announce_ready is not None:
-                        announce_ready(p['method'], record)
-                elif record['status']=='SELECTED'and str(record.get('reason','')).startswith('ORCHESTRATOR_YIELD_BEFORE_STAGE:'):
-                    p.update(status='COMPLETION',reason=record['reason'])
-                    self.checkpoint_point(p)
+                if yielded:
                     self.log(event='PREPARATION_YIELD_AFTER_FATAL',family=p['family'],stage=record.get('interrupted_before_stage'))
                     break
-                elif record['status'] in ('PRICE_ACTION_UNAVAILABLE', 'PRICE_NOT_EVALUATED'):
-                    p.update(status=record['status'],reason=record['reason'])
-                elif (record.get('conflicting_signal_rounds') or record['status'].startswith('STOP')
-                      or str(record.get('reason','')).startswith(('PREPARATION_REQUEST_MISMATCH:',
-                                                                 'PREPARATION_RESULT_MISMATCH:'))
-                      or 'NUMERICAL_GATE' in str(record.get('reason','')) or
-                      getattr(self,'rule_stop',False) and (record.get('retry_protected',record.get('scientific_failure')))):
-                    p.update(status='HELD',reason=record.get('reason',record['status']))
-                else:
-                    p.update(status='WAITING_INPUTS',reason=record.get('reason',record['status']))
-                self.checkpoint_point(p)
+                if ready and mismatch is None and announce_ready is not None:
+                    announce_ready(p['method'], record)
         if announce_ready is None:
             prepare_points(selected)
-        elif selected:
-            # Keep one split in order to reuse its descriptor and signals.
-            # Pauli also needs the distributed provider's isolated attempts.
+        elif selected or refresh_candidates is not None:
+            # Reuse unresolved split prerequisites and keep ordinary provider
+            # ownership for each independent candidate.
             from collections import Counter, deque
             from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
             from contextlib import ExitStack
             parallel_methods={'PR_DF'}
             if getattr(comp,'parallel_pauli_preparation',lambda:False)():
                 parallel_methods.add('PR_PAULI')
+            dynamic_dependencies = getattr(comp, 'preparation_dependency_key', None)
+
+            def group(point):
+                method = point['method']
+                if method not in parallel_methods:
+                    return method, None
+                split = self.state['families'][point['family']]['L_D']
+                dependency = dynamic_dependencies(point['completion_request']) if dynamic_dependencies is not None else split
+                return method, (point['family'], id(point)) if dependency is None or id(point) in priced_points else dependency
+
             groups = {}
             for point in selected:
-                method = point['method']
-                split = self.state['families'][point['family']]['L_D'] if method in parallel_methods else None
-                if method in parallel_methods:
-                    classify = getattr(comp, 'preparation_dependency_key', None)
-                    dependency = classify(point['completion_request']) if classify is not None else split
-                    # Keep only unresolved common prerequisites in one lane.
-                    # Independent candidates share immutable descriptor inputs,
-                    # while Completion owns the exact physical/price locks.
-                    split = (split, id(point)) if dependency is None or id(point) in priced_points else dependency
+                method, split = group(point)
                 groups.setdefault(method, {}).setdefault(split, []).append(point)
             if self.spec.get('search_overrides', {}).get('controller_parallel') is True:
                 from trottertracks.rpe_q3_resources import controller_metadata_workers
@@ -2269,10 +2315,12 @@ class WidthDriver:
             else:
                 parallel = int((self.spec.get('candidate_completion') or {}).get('parallel', 1))
             lane_limit = parallel if continuous else min(limit, parallel)
-            dynamic_dependencies = getattr(comp, 'preparation_dependency_key', None)
             lanes = {m: max(1, min(lane_limit, sum(map(len,splits.values())) if dynamic_dependencies else len(splits))
                                  if m in parallel_methods else 1)
                      for m, splits in groups.items()}
+            # Threads are created lazily as newly planned candidates arrive.
+            if refresh_candidates is not None:
+                lanes = {m: lane_limit if m in parallel_methods else 1 for m in self.methods}
             with ExitStack() as stack:
                 pools = {method: stack.enter_context(ThreadPoolExecutor(max_workers=workers))
                          for method, workers in lanes.items()}
@@ -2292,10 +2340,25 @@ class WidthDriver:
                         store = getattr(getattr(bridge, 'executor', None), 'store', None)
                         revision = None
                         max_active = sum(lanes.values())
-                        while backlog or active or watching:
+                        refresh_pending = refresh_candidates is not None
+                        while backlog or active or watching or refresh_pending:
                             if stop_requested is not None and stop_requested():
                                 backlog.clear()
                                 watching.clear()
+                                refresh_pending = False
+                            if refresh_pending:
+                                with point_guard:
+                                    late, refresh_pending = refresh_candidates()
+                                    if late:
+                                        additions, added, priced = self.select_preparation_points(
+                                            comp, late, continuous=True, limit=limit, wave=wave)
+                                if late:
+                                    priced_points.update(priced)
+                                    by_point.update((id(p), group(p)) for p in additions)
+                                    backlog.extend(additions)
+                                    for method, count in added.items():
+                                        counts[method] = counts.get(method, 0) + count
+                                    self.log(event='PREPARATION_WAVE_REFILL', selected_by_method=added)
                             if watching and store is not None:
                                 # A result may arrive after its candidate yielded
                                 # an operational wait. Revisit only changed queue
@@ -2344,11 +2407,8 @@ class WidthDriver:
                                     break
                                 point = backlog.popleft()
                                 method, split = by_point[id(point)]
-                                if dynamic_dependencies is not None and method in parallel_methods and continuous:
-                                    dependency = dynamic_dependencies(point['completion_request'])
-                                    resolved = (point['family'], id(point)) if dependency is None or id(point) in priced_points else dependency
-                                    split = resolved
-                                    by_point[id(point)] = (method, split)
+                                if dynamic_dependencies is not None and method in parallel_methods:
+                                    method, split = by_point[id(point)] = group(point)
                                 if used[method] >= lanes[method] or (method, split) in busy:
                                     if (dynamic_dependencies is not None and used[method] < lanes[method]
                                             and (method, split) in busy):
@@ -2360,6 +2420,11 @@ class WidthDriver:
                                 used[method] += 1
                                 wave['dispatched'][method] = wave['dispatched'].get(method, 0) + 1
                             if not active and not backlog:
+                                if refresh_pending:
+                                    # Keep the same queue open while the
+                                    # independent family metadata is being built.
+                                    time.sleep(0.2)
+                                    continue
                                 if watching and comp.nonblocking_distributed_preparation:
                                     controller = getattr(bridge, 'executor', None)
                                     ready_jobs = getattr(controller, 'ready_preparations', None)
@@ -2378,7 +2443,7 @@ class WidthDriver:
                                 # A shared descriptor can become available while its
                                 # producer still owns a long signal or price task.
                                 finished, _ = wait(active, return_when=FIRST_COMPLETED,
-                                                   timeout=1 if watching or waiting_dependency else None)
+                                                   timeout=1 if watching or waiting_dependency or refresh_pending else None)
                                 for task in finished:
                                     point = active.pop(task)
                                     task.result()
@@ -2398,6 +2463,26 @@ class WidthDriver:
                     raise
         self.log(event='PREPARATION_WAVE_END',dispatch_reason=reason,selected_by_method=counts,
             remaining_pending=sum(p['status']in('COMPLETION','WAITING_INPUTS')for p in self.state['points']))
+
+    def prepare_late_families(self, problem, previously_ready, already_selected):
+        """Select newly available families through the same width planner."""
+        late = {key for key, row in self.state['families'].items()
+                if row['status'] == 'READY_METADATA'} - previously_ready
+        if not late:
+            return []
+        previously_ready.update(late)
+        first = len(self.state['points'])
+        proposals, _ = self.plan(late_families=late, already_selected=already_selected)
+        if not proposals:
+            return []
+        # Every new point must be replayable before any stage can reserve work.
+        self.save()
+        already_selected.extend(proposals)
+        for method, setting in self.batch_problem()['methods'].items():
+            if 'adaptive_kappa_selected' in setting:
+                problem['methods'][method] = dict(problem['methods'][method],
+                    adaptive_kappa_selected=setting['adaptive_kappa_selected'])
+        return [point for point in self.state['points'][first:] if point['status'] == 'COMPLETION']
 
     def check_completed_configuration(self, point, record):
         """Metadata check against the mapper that set this family's kappa intervals."""
@@ -2808,11 +2893,14 @@ class WidthDriver:
                 else:
                     current_routes=comp.install(context,dict(problem,execution_routes=current_routes),records)
             installed={r['key']:r.get('installed_configuration_id',r.get('configuration_id'))for r in records}
-            for p in self.state['points']:
-                canonical=installed.get(p.get('completion',{}).get('key'))
-                if canonical and p.get('evaluation_configuration_id') != canonical:
-                    p['evaluation_configuration_id']=canonical
-                    self.checkpoint_point(p)
+            from contextlib import nullcontext
+            journal = getattr(self, 'point_journal', None)
+            with journal.lock if journal is not None else nullcontext():
+                for p in self.state['points']:
+                    canonical=installed.get(p.get('completion',{}).get('key'))
+                    if canonical and p.get('evaluation_configuration_id') != canonical:
+                        p['evaluation_configuration_id']=canonical
+                        self.checkpoint_point(p)
             return current_routes
         independent = os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
         reuse_installation = (prepare_during and search.get('controller_parallel') is True
@@ -3098,6 +3186,14 @@ class WidthDriver:
                     original_df_parents = {c.get('configuration_id') for c in df_context['candidates']}
                 initial_keys = {p.get('completion', {}).get('key') for p in self.state['points']
                                 if p['status'] in ('REGISTERED', 'EVALUATED')}
+                def refill_family_candidates():
+                    if preparation_stopped() or stopped():
+                        return [], False
+                    done = family_bootstrap.done()
+                    if done:
+                        family_bootstrap.result()
+                    return self.prepare_late_families(problem, previously_ready, selected_this_cycle), not done
+
                 def prepare():
                     if runtime is not None and not parallel_families and not stop_preparation.is_set():
                         self.bootstrap_families()
@@ -3301,7 +3397,18 @@ class WidthDriver:
                 df_price_submitted = set(shortlist.get('PR_DF', ())) if df_future is not None else set()
                 price_store = getattr(executor, 'store', None) if runtime is not None else None
                 df_result_revision = preparation_price_revision(price_store) if df_price_submitted else 0
+                refill_families = (independent and parallel_families and prepare_options.get('continuous')
+                                   and getattr(self.a, 'max_cycles', None) is None
+                                   and 'refresh_candidates' in inspect.signature(self.complete_points).parameters
+                                   and any(row['status'] == 'FAMILY_PREPARATION_PENDING'
+                                           for row in self.state['families'].values()))
+                if refill_families:
+                    previously_ready = {key for key, row in self.state['families'].items()
+                                        if row['status'] == 'READY_METADATA'}
+                    selected_this_cycle = list(getattr(self, '_width_plan_proposals', ()))
+                    prepare_options['refresh_candidates'] = refill_family_candidates
                 bootstrap = preparation_pool.submit(self.bootstrap_families) if parallel_families else None
+                family_bootstrap = bootstrap
                 pending=preparation_pool.submit(prepare)
                 def refill_price_work():
                     nonlocal pf_future, df_future, pf_price_submitted, df_price_submitted, df_result_revision, args
@@ -3900,6 +4007,7 @@ class WidthDriver:
                 dict(self.problem['search'],**self.spec.get('search_overrides',{})).get('controller_parallel') is True)
             self.plan_timing=dict(base_context_overlapped=False)
             proposals,report=self.plan_with_base_context() if parallel_context else self.plan()
+            self._width_plan_proposals = proposals
             self.save()
             self.log(event='PLAN_END',wall_seconds=time.monotonic()-started,proposals=len(proposals),
                      **self.plan_timing)

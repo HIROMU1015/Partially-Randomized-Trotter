@@ -649,24 +649,34 @@ class CompletionBridgeTests(unittest.TestCase):
             script = root / 'scripts/run_pr_df_candidate_signal_jobs.py'
             script.parent.mkdir()
             script.write_text('# artificial signal runner\n')
+            helper = root/'src/trottertracks/rpe_preparation_paths.py'
+            helper.parent.mkdir(parents=True)
+            helper.write_text('# fixed helper\n')
             git('add', '.')
             git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                 'commit', '-qm', 'fixed artificial signal source')
             source = git('rev-parse', 'HEAD')
             work = root / 'candidate'
             work.mkdir()
-            engine = type('Engine', (), {'run_dir': root / 'run'})()
+            payload = work/'fixture.json'
+            payload.write_text('{"fixture": [1, 2]}')
+            cache = ArtifactCache(root/'cas')
+            engine = type('Engine', (), {'run_dir': root / 'run', 'artifact_cache':cache})()
             bridge = B.DistributedPreparationBridge(engine, root)
             completion = C.Completion.__new__(C.Completion)
             completion.source = 'legacy-source'
             completion.settings = {'df_signal_source': source, 'df_price_source': 'fixed-price'}
             command = [sys.executable, '-B', str(script), '--source', source]
-            request = bridge.build_request(completion, command, work, 'DF_SIGNALS')
+            payload_sha = bridge._blob(payload.read_bytes())
+            with patch.object(bridge, '_blob', return_value=payload_sha), \
+                 patch.object(cache, 'path', side_effect=AssertionError('reread captured fixture JSON')):
+                request = bridge.build_request(completion, command, work, 'DF_SIGNALS')
             self.assertEqual(request['preparation']['command'], command)
             self.assertEqual(request['original_contract']['source'], source)
             self.assertEqual(request['preparation']['source'], dict(
-                commit=source, files={str(script.relative_to(root)):
-                    hashlib.sha256(script.read_bytes()).hexdigest()}))
+                commit=source, files={str(path.relative_to(root)):hashlib.sha256(path.read_bytes()).hexdigest()
+                                      for path in (script, helper)}))
+            self.assertIn('workspace/candidate/fixture.json', request['preparation']['inputs'])
             self.assertEqual(completion.stage_source('DF_CALIBRATION'), 'fixed-price')
             self.assertEqual(completion.stage_source('PAULI_SIGNALS'), 'legacy-source')
 

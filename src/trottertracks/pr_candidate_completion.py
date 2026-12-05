@@ -636,7 +636,10 @@ class Completion:
             self.df_metadata_limit = controller_metadata_workers(concurrent_producers=3)
             self.df_metadata_lane = ReadinessIOLane(min(2, self.df_metadata_limit))
             self.df_metadata_active = 0
+            self.df_metadata_active_plans = 0
             self.df_metadata_waiting_for_delivery = 0
+            self.df_metadata_waiting_for_plans = 0
+            self.df_metadata_last_delivery = False
         self.registry=self.directory/'PRICE_RULES_REGISTRY.json'
         if not self.registry.exists():
             provided=settings.get('price_registry_source')or settings.get('price_registry_file')
@@ -1312,28 +1315,51 @@ class Completion:
         return read(output)if output and Path(output).exists()else read(done)
 
     @contextmanager
-    def _df_metadata_slot(self, stage, *, delivery):
+    def _df_metadata_slot(self, stage, *, delivery, kind=None):
         lane = getattr(self, 'df_metadata_lane', None)
         if lane is None:
             yield
             return
         condition = self.df_metadata_condition
         stopped = getattr(self, 'metadata_stop_requested', lambda: False)
-        with condition:
-            self.df_metadata_waiting_for_delivery += int(delivery)
+        waiting_attr = ('df_metadata_waiting_for_delivery' if delivery
+                        else 'df_metadata_waiting_for_plans')
+        began_wait = None
+
+        def blocked():
+            active = self.df_metadata_active
+            if active >= lane.window:
+                return True
+            deliveries_waiting = self.df_metadata_waiting_for_delivery
+            plans_waiting = self.df_metadata_waiting_for_plans
+            if lane.window == 1:
+                return deliveries_waiting and plans_waiting and delivery == self.df_metadata_last_delivery
+            if active < lane.window - 1:
+                return False
+            # Leave the last slot to the other class only when it has
+            # callers waiting and none already running.
+            plans = self.df_metadata_active_plans
             if delivery:
-                condition.notify_all()
+                return not plans and plans_waiting
+            return active == plans and deliveries_waiting
+
+        with condition:
+            setattr(self, waiting_attr, getattr(self, waiting_attr) + 1)
+            condition.notify_all()
             try:
-                while (self.df_metadata_active >= lane.window
-                        or (not delivery and self.df_metadata_waiting_for_delivery)):
+                while blocked():
                     if stopped():
                         raise PreparationYield(stage)
+                    if began_wait is None:
+                        began_wait = time.monotonic()
                     condition.wait(0.5)
                 if stopped():
                     raise PreparationYield(stage)
                 self.df_metadata_active += 1
+                self.df_metadata_active_plans += int(not delivery)
+                self.df_metadata_last_delivery = delivery
             finally:
-                self.df_metadata_waiting_for_delivery -= int(delivery)
+                setattr(self, waiting_attr, getattr(self, waiting_attr) - 1)
                 condition.notify_all()
         began = time.monotonic()
         success = False
@@ -1345,9 +1371,12 @@ class Completion:
             with condition:
                 active = self.df_metadata_active
                 self.df_metadata_active -= 1
+                self.df_metadata_active_plans -= int(not delivery)
                 change = lane.observe(dict(status='PASS' if success else 'HOLD', readiness_seconds=seconds),
-                                      inflight=active, maximum=self.df_metadata_limit)
+                                      inflight=active, maximum=self.df_metadata_limit, kind=kind)
                 condition.notify_all()
+            if began_wait is not None:
+                self.log(event='DF_METADATA_SLOT_WAIT', stage=stage, seconds=began-began_wait)
             if change:
                 self.log(event='DF_METADATA_IO_WINDOW', stage=stage, old=change[0],
                          new=change[1], seconds=seconds)
@@ -1362,7 +1391,8 @@ class Completion:
         tag=tag or mode;inp=d/(tag+'.INPUT.json');out=d/(tag+'.json');put(inp,request)
         command = [python, '-B', str(ROOT/'scripts/pr_candidate_services.py')]
         metadata_entry = globals().get('FIXED_RUN_PR_PRICE_SERVICE')
-        pbs_df_metadata = mode in DF_METADATA_SERVICES and PBS_METADATA_ENTRY is not None
+        pbs_df_metadata = PBS_METADATA_ENTRY is not None and (
+            mode in DF_METADATA_SERVICES or (mode == 'intake' and request.get('method') == 'PR_DF'))
         if pbs_df_metadata and metadata_entry is None:
             metadata_entry = str(PBS_METADATA_ENTRY)
         terminal_request = (request.get('terminal_reference') is not None
@@ -1386,7 +1416,7 @@ class Completion:
         slot = nullcontext()
         if (reads_df_inputs and getattr(self, 'df_metadata_lane', None) is not None
                 and not (d/(tag+'.RETURN.json')).is_file()):
-            slot = self._df_metadata_slot(tag, delivery=mode != 'df-plan')
+            slot = self._df_metadata_slot(tag, delivery=mode != 'df-plan', kind=mode)
         with slot:
             return self.call([*command,mode,'--input',str(inp),'--output',str(out)],d,tag,out,**options)
 

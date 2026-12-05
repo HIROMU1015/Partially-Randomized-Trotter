@@ -152,10 +152,34 @@ class SavedQuotes(unittest.TestCase):
         with patch.object(service.subprocess, 'Popen', wraps=subprocess.Popen) as publisher:
             with service._batch_fixed_documents(reader):
                 self.assertEqual(reader.document(source, path), json.loads(raw))
+                reader.document(source, path)['schema'] = 'local annotation'
                 self.assertIs(reader.document(source, 'synthetic-missing-document.json'), fallback)
                 self.assertEqual(reader.document(source, path), json.loads(raw))
             publisher.assert_called_once()
         self.assertIs(reader.document, ordinary)
+
+    def test_df_intake_reuses_only_exact_fixed_selection_for_the_same_root(self):
+        spec = importlib.util.spec_from_file_location('_df_intake_documents', ROOT/'scripts/pr_candidate_services.py')
+        service = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(service)
+        locator = dict(commit='a'*40, path='config.json', selector=['own'])
+        other_locator = dict(locator, selector=['peer'])
+        with tempfile.TemporaryDirectory() as cwd:
+            root = Path(cwd)
+            calls = []
+
+            def ordinary(view, source):
+                calls.append((view, source))
+                return {'record': ['fixed']}
+
+            api = SimpleNamespace(_selected=ordinary)
+            with service.reuse_intake_selection(api, (locator,)):
+                api._selected(root, locator)['record'].append('annotation')
+                self.assertEqual(api._selected(root, locator), {'record':['fixed']})
+                api._selected(root/'other-view', locator)
+                api._selected(root, other_locator)
+            self.assertIs(api._selected, ordinary)
+            self.assertEqual(calls, [(root, locator), (root/'other-view', locator), (root, other_locator)])
 
     def test_df_metadata_loads_the_existing_candidate_identity_function_once(self):
         from trottertracks import pf_pr_rpe_pipeline as common

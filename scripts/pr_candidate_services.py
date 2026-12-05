@@ -61,9 +61,41 @@ def expose_intake_objects():
 
 def check_intake_inputs(view, locators):
     env = dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0')
-    for locator in locators:
-        ref = f"{locator['commit']}:{locator['path']}"
+    refs = tuple(dict.fromkeys(f"{loc['commit']}:{loc['path']}" for loc in locators))
+    if refs and all(not any(char in ref for char in '\r\n\x00') for ref in refs):
+        try:
+            result = subprocess.check_output(['git', 'cat-file', '--batch-check=%(objecttype)'],
+                cwd=view, env=env, input='\n'.join(refs)+'\n', text=True)
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            if result.splitlines() == ['blob'] * len(refs):
+                return
+    for ref in refs:
         subprocess.run(['git', 'cat-file', '-e', ref], cwd=view, env=env, check=True)
+
+
+@contextmanager
+def reuse_intake_selection(binding_api, locators):
+    """Keep the pinned checks while reusing the same immutable selected documents."""
+    original = getattr(binding_api, '_selected', None)
+    if original is None:
+        yield
+        return
+    allowed = [loc for loc in locators if fixed_locator(loc)]
+    documents = {}
+
+    def select(root, source):
+        for index, locator in enumerate(allowed):
+            if source == locator:
+                key = (Path(root).resolve(), index)
+                if key not in documents:
+                    documents[key] = original(root, source)
+                return deepcopy(documents[key])
+        return original(root, source)
+
+    with patch.object(binding_api, '_selected', select):
+        yield
 
 
 def max_width_api():
@@ -195,12 +227,12 @@ def _batch_fixed_documents(reader):
     usable = True
 
     @lru_cache(maxsize=128)
-    def document(commit, path):
+    def cached_document(commit, path):
         nonlocal usable
         expression = commit + ':' + path
         if (not usable or not fixed_locator(dict(commit=commit, path=path))
                 or any(c in expression for c in '\r\n\x00')):
-            return original(commit, path)
+            return False, None
         try:
             git.stdin.write(expression.encode() + b'\n')
             git.stdin.flush()
@@ -213,12 +245,17 @@ def _batch_fixed_documents(reader):
                 if len(payload) != size or git.stdout.read(1) != b'\n':
                     raise ValueError('Truncated fixed Git blob')
                 if header[1] == b'blob':
-                    return json.loads(payload)
+                    return True, json.loads(payload)
             elif not header or header[-1] != b'missing':
                 usable = False
         except (OSError, ValueError):
             usable = False
-        return original(commit, path)
+        return False, None
+
+    def document(commit, path):
+        found, value = cached_document(commit, path)
+        # The fixed callers may rebind or annotate the JSON they receive.
+        return deepcopy(value) if found else original(commit, path)
 
     reader.document = document
     try:
@@ -800,7 +837,9 @@ def main():
     elif a.mode=='df-plan':
         config=read(r['configuration'])
         with _fixed_df_candidate_ids(config):
-            entry=signal_entry(config);value=entry.plan(config)
+            entry=signal_entry(config)
+            with _batch_fixed_documents(getattr(entry, 'reader', None)):
+                value=entry.plan(config)
         bundles = r.get('saved_bundles', [])
         if hasattr(entry, '_checked_packet_selection') and all(fixed_locator(bundle) for bundle in bundles):
             value['matching_saved_packets'] = dict(packets=entry._checked_packet_selection,
@@ -810,13 +849,17 @@ def main():
         obtained = {int(m): source for m, source in r.get('obtained', {}).items()}
         parent = r.get('horizon_parent')
         with _fixed_df_candidate_ids(config):
-            arguments = (signal_entry(config), config, ROOT/r['directory'], obtained, r.get('obtained_request'))
-            value = stage_df_horizon(*arguments, parent) if parent else stage_df_signals(*arguments)
+            entry = signal_entry(config)
+            arguments = (entry, config, ROOT/r['directory'], obtained, r.get('obtained_request'))
+            with _batch_fixed_documents(getattr(entry, 'reader', None)):
+                value = stage_df_horizon(*arguments, parent) if parent else stage_df_signals(*arguments)
     elif a.mode=='df-rebind-horizon':
         config = read(r['configuration_source'])
         with _fixed_df_candidate_ids(config):
-            value = stage_df_horizon(signal_entry(config), config, ROOT/r['directory'], {}, None,
-                                     r['horizon_parent'], saved_child=r['packet'])
+            entry = signal_entry(config)
+            with _batch_fixed_documents(getattr(entry, 'reader', None)):
+                value = stage_df_horizon(entry, config, ROOT/r['directory'], {}, None,
+                                         r['horizon_parent'], saved_child=r['packet'])
     elif a.mode=='df-bundle':
         configuration = r['configuration_source']
         config = read(configuration)
@@ -824,7 +867,8 @@ def main():
         parent = r.get('horizon_parent')
         with _fixed_df_candidate_ids(config):
             entry = signal_entry(config)
-            value = assemble_df_horizon(entry, configuration, raw, parent) if parent else entry.assemble(configuration, raw)
+            with _batch_fixed_documents(getattr(entry, 'reader', None)):
+                value = assemble_df_horizon(entry, configuration, raw, parent) if parent else entry.assemble(configuration, raw)
     elif a.mode=='df-price-design':
         spec=importlib.util.spec_from_file_location('_df_candidate_price_design',ROOT/'scripts/run_pr_df_candidate_prices.py')
         helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
@@ -850,7 +894,7 @@ def main():
             from trottertracks.pr_price_rules import PriceRules,GitReader
         registry=json.loads(Path(r['registry_file']).read_text())
         rules=PriceRules(GitReader(ROOT),registry)
-        config=read(r['configuration']);method='PR_PAULI'if config['spec']['split'].get('tail_dictionary')else'PR_DF'
+        method='PR_PAULI'if config['spec']['split'].get('tail_dictionary')else'PR_DF'
         implementation=r.get('implementation')
         if implementation is None:
             if method=='PR_DF':implementation=next(e['implementation']for e in registry['entries']if e['name']=='DF_LD7')
@@ -876,16 +920,18 @@ def main():
             adapter_root = Path(__file__).resolve().parents[1] if r.get('M') == 13 or maximum.selected(config) else ROOT
             adapter=module(adapter_root,'_portable_prdf_intake','scripts/run_rpe_optimizer_q3_job.py')
             W,_=adapter.load_prdf_route(view,r.get('controller_paths',{}).get('route_views',{}))
-            check_intake_inputs(W.U.ROOT, inputs)
+            if Path(W.U.ROOT).resolve() != view.resolve():
+                check_intake_inputs(W.U.ROOT, inputs)
             if maximum.selected(config):maximum.install_q3(W,(view,))
-            binding,_=W.U.T.create(view,config,original_source=r['configuration']),None
-            if r.get('M') == 13:
-                if config['spec']['M'] != 13:
-                    raise ValueError('DF intake horizon differs from configuration')
-                adapter.extend_prdf_intake(W)
-            case=dict(configuration=r['configuration'],original_configuration_id=config['id'],signal_packet=r['packet'],
-                signal_packet_kind='A_BUNDLE_REQUIRES_EXISTING_K_ACCEPT_SAVED',binding_id=binding['id'],total_configuration_id=binding['total_configuration']['id'])
-            W.U.metadata(case)
+            with reuse_intake_selection(W.U.T, inputs):
+                binding = W.U.T.create(view,config,original_source=r['configuration'])
+                if r.get('M') == 13:
+                    if config['spec']['M'] != 13:
+                        raise ValueError('DF intake horizon differs from configuration')
+                    adapter.extend_prdf_intake(W)
+                case=dict(configuration=r['configuration'],original_configuration_id=config['id'],signal_packet=r['packet'],
+                    signal_packet_kind='A_BUNDLE_REQUIRES_EXISTING_K_ACCEPT_SAVED',binding_id=binding['id'],total_configuration_id=binding['total_configuration']['id'])
+                W.U.metadata(case)
         value=dict(status='INTAKE_AND_TOTAL_VIEW_READY',configuration=r['configuration'],signal_packet=r['packet'],
             binding_id=binding['id'],total_configuration_id=binding['total_configuration']['id'],statistics_executed=False)
     put(a.output,value)

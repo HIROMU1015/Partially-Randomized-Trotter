@@ -576,7 +576,11 @@ def test_df_metadata_prefers_completed_signals_over_new_plans():
     comp.df_metadata_lane = SimpleNamespace(window=1, observe=lambda *args, **kwargs: None)
     comp.df_metadata_limit = 1
     comp.df_metadata_active = 0
+    comp.df_metadata_active_plans = 0
     comp.df_metadata_waiting_for_delivery = 0
+    comp.df_metadata_waiting_for_plans = 0
+    comp.df_metadata_last_delivery = False
+    comp.log = lambda **_: None
     order = []
     def read(stage, *, delivery):
         with comp._df_metadata_slot(stage, delivery=delivery):
@@ -594,6 +598,47 @@ def test_df_metadata_prefers_completed_signals_over_new_plans():
     assert order == ['delivery', 'plan']
 
 
+def test_df_metadata_keeps_a_slot_for_a_waiting_plan():
+    comp = C.Completion.__new__(C.Completion)
+    comp.df_metadata_condition = threading.Condition()
+    comp.df_metadata_lane = SimpleNamespace(window=2, observe=lambda *args, **kwargs: None)
+    comp.df_metadata_limit = 2
+    comp.df_metadata_active = 0
+    comp.df_metadata_active_plans = 0
+    comp.df_metadata_waiting_for_delivery = 0
+    comp.df_metadata_waiting_for_plans = 0
+    comp.df_metadata_last_delivery = False
+    comp.log = lambda **_: None
+    order = []
+    enter = threading.Event()
+    release = threading.Event()
+
+    def worker(stage, delivery):
+        with comp._df_metadata_slot(stage, delivery=delivery):
+            order.append(stage)
+            if stage == 'plan':
+                enter.set()
+                assert release.wait(4)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with comp._df_metadata_slot('delivery-a', delivery=True):
+            with comp._df_metadata_slot('delivery-b', delivery=True):
+                late_delivery = pool.submit(worker, 'delivery-c', True)
+                plan = pool.submit(worker, 'plan', False)
+                with comp.df_metadata_condition:
+                    assert comp.df_metadata_condition.wait_for(
+                        lambda: comp.df_metadata_waiting_for_plans == comp.df_metadata_waiting_for_delivery == 1,
+                        timeout=4)
+            try:
+                assert enter.wait(4)
+                assert order == ['plan']
+            finally:
+                release.set()
+        plan.result(4)
+        late_delivery.result(4)
+    assert order == ['plan', 'delivery-c']
+
+
 def test_pbs_df_metadata_uses_released_service_with_the_original_input_root(tmp_path):
     comp = C.Completion.__new__(C.Completion)
     comp.settings = {}
@@ -604,12 +649,11 @@ def test_pbs_df_metadata_uses_released_service_with_the_original_input_root(tmp_
     service = tmp_path/'release'/'scripts'/'pr_candidate_services.py'
     with patch.object(C, 'ROOT', fixed), patch.object(C, 'PBS_METADATA_ENTRY', service):
         for mode in (*C.DF_METADATA_SERVICES, 'intake'):
-            comp.service(mode, dict(directory='candidate/carrier'), fixed/'candidate', python='python')
-    for mode in C.DF_METADATA_SERVICES:
+            comp.service(mode, dict(directory='candidate/carrier',method='PR_DF'), fixed/'candidate', python='python')
+    for mode in (*C.DF_METADATA_SERVICES, 'intake'):
         cmd = calls[mode]
         assert cmd[2] == '-c'
         assert cmd[4:7] == [str(fixed), str(service), mode]
-    assert calls['intake'][2:4] == [str(fixed/'scripts'/'pr_candidate_services.py'), 'intake']
 
 
 def test_held_quote_does_not_hold_global_lock_and_is_candidate_local(tmp_path):
