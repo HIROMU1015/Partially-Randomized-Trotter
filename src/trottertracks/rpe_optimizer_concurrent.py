@@ -460,12 +460,8 @@ class ConcurrentExecutor(O.Executor):
         self.parallel_dp_residual=parallel_dp_residual
         self.profile_dp_residual=profile_dp_residual
         self.persistent_dp_residual_pool=persistent_dp_residual_pool
-        existing={}
-        for method in self.routes:
-            base=self.run_dir/'jobs'/method
-            existing[method]=sum((d/'LAUNCH.json').exists()or(d/'STARTING.json').exists()for d in base.iterdir())if base.exists()else 0
         self.state=SimpleNamespace(cv=RevisionCondition(),tasks=TaskIndex(),active=0,closed=False,
-            failure=None,owner_clock={},clock=0,budgets=budgets or {},approved=science_approved,existing=existing,
+            failure=None,owner_clock={},clock=0,budgets=budgets or {},approved=science_approved,existing=Counter(),
             reserved=Counter(),metrics=Counter(),by_method={},pids={},driver=driver,peak_RSS_KiB=0,peak_active=0,adopted_jobs=set(),observations=defaultdict(list),external={},monitor_stop=threading.Event())
         self.state.scaled_completions = defaultdict(dict)
         self.state.unmatched_scaled_completions = defaultdict(dict)
@@ -480,24 +476,38 @@ class ConcurrentExecutor(O.Executor):
         self.progress_metrics = ProgressMetrics()
         self.progress_start = diagnostic_size(progress)
         self.log(event='EXECUTOR_START',capacity=self.capacity,dp_workers=dp_workers)
-        for method in self.routes:
-            base=self.run_dir/'jobs'/method
-            for claim in base.glob('*/STARTING.json'):
-                if not(claim.parent/'LAUNCH.json').exists()and not(claim.parent/'OUTCOME.json').exists():
-                    fcntl.flock(driver,fcntl.LOCK_UN);driver.close()
-                    raise ValueError('Unresolved start requires review; no retry: '+str(claim.parent))
-            for marker in base.glob('*/LAUNCH.json'):
-                job=marker.parent
-                try:launch=json.loads(marker.read_text())
-                except (OSError,ValueError):continue
-                if not(job/'PROCESS_RETURN.json').exists()and self.alive(launch,job):
-                    self.state.external[job]=launch;self.state.pids[job]=launch['pid'];self.state.active+=1
-                    self.for_method(method).log(event='RESUME_RUNNING',job=job.name,pid=launch['pid'])
+        try:
+            self._restore_legacy_jobs()
+        except BaseException:
+            fcntl.flock(driver,fcntl.LOCK_UN);driver.close()
+            raise
         self.state.peak_active=self.state.active
         self.dispatcher=threading.Thread(target=self._dispatch,name='rpe-job-dispatch',daemon=False)
         self.dispatcher.start()
         self.monitor=threading.Thread(target=self._monitor,name='rpe-owned-process-monitor',daemon=True)
         self.monitor.start()
+
+    def _restore_legacy_jobs(self, *, accepted=()):
+        for method in self.routes:
+            base=self.run_dir/'jobs'/method
+            if not base.is_dir():
+                continue
+            for job in base.iterdir():
+                if (method,job.name) in accepted:
+                    continue
+                marker = job/'LAUNCH.json'
+                if not marker.exists():
+                    if (job/'STARTING.json').exists():
+                        self.state.existing[method] += 1
+                        if not (job/'OUTCOME.json').exists():
+                            raise ValueError('Unresolved start requires review; no retry: '+str(job))
+                    continue
+                self.state.existing[method] += 1
+                try:launch=json.loads(marker.read_text())
+                except (OSError,ValueError):continue
+                if not(job/'PROCESS_RETURN.json').exists()and self.alive(launch,job):
+                    self.state.external[job]=launch;self.state.pids[job]=launch['pid'];self.state.active+=1
+                    self.for_method(method).log(event='RESUME_RUNNING',job=job.name,pid=launch['pid'])
 
     def for_method(self,method):
         view=ConcurrentExecutor.__new__(ConcurrentExecutor);view.__dict__.update(self.__dict__);view.method=method
@@ -1289,7 +1299,17 @@ class ConcurrentExecutor(O.Executor):
             history = getattr(self.state,'scaled_adopted_history',{}).get(self.method,{})
         restored=adopted=0
         began=time.monotonic()
-        for job in jobs:
+        for index, job in enumerate(jobs):
+            if index % 16 == 0 and self._controller_rollover_requested():
+                # Leave unread results in the ledger for the successor.
+                # Do not consume the remainder of a historical replay for
+                # an invocation that can no longer submit work.
+                with self.state.cv:
+                    self.state.scaled_completions[self.method].update(dict.fromkeys(jobs[index:]))
+                self.log(event='PBS_ROLLOVER_COMPLETION_READ_DEFERRED',
+                         examined=index, remaining=len(jobs)-index,
+                         seconds=time.monotonic()-began)
+                break
             replay=history.get(job)
             raw=(job/'OUTCOME.json').is_file()
             if not raw and replay is None:
@@ -1983,14 +2003,15 @@ class DistributedExecutor(ConcurrentExecutor):
                         if row is None:continue
                     if row['state'] not in ('CANCELLED', 'ACCEPTED'):
                         self._restore_task(row)
-            # Completed results are immutable and need no scheduler lock. Only
-            # inspect actual staged paths, never allocate their huge REQUESTs.
+            publication_started = time.monotonic()
+            # Restore accepted results before exposing the endpoint. An
+            # unchanged publication only needs its directory stamps checked.
             for row in accepted_rows:self._publish_transfer(row,startup=True)
             if self.local_cpu_history is not None:
-                for row in accepted_rows:
-                    if not row['method'].startswith('PREPARATION:'):
-                        leaf = run/'distributed/transfers'/row['job_id']/row['attempt_id']
-                        self._learn_local_q3_cpu(self.store.row(row['job_id']), leaf)
+                self._restore_local_q3_cpu(accepted_rows)
+            if self.local_pbs_horizon:
+                self.log(event='PBS_RESUME_ACCEPTED_RESTORED', accepted=len(accepted_rows),
+                         seconds=time.monotonic()-publication_started)
             if self.q3_memory_learner is not None and self.q3_memory_learner.policy:
                 from .rpe_q3_memory import observation
                 samples = []
@@ -2158,6 +2179,14 @@ class DistributedExecutor(ConcurrentExecutor):
     def alive(self, launch, job):
         if launch.get('attempt_id'): return False  # a remote PID has no controller-local meaning
         return super().alive(launch, job)
+
+    def _restore_legacy_jobs(self):
+        # Independent PBS has already accounted for accepted attempts in
+        # SQLite. Their result files are still reconciled by publication.
+        # Keep probing unregistered starts for legacy or incomplete evidence.
+        if self.local_pbs_horizon:
+            return super()._restore_legacy_jobs(accepted=self.store.accepted_resume_job_keys())
+        return super()._restore_legacy_jobs()
 
     @staticmethod
     def local_only_preparation_providers(distributed):
@@ -7711,19 +7740,53 @@ class DistributedExecutor(ConcurrentExecutor):
                     worker_transfer_seconds=value.get('transfer_seconds'))
             return dict(ok=True, duplicate=duplicate)
 
-    def _learn_local_q3_cpu(self, row, transfer):
+    def _local_q3_cpu_sample(self, row, transfer):
         if self.local_cpu_history is None or row['host_id'] != 'local':
-            return
-        from .rpe_host_profiles import accepted_q3_cpu_sample, q3_measurement_host, record_q3_cpu_samples
+            return None
+        from .rpe_host_profiles import accepted_q3_cpu_sample, q3_measurement_host
         try:
             policy_host = q3_measurement_host(self.distributed['local_worker'])
-            sample = accepted_q3_cpu_sample(row, transfer, policy_host)
-            if sample is not None:
-                record_q3_cpu_samples(self.local_cpu_history, [sample])
+            return accepted_q3_cpu_sample(row, transfer, policy_host)
         except FileNotFoundError:
-            pass
+            return None
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             self.log(event='Q3_CPU_OBSERVATION_FAILED', job_id=row['job_id'], reason=str(error))
+            return None
+
+    def _record_local_q3_cpu(self, samples):
+        from .rpe_host_profiles import record_q3_cpu_samples
+        if samples:
+            try:
+                record_q3_cpu_samples(self.local_cpu_history, samples)
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+                self.log(event='Q3_CPU_OBSERVATION_FAILED', job_id=samples[0]['job_id'],
+                         count=len(samples), reason=str(error))
+
+    def _learn_local_q3_cpu(self, row, transfer):
+        sample = self._local_q3_cpu_sample(row, transfer)
+        if sample is not None:
+            self._record_local_q3_cpu([sample])
+
+    def _restore_local_q3_cpu(self, accepted_rows):
+        transfers = self.run_dir/'distributed/transfers'
+        # Preparation and archived transfers with no CPU receipt cannot
+        # contribute measurements. Avoid decoding their requests at startup.
+        leaves = {}
+        for row in accepted_rows:
+            if row['host_id'] != 'local' or row['method'].startswith('PREPARATION:'):
+                continue
+            leaf = transfers/row['job_id']/row['attempt_id']
+            if (leaf/'Q3_EXECUTION_RESOURCES.json').is_file():
+                leaves[row['job_id']] = leaf
+        ids = iter(leaves)
+        from itertools import islice
+        while batch := list(islice(ids, 64)):
+            rows = self.store.rows_for(batch)
+            samples = []
+            for job in batch:
+                if job in rows and (sample := self._local_q3_cpu_sample(rows[job], leaves[job])) is not None:
+                    samples.append(sample)
+            self._record_local_q3_cpu(samples)
 
     def _learn_q3_memory(self,row,transfer):
         if self.q3_memory_learner is None or not self.q3_memory_learner.policy:

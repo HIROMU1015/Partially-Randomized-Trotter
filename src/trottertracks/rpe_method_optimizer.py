@@ -1950,6 +1950,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     if hold:
                         c['execution_hold']=hold;c['execution_needs'].append('SAVED_JOB_REVIEW_REQUIRED')
                     else:c.pop('execution_hold',None)
+        rollover_requested = (getattr(ex, '_controller_rollover_requested', None)
+                              if executor is not None and getattr(ex, '_controller_rollover_part', None) else None)
         prior_q3_holds = [item for item in getattr(executor, 'prior_q3_holds', ()) if item['method'] == name]
         base_candidates = cands
         if search.get('rule') == 'RPE_SCALED_SHOTS_V1':
@@ -2082,6 +2084,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 ex.ready_pending = ready_pending
 
                 def refresh_ready():
+                    if rollover_requested is not None and rollover_requested():
+                        return [], {}
                     added, saved = [], {}
                     for lane in (late_lane, *initial_lanes):
                         future = ready_history.get(lane)
@@ -2215,7 +2219,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         proposal_estimator=getattr(ex, 'q3_proposal_estimator', None) if executor is not None else None,
                                         leverage_evidence_sink=leverage_sink,
                                         held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),
-                                        flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None)
+                                        flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None,
+                                        rollover_requested=rollover_requested)
                     if leverage_sink is not None:
                         leverage_sink({})
                     track_recovery(result)

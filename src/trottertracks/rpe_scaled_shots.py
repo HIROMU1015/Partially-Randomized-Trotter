@@ -505,7 +505,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
         refresh_completions=None, answer_now=None, await_dispatch=None,
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
-        proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None):
+        proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
+        rollover_requested=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -970,6 +971,13 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     if refresh_completions is not None:
         refresh_completions({cid for cid, _ in registered})
     while True:
+        # A same-RUN handoff can arrive with all heads awaiting dispatch.
+        # Stop before refreshing history or ranking another wave. The normal
+        # summary still records a failure, evidence conflict, or reached limit.
+        if rollover_requested is not None and rollover_requested():
+            requested_stop = ('STEP_LIMIT' if step_limit is not None and steps >= step_limit
+                              else 'USER_REQUESTED_STOP')
+            break
         if refresh_ready is not None:
             added, values = refresh_ready()
             for key, value in values.items():
@@ -1060,6 +1068,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if woke or isinstance(woke, frozenset):
                 deferred.clear()
                 continue
+            if rollover_requested is not None and rollover_requested():
+                requested_stop = 'USER_REQUESTED_STOP'
             break
         if not proposals:
             if depth > 1:
@@ -1152,6 +1162,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if answer is not None:
                 requested_stop = ('USER_REQUESTED_STOP' if answer['status'] == 'STOP_REQUESTED'
                                   else 'Q3_BUDGET_EXHAUSTED')
+            elif rollover_requested is not None and rollover_requested():
+                requested_stop = 'USER_REQUESTED_STOP'
             break
         c = groups[name, choice['configuration_id'], choice['M']]['candidate']
         steps += 1

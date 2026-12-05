@@ -1343,6 +1343,43 @@ def test_mailbox_terminal_index_avoids_repeat_assignment_json_reads(tmp_path,mon
     finally:second.close()
 
 
+def test_native_pbs_restart_reuses_terminal_facts_and_loads_active_attempts(tmp_path,monkeypatch):
+    profile,assignment=fixture(str(tmp_path))
+    profile['host_id']='local'
+    assignment=dict(assignment,host_id='local')
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1')
+    monkeypatch.setenv('RPE_PBS_LOCAL_HORIZON','{}')
+    monkeypatch.setattr(W.Resources,'physical_resource_host',lambda clock=None:'pbs-fixture')
+    work=Path(profile['work_dir'])
+    terminal=work/assignment['job_id']/assignment['attempt_id']
+    active=terminal.with_name('active-attempt')
+    for path, state in ((terminal,'TRANSFERRED'),(active,'RUNNING')):
+        path.mkdir(parents=True)
+        W.atomic(path/'ASSIGNMENT.json',dict(assignment,attempt_id=path.name))
+        W.atomic(path/'WORKER_STATE.json',dict(state=state,detail={}))
+    first=W.Worker(profile,'http://unused')
+    try:first._resource_offer()
+    finally:first.close()
+    original=W.read
+    def read(path):
+        assert Path(path) != terminal/'ASSIGNMENT.json'
+        return original(path)
+    monkeypatch.setattr(W,'read',read)
+    second=W.Worker(profile,'http://unused')
+    try:
+        assert terminal in second._terminal_resources
+        assert list(second.records)==[active]
+        assert second.pending()
+    finally:second.close()
+    monkeypatch.setattr(W,'read',original)
+    W.atomic(terminal/'WORKER_STATE.json',dict(state='COMPLETED_PENDING_TRANSFER',detail={}))
+    third=W.Worker(profile,'http://unused')
+    try:
+        assert terminal not in third._terminal_resources
+        assert set(third.records)=={active,terminal}
+    finally:third.close()
+
+
 def test_exclusive_mailbox_restart_scans_only_active(tmp_path,monkeypatch):
     profile,assignment=fixture(str(tmp_path));profile['mailbox_indexed_spool']=True
     worker=W.Worker(profile,'http://unused',metadata_fast=True)

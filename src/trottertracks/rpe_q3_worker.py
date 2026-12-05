@@ -706,9 +706,15 @@ class Worker:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             self.lock.close(); raise ValueError('Another polling worker owns this work_dir')
-        self._metadata_fast=metadata_fast
         self._indexed_spool=profile.get('mailbox_indexed_spool') is True
-        self._terminal_profile_key = digest(dict(profile=self.profile, resource_version=TERMINAL_RESOURCE_VERSION)) if metadata_fast and not self._indexed_spool else None
+        # A native PBS restart commonly sees thousands of terminal leaves.
+        # Reuse the existing verified terminal facts under the spool lock.
+        # Assigned, running, and uncollected attempts still load normally.
+        metadata_fast = metadata_fast or bool(local_pbs and self._resource_host and not self._indexed_spool)
+        self._metadata_fast=metadata_fast
+        self._terminal_profile_key = (digest(dict(profile=self.profile, resource_version=TERMINAL_RESOURCE_VERSION,
+                                                 resource_host=self._resource_host))
+                                      if metadata_fast and not self._indexed_spool else None)
         self._indexed_active=set()
         index_path=self.work/'MAILBOX_ACTIVE_V1.json'
         if index_path.exists() and not self._indexed_spool:
@@ -731,8 +737,14 @@ class Worker:
             if mailbox_attempt is None and self._indexed_spool and str(path.parent.relative_to(self.work)) not in self._indexed_active and metadata_fast:
                 continue
             entry=saved_index.get(str(path.parent.relative_to(self.work)))
-            if entry and entry.get('identity')==self._terminal_identity(path.parent):
-                self._cache_terminal_summary(path.parent,entry['job'],entry.get('prefix'),entry.get('observation'))
+            cached_job = entry.get('job') if entry else None
+            try:
+                reusable = (isinstance(cached_job, dict) and cached_job.get('state') == 'TRANSFERRED'
+                            and entry.get('identity') == self._terminal_identity(path.parent))
+            except OSError:
+                reusable = False  # use the authoritative files if the hint cannot be checked
+            if reusable:
+                self._cache_terminal_summary(path.parent,cached_job,entry.get('prefix'),entry.get('observation'))
                 continue
             assignment = read(path)
             if assignment.get('host_id', self.host_id) != self.host_id:
@@ -807,7 +819,8 @@ class Worker:
     def _terminal_identity(self,attempt):
         facts=[]
         for name in ('ASSIGNMENT.json','WORKER_STATE.json','WORKER_PROFILE.json','OWNED_RESOURCES.json',
-                     'Q3_EXECUTION_RESOURCES.json','PROCESS_RETURN.json','OUTCOME.json','PREPARATION_OBSERVATION_ACK.json'):
+                     'Q3_EXECUTION_RESOURCES.json','PROCESS_RETURN.json','OUTCOME.json',
+                     'PREPARATION_OBSERVATION_ACK.json','TRANSPORT_TIMING.jsonl'):
             try:
                 info=(attempt/name).lstat()
                 facts.append([info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns])
@@ -843,9 +856,9 @@ class Worker:
 
     def _append_terminal_index(self,attempt,job,prefix,observation):
         if not getattr(self,'_metadata_fast',False) or getattr(self,'_indexed_spool',False):return
-        row=dict(path=str(attempt.relative_to(self.work)),identity=self._terminal_identity(attempt),
-                 job=job,prefix=prefix,observation=observation)
         try:
+            row=dict(path=str(attempt.relative_to(self.work)),identity=self._terminal_identity(attempt),
+                     job=job,prefix=prefix,observation=observation)
             with (self.work/'TERMINAL_METADATA.jsonl').open('a') as stream:
                 stream.write(json.dumps(row,separators=(',',':'))+'\n')
         except OSError:pass # advisory index, authoritative spool remains intact
@@ -1863,6 +1876,7 @@ class Worker:
 
     def run(self, *, once=False, drain=False, controller_owner_pid=None):
         polled = False
+        first_tick = True
         rollover_part = (PBSAttempt.controller_rollover_part()
                          if hasattr(PBSAttempt, 'controller_rollover_part') else None)
         try:
@@ -1873,7 +1887,12 @@ class Worker:
                 if rollover_part is not None and PBSAttempt.controller_rollover_requested(rollover_part):
                     break
                 acquire = not drain and not self.stop.is_set() and not (once and polled)
+                started = time.monotonic()
                 self.tick(acquire=acquire)
+                if first_tick and rollover_part is not None:
+                    event(self.profile, 'PBS_WORKER_FIRST_TICK', seconds=time.monotonic()-started,
+                          restored_terminal=len(self._terminal_resources))
+                first_tick = False
                 if acquire:
                     polled = True
                 if (drain or once or self.stop.is_set()) and not self.pending():

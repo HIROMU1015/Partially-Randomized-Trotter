@@ -2378,16 +2378,27 @@ class ControllerFailures(unittest.TestCase):
         for name in payload['files']:
             self.assertTrue((task.job/name).samefile(stage/name), name)
         self.assertEqual((task.job/'raw/RESULT.json').read_bytes(), evidence)
-        accepted=resumed.store.row(task.job.name)
-        resumed._publish_transfer(accepted,startup=True)
         marker=self.run/'distributed'/'publication_checks'/assigned['job_id']/(assigned['attempt_id']+'.json')
         self.assertTrue(marker.is_file())
         saved=json.loads(marker.read_text());stable=max(stamp[-1] for root in ('stage','job') for stamp in saved[root].values())+2_000_000_000
-        with patch('trottertracks.rpe_optimizer_concurrent.time.time_ns',return_value=stable), \
-             patch.object(Path,'rglob',side_effect=AssertionError('unchanged publication must not walk files')):
-            resumed._publish_transfer(accepted,startup=True)
+        self.close_one(resumed)
+        rglob = Path.rglob
+        exists = Path.exists
+        def no_transfer_walk(path, pattern):
+            if path == stage:
+                raise AssertionError('unchanged publication must not walk files')
+            return rglob(path, pattern)
+        def no_legacy_probe(path):
+            if path.parent == task.job and path.name in ('LAUNCH.json','STARTING.json'):
+                raise AssertionError('accepted ledger job must not be scanned as legacy work')
+            return exists(path)
+        with patch.dict(os.environ,{'RPE_PBS_LOCAL_HORIZON':'{"fixture":true}'}), \
+             patch('trottertracks.rpe_optimizer_concurrent.time.time_ns',return_value=stable), \
+             patch.object(Path,'rglob',no_transfer_walk), patch.object(Path,'exists',no_legacy_probe):
+            resumed=self.executor()
         (task.job/'raw/RESULT.json').unlink()
-        resumed._publish_transfer(accepted,startup=True)
+        self.close_one(resumed)
+        resumed=self.executor()
         self.assertTrue((task.job/'raw/RESULT.json').samefile(stage/'raw/RESULT.json'))
         answer = resumed.for_method('PR_PAULI').answer(proposal)
         self.assertEqual(answer['status'], O.PASS)
@@ -2397,6 +2408,13 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(self.poll(resumed)['assignments'], [])
         self.assertEqual([e['event'] for e in resumed.store.events()].count('ACCEPT'), 1)
         self.assertEqual([e['event'] for e in resumed.store.events()].count('ADOPT'), 1)
+        self.close_one(resumed)
+        orphan = task.job.with_name('unregistered-start')
+        orphan.mkdir()
+        (orphan/'STARTING.json').touch()
+        with patch.dict(os.environ,{'RPE_PBS_LOCAL_HORIZON':'{"fixture":true}'}):
+            with self.assertRaisesRegex(ValueError, 'Unresolved start requires review'):
+                self.executor()
 
     def test_transfer_can_publish_to_another_filesystem_and_reject_changed_legacy_copy(self):
         stage = self.run/'transfer'
@@ -2516,6 +2534,32 @@ class ControllerFailures(unittest.TestCase):
         timing, = [e for e in events if e['event'] == 'Q3_ADOPTED_HISTORY_RESTORED']
         self.assertEqual((timing['adopted'], timing['restored'], timing['offered']), (1, 0, 1))
         self.assertGreaterEqual(timing['seconds'], 0)
+
+    def test_rollover_defers_unread_q3_completion_to_next_controller(self):
+        executor = self.executor()
+        proposal = self.proposal('accepted-before-rollover')
+        task = self.enqueue(executor, 'accepted-before-rollover')
+        assignment, = self.poll(executor)['assignments']
+        executor.rpc('/v1/complete', self.completion(assignment))
+        view = executor.for_method('PR_PAULI')
+        view.recover_scaled_completions()
+        view._controller_rollover_part = self.run
+        marker = self.run/'STOP_REQUESTED.json'
+        marker.write_text(json.dumps(dict(reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=1))))
+        self.assertEqual(list(view.read_scaled_completions(lambda _: self.fail('read during rollover'))), [])
+        self.assertIsNone(executor.store.row(task.job.name)['adopted_epoch'])
+        self.close_one(executor)
+        marker.unlink()
+
+        successor = self.executor()
+        view = successor.for_method('PR_PAULI')
+        view.recover_scaled_completions()
+        key = proposal['configuration_id'], proposal['vector']
+        self.assertEqual([saved for saved, _ in view.read_scaled_completions({key:proposal}.get)], [key])
+        saved = successor.store.row(task.job.name)
+        self.assertEqual(saved['attempt_id'], assignment['attempt_id'])
+        self.assertIsNotNone(saved['adopted_epoch'])
+        self.assertEqual(successor.store.counts('PR_PAULI'), 1)
 
 
 if __name__ == '__main__':

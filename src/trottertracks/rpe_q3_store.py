@@ -713,18 +713,26 @@ class JobStore:
                 restored.append(job)
         return restored
 
+    def accepted_resume_job_keys(self):
+        """Jobs with a definitive ledger completion, ahead of the legacy scan."""
+        with self._connection() as db:
+            return {(row['method'],row['job_id']) for row in db.execute(
+                """SELECT method,job_id FROM jobs WHERE state='ACCEPTED'
+                   AND attempt_id IS NOT NULL AND completion_sha256 IS NOT NULL""")}
+
     def resume_rows(self):
         """Restore outstanding requests without parsing historical accepted JSON.
 
-        Accepted publication only needs the original method/job/attempt. The
-        exact full request and host evidence remain in the durable ledger for
-        validation, result reuse and science, but need not stay in RAM.
+        Keep the completion digest for the publication check and the host
+        for local measurements. The full request and evidence stay in the
+        ledger until needed.
         """
         with self._connection(snapshot=True) as db:
             active=[self._decoded(row) for row in db.execute(
                 f"SELECT * FROM {self._read_jobs} WHERE state IN ('QUEUED','ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER') ORDER BY enqueued_epoch,job_id")]
             accepted=[dict(row) for row in db.execute(
-                "SELECT job_id,method,attempt_id,state FROM jobs WHERE state='ACCEPTED' ORDER BY enqueued_epoch,job_id")]
+                """SELECT job_id,method,attempt_id,state,host_id,completion_sha256
+                   FROM jobs WHERE state='ACCEPTED' ORDER BY enqueued_epoch,job_id""")]
             return active,accepted
 
     def metric_rows(self):

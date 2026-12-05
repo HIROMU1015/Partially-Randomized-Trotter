@@ -297,6 +297,31 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(result['pending_request']['status'], 'PENDING')
         self.assertEqual(result['new_calls'], 0)
 
+    def test_rollover_does_not_refresh_or_rank_a_new_selector_wave(self):
+        policy = S.settings(dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=4)))
+        candidate = self.candidate('c', [2, 2])
+        def unexpected():
+            self.fail('selector started another history or priority wave after rollover')
+        result = S.run('PR_PAULI', [candidate], {}, None, dict(scaled_shots=policy), TAU, 1,
+                       refresh_ready=unexpected, proposal_estimator=unexpected, rollover_requested=lambda: True)
+        self.assertEqual(result['stop_reason'], 'USER_REQUESTED_STOP')
+        self.assertEqual(result['new_calls'], 0)
+
+    def test_rollover_wakes_deferrals_as_a_resumable_stop(self):
+        policy = S.settings(dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=4)))
+        candidate = self.candidate('c', [2, 2])
+        rolling = False
+        def await_dispatch(_):
+            nonlocal rolling
+            rolling = True
+            return False
+        result = S.run('PR_PAULI', [candidate], {}, None, dict(scaled_shots=policy), TAU, 1,
+                       answer_now=lambda _: dict(status='DISPATCH_PENDING', job_id='owned', calls=0),
+                       await_dispatch=await_dispatch, rollover_requested=lambda: rolling)
+        self.assertTrue(rolling)
+        self.assertEqual(result['stop_reason'], 'USER_REQUESTED_STOP')
+        self.assertEqual(result['new_calls'], 0)
+
     def test_fleet_supplies_independent_paper_comparison_before_grid_answer(self):
         policy = S.settings(dict(M=[0], grid=dict(min_k=-2, max_k=0, divisor=2)))
         search = dict(scaled_shots=policy, prefetch_independent_references=True)
