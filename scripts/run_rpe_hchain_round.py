@@ -1340,31 +1340,19 @@ class HChainReadySource:
         def pending():
             return self.has_new(method)
         def take():
+            from trottertracks.rpe_preparation_round import install_ready_candidates
+
             with self.lock:
                 rows = list(self.pending.pop(method, {}).values())
                 routes = self.routes.copy()
                 expected = self.expected.copy()
-            trial = view.for_method(method)
-            trial.routes, trial.expected = routes, expected
-            new_routes, added = [], []
-            bindings = dict(view.expected)
-            for row in rows:
-                cid = row['configuration_id']
-                route = trial.route(cid)
-                if route is None or trial.refresh_execution_hold(cid):
-                    # Not delivered. A later publication may resolve the
-                    # route or hold; do not suppress that candidate forever.
-                    with self.lock:
+            added, deferred = install_ready_candidates(view, method, rows, routes, expected)
+            if deferred:
+                # A later publication can resolve a missing route or hold.
+                with self.lock:
+                    for cid in deferred:
                         self.sent.discard(cid)
-                        self.retry_after[cid]=time.monotonic()+1
-                    continue
-                row['execution_needs'] = []
-                row.pop('execution_hold', None)
-                new_routes.append(dict(route, configuration_ids=[cid]))
-                bindings[cid] = trial.expected_for(cid, route)
-                added.append(row)
-            view.routes = dict(view.routes, **{method:new_routes+view.routes.get(method,[])})
-            view.expected = bindings
+                        self.retry_after[cid] = time.monotonic() + 1
             return added, None
         return pending, take
 

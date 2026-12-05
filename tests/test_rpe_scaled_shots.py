@@ -1038,6 +1038,48 @@ class ScaleTests(unittest.TestCase):
                 self.assertEqual(result['scaled_shots']['work_slice'],
                                  {'completed': int('b' in expected), 'replayed': 1})
 
+    def test_adaptive_replan_keeps_the_shared_queue_supplied(self):
+        policy = S.settings(dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False))
+        search = dict(scaled_shots=policy, work_slice_steps=1, ready_work_at_slice='refill',
+                      replan_at_work_slice=True, work_conserving_search=True, lookahead=2)
+        for delayed in (False, True):
+            offered = []
+            queued = set()
+            candidates = [self.candidate(cid, [i, i]) for i, cid in enumerate('abc', 1)]
+
+            def submit(head, standby):
+                if head is not None:
+                    offered.append(head['configuration_id'])
+                    if not delayed or len(offered) > 1:
+                        queued.add(standby[0]['configuration_id'])
+
+            answer = O.FixtureBackend(lambda *_: self.bounds(True), TAU)
+            result = S.run('PR_PAULI', candidates, {}, answer, search, TAU, None,
+                           submit_standby=submit, ready_wave_queued=lambda: bool(queued))
+            self.assertEqual(offered, ['a', 'b'] if delayed else ['a'])
+            self.assertEqual(queued, {'c'} if delayed else {'b'})
+            self.assertEqual(result['stop_reason'], 'WORK_SLICE_YIELDED')
+
+    def test_adaptive_replan_counts_new_async_results_toward_its_soft_slice(self):
+        policy = S.settings(dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False))
+        search = dict(scaled_shots=policy, work_slice_steps=1, ready_work_at_slice='refill',
+                      replan_at_work_slice=True, work_conserving_search=True)
+        candidates = [self.candidate(cid, [i, i]) for i, cid in enumerate('abc', 1)]
+        saved = dict(status=O.PASS, MSE_lower=0, MSE_upper=TAU/2,
+                     source='PRIOR_ROUND_JOB', calls=0, same_run_adopted_history=True)
+        result = dict(saved, source='ARTIFICIAL_FIXTURE', calls=1, same_run_adopted_history=False)
+        vector, = S.allocation_menu(0, policy)
+        pending = [(('a', vector), saved), (('b', vector), result)]
+        for stopped, reason in ((False, 'WORK_SLICE_YIELDED'), (True, 'USER_REQUESTED_STOP')):
+            offered = []
+            summary = S.run('PR_PAULI', candidates, {}, None, search, TAU, None,
+                            read_completed=lambda _: iter(pending), ready_wave_queued=lambda: True,
+                            submit_standby=lambda head, standby: offered.append(head),
+                            flagged_stop=lambda: stopped)
+            self.assertFalse(offered)
+            self.assertEqual(summary['stop_reason'], reason)
+            self.assertEqual(summary['scaled_shots']['work_slice'], {'completed': 1, 'replayed': 1})
+
     def test_received_point_prunes_only_costlier_allocations_of_its_own_configuration(self):
         policy = S.settings(dict(M=[0], grid=dict(min_k=-2, max_k=0, divisor=2), compare_paper=False))
         first = self.candidate('a', [1, 1])

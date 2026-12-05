@@ -2490,7 +2490,9 @@ class WidthDriver:
         from types import SimpleNamespace
         announced = {method: {} for method in self.methods}
         observed = {method: {} for method in self.methods}
-        from trottertracks.rpe_preparation_round import PF_METHODS, _merge_pf, snapshot_context, copy_candidates
+        from trottertracks.rpe_preparation_round import (
+            PF_METHODS, _merge_pf, copy_candidates, install_ready_candidates, snapshot_context,
+        )
         pf_methods = PF_METHODS.intersection(self.methods)
         pf_snapshots = {}
         pf_revision = dict.fromkeys(pf_methods, 0)
@@ -2589,30 +2591,17 @@ class WidthDriver:
                 O.scope_absolute_kappa(scratch, problem,
                     recovery_ids=recovery_candidate_ids(getattr(executor,'prior_q3_holds', ())))
                 O.apply_published(scratch['candidates'], routes, exploratory=exploratory)
-                # The installer resolves aliases. Keep existing routes and
-                # bindings, including those of jobs already running.
-                trial = view.for_method(method)
-                trial.routes, trial.expected = routes, scratch['expected']
-                added = []
-                new_routes = []
-                expected = dict(view.expected)
+                available = []
                 for candidate in scratch['candidates']:
                     cid = candidate['configuration_id']
                     if (candidate['method'] != method or not candidate['ready']
                         or not cid or cid not in registered
                         or (cid in delivered and (not exploratory or delivered[cid] == candidate.get('prices')))):
                         continue
-                    route = trial.route(cid)
-                    if route is None or trial.refresh_execution_hold(cid):
-                        continue
-                    candidate['execution_needs'] = []
-                    candidate.pop('execution_hold', None)
-                    added.append(candidate)
-                    delivered[cid] = candidate.get('prices')
-                    new_routes.append(dict(route, configuration_ids=[cid]))
-                    expected[cid] = trial.expected_for(cid, route)
-                view.routes = dict(view.routes, **{method: new_routes + view.routes.get(method, [])})
-                view.expected = expected
+                    available.append(candidate)
+                added, _ = install_ready_candidates(view, method, available, routes, scratch['expected'])
+                for candidate in added:
+                    delivered[candidate['configuration_id']] = candidate.get('prices')
                 if added:
                     self.log(event='LIVE_READY_INSTALLED', method=method,
                              configurations=[c['configuration_id'] for c in added])
@@ -2909,7 +2898,9 @@ class WidthDriver:
             if self.work_conserving_search and (active_spec['executor']['distributed'].get('ready_queue_waves', 2) > 1):
                 search['prefetch_independent_references'] = True
                 discrete = all(W.kappa_values(self.wide_for(method)) is not None for method in self.widths)
-                search['ready_work_at_slice'] = 'refill' if discrete else 'drain'
+                search['ready_work_at_slice'] = 'refill' if discrete or independent else 'drain'
+                if independent and not discrete:
+                    search['replan_at_work_slice'] = True
             active_spec['executor']['distributed'] = dict(active_spec['executor']['distributed'], live_ready_refill=True,
                 work_conserving_search=self.work_conserving_search)
         active_spec['candidate_completion']=dict(self.spec.get('candidate_completion')or{},max_attempted_per_method=0)
@@ -3406,10 +3397,13 @@ class WidthDriver:
                     # overall per-method budget. Finite budgets stay hard caps.
                     replenished=False;remaining_ready_work=False
                     if interim:
+                        wave_queued = (search.get('replan_at_work_slice')
+                                       and getattr(executor, 'has_queued_q3', lambda: False)())
                         for method,r in interim.items():
                             spent=executor.launched(method);maximum=self.spec.get('max_new_q3_per_method',{}).get(method)
                             can_continue = (r['stop_reason']=='STEP_LIMIT' or
-                                            (r['stop_reason']=='WORK_SLICE_YIELDED' and r['new_calls']>0))
+                                            (r['stop_reason']=='WORK_SLICE_YIELDED' and r['new_calls']>0
+                                             and not wave_queued))
                             if can_continue and (budgets[method]=='UNLIMITED' or spent<budgets[method]):
                                 remaining_ready_work=True
                             if isinstance(budgets[method],int) and spent>=budgets[method]and(changed or r['stop_reason']in('Q3_BUDGET_EXHAUSTED','STEP_LIMIT')):

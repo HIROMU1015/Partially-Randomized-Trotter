@@ -34,6 +34,29 @@ def snapshot_context(context):
     return result
 
 
+def install_ready_candidates(view, method, candidates, routes, expected):
+    """Hand validated routes to a live selector, preserving its other bindings."""
+    trial = view.for_method(method)
+    trial.routes, trial.expected = routes, expected
+    installed, deferred, additions = [], [], []
+    bindings = dict(view.expected)
+    for candidate in candidates:
+        cid = candidate['configuration_id']
+        route = trial.route(cid)
+        if route is None or trial.refresh_execution_hold(cid):
+            deferred.append(cid)
+            continue
+        candidate['execution_needs'] = []
+        candidate.pop('execution_hold', None)
+        additions.append(dict(route, configuration_ids=[cid]))
+        bindings[cid] = trial.expected_for(cid, route)
+        installed.append(candidate)
+    if installed:
+        view.routes = dict(view.routes, **{method: additions + view.routes.get(method, [])})
+        view.expected = bindings
+    return installed, deferred
+
+
 def _completion(root,problem,spec,run,runtime):
     from . import pr_candidate_completion as PR
     settings=deepcopy(spec['candidate_completion'])

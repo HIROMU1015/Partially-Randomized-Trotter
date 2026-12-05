@@ -506,7 +506,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         refresh_completions=None, answer_now=None, await_dispatch=None,
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
-        rollover_requested=None, reservation_free=None):
+        rollover_requested=None, reservation_free=None, ready_wave_queued=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -552,7 +552,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     work_slice = search.get('work_slice_steps')
     evaluated = (O.PASS, O.FAIL, 'INCONCLUSIVE')
     budget = 0 if not science_approved else max_new
-    drain_after_new_results = (budget is None and search.get('ready_work_at_slice') == 'drain')
+    slice_mode = search.get('ready_work_at_slice')
+    replan_at_slice = (budget is None and work_slice is not None and slice_mode == 'refill'
+                       and search.get('replan_at_work_slice') is True
+                       and ready_wave_queued is not None and submit_standby is not None)
+    slice_counts_new_results = budget is None and (slice_mode == 'drain' or replan_at_slice)
     # The queue spends no finite budget on optional points within a series.
     # For an unlimited run, preflight/dispatch can fill spare capacity ahead
     # of the next decision. Selection still takes one head per series. A
@@ -884,10 +888,18 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         return [min(reference, key=lambda r: (*allocation_order(r), r['vector']))] if reference else []
 
     def record(c, row, answer, *, selected):
-        nonlocal used, fatal, series_dirty
+        nonlocal used, fatal, series_dirty, completed_steps, replayed_steps
         series_dirty = True
         used += answer.get('calls', 0)
         absorb(c, row, answer)
+        if row['status'] in evaluated and (selected or replan_at_slice):
+            replayed = not answer.get('calls', 0) and (
+                answer.get('same_run_adopted_history') is True or
+                answer.get('source') in ('SAVED', 'PRIOR_ROUND_JOB', 'ACCEPTED_CENTRAL_SUMMARY'))
+            if slice_counts_new_results and replayed:
+                replayed_steps += 1
+            else:
+                completed_steps += 1
         group = groups.get((c['method'], c['configuration_id'] or c['name'], c['M']))
         if group is not None:
             group.pop('pending_cache', None)
@@ -1057,6 +1069,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     leverage_evidence = published
             series_dirty = False
         proposals = [row for row in heads if (row['configuration_id'], row['vector']) not in deferred]
+        if (replan_at_slice and completed_steps >= work_slice
+                and (step_limit is None or steps < step_limit)
+                and (ready_wave_queued() or completed_steps > work_slice)):
+            # Once there is durable work for the next wave, the adaptive
+            # planner can move on while the queue keeps dispatching it.
+            # A further completed result also lets a serial workload yield.
+            requested_stop = ('USER_REQUESTED_STOP' if flagged_stop is not None and flagged_stop()
+                              else 'WORK_SLICE_YIELDED')
+            break
         if not proposals and deferred:
             if lookaheads and {lookahead_key(r) for r in lookaheads} - offered_lookaheads:
                 offer_standby(None, last_standby)
@@ -1089,9 +1110,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             break
         draining = False
         if work_slice is not None and completed_steps >= work_slice:
-            mode = search.get('ready_work_at_slice')
-            can_continue = mode == 'refill' and budget is None and submit_standby is not None
-            if mode == 'drain' and budget is None and free is not None:
+            can_continue = slice_mode == 'refill' and budget is None and submit_standby is not None
+            if slice_mode == 'drain' and budget is None and free is not None:
                 from itertools import chain
                 # Yield to the adaptive outer planner after the reservations.
                 proposals = [row for row in chain(proposals, references) if free(row)]
@@ -1175,18 +1195,6 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         c = groups[name, choice['configuration_id'], choice['M']]['candidate']
         steps += 1
         record(c, choice, answer, selected=True)
-        if choice['status'] in evaluated:
-            # Adaptive width search drains the current allocation wave at
-            # this soft boundary. Replaying a durable evaluation can
-            # establish an incumbent, but must not repeatedly close an
-            # empty queue before its first new candidate is offered.
-            replayed = not answer.get('calls', 0) and (
-                answer.get('same_run_adopted_history') is True or
-                answer.get('source') in ('SAVED', 'PRIOR_ROUND_JOB', 'ACCEPTED_CENTRAL_SUMMARY'))
-            if drain_after_new_results and replayed:
-                replayed_steps += 1
-            else:
-                completed_steps += 1
         if fatal:
             break
 
@@ -1426,7 +1434,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                         comparison_only_delta_RZ=None if reference is None or winning is None else reference['cost']-winning['cost'],
                         legacy_free_allocation_reference=external(legacy),
                         **({'work_slice': {'completed': completed_steps, 'replayed': replayed_steps}}
-                           if drain_after_new_results else {}), **shortlist))
+                           if slice_counts_new_results else {}), **shortlist))
 
     if after_drain is not None:
         def finalize():

@@ -3037,6 +3037,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 for row in supply
             )
 
+    def has_queued_q3(self):
+        """A reserved Q3 can be dispatched while the planner changes its view."""
+        with self.state.cv:
+            return queued_count(self.state, 'q3') > 0
+
     def _standby_capacity(self):
         if not self.state.allocation_auto:
             return self.capacity
