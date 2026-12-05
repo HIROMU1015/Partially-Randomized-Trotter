@@ -4,7 +4,7 @@ from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 
-from rpe_pbs_file_assignment import encode
+from rpe_pbs_file_assignment import encode, runtime_inputs
 
 PATTERNS = ('/src/','/scripts/','/tools/','/configs/','/schemas/','/pyproject.toml',
             '/requirements.txt','/requirements-gpu.txt','/AGENTS.md','/PROJECT_MAP.md')
@@ -19,6 +19,9 @@ def build_payload(directory, repository, update, launcher=None, *, git_inputs=()
     """Build the pack from Git objects, never from a dirty working copy."""
     directory, repository = Path(directory), Path(repository)
     source = update['worker_source']
+    fixed_files, fixed_inputs = runtime_inputs(update)
+    extra_files = (*fixed_files, *extra_files)
+    git_inputs = (*fixed_inputs, *git_inputs)
     selected = {p.strip('/').encode() for p in PATTERNS}
     extras = set()
     for value in extra_files:
@@ -34,6 +37,9 @@ def build_payload(directory, repository, update, launcher=None, *, git_inputs=()
     if git('rev-parse',source+'^{commit}') != source:
         raise ValueError('Expected the exact transport commit')
     objects = {source,git('rev-parse',source+'^{tree}')}
+    for path in extras:
+        if git('cat-file', '-t', f'{source}:{path.decode()}') != 'blob':
+            raise ValueError('Expected a fixed runtime file: '+path.decode())
     tree = subprocess.check_output(['git','-C',str(repository),'ls-tree','-r','-t','-z',source])
     for line in tree.rstrip(b'\0').split(b'\0'):
         if not line:
@@ -104,6 +110,9 @@ def verify(path):
             or git(path,'diff','--name-only',manifest['head'],'--')
             or not (path/'scripts/rpe_pbs_file_assignment.py').is_file()):
         raise ValueError('Fixed transport runtime differs')
+    for name in update.get('runtime_inputs', {}).get('extra_files', []):
+        if not (path/name).is_file():
+            raise ValueError('Fixed runtime dependency is missing: '+name)
     for expression, blob in manifest.get('git_inputs', {}).items():
         if git(path,'rev-parse',expression).decode().strip()!=blob or git(path,'cat-file','-t',blob)!=b'blob\n':
             raise ValueError('Fixed historical Git input differs: '+expression)

@@ -295,7 +295,7 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
     provider = tmp_path/'provider'
     provider.mkdir()
     (provider/'h6_scope_worker.py').write_text('import unavailable_hchain_fixture_dependency\n')
-    plan = dict(owner='fixture', binding={'system': 'H6'}, scope={'price_paths': 1},
+    plan = dict(owner='fixture', binding={'system': 'H6'}, scope={'price_paths': 1}, adaptive_price_calibration=True,
                 designs=[dict(anchors=[dict(id='leaf', method='FULL', R_outer=None)], holdout=None)])
     plan_path = tmp_path/'plan.json'
     plan_path.write_text(json.dumps(plan))
@@ -340,9 +340,18 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
     rewatch_preparation_imports(queue, 'fixture', pending, requests, audits, signals)
     assert pending == {job} and audits == {('compile', 'leaf', 0)} and not signals
 
-    def profile(host, commit):
+    runner = 'scripts/run_rpe_hchain_preparation.py'
+    evaluator = 'src/trottertracks/rpe_hchain_adaptive_price.py'
+    fixed_files = request['preparation']['required_adapter_files']
+
+    def profile(host, commit, *, evaluator_changed=False):
+        files = dict(fixed_files)
+        if commit != 'old':
+            files[runner] = '0'*64
+        if evaluator_changed:
+            files[evaluator] = '1'*64
         return dict(host_id=host, preparation_provider='HCHAIN_SCOPED', preparation_stage='compile',
-                    preparation_adapter_manifest=dict(commit=commit, files={}))
+                    preparation_adapter_manifest=dict(commit=commit, files=files))
 
     issued = []
 
@@ -360,6 +369,10 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
     output = tmp_path/'results'
     assert hchain.recover_failed_batch(executor, job, output, budgets)['status'] == 'PREPARATION_RETRY_WAITING_FOR_SOURCE'
     assert not issued
+    executor.distributed['preparation_profiles']['replacement-host'] = profile(
+        'replacement-host', 'changed-evaluator', evaluator_changed=True)
+    assert hchain.recover_failed_batch(executor, job, output, budgets)['status'] == 'PREPARATION_RETRY_WAITING_FOR_SOURCE'
+    assert not issued
     executor.distributed['preparation_profiles']['replacement-host'] = profile('replacement-host', 'corrected')
     retry = hchain.recover_failed_batch(executor, job, output, budgets)
     assert retry['status'] == 'TECHNICAL_RETRY_PENDING'
@@ -367,12 +380,49 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
     assert replacement['original_contract'] == request['original_contract']
     for field in ('command', 'inputs', 'outputs', 'source'):
         assert replacement['preparation'][field] == request['preparation'][field]
+    assert replacement['preparation']['required_adapter_files'] == dict(fixed_files, **{runner:'0'*64})
+    assert replacement['preparation']['required_adapter_files'][evaluator] == fixed_files[evaluator]
     assert replacement['preparation']['supersedes_preparation']['attempt_id'] == attempt
     assert queue.row(job) == original
     with pytest.raises(ValueError, match='selected replacement adapter'):
         select_preparation_profile(profile('original-host', 'old'), replacement)
     assert hchain.recover_failed_batch(executor, job, output, budgets)['job_id'] == retry['job_id']
     assert len(issued) == 1
+
+
+def test_h4_import_retry_recovers_missing_dependency_hashes_from_fixed_git(monkeypatch):
+    from trottertracks import rpe_q3_coordinator as coordinator
+
+    failed = 'a'*40
+    dependencies = ['src/trottertracks/h6_df19_rpe_d2.py', 'src/trottertracks/h4_four_method_screen.py']
+    adapter = hchain.transport_module('rpe_hchain_mapper')
+    original = adapter.adapter_capability_files(ROOT, h4_raw=True)
+    assert all(name in original for name in dependencies)
+    before = {name: sha for name, sha in original.items() if name not in dependencies}
+    spec = dict(provider='HCHAIN_SCOPED', stage='signal', source={'commit':'c'*40,'files':{}},
+                required_adapter_files=before)
+    row = dict(job_id='fixture', host_id='host')
+    manifest = dict(commit='b'*40, files=dict(original))
+    distributed = dict(preparation_profiles={'host':dict(host_id='host', preparation_provider='HCHAIN_SCOPED',
+        preparation_stage='signal', preparation_adapter_manifest=manifest)})
+
+    def fixed_hash(root, commit, name):
+        assert root == ROOT and commit == failed and name in dependencies
+        return original[name]
+
+    monkeypatch.setattr(coordinator, 'fixed_git_blob_sha', fixed_hash)
+    for name in dependencies:
+        manifest['files'][name] = '0'*64
+        assert hchain.replacement_adapter(distributed, row, spec, failed) is None
+        manifest['files'][name] = original[name]
+    assert hchain.replacement_adapter(distributed, row, spec, failed) == manifest
+    assert spec['required_adapter_files'] == before
+
+    def missing(*_):
+        raise coordinator.FixedGitBlobMissing('Unverified old adapter dependency')
+
+    monkeypatch.setattr(coordinator, 'fixed_git_blob_sha', missing)
+    assert hchain.replacement_adapter(distributed, row, spec, failed) is None
 
 
 def test_startup_hold_is_shared_by_batches_of_the_same_fixed_owner(tmp_path):
@@ -616,21 +666,21 @@ def test_archived_provider_uses_common_receipt_verification_only_for_new_scope(w
     assert archived.receipt_counts(dict(owner='old'),cell,None,0)=={'X':1,'Y':1}
 
 
-@pytest.mark.parametrize('cpus,error', [(1, False), (2, True)])
-def test_range_hold_publishes_valid_neighbors_and_keeps_original(tmp_path, cpus, error):
+@pytest.mark.parametrize('cpus,system,error', [(1, 'H6', None), (2, 'H6', ValueError), (2, 'H4', FloatingPointError)])
+def test_range_hold_publishes_valid_neighbors_and_keeps_original(tmp_path, cpus, system, error):
     from trottertracks.rpe_hchain_preparation_validation import SIGNAL_RANGE_HOLD, bind_plan
     from trottertracks.rpe_preparation_artifacts import ArtifactCache
     from trottertracks.rpe_preparation_worker import failed_preparation_outputs
 
     cells = [dict(id=name, method='FULL', R_outer=None) for name in ('first', 'bad', 'last')]
-    plan = bind_plan(dict(cases=[dict(rounds=cells)], designs=[], scope=dict(system='H6', price_paths=1),
-                          owner='fixture', binding={'system':'H6'}, target=-1, compiler='fixed'))
+    plan = bind_plan(dict(cases=[dict(rounds=cells)], designs=[], scope=dict(system=system, price_paths=1),
+                          owner='fixture', binding={'system':system}, target=-1, compiler='fixed'))
     state = SimpleNamespace(cases=plan['cases'], binding=plan['binding'], target=-1, compiler='fixed')
 
     def evaluate(cell):
         bad = cell['id'] == 'bad'
         if bad and error:
-            raise ValueError('Invalid normalized H6 raw measurement mean')
+            raise error('Invalid normalized H6 raw measurement mean')
         return dict(candidate=cell, signal={'raw': {'real': 1.00000000001 if bad else .5, 'imag': 0}})
 
     worker = SimpleNamespace(startup=lambda *_:state, signal=evaluate,
@@ -668,3 +718,79 @@ def test_range_hold_publishes_valid_neighbors_and_keeps_original(tmp_path, cpus,
     assert {path.stem for path in (destination/'signals').iterdir()} == {'first','last'}
     assert not (destination/SIGNAL_RANGE_HOLD).exists()
     assert result['status'] == 'PREPARATION_FAILED' and adopted == ['test', 'test']
+
+
+def test_h4_pr_numerical_failure_holds_a_round_but_preserves_the_scope_stop():
+    from trottertracks.pr_rpe_signal_provider import NumericalFailure
+
+    def evaluate(_):
+        raise NumericalFailure(reason, {})
+
+    for reason in ('Invalid raw signal normalizer', 'Nonfinite raw signal head diagnostic'):
+        assert hchain.validate_signal_leaf(evaluate, 'H4', {}) is None
+    reason = 'Finite-normalizer scope exhausted'
+    with pytest.raises(NumericalFailure, match=reason):
+        hchain.validate_signal_leaf(evaluate, 'H4', {})
+
+
+def test_dead_pool_child_preserves_earlier_verified_signal(tmp_path):
+    from concurrent.futures.process import BrokenProcessPool
+    import multiprocessing
+    import os
+    import traceback
+    from trottertracks.rpe_hchain_preparation_validation import bind_plan
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+    from trottertracks.rpe_preparation_worker import failed_preparation_outputs
+
+    cells = [dict(id=name, method='FULL', R_outer=None) for name in ('saved', 'lost', 'next')]
+    plan = bind_plan(dict(cases=[dict(rounds=cells)], designs=[], scope=dict(system='H8', price_paths=1),
+                          owner='fixture', binding={'system':'H8'}, target=-1, compiler='fixed'))
+    state = SimpleNamespace(cases=plan['cases'], binding=plan['binding'], target=-1, compiler='fixed')
+    saved = multiprocessing.get_context('fork').Event()
+    parent_pid = os.getpid()
+
+    def evaluate(cell):
+        if cell['id'] == 'lost':
+            assert os.getpid() != parent_pid and saved.wait(timeout=10)
+            os._exit(29)
+        return dict(candidate=cell, signal={'raw':{'real':.5, 'imag':0}})
+
+    def write(path, value):
+        path.write_text(json.dumps(value))
+        saved.set()
+
+    worker = SimpleNamespace(startup=lambda *_:state, signal=evaluate, write=write)
+    targets = [[cell['id'], 0] for cell in cells]
+    attempt = tmp_path/'attempt'
+    with pytest.raises(BrokenProcessPool) as failure:
+        hchain.run(plan, 'signal', targets, tmp_path, attempt, worker, cpus=2)
+    summary = traceback.format_exception_only(failure.type, failure.value)[-1].strip()
+    cache = ArtifactCache(tmp_path/'cas')
+    fixed = tmp_path/'plan.json'
+    fixed.write_text(json.dumps(plan))
+    source = {'commit':'fixture', 'files':{}}
+    request = hchain.preparation_request(plan, cache.put_file(fixed), 'signal', targets, source=source, assets={})
+    captured = failed_preparation_outputs(attempt, request['preparation'])
+    assert captured == ['signals/saved.json']
+    result = dict(status='PREPARATION_FAILED', job=str(attempt), failure_summary=summary,
+                  failure_diagnostic=dict(phase='PROVIDER_RETURN', provider='HCHAIN_SCOPED',
+                                          scientific_body_started=True, returncode=1, signal=None),
+                  artifacts={name:cache.put_file(attempt/name) for name in captured})
+    adopted = []
+    executor = SimpleNamespace(store=SimpleNamespace(row=lambda _:dict(request=request)),
+        preparation_result=lambda *args, **kwargs: result, artifact_cache=cache, adopt_preparation=adopted.append)
+    receipt = attempt/'PREPARATION_RECEIPT.json'
+    destination = tmp_path/'adopted'
+    receipt.write_text(json.dumps(dict(source=source, returncode=1, signal=None, provider_session_drained=False)))
+    assert hchain.publish_preparation(executor, 'test', destination) == result
+    assert not adopted and not destination.exists()
+    receipt.write_text(json.dumps(dict(source=source, returncode=1, signal=None, provider_session_drained=True)))
+    result['failure_summary'] = 'ValueError: unexpected provider failure'
+    assert hchain.publish_preparation(executor, 'test', destination) == result
+    assert not adopted and not destination.exists()
+    result['failure_summary'] = summary
+    published = hchain.publish_preparation(executor, 'test', destination)
+    assert published['status'] == 'PREPARATION_SIGNAL_BATCH_INTERRUPTED'
+    assert published['held_signal_ids'] == ['lost','next']
+    assert list((destination/'signals').iterdir()) == [destination/'signals/saved.json']
+    assert result['status'] == 'PREPARATION_FAILED' and adopted == ['test']

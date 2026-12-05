@@ -90,6 +90,9 @@ class PFSignalSavedPaths(unittest.TestCase):
                  patch.object(N,'kernels',return_value=SimpleNamespace(make_context=lambda *a:'ARTIFICIAL_CONTEXT')):
                 with self.assertRaises(FileNotFoundError):
                     preparation.N.load_shared_h4(base,binding)
+                explicit = {item['path']:saved/name for name,item in entries.items()}
+                self.assertEqual(N.load_shared_h4(base,binding,path_for=explicit.__getitem__)[0],
+                                 'ARTIFICIAL_CONTEXT')
                 with patch.dict(os.environ, {'RPE_PREPARATION_PATH_MAP': json.dumps({str(old):str(saved)})}):
                     relocated = w.bind_saved_signal_paths()
                     self.assertIs(relocated.__code__, N.load_shared_h4.__code__)
@@ -100,7 +103,7 @@ class PFSignalSavedPaths(unittest.TestCase):
                     (saved/'receipt.json').write_bytes(b'changed')
                     with self.assertRaisesRegex(ValueError,'SOURCE bytes differ'):
                         relocated(base,binding)
-            self.assertEqual(observed[0]['tol_snapshot'],str(old/'snapshot.npz'))
+            self.assertEqual([entry['tol_snapshot'] for entry in observed],[str(old/'snapshot.npz')]*2)
             self.assertFalse(old.exists())
 
     def test_bridge_captures_snapshot_receipt_context_with_fixed_hashes(self):

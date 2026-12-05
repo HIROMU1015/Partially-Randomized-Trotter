@@ -31,6 +31,23 @@ def fixed_validation_upgrade(previous, current, current_plan):
     return 'preparation_validation' not in original and bind_plan(original) == current_plan
 
 
+def compatible_fixed_plan(previous, current, *, current_plan=None):
+    """Use the same compatibility rule for PBS continuation and history."""
+    from .rpe_hchain_scope import fixed_plan
+
+    old = previous.get('plan')
+    new = current.get('plan')
+    if not old or not new:
+        return False
+    if old['sha256'] == new['sha256']:
+        return True
+    if not old.get('path') or not new.get('path'):
+        return False
+    if current_plan is None:
+        _, current_plan = fixed_plan(current)
+    return fixed_validation_upgrade(previous, current, current_plan)
+
+
 def price_counts(plan, cell, receipt, index):
     """Check the physical inputs and acquisition identity before using X/Y prices."""
     prefix = str(cell['prefix'])

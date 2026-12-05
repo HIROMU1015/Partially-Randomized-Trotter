@@ -570,6 +570,7 @@ def exact_hchain_preparation_weights(plan, parts, settings, budgets, run, provid
 def bind_file_assignment_parent(run, spec, pbs):
     """Anchor child coverage checks to the named predecessor, even with empty input lists."""
     from .rpe_q3_worker import safe_id
+    from .rpe_hchain_preparation_validation import compatible_fixed_plan
     handoff = pbs.get('managed_run_handoff') or {}
     continuation = spec.get('continuation') or {}
     parent_id = continuation.get('parent_run_id') or handoff.get('parent_run_id')
@@ -584,7 +585,7 @@ def bind_file_assignment_parent(run, spec, pbs):
     old_plan = read(parent/'PBS_PARTITION_PLAN.json')
     previous = old_plan['round'].get('hchain') or {}
     settings = spec['hchain']
-    if not previous.get('plan') or previous['plan']['sha256'] != settings['plan']['sha256']:
+    if not compatible_fixed_plan(previous, settings):
         return  # Only the physical reservation is reusable across scientific plans.
     inventory = read(parent/'PBS_FILE_ASSIGNMENT_RECOVERY.json')
     root = Path(read(parent/'distributed/pbs/SETTINGS.json')['remote_root'])

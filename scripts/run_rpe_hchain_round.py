@@ -179,7 +179,7 @@ def batch_definition(executor, plan, batch, settings, budgets):
     metadata = {k: plan[k] for k in (
         "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations", "provider_contract",
         "adaptive_price_calibration", "matched_pr_price", "pr_df_price_lowering",
-        "preparation_validation", "price_input_sources") if k in plan}
+        "preparation_validation", "price_input_sources", "startup_git_inputs") if k in plan}
     stage = batch[0][0]
     cells = {cell["id"]: cell for _, cell, _ in batch}
     packet = dict(metadata, cases=[], designs=[])
@@ -894,6 +894,10 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
 def price_screen(provider, plan, run, settings, *, full_plan=None):
     if not settings.get("saved_price_screen"):
         return None
+    from trottertracks.rpe_hchain_price_lowering import selected
+
+    if selected(plan):
+        raise ValueError('The legacy price screen cannot use the scoped PR-DF lowering')
     if plan.get("scope", {}).get("system") == "H6" and settings.get("legacy") and full_plan is not None:
         # Preserve the already accepted H6 screening, rather than fitting a new
         # model or introducing additional exclusions on a partition boundary.

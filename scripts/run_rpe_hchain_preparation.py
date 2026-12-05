@@ -116,6 +116,8 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
                              "--provider", "@SOURCE@/"+(plan.get("provider_contract") or {}).get("provider_directory","scripts/h6_fixed_run"), "--assets", "@PATH:hchain_assets@",
                              "--plan", "@INPUTS@/PLAN.json", "--output", "@WORK@",
                              "--stage", stage, "--targets", json.dumps(targets, separators=(",", ":"))]))
+    if startup_git := plan.get('startup_git_inputs'):
+        request['preparation']['input_hashes'] = startup_git
     mapper = bool(plan.get('adaptive_cases')) and (stage == 'signal' or plan.get('matched_pr_price') is True)
     price = stage != 'signal' and plan.get('adaptive_price_calibration') is True
     declaration = plan.get('provider_contract') or {}
@@ -125,8 +127,8 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     validate = ('preparation_validation' in plan
                 and transport_module('rpe_hchain_preparation_validation').enabled(plan))
     if mapper or price or h4_raw or lowering or validate:
-        request['preparation']['required_adapter_files'] = transport_module('rpe_hchain_mapper').adapter_capability_files(
-            Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering, validate=validate)
+        request['preparation']['required_adapter_files'] = dict(transport_module('rpe_hchain_mapper').adapter_capability_files(
+            Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering, validate=validate))
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
     # H8 startup also compares a reconstructed numerical identity. Its
@@ -160,8 +162,26 @@ def preparation_graph(plan, plan_sha, ordered_batches, *, source, assets, budget
 
 
 def replacement_adapter(distributed, row, spec, failed_commit):
-    """Find the configured adapter for the same fixed provider and stage."""
+    """Find updated transport that preserves the fixed provider and evaluator."""
     from trottertracks.rpe_preparation_worker import select_preparation_profile
+
+    required = dict(spec.get('required_adapter_files') or {})
+    runner = 'scripts/run_rpe_hchain_preparation.py'
+    if 'src/trottertracks/rpe_h4_raw_inputs.py' in required:
+        # Older H4 requests omitted some evaluator dependencies. Recover their
+        # original hashes from the failed adapter's fixed commit before retrying.
+        known = transport_module('rpe_hchain_mapper').H4_SIGNAL_ADAPTER_FILES
+        missing = [name for name in known if name not in required]
+        if missing:
+            from trottertracks.rpe_q3_coordinator import fixed_git_blob_sha
+
+            if len(failed_commit) != 40 or any(c not in '0123456789abcdef' for c in failed_commit):
+                return None
+            root = Path(__file__).resolve().parents[1]
+            try:
+                required.update({name: fixed_git_blob_sha(root, failed_commit, name) for name in missing})
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return None
 
     profiles = dict(distributed.get('preparation_profiles') or {})
     local = distributed.get('local_worker') or {}
@@ -182,9 +202,12 @@ def replacement_adapter(distributed, row, spec, failed_commit):
             manifest = select_preparation_profile(profiles[host], request).get('preparation_adapter_manifest')
         except ValueError:
             continue
-        if (manifest and manifest.get('commit') and manifest['commit'] != failed_commit
-                and set(spec.get('required_adapter_files', ())) <= manifest['files'].keys()):
-            return manifest
+        if not manifest or not manifest.get('commit') or manifest['commit'] == failed_commit:
+            continue
+        files = manifest['files']
+        if required.keys() <= files.keys() and all(
+                name == runner or files[name] == sha for name, sha in required.items()):
+            return dict(commit=manifest['commit'], files={name: files[name] for name in required})
 
 
 def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
@@ -228,8 +251,7 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
             return dict(status='PREPARATION_RETRY_WAITING_FOR_SOURCE', job_id=job_id,
                         adapter_commit=failure['adapter_commit'], reason=failure['reason'])
         spec['required_adapter_commit'] = adapter['commit']
-        spec['required_adapter_files'] = {name: adapter['files'][name]
-                                          for name in spec.get('required_adapter_files', ())}
+        spec['required_adapter_files'] = adapter['files']
     saved = failure['artifacts']
     if not set(saved) <= set(spec['outputs']):
         return None
@@ -280,7 +302,7 @@ def publish_preparation(executor, job_id, directory, *, wait=False):
     """Expose an accepted batch to the existing scoped candidate assembler."""
     result = executor.preparation_result(job_id, wait=wait, adopt=False)
     if result is not None and result['status'] == 'PREPARATION_FAILED':
-        return publish_signal_range_hold(executor, job_id, directory, result)
+        return publish_partial_signals(executor, job_id, directory, result)
     if result is None or result["status"] != "PREPARATION_COMPLETE":
         return result
     spec = executor.store.row(job_id)["request"]["preparation"]
@@ -296,11 +318,60 @@ def publish_preparation(executor, job_id, directory, *, wait=False):
     return result
 
 
-def publish_signal_range_hold(executor, job_id, directory, result):
-    """Adopt only the verified outputs from a completed batch with range holds."""
+def interrupted_signal_pool(outcome):
+    """Recognize the runner's terminal pool exception, not a generic exit."""
+    diagnostic = outcome.get('failure_diagnostic')
+    summary = outcome.get('failure_summary')
+    return (isinstance(summary, str) and isinstance(diagnostic, dict)
+            and summary.startswith('concurrent.futures.process.BrokenProcessPool: ')
+            and diagnostic.get('phase') == 'PROVIDER_RETURN'
+            and diagnostic.get('provider') == 'HCHAIN_SCOPED'
+            and diagnostic.get('scientific_body_started') is True
+            and diagnostic.get('signal') is None and not diagnostic.get('field')
+            and type(diagnostic.get('returncode')) is int and diagnostic['returncode'] > 0)
+
+
+def partial_signal_outputs(cache, plan, spec, outcome, *, receipt=None):
+    """Identify completed outputs in a terminal signal batch and retain its holds."""
+    checks = transport_module('rpe_hchain_preparation_validation')
+    if (outcome.get('status') != 'PREPARATION_FAILED'
+            or spec['provider'] != 'HCHAIN_SCOPED' or spec['stage'] != 'signal'
+            or not checks.enabled(plan) or outcome.get('git_bundles')):
+        return None
+    artifacts = outcome.get('artifacts', {})
+    command = spec['command']
+    targets = json.loads(command[command.index('--targets') + 1])
+    selected = {name: cell for cell, _, name in leaves(plan, 'signal', targets)}
+    if set(selected) != set(spec['outputs']):
+        return None
+    expected = set(selected)
+    if checks.SIGNAL_RANGE_HOLD in artifacts:
+        held = json.loads(cache.read_verified_bytes(artifacts[checks.SIGNAL_RANGE_HOLD]))
+        if (not isinstance(held, list) or not held or not all(isinstance(name, str) for name in held)
+                or len(set(held)) != len(held) or not set(held) <= expected
+                or set(artifacts) != (expected - set(held)) | {checks.SIGNAL_RANGE_HOLD}):
+            return None
+        status = 'PREPARATION_SIGNAL_RANGE_HOLD'
+    elif (interrupted_signal_pool(outcome) and receipt
+          and receipt.get('provider_session_drained') is True and receipt.get('signal') is None
+          and receipt.get('source') == spec['source']
+          and type(receipt.get('returncode')) is int
+          and receipt.get('returncode') == outcome['failure_diagnostic']['returncode']
+          and artifacts and set(artifacts) < expected):
+        held = [name for name in selected if name not in artifacts]
+        status = 'PREPARATION_SIGNAL_BATCH_INTERRUPTED'
+    else:
+        return None
+    held_ids = [selected[name]['id'] for name in held]
+    excluded = set(held)
+    return status, held_ids, {name: cell for name, cell in selected.items() if name not in excluded}
+
+
+def publish_partial_signals(executor, job_id, directory, result):
+    """Adopt verified signals while keeping the failed batch and its holds."""
     checks = transport_module('rpe_hchain_preparation_validation')
     artifacts = result.get('artifacts', {})
-    if checks.SIGNAL_RANGE_HOLD not in artifacts:
+    if checks.SIGNAL_RANGE_HOLD not in artifacts and not interrupted_signal_pool(result):
         return result
     spec = executor.store.row(job_id)['request']['preparation']
     if spec['provider'] != 'HCHAIN_SCOPED' or spec['stage'] != 'signal':
@@ -308,31 +379,24 @@ def publish_signal_range_hold(executor, job_id, directory, result):
     cache = executor.artifact_cache
     try:
         plan = json.loads(cache.read_verified_bytes(spec['inputs']['PLAN.json']))
-        if not checks.enabled(plan):
+        receipt = None
+        if checks.SIGNAL_RANGE_HOLD not in artifacts:
+            receipt = json.loads((Path(result['job'])/'PREPARATION_RECEIPT.json').read_bytes())
+        partial_result = partial_signal_outputs(cache, plan, spec, result, receipt=receipt)
+        if partial_result is None:
             return result
-        command = spec['command']
-        targets = json.loads(command[command.index('--targets') + 1])
-        selected = {name: cell for cell, _, name in leaves(plan, 'signal', targets)}
-        held = json.loads(cache.read_verified_bytes(artifacts[checks.SIGNAL_RANGE_HOLD]))
-        if (not isinstance(held, list) or not held or not all(isinstance(name, str) for name in held)
-                or len(set(held)) != len(held) or not set(held) <= selected.keys()
-                or set(selected) != set(spec['outputs'])):
-            return result
-        accepted = selected.keys() - set(held)
-        if set(artifacts) != accepted | {checks.SIGNAL_RANGE_HOLD}:
-            return result
+        status, held_ids, accepted = partial_result
         validate = transport_module('rpe_q3_evaluation').validate_prepared_signal
-        for name in accepted:
+        for name, cell in accepted.items():
             value = json.loads(cache.read_verified_bytes(artifacts[name]))
             if value.get('owner') != plan['owner']:
                 return result
-            validate(value, selected[name])
+            validate(value, cell)
     except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
         return result
     cache.materialize({name: artifacts[name] for name in sorted(accepted)}, directory, immutable=True)
     executor.adopt_preparation(job_id)
-    return dict(result, status='PREPARATION_SIGNAL_RANGE_HOLD',
-                held_signal_ids=[selected[name]['id'] for name in held])
+    return dict(result, status=status, held_signal_ids=held_ids)
 
 
 # The provider's fixed state (including H8 shared TailSpectrum buffers) is
@@ -381,8 +445,15 @@ def validate_signal_leaf(evaluate, system, cell):
         value = evaluate(cell)
         transport_module('rpe_q3_evaluation').validate_prepared_signal(value, cell)
         return value
+    except FloatingPointError:
+        if system == 'H4':
+            return None
+        raise
     except ValueError as error:
-        if str(error) in ('RAW_OUTCOME_RANGE', f'Invalid normalized {system} raw measurement mean'):
+        reason = str(error)
+        if reason in ('RAW_OUTCOME_RANGE', f'Invalid normalized {system} raw measurement mean'):
+            return None
+        if system == 'H4' and reason in ('Invalid raw signal normalizer', 'Nonfinite raw signal head diagnostic'):
             return None
         raise
 

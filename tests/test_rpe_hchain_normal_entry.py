@@ -1099,6 +1099,14 @@ def test_exploratory_cost_pins_the_q3_first_policy(tmp_path):
     with pytest.raises(central.RequestError, match='without a legacy price screen'):
         scope.resolve(dict(config, hchain=dict(options, saved_price_screen=True)), request)
 
+    from trottertracks.rpe_hchain_price_lowering import exploratory_plan
+    fixed = Path(options['plan']['path'])
+    central.write(fixed, exploratory_plan(central.load(fixed)))
+    options['plan']['sha256'] = hashlib.sha256(fixed.read_bytes()).hexdigest()
+    with pytest.raises(central.RequestError, match='legacy price screen cannot use'):
+        scope.resolve(dict(config, hchain=dict(options, saved_price_screen=True)),
+                      dict(action='preview', scope=dict(system='H8', exploratory_cost=False)))
+
 
 def test_historical_h4_pins_the_same_exploratory_price_defaults(tmp_path):
     template = tmp_path/'ROUND.json'

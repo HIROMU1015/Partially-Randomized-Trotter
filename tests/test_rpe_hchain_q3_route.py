@@ -1188,6 +1188,6 @@ def test_history_seal_version_pins_the_elided_acceptance_rules():
              hchain.validate_raw_mean, hchain.EVALUATION.valid_raw_mean,
              hchain.INPUTS.hchain_q3_input_names, coordinator.verified_staged_result,
              optimizer.job_outcome)
-    pinned = {'hchain-pbs-history-seal-v5': '217e3d0bf8858841edafe5c49de783dd44f1a333c01eeda103451004fc4e1745'}
+    pinned = {'hchain-pbs-history-seal-v6': 'bacda7a0c02c9407dd120dc1ab9ee1277cff2802a469d3894b5d15c00404fea8'}
     source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
     assert pinned.get(history.HISTORY_SEAL_VERSION) == source

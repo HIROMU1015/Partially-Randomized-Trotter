@@ -1301,10 +1301,17 @@ def test_single_allocation_resume_with_different_cpu_and_ram(tmp_path, monkeypat
     assert (second.part/'technical-stop-history').is_dir()
 
 
-def test_successor_checks_started_siblings_and_ancestor_packages(tmp_path):
+@pytest.mark.parametrize('upgrade', [False, True])
+def test_successor_checks_started_siblings_and_ancestor_packages(tmp_path, upgrade):
     import sqlite3
     from rpe_hchain_pbs_history import check_predecessor_coverage
-    settings = dict(plan={'sha256':'fixed'}, reuse_preparation_leaves=True)
+    from trottertracks.rpe_hchain_preparation_validation import bind_plan
+
+    original = dict(binding={'system':'H8'}, scope={'system':'H8'}, cases=[{'id':'seed'}])
+    fixed_source = tmp_path/'fixed.json'
+    put(fixed_source, original)
+    settings = dict(plan=dict(path=str(fixed_source), sha256=hashlib.sha256(fixed_source.read_bytes()).hexdigest()),
+                    reuse_preparation_leaves=True)
     def make_parent(name, ancestors):
         root = tmp_path/name
         session = root/'allocations/token'
@@ -1328,6 +1335,10 @@ def test_successor_checks_started_siblings_and_ancestor_packages(tmp_path):
     previous = make_parent('second',[older])
     successor = dict(settings,pbs_continuation_parent=previous,pbs_q3_predecessors=[previous],
         pbs_preparation_predecessors=[dict(previous,package='b'),dict(older,package='b')])
+    if upgrade:
+        fixed_target = tmp_path/'updated.json'
+        put(fixed_target, bind_plan(original))
+        successor['plan'] = dict(path=str(fixed_target), sha256=hashlib.sha256(fixed_target.read_bytes()).hexdigest())
     with pytest.raises(ValueError,match='Missing ancestor'):
         check_predecessor_coverage(successor)
     successor['pbs_q3_predecessors'].append(older)
@@ -1337,13 +1348,26 @@ def test_successor_checks_started_siblings_and_ancestor_packages(tmp_path):
         check_predecessor_coverage(successor)
 
 @pytest.mark.parametrize('fleet', [False, True])
-def test_new_plan_binds_known_parent_with_empty_predecessor_lists(tmp_path, monkeypatch, fleet):
+@pytest.mark.parametrize('upgrade', [False, True])
+def test_new_plan_binds_known_parent_with_empty_predecessor_lists(tmp_path, monkeypatch, fleet, upgrade):
     from trottertracks.rpe_pbs_offline import prepare_plan, restrict_round, digest
+    from trottertracks.rpe_hchain_preparation_validation import bind_plan
     from rpe_hchain_pbs_history import check_predecessor_coverage
+    read_fixed_plan = rpe_hchain_scope.fixed_plan
     run, _, _ = prepared(tmp_path, monkeypatch)
     spec = assignment.read(run/'ROUND.requested.json')
     settings = spec['hchain']['pbs_offline_search']
-    spec['hchain']['plan'] = {'sha256':'science'}
+    _, original = rpe_hchain_scope.fixed_plan(spec['hchain'])
+    original['scope']['system'] = original['binding']['system']
+    monkeypatch.setattr(rpe_hchain_scope, 'fixed_plan', read_fixed_plan)
+    fixed_source = tmp_path/'fixed.json'
+    put(fixed_source, original)
+    source = dict(path=str(fixed_source), sha256=hashlib.sha256(fixed_source.read_bytes()).hexdigest())
+    spec['hchain']['plan'] = source
+    if upgrade:
+        fixed_target = tmp_path/'updated.json'
+        put(fixed_target, bind_plan(original))
+        spec['hchain']['plan'] = dict(path=str(fixed_target), sha256=hashlib.sha256(fixed_target.read_bytes()).hexdigest())
     pbs = spec['executor']['distributed']['pbs']
     parent = tmp_path/'previous'
     root = tmp_path/'remote'/'old'
@@ -1352,7 +1376,7 @@ def test_new_plan_binds_known_parent_with_empty_predecessor_lists(tmp_path, monk
         pbs['managed_run_handoff'] = dict(parent_run_id=parent.name, sessions={'one':'token','two':'token2'})
     else:
         spec['continuation'] = dict(parent_run_id=parent.name, parent_directory=str(parent))
-    old = dict(round={'hchain':{'plan':{'sha256':'science'}}}, packages=[{'id':'unit'}])
+    old = dict(round={'hchain':{'plan':source}}, packages=[{'id':'unit'}])
     put(parent/'PBS_PARTITION_PLAN.json',old)
     put(parent/'distributed/pbs/SETTINGS.json',{'remote_root':str(root)})
     row = dict(session='token',session_start={'job_id':'10.pbs'})
@@ -1388,7 +1412,9 @@ def test_new_plan_binds_known_parent_with_empty_predecessor_lists(tmp_path, monk
         prepare_plan(run,settings,round_spec=spec)
     if fleet:
         del spec['hchain']['pbs_continuation_parent']
-        spec['hchain']['plan'] = {'sha256':'different-science'}
+        unrelated = tmp_path/'unrelated.json'
+        put(unrelated, dict(original, target=-2))
+        spec['hchain']['plan'] = dict(path=str(unrelated), sha256=hashlib.sha256(unrelated.read_bytes()).hexdigest())
         physical_handoff = prepare_plan(run,settings,round_spec=spec)
         assert 'pbs_continuation_parent' not in physical_handoff['round']['hchain']
 
@@ -2324,6 +2350,7 @@ def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     (repo/'src/固定.py').write_text('# fixed transport\n')
     (repo/'docs').mkdir()
     (repo/'docs/raw.data').write_text('not transport')
+    (repo/'docs/runtime.py').write_text('# supplied dependency\n')
     git('add','.');git('commit','-qm','historical fixture')
     historical = git('rev-parse','HEAD')
     (repo/'docs/raw.data').write_text('current evidence')
@@ -2334,9 +2361,11 @@ def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     launcher=tmp_path/'local.pyz';launcher.write_bytes(b'fixed launcher');launcher.chmod(0o755)
     runtime=tmp_path/'runtime';release=tmp_path/'release/UPDATE.json'
     dst=release.parent/'launcher.pyz'
-    update=dict(worker_source=source,worker_root=str(runtime),launcher=dict(path=str(dst),sha256=file_sha(launcher)))
-    manifest=build_payload(payload,repo,update,launcher,
-                           git_inputs=[dict(commit=historical,path="docs/raw.data")])
+    update=dict(worker_source=source,worker_root=str(runtime),launcher=dict(path=str(dst),sha256=file_sha(launcher)),
+                runtime_inputs=dict(extra_files=['docs/runtime.py'],
+                                    git_inputs=[dict(commit=historical, path='docs/raw.data')]))
+    assignment.validate_release_update(update)
+    manifest=build_payload(payload,repo,update,launcher)
     assert file_sha(payload/'runtime.pack')==manifest['sha256']
     job='123.fixture';node=socket.gethostname()
     nodefile=tmp_path/'nodes';nodefile.write_text(node+'\n')
@@ -2346,6 +2375,7 @@ def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     assert json.loads(subprocess.check_output(cmd,env=env))['status']=='STAGED'
     assert (runtime/'src/固定.py').read_text()=='# fixed transport\n'
     assert not (runtime/'docs/raw.data').exists()
+    assert (runtime/'docs/runtime.py').read_text() == '# supplied dependency\n'
     assert subprocess.check_output(['git','-C',str(runtime),'show',
                                     historical+':docs/raw.data']) == b'not transport'
     assert assignment.read(release)==update and dst.read_bytes()==launcher.read_bytes()

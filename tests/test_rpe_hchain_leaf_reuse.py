@@ -14,13 +14,14 @@ import pytest
 from rpe_hchain_preparation_reuse import reuse_prior_leaves
 from rpe_hchain_reporting import intermediate_report
 from run_rpe_hchain_preparation import preparation_request
+from trottertracks.rpe_hchain_preparation_validation import SIGNAL_RANGE_HOLD, bind_plan
 from trottertracks.rpe_preparation_artifacts import ArtifactCache
 from trottertracks.rpe_q3_coordinator import digest
 
 
 def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports=False, retired_diagnostic=False,
             extra_leaf=False, split_batches=False, mismatched_profile=False, leaf_override=None,
-            validation_upgrade=False):
+            validation_upgrade=False, h4_adapter=None, partial_signal=None):
     prior=tmp_path/'prior';run=tmp_path/'new';prior.mkdir();run.mkdir()
     for name in ('LAUNCH.json','EXIT.json'):
         (prior/name).write_text(json.dumps({'invocation_id':'ended'}))
@@ -30,6 +31,14 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
               scope={'system':'H8','price_paths':1},price_cohort='fixed-cohort',
               cases=[dict(rounds=[cell,another])],
               designs=[dict(anchors=[cell,another],holdout=None)])
+    if h4_adapter is not None:
+        from trottertracks.rpe_q3_evaluation import EXPLORATORY_PF_RECIPE
+        plan['binding'] = dict(system='H4', rank=10)
+        plan['scope']['system'] = 'H4'
+        plan['provider_contract'] = dict(system='H4', rank=10, pf_signal_recipe=EXPLORATORY_PF_RECIPE,
+                                         packages={'numpy':'1.26.4', 'qiskit':'1.3.0'})
+    if partial_signal:
+        plan = bind_plan(plan)
     batch = [cell, another] if extra_leaf else [cell]
     packet=dict(plan,cases=[dict(rounds=batch)] if stage=='signal' else [],
                 designs=[] if stage=='signal' else [dict(anchors=batch,holdout=None)])
@@ -55,7 +64,7 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
         basename = f"signals/{item['id']}.json" if stage == 'signal' else f"prices/{item['id']}-0.json"
         value={'owner':plan['owner'],'candidate':dict(item,id='wrong') if changed_candidate else item,
                'data':'saved exact bytes'}
-        if validation_upgrade and stage == 'signal':
+        if stage == 'signal' and (validation_upgrade or partial_signal):
             value['signal'] = {'raw': {'real': .5, 'imag': 0}}
         elif validation_upgrade:
             value.update(preparation_hash='e'*64, pr_df_price_lowering=plan['pr_df_price_lowering'],
@@ -79,6 +88,10 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
                         source=settings['provider_source'],assets=settings['assets'],openblas_coretype='HASWELL')
             request['request_id'] = job
             prep=request['preparation']
+            if h4_adapter == 'changed_source':
+                prep['required_adapter_files']['src/trottertracks/r_price_phase1_science.py'] = '0'*64
+            if h4_adapter == 'changed_transport':
+                prep['required_adapter_files']['scripts/run_rpe_hchain_preparation.py'] = '0'*64
             if legacy_imports:prep['runtime_requirements']['imports']=['numpy']
             req_sha=digest(request)
             process={'returncode':0,'signal':None}
@@ -88,6 +101,22 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
                                        'OMP_NUM_THREADS':'1','MKL_NUM_THREADS':'1'})
             outcome=dict(status='PREPARATION_COMPLETE',request_id=job,request_sha256=req_sha,
                          stage=stage,source_manifest=prep['source'],artifacts={p:manifest[p] for p in prep['outputs']})
+            if partial_signal:
+                process['returncode'] = 2
+                receipt.update(returncode=1, provider_session_drained=partial_signal != 'live_child')
+                outcome.update(status='PREPARATION_FAILED',
+                    failure_diagnostic=dict(phase='PROVIDER_RETURN', provider='HCHAIN_SCOPED',
+                                            scientific_body_started=True, returncode=1, signal=None))
+                missing = 'signals/other.json'
+                del outcome['artifacts'][missing]
+                if partial_signal in ('range', 'invalid_partition'):
+                    held = ['signals/leaf.json'] if partial_signal == 'invalid_partition' else [missing]
+                    outcome['artifacts'][SIGNAL_RANGE_HOLD] = put(json.dumps(held).encode())
+                    outcome['failure_summary'] = 'ValueError: RAW_OUTCOME_RANGE'
+                elif partial_signal == 'unproven':
+                    outcome['failure_summary'] = 'ValueError: Native STOP'
+                else:
+                    outcome['failure_summary'] = 'concurrent.futures.process.BrokenProcessPool: worker exited'
             eligibility = None
             if mismatched_profile:
                 eligibility = {'execution_profiles': {'synthetic': {'host_id': 'synthetic'}}}
@@ -189,6 +218,34 @@ def test_validation_upgrade_restores_pbs_q3_under_its_original_owner(tmp_path, m
         settings['plan'] = fixed(tmp_path/'PLAN.json', different)
         with pytest.raises(ValueError, match='different scientific conditions'):
             list(history.predecessors(settings, different, None))
+
+
+@pytest.mark.parametrize('adapter,expected', [('same',1), ('changed_transport',1), ('changed_source',0)])
+def test_h4_signal_reuse_binds_numerical_adapter_sources(tmp_path, adapter, expected):
+    executor, plan, settings, run, _, name, manifest, old, _ = fixture(tmp_path, h4_adapter=adapter)
+    assert reuse_prior_leaves(executor, plan, settings, {'signal':1}, run) == expected
+    if expected:
+        assert (run/name).samefile(old.path(manifest[name]))
+    else:
+        assert not (run/name).exists()
+
+
+@pytest.mark.parametrize('partial_signal,expected', [
+    ('range',1), ('interrupted',1), ('live_child',0), ('invalid_partition',0), ('unproven',0), ('bad_signal',0)])
+def test_reuse_only_verified_normal_leaves_of_an_ended_signal_batch(tmp_path, partial_signal, expected):
+    override = {'signal':{'raw':{'real':1.01,'imag':0}}} if partial_signal == 'bad_signal' else None
+    executor, plan, settings, run, prior, name, manifest, old, _ = fixture(
+        tmp_path, extra_leaf=True, partial_signal=partial_signal, leaf_override=override)
+    donor_manifest = (prior/'distributed/transfers/job/attempt/OUTCOME.json').read_bytes()
+    assert reuse_prior_leaves(executor, plan, settings, {'signal':1}, run) == expected
+    assert not (run/'signals/other.json').exists()
+    if expected:
+        assert (run/name).samefile(old.path(manifest[name]))
+        records = (run/'distributed/HCHAIN_PREPARATION_REUSE.jsonl').read_text().splitlines()
+        assert [json.loads(record)['artifacts'] for record in records] == [{name:manifest[name]}]
+    else:
+        assert not (run/name).exists()
+    assert (prior/'distributed/transfers/job/attempt/OUTCOME.json').read_bytes() == donor_manifest
 
 
 @pytest.mark.parametrize('link_error', [errno.EXDEV, errno.EROFS])

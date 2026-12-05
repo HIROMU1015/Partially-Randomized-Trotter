@@ -659,6 +659,11 @@ def hchain_startup_hold(profile, request, fingerprint):
     return Path(profile['work_dir'])/'HCHAIN_STARTUP_HOLDS'/(key+'.json')
 
 
+def requires_signal_range_hold(spec):
+    return (spec.get('provider') == 'HCHAIN_SCOPED' and spec.get('stage') == 'signal'
+            and 'src/trottertracks/rpe_hchain_preparation_validation.py' in (spec.get('required_adapter_files') or {}))
+
+
 def current_preparation_fingerprint(assignment, base_profile, *, check_workspace=False, runtime_cache=None):
     request=assignment['request'];spec=request['preparation'];profile=select_preparation_profile(base_profile,assignment)
     pauli_calibration_manifest(spec)
@@ -732,6 +737,8 @@ def current_preparation_fingerprint(assignment, base_profile, *, check_workspace
                 _invalidate_bundle_receipts(profile, root, spec)
             raise
     facts = dict(schema='RPE_PREPARATION_CURRENT_HOST_FINGERPRINT_V1',stage=spec['stage'],provider=spec.get('provider'),request_sha256=assignment['request_sha256'],source_manifest=source,input_hashes=spec.get('input_hashes',[]),working_input_hashes=spec.get('working_input_hashes',[]),required_views=spec.get('required_views',{}),required_paths=spec.get('required_paths',{}),runtime_paths=path_facts,input_artifacts=inputs,profile=preparation_profile_core(profile),views=views,runtime=runtime,tools=tools)
+    if requires_signal_range_hold(spec):
+        facts['hchain_signal_range_hold'] = True
     if pauli_runtime is not None:
         facts['pauli_calibration_runtime'] = pauli_runtime
     hold = hchain_startup_hold(profile, request, facts)
@@ -1354,6 +1361,8 @@ def validate_preparation_fingerprint(assignment, base_profile, fingerprint):
     It never starts a provider or treats Q3 readiness as preparation readiness.
     """
     request=assignment['request'];spec=request['preparation']
+    if requires_signal_range_hold(spec) and fingerprint.get('hchain_signal_range_hold') is not True:
+        raise ValueError('Worker transport does not preserve H-chain signal range holds')
     selected=select_preparation_profile(base_profile,assignment)
     expected=dict(schema='RPE_PREPARATION_CURRENT_HOST_FINGERPRINT_V1',stage=spec['stage'],
         provider=spec.get('provider'),request_sha256=assignment['request_sha256'],source_manifest=spec['source'],

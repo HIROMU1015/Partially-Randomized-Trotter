@@ -135,6 +135,11 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
     source = source_manifest(commit, source_files())
     scope = scoped_parameters(prior, price_paths, calibration_max_m)
     plan, signals = provider.scoped_plan(assets, scope, source['files'])
+    locations = list({(item['commit'], item['path']): dict(commit=item['commit'], path=item['path'])
+                      for item in git_inputs(provider.source_inputs(assets, scope))}.values())
+    from trottertracks.rpe_q3_coordinator import fixed_git_blob_sha
+    plan['startup_git_inputs'] = [
+        dict(item, sha256=fixed_git_blob_sha(ROOT, item['commit'], item['path'])) for item in locations]
     if set(plan['scope']['methods']) != set(prior['round']['max_new_q3_per_method']):
         raise ValueError('Fixed PBS method budgets differ')
     output.mkdir(parents=True)
@@ -171,9 +176,10 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
     parts = partition_round(selected, problem, independent=True)
     if sum(len(block['case_ids']) for block in parts) != len(inspected['candidates']):
         raise ValueError('PBS partition did not cover the entire fixed H4 scope')
-    state = provider.source_inputs(copied, scope)
-    build_payload(output, ROOT, dict(worker_root=str(code), worker_source=commit), git_inputs=git_inputs(state),
-                  extra_files=[name for name in source['files'] if name.startswith('artifacts/')])
+    update = dict(worker_root=str(code), worker_source=commit,
+                  runtime_inputs=dict(git_inputs=locations,
+                                      extra_files=[name for name in source['files'] if name.startswith('artifacts/')]))
+    build_payload(output, ROOT, update)
     (output/'PROFILE.json').write_bytes(encode(
         {'hchain_profiles': {'H4': dict(entry='method', **config)}}))
     (output/'PREVIEW.json').write_bytes(encode(dict(status='PASS', source=commit, actions=['preview'],

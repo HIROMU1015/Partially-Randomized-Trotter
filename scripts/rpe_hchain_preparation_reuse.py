@@ -13,15 +13,17 @@ import shutil
 import sqlite3
 import tempfile
 
-from run_rpe_hchain_preparation import leaves, planned_inputs, preparation_request
+from run_rpe_hchain_preparation import leaves, partial_signal_outputs, planned_inputs, preparation_request
 from trottertracks.rpe_preparation_artifacts import ArtifactCache
 from trottertracks.rpe_q3_coordinator import digest
 from trottertracks.rpe_completion_acceptance import preparation_result_manifest
 from trottertracks import rpe_hchain_preparation_validation as validation
+from trottertracks.rpe_hchain_mapper import H4_SIGNAL_ADAPTER_FILES
 from trottertracks.rpe_q3_evaluation import validate_prepared_signal
 
 PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort","pr_df_price_lowering",
-             "verified_saved_preparations","provider_contract","price_input_sources","preparation_validation")
+             "verified_saved_preparations","provider_contract","price_input_sources","preparation_validation",
+             "startup_git_inputs")
 
 
 def _read(path):
@@ -811,6 +813,15 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 expected=preparation_request(packet,packet_sha,stage,batch,source=settings['provider_source'],
                     assets=settings['assets'],spectral_signals=bool(settings.get('spectral_signals')),
                     openblas_coretype=core)['preparation']
+                if prep.get('input_hashes', []) != expected.get('input_hashes', []):
+                    rejected['FIXED_GIT_INPUTS_DIFFER'] += 1
+                    continue
+                adapter_files = expected.get('required_adapter_files', {})
+                if stage == 'signal' and 'src/trottertracks/rpe_h4_raw_inputs.py' in adapter_files and any(
+                        prep.get('required_adapter_files', {}).get(name) != adapter_files[name]
+                        for name in H4_SIGNAL_ADAPTER_FILES):
+                    rejected['SIGNAL_ADAPTER_DIFFERS'] += 1
+                    continue
                 # These additional imports are metadata/readiness probes,
                 # not changes in the fixed provider or scientific command.
                 old_runtime=dict(prep['runtime_requirements']);new_runtime=dict(expected['runtime_requirements'])
@@ -824,18 +835,31 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 if old_runtime!=new_runtime or prep['command']!=expected['command']:
                     rejected['RUNTIME_OR_COMMAND_DIFFERS']+=1;continue
                 process,outcome,receipt=_completion(prior,row)
-                if outcome.get('status')!='PREPARATION_COMPLETE':
+                failed = outcome.get('status') == 'PREPARATION_FAILED'
+                if outcome.get('status') != 'PREPARATION_COMPLETE' and not (failed and stage == 'signal'):
                     rejected['OUTCOME_NOT_COMPLETE']+=1;continue
                 row['eligibility'] = json.loads(row['eligibility'])
                 artifacts = preparation_result_manifest(row, process, outcome)
                 runtime=receipt['runtime'];environment=receipt['numerical_environment']
-                if (receipt['returncode']!=0 or receipt.get('signal') is not None or
+                adapter_code, provider_code = process.get('returncode'), receipt.get('returncode')
+                if (type(provider_code) is not int or (provider_code <= 0 if failed else provider_code != 0)
+                        or receipt.get('signal') is not None or
                         receipt['source']!=prep['source'] or runtime.get('openblas_coretype')!=core or
                         runtime['packages']!=prep['runtime_requirements']['packages'] or
                         environment.get('OPENBLAS_CORETYPE')!=core or
                         any(environment.get(k)!='1' for k in ('OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS'))):
                     rejected['RECEIPT_RUNTIME_DIFFERS']+=1;continue
-                if set(artifacts)!=set(prep['outputs']):
+                if failed:
+                    if type(adapter_code) is not int or adapter_code <= 0 or process.get('signal') is not None:
+                        rejected['OUTCOME_NOT_COMPLETE'] += 1
+                        continue
+                    partial_result = partial_signal_outputs(old, packet, prep, outcome, receipt=receipt)
+                    if partial_result is None:
+                        rejected['OUTCOME_NOT_COMPLETE'] += 1
+                        continue
+                    _, _, completed = partial_result
+                    matching = [leaf for leaf in matching if leaf[2] in completed]
+                elif set(artifacts)!=set(prep['outputs']):
                     rejected['OUTPUT_MANIFEST_DIFFERS']+=1;continue
                 for key,cell,name in matching:
                     manifest = {name: artifacts[name]}
