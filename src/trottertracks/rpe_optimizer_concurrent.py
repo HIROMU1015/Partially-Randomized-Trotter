@@ -4817,6 +4817,8 @@ class DistributedExecutor(ConcurrentExecutor):
             # are being checked. _enqueue still revalidates every owner that
             # could block a real reservation.
             already_known = self.has_current_job if overlap_history else self.has_job
+            history = getattr(self, 'prior_history_inventory', None) if overlap_history else None
+            directories = tuple(base/'jobs'/self.method for base in self.prior_run_dirs) if history else ()
             checked = 0
             for proposal in candidates:
                 with self.state.cv:
@@ -4828,10 +4830,15 @@ class DistributedExecutor(ConcurrentExecutor):
                 if (self._standby_has_task(proposal) or already_known(proposal)
                         or not self._candidate_preparation_ready(proposal)):
                     continue
+                job = self.job_dir(proposal)
+                # Old outcomes usually answer without starting a dry-check.
+                # Leave them to normal enqueue, including incompatible old
+                # results that have to be re-evaluated under the current route.
+                if history is not None and history.indexed_prior_job(directories, job.name):
+                    continue
                 route = self.route(proposal['configuration_id'])
                 if route is None:
                     continue
-                job = self.job_dir(proposal)
                 request = self.request(proposal, job, route)
                 self._eligibility_for(request, job.name, blocking=False, prefetch=True)
                 checked += 1

@@ -1093,6 +1093,36 @@ class ControllerFailures(unittest.TestCase):
         self.assertIsNone(executor.store.row(first_id))
         self.assertIsNotNone(executor.store.row(second_id))
 
+    def test_independent_prefetch_spends_its_probe_window_on_new_candidates(self):
+        from trottertracks.rpe_plan_history_cache import HistoryInventory
+
+        executor = self.executor(controller_queue_first=True, live_q3_readiness=True,
+                                 independent_local_search=True, execution_hosts=['local'], work_conserving_search=True)
+        executor.state.budgets['PR_PAULI'] = 'UNLIMITED'
+        executor.live_readiness_workers = 1
+        view = executor.for_method('PR_PAULI')
+        historical, fresh = self.proposal('historical'), self.proposal('fresh')
+        old_id, fresh_id = (view.job_dir(p).name for p in (historical, fresh))
+        old = self.run/'old'
+        directory = old/'jobs'/'PR_PAULI'
+        view.prior_run_dirs = [old]
+        view.prior_history_inventory = HistoryInventory()
+        view.prior_history_inventory.directories[directory] = SimpleNamespace(names={old_id})
+        warmed = []
+
+        def check(request, job, *, prefetch=False, **kwargs):
+            if prefetch:
+                warmed.append(job)
+            return None
+
+        with patch.object(view, '_eligibility_for', side_effect=check), \
+                patch.object(view, 'prior_job', side_effect=lambda p, **kw: directory/old_id if p == historical else None):
+            view.prefetch_standby(historical, [fresh])
+        self.assertEqual(warmed[0], fresh_id)
+        self.assertNotIn(old_id, warmed)
+        self.assertIsNone(executor.store.row(old_id))
+        self.assertIsNotNone(executor.store.row(fresh_id))
+
     def test_coordinator_does_not_promote_q3_ahead_of_older_ready_preparation(self):
         from trottertracks.rpe_preparation_queue import normalize_preparation_request
         executor = self.executor(controller_queue_first=True, live_ready_refill=True, work_conserving_search=True)

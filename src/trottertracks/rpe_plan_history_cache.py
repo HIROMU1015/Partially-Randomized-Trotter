@@ -630,6 +630,12 @@ class HistoryInventory:
             if index is None or job_name in index.names or index.version != _directory_version(directory):
                 yield directory/job_name
 
+    def indexed_prior_job(self, directories, job_name):
+        """A cheap hint for speculative probes. Claims still check fresh ownership."""
+        with self.lock:
+            return any(index is not None and job_name in index.names
+                       for index in (self.directories.get(path) for path in directories))
+
     def load_payload(self, key, read_payload):
         with self.lock:
             previous = self.decoded.get(key)
