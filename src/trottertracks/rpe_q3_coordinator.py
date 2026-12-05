@@ -253,7 +253,8 @@ def staged_result_digest(files, *, manifest=None, identities=None, retained=None
     digest_state=hashlib.sha256();digest_state.update(b'{')
     for index,name in enumerate(sorted(files)):
         path=Path(files[name])
-        archived = retained is not None and name == retained.name and path == retained.blob
+        proof = retained.get(name) if retained else None
+        archived = proof is not None and path == proof.blob
         if archived and manifest is not None:
             raise ValueError('Retained Q3 proof is only supported for accepted transfers')
         before=path.lstat()
@@ -266,7 +267,7 @@ def staged_result_digest(files, *, manifest=None, identities=None, retained=None
         digest_state.update((json.dumps(name)+':"').encode())
         checksum = hashlib.sha256() if manifest is not None or archived else None
         size = 0
-        with (retained.open() if archived else path.open('rb')) as stream:
+        with (proof.open() if archived else path.open('rb')) as stream:
             for block in iter(lambda:stream.read(3*256*1024), b''):
                 if checksum is not None:
                     checksum.update(block)
@@ -276,14 +277,14 @@ def staged_result_digest(files, *, manifest=None, identities=None, retained=None
         after=path.lstat()
         if (_local_result_identity(before)!=_local_result_identity(after) or before.st_ctime_ns!=after.st_ctime_ns
                 or (manifest is not None and checksum.hexdigest()!=manifest[name].get('sha256'))
-                or (archived and (size != retained.raw_size or checksum.hexdigest() != retained.sha256))):
+                or (archived and (size != proof.raw_size or checksum.hexdigest() != proof.sha256))):
             raise ValueError('Local result content differs: '+name)
         if identities is not None:identities[name]=(*_local_result_identity(after),after.st_ctime_ns)
     digest_state.update(b'}')
     return digest_state.hexdigest()
 
 
-def verified_staged_result(stage, job, completion, *, use_archive=False):
+def verified_staged_result(stage, job, completion, *, use_archive=False, provisional=None):
     """Verify the accepted transfer bytes, including legacy diagnostics moved to the job."""
     if stage.resolve() != stage:
         raise ValueError('Previous PBS Q3 transfer path differs')
@@ -293,23 +294,29 @@ def verified_staged_result(stage, job, completion, *, use_archive=False):
             raise ValueError('Unexpected symlink in accepted Q3 transfer: '+str(path))
         if path.is_file() and path != stage/'REQUEST.json':
             files[path.relative_to(stage).as_posix()] = path
-    from .rpe_q3_retention import retained_proof
+    from .rpe_q3_retention import retained_proofs
 
     def checked(retained, *, force=False):
-        if retained is not None and (force or retained.name not in files):
-            files[retained.name] = retained.blob
-        return staged_result_digest(files, retained=retained)
+        paths = dict(files)
+        for name, proof in retained.items():
+            if force or name not in paths:
+                paths[name] = proof.blob
+        return staged_result_digest(paths, retained=retained)
 
-    retained = retained_proof(stage, job)
+    retained = retained_proofs(stage, job) if provisional is None else provisional
     try:
         actual = checked(retained, force=use_archive)
     except (FileNotFoundError, ValueError):
-        # An ended transfer may have lost its raw name while we listed it.
+        # An ended transfer may have lost raw names while we listed it.
         # The archive must already be published and reproduce the same digest.
-        retained = retained_proof(stage, job)
-        if retained is None or files.get(retained.name) == retained.blob:
+        if provisional is not None:
             raise
-        actual = checked(retained, force=True)
+        updated = retained_proofs(stage, job)
+        if updated == retained and (use_archive or not files.keys() & updated.keys()):
+            raise
+        retained = updated
+        use_archive = True
+        actual = checked(retained, force=use_archive)
     if actual != completion:
         from .rpe_saved_layout import DIAGNOSTICS
         previous_count = len(files)

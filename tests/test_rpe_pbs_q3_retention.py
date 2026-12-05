@@ -4,9 +4,11 @@ import sqlite3
 
 import pytest
 
+from compact_rpe_pbs_q3_results import run as compact
+from trottertracks import rpe_q3_coordinator, rpe_q3_retention
 from trottertracks.rpe_pbs_offline import OfflineSearch
 from trottertracks.rpe_q3_coordinator import digest, staged_result_digest, verified_staged_result
-from trottertracks.rpe_q3_retention import archive_accepted_proof, retained_proof, restore_proof
+from trottertracks.rpe_q3_retention import archive_accepted_proof, retained_proofs, restore_proof
 
 
 @pytest.mark.parametrize('name', ['RESULT.json', 'HCHAIN_RESULT.json'])
@@ -39,7 +41,8 @@ def test_retained_q3_proof_preserves_transfer_and_restores_legacy_names(tmp_path
     external.unlink()
 
     assert archive_accepted_proof(stage, job, completion) > 0
-    proof = retained_proof(stage, job)
+    proof = retained_proofs(stage, job)[relative.as_posix()]
+    assert json.loads(proof.marker.read_bytes())['schema'] == 'RPE_Q3_PROOF_GZIP_V1'
     assert all(not p.exists() for p in proof.paths)
     assert verified_staged_result(stage, job, completion)
     assert archive_accepted_proof(stage, job, completion) == 0
@@ -52,6 +55,117 @@ def test_retained_q3_proof_preserves_transfer_and_restores_legacy_names(tmp_path
     proof.blob.write_bytes(b'corrupt')
     with pytest.raises(OSError):
         verified_staged_result(stage, job, completion)
+
+
+def test_accepted_pf_proof_upgrades_legacy_archive_and_preserves_all_original_bytes(tmp_path, monkeypatch):
+    part = tmp_path/'part'
+    jid, attempt = 'a'*20, 'b'*32
+    stage = part/'distributed/transfers'/jid/attempt
+    job = part/'jobs/FULL_PF'/jid
+    worker = part/'worker'/jid/attempt
+    originals = {
+        name: json.dumps({'name': name, 'proof': value*10000}).encode()
+        for name, value in [('RESULT.json', 'result'), ('API_RETURN.json', 'api'), ('PARTIAL_COARSE.json', 'coarse')]
+    }
+    for directory in (stage, job, worker):
+        (directory/jid).mkdir(parents=True)
+    for name, payload in originals.items():
+        raw = stage/jid/name
+        raw.write_bytes(payload)
+        raw.chmod(0o440)
+        for directory in (job, worker):
+            (directory/jid/name).hardlink_to(raw)
+    unrelated = stage/jid/'PERSISTED.json'
+    unrelated.write_text('{}')
+    completion = staged_result_digest({
+        file.relative_to(stage).as_posix(): file for file in (stage/jid).iterdir()
+    })
+
+    # Simulate a previous version compressing only the primary result.
+    with monkeypatch.context() as old_release:
+        old_release.setattr(rpe_q3_retention, 'SIDECARS', frozenset())
+        assert archive_accepted_proof(stage, job, completion) > 0
+    initial = retained_proofs(stage, job)
+    primary = initial[f'{jid}/RESULT.json']
+    assert json.loads(primary.marker.read_bytes())['schema'] == 'RPE_Q3_PROOF_GZIP_V1'
+    assert verified_staged_result(stage, job, completion)
+    assert (stage/jid/'API_RETURN.json').is_file()
+
+    assert archive_accepted_proof(stage, job, completion) > 0
+    archive = retained_proofs(stage, job)
+    assert json.loads(primary.marker.read_bytes())['schema'] == 'RPE_Q3_PROOF_GZIP_V2'
+    assert archive[f'{jid}/RESULT.json'].blob == primary.blob
+    assert set(archive) == {f'{jid}/{name}' for name in originals}
+    assert verified_staged_result(stage, job, completion)
+    assert archive_accepted_proof(stage, job, completion) == 0
+    assert unrelated.read_text() == '{}'
+
+    # Restore the original logical paths even if an empty worker directory was cleaned.
+    (worker/jid).rmdir()
+    assert sum(restore_proof(proof) for proof in archive.values()) == 9
+    for original, payload in originals.items():
+        for directory in (stage, job, worker):
+            path = directory/jid/original
+            assert path.samefile(stage/jid/original)
+            assert path.stat().st_mode & 0o777 == 0o440
+            assert path.read_bytes() == payload
+
+    seen = []
+    def race(paths, **kwargs):
+        if not seen:
+            disappearing = paths[f'{jid}/API_RETURN.json']
+            assert disappearing == stage/jid/'API_RETURN.json'
+            disappearing.unlink()
+        seen.append(paths[f'{jid}/API_RETURN.json'])
+        return staged_result_digest(paths, **kwargs)
+
+    monkeypatch.setattr(rpe_q3_coordinator, 'staged_result_digest', race)
+    assert verified_staged_result(stage, job, completion)
+    assert seen == [stage/jid/'API_RETURN.json', archive[f'{jid}/API_RETURN.json'].blob]
+
+
+def test_finite_support_compaction_waits_for_positive_pbs_handoff(tmp_path):
+    jid, attempt = 'a'*20, 'b'*32
+    part = tmp_path/'independent-search/parts/example'
+    session = tmp_path/'allocations/worker'
+    session.mkdir(parents=True)
+    (session/'SESSION_START.json').write_text('{"job_id":"synthetic","epoch":1}')
+    (session/'SESSION_END.json').write_text('{"reason":"ACTIVE"}')
+    stage = part/'distributed/transfers'/jid/attempt
+    job = part/'jobs/FULL_PF'/jid
+    worker = part/'worker'/jid/attempt
+    for base in (stage, job, worker):
+        (base/jid).mkdir(parents=True)
+    raw = stage/jid/'FINITE_SUPPORT.json'
+    raw.write_bytes(b'{"proof":"' + b'finite'*10000 + b'"}')
+    for base in (job, worker):
+        (base/jid/raw.name).hardlink_to(raw)
+    name = raw.relative_to(stage).as_posix()
+    completion = staged_result_digest({name: raw})
+    request = {'request_id': jid}
+    (job/'REQUEST.json').write_text(json.dumps(request))
+    with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+        db.execute('CREATE TABLE jobs(method,job_id,state,attempt_id,completion_sha256,request_sha256)')
+        db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?)',
+                   ('FULL_PF', jid, 'ACCEPTED', attempt, completion, digest(request)))
+    (part/'STOP_REQUESTED.json').write_text('{"reason":"PBS_BLOCK_HANDOFF"}')
+    (part/'OWNER.lock').touch()
+    storage_lock = tmp_path/'STORAGE_COPY_RECLAIM.lock'
+    storage_lock.touch()
+
+    with pytest.raises(ValueError, match='Allocation not confirmed ended'):
+        compact(part, storage_lock)
+    assert raw.exists() and not retained_proofs(stage, job)
+
+    (session/'SESSION_END.json').write_text('{"reason":"WORKER_EXIT","returncode":0,"epoch":2}')
+    stats = compact(part, storage_lock)
+    assert stats['archived'] == 1 and stats['reclaimed_bytes'] > stats['retained_bytes'] > 0
+    assert not raw.exists() and verified_staged_result(stage, job, completion)
+    archive = retained_proofs(stage, job)
+    assert json.loads(archive[name].marker.read_bytes())['schema'] == 'RPE_Q3_PROOF_GZIP_V2'
+    assert compact(part, storage_lock, restore=True)['restored_paths'] == 3
+    assert verified_staged_result(stage, job, completion)
+    assert compact(part, storage_lock)['retained_bytes'] == 0
 
 
 @pytest.mark.parametrize('damage', ['truncated_footer', 'invalid_deflate'])
@@ -72,14 +186,16 @@ def test_pbs_export_defers_damaged_archive_and_publishes_intact_result(tmp_path,
                             ('PROCESS_RETURN.json', {'returncode': 0, 'signal': None})):
             (stage/name).write_text(json.dumps(value))
             (job/name).hardlink_to(stage/name)
-        raw = stage/'HCHAIN_RESULT.json'
-        raw.write_bytes(b'{"proof":[' + b'0,'*64000 + b'0]}')
-        for directory in (job, worker):
-            (directory/raw.name).hardlink_to(raw)
+        names = ('RESULT.json', 'API_RETURN.json') if jid.startswith('1') else ('HCHAIN_RESULT.json',)
+        for name in names:
+            raw = stage/name
+            raw.write_bytes(b'{"proof":[' + b'0,'*64000 + b'0]}')
+            for directory in (job, worker):
+                (directory/name).hardlink_to(raw)
         completion = staged_result_digest({path.name: path for path in stage.iterdir()})
         rows.append(('FULL_PF', jid, 'ACCEPTED', attempt, completion, digest(request), '{}'))
         assert archive_accepted_proof(stage, job, completion) > 0
-        archives.append(retained_proof(stage, job).blob)
+        archives.append(retained_proofs(stage, job)[names[-1]].blob)
 
     with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
         db.execute('CREATE TABLE jobs(method,job_id,state,attempt_id,completion_sha256,request_sha256,detail)')

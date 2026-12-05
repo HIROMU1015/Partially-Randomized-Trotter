@@ -38,7 +38,7 @@ class TransferValidationCache:
     """
     def __init__(self, path):
         from trottertracks import rpe_q3_coordinator as coordinator
-        from trottertracks.rpe_q3_retention import RetainedProof, retained_proof
+        from trottertracks.rpe_q3_retention import RetainedProof, retained_proofs, _blob_path, _proof_paths
         from trottertracks.rpe_saved_layout import DIAGNOSTICS
         self.path = Path(path)
         self.entries = {}
@@ -64,7 +64,7 @@ class TransferValidationCache:
                 (coordinator.verified_staged_result, coordinator.staged_result_digest,
                  coordinator._local_result_identity, coordinator._same_artifact,
                  type(self)._signature, type(self)._verify, type(self).verify,
-                 type(self).__init__, retained_proof, RetainedProof.open)] + [sorted(DIAGNOSTICS)])
+                 type(self).__init__, retained_proofs, _blob_path, _proof_paths, RetainedProof.open)] + [sorted(DIAGNOSTICS)])
             # Bind the freshness cutoff to the file we actually decoded.
             # Atomic replacement by another process cannot pair old entries
             # with the new file's timestamp.
@@ -84,7 +84,7 @@ class TransferValidationCache:
     @staticmethod
     def _signature(stage, job):
         from trottertracks.rpe_saved_layout import DIAGNOSTICS
-        from trottertracks.rpe_q3_retention import retained_proof
+        from trottertracks.rpe_q3_retention import retained_proofs
         if stage.resolve() != stage or job.resolve() != job:
             return None
         newest = 0
@@ -103,9 +103,9 @@ class TransferValidationCache:
         try:
             staged = [(path.relative_to(stage).as_posix(), identity(path))
                       for path in stage.rglob('*')]
-            retained = retained_proof(stage, job)
-            if retained is not None:
-                staged.extend((str(path), identity(path)) for path in (retained.marker, retained.blob))
+            retained = retained_proofs(stage, job)
+            archive_paths = {path for proof in retained.values() for path in (proof.marker, proof.blob)}
+            staged.extend((str(path), identity(path)) for path in archive_paths)
             published = []
             for name in sorted(DIAGNOSTICS | {'REQUEST.json','PROCESS_RETURN.json','OUTCOME.json'}):
                 try:
@@ -462,7 +462,7 @@ class AdoptedReceiptMemo:
 
 # Raise whenever the accepted-history rules elided by a sealed import change.
 # tests/test_rpe_hchain_q3_route.py pins the sources this version vouches for.
-HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v6'
+HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v7'
 
 
 class PredecessorHistorySeal:

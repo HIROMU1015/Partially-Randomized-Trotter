@@ -12,8 +12,14 @@ import stat
 import tempfile
 import zlib
 
-NAMES = frozenset(('RESULT.json', 'HCHAIN_RESULT.json'))
+from .rpe_q3_evidence import SIDECARS
+
+LEGACY_RESULTS = frozenset(('RESULT.json', 'HCHAIN_RESULT.json'))
+RESULTS = LEGACY_RESULTS | {'FINITE_SUPPORT.json'}
+NAMES = RESULTS | SIDECARS
 ARCHIVE = 'q3-proof-archive'
+SINGLE = 'RPE_Q3_PROOF_GZIP_V1'
+MULTIPLE = 'RPE_Q3_PROOF_GZIP_V2'
 
 
 @dataclass(frozen=True)
@@ -49,8 +55,8 @@ def _layout(stage, job):
     return part, jid, attempt, part/ARCHIVE/jid/(attempt+'.json')
 
 
-def _proof_paths(stage, job, name):
-    part, jid, attempt, _ = _layout(stage, job)
+def _proof_paths(stage, job, layout, name):
+    part, jid, attempt, _ = layout
     relative = Path(name)
     if relative.name not in NAMES or relative.as_posix() != name or relative not in (
             Path(relative.name), Path(jid)/relative.name):
@@ -65,25 +71,47 @@ def _regular(path):
     return info
 
 
-def retained_proof(stage, job):
+def _blob_path(marker, name):
+    basename = Path(name).name
+    return marker.with_suffix('.gz' if basename in RESULTS else '.' + basename + '.gz')
+
+
+def retained_proofs(stage, job):
+    """Return gzip members by their original transfer-relative names."""
     stage, job = Path(stage), Path(job)
     layout = _layout(stage, job)
     if layout is None:
-        return None
+        return {}
     _, _, _, marker = layout
     if not marker.exists() and not marker.is_symlink():
-        return None
+        return {}
     _regular(marker)
     data = json.loads(marker.read_bytes())
-    if (data.get('schema') != 'RPE_Q3_PROOF_GZIP_V1' or data.get('method') != job.parent.name
-            or not re.fullmatch(r'[a-f0-9]{64}', data.get('sha256', ''))
-            or type(data.get('size')) is not int or data['size'] < 1
-            or type(data.get('mode')) is not int or not 0 <= data['mode'] <= 0o7777):
+    if not isinstance(data, dict) or data.get('method') != job.parent.name:
         raise ValueError('Invalid retained Q3 proof record')
-    blob = marker.with_suffix('.gz')
-    _regular(blob)
-    paths = _proof_paths(stage, job, data['name'])
-    return RetainedProof(marker, blob, data['name'], data['size'], data['sha256'], data['mode'], paths)
+    schema = data.get('schema')
+    entries = [data] if schema == SINGLE else data.get('files') if schema == MULTIPLE else None
+    if not isinstance(entries, list) or not entries:
+        raise ValueError('Invalid retained Q3 proof record')
+    proofs = {}
+    blobs = set()
+    parents = set()
+    for entry in entries:
+        if (not isinstance(entry, dict) or not isinstance(entry.get('name'), str)
+                or not isinstance(entry.get('sha256'), str) or not re.fullmatch(r'[a-f0-9]{64}', entry['sha256'])
+                or type(entry.get('size')) is not int or entry['size'] < 1
+                or type(entry.get('mode')) is not int or not 0 <= entry['mode'] <= 0o7777):
+            raise ValueError('Invalid retained Q3 proof member')
+        name = entry['name']
+        paths = _proof_paths(stage, job, layout, name)
+        blob = _blob_path(marker, name)
+        parents.add(Path(name).parent)
+        if blob in blobs or len(parents) != 1 or (schema == SINGLE and Path(name).name not in LEGACY_RESULTS):
+            raise ValueError('Unexpected members in retained Q3 proof record')
+        _regular(blob)
+        blobs.add(blob)
+        proofs[name] = RetainedProof(marker, blob, name, entry['size'], entry['sha256'], entry['mode'], paths)
+    return proofs
 
 
 def _identity(info):
@@ -121,44 +149,9 @@ def _publish_compressed(source, blob):
     return sha.hexdigest(), before
 
 
-def archive_accepted_proof(stage, job, completion):
-    """Use only under the ended part lock, after matching its accepted owner."""
-    from .rpe_q3_coordinator import _sync_directory, atomic_json, verified_staged_result
+def _retire_raw(proof, compressed_identity):
+    from .rpe_q3_coordinator import _sync_directory
 
-    stage, job = Path(stage), Path(job)
-    layout = _layout(stage, job)
-    if layout is None:
-        raise ValueError('Unexpected accepted Q3 stage')
-    _, jid, _, marker = layout
-    proof = retained_proof(stage, job)
-    compressed_identity = None
-    if proof is None:
-        choices = [p for base in (stage, stage/jid) for name in NAMES
-                   if (p := base/name).is_file() and not p.is_symlink()]
-        if not choices:
-            return 0
-        if len(choices) != 1:
-            raise ValueError('Expected one raw Q3 proof in the accepted transfer')
-        source = choices[0]
-        name = source.relative_to(stage).as_posix()
-        paths = _proof_paths(stage, job, name)
-        facts = [_regular(path) for path in paths]
-        if len({_identity(info) for info in facts}) != 1 or facts[0].st_nlink != len(paths):
-            raise ValueError('Q3 proof links extend outside the verified archive scope')
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        if marker.parent.resolve() != marker.parent:
-            raise ValueError('Unexpected Q3 archive destination')
-        compressed = _publish_compressed(source, marker.with_suffix('.gz'))
-        if compressed is None:
-            return 0
-        sha, info = compressed
-        compressed_identity = _identity(info)
-        atomic_json(marker, dict(schema='RPE_Q3_PROOF_GZIP_V1', method=job.parent.name,
-                                 name=name, size=info.st_size, sha256=sha, mode=stat.S_IMODE(info.st_mode)))
-        proof = retained_proof(stage, job)
-
-    if not verified_staged_result(stage, job, completion, use_archive=True):
-        raise ValueError('Archived Q3 proof does not match the accepted transfer')
     present = [path for path in proof.paths if path.exists() or path.is_symlink()]
     if not present:
         return 0
@@ -179,6 +172,66 @@ def archive_accepted_proof(stage, job, completion):
     return facts[0].st_blocks*512
 
 
+def archive_accepted_proof(stage, job, completion):
+    """Use only under the ended part lock, after matching its accepted owner."""
+    from .rpe_q3_coordinator import atomic_json, verified_staged_result
+
+    stage, job = Path(stage), Path(job)
+    layout = _layout(stage, job)
+    if layout is None:
+        raise ValueError('Unexpected accepted Q3 stage')
+    _, jid, _, marker = layout
+    proofs = retained_proofs(stage, job)
+    main = {Path(name) for name in proofs if Path(name).name in RESULTS}
+    main.update(path.relative_to(stage) for base in (stage, stage/jid) for name in RESULTS
+                if (path := base/name).is_file() and not path.is_symlink())
+    if len(main) > 1:
+        raise ValueError('Expected one Q3 proof in the accepted transfer')
+    new = {}
+    if main:
+        result = next(iter(main))
+        if any(Path(name).parent != result.parent for name in proofs):
+            raise ValueError('Retained Q3 proof members have a different result directory')
+        names = {result.as_posix()}
+        if result.name == 'RESULT.json':
+            names.update((result.parent/name).as_posix() for name in SIDECARS)
+        for name in sorted(names - proofs.keys()):
+            paths = _proof_paths(stage, job, layout, name)
+            if not paths[0].exists() and not paths[0].is_symlink():
+                continue
+            facts = [_regular(path) for path in paths]
+            if len({_identity(info) for info in facts}) != 1 or facts[0].st_nlink != len(paths):
+                raise ValueError('Q3 proof links extend outside the verified archive scope')
+            new[name] = paths
+    if not new and not any(p.exists() or p.is_symlink() for proof in proofs.values() for p in proof.paths):
+        return 0
+
+    compressed_identities = {}
+    if new:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        if marker.parent.resolve() != marker.parent:
+            raise ValueError('Unexpected Q3 archive destination')
+        for name, paths in new.items():
+            blob = _blob_path(marker, name)
+            compressed = _publish_compressed(paths[0], blob)
+            if compressed is None:
+                continue
+            sha, info = compressed
+            compressed_identities[name] = _identity(info)
+            proofs[name] = RetainedProof(marker, blob, name, info.st_size, sha, stat.S_IMODE(info.st_mode), paths)
+    if not proofs:
+        return 0
+    if not verified_staged_result(stage, job, completion, use_archive=True, provisional=proofs):
+        raise ValueError('Archived Q3 proof does not match the accepted transfer')
+    if compressed_identities:
+        members = [dict(name=proof.name, size=proof.raw_size, sha256=proof.sha256, mode=proof.mode)
+                   for proof in proofs.values()]
+        single = len(members) == 1 and Path(members[0]['name']).name in LEGACY_RESULTS
+        atomic_json(marker, dict(schema=SINGLE if single else MULTIPLE, method=job.parent.name,
+                                 **(members[0] if single else {'files': members})))
+    return sum(_retire_raw(proof, compressed_identities.get(name)) for name, proof in proofs.items())
+
+
 def restore_proof(proof):
     """Recover the exact ordinary paths for older readers using one inode."""
     from .rpe_q3_coordinator import _sync_directory
@@ -197,6 +250,7 @@ def restore_proof(proof):
     temporary = None
     try:
         if not present:
+            proof.paths[0].parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=proof.paths[0].parent, prefix='.q3-restore-', delete=False) as output:
                 temporary = Path(output.name)
                 with proof.open() as stream:
@@ -210,6 +264,7 @@ def restore_proof(proof):
         source = present[0] if present else temporary
         for path in proof.paths:
             if path not in present:
+                path.parent.mkdir(parents=True, exist_ok=True)
                 os.link(source, path)
                 _sync_directory(path.parent)
     finally:

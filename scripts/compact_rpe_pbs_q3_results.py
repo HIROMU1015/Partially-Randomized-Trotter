@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
 
 from trottertracks.rpe_pbs_delivery_retention import require_ended
 from trottertracks.rpe_q3_coordinator import digest
-from trottertracks.rpe_q3_retention import archive_accepted_proof, retained_proof, restore_proof
+from trottertracks.rpe_q3_retention import archive_accepted_proof, retained_proofs, restore_proof
 
 
 def identity(path):
@@ -58,6 +58,11 @@ def hold(stack, path):
             time.sleep(2)
 
 
+def archive_bytes(proofs):
+    paths = {path for proof in proofs.values() for path in (proof.marker, proof.blob)}
+    return sum(path.stat().st_blocks for path in paths)*512
+
+
 def run(part, storage_lock, *, restore=False, limit=None, workers=4):
     require_ended(part)
     queue, generation, rows = accepted(part)
@@ -70,10 +75,8 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4):
         job = part/'jobs'/method/jid
         stage = part/'distributed/transfers'/jid/attempt
         try:
-            archive = retained_proof(stage, job)
-            if restore and archive is None:
-                return {}
-            if not restore and archive is not None and not any(p.exists() for p in archive.paths):
+            archive = retained_proofs(stage, job)
+            if restore and not archive:
                 return {}
             request = job/'REQUEST.json'
             identity(request)
@@ -83,14 +86,14 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4):
                 from trottertracks.rpe_q3_coordinator import verified_staged_result
                 if not verified_staged_result(stage, job, completion, use_archive=True):
                     raise ValueError('Retained Q3 result does not match the accepted transfer')
-                return dict(restored_paths=restore_proof(archive))
+                return dict(restored_paths=sum(restore_proof(proof) for proof in archive.values()))
+            previous_bytes = archive_bytes(archive)
             reclaimed = archive_accepted_proof(stage, job, completion)
             if not reclaimed:
                 return {}
-            if archive is None:
-                archive = retained_proof(stage, job)
+            archive = retained_proofs(stage, job)
             return dict(reclaimed_bytes=reclaimed,
-                        retained_bytes=(archive.marker.stat().st_blocks+archive.blob.stat().st_blocks)*512)
+                        retained_bytes=archive_bytes(archive)-previous_bytes)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             return dict(job=jid, error=type(error).__name__, detail=str(error)[:200])
 

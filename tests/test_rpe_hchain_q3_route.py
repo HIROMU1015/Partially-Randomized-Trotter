@@ -1181,13 +1181,14 @@ def test_history_seal_version_pins_the_elided_acceptance_rules():
     import hashlib
     import inspect
     import rpe_hchain_pbs_history as history
-    from trottertracks import rpe_q3_coordinator as coordinator
+    from trottertracks import rpe_q3_coordinator as coordinator, rpe_q3_retention as retention
     rules = (history._accepted_receipt, history._adopted_summary, history._same_bound_pair,
              history.raw_history, hchain.request_inputs, hchain.declared_provider_contract,
              hchain.EVALUATION.scoped_horizon, hchain.validate_request_price,
              hchain.validate_raw_mean, hchain.EVALUATION.valid_raw_mean,
              hchain.INPUTS.hchain_q3_input_names, coordinator.verified_staged_result,
-             optimizer.job_outcome)
-    pinned = {'hchain-pbs-history-seal-v6': 'bacda7a0c02c9407dd120dc1ab9ee1277cff2802a469d3894b5d15c00404fea8'}
+             coordinator.staged_result_digest, retention.retained_proofs, retention._proof_paths,
+             retention._blob_path, retention.RetainedProof.open, optimizer.job_outcome)
+    pinned = {'hchain-pbs-history-seal-v7': '3cdc374b8052f76cef05d3f80872a373b5b19e707cd77ac31e8108da0b36d2c9'}
     source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
     assert pinned.get(history.HISTORY_SEAL_VERSION) == source
