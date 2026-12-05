@@ -35,6 +35,9 @@ DF_Q3_VIEW=ROOT.parent/'b2-route-view-d2-23160cc87'
 DF_VIEW=ROOT.parent/'d2-pr-df-ld1-m3-acquisition-20261115'
 SIGNAL_VIEW=ROOT.parent/'d2-pr-df-ld7-signal-source-fefd-20261116'
 A_WORKSPACE=ROOT.parent/'d2-pauli-auto-nodrop-evidence-20261116'
+DF_METADATA_SERVICES = ('df-plan', 'df-stage', 'df-bundle')
+PBS_METADATA_ENTRY = (Path(__file__).resolve().parents[2]/'scripts/pr_candidate_services.py'
+                      if getattr(controller_context, 'release_source', None) else None)
 GIT_LOCK=threading.RLock()
 IDENTITY=['-c','user.name=HIROMU1015','-c','user.email=u411612g@ecs.osaka-u.ac.jp']
 _DF_PRICE_BOOTSTRAP="""
@@ -811,6 +814,8 @@ class Completion:
 
     def metadata_revision(self):
         paths = [Path(__file__), Path(globals().get('FIXED_RUN_PR_PRICE_SERVICE') or ROOT/'scripts/pr_candidate_services.py')]
+        if PBS_METADATA_ENTRY is not None and PBS_METADATA_ENTRY not in paths:
+            paths.append(PBS_METADATA_ENTRY)
         for name in ('NATIVE', 'PRICE'):
             path = Path(self.path(name))
             try:
@@ -1299,22 +1304,26 @@ class Completion:
         tag=tag or mode;inp=d/(tag+'.INPUT.json');out=d/(tag+'.json');put(inp,request)
         command = [python, '-B', str(ROOT/'scripts/pr_candidate_services.py')]
         metadata_entry = globals().get('FIXED_RUN_PR_PRICE_SERVICE')
+        pbs_df_metadata = mode in DF_METADATA_SERVICES and PBS_METADATA_ENTRY is not None
+        if pbs_df_metadata and metadata_entry is None:
+            metadata_entry = str(PBS_METADATA_ENTRY)
         terminal_request = (request.get('terminal_reference') is not None
                             or (mode in ('df-generate','intake') and request.get('M') == 13))
         obtained_signal_stage = mode == 'df-stage' and request.get('obtained_request') is not None
         max_width = (request.get('df_max_width_source') or self.max_width_source(request.get('configuration') or request.get('configuration_source'))) if self.settings.get('df_max_width_source') else None
         if max_width and max_width!=self.settings['df_max_width_source']:raise Held('MAX_WIDTH_SERVICE_SOURCE_MISMATCH')
-        if metadata_entry and (max_width or mode in ('df-plan', 'df-price-design') or terminal_request or obtained_signal_stage):
+        if metadata_entry and (pbs_df_metadata or max_width or mode in ('df-plan', 'df-price-design')
+                               or terminal_request or obtained_signal_stage):
             command = [python, '-B', '-c',
                        'import runpy,sys\n'
                        'root,entry=sys.argv[1:3]\n'
                        'sys.argv=sys.argv[2:]\n'
                        'runpy.run_path(entry,run_name="__main__",init_globals={"FIXED_RUN_CODE_ROOT":root})',
                        str(ROOT), metadata_entry]
-        options = {'yield_metadata': True} if mode in ('df-plan', 'df-stage', 'df-bundle') else {}
+        options = {'yield_metadata': True} if mode in DF_METADATA_SERVICES else {}
         if mode == 'df-stage':
             options['yield_directory'] = ROOT/request['directory']
-        reads_df_inputs = (mode in ('df-plan','df-stage','df-bundle')
+        reads_df_inputs = (mode in DF_METADATA_SERVICES
                            or (mode == 'intake' and request.get('method') == 'PR_DF'))
         slot = nullcontext()
         if (reads_df_inputs and getattr(self, 'df_metadata_lane', None) is not None

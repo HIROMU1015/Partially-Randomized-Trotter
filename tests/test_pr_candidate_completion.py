@@ -510,6 +510,24 @@ def test_df_metadata_prefers_completed_signals_over_new_plans():
     assert order == ['delivery', 'plan']
 
 
+def test_pbs_df_metadata_uses_released_service_with_the_original_input_root(tmp_path):
+    comp = C.Completion.__new__(C.Completion)
+    comp.settings = {}
+    calls = {}
+    comp.call = lambda cmd, directory, stage, output, **options: calls.update({stage: cmd})
+    fixed = tmp_path/'fixed'
+    comp.directory = fixed/'completion'
+    service = tmp_path/'release'/'scripts'/'pr_candidate_services.py'
+    with patch.object(C, 'ROOT', fixed), patch.object(C, 'PBS_METADATA_ENTRY', service):
+        for mode in (*C.DF_METADATA_SERVICES, 'intake'):
+            comp.service(mode, dict(directory='candidate/carrier'), fixed/'candidate', python='python')
+    for mode in C.DF_METADATA_SERVICES:
+        cmd = calls[mode]
+        assert cmd[2] == '-c'
+        assert cmd[4:7] == [str(fixed), str(service), mode]
+    assert calls['intake'][2:4] == [str(fixed/'scripts'/'pr_candidate_services.py'), 'intake']
+
+
 def test_held_quote_does_not_hold_global_lock_and_is_candidate_local(tmp_path):
     c=object.__new__(C.Completion);c.lock=threading.RLock()
     a={'key':'a','status':'HELD_WITH_REASON'}; b={'key':'b','status':'HELD_WITH_REASON'}
