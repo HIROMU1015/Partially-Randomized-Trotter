@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT=Path(globals().get('FIXED_RUN_CODE_ROOT', Path(__file__).resolve().parents[1])).resolve()
 if hasattr(sys,'set_int_max_str_digits'):sys.set_int_max_str_digits(0)
@@ -73,6 +74,34 @@ def max_width_api():
     if name not in sys.modules:
         package=types.ModuleType(name);package.__path__=[str(directory)];sys.modules[name]=package
     return importlib.import_module(name+'.pr_df_max_width')
+
+
+@contextmanager
+def _fixed_df_candidate_ids(configuration):
+    """Load the identical candidate-ID function once for a metadata invocation."""
+    maximum = max_width_api()
+    if not maximum.selected(configuration):
+        yield
+        return
+    common = maximum.A.common
+    root = Path(common.__file__).resolve().parents[2]
+    name = 'scripts/h46_long_time_signal.py'
+    path = root / name
+    source = configuration['spec']['A_release']
+    try:
+        raw = path.read_bytes()
+        fixed = subprocess.check_output(['git', 'show', source+':'+name], cwd=ROOT)
+    except (OSError, subprocess.SubprocessError):
+        yield
+        return
+    if raw != fixed:
+        yield
+        return
+    node = next(n for n in ast.parse(raw).body if isinstance(n, ast.FunctionDef) and n.name == 'cid')
+    scope = {'json': json, 'hashlib': hashlib}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec'), scope)
+    with patch.object(common, 'candidate_id', scope['cid']):
+        yield
 
 
 def df_extension():
@@ -762,7 +791,9 @@ def main():
 
     if a.mode=='df-generate':value=df_generate(r)
     elif a.mode=='df-plan':
-        config=read(r['configuration']);entry=signal_entry(config);value=entry.plan(config)
+        config=read(r['configuration'])
+        with _fixed_df_candidate_ids(config):
+            entry=signal_entry(config);value=entry.plan(config)
         bundles = r.get('saved_bundles', [])
         if hasattr(entry, '_checked_packet_selection') and all(fixed_locator(bundle) for bundle in bundles):
             value['matching_saved_packets'] = dict(packets=entry._checked_packet_selection,
@@ -770,19 +801,23 @@ def main():
     elif a.mode=='df-stage':
         config = read(r['configuration'])
         obtained = {int(m): source for m, source in r.get('obtained', {}).items()}
-        arguments = (signal_entry(config), config, ROOT/r['directory'], obtained, r.get('obtained_request'))
         parent = r.get('horizon_parent')
-        value = stage_df_horizon(*arguments, parent) if parent else stage_df_signals(*arguments)
+        with _fixed_df_candidate_ids(config):
+            arguments = (signal_entry(config), config, ROOT/r['directory'], obtained, r.get('obtained_request'))
+            value = stage_df_horizon(*arguments, parent) if parent else stage_df_signals(*arguments)
     elif a.mode=='df-rebind-horizon':
         config = read(r['configuration_source'])
-        value = stage_df_horizon(signal_entry(config), config, ROOT/r['directory'], {}, None,
-                                 r['horizon_parent'], saved_child=r['packet'])
+        with _fixed_df_candidate_ids(config):
+            value = stage_df_horizon(signal_entry(config), config, ROOT/r['directory'], {}, None,
+                                     r['horizon_parent'], saved_child=r['packet'])
     elif a.mode=='df-bundle':
         configuration = r['configuration_source']
-        entry = signal_entry(read(configuration))
+        config = read(configuration)
         raw = {int(m): source for m, source in r['raw_sources'].items()}
         parent = r.get('horizon_parent')
-        value = assemble_df_horizon(entry, configuration, raw, parent) if parent else entry.assemble(configuration, raw)
+        with _fixed_df_candidate_ids(config):
+            entry = signal_entry(config)
+            value = assemble_df_horizon(entry, configuration, raw, parent) if parent else entry.assemble(configuration, raw)
     elif a.mode=='df-price-design':
         spec=importlib.util.spec_from_file_location('_df_candidate_price_design',ROOT/'scripts/run_pr_df_candidate_prices.py')
         helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)

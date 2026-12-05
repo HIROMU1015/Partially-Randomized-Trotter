@@ -157,6 +157,29 @@ class SavedQuotes(unittest.TestCase):
             publisher.assert_called_once()
         self.assertIs(reader.document, ordinary)
 
+    def test_df_metadata_loads_the_existing_candidate_identity_function_once(self):
+        from trottertracks import pf_pr_rpe_pipeline as common
+        spec = importlib.util.spec_from_file_location('_df_candidate_identity', ROOT/'scripts/pr_candidate_services.py')
+        service = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(service)
+        source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+        configuration = dict(spec=dict(A_release=source))
+        candidate = dict(system='H4', method='PR', formula='2nd', prefix=1, T=0.8, q=2, R_outer=3, K=2)
+        cases = [candidate, dict(candidate, q=3)]
+        ordinary = common.candidate_id
+        expected = [ordinary(row) for row in cases]
+        maximum = SimpleNamespace(selected=lambda config:True, A=SimpleNamespace(common=common))
+        with (patch.object(service, 'max_width_api', return_value=maximum),
+              patch.object(service.ast, 'parse', wraps=service.ast.parse) as parse):
+            with service._fixed_df_candidate_ids(configuration):
+                self.assertEqual([common.candidate_id(row) for row in cases], expected)
+                parse.assert_called_once()
+            self.assertIs(common.candidate_id, ordinary)
+        with (patch.object(service, 'max_width_api', return_value=maximum),
+              patch.object(service.subprocess, 'check_output', return_value=b'foreign')):
+            with service._fixed_df_candidate_ids(configuration):
+                self.assertIs(common.candidate_id, ordinary)
+
     def test_df_extended_packet_checks_the_reissued_prefix_carrier(self):
         spec = importlib.util.spec_from_file_location('_df_horizon_service', ROOT/'scripts/pr_candidate_services.py')
         service = importlib.util.module_from_spec(spec)
