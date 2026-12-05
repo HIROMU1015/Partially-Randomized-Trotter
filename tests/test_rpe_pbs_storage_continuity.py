@@ -196,6 +196,61 @@ def test_pf_signal_cleanup_preserves_originals_and_declared_outputs(tmp_path, ou
     assert (attempt/'OUTCOME.json').is_file()
 
 
+@pytest.mark.parametrize('periodic', [False, True])
+def test_df_signal_cleanup_retires_only_verified_private_inputs(tmp_path, periodic):
+    spool = tmp_path/'worker'
+    attempt = spool/'job'/'attempt'
+    cache = tmp_path/'artifacts'
+    snapshot = 'private/df-snapshot/state.json'
+    script = 'private/df-terminal-transport/scripts/adapter.py'
+    payloads = {snapshot: b'fixed snapshot', script: b'fixed adapter', 'workspace/result.json': b'result'}
+    hashes = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+    for name, data in payloads.items():
+        sha = hashes[name]
+        stored = cache/sha[:2]/sha
+        stored.parent.mkdir(parents=True, exist_ok=True)
+        stored.write_bytes(data)
+        path = attempt/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    write(attempt/'ASSIGNMENT.json', dict(job_id='job', attempt_id='attempt', request_sha256='fixed',
+          request=dict(route=dict(kind='preparation'), preparation=dict(provider='DF_SIGNALS',
+          inputs={snapshot: hashes[snapshot], 'adapter.py': hashes[script]},
+          materialize_inputs={snapshot: snapshot, 'adapter.py': script}))))
+    write(attempt/'WORKER_STATE.json', dict(state='TRANSFERRED'))
+    write(attempt/'WORKER_PROFILE.json', dict(artifact_cache_directory=str(cache)))
+    write(attempt/'PROCESS_RETURN.json', dict(returncode=0))
+    write(attempt/'OUTCOME.json', dict(status='PREPARATION_COMPLETE', request_id='job',
+          request_sha256='fixed', artifacts={'workspace/result.json': hashes['workspace/result.json']}))
+    (attempt/'WORKER_PROCESS.lock').touch()
+    policy = dict(roots=[str(tmp_path)], sample_path=str(tmp_path/'usage.json'),
+                  limit_bytes=50*GIB, cleanup_on_completion=True)
+
+    def cleanup():
+        if periodic:
+            return storage.reconcile_transferred_workspaces(policy, [spool])['copied_files']
+        return storage.reclaim_transferred_attempt(policy, attempt)
+
+    unexpected = attempt/'private/df-terminal-transport/output.log'
+    unexpected.write_bytes(b'undeclared output')
+    cleanup()
+    assert unexpected.read_bytes() == b'undeclared output'
+    unexpected.unlink()
+
+    selected = attempt/script
+    latest = cache/hashes[script][:2]/hashes[script]
+    latest.write_bytes(b'modified original')
+    assert cleanup() == 0
+    assert selected.read_bytes() == payloads[script]
+    latest.write_bytes(payloads[script])
+
+    assert cleanup() == 1
+    assert not (attempt/'private').exists()
+    assert (attempt/'OUTCOME.json').is_file()
+    assert latest.read_bytes() == payloads[script]
+    assert cleanup() == 0
+
+
 def test_independent_pressure_cleanup_includes_old_runs(tmp_path):
     older = tmp_path/('a'*20)
     active = tmp_path/('b'*20)

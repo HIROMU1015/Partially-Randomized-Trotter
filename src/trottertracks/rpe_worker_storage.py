@@ -33,7 +33,7 @@ SAMPLE_SECONDS = 5
 STALE_LOW_WATER_SECONDS = 30
 INDEPENDENT_LOW_WATER_SECONDS = 600
 PREPARATION_COPIES = ('inputs', 'workspace', 'workspaces')
-PF_SIGNAL_COPIES = ('pf-runtime-cache', 'private')
+PF_SIGNAL_CACHE = 'pf-runtime-cache'
 GIT_TEMP_PACK_MIN_AGE = 300
 RECLAIM_WATERMARK_FIELDS = ('reclaim_start_bytes', 'reclaim_target_bytes')
 
@@ -1140,9 +1140,12 @@ def _attempt_copies(marker):
                 if all(cache.path(sha).is_file() for sha in set(artifacts.values())):
                     paths += [(1, attempt/name) for name in PREPARATION_COPIES]
                     paths += [(2, path) for path in attempt.glob('*-output.bundle') if path.name in artifacts]
-                    if assignment['request'].get('preparation', {}).get('provider') == 'PF_SIGNALS':
-                        output_roots = {name.partition('/')[0] for name in artifacts}
-                        paths += [(1, attempt/name) for name in PF_SIGNAL_COPIES if name not in output_roots]
+                    output_roots = {name.partition('/')[0] for name in artifacts}
+                    if 'private' not in output_roots:
+                        paths.append((1, attempt/'private'))
+                    if (assignment['request'].get('preparation', {}).get('provider') == 'PF_SIGNALS'
+                            and PF_SIGNAL_CACHE not in output_roots):
+                        paths.append((1, attempt/PF_SIGNAL_CACHE))
             elif (matches and outcome['status'] == 'PREPARATION_FAILED'
                     and outcome.get('workspace_error', {}).get('scientific_body_started') is False
                     and outcome.get('artifacts') == {} and outcome.get('git_bundles') == []
@@ -1163,29 +1166,40 @@ def _acknowledged_copies(spools, roots):
             for marker in spool.glob('*/*/WORKER_STATE.json'):
                 if storage_stopping():
                     return
-                if any((marker.parent/name).exists() for name in ('_dry_check', *PREPARATION_COPIES, *PF_SIGNAL_COPIES)):
+                if any((marker.parent/name).exists()
+                       for name in ('_dry_check', *PREPARATION_COPIES, 'private', PF_SIGNAL_CACHE)):
                     yield from _attempt_copies(marker)
 
 
-def _is_pf_snapshot_copy(private):
-    """Verify that every private file is a saved H4 snapshot input copy."""
-    snapshot = private/'df-snapshot'
-    if set(private.iterdir()) != {snapshot} or snapshot.is_symlink() or not snapshot.is_dir():
+def _is_private_input_copy(private):
+    """Verify the private work tree against the declared, durable inputs."""
+    if not private.is_dir():
         return False
     attempt = private.parent
     assignment = json.loads((attempt/'ASSIGNMENT.json').read_bytes())
-    inputs = assignment['request']['preparation']['inputs']
+    preparation = assignment['request']['preparation']
+    inputs = preparation['inputs']
+    if (materialization := preparation.get('materialize_inputs')) is not None:
+        inputs = {destination: inputs[name] for name, destination in materialization.items() if name in inputs}
     cache = worker_cache(json.loads((attempt/'WORKER_PROFILE.json').read_bytes()))
-    for path in snapshot.iterdir():
-        sha = inputs.get(path.relative_to(attempt).as_posix())
-        if not sha or path.is_symlink() or not path.is_file():
-            return False
-        saved = cache.path(sha)
-        if saved.is_relative_to(private) or saved.resolve() != saved or not saved.is_file():
-            return False
-        if file_digest(path) != sha or file_digest(saved) != sha:
-            return False
-    return True
+    pending = [private]
+    verified = False
+    while pending:
+        for path in pending.pop().iterdir():
+            if path.is_symlink():
+                return False
+            if path.is_dir():
+                pending.append(path)
+                continue
+            sha = inputs.get(path.relative_to(attempt).as_posix())
+            if not sha or not path.is_file():
+                return False
+            saved = cache.path(sha)
+            if (saved.is_relative_to(private) or saved.resolve() != saved or not saved.is_file()
+                    or file_digest(saved) != sha or (not saved.samefile(path) and file_digest(path) != sha)):
+                return False
+            verified = True
+    return verified
 
 
 def _remove_copy(path):
@@ -1197,7 +1211,7 @@ def _remove_copy(path):
             fcntl.flock(process_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if path.is_symlink():
                 return False
-            if path.name == 'private' and not _is_pf_snapshot_copy(path):
+            if path.name == 'private' and not _is_private_input_copy(path):
                 return False
             if path.is_dir():
                 shutil.rmtree(path)
