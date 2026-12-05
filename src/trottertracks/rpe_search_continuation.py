@@ -458,12 +458,19 @@ def verify_prior_q3_holds(root, run, problem, spec):
     from .rpe_q3_coordinator import digest
 
     options = spec.get('executor', {})
+    declarations = options.get('prior_q3_holds', ())
     holds = {}
-    for fixed in options.get('prior_q3_holds', []):
+    if not declarations:
+        return holds
+    # Compare against the same resolved set of fixed predecessor RUNs for
+    # every hold. Repeated realpath lookups across all predecessors can
+    # dominate startup on PBS shared storage.
+    prior = {(root / path).resolve() for path in options.get('prior_run_dirs', ())}
+    current = run.resolve()
+    for fixed in declarations:
         parent = Path(fixed['parent_directory']).resolve()
-        prior = {(root / path).resolve() for path in options.get('prior_run_dirs', [])}
         job_id, method = fixed['job_id'], fixed['method']
-        if (parent == run.resolve() or parent not in prior or method not in spec['methods']
+        if (parent == current or parent not in prior or method not in spec['methods']
                 or len(job_id) != 20 or any(c not in '0123456789abcdef' for c in job_id)):
             raise ValueError('Prior Q3 hold must refer to a job in the duplicate audit')
         if fixed.get('kind') == 'LEGACY_FAILED_RETURN':

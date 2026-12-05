@@ -1,6 +1,7 @@
 """Small synthetic saved-evidence delta checks; no scientific adapter runs."""
 from fractions import Fraction
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import json
 from pathlib import Path
 import sys
@@ -331,6 +332,121 @@ class SavedHistoryDeltas(unittest.TestCase):
         self.assertIn('HISTORY_CHANGED_DURING_VALIDATION', [r['reason'] for r in refused])
         known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
         self.assertEqual(known['cfg',(1,1)]['status'], O.FAIL)
+
+    def test_warm_pbs_exports_share_one_owner_read_and_detect_changed_owner(self):
+        from trottertracks import rpe_pbs_offline as offline
+
+        jobs = [self.evidence(n) for n in range(1, 17)]
+        for job in jobs:
+            (job/'LAUNCH.json').unlink()
+        manifest = self.prior/'RESULTS.json'
+        records = {f'{job.parent.name}/{job.name}': {'attempt_id': 'old'} for job in jobs}
+        manifest.write_text(json.dumps(records))
+        inventory = self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(inventory.close)
+        self.executor.prior_export_record = offline.independent_q3_export_record
+        self.executor.prior_export_records = offline.independent_q3_export_records
+
+        expected, refused, _ = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual(len(expected), 16)
+        self.assertFalse(refused)
+        with patch.object(offline, '_read_export_manifest', wraps=offline._read_export_manifest) as observe:
+            with patch.object(self.executor, 'prior_export_records', None):
+                serial, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+            self.assertEqual(serial, expected)
+            self.assertFalse(refused)
+            self.assertEqual(stats['cache_hits'], 16)
+            self.assertEqual(observe.call_count, 16)
+            observe.reset_mock()
+            known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+            self.assertEqual(known, expected)
+            self.assertFalse(refused)
+            self.assertEqual(stats['cache_hits'], 16)
+            self.assertEqual(stats['lookup_timing']['export_owner_grouped_jobs'], 16)
+            self.assertEqual(observe.call_count, 1)
+
+        records[f'{jobs[0].parent.name}/{jobs[0].name}']['attempt_id'] = 'new'
+        manifest.write_text(json.dumps(records))
+        known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual(known, expected)
+        self.assertFalse(refused)
+        self.assertEqual((stats['cache_hits'], stats['validated_jobs']), (15, 1))
+
+        # A changed outcome cannot reuse the batch's owner observation for
+        # the old outcome, even when the cached route still matches.
+        self.write_outcome(jobs[0], 1, O.FAIL)
+        with patch.object(self.executor, 'prior_export_record', wraps=self.executor.prior_export_record) as owner:
+            known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertFalse(refused)
+        self.assertEqual(known['cfg', (1, 1)]['status'], O.FAIL)
+        self.assertEqual((stats['cache_hits'], stats['validated_jobs']), (15, 1))
+        owner.assert_called_once_with(jobs[0])
+
+    def test_history_rejects_incompatible_prdf_paths_before_checking_receipts(self):
+        self.executor = self.executor.for_method('PR_DF')
+        self.executor.routes = {'PR_DF': [self.rule]}
+        self.rule.update(kind='prdf_d2_common_entry', view='/current/view', interpreter='/current/python',
+                         contract_template={'commit': 'fixed', 'path': 'contract.json'},
+                         configurations={'cfg': dict(self.expected['cfg'],
+                             configuration={'commit': 'fixed', 'path': 'case.json'},
+                             signal_packet={'commit': 'fixed', 'path': 'signal.json'})})
+        jobs = [self.evidence(n) for n in range(1, 17)]
+        for job in jobs:
+            path = job/'REQUEST.json'
+            request = json.loads(path.read_bytes())
+            request['route'].update(view='/prior/view', interpreter='/prior/python')
+            path.write_text(json.dumps(request))
+
+        executor = ConcurrentExecutor.__new__(ConcurrentExecutor)
+        vars(executor).update(vars(self.executor))
+        executor.exploratory_cost = True
+        executor.prior_history_inventory = inventory = HistoryInventory()
+        self.addCleanup(inventory.close)
+        executor.retired_pbs_history_roots = set()
+        events = []
+        executor.log = lambda **event: events.append(event)
+        context = dict(executor.prior_route_fields(self.rule, 'cfg'), expected=executor.expected_for('cfg', self.rule))
+
+        with patch.object(executor, '_prior_completed_receipt', wraps=executor._prior_completed_receipt) as receipt:
+            with patch.object(executor, 'prior_history_route_excluded', None):
+                expected, expected_refused, _ = self.cache.prior_records(executor, self.candidates, details=False)
+            self.assertFalse(expected)
+            self.assertEqual(len(expected_refused), 16)
+            self.assertEqual(receipt.call_count, 16)
+            receipt.reset_mock()
+            known, refused, stats = self.cache.prior_records(executor, self.candidates, details=False)
+            self.assertEqual((known, refused), (expected, expected_refused))
+            self.assertEqual(stats['lookup_timing']['route_early_rejections'], 16)
+            receipt.assert_not_called()
+            self.assertEqual(events[-1]['route_early_rejections'], 16)
+
+        executor.retired_pbs_history_roots = {self.prior.resolve()}
+        self.assertFalse(executor.prior_history_route_excluded(request, context, self.prior.resolve()))
+        self.assertTrue(executor.same_route(jobs[-1], 'cfg', request=request))
+        self.rule['view_commit'] = 'current-source'
+        scalar_context = dict(executor.prior_route_fields(self.rule, 'cfg'), expected=context['expected'])
+        direct = deepcopy(request)
+        direct['route'].update(view=self.rule['view'], interpreter=self.rule['interpreter'], view_commit='old-source')
+        self.assertTrue(executor.prior_history_route_excluded(direct, scalar_context, self.prior.resolve()))
+        self.assertFalse(executor.prior_same_route(jobs[-1], 'cfg', request=direct))
+        del self.rule['view_commit']
+
+        # Some exported job receipts have no original LAUNCH marker. A
+        # relocated route or changed binding still needs the exact match,
+        # but rejected records need no exported-owner lookup.
+        for job in jobs:
+            (job/'LAUNCH.json').unlink()
+            path = job/'REQUEST.json'
+            request = json.loads(path.read_bytes())
+            request['route']['configurations']['cfg']['signal_packet']['path'] = 'different.json'
+            path.write_text(json.dumps(request))
+        self.assertFalse(executor.prior_same_route(jobs[-1], 'cfg', request=request))
+        self.assertTrue(executor.prior_history_route_excluded(request, context, self.prior.resolve()))
+        with patch.object(executor, 'prior_export_record', return_value=None) as owner:
+            known, refused, stats = self.cache.prior_records(executor, self.candidates, details=False)
+            self.assertEqual((known, refused), (expected, expected_refused))
+            self.assertEqual(stats['lookup_timing']['route_early_rejections'], 16)
+            owner.assert_not_called()
 
     def test_persistent_warm_results_exact_and_current_prices(self):
         self.evidence(4)

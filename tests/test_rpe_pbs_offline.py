@@ -19,6 +19,27 @@ from trottertracks.rpe_q3_worker import atomic, read
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_owner_batch_reads_only_requested_records_from_delta_index(tmp_path):
+    from contextlib import closing
+    from trottertracks import rpe_pbs_offline as offline
+
+    with closing(offline.open_delta_export(tmp_path)) as db, db:
+        db.executemany('INSERT INTO results(key,record) VALUES (?,?)', [
+            ('PR_DF/one', '{"attempt_id":"first"}'),
+            ('PR_DF/two', '{"attempt_id":"second"}'),
+            ('PR_DF/untouched', '{"attempt_id":"third"}'),
+            ('PR_DF/malformed', 'bad JSON'),
+        ])
+    one, two, absent, malformed = (tmp_path/'jobs'/'PR_DF'/name
+                                  for name in ('one', 'two', 'absent', 'malformed'))
+    connect = offline.sqlite3.connect
+    with patch.object(offline.sqlite3, 'connect', wraps=connect) as opened:
+        assert offline.independent_q3_export_records([one, two, absent, malformed]) == {
+            one: {'attempt_id': 'first'}, two: {'attempt_id': 'second'},
+        }
+        assert opened.call_count == 1
+
+
 @pytest.mark.parametrize('replace_before_open', [False, True])
 def test_legacy_owner_lookups_share_only_before_open(tmp_path, monkeypatch, replace_before_open):
     from trottertracks import rpe_pbs_offline as offline

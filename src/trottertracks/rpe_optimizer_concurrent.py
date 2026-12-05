@@ -460,12 +460,8 @@ class ConcurrentExecutor(O.Executor):
         self.parallel_dp_residual=parallel_dp_residual
         self.profile_dp_residual=profile_dp_residual
         self.persistent_dp_residual_pool=persistent_dp_residual_pool
-        existing={}
-        for method in self.routes:
-            base=self.run_dir/'jobs'/method
-            existing[method]=sum((d/'LAUNCH.json').exists()or(d/'STARTING.json').exists()for d in base.iterdir())if base.exists()else 0
         self.state=SimpleNamespace(cv=RevisionCondition(),tasks=TaskIndex(),active=0,closed=False,
-            failure=None,owner_clock={},clock=0,budgets=budgets or {},approved=science_approved,existing=existing,
+            failure=None,owner_clock={},clock=0,budgets=budgets or {},approved=science_approved,existing=Counter(),
             reserved=Counter(),metrics=Counter(),by_method={},pids={},driver=driver,peak_RSS_KiB=0,peak_active=0,adopted_jobs=set(),observations=defaultdict(list),external={},monitor_stop=threading.Event())
         self.state.scaled_completions = defaultdict(dict)
         self.state.unmatched_scaled_completions = defaultdict(dict)
@@ -480,24 +476,38 @@ class ConcurrentExecutor(O.Executor):
         self.progress_metrics = ProgressMetrics()
         self.progress_start = diagnostic_size(progress)
         self.log(event='EXECUTOR_START',capacity=self.capacity,dp_workers=dp_workers)
-        for method in self.routes:
-            base=self.run_dir/'jobs'/method
-            for claim in base.glob('*/STARTING.json'):
-                if not(claim.parent/'LAUNCH.json').exists()and not(claim.parent/'OUTCOME.json').exists():
-                    fcntl.flock(driver,fcntl.LOCK_UN);driver.close()
-                    raise ValueError('Unresolved start requires review; no retry: '+str(claim.parent))
-            for marker in base.glob('*/LAUNCH.json'):
-                job=marker.parent
-                try:launch=json.loads(marker.read_text())
-                except (OSError,ValueError):continue
-                if not(job/'PROCESS_RETURN.json').exists()and self.alive(launch,job):
-                    self.state.external[job]=launch;self.state.pids[job]=launch['pid'];self.state.active+=1
-                    self.for_method(method).log(event='RESUME_RUNNING',job=job.name,pid=launch['pid'])
+        try:
+            self._restore_legacy_jobs()
+        except BaseException:
+            fcntl.flock(driver,fcntl.LOCK_UN);driver.close()
+            raise
         self.state.peak_active=self.state.active
         self.dispatcher=threading.Thread(target=self._dispatch,name='rpe-job-dispatch',daemon=False)
         self.dispatcher.start()
         self.monitor=threading.Thread(target=self._monitor,name='rpe-owned-process-monitor',daemon=True)
         self.monitor.start()
+
+    def _restore_legacy_jobs(self, *, accepted=()):
+        for method in self.routes:
+            base=self.run_dir/'jobs'/method
+            if not base.is_dir():
+                continue
+            for job in base.iterdir():
+                if (method,job.name) in accepted:
+                    continue
+                marker = job/'LAUNCH.json'
+                if not marker.exists():
+                    if (job/'STARTING.json').exists():
+                        self.state.existing[method] += 1
+                        if not (job/'OUTCOME.json').exists():
+                            raise ValueError('Unresolved start requires review; no retry: '+str(job))
+                    continue
+                self.state.existing[method] += 1
+                try:launch=json.loads(marker.read_text())
+                except (OSError,ValueError):continue
+                if not(job/'PROCESS_RETURN.json').exists()and self.alive(launch,job):
+                    self.state.external[job]=launch;self.state.pids[job]=launch['pid'];self.state.active+=1
+                    self.for_method(method).log(event='RESUME_RUNNING',job=job.name,pid=launch['pid'])
 
     def for_method(self,method):
         view=ConcurrentExecutor.__new__(ConcurrentExecutor);view.__dict__.update(self.__dict__);view.method=method
@@ -528,9 +538,14 @@ class ConcurrentExecutor(O.Executor):
                     retired.add(job)
                     continue
                 if marker == 'OUTCOME.json':
-                    if advisory and self._ended_incompatible_prior(job, proposal, advice_only=True):
-                        retired.add(job)
-                        continue
+                    if advisory:
+                        if self._ended_incompatible_prior(job, proposal, advice_only=True):
+                            retired.add(job)
+                            continue
+                        # A selector only needs to know that this allocation
+                        # may already have an owner. Check its route and
+                        # receipts when it is read or actually reserved.
+                        return job
                     if self.prior_same_route(job, cid):
                         return job
                     if self._ended_incompatible_prior(job, proposal):
@@ -642,10 +657,62 @@ class ConcurrentExecutor(O.Executor):
         except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.CalledProcessError):
             return False
 
+    def prior_history_route_excluded(self, request, current_context, resolved_root):
+        """Reject decisive PR-DF route mismatches before reading ownership evidence."""
+        # The ordinary validator still decides every positive match. Keep its
+        # existing path-relocation exception for verified retired PBS roots.
+        if (getattr(self.prior_same_route, '__func__', None) is not ConcurrentExecutor.prior_same_route
+                or getattr(self.same_route, '__func__', None) is not O.Executor.same_route
+                or getattr(self.prior_route_fields, '__func__', None) is not O.Executor.prior_route_fields):
+            return False
+        previous_route = request.get('route') or {}
+        current_route = current_context['route']
+        if previous_route.get('kind') != 'prdf_d2_common_entry' or current_route.get('kind') != 'prdf_d2_common_entry':
+            return False
+        host_paths = ('interpreter', 'view')
+        # Neither exact comparison nor exploratory rebinding can reconcile
+        # different scalar route settings or total-configuration identities.
+        # Git locators and other structured inputs still get the fixed reader.
+        scalar_types = (str, int, bool, float, type(None))
+        if any(type(previous_route.get(field)) in scalar_types and type(expected) in scalar_types
+               and previous_route.get(field) != expected
+               for field, expected in current_route.items() if field not in host_paths):
+            return True
+        current_total = current_context['expected'].get('total_configuration_id')
+        if current_total and (request.get('expected') or {}).get('total_configuration_id') != current_total:
+            return True
+        if not any(isinstance(previous_route.get(field), str) and isinstance(current_route.get(field), str)
+                   and previous_route[field] != current_route[field] for field in host_paths):
+            return False
+        # The exploratory comparison can resolve Git locators, but does
+        # not normalize these two scalar paths.
+        if (resolved_root not in getattr(self, 'retired_pbs_history_roots', ())
+                or not previous_route.get('view_commit')
+                or previous_route['view_commit'] != current_route.get('view_commit')):
+            return True
+        # The ordinary exact comparison may ignore relocated host paths,
+        # but in that case all the remaining fields still have to match.
+        try:
+            cid = current_context['expected']['configuration_id']
+            previous = self.prior_route_fields(previous_route, cid)
+            expected = json.loads(json.dumps(current_context['expected'], default=str))
+            return (request.get('expected') != expected or previous['entry'] != current_context['entry']
+                    or {k: v for k, v in previous['route'].items() if k not in host_paths}
+                    != {k: v for k, v in current_route.items() if k not in host_paths})
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return False  # Preserve the normal diagnostic for malformed metadata.
+
     @staticmethod
     def prior_export_record(job):
         from .rpe_pbs_offline import independent_q3_export_record
         return independent_q3_export_record(job)
+
+    def prior_export_records(self, jobs):
+        from .rpe_pbs_offline import independent_q3_export_records
+        # Specialized readers retain their individual ownership checks.
+        if self.prior_export_record is not ConcurrentExecutor.prior_export_record:
+            return None
+        return independent_q3_export_records(jobs)
 
     def _prior_completed_receipt(self, job, receipt):
         if type(receipt.get('returncode')) is not int or receipt['returncode'] != 0 or receipt.get('signal') is not None:
@@ -944,13 +1011,16 @@ class ConcurrentExecutor(O.Executor):
         base=self.run_dir/'jobs'/method
         return sum((d/'LAUNCH.json').exists()or(d/'STARTING.json').exists()for d in base.iterdir())if base.exists()else 0
 
-    def has_job(self,proposal,*,advisory=False):
+    def has_current_job(self,proposal):
         job=self.job_dir(proposal)
         with self.state.cv:
             task=self.state.tasks.get(job)
             queued=task is not None and task.status!='CANCELLED'
         return (queued or (job/'OUTCOME.json').exists() or (job/'LAUNCH.json').exists()
-                or self.prior_job(proposal,advisory=advisory) is not None or (job/'STARTING.json').exists())
+                or (job/'STARTING.json').exists())
+
+    def has_job(self,proposal,*,advisory=False):
+        return self.has_current_job(proposal) or self.prior_job(proposal,advisory=advisory) is not None
 
     def _enqueue(self,proposal,demand=False):
         job=self.job_dir(proposal);s=self.state
@@ -1289,7 +1359,17 @@ class ConcurrentExecutor(O.Executor):
             history = getattr(self.state,'scaled_adopted_history',{}).get(self.method,{})
         restored=adopted=0
         began=time.monotonic()
-        for job in jobs:
+        for index, job in enumerate(jobs):
+            if index % 16 == 0 and self._controller_rollover_requested():
+                # Leave unread results in the ledger for the successor.
+                # Do not consume the remainder of a historical replay for
+                # an invocation that can no longer submit work.
+                with self.state.cv:
+                    self.state.scaled_completions[self.method].update(dict.fromkeys(jobs[index:]))
+                self.log(event='PBS_ROLLOVER_COMPLETION_READ_DEFERRED',
+                         examined=index, remaining=len(jobs)-index,
+                         seconds=time.monotonic()-began)
+                break
             replay=history.get(job)
             raw=(job/'OUTCOME.json').is_file()
             if not raw and replay is None:
@@ -1983,14 +2063,15 @@ class DistributedExecutor(ConcurrentExecutor):
                         if row is None:continue
                     if row['state'] not in ('CANCELLED', 'ACCEPTED'):
                         self._restore_task(row)
-            # Completed results are immutable and need no scheduler lock. Only
-            # inspect actual staged paths, never allocate their huge REQUESTs.
+            publication_started = time.monotonic()
+            # Restore accepted results before exposing the endpoint. An
+            # unchanged publication only needs its directory stamps checked.
             for row in accepted_rows:self._publish_transfer(row,startup=True)
             if self.local_cpu_history is not None:
-                for row in accepted_rows:
-                    if not row['method'].startswith('PREPARATION:'):
-                        leaf = run/'distributed/transfers'/row['job_id']/row['attempt_id']
-                        self._learn_local_q3_cpu(self.store.row(row['job_id']), leaf)
+                self._restore_local_q3_cpu(accepted_rows)
+            if self.local_pbs_horizon:
+                self.log(event='PBS_RESUME_ACCEPTED_RESTORED', accepted=len(accepted_rows),
+                         seconds=time.monotonic()-publication_started)
             if self.q3_memory_learner is not None and self.q3_memory_learner.policy:
                 from .rpe_q3_memory import observation
                 samples = []
@@ -2158,6 +2239,14 @@ class DistributedExecutor(ConcurrentExecutor):
     def alive(self, launch, job):
         if launch.get('attempt_id'): return False  # a remote PID has no controller-local meaning
         return super().alive(launch, job)
+
+    def _restore_legacy_jobs(self):
+        # Independent PBS has already accounted for accepted attempts in
+        # SQLite. Their result files are still reconciled by publication.
+        # Keep probing unregistered starts for legacy or incomplete evidence.
+        if self.local_pbs_horizon:
+            return super()._restore_legacy_jobs(accepted=self.store.accepted_resume_job_keys())
+        return super()._restore_legacy_jobs()
 
     @staticmethod
     def local_only_preparation_providers(distributed):
@@ -4726,6 +4815,15 @@ class DistributedExecutor(ConcurrentExecutor):
             # candidates together. A check does not create a reservation.
             proposals = list(proposals)
             candidates = ([choice] if choice is not None else []) + proposals
+            overlap_history = (self._independent_local_host('local')
+                               and self.distributed.get('work_conserving_search') is True
+                               and self.state.budgets.get(self.method) == 'UNLIMITED')
+            # For independent PBS prepare the bounded wave while old owners
+            # are being checked. _enqueue still revalidates every owner that
+            # could block a real reservation.
+            already_known = self.has_current_job if overlap_history else self.has_job
+            history = getattr(self, 'prior_history_inventory', None) if overlap_history else None
+            directories = tuple(base/'jobs'/self.method for base in self.prior_run_dirs) if history else ()
             checked = 0
             for proposal in candidates:
                 with self.state.cv:
@@ -4734,13 +4832,18 @@ class DistributedExecutor(ConcurrentExecutor):
                             or not self._live_readiness_has_room()):
                         break
                 # An in-memory task already answers has_job without a ledger read.
-                if (self._standby_has_task(proposal) or self.has_job(proposal)
+                if (self._standby_has_task(proposal) or already_known(proposal)
                         or not self._candidate_preparation_ready(proposal)):
+                    continue
+                job = self.job_dir(proposal)
+                # Old outcomes usually answer without starting a dry-check.
+                # Leave them to normal enqueue, including incompatible old
+                # results that have to be re-evaluated under the current route.
+                if history is not None and history.indexed_prior_job(directories, job.name):
                     continue
                 route = self.route(proposal['configuration_id'])
                 if route is None:
                     continue
-                job = self.job_dir(proposal)
                 request = self.request(proposal, job, route)
                 self._eligibility_for(request, job.name, blocking=False, prefetch=True)
                 checked += 1
@@ -4950,7 +5053,7 @@ class DistributedExecutor(ConcurrentExecutor):
             reason='ALL_PARTICIPATING_PREPARATION_HOSTS_FAIL_OR_UNCHECKED'if targets else'NO_PARTICIPATING_PREPARATION_HOST',
             host_reasons=reasons,probe_host_ids=sorted(targets))
 
-    def _pending_preparation_challenges(self, host, free_slots, *, fingerprints=None):
+    def _pending_preparation_challenges(self, host, free_slots, *, fingerprints=None, inflight=None):
         if host not in self._preparation_probe_targets():return []
         pending = self.preparation_pending.copy()
         ids = list(pending)
@@ -4975,6 +5078,11 @@ class DistributedExecutor(ConcurrentExecutor):
             for job_id in rotated[offset:offset+batch]:
                 examined += 1
                 record = pending[job_id]
+                # An identical request under an active worker check should
+                # leave room for the next candidate to be prepared.
+                request_sha = (record.get('decision') or {}).get('request_sha256')
+                if request_sha and (inflight or {}).get(job_id) == request_sha:
+                    continue
                 state = states.get(job_id, (None, None))[1]
                 if state not in (None, 'QUEUED', 'CANCELLED'):
                     continue
@@ -6337,9 +6445,9 @@ class DistributedExecutor(ConcurrentExecutor):
     def launched(self, method):
         return self.store.counts(method, started_only=True)
 
-    def has_job(self, proposal, *, advisory=False):
+    def has_current_job(self, proposal):
         row = self.store.row(self.job_dir(proposal).name)
-        return (row is not None and row['state'] != 'CANCELLED') or super().has_job(proposal,advisory=advisory)
+        return (row is not None and row['state'] != 'CANCELLED') or super().has_current_job(proposal)
 
     def _task_release(self, request, host):
         reference = self.distributed.get('required_release')
@@ -6913,7 +7021,8 @@ class DistributedExecutor(ConcurrentExecutor):
             self._refresh_resume_q3_rechecks(host)
         mark("resume_q3_rechecks")
         if may_probe and self._independent_local_host(host):
-            pending_challenges = self._pending_preparation_challenges(host, probe_slots, fingerprints=fingerprints)
+            pending_challenges = self._pending_preparation_challenges(host, probe_slots, fingerprints=fingerprints,
+                                                                     inflight=inflight)
         else:
             pending_challenges = self._pending_preparation_challenges(host, probe_slots) if may_probe else []
         if (may_probe and self._independent_local_host(host)
@@ -6922,7 +7031,7 @@ class DistributedExecutor(ConcurrentExecutor):
                      and not self._host_has_executing_q3(host, owned))):
             # At saturation keep the next bounded metadata wave available;
             # the worker limits actual concurrent checks by its CPU/RAM.
-            lookahead = max(1,min(self._host_readiness_limit(host), host_capacity or 1)) if not new_slots else 1
+            lookahead = max(1, min(self._host_readiness_limit(host), max(new_slots, host_capacity or 1)))
             pending_challenges = self._independent_q3_challenge(
                 host, fingerprints, limit=lookahead, **({'inflight': inflight} if inflight else {})
             ) + pending_challenges
@@ -7711,19 +7820,53 @@ class DistributedExecutor(ConcurrentExecutor):
                     worker_transfer_seconds=value.get('transfer_seconds'))
             return dict(ok=True, duplicate=duplicate)
 
-    def _learn_local_q3_cpu(self, row, transfer):
+    def _local_q3_cpu_sample(self, row, transfer):
         if self.local_cpu_history is None or row['host_id'] != 'local':
-            return
-        from .rpe_host_profiles import accepted_q3_cpu_sample, q3_measurement_host, record_q3_cpu_samples
+            return None
+        from .rpe_host_profiles import accepted_q3_cpu_sample, q3_measurement_host
         try:
             policy_host = q3_measurement_host(self.distributed['local_worker'])
-            sample = accepted_q3_cpu_sample(row, transfer, policy_host)
-            if sample is not None:
-                record_q3_cpu_samples(self.local_cpu_history, [sample])
+            return accepted_q3_cpu_sample(row, transfer, policy_host)
         except FileNotFoundError:
-            pass
+            return None
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             self.log(event='Q3_CPU_OBSERVATION_FAILED', job_id=row['job_id'], reason=str(error))
+            return None
+
+    def _record_local_q3_cpu(self, samples):
+        from .rpe_host_profiles import record_q3_cpu_samples
+        if samples:
+            try:
+                record_q3_cpu_samples(self.local_cpu_history, samples)
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+                self.log(event='Q3_CPU_OBSERVATION_FAILED', job_id=samples[0]['job_id'],
+                         count=len(samples), reason=str(error))
+
+    def _learn_local_q3_cpu(self, row, transfer):
+        sample = self._local_q3_cpu_sample(row, transfer)
+        if sample is not None:
+            self._record_local_q3_cpu([sample])
+
+    def _restore_local_q3_cpu(self, accepted_rows):
+        transfers = self.run_dir/'distributed/transfers'
+        # Preparation and archived transfers with no CPU receipt cannot
+        # contribute measurements. Avoid decoding their requests at startup.
+        leaves = {}
+        for row in accepted_rows:
+            if row['host_id'] != 'local' or row['method'].startswith('PREPARATION:'):
+                continue
+            leaf = transfers/row['job_id']/row['attempt_id']
+            if (leaf/'Q3_EXECUTION_RESOURCES.json').is_file():
+                leaves[row['job_id']] = leaf
+        ids = iter(leaves)
+        from itertools import islice
+        while batch := list(islice(ids, 64)):
+            rows = self.store.rows_for(batch)
+            samples = []
+            for job in batch:
+                if job in rows and (sample := self._local_q3_cpu_sample(rows[job], leaves[job])) is not None:
+                    samples.append(sample)
+            self._record_local_q3_cpu(samples)
 
     def _learn_q3_memory(self,row,transfer):
         if self.q3_memory_learner is None or not self.q3_memory_learner.policy:
@@ -7930,11 +8073,16 @@ class DistributedExecutor(ConcurrentExecutor):
         if row and self._technical_q3_waiting(row, job):
             return dict(status='DISPATCH_PENDING', reason='Q3_TECHNICAL_RECOVERY_PENDING',
                         job_id=job.name, calls=0)
-        has_job = self.has_job(proposal)
         with self.state.cv:
             revision = getattr(self.state, 'probe_revision', 0)
-            if (not has_job and not self._budget_reserved() and not self._demand_has_queue_room()):
-                return dict(status='DISPATCH_PENDING', reason='Q3_QUEUE_WINDOW_FULL', job_id=job.name, calls=0)
+            crowded = ((row is None or row['state'] == 'CANCELLED')
+                       and not self._budget_reserved() and not self._demand_has_queue_room())
+        # Normal enqueue already verifies prior ownership. Only check here
+        # when an existing owner would let this head pass a full queue.
+        if crowded and not self.has_job(proposal):
+            with self.state.cv:
+                if not self._budget_reserved() and not self._demand_has_queue_room():
+                    return dict(status='DISPATCH_PENDING', reason='Q3_QUEUE_WINDOW_FULL', job_id=job.name, calls=0)
         task = self._enqueue_demand(proposal)
         if task is _CHECK_PENDING or (task and not task.event.is_set()):
             return dict(status='DISPATCH_PENDING', reason='Q3_PREFLIGHT_OR_RESULT_PENDING',

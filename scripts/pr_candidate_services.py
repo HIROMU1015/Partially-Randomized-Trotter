@@ -5,8 +5,10 @@ Numerical signal and compile work is delegated to the separate fixed workers.
 """
 import argparse
 import ast
+from contextlib import contextmanager
 from copy import deepcopy
 from fractions import Fraction
+from functools import lru_cache, partial
 import importlib.util
 import hashlib
 import json
@@ -17,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT=Path(globals().get('FIXED_RUN_CODE_ROOT', Path(__file__).resolve().parents[1])).resolve()
 if hasattr(sys,'set_int_max_str_digits'):sys.set_int_max_str_digits(0)
@@ -73,6 +76,34 @@ def max_width_api():
     return importlib.import_module(name+'.pr_df_max_width')
 
 
+@contextmanager
+def _fixed_df_candidate_ids(configuration):
+    """Load the identical candidate-ID function once for a metadata invocation."""
+    maximum = max_width_api()
+    if not maximum.selected(configuration):
+        yield
+        return
+    common = maximum.A.common
+    root = Path(common.__file__).resolve().parents[2]
+    name = 'scripts/h46_long_time_signal.py'
+    path = root / name
+    source = configuration['spec']['A_release']
+    try:
+        raw = path.read_bytes()
+        fixed = subprocess.check_output(['git', 'show', source+':'+name], cwd=ROOT)
+    except (OSError, subprocess.SubprocessError):
+        yield
+        return
+    if raw != fixed:
+        yield
+        return
+    node = next(n for n in ast.parse(raw).body if isinstance(n, ast.FunctionDef) and n.name == 'cid')
+    scope = {'json': json, 'hashlib': hashlib}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec'), scope)
+    with patch.object(common, 'candidate_id', scope['cid']):
+        yield
+
+
 def df_extension():
     path = Path(__file__).resolve().parents[1]/'src/trottertracks/pr_df_descriptor_extension.py'
     spec=importlib.util.spec_from_file_location('_df_supplied_descriptor',path)
@@ -124,9 +155,86 @@ def index_reissued_df_packet(entry, source, packet):
         entry.reader.read = reader
 
 
-def validated_packet_index(entry, source, cache_dir, scope, *, mixed_inventory=False):
-    entry.saved = [source]
-    entry._index = None
+def saved_packet_blobs(reader, inventory):
+    """Observe the current immutable packet blobs in one Git request."""
+    root = getattr(reader, 'root', None)
+    if root is None or os.environ.get('GIT_REPLACE_REF_BASE'):
+        return {}
+    locators = dict.fromkeys((source['commit'], source['path']) for source in inventory
+                            if fixed_locator(source) and isinstance(source['path'], str)
+                            and not any(c in source['path'] for c in '\r\n\x00'))
+    if not locators:
+        return {}
+    env = dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0')
+    try:
+        if subprocess.check_output(['git', 'for-each-ref', '--count=1', 'refs/replace'], cwd=root, env=env):
+            return {}  # Retain the fixed reader's own semantics for replacements.
+        payload = ''.join(f'{commit}:{path}\n' for commit, path in locators).encode()
+        raw = subprocess.check_output(['git', 'cat-file', '--batch-check=%(objectname) %(objecttype)'],
+                                      cwd=root, env=env, input=payload)
+        return {key: parts[0].decode() for key, line in zip(locators, raw.splitlines(), strict=True)
+                if len(parts := line.split()) == 2 and parts[1] == b'blob'}
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return {}  # Report missing or invalid packets through the ordinary reader.
+
+
+@contextmanager
+def _batch_fixed_documents(reader):
+    """Use the fixed Reader's selectors and validation with one Git pack reader."""
+    original = getattr(reader, 'document', None)
+    root = getattr(reader, 'root', None)
+    if original is None or root is None:
+        yield
+        return
+    try:
+        git = subprocess.Popen(['git', 'cat-file', '--batch'], cwd=root,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    except OSError:
+        yield
+        return
+    usable = True
+
+    @lru_cache(maxsize=128)
+    def document(commit, path):
+        nonlocal usable
+        expression = commit + ':' + path
+        if (not usable or not fixed_locator(dict(commit=commit, path=path))
+                or any(c in expression for c in '\r\n\x00')):
+            return original(commit, path)
+        try:
+            git.stdin.write(expression.encode() + b'\n')
+            git.stdin.flush()
+            header = git.stdout.readline().split()
+            if len(header) == 3:
+                size = int(header[2])
+                if size < 0:
+                    raise ValueError('Invalid fixed Git blob size')
+                payload = git.stdout.read(size)
+                if len(payload) != size or git.stdout.read(1) != b'\n':
+                    raise ValueError('Truncated fixed Git blob')
+                if header[1] == b'blob':
+                    return json.loads(payload)
+            elif not header or header[-1] != b'missing':
+                usable = False
+        except (OSError, ValueError):
+            usable = False
+        return original(commit, path)
+
+    reader.document = document
+    try:
+        yield
+    finally:
+        reader.document = original
+        git.stdin.close()
+        git.stdout.close()
+        try:
+            git.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            git.kill()
+            git.wait()
+
+
+def _index_packet(entry, source, *, mixed_inventory):
     packet = entry.reader.read(source)
     # DF's fixed validator expects the assembled top-level means bundle.
     # Pauli packets use a different envelope and must not reach that validator
@@ -140,7 +248,7 @@ def validated_packet_index(entry, source, cache_dir, scope, *, mixed_inventory=F
         if mixed_inventory and (method in ('PR_PAULI', 'FULL_PF', 'TRUNCATED_PF')
                 or (method is None and (schema == 'PAULI_SIGNAL_PACKET_V1'
                     or re.fullmatch(r'A_PAULI_LD\d+_ALL_ROUND_SIGNAL_HANDOFF', kind)))):
-            return {}
+            return {}, True
     if (not isinstance(packet, dict) or 'PAULI' in labels
             or packet.get('method') in ('FULL_PF', 'TRUNCATED_PF')
             or not isinstance(packet.get('configuration_source'), dict)
@@ -149,65 +257,103 @@ def validated_packet_index(entry, source, cache_dir, scope, *, mixed_inventory=F
         raise ValueError('DF_SAVED_BUNDLE_EXPECTED: saved_df_bundles requires a DF bundle with configuration_source and top-level means: '+str(source))
     if any('df_closure_screening' in ((mean.get('uncertainty') or {}).get('numerical_observations') or {})
            for mean in packet['means']):
-        return {}
+        return {}, True
     if any('horizon_origin' in mean for mean in packet['means']):
-        return index_reissued_df_packet(entry, source, packet)
-    if cache_dir is None or not fixed_locator(source):
-        return entry.saved_index()
-    cache_dir = Path(cache_dir)
-    key = hashlib.sha256(json.dumps([scope, source], sort_keys=True).encode()).hexdigest()
-    path = cache_dir / (key + '.json')
+        return index_reissued_df_packet(entry, source, packet), False
+    index = entry.saved_index()
+    fixed = (fixed_locator(packet['configuration_source'])
+             and all(fixed_locator(mean['source']) for mean in packet['means']))
+    return index, fixed
+
+
+def _read_packet_index(path, key, packet_blob):
     try:
         saved = json.loads(path.read_bytes())
-        if saved['key'] == key and isinstance(saved['index'], dict):
+        if saved['key'] == key and saved['packet_blob'] == packet_blob and isinstance(saved['index'], dict):
             return saved['index']
     except (OSError, ValueError, TypeError, KeyError):
         pass
-    index = entry.saved_index()
-    if not (fixed_locator(packet['configuration_source'])
-            and all(fixed_locator(mean['source']) for mean in packet['means'])):
+    return None
+
+
+def validated_packet_index(entry, source, cache_dir, scope, *, mixed_inventory=False, packet_blob=None):
+    entry.saved = [source]
+    entry._index = None
+    if cache_dir is None or packet_blob is None or not fixed_locator(source):
+        return _index_packet(entry, source, mixed_inventory=mixed_inventory)[0]
+
+    cache_dir = Path(cache_dir)
+    scope_key = hashlib.sha256(json.dumps([scope, mixed_inventory], sort_keys=True).encode()).hexdigest()
+    key = hashlib.sha256(json.dumps([scope_key, source], sort_keys=True).encode()).hexdigest()
+    path = cache_dir / (key + '.json')
+    if (index := _read_packet_index(path, key, packet_blob)) is not None:
         return index
     try:
+        import fcntl
         cache_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode='w', dir=cache_dir, delete=False) as out:
+        lock = (cache_dir / (scope_key + '.lock')).open('a+b')
+    except (ImportError, OSError):
+        return _index_packet(entry, source, mixed_inventory=mixed_inventory)[0]
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError:
+            return _index_packet(entry, source, mixed_inventory=mixed_inventory)[0]
+        # Share validation of the same immutable packet across candidate plans.
+        if (index := _read_packet_index(path, key, packet_blob)) is not None:
+            return index
+        index, cacheable = _index_packet(entry, source, mixed_inventory=mixed_inventory)
+        if cacheable:
             try:
-                json.dump(dict(key=key, index=index), out, allow_nan=False)
-                out.flush()
-                Path(out.name).replace(path)
-            finally:
-                Path(out.name).unlink(missing_ok=True)
-    except OSError:
-        pass  # The original fixed validation remains authoritative.
-    return index
+                with tempfile.NamedTemporaryFile(mode='w', dir=cache_dir, delete=False) as out:
+                    try:
+                        json.dump(dict(key=key, index=index, packet_blob=packet_blob), out, allow_nan=False)
+                        out.flush()
+                        Path(out.name).replace(path)
+                    finally:
+                        Path(out.name).unlink(missing_ok=True)
+            except OSError:
+                pass  # The fixed validation completed; only caching failed.
+        return index
 
 
 def scope_df_saved_index(entry, configuration, *, cache_dir=None, scope=None):
     """Use the fixed validator for every packet before comparing duplicates."""
     wanted = {entry.physical_key(job): job['m'] for job in entry.runtime.jobs(configuration)}
     inventory = list(entry.saved)
+    blobs = {}
     if cache_dir is not None:
         scope = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+        blobs = saved_packet_blobs(entry.reader, inventory)
     selected, alternatives, differences, first_records = {}, {}, {}, {}
+    relevant_packets = []
     try:
-        for source in inventory:
-            for key, item in validated_packet_index(entry, source, cache_dir, scope, mixed_inventory=True).items():
-                if key not in wanted:
-                    continue
-                first = selected.setdefault(key, item)
-                evidence = alternatives.setdefault(key, [])
-                if item in evidence:
-                    continue
-                evidence.append(item)
-                if first['source'] != item['source']:
-                    if key not in first_records:
-                        first_records[key] = entry.reader.read(first['source'])
-                    fields = df_record_differences(first_records[key], entry.reader.read(item['source']))
-                    if fields:
-                        differences.setdefault(key, set()).update(fields)
+        with _batch_fixed_documents(entry.reader):
+            for source in inventory:
+                packet_blob = blobs.get((source.get('commit'), source.get('path'))) if fixed_locator(source) else None
+                index = validated_packet_index(entry, source, cache_dir, scope, mixed_inventory=True,
+                                               packet_blob=packet_blob)
+                if wanted.keys() & index.keys():
+                    relevant_packets.append(source)
+                for key, item in index.items():
+                    if key not in wanted:
+                        continue
+                    first = selected.setdefault(key, item)
+                    evidence = alternatives.setdefault(key, [])
+                    if item in evidence:
+                        continue
+                    evidence.append(item)
+                    if first['source'] != item['source']:
+                        if key not in first_records:
+                            first_records[key] = entry.reader.read(first['source'])
+                        fields = df_record_differences(first_records[key], entry.reader.read(item['source']))
+                        if fields:
+                            differences.setdefault(key, set()).update(fields)
     finally:
         entry.saved = inventory
         entry._index = None
     entry._index = {key: item for key, item in selected.items() if key not in differences}
+    entry._checked_packet_selection = relevant_packets
     return {wanted[key]: dict(m=wanted[key], physical_key=key, differing_fields=sorted(fields),
                               sources=alternatives[key])
             for key, fields in differences.items()}
@@ -468,6 +614,13 @@ def df_entry(tail_descriptor=None,saved_bundles=(),configuration=None,cache_dir=
             return dict(original_plan(config), terminal_reference=terminal_reference)
 
         entry.plan = terminal_plan
+    else:
+        provider = runtime.provider
+        # Each fixed lookup applies its usual binding and time checks. Share
+        # only the immutable reference document across the rounds of this plan.
+        runtime.provider = SimpleNamespace(**vars(provider))
+        runtime.provider.saved_h4_reference = partial(provider.saved_h4_reference,
+                                                        store=runtime.common.SavedArtifacts(ROOT))
     if configuration is not None and not entry._support(configuration):
         scope = None
         if cache_dir is not None:
@@ -478,6 +631,8 @@ def df_entry(tail_descriptor=None,saved_bundles=(),configuration=None,cache_dir=
                             for view in views)):
                 scope = dict(views=[subprocess.check_output(['git','rev-parse','HEAD'],cwd=view,text=True).strip()
                                     for view in views], descriptor=tail_descriptor,
+                             mapper=(configuration['spec'].get('A_release')
+                                     if max_width_api().selected(configuration) else None),
                              caller=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                              extension=hashlib.sha256((ROOT/'src/trottertracks/pr_df_descriptor_extension.py').read_bytes()).hexdigest(),
                              validated_metadata=entry.info)
@@ -643,23 +798,33 @@ def main():
 
     if a.mode=='df-generate':value=df_generate(r)
     elif a.mode=='df-plan':
-        config=read(r['configuration']);value=signal_entry(config).plan(config)
+        config=read(r['configuration'])
+        with _fixed_df_candidate_ids(config):
+            entry=signal_entry(config);value=entry.plan(config)
+        bundles = r.get('saved_bundles', [])
+        if hasattr(entry, '_checked_packet_selection') and all(fixed_locator(bundle) for bundle in bundles):
+            value['matching_saved_packets'] = dict(packets=entry._checked_packet_selection,
+                inventory_sha256=hashlib.sha256(json.dumps(bundles, sort_keys=True).encode()).hexdigest())
     elif a.mode=='df-stage':
         config = read(r['configuration'])
         obtained = {int(m): source for m, source in r.get('obtained', {}).items()}
-        arguments = (signal_entry(config), config, ROOT/r['directory'], obtained, r.get('obtained_request'))
         parent = r.get('horizon_parent')
-        value = stage_df_horizon(*arguments, parent) if parent else stage_df_signals(*arguments)
+        with _fixed_df_candidate_ids(config):
+            arguments = (signal_entry(config), config, ROOT/r['directory'], obtained, r.get('obtained_request'))
+            value = stage_df_horizon(*arguments, parent) if parent else stage_df_signals(*arguments)
     elif a.mode=='df-rebind-horizon':
         config = read(r['configuration_source'])
-        value = stage_df_horizon(signal_entry(config), config, ROOT/r['directory'], {}, None,
-                                 r['horizon_parent'], saved_child=r['packet'])
+        with _fixed_df_candidate_ids(config):
+            value = stage_df_horizon(signal_entry(config), config, ROOT/r['directory'], {}, None,
+                                     r['horizon_parent'], saved_child=r['packet'])
     elif a.mode=='df-bundle':
         configuration = r['configuration_source']
-        entry = signal_entry(read(configuration))
+        config = read(configuration)
         raw = {int(m): source for m, source in r['raw_sources'].items()}
         parent = r.get('horizon_parent')
-        value = assemble_df_horizon(entry, configuration, raw, parent) if parent else entry.assemble(configuration, raw)
+        with _fixed_df_candidate_ids(config):
+            entry = signal_entry(config)
+            value = assemble_df_horizon(entry, configuration, raw, parent) if parent else entry.assemble(configuration, raw)
     elif a.mode=='df-price-design':
         spec=importlib.util.spec_from_file_location('_df_candidate_price_design',ROOT/'scripts/run_pr_df_candidate_prices.py')
         helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)

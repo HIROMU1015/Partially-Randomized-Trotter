@@ -108,10 +108,20 @@ def equivalent_df_descriptor(config, base):
 def write_width_report(run, cli, spec, result, optimizer_source, *, owner=None):
     import fcntl
 
-    path = run/'ROUND_REPORT_BOUNDS_V1.json'
+    bounds_path = run/'ROUND_REPORT_BOUNDS_V1.json'
+    # Publishing another candidate advances the evidence checkout's HEAD.
+    # Directed rounding depends on the report encoder and exact input pair.
+    encoder = None
+    if entry := getattr(cli.slim, '__code__', None):
+        try:
+            encoder = hashlib.sha256(Path(entry.co_filename).read_bytes()).hexdigest()
+        except OSError:
+            pass
     try:
-        document = O.load_json(path) if path.is_file() else {}
-        cache = document.get('bounds', {}) if document.get('source') == optimizer_source else {}
+        document = O.load_json(bounds_path) if bounds_path.is_file() else {}
+        saved_encoder = document.get('encoder_sha256')
+        same_encoder = (saved_encoder == encoder if saved_encoder else document.get('source') == optimizer_source)
+        cache = document.get('bounds', {}) if same_encoder else {}
     except (OSError, ValueError, AttributeError):
         cache = {}
     if not isinstance(cache, dict):
@@ -130,8 +140,13 @@ def write_width_report(run, cli, spec, result, optimizer_source, *, owner=None):
         summary = json.dumps(O.jsonable(summary), ensure_ascii=False, separators=(',', ':'))
     with (run/'ROUND_REPORT.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if owner is not None and O.load_json(run/'NORMAL_DRIVER.json').get('pid') != owner:
-            return
+        if owner is not None:
+            owner_file, owner_pid = owner if isinstance(owner, tuple) else ('NORMAL_DRIVER.json', owner)
+            try:
+                if O.load_json(run/owner_file).get('pid') != owner_pid:
+                    return
+            except (OSError, ValueError):
+                return  # A retired background renderer cannot publish.
         with cli.round_phase(run, 'WIDTH_RESULT_WRITE'):
             partitioned = (run/'PBS_PARTITION_PLAN.json').is_file()
             path = run/('ROUND_RESULT_CENTRAL.json' if partitioned else 'ROUND_RESULT.json')
@@ -146,7 +161,7 @@ def write_width_report(run, cli, spec, result, optimizer_source, *, owner=None):
         del summary
         if cache:
             from trottertracks.rpe_q3_coordinator import atomic_json
-            atomic_json(run/'ROUND_REPORT_BOUNDS_V1.json', dict(source=optimizer_source, bounds=cache))
+            atomic_json(bounds_path, dict(source=optimizer_source, encoder_sha256=encoder, bounds=cache))
         with cli.round_phase(run, 'WIDTH_METHOD_TABLE'):
             path = run/('PER_METHOD_CENTRAL.csv' if partitioned else 'PER_METHOD.csv')
             staging = path.with_suffix('.csv.tmp')
@@ -2303,6 +2318,7 @@ class WidthDriver:
                             busy = {by_point[id(p)] for p in active.values()}
                             used = Counter(method for method, _ in busy)
                             limit_now=max_active
+                            waiting_dependency = False
                             if self.spec.get('search_overrides',{}).get('controller_parallel') is True:
                                 # Already running metadata/worker attempts are
                                 # preserved; throttle only new candidate
@@ -2321,6 +2337,9 @@ class WidthDriver:
                                     split = resolved
                                     by_point[id(point)] = (method, split)
                                 if used[method] >= lanes[method] or (method, split) in busy:
+                                    if (dynamic_dependencies is not None and used[method] < lanes[method]
+                                            and (method, split) in busy):
+                                        waiting_dependency = True
                                     backlog.append(point)
                                     continue
                                 active[pools[method].submit(prepare_points, [point])] = point
@@ -2343,8 +2362,10 @@ class WidthDriver:
                                             continue
                                 break
                             if active:
+                                # A shared descriptor can become available while its
+                                # producer still owns a long signal or price task.
                                 finished, _ = wait(active, return_when=FIRST_COMPLETED,
-                                                   timeout=1 if watching else None)
+                                                   timeout=1 if watching or waiting_dependency else None)
                                 for task in finished:
                                     point = active.pop(task)
                                     task.result()
@@ -2710,6 +2731,13 @@ class WidthDriver:
     def batch(self, prepare_during=False):
         # Same V2/Executor and risk contract as the old ordinary round entry.
         # Completion selects no new designs here: the width planner already did.
+        from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run, defer_rollover_reports
+
+        def rollover_requested():
+            return controller_rollover_for_run(self.run)
+
+        if rollover_requested():
+            return None
         problem=self.batch_problem()
         search=dict(problem['search'],**self.spec.get('search_overrides',{}))
         exploratory=search.get('exploratory_cost') is True
@@ -2742,7 +2770,7 @@ class WidthDriver:
             if not exploratory or not hasattr(comp, 'refresh_exploratory_prices'):
                 return
             kwargs = {}
-            if (startup and search.get('controller_parallel') is True
+            if (search.get('controller_parallel') is True
                     and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'):
                 from trottertracks.rpe_q3_resources import controller_metadata_workers
                 kwargs = dict(workers=controller_metadata_workers(concurrent_producers=3),
@@ -2756,8 +2784,9 @@ class WidthDriver:
                 comp.refresh_exploratory_prices(selected_keys=accepted_keys() - {None}, configuration_ids=ids, **kwargs)
             else:
                 comp.refresh_exploratory_prices(**kwargs)
-            if startup and kwargs:
-                self.log(event='PBS_INITIAL_PRICE_REFRESH', seconds=time.monotonic()-began,workers=kwargs['workers'])
+            if kwargs:
+                self.log(event='PBS_INITIAL_PRICE_REFRESH' if startup else 'PBS_BATCH_PRICE_REFRESH',
+                         seconds=time.monotonic()-began,workers=kwargs['workers'])
         def install_ready(current_routes, snapshot=False):
             accepted=accepted_keys()
             if snapshot and hasattr(comp,'install_snapshot_delta'):
@@ -2780,14 +2809,30 @@ class WidthDriver:
                     p['evaluation_configuration_id']=canonical
                     self.checkpoint_point(p)
             return current_routes
-        refresh_selected_prices(startup=True)
-        base=None
-        if (prepare_during and search.get('controller_parallel') is True
-                and hasattr(comp,'restore_cycle_installation')):
+        independent = os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+        reuse_installation = (prepare_during and search.get('controller_parallel') is True
+                              and hasattr(comp, 'restore_cycle_installation'))
+        prior_installation = getattr(self, '_cycle_installation_cache', None)
+        if independent and reuse_installation and prior_installation is None:
+            from concurrent.futures import ThreadPoolExecutor
+            from trottertracks.rpe_q3_resources import controller_metadata_workers
+
+            keys = accepted_keys()
+            records = [dict(r) for r in comp.state['records'].values() if r.get('key') in keys]
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-startup-inputs') as pool:
+                warmed = pool.submit(comp.prefetch_install_inputs, records,
+                                     controller_metadata_workers(concurrent_producers=3))
+                refresh_selected_prices(startup=True)
+                warmed.result()
+        else:
+            refresh_selected_prices(startup=True)
+        install_began = time.monotonic()
+        base = None
+        if reuse_installation:
             base=comp.installation_base(context,problem,routes)
             keys=accepted_keys()
             records=[r for r in comp.state['records'].values() if r.get('key') in keys]
-            restored=comp.restore_cycle_installation(base,context,records,getattr(self,'_cycle_installation_cache',None))
+            restored=comp.restore_cycle_installation(base,context,records,prior_installation)
             if restored is not None:
                 routes,persisted_installs=restored
                 self.log(event='CONTROLLER_CYCLE_READY_INSTALL_REUSED',records=len(persisted_installs))
@@ -2798,14 +2843,20 @@ class WidthDriver:
             self._cycle_installation_cache=comp.capture_cycle_installation(base,context,routes,persisted_installs,records)
         else:self._cycle_installation_cache=None
         O.apply_published(context['candidates'],routes, exploratory=exploratory)
+        if independent:
+            self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='ready_route_installation',
+                     seconds=time.monotonic()-install_began)
         options=self.spec.get('executor',{})
-        launched={m:sum((job/'LAUNCH.json').exists()or(job/'STARTING.json').exists()
-            for job in(self.run/'jobs'/m).glob('*'))for m in self.methods}
-        budgets={m:launched[m]+self.a.batch for m in self.methods}
-        for method,budget in budgets.items():
+        budgets = {}
+        for method in self.methods:
             maximum=self.spec.get('max_new_q3_per_method',{}).get(method)
-            if maximum=='UNLIMITED' and getattr(self,'rule_stop',False):budgets[method]='UNLIMITED'
-            elif maximum not in(None,'UNLIMITED'):budgets[method]=min(budget,maximum)
+            if maximum == 'UNLIMITED' and getattr(self, 'rule_stop', False):
+                budgets[method] = 'UNLIMITED'
+                continue
+            launched = sum((job/'LAUNCH.json').exists() or (job/'STARTING.json').exists()
+                           for job in (self.run/'jobs'/method).glob('*'))
+            budget = launched + self.a.batch
+            budgets[method] = budget if maximum in (None, 'UNLIMITED') else min(budget, maximum)
         if getattr(self,'rule_stop',False):
             search['max_steps_per_method']=self.spec.get('max_steps_per_method')
             search['work_slice_steps']=W.settings(self.wide)['per_decision']
@@ -2845,7 +2896,10 @@ class WidthDriver:
             active_spec['pf_completion'] = dict(active_spec.get('pf_completion') or pf_settings,
                                                 max_candidates=controller_metadata_workers(concurrent_producers=3),
                                                 refill_candidate_preparation=True)
+        executor_began = time.monotonic()
         executor,optimize = self.cycle_executor(routes, context['expected'], problem, active_spec, budgets)
+        if independent:
+            self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='executor', seconds=time.monotonic()-executor_began)
         # Keep the bounded history inventory when a nonpersistent caller
         # still needs a new executor or a normal cycle reuses the existing one.
         inventory = getattr(executor, 'prior_history_inventory', None)
@@ -2863,7 +2917,10 @@ class WidthDriver:
             self.run_pbs_manager = manager
         preparation_pool=None
         close_accepted_recovery=None
+        result = {}
         try:
+            if rollover_requested():
+                return None
             # Use the normal producers and their ownership checks for in-scope recovery
             # inputs. An old ID alone cannot introduce another design or horizon.
             holds = getattr(executor, 'prior_q3_holds', ())
@@ -2899,6 +2956,7 @@ class WidthDriver:
                     shortlist = price_targets()
                     active_spec['exploratory_price_candidates'] = [
                         cid for method in ('FULL_PF','TRUNCATED_PF') for cid in shortlist.get(method, ())]
+            runtime_began = time.monotonic()
             runtime=K.CLI.preparation_runtime(executor,self.run,active_spec)
             if runtime is not None:
                 comp.bind_stage_executor(runtime)
@@ -2917,6 +2975,9 @@ class WidthDriver:
                     dict(scaled_settings(search['scaled_shots']), exploratory_cost=exploratory), problem['rpe']['M'])
                 if early:
                     save_horizon_preparation(self.run/'HORIZON_PREPARATION.json', early, runtime.executor.store)
+            if independent:
+                self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='preparation_recovery',
+                         seconds=time.monotonic()-runtime_began)
             def user_stopped():
                 return (self.run/'STOP_REQUESTED.json').exists()
 
@@ -2965,10 +3026,14 @@ class WidthDriver:
                     with executor.state.cv:
                         executor.state.cv.notify_all()
 
+                def preparation_stopped():
+                    return stop_preparation.is_set() or rollover_requested()
+
                 executor.state.failure_callback=lambda error:stop_preparing()
-                comp.stop_requested=stop_preparation.is_set
+                comp.stop_requested=preparation_stopped
+                comp.metadata_stop_requested=lambda:stop_preparation.is_set() or user_stopped()
                 supports_stop='stop_requested'in inspect.signature(self.complete_points).parameters
-                prepare_options = {'stop_requested': stop_preparation.is_set} if supports_stop else {}
+                prepare_options = {'stop_requested': preparation_stopped} if supports_stop else {}
                 # Overlap mode has producer lanes even when late READY
                 # streaming is disabled. Prices must not yield every selector.
                 live_price_watch = bool(live_price)
@@ -2987,9 +3052,14 @@ class WidthDriver:
                               (13 in scaled_settings(search['scaled_shots'])['M']
                                or (exploratory and shortlist.get('PR_DF'))) else None)
                 parallel_families = runtime is not None and search.get('controller_parallel') is True
+                warm_history = (independent and reuse_installation and prior_installation is None
+                                and hasattr(comp, 'prefetch_preparation_history'))
                 preparation_pool=ThreadPoolExecutor(max_workers=1 + bool(pf_enabled)
-                    + bool(df_context is not None or live_price_watch and df_enabled()) + parallel_families)
+                    + bool(df_context is not None or live_price_watch and df_enabled()) + parallel_families
+                    + warm_history)
                 stopped = lambda: stop_preparation.is_set() or user_stopped()
+                if warm_history:
+                    preparation_pool.submit(comp.prefetch_preparation_history, stop_requested=stopped)
                 notify_df = prepare_options.get('announce_ready')
                 df_future = None
                 if df_context is not None:
@@ -3237,9 +3307,19 @@ class WidthDriver:
                         df_future.result(); df_future = None
                     if pf_future is not None and pf_future.done():
                         install_pf()
+                    if rollover_requested():
+                        stop_preparing()
+                        return False
                     return refill_price_work()
 
                 def optimize_with_price_watch(options):
+                    if independent:
+                        # Fit unserved prepared points into the first history
+                        # windows. The selectors still check their prior results
+                        # and decide eligibility and priority in the usual way.
+                        search['prior_history_first_ready'] = tuple(
+                            cid for p in self.state['points'] if p['status']=='REGISTERED' and p.get('best') is None
+                            for cid in (p.get('configuration_id'),p.get('evaluation_configuration_id')) if cid)
                     arguments = dict(context=snapshot_context(context) if live_price_watch else context,
                         methods=self.methods, initial=self.spec.get('initial','all'),max_new=budgets,
                         executor=executor,science_approved=self.spec.get('science_approved') is True,**options)
@@ -3267,6 +3347,8 @@ class WidthDriver:
                         install_pf()
                         can_search=any(c['ready']for c in context['candidates'])
                         self.log(event='PF_READY_INSTALLED_DURING_PREPARATION',pr_pending=not pending.done())
+                    if rollover_requested():
+                        break
                     if can_search:
                         if any(hold.get('replay_exact') is True for hold in getattr(executor, 'prior_q3_holds', ())):
                             executor.replay_prior_q3(wait=False)
@@ -3279,6 +3361,8 @@ class WidthDriver:
                             pending.result()
                             if df_future is not None:
                                 df_future.result()
+                            break
+                        if rollover_requested():
                             break
                     live_refill = refill_price_work()
                     if pending.done():
@@ -3310,18 +3394,23 @@ class WidthDriver:
                         producers=[f for f in (pending,pf_future,df_future,bootstrap) if f is not None and not f.done()]
                         wait(producers,timeout=1,return_when=FIRST_COMPLETED)
                 # No other thread now changes Completion or its registry.
-                refresh_selected_prices()
-                routes=install_ready(routes);executor.routes=routes;executor.expected=context['expected']
-                if pf_future is not None:
-                    install_pf()
-                O.apply_published(context['candidates'],routes, exploratory=exploratory)
-            if not prepare_during:
+                if not rollover_requested():
+                    refresh_selected_prices()
+                    routes=install_ready(routes);executor.routes=routes;executor.expected=context['expected']
+                    if pf_future is not None:
+                        install_pf()
+                    O.apply_published(context['candidates'],routes, exploratory=exploratory)
+            if not prepare_during and not rollover_requested():
                 prepare_df(context['candidates'])
                 if horizon_keys:
                     routes=install_ready(routes)
                     executor.routes=routes;executor.expected=context['expected']
                     O.apply_published(context['candidates'],routes, exploratory=exploratory)
-            if interim and O.shared_stop(interim):result=interim
+            if rollover_requested():
+                if not interim or defer_rollover_reports(interim):
+                    return None
+                result = interim
+            elif interim and O.shared_stop(interim):result=interim
             else:
                 with K.CLI.round_phase(self.run,'WIDTH_SEARCH_AND_Q3'):
                     if prepare_during and live_price_watch:
@@ -3339,14 +3428,16 @@ class WidthDriver:
                             science_approved=self.spec.get('science_approved')is True,
                             **(dict(on_feasible=live_price.observe, price_work_pending=live_price.pending.is_set)
                                if live_price else {}))
+            if rollover_requested() and defer_rollover_reports(result):
+                return None
             actionable = any(req['kind'] != 'HORIZON_INPUTS_MISSING'
                              for r in result.values() for req in r.get('input_requests', []))
-            if not O.shared_stop(result) and actionable:
+            if not rollover_requested() and not O.shared_stop(result) and actionable:
                 from trottertracks.pr_candidate_completion import continue_selected_preparation
                 with K.CLI.round_phase(self.run,'WIDTH_PREPARATION_CONTINUATION'):
                     result=continue_selected_preparation(ROOT,dict(problem,search=search),context,
                         active_spec,self.run,comp,executor,result,optimizer=optimize)
-            if runtime is not None and not O.shared_stop(result):
+            if runtime is not None and not rollover_requested() and not O.shared_stop(result):
                 from trottertracks.rpe_preparation_queue import save_horizon_preparation, submit_horizon_preparation
                 requests = [req for r in result.values() for req in r.get('input_requests', [])
                             if req['kind'] == 'HORIZON_INPUTS_MISSING']
@@ -3372,12 +3463,12 @@ class WidthDriver:
             original_error=sys.exc_info()[1];cleanup_error=None
             preparation_count = getattr(executor, 'queued_preparation_count', None)
             if (original_error is None and preparation_count is not None and self.work_conserving_search
-                    and not O.shared_stop(result)):
+                    and not rollover_requested() and not O.shared_stop(result)):
                 # The next planning cycle uses the same durable queue.
                 executor.state.retain_queued_preparation = True
             keep_connected = (original_error is None and (self.work_conserving_search or self.exact_replay_active(executor))
                               and getattr(executor, 'rpc_server', None) is not None
-                              and not executor._user_stop_requested() and not O.shared_stop(result)
+                              and not rollover_requested() and not executor._user_stop_requested() and not O.shared_stop(result)
                               and getattr(executor.state,'failure',None) is None)
             if keep_connected:
                 self.waiting_executor = executor
@@ -3389,7 +3480,7 @@ class WidthDriver:
             if close_accepted_recovery is not None:
                 actions.insert(0,('ACCEPTED_PREPARATION_RECOVERY_DRAIN',close_accepted_recovery))
             if preparation_pool is not None:
-                interrupted = stop_preparation.is_set() or executor._user_stop_requested()
+                interrupted = stop_preparation.is_set() or rollover_requested() or executor._user_stop_requested()
                 if interrupted:
                     stop_preparing()
                 preparation_drain = ('PREPARATION_DRAIN',
@@ -3485,9 +3576,26 @@ class WidthDriver:
         # Publish changes synchronously before another executor can reserve work.
         same_holds = getattr(self, '_reported_holds', None) == holds
         self._reported_holds = deepcopy(holds)
-        if (not same_holds or not getattr(self, 'scaled_shots', False)
-                or str(self.run).startswith(str(ROOT/'docs/research'))
-                or not (self.run/'NORMAL_DRIVER.json').is_file()):
+        owner = os.getpid() if (self.run/'NORMAL_DRIVER.json').is_file() else None
+        from trottertracks.rpe_pbs_attempt_control import controller_rollover_part
+
+        if owner is None and controller_rollover_part() == self.run:
+            reasons = {method: row['stop_reason'] for method, row in result.items()}
+            previous = getattr(self, '_reported_pbs_reasons', None)
+            self._reported_pbs_reasons = reasons
+            if all(r in ('WORK_SLICE_YIELDED', 'WAITING_FOR_INPUTS', 'JOB_IN_PROGRESS') for r in reasons.values()):
+                endpoint = 'distributed/ENDPOINT.json'
+                try:
+                    if previous is None:
+                        saved = O.load_json(self.run/'ROUND_RESULT.json')['methods']
+                        previous = {method: row['stop_reason'] for method, row in saved.items()}
+                        same_holds = holds == {method: row.get('execution_holds', []) for method, row in saved.items()}
+                    if previous == reasons and O.load_json(self.run/endpoint).get('pid') == os.getpid():
+                        owner = (endpoint, os.getpid())
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass  # The first durable report is synchronous.
+        if (not same_holds or not getattr(self, 'scaled_shots', False) or owner is None
+                or str(self.run).startswith(str(ROOT/'docs/research'))):
             self.finish_report()
             write_width_report(self.run, self.report_cli(), self.spec, result, source)
             return
@@ -3520,7 +3628,7 @@ class WidthDriver:
             snapshot = None
             try:
                 snapshot = tempfile.TemporaryFile()
-                pickle.dump((str(self.run), self.spec, result, source, os.getpid()),
+                pickle.dump((str(self.run), self.spec, result, source, owner),
                             snapshot, protocol=pickle.HIGHEST_PROTOCOL)
                 snapshot.seek(0)
                 deferred = getattr(self, '_deferred_report', None)
@@ -3690,6 +3798,11 @@ class WidthDriver:
                 self.state['stop']=dict(reason='REQUESTED_WIDTH_METADATA_ONLY',UTC=K.now());self.save();return
             started=time.monotonic();self.log(event='V2_BATCH_START')
             result=self.batch(prepare_during=True)if overlap else self.batch()
+            if result is None:
+                self.state['stop']=dict(reason='USER_REQUESTED_STOP',UTC=K.now())
+                self.save()
+                self.log(event='WIDTH_BATCH_ROLLOVER_DEFERRED',wall_seconds=time.monotonic()-started)
+                return
             self.save();self.log(event='V2_BATCH_END',wall_seconds=time.monotonic()-started,
                 methods={m:dict(stop=r['stop_reason'],new_calls=r['new_calls'])for m,r in result.items()})
             if O.shared_stop(result):
@@ -4032,7 +4145,7 @@ def main(argv=None, *, driver_factory=None):
                 if manager is not None and manager.detached:
                     manager.close()
     if (a.run_dir/'STOP_REQUESTED.json').exists() and d.state.get('stop',{}).get('reason') not in (
-            'V2_RESULT_REQUIRES_REVIEW','RUNTIME_EXCEPTION'):
+            'V2_RESULT_REQUIRES_REVIEW','RUNTIME_EXCEPTION','USER_REQUESTED_STOP'):
         d.state['stop']=dict(reason='USER_REQUESTED_STOP',UTC=K.now());d.save()
     d.log(event='DRIVER_END', stop=d.state.get('stop'))
     termination_reasons = ('REQUESTED_WIDTH_RULE_EXHAUSTED', 'EXPLICIT_STEP_LIMIT', 'Q3_BUDGET_EXHAUSTED')

@@ -1,5 +1,5 @@
 """Partition a fixed search and reconcile the PBS allocation's local work."""
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import Future
 from contextlib import closing
 from copy import deepcopy
@@ -113,26 +113,42 @@ def _read_export_manifest(manifest):
     return records
 
 
+def independent_q3_export_records(jobs):
+    """Read owner records for an explicit set of jobs in one snapshot per export."""
+    grouped = defaultdict(dict)
+    for path in jobs:
+        job = Path(path)
+        if job.parent.parent.name == 'jobs':
+            grouped[job.parents[2]][f'{job.parent.name}/{job.name}'] = job
+    found = {}
+    # Freeze the requested keys before any open. A subsequent call still
+    # reads its own snapshot, even when the stat fields match.
+    for root, requested in grouped.items():
+        try:
+            records = _read_export_manifest(root/'RESULTS.json')
+            if records is _MISSING_EXPORT_MANIFEST:
+                index = root/'RESULTS.sqlite3'
+                if not index.is_file():
+                    continue
+                with closing(sqlite3.connect(index.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+                    rows = db.execute('SELECT key,record FROM results WHERE key IN (SELECT value FROM json_each(?))',
+                                      (json.dumps(list(requested)),)).fetchall()
+                for key, raw in rows:
+                    try:
+                        found[requested[key]] = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+            elif isinstance(records, dict):
+                found.update((path, records[key]) for key, path in requested.items() if key in records)
+        except (OSError, ValueError, sqlite3.Error):
+            continue
+    return found
+
+
 def independent_q3_export_record(job):
     """Read the committed owner record for an exported Q3 result."""
     job = Path(job)
-    if job.parent.parent.name != 'jobs':
-        return None
-    root = job.parents[2]
-    key = f'{job.parent.name}/{job.name}'
-    manifest = root/'RESULTS.json'
-    try:
-        records = _read_export_manifest(manifest)
-        if records is _MISSING_EXPORT_MANIFEST:
-            index = root/'RESULTS.sqlite3'
-            if not index.is_file():
-                return None
-            with closing(sqlite3.connect(index.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
-                row = db.execute('SELECT record FROM results WHERE key=?', (key,)).fetchone()
-            return json.loads(row[0]) if row is not None else None
-        return records.get(key) if records is not None else None
-    except (OSError, ValueError, AttributeError, sqlite3.Error):
-        return None
+    return independent_q3_export_records((job,)).get(job)
 
 
 def queued_independent_q3_seconds(connection,policy,host,*,part=None):

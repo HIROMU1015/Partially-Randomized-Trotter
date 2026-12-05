@@ -29,11 +29,12 @@ def selected(config):
     return config.get('spec',config).get('schedule_adapter') in (ADAPTER,TOTAL_ADAPTER)
 
 
-def _load(root,path,names,scope):
+@lru_cache(maxsize=8)
+def _fixed_functions(root,path,names):
     text=subprocess.check_output(['git','show',B_SOURCE+':'+path],cwd=root)
     nodes=[n for n in ast.parse(text).body if isinstance(n,ast.FunctionDef) and n.name in names]
     if {n.name for n in nodes}!=set(names):raise ValueError('Fixed B metadata functions absent')
-    exec(compile(ast.Module(body=nodes,type_ignores=[]),B_SOURCE+':'+path,'exec'),scope)
+    return compile(ast.Module(body=nodes,type_ignores=[]),B_SOURCE+':'+path,'exec')
 
 
 @lru_cache(maxsize=8)
@@ -42,10 +43,10 @@ def _api(root, source):
     # not determined by arbitrary repository HEAD at execution time.
     root=Path(root);common=A.common
     ns=dict(p=common,deepcopy=deepcopy,hashlib=hashlib,json=json,SCHEMA=SCHEMA)
-    _load(root,'src/trottertracks/pr_rpe_rmse_controller.py',('_id','comparison_method','_assemble'),ns)
+    exec(_fixed_functions(root,'src/trottertracks/pr_rpe_rmse_controller.py',('_id','comparison_method','_assemble')),ns)
     b=SimpleNamespace(p=common,a=SimpleNamespace(exact_value=encode,exact_scalar=exact),_assemble=ns['_assemble'])
     native=dict(A=A,B=b,p=common,deepcopy=deepcopy,Fraction=Fraction,ADAPTER=ADAPTER,A_RELEASE=source)
-    _load(root,'src/trottertracks/pr_rpe_rmse_integration.py',('_exact','_schedule','a_spec','generate_from_a_spec'),native)
+    exec(_fixed_functions(root,'src/trottertracks/pr_rpe_rmse_integration.py',('_exact','_schedule','a_spec','generate_from_a_spec')),native)
     old_spec=native['a_spec']
     def spec(inputs,method='PR'):
         d=inputs['design']

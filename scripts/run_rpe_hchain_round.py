@@ -2058,7 +2058,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         raise RuntimeError(executor.state.failure) from getattr(executor.state, 'primary_exception', None)
                     executor.state.cv.wait(.25)
             if future is not None:
-                results.update(future.result())
+                if controller_rollover_for_run(run):
+                    began = time.monotonic()
+                    executor.log(event='PBS_ROLLOVER_SELECTOR_JOIN_STARTED')
+                    results.update(future.result())
+                    executor.log(event='PBS_ROLLOVER_SELECTORS_EXITED', seconds=time.monotonic()-began)
+                else:
+                    results.update(future.result())
         if (controller_rollover_for_run(run)
                 and not executor.state.failure and defer_rollover_reports(results)):
             # Preparation receipts and Q3 owners are in the original ledger.

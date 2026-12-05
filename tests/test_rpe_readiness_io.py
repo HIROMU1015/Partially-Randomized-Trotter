@@ -126,12 +126,14 @@ def test_storage_scan_cadence_reuses_only_the_existing_fresh_window():
 
 
 @pytest.mark.skipif(os.name!='posix',reason='POSIX process group only')
-def test_expired_local_readiness_probe_kills_its_synthetic_children(tmp_path):
+@pytest.mark.parametrize('stopped', [False, True], ids=['timeout', 'controller_stop'])
+def test_closed_local_readiness_probe_kills_its_synthetic_children(tmp_path, stopped):
     marker=tmp_path/'child'
     child='import time;time.sleep(60)'
     code='import subprocess,sys,time,pathlib;p=subprocess.Popen([sys.executable,"-c",sys.argv[2]]);pathlib.Path(sys.argv[1]).write_text(str(p.pid));time.sleep(60)'
-    with pytest.raises(subprocess.TimeoutExpired):
-        live.run_local_readiness_probe([sys.executable,'-c',code,str(marker),child],{'local_probe_group':True},timeout=.5)
+    with pytest.raises(InterruptedError if stopped else subprocess.TimeoutExpired):
+        live.run_local_readiness_probe([sys.executable,'-c',code,str(marker),child],{'local_probe_group':True},
+                                       timeout=5 if stopped else .5, stopped=marker.exists if stopped else None)
     pid=int(marker.read_text())
     deadline=time.monotonic()+2
     while time.monotonic()<deadline:

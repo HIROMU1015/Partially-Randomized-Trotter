@@ -1,5 +1,6 @@
 """Common B2 callback tests with artificial acquisition; no scientific providers."""
 from copy import deepcopy
+from concurrent.futures import Future, ThreadPoolExecutor
 from fractions import Fraction
 import importlib.util
 import json
@@ -419,6 +420,112 @@ def test_fixed_large_locator_reuses_blob_within_total_byte_budget():
             assert git.call_count==1
     finally:
         C._fixed_json_locator.cache_clear()
+
+
+def test_concurrent_preparation_shares_the_same_immutable_git_read():
+    entered, waiting, release = (threading.Event() for _ in range(3))
+    key = ('/synthetic', 'a'*40, 'fixture.json')
+
+    class ObservedFuture(Future):
+        def result(self):
+            waiting.set()
+            return super().result(timeout=3)
+
+    def read(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(3)
+        return b'{"source":"same"}'
+
+    C._fixed_json_locator.cache_clear()
+    try:
+        with patch.object(C.subprocess, 'check_output', side_effect=read) as git, \
+                patch.object(C, 'Future', ObservedFuture), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(C._fixed_json_locator, *key)
+            try:
+                assert entered.wait(3)
+                second = pool.submit(C._fixed_json_locator, *key)
+                assert waiting.wait(3)
+            finally:
+                release.set()
+            assert second.result(3) == first.result(3) == b'{"source":"same"}'
+            assert git.call_count == 1
+    finally:
+        C._fixed_json_locator.cache_clear()
+
+
+def test_preparation_history_warms_round_keys_from_fixed_configuration_bytes(tmp_path):
+    comp = C.Completion.__new__(C.Completion)
+    comp.lock = threading.RLock()
+    comp.log = lambda **row: None
+    commit = 'a'*40
+    first = dict(commit=commit, path='ready.json')
+    second = dict(commit=commit, path='protected.json', selector=['configuration'])
+    first_config = {'rounds': [{'m': 0, 'q_PF': 2, 'R_outer': 3}]}
+    second_config = {'rounds': [{'m': 0, 'q_PF': 4, 'R_outer': 5}]}
+    comp.state = {'records': {
+        'ready': dict(status='READY_FOR_SEARCH', configuration=first),
+        'protected': dict(status='HELD_WITH_REASON', retry_protected=True, configuration=second),
+        'unrelated': dict(status='WAITING_INPUTS', configuration=dict(commit=commit, path='unrelated.json')),
+    }}
+
+    def batch(reader, locators, *, timeout, fallback):
+        assert reader.root == str(tmp_path)
+        assert list(locators) == [first, dict(commit=commit, path='protected.json')]
+        assert timeout == 5 and not fallback
+        return [first_config, {'configuration': second_config}]
+
+    C._fixed_json_locator.cache_clear()
+    try:
+        with patch.object(C, 'ROOT', tmp_path), patch.object(O, '_read_price_registry_batch', side_effect=batch):
+            comp.prefetch_preparation_history(stop_requested=lambda: False)
+            with patch.object(C, '_fixed_json_locator', side_effect=AssertionError('config should be warm')):
+                assert C.fixed_physical_round_order(str(tmp_path), commit, 'ready.json', ()) == ((0, 2, 3),)
+                assert C.fixed_physical_round_order(str(tmp_path), commit, 'protected.json',
+                                                    ('configuration',)) == ((0, 4, 5),)
+    finally:
+        C._fixed_json_locator.cache_clear()
+
+
+def test_df_metadata_prefers_completed_signals_over_new_plans():
+    comp = C.Completion.__new__(C.Completion)
+    comp.df_metadata_condition = threading.Condition()
+    comp.df_metadata_lane = SimpleNamespace(window=1, observe=lambda *args, **kwargs: None)
+    comp.df_metadata_limit = 1
+    comp.df_metadata_active = 0
+    comp.df_metadata_waiting_for_delivery = 0
+    order = []
+    def read(stage, *, delivery):
+        with comp._df_metadata_slot(stage, delivery=delivery):
+            order.append(stage)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with comp._df_metadata_slot('owner', delivery=False):
+            future_plan = pool.submit(read, 'plan', delivery=False)
+            future_stage = pool.submit(read, 'delivery', delivery=True)
+            with comp.df_metadata_condition:
+                assert comp.df_metadata_condition.wait_for(
+                    lambda: comp.df_metadata_waiting_for_delivery == 1, timeout=3)
+            assert not order
+        future_plan.result(3)
+        future_stage.result(3)
+    assert order == ['delivery', 'plan']
+
+
+def test_pbs_df_metadata_uses_released_service_with_the_original_input_root(tmp_path):
+    comp = C.Completion.__new__(C.Completion)
+    comp.settings = {}
+    calls = {}
+    comp.call = lambda cmd, directory, stage, output, **options: calls.update({stage: cmd})
+    fixed = tmp_path/'fixed'
+    comp.directory = fixed/'completion'
+    service = tmp_path/'release'/'scripts'/'pr_candidate_services.py'
+    with patch.object(C, 'ROOT', fixed), patch.object(C, 'PBS_METADATA_ENTRY', service):
+        for mode in (*C.DF_METADATA_SERVICES, 'intake'):
+            comp.service(mode, dict(directory='candidate/carrier'), fixed/'candidate', python='python')
+    for mode in C.DF_METADATA_SERVICES:
+        cmd = calls[mode]
+        assert cmd[2] == '-c'
+        assert cmd[4:7] == [str(fixed), str(service), mode]
+    assert calls['intake'][2:4] == [str(fixed/'scripts'/'pr_candidate_services.py'), 'intake']
 
 
 def test_held_quote_does_not_hold_global_lock_and_is_candidate_local(tmp_path):

@@ -36,6 +36,15 @@ def test_rollover_report_reduction_preserves_unresolved_and_terminal_stops():
     assert not defer_rollover_reports({'PR_DF': {'stop_reason':'STALE_JOB_NEEDS_REVIEW'}})
     assert not defer_rollover_reports({'PR_DF': {'stop_reason':'USER_REQUESTED_STOP',
                                                     'execution_holds':[{'status':'UNKNOWN'}]}})
+    yielded = dict(stop_reason='WORK_SLICE_YIELDED', new_calls=0)
+    waiting = dict(stop_reason='UNRESOLVED_SCALED_SCOPE', new_calls=0,
+                   scaled_shots=dict(scope_wait_is_replayable=True))
+    assert defer_rollover_reports({'PR_DF': yielded, 'FULL_PF': waiting})
+    assert not defer_rollover_reports({'PR_DF': dict(yielded, new_calls=1)})
+    assert not defer_rollover_reports({'FULL_PF': dict(waiting, scaled_shots={})})
+    assert not defer_rollover_reports({'FULL_PF': dict(waiting, prior_q3_holds=[{'status':'HELD'}])})
+    assert not defer_rollover_reports({'FULL_PF': dict(waiting,
+        scaled_shots=dict(scope_wait_is_replayable=True, technical_recovery=[{'status':'UNKNOWN'}]))})
 
 
 class ControllerFailures(unittest.TestCase):
@@ -587,6 +596,36 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(reply['assignments'],[])
         self.assertEqual(reply['eligibility_challenges'],[challenge])
 
+    def test_independent_first_q3_poll_prefetches_a_bounded_wave(self):
+        ex = self.executor()
+        ex.local_pbs_horizon = {'deadline':1}
+        ex.hchain_preparation_priority = {}
+        with patch.object(ex, '_independent_q3_challenge', return_value=[]) as q3, \
+             patch.object(ex, '_pending_preparation_challenges', return_value=[]) as preparation, \
+             patch.object(ex, '_host_readiness_limit', return_value=4), \
+             patch.object(ex, '_recover_technical_q3'), patch.object(ex, '_timing_queue'):
+            reply = ex.rpc('/v1/poll', dict(host_id='local', source_sha=self.source, slots=3,
+                                           capacity=8, readiness_inflight={'compiling':'exact'}))
+        q3.assert_called_once_with('local', {}, limit=4, inflight={'compiling':'exact'})
+        preparation.assert_called_once_with('local', 3, fingerprints={}, inflight={'compiling':'exact'})
+        self.assertEqual(reply['assignments'], [])
+
+    def test_preparation_skips_an_exact_inflight_check_and_refills_its_window(self):
+        ex = object.__new__(DistributedExecutor)
+        ex.distributed = {}
+        ex.preparation_probe_offsets = {}
+        ex._preparation_probe_targets = lambda: {'local'}
+        ex._host_supports_stage = lambda *_: True
+        ex.store = SimpleNamespace(preparation_states=lambda _: {})
+        ex.preparation_pending = {
+            job:dict(request={'request_id':job}, decision={'request_sha256':job+'-current'})
+            for job in ('first','next','other')}
+        ex._pending_preparation_assignment = lambda record,host: dict(job_id=record['request']['request_id'])
+        self.assertEqual(ex._pending_preparation_challenges('local', 1,
+            inflight={'first':'first-current', 'next':'stale'}), [{'job_id':'next'}])
+        self.assertEqual(ex._pending_preparation_challenges('local', 1,
+            inflight={'first':'first-current', 'next':'stale'}), [{'job_id':'other'}])
+
     def test_independent_q3_proof_is_metadata_only_and_requires_compatible_saved_owner(self):
         ex=object.__new__(DistributedExecutor)
         ex.state=SimpleNamespace(cv=threading.Condition(),tasks={})
@@ -1027,6 +1066,62 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual([call.args[1] for call in calls[:2]], [view.job_dir(p).name for p in (first, second)])
         self.assertTrue(all(not call.kwargs['blocking'] for call in calls))
         self.assertTrue(all(executor.store.row(view.job_dir(p).name) for p in (first, second)))
+
+    def test_independent_prefetch_can_check_inputs_before_a_prior_owner_blocks_the_claim(self):
+        executor = self.executor(controller_queue_first=True, live_q3_readiness=True,
+                                 independent_local_search=True, execution_hosts=['local'], work_conserving_search=True)
+        executor.state.budgets['PR_PAULI'] = 'UNLIMITED'
+        executor.live_readiness_workers = 2
+        view = executor.for_method('PR_PAULI')
+        first, second = self.proposal('old-owner'), self.proposal('standby')
+        old_job = self.run/'old'/'jobs'/'PR_PAULI'/view.job_dir(first).name
+        actions = []
+
+        def checked(request, job, *, prefetch=False, **kwargs):
+            if prefetch:
+                actions.append(('check', job))
+            return None
+
+        def prior(proposal, **kwargs):
+            actions.append(('prior', view.job_dir(proposal).name))
+            return old_job if proposal == first else None
+
+        with patch.object(view, '_eligibility_for', side_effect=checked), patch.object(view, 'prior_job', side_effect=prior):
+            view.prefetch_standby(first, [second])
+        first_id, second_id = (view.job_dir(p).name for p in (first, second))
+        self.assertEqual(actions[:3], [('check', first_id), ('check', second_id), ('prior', first_id)])
+        self.assertIsNone(executor.store.row(first_id))
+        self.assertIsNotNone(executor.store.row(second_id))
+
+    def test_independent_prefetch_spends_its_probe_window_on_new_candidates(self):
+        from trottertracks.rpe_plan_history_cache import HistoryInventory
+
+        executor = self.executor(controller_queue_first=True, live_q3_readiness=True,
+                                 independent_local_search=True, execution_hosts=['local'], work_conserving_search=True)
+        executor.state.budgets['PR_PAULI'] = 'UNLIMITED'
+        executor.live_readiness_workers = 1
+        view = executor.for_method('PR_PAULI')
+        historical, fresh = self.proposal('historical'), self.proposal('fresh')
+        old_id, fresh_id = (view.job_dir(p).name for p in (historical, fresh))
+        old = self.run/'old'
+        directory = old/'jobs'/'PR_PAULI'
+        view.prior_run_dirs = [old]
+        view.prior_history_inventory = HistoryInventory()
+        view.prior_history_inventory.directories[directory] = SimpleNamespace(names={old_id})
+        warmed = []
+
+        def check(request, job, *, prefetch=False, **kwargs):
+            if prefetch:
+                warmed.append(job)
+            return None
+
+        with patch.object(view, '_eligibility_for', side_effect=check), \
+                patch.object(view, 'prior_job', side_effect=lambda p, **kw: directory/old_id if p == historical else None):
+            view.prefetch_standby(historical, [fresh])
+        self.assertEqual(warmed[0], fresh_id)
+        self.assertNotIn(old_id, warmed)
+        self.assertIsNone(executor.store.row(old_id))
+        self.assertIsNotNone(executor.store.row(fresh_id))
 
     def test_coordinator_does_not_promote_q3_ahead_of_older_ready_preparation(self):
         from trottertracks.rpe_preparation_queue import normalize_preparation_request
@@ -2378,16 +2473,27 @@ class ControllerFailures(unittest.TestCase):
         for name in payload['files']:
             self.assertTrue((task.job/name).samefile(stage/name), name)
         self.assertEqual((task.job/'raw/RESULT.json').read_bytes(), evidence)
-        accepted=resumed.store.row(task.job.name)
-        resumed._publish_transfer(accepted,startup=True)
         marker=self.run/'distributed'/'publication_checks'/assigned['job_id']/(assigned['attempt_id']+'.json')
         self.assertTrue(marker.is_file())
         saved=json.loads(marker.read_text());stable=max(stamp[-1] for root in ('stage','job') for stamp in saved[root].values())+2_000_000_000
-        with patch('trottertracks.rpe_optimizer_concurrent.time.time_ns',return_value=stable), \
-             patch.object(Path,'rglob',side_effect=AssertionError('unchanged publication must not walk files')):
-            resumed._publish_transfer(accepted,startup=True)
+        self.close_one(resumed)
+        rglob = Path.rglob
+        exists = Path.exists
+        def no_transfer_walk(path, pattern):
+            if path == stage:
+                raise AssertionError('unchanged publication must not walk files')
+            return rglob(path, pattern)
+        def no_legacy_probe(path):
+            if path.parent == task.job and path.name in ('LAUNCH.json','STARTING.json'):
+                raise AssertionError('accepted ledger job must not be scanned as legacy work')
+            return exists(path)
+        with patch.dict(os.environ,{'RPE_PBS_LOCAL_HORIZON':'{"fixture":true}'}), \
+             patch('trottertracks.rpe_optimizer_concurrent.time.time_ns',return_value=stable), \
+             patch.object(Path,'rglob',no_transfer_walk), patch.object(Path,'exists',no_legacy_probe):
+            resumed=self.executor()
         (task.job/'raw/RESULT.json').unlink()
-        resumed._publish_transfer(accepted,startup=True)
+        self.close_one(resumed)
+        resumed=self.executor()
         self.assertTrue((task.job/'raw/RESULT.json').samefile(stage/'raw/RESULT.json'))
         answer = resumed.for_method('PR_PAULI').answer(proposal)
         self.assertEqual(answer['status'], O.PASS)
@@ -2397,6 +2503,13 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(self.poll(resumed)['assignments'], [])
         self.assertEqual([e['event'] for e in resumed.store.events()].count('ACCEPT'), 1)
         self.assertEqual([e['event'] for e in resumed.store.events()].count('ADOPT'), 1)
+        self.close_one(resumed)
+        orphan = task.job.with_name('unregistered-start')
+        orphan.mkdir()
+        (orphan/'STARTING.json').touch()
+        with patch.dict(os.environ,{'RPE_PBS_LOCAL_HORIZON':'{"fixture":true}'}):
+            with self.assertRaisesRegex(ValueError, 'Unresolved start requires review'):
+                self.executor()
 
     def test_transfer_can_publish_to_another_filesystem_and_reject_changed_legacy_copy(self):
         stage = self.run/'transfer'
@@ -2516,6 +2629,32 @@ class ControllerFailures(unittest.TestCase):
         timing, = [e for e in events if e['event'] == 'Q3_ADOPTED_HISTORY_RESTORED']
         self.assertEqual((timing['adopted'], timing['restored'], timing['offered']), (1, 0, 1))
         self.assertGreaterEqual(timing['seconds'], 0)
+
+    def test_rollover_defers_unread_q3_completion_to_next_controller(self):
+        executor = self.executor()
+        proposal = self.proposal('accepted-before-rollover')
+        task = self.enqueue(executor, 'accepted-before-rollover')
+        assignment, = self.poll(executor)['assignments']
+        executor.rpc('/v1/complete', self.completion(assignment))
+        view = executor.for_method('PR_PAULI')
+        view.recover_scaled_completions()
+        view._controller_rollover_part = self.run
+        marker = self.run/'STOP_REQUESTED.json'
+        marker.write_text(json.dumps(dict(reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=1))))
+        self.assertEqual(list(view.read_scaled_completions(lambda _: self.fail('read during rollover'))), [])
+        self.assertIsNone(executor.store.row(task.job.name)['adopted_epoch'])
+        self.close_one(executor)
+        marker.unlink()
+
+        successor = self.executor()
+        view = successor.for_method('PR_PAULI')
+        view.recover_scaled_completions()
+        key = proposal['configuration_id'], proposal['vector']
+        self.assertEqual([saved for saved, _ in view.read_scaled_completions({key:proposal}.get)], [key])
+        saved = successor.store.row(task.job.name)
+        self.assertEqual(saved['attempt_id'], assignment['attempt_id'])
+        self.assertIsNotNone(saved['adopted_epoch'])
+        self.assertEqual(successor.store.counts('PR_PAULI'), 1)
 
 
 if __name__ == '__main__':

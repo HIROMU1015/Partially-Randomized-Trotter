@@ -1048,6 +1048,9 @@ class Executor:
     def prior_records(self, candidates):
         """Every completed prior-round job of this method for a ready candidate, validated like a new job (same key,
         same route, identity checks).  Returns ({(cid, vector): record}, refused rows)."""
+        cancelled = getattr(self, 'prior_ready_history_cancelled', None)
+        if cancelled is not None and cancelled():
+            return {}, []
         cache = getattr(self, 'preparation_history_cache', None)
         if cache is not None:
             return cache.prior_records(self, candidates)[:2]
@@ -1076,8 +1079,12 @@ class Executor:
         from .rpe_q3_recovery import prior_history_holds
         held_jobs = prior_history_holds(getattr(self, 'prior_q3_holds', ()))
         for base in self.prior_run_dirs:
+            if cancelled is not None and cancelled():
+                break
             directory=base/'jobs'/self.method
             for job in sorted({p.parent for marker in ('*/OUTCOME.json','*/LAUNCH.json') for p in directory.glob(marker)}):
+                if cancelled is not None and cancelled():
+                    return known, refused
                 if held_jobs and job.resolve() in held_jobs:
                     refused.append(dict(job=str(job), reason='PRIOR_Q3_PERSISTENCE_HOLD'))
                     continue
@@ -1516,7 +1523,7 @@ def run_generator(root, g, items):
         return json.loads(out.read_text())
 
 
-def _read_price_registry_batch(reader, locators):
+def _read_price_registry_batch(reader, locators, *, timeout=None, fallback=True):
     """Read small immutable metadata documents with one Git pack lookup.
 
     This is a routing/metadata optimization; non-blob responses or an
@@ -1532,7 +1539,7 @@ def _read_price_registry_batch(reader, locators):
         if any('\n' in value or '\r' in value for value in expressions):
             raise ValueError('Non-line Git blob locator')
         raw = subprocess.check_output(['git','cat-file','--batch'], cwd=reader.root,
-            input=('\n'.join(expressions)+'\n').encode())
+            input=('\n'.join(expressions)+'\n').encode(), timeout=timeout)
         documents, offset = {}, 0
         for key in unique:
             end = raw.index(b'\n', offset)
@@ -1553,6 +1560,8 @@ def _read_price_registry_batch(reader, locators):
             values.append(value)
         return values
     except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.CalledProcessError):
+        if not fallback:
+            raise
         return [reader.read(loc) for loc in locators]
 
 
@@ -1953,6 +1962,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     if hold:
                         c['execution_hold']=hold;c['execution_needs'].append('SAVED_JOB_REVIEW_REQUIRED')
                     else:c.pop('execution_hold',None)
+        rollover_requested = (getattr(ex, '_controller_rollover_requested', None)
+                              if executor is not None and getattr(ex, '_controller_rollover_part', None) else None)
         prior_q3_holds = [item for item in getattr(executor, 'prior_q3_holds', ()) if item['method'] == name]
         base_candidates = cands
         if search.get('rule') == 'RPE_SCALED_SHOTS_V1':
@@ -1973,6 +1984,15 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                           and search.get('work_conserving_search') is True
                           and (budget is None or search.get('controller_parallel') is True)
                           and bool(ex.prior_run_dirs))
+        history_io = None
+        inventory = getattr(ex, 'prior_history_inventory', None) if stream_initial else None
+        if inventory is not None and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
+            # A CPU-sized burst of history scans can saturate the shared
+            # filesystem while the next batch of work is waiting on it.
+            from .rpe_readiness_io import ReadinessIOLane
+
+            lanes = inventory.initial_history_io
+            history_io = lanes.setdefault(name, ReadinessIOLane(min(2, history_lanes)))
         initial_ready = []
         if stream_initial:
             # Each scaled allocation series has its own minimum. Its history
@@ -1984,6 +2004,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             recoveries = {cid for _, cid in recovery_candidate_ids(prior_q3_holds)}
             initial_ready = [c for c in cands if c['ready'] and c.get('configuration_id')
                              and c['configuration_id'] not in recoveries]
+            first_ready = set(search.get('prior_history_first_ready', ()))
+            if first_ready:
+                initial_ready.sort(key=lambda c: c['configuration_id'] not in first_ready
+                                   and c.get('source_configuration_id') not in first_ready)
             streamed = {id(c) for c in initial_ready}
             cands = [c for c in cands if id(c) not in streamed]
         start = initial if isinstance(initial, str) else initial.get(name, [])
@@ -2023,6 +2047,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             refresh_ready = None
             history_pool = None
             ready_history = {}
+            from threading import Event
+            abandon_history = Event()
             initial_batches = deque()
             late_batches = deque()
             remaining = iter(initial_ready)
@@ -2030,7 +2056,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             while batch := list(islice(remaining, size)):
                 initial_batches.append(batch)
                 # Fit the first placements quickly and bound each later scan.
-                size = min(size * 2, 8)
+                size = min(size * 2, 4 if history_io is not None else 8)
             if ready_source is not None:
                 pending_ready, take_ready = ready_source.subscribe(name, context, base_candidates, ex)
 
@@ -2038,7 +2064,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     saved = ingest(initial_knowledge(saved_snapshot or context['saved'], added, start), added, extra_results)
                     began = time.perf_counter()
                     prior_saved, refused = view.prior_records(added)
-                    view.log(event='PRIOR_READY_INGEST_END', seconds=time.perf_counter()-began,
+                    seconds = time.perf_counter()-began
+                    view.log(event='PRIOR_READY_INGEST_END', seconds=seconds,
                              configurations=len(added), reused=len(prior_saved),
                              lane='initial' if initial_batch else 'late')
                     fresh = {key: value for key, value in prior_saved.items() if key not in saved}
@@ -2050,15 +2077,21 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             prior['refused'] += len(scoped)
                             prior['refused_reasons'] = sorted(set(prior['refused_reasons']) | {row['reason'] for row in scoped})
                     saved.update(fresh)
-                    return added, saved
+                    return added, saved, seconds
 
                 initial_lanes = [('initial', i) for i in range(history_lanes)]
                 late_lane = ('late', 0)
 
+                def initial_inflight():
+                    return len(ready_history) - int(late_lane in ready_history)
+
+                def initial_window():
+                    return min(history_lanes, history_io.window) if history_io is not None else history_lanes
+
                 def ready_pending():
-                    return (any(future.done() for future in ready_history.values())
+                    return (any(future.done() for future in tuple(ready_history.values()))
                             or (late_lane not in ready_history and (bool(late_batches) or pending_ready()))
-                            or (bool(initial_batches) and any(lane not in ready_history for lane in initial_lanes)))
+                            or (bool(initial_batches) and initial_inflight() < initial_window()))
 
                 def wake_selector(_):
                     with ex.state.cv:
@@ -2067,6 +2100,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 def stage_history(lane, added, saved_snapshot=None):
                     view = ex.for_method(name)
                     view.routes, view.expected = dict(ex.routes), dict(ex.expected)
+                    view.prior_ready_history_cancelled = abandon_history.is_set
                     view.log(event='PRIOR_READY_INGEST_START', configurations=len(added), lane=lane[0])
                     future = history_pool.submit(validate_ready, view, added, saved_snapshot, lane[0] == 'initial')
                     ready_history[lane] = future
@@ -2085,12 +2119,19 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 ex.ready_pending = ready_pending
 
                 def refresh_ready():
+                    if rollover_requested is not None and rollover_requested():
+                        return [], {}
                     added, saved = [], {}
                     for lane in (late_lane, *initial_lanes):
                         future = ready_history.get(lane)
                         if future is not None and future.done():
+                            checked, known, seconds = future.result()
+                            if lane != late_lane and history_io is not None:
+                                change = history_io.observe(dict(status='PASS', readiness_seconds=seconds),
+                                                            inflight=initial_inflight(), maximum=history_lanes)
+                                if change:
+                                    ex.log(event='PRIOR_HISTORY_IO_WINDOW', old=change[0], new=change[1], seconds=seconds)
                             del ready_history[lane]
-                            checked, known = future.result()
                             added.extend(checked)
                             saved.update(known)
                     if late_lane not in ready_history and not late_batches and pending_ready():
@@ -2098,7 +2139,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         if arrived and search.get('rule') == 'RPE_SCALED_SHOTS_V1':
                             arrived = scaled.horizon_candidates(arrived, problem, policy, ex, context.get('catalog'))
                         if arrived and history_pool is None:
-                            checked, known = validate_ready(ex, arrived, saved_snapshot)
+                            checked, known, _ = validate_ready(ex, arrived, saved_snapshot)
                             added.extend(checked)
                             saved.update(known)
                         else:
@@ -2108,11 +2149,16 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             size = 1
                             while batch := list(islice(remaining, size)):
                                 late_batches.append((batch, saved_snapshot))
-                                size = min(size * 2, 8)
+                                # Publish each newly ready series as soon as
+                                # its own history has been checked on PBS.
+                                if history_io is None:
+                                    size = min(size * 2, 8)
                     if history_pool is not None:
                         if late_lane not in ready_history and late_batches:
                             stage_history(late_lane, *late_batches.popleft())
                         for lane in initial_lanes:
+                            if initial_inflight() >= initial_window():
+                                break
                             if lane not in ready_history and initial_batches:
                                 stage_history(lane, initial_batches.popleft())
                     ids = {c['configuration_id'] for c in added}
@@ -2202,10 +2248,15 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 with (ThreadPoolExecutor(max_workers=1 + history_lanes if stream_initial else 1, thread_name_prefix='rpe-ready-history')
                       if parallel_history else nullcontext()) as history_pool:
                     from .rpe_q3_recovery import recovery_result_check
+                    current_job = getattr(ex, 'has_current_job', None) if executor is not None else None
+                    reservation_free = None
+                    if history_io is not None and budget is None and current_job is not None:
+                        reservation_free = lambda p: (p['configuration_id'], p['vector']) in table or current_job(p)
                     leverage_sink = (getattr(ex, 'q3_incumbent_leverage_sink', lambda: None)()
                                      if executor is not None else None)
                     result = scaled.run(name, cands, knowledge, answer, search, threshold, budget,
                                         spent=spent, free=free, science_approved=science_approved,
+                                        reservation_free=reservation_free,
                                         method_scope=method_scope, refresh_ready=refresh_ready, submit_standby=submit_standby,
                                         await_ready=await_ready if parallel_history else None,
                                         answer_now=answer_now, await_dispatch=await_dispatch,
@@ -2218,11 +2269,17 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         proposal_estimator=getattr(ex, 'q3_proposal_estimator', None) if executor is not None else None,
                                         leverage_evidence_sink=leverage_sink,
                                         held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),
-                                        flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None)
+                                        flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None,
+                                        rollover_requested=rollover_requested)
                     if leverage_sink is not None:
                         leverage_sink({})
                     track_recovery(result)
-                    if executor is not None and (ex.run_dir/'STOP_REQUESTED.json').exists():
+                    if ready_history and (result['stop_reason'] == 'WORK_SLICE_YIELDED'
+                            or (ex.run_dir/'STOP_REQUESTED.json').exists()):
+                        # These unfinished cohorts can no longer feed this
+                        # selector. Keep its durable prefix and let the next
+                        # slice start with the newly available inputs or prices.
+                        abandon_history.set()
                         for future in ready_history.values():
                             future.cancel()
                     for future in ready_history.values():

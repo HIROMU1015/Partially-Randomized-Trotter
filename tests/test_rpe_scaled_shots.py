@@ -63,8 +63,41 @@ def test_width_report_reuses_exact_display_bounds_across_renderers(tmp_path):
     entry.write_width_report(tmp_path, cli, {}, result, 'fixed')
     expected = (tmp_path/'ROUND_RESULT.json').read_bytes()
     with patch.object(cli, '_decimal_parts', side_effect=AssertionError('cached bounds must be reused')):
-        entry.write_width_report(tmp_path, cli, {}, result, 'fixed')
-    assert (tmp_path/'ROUND_RESULT.json').read_bytes() == expected
+        entry.write_width_report(tmp_path, cli, {}, result, 'new-evidence-head')
+    round_report = load(tmp_path/'ROUND_RESULT.json')
+    assert round_report['optimizer_source'] == 'new-evidence-head'
+    assert round_report['methods'] == json.loads(expected)['methods']
+
+
+def test_pbs_continuing_width_report_leaves_controller_available_and_checks_owner(tmp_path, monkeypatch):
+    from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_ENV
+
+    monkeypatch.setenv(CONTROLLER_ROLLOVER_ENV, str(tmp_path))
+    driver = entry.WidthDriver.__new__(entry.WidthDriver)
+    driver.run, driver.spec, driver.scaled_shots = tmp_path, {}, True
+    directory = tmp_path/'distributed'
+    directory.mkdir()
+    write(directory/'ENDPOINT.json', dict(pid=os.getpid()))
+    row = dict(best=None, pending_request=None, stop_reason='WORK_SLICE_YIELDED',
+               ready_candidates=[], not_ready_candidates=[], evaluated_count=0)
+    result = {'PR_DF': row}
+    cli = entry.K.CLI
+    entry.write_width_report(tmp_path, cli, {}, result, 'fixed')
+    row['evaluated_count'] = 1
+    driver.report(result)
+    assert driver._report[0].wait(timeout=10) == 0
+    driver.finish_report()
+    assert load(tmp_path/'ROUND_RESULT.json')['methods']['PR_DF']['evaluated_count'] == 1
+
+    write(directory/'ENDPOINT.json', dict(pid=os.getpid() + 1))
+    row['evaluated_count'] = 2
+    entry.write_width_report(tmp_path, cli, {}, result, 'fixed',
+                             owner=('distributed/ENDPOINT.json', os.getpid()))
+    assert load(tmp_path/'ROUND_RESULT.json')['methods']['PR_DF']['evaluated_count'] == 1
+
+    row['stop_reason'] = 'UNKNOWN_RESULT'
+    driver.report(result)
+    assert load(tmp_path/'ROUND_RESULT.json')['methods']['PR_DF']['stop_reason'] == 'UNKNOWN_RESULT'
 
 
 def test_width_report_defers_only_pending_display_on_live_rollover(tmp_path, monkeypatch):
@@ -297,6 +330,31 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(result['pending_request']['status'], 'PENDING')
         self.assertEqual(result['new_calls'], 0)
 
+    def test_rollover_does_not_refresh_or_rank_a_new_selector_wave(self):
+        policy = S.settings(dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=4)))
+        candidate = self.candidate('c', [2, 2])
+        def unexpected():
+            self.fail('selector started another history or priority wave after rollover')
+        result = S.run('PR_PAULI', [candidate], {}, None, dict(scaled_shots=policy), TAU, 1,
+                       refresh_ready=unexpected, proposal_estimator=unexpected, rollover_requested=lambda: True)
+        self.assertEqual(result['stop_reason'], 'USER_REQUESTED_STOP')
+        self.assertEqual(result['new_calls'], 0)
+
+    def test_rollover_wakes_deferrals_as_a_resumable_stop(self):
+        policy = S.settings(dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=4)))
+        candidate = self.candidate('c', [2, 2])
+        rolling = False
+        def await_dispatch(_):
+            nonlocal rolling
+            rolling = True
+            return False
+        result = S.run('PR_PAULI', [candidate], {}, None, dict(scaled_shots=policy), TAU, 1,
+                       answer_now=lambda _: dict(status='DISPATCH_PENDING', job_id='owned', calls=0),
+                       await_dispatch=await_dispatch, rollover_requested=lambda: rolling)
+        self.assertTrue(rolling)
+        self.assertEqual(result['stop_reason'], 'USER_REQUESTED_STOP')
+        self.assertEqual(result['new_calls'], 0)
+
     def test_fleet_supplies_independent_paper_comparison_before_grid_answer(self):
         policy = S.settings(dict(M=[0], grid=dict(min_k=-2, max_k=0, divisor=2)))
         search = dict(scaled_shots=policy, prefetch_independent_references=True)
@@ -380,6 +438,32 @@ class ScaleTests(unittest.TestCase):
             self.assertEqual([r['best']['N_X'] for r in result['by_configuration']], [[6], [6]])
             if budget is None:
                 self.assertEqual(waves[-1], [])  # retire unclaimed, obsolete allocations at exhaustion
+
+    def test_standby_ranks_from_current_jobs_before_checking_the_selected_history(self):
+        policy = S.settings(dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False))
+        candidates = [self.candidate(str(i), [i, i]) for i in range(1, 20)]
+        search = dict(scaled_shots=policy, work_conserving_search=True, lookahead=2)
+        history_checks = []
+        offers = []
+        def free(proposal):
+            history_checks.append(proposal['configuration_id'])
+            return proposal['configuration_id'] == '19'
+        def submit(head, standby):
+            if head is not None:
+                offers.append((head['configuration_id'], list(history_checks)))
+        S.run('PR_PAULI', candidates, {}, None, search, TAU, None, free=free,
+              reservation_free=lambda row: row['configuration_id'] == '19', submit_standby=submit,
+              answer_now=lambda proposal: dict(status='STOP_REQUESTED'))
+        self.assertEqual(offers, [('19', [])])
+
+        # A finite budget still checks which older proposals may be recovered
+        # at the cap. The ranking-only hint may never deny that recovery.
+        history_checks.clear()
+        selected = []
+        S.run('PR_PAULI', candidates, {}, None, search, TAU, 1, spent=1, free=free,
+              reservation_free=lambda row: False,
+              answer_now=lambda proposal: selected.append(proposal['configuration_id']))
+        self.assertEqual(selected, ['19'])
 
     def test_short_q3_preference_interleaves_configurations_and_keeps_circuit_minimum(self):
         for historical in (False, True):
@@ -692,17 +776,19 @@ class ScaleTests(unittest.TestCase):
         from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
 
         method = 'FULL_PF'
-        problem, context, routes = fixture([method])
+        problem, context, routes = fixture([method], configurations=8)
         problem['rpe'] = {'M': 0}
-        problem['search'].update(rule=S.RULE, work_conserving_search=True, scaled_shots=dict(
+        problem['search'].update(rule=S.RULE, work_conserving_search=True, controller_parallel=True, scaled_shots=dict(
             M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False))
         context['saved'].table.clear()
         context['tau'] = TAU
-        first, late = context['candidates']
-        first['prices'] = late['prices'] = [F(1), F(1)]
-        context['candidates'] = [first]
+        first, late, *remaining = context['candidates']
+        for candidate in context['candidates']:
+            candidate['prices'] = [F(1), F(1)]
+        context['candidates'] = [first, *remaining]
         routes[method][0]['artificial'].update(weights=[1], scale='1/1000000000', tau=str(TAU))
         arrived, late_done = threading.Event(), threading.Event()
+        initial_activity = []
 
         def take():
             if not arrived.is_set():
@@ -713,13 +799,16 @@ class ScaleTests(unittest.TestCase):
         def prior(view, candidates):
             if candidates[0]['configuration_id'] == late['configuration_id']:
                 return {}, []
-            with view.state.cv:
-                arrived.set()
-                view.state.cv.notify_all()
+            if candidates[0]['configuration_id'] == first['configuration_id']:
+                with view.state.cv:
+                    arrived.set()
+                    view.state.cv.notify_all()
+            if not late_done.is_set():
+                initial_activity.append(candidates[0]['configuration_id'])
             self.assertTrue(late_done.wait(5))
             lo, up = self.bounds(True)
-            return {(first['configuration_id'], (11, 11)): dict(status=O.PASS,
-                MSE_lower=lo, MSE_upper=up, source='PRIOR_ROUND_JOB', allocation_rule=S.RULE)}, []
+            return {(c['configuration_id'], (11, 11)): dict(status=O.PASS,
+                MSE_lower=lo, MSE_upper=up, source='PRIOR_ROUND_JOB', allocation_rule=S.RULE) for c in candidates}, []
 
         original_answer = ConcurrentExecutor.answer
 
@@ -736,11 +825,15 @@ class ScaleTests(unittest.TestCase):
             executor = ConcurrentExecutor(ROOT, run, routes, {}, problem, budgets={method: None},
                                           science_approved=True, prior_run_dirs=[run])
             executor.optimizer_history_directory = run/'history'
-            with patch.object(ConcurrentExecutor, 'prior_records', prior), patch.object(ConcurrentExecutor, 'answer', answer):
+            with (patch.object(ConcurrentExecutor, 'prior_records', prior),
+                  patch.object(ConcurrentExecutor, 'answer', answer),
+                  patch('trottertracks.rpe_q3_resources.controller_cpu_count', return_value=16),
+                  patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION': '1'})):
                 results = optimize(ROOT, problem, context=context, executor=executor, methods=[method],
                                    max_new={method: 'UNLIMITED'}, ready_source=ready_source)
             self.assertTrue(late_done.is_set())
-            self.assertEqual(results[method]['evaluated_count'], 2)
+            self.assertLessEqual(len(initial_activity), 2)
+            self.assertEqual(results[method]['evaluated_count'], 8)
             self.assertEqual(len(list(run.glob('jobs/*/*/LAUNCH.json'))), 1)
 
     def _check_active_series_during_history(self, *, initial):

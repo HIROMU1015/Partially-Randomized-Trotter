@@ -1,9 +1,12 @@
 """Synthetic saved-quote recovery; no H4 worker/science."""
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 import json
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import importlib.util
 from types import SimpleNamespace
@@ -54,6 +57,128 @@ class SavedQuotes(unittest.TestCase):
         entry=SimpleNamespace(reader=SimpleNamespace(read=lambda loc:dict(
             configuration_source=source,means=[dict(source=source)])),saved_index=lambda:{'physical':'original'})
         self.assertEqual(service.validated_packet_index(entry,source,None,'fixed'),{'physical':'original'})
+
+    def test_warm_df_packet_index_requires_the_observed_blob_and_scope(self):
+        spec = importlib.util.spec_from_file_location('_batch_df_packet_service', ROOT/'scripts/pr_candidate_services.py')
+        service = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(service)
+        source = dict(commit='1'*40, path='packet.json')
+        packet = dict(configuration_source=source, means=[dict(source=source)])
+        with tempfile.TemporaryDirectory() as cache:
+            entry = SimpleNamespace(reader=SimpleNamespace(), saved_index=lambda:{'physical':'first'})
+            with patch.object(entry.reader, 'read', create=True, return_value=packet) as reader:
+                self.assertEqual(service.validated_packet_index(entry, source, cache, 'scope', packet_blob='a'*40),
+                                 {'physical':'first'})
+                reader.assert_called_once_with(source)
+                reader.reset_mock()
+                self.assertEqual(service.validated_packet_index(entry, source, cache, 'scope', packet_blob='a'*40),
+                                 {'physical':'first'})
+                reader.assert_not_called()
+            with patch.object(entry.reader, 'read', create=True, side_effect=FileNotFoundError):
+                with self.assertRaises(FileNotFoundError):
+                    service.validated_packet_index(entry, source, cache, 'scope')
+            with patch.object(entry.reader, 'read', create=True, return_value=packet):
+                entry.saved_index = lambda:{'physical':'changed'}
+                self.assertEqual(service.validated_packet_index(entry, source, cache, 'scope', packet_blob='b'*40),
+                                 {'physical':'changed'})
+                self.assertEqual(service.validated_packet_index(entry, source, cache, 'new-scope', packet_blob='b'*40),
+                                 {'physical':'changed'})
+
+    def test_shared_df_packet_proof_keeps_mixed_and_strict_inventories_distinct(self):
+        spec = importlib.util.spec_from_file_location('_shared_df_packet_index', ROOT/'scripts/pr_candidate_services.py')
+        service = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(service)
+        source = dict(commit='1'*40, path='pauli.json')
+        packet = dict(method='PR_PAULI', configuration_source={}, means=[])
+        reader = SimpleNamespace(read=lambda loc: packet)
+        with tempfile.TemporaryDirectory() as cache, patch.object(reader, 'read', wraps=reader.read) as read:
+            entry = SimpleNamespace(reader=reader)
+            self.assertEqual(service.validated_packet_index(entry, source, cache, 'scope',
+                                                           mixed_inventory=True, packet_blob='a'*40), {})
+            self.assertEqual(service.validated_packet_index(entry, source, cache, 'scope',
+                                                           mixed_inventory=True, packet_blob='a'*40), {})
+            read.assert_called_once_with(source)
+            with self.assertRaisesRegex(ValueError, 'DF_SAVED_BUNDLE_EXPECTED'):
+                service.validated_packet_index(entry, source, cache, 'scope', packet_blob='a'*40)
+
+    def test_df_candidates_share_a_racing_fixed_packet_validation(self):
+        try:
+            import fcntl
+        except ImportError:
+            self.skipTest('POSIX file locking')
+        spec = importlib.util.spec_from_file_location('_racing_df_packet_index', ROOT/'scripts/pr_candidate_services.py')
+        service = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(service)
+        source = dict(commit='1'*40, path='packet.json')
+        packet = dict(configuration_source=source, means=[dict(source=source)])
+        entered, waiting, release = threading.Event(), threading.Event(), threading.Event()
+        flock = fcntl.flock
+        lock_requests = []
+        def track_lock(*args):
+            lock_requests.append(True)
+            if len(lock_requests) == 2:
+                waiting.set()
+            return flock(*args)
+        def checked():
+            entered.set()
+            assert release.wait(3)
+            return {'physical': 'checked'}
+        with tempfile.TemporaryDirectory() as cache, ThreadPoolExecutor(max_workers=2) as pool:
+            def submit():
+                entry = SimpleNamespace(reader=SimpleNamespace(read=lambda loc: packet), saved_index=checked)
+                return service.validated_packet_index(entry, source, cache, 'scope', packet_blob='a'*40)
+            with (patch.object(fcntl, 'flock', side_effect=track_lock),
+                  patch.object(service, '_index_packet', wraps=service._index_packet) as validate):
+                leader = pool.submit(submit)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    follower = pool.submit(submit)
+                    self.assertTrue(waiting.wait(3))
+                finally:
+                    release.set()
+                self.assertEqual(leader.result(3), follower.result(3))
+                validate.assert_called_once()
+
+    def test_fixed_df_documents_use_one_git_reader_and_keep_canonical_fallback(self):
+        spec = importlib.util.spec_from_file_location('_df_batch_documents', ROOT/'scripts/pr_candidate_services.py')
+        service = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(service)
+        source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+        path = 'artifacts/validation_manifest.json'
+        raw = subprocess.check_output(['git', 'show', source+':'+path], cwd=ROOT)
+        fallback = object()
+        reader = SimpleNamespace(root=ROOT, document=lambda commit, name: fallback)
+        ordinary = reader.document
+        with patch.object(service.subprocess, 'Popen', wraps=subprocess.Popen) as publisher:
+            with service._batch_fixed_documents(reader):
+                self.assertEqual(reader.document(source, path), json.loads(raw))
+                self.assertIs(reader.document(source, 'synthetic-missing-document.json'), fallback)
+                self.assertEqual(reader.document(source, path), json.loads(raw))
+            publisher.assert_called_once()
+        self.assertIs(reader.document, ordinary)
+
+    def test_df_metadata_loads_the_existing_candidate_identity_function_once(self):
+        from trottertracks import pf_pr_rpe_pipeline as common
+        spec = importlib.util.spec_from_file_location('_df_candidate_identity', ROOT/'scripts/pr_candidate_services.py')
+        service = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(service)
+        source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+        configuration = dict(spec=dict(A_release=source))
+        candidate = dict(system='H4', method='PR', formula='2nd', prefix=1, T=0.8, q=2, R_outer=3, K=2)
+        cases = [candidate, dict(candidate, q=3)]
+        ordinary = common.candidate_id
+        expected = [ordinary(row) for row in cases]
+        maximum = SimpleNamespace(selected=lambda config:True, A=SimpleNamespace(common=common))
+        with (patch.object(service, 'max_width_api', return_value=maximum),
+              patch.object(service.ast, 'parse', wraps=service.ast.parse) as parse):
+            with service._fixed_df_candidate_ids(configuration):
+                self.assertEqual([common.candidate_id(row) for row in cases], expected)
+                parse.assert_called_once()
+            self.assertIs(common.candidate_id, ordinary)
+        with (patch.object(service, 'max_width_api', return_value=maximum),
+              patch.object(service.subprocess, 'check_output', return_value=b'foreign')):
+            with service._fixed_df_candidate_ids(configuration):
+                self.assertIs(common.candidate_id, ordinary)
 
     def test_df_extended_packet_checks_the_reissued_prefix_carrier(self):
         spec = importlib.util.spec_from_file_location('_df_horizon_service', ROOT/'scripts/pr_candidate_services.py')
@@ -214,9 +339,12 @@ class SavedQuotes(unittest.TestCase):
                 configuration=['own','shared','unobserved']
                 conflicts=service.scope_df_saved_index(entry,configuration)
                 self.assertEqual(entry.saved,['packet1','packet2'])
+                self.assertEqual(entry._checked_packet_selection,['packet1','packet2'])
                 self.assertEqual(calls,['packet1','packet2'])
                 self.assertEqual(entry._index['own'],{'source':'a'})
-                with tempfile.TemporaryDirectory() as tmp:
+                with tempfile.TemporaryDirectory() as tmp, patch.object(
+                        service, 'saved_packet_blobs',
+                        side_effect=lambda reader, sources: {(s['commit'], s['path']): 'a'*40 for s in sources}):
                     def locator(path):
                         return dict(commit='1'*40,path=path)
 
@@ -253,7 +381,9 @@ class SavedQuotes(unittest.TestCase):
                     self.assertNotIn('request',plan['rounds'][1])
                     self.assertEqual(plan['counts'],{'REUSE':1,'UNSUPPORTED':1,'REQUEST':1})
                     self.assertEqual(plan['saved_signal_conflicts'],[conflicts[1]])
-                    self.assertFalse(service.scope_df_saved_index(Entry(),['own']))
+                    unrelated = Entry()
+                    self.assertFalse(service.scope_df_saved_index(unrelated,['unobserved']))
+                    self.assertEqual(unrelated._checked_packet_selection, [])
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

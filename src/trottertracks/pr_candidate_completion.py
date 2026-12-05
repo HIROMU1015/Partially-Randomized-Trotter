@@ -3,17 +3,19 @@
 Scientific leaves are the published method-specific providers/acquisition paths.
 The public API accepts the optimizer's input request/canonical configuration.
 """
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections import defaultdict
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from fractions import Fraction
+from functools import lru_cache
 import hashlib
 import ast
 import json
 import os
 import re
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -33,6 +35,9 @@ DF_Q3_VIEW=ROOT.parent/'b2-route-view-d2-23160cc87'
 DF_VIEW=ROOT.parent/'d2-pr-df-ld1-m3-acquisition-20261115'
 SIGNAL_VIEW=ROOT.parent/'d2-pr-df-ld7-signal-source-fefd-20261116'
 A_WORKSPACE=ROOT.parent/'d2-pauli-auto-nodrop-evidence-20261116'
+DF_METADATA_SERVICES = ('df-plan', 'df-stage', 'df-bundle')
+PBS_METADATA_ENTRY = (Path(__file__).resolve().parents[2]/'scripts/pr_candidate_services.py'
+                      if getattr(controller_context, 'release_source', None) else None)
 GIT_LOCK=threading.RLock()
 IDENTITY=['-c','user.name=HIROMU1015','-c','user.email=u411612g@ecs.osaka-u.ac.jp']
 _DF_PRICE_BOOTSTRAP="""
@@ -202,6 +207,7 @@ class _LargeFixedLocator(Exception):
 
 
 _fixed_locator_cache = {}
+_fixed_locator_reads = {}
 _fixed_locator_bytes = 0
 _fixed_locator_lock = threading.Lock()
 # Retain the previous 512*256KiB maximum payload memory, but keep small
@@ -214,19 +220,35 @@ def _fixed_json_locator(root,commit,path):
     key_ = (root,commit,path)
     with _fixed_locator_lock:
         cached = _fixed_locator_cache.get(key_)
-    if cached is not None:return cached
-    raw=subprocess.check_output(['git','show',commit+':'+path],cwd=root)
-    if len(raw)>_FIXED_LOCATOR_BUDGET:raise _LargeFixedLocator(raw)
-    cost=len(raw)+sum(map(len,key_))+128
-    with _fixed_locator_lock:
-        if key_ not in _fixed_locator_cache and _fixed_locator_bytes+cost<=_FIXED_LOCATOR_BUDGET:
-            _fixed_locator_cache[key_]=raw
-            _fixed_locator_bytes+=cost
-    return raw
+        if cached is not None:
+            return cached
+        pending = _fixed_locator_reads.get(key_)
+        owner = pending is None
+        if owner:
+            pending = _fixed_locator_reads[key_] = Future()
+    if not owner:
+        return pending.result()
+    try:
+        raw=subprocess.check_output(['git','show',commit+':'+path],cwd=root)
+        if len(raw)>_FIXED_LOCATOR_BUDGET:raise _LargeFixedLocator(raw)
+        cost=len(raw)+sum(map(len,key_))+128
+        with _fixed_locator_lock:
+            if _fixed_locator_bytes+cost<=_FIXED_LOCATOR_BUDGET:
+                _fixed_locator_cache[key_]=raw
+                _fixed_locator_bytes+=cost
+        pending.set_result(raw)
+        return raw
+    except BaseException as error:
+        pending.set_exception(error)
+        raise
+    finally:
+        with _fixed_locator_lock:
+            del _fixed_locator_reads[key_]
 
 
 _fixed_schedule_cache={}
 _fixed_schedule_bytes=0
+_prefetched_round_orders = {}
 
 
 def fixed_schedule_keys(locator,config):
@@ -251,6 +273,8 @@ def _clear_fixed_locator_cache():
     with _fixed_locator_lock:
         _fixed_locator_cache.clear();_fixed_locator_bytes=0
         _fixed_schedule_cache.clear();_fixed_schedule_bytes=0
+        _prefetched_round_orders.clear()
+    fixed_physical_round_order.cache_clear()
 
 
 _fixed_json_locator.cache_clear = _clear_fixed_locator_cache
@@ -339,6 +363,36 @@ def physical_evaluation_contract(config):
             actual_delta_pf=row['actual_delta_pf'],structure=row['structure'],
             law_binding=law,physical_candidate=physical,candidate=candidate))
     return dict(spec=spec,rounds=rows)
+
+
+def physical_round_order(config):
+    """Necessary equality test before comparing the complete physical contract."""
+    return tuple((row['m'], row['q_PF'], row['R_outer']) for row in sorted(config['rounds'], key=lambda r: r['m']))
+
+
+@lru_cache(maxsize=2048)
+def fixed_physical_round_order(root, commit, path, selector):
+    with _fixed_locator_lock:
+        warmed = _prefetched_round_orders.get((root, commit, path, selector))
+    if warmed is not None:
+        return warmed
+    try:
+        raw = _fixed_json_locator(root, commit, path)
+    except _LargeFixedLocator as error:
+        raw = error.args[0]
+    config = json.loads(raw)
+    for key in selector:
+        config = config[key]
+    return physical_round_order(config)
+
+
+def matching_physical_configuration(root, locator, rounds, contract):
+    commit = locator.get('commit')
+    if isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit):
+        order = fixed_physical_round_order(root, commit, locator['path'], tuple(locator.get('selector', ())))
+        if order != rounds:
+            return False
+    return physical_evaluation_contract(value(locator)) == contract
 
 
 class Held(Exception):pass
@@ -516,6 +570,15 @@ class Completion:
         self.pauli_metadata_lock=threading.RLock()
         self.stage_executor=None
         self.shared_preparation_locks={}
+        self.fixed_df_prefixes=set()
+        if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
+            from .rpe_q3_resources import controller_metadata_workers
+            from .rpe_readiness_io import ReadinessIOLane
+            self.df_metadata_condition = threading.Condition()
+            self.df_metadata_limit = controller_metadata_workers(concurrent_producers=3)
+            self.df_metadata_lane = ReadinessIOLane(min(2, self.df_metadata_limit))
+            self.df_metadata_active = 0
+            self.df_metadata_waiting_for_delivery = 0
         self.registry=self.directory/'PRICE_RULES_REGISTRY.json'
         if not self.registry.exists():
             provided=settings.get('price_registry_source')or settings.get('price_registry_file')
@@ -751,6 +814,8 @@ class Completion:
 
     def metadata_revision(self):
         paths = [Path(__file__), Path(globals().get('FIXED_RUN_PR_PRICE_SERVICE') or ROOT/'scripts/pr_candidate_services.py')]
+        if PBS_METADATA_ENTRY is not None and PBS_METADATA_ENTRY not in paths:
+            paths.append(PBS_METADATA_ENTRY)
         for name in ('NATIVE', 'PRICE'):
             path = Path(self.path(name))
             try:
@@ -1070,9 +1135,10 @@ class Completion:
         """
         method=request['method']
         if method == 'PR_DF':
-            if self.saved_df_descriptor(request):
+            prefix = request.get('design', {}).get('L_D')
+            if prefix in getattr(self, 'fixed_df_prefixes', ()) or self.saved_df_descriptor(request):
                 return None
-            return ('descriptor', request.get('design', {}).get('L_D'))
+            return ('descriptor', prefix)
         if method == 'PR_PAULI' and self.parallel_pauli_preparation():
             return None  # metadata/cache and shared prices have their own locks
         return ('method', method)
@@ -1105,7 +1171,7 @@ class Completion:
         if not source or spec.get('A_release')!=source:raise Held('MAX_WIDTH_SOURCE_NOT_SELECTED')
         return source
 
-    def call(self,cmd,d,stage,output=None,science=False,*,poll=False):
+    def call(self,cmd,d,stage,output=None,science=False,*,poll=False,yield_metadata=False,yield_directory=None):
         d=Path(d);d.mkdir(parents=True,exist_ok=True);done=d/(stage+'.RETURN.json');started=d/(stage+'.STARTED.json')
         runtime=getattr(self,'stage_executor',None)
         if done.exists():
@@ -1129,9 +1195,18 @@ class Completion:
         if poll and runtime is not None:
             raise PreparationWait('NO_DISTRIBUTED_PREPARATION_PROVIDER:'+stage)
         if started.exists():raise Held('IN_PROGRESS_OR_AMBIGUOUS_NO_DUPLICATE:'+stage)
-        if getattr(self,'stop_requested',lambda:False)():
+        stop_requested = getattr(self, 'stop_requested', lambda: False)
+        if yield_metadata and not science:
+            stop_requested = getattr(self, 'metadata_stop_requested', stop_requested)
+        if stop_requested():
             self.log(event='STAGE_YIELDED_AFTER_ORCHESTRATOR_FAILURE',stage=stage,directory=rel(d))
             raise PreparationYield(stage)
+        if yield_directory is not None:
+            yield_directory = Path(yield_directory)
+            # A carrier created by this call can be rebuilt from its immutable
+            # sources. A pre-existing directory may also contain evidence.
+            yield_metadata = (yield_metadata and yield_directory.parent == d.resolve()
+                              and not yield_directory.exists() and not yield_directory.is_symlink())
         source=self.stage_source(stage)
         cmd = accelerate_df_price_command(cmd, stage, DF_PRICE_FLANKS)
         put(started,dict(command=cmd,source=source,science=science,automatic_retry=False))
@@ -1144,13 +1219,80 @@ class Completion:
         with(d/(stage+'.log')).open('w')as f:
             p=subprocess.Popen(cmd,cwd=ROOT,env=environment,stdout=f,stderr=subprocess.STDOUT)
             put(started,dict(command=cmd,source=source,pid=p.pid,science=science,automatic_retry=False))
-            code=p.wait()
+            if yield_metadata and not science:
+                while True:
+                    try:
+                        code = p.wait(timeout=0.25)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if not stop_requested():
+                            continue
+                        p.terminate()
+                        try:
+                            code = p.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+                            code = p.wait()
+                        if code < 0:
+                            # The original signals and their receipts are outside
+                            # these newly created, unpublished carrier outputs.
+                            if output is not None:
+                                Path(output).unlink(missing_ok=True)
+                            if yield_directory is not None and yield_directory.exists():
+                                shutil.rmtree(yield_directory)
+                            started.unlink()
+                            self.log(event='STAGE_METADATA_YIELDED',stage=stage,directory=rel(d))
+                            raise PreparationYield(stage)
+                        break
+            else:
+                code=p.wait()
         put(done,dict(returncode=code if code>=0 else None,signal=-code if code<0 else None,seconds=time.time()-t,source=source))
         self.log(event='STAGE_RETURN',stage=stage,returncode=code,seconds=time.time()-t)
         if code!=0:
             detail=read(output)if output and Path(output).exists()else{}
             raise Held('STAGE_FAILED:'+stage+':'+str(detail.get('status'))+':'+str(detail.get('reason'))+':'+str(d/(stage+'.log')))
         return read(output)if output and Path(output).exists()else read(done)
+
+    @contextmanager
+    def _df_metadata_slot(self, stage, *, delivery):
+        lane = getattr(self, 'df_metadata_lane', None)
+        if lane is None:
+            yield
+            return
+        condition = self.df_metadata_condition
+        stopped = getattr(self, 'metadata_stop_requested', lambda: False)
+        with condition:
+            self.df_metadata_waiting_for_delivery += int(delivery)
+            if delivery:
+                condition.notify_all()
+            try:
+                while (self.df_metadata_active >= lane.window
+                        or (not delivery and self.df_metadata_waiting_for_delivery)):
+                    if stopped():
+                        raise PreparationYield(stage)
+                    condition.wait(0.5)
+                if stopped():
+                    raise PreparationYield(stage)
+                self.df_metadata_active += 1
+            finally:
+                self.df_metadata_waiting_for_delivery -= int(delivery)
+                condition.notify_all()
+        began = time.monotonic()
+        success = False
+        try:
+            yield
+            success = True
+        finally:
+            seconds = time.monotonic()-began
+            with condition:
+                active = self.df_metadata_active
+                self.df_metadata_active -= 1
+                change = lane.observe(dict(status='PASS' if success else 'HOLD', readiness_seconds=seconds),
+                                      inflight=active, maximum=self.df_metadata_limit)
+                condition.notify_all()
+            if change:
+                self.log(event='DF_METADATA_IO_WINDOW', stage=stage, old=change[0],
+                         new=change[1], seconds=seconds)
 
     def service(self,mode,request,d,tag=None,python=None):
         python=python or self.path("NATIVE")
@@ -1162,19 +1304,33 @@ class Completion:
         tag=tag or mode;inp=d/(tag+'.INPUT.json');out=d/(tag+'.json');put(inp,request)
         command = [python, '-B', str(ROOT/'scripts/pr_candidate_services.py')]
         metadata_entry = globals().get('FIXED_RUN_PR_PRICE_SERVICE')
+        pbs_df_metadata = mode in DF_METADATA_SERVICES and PBS_METADATA_ENTRY is not None
+        if pbs_df_metadata and metadata_entry is None:
+            metadata_entry = str(PBS_METADATA_ENTRY)
         terminal_request = (request.get('terminal_reference') is not None
                             or (mode in ('df-generate','intake') and request.get('M') == 13))
         obtained_signal_stage = mode == 'df-stage' and request.get('obtained_request') is not None
         max_width = (request.get('df_max_width_source') or self.max_width_source(request.get('configuration') or request.get('configuration_source'))) if self.settings.get('df_max_width_source') else None
         if max_width and max_width!=self.settings['df_max_width_source']:raise Held('MAX_WIDTH_SERVICE_SOURCE_MISMATCH')
-        if metadata_entry and (max_width or mode in ('df-plan', 'df-price-design') or terminal_request or obtained_signal_stage):
+        if metadata_entry and (pbs_df_metadata or max_width or mode in ('df-plan', 'df-price-design')
+                               or terminal_request or obtained_signal_stage):
             command = [python, '-B', '-c',
                        'import runpy,sys\n'
                        'root,entry=sys.argv[1:3]\n'
                        'sys.argv=sys.argv[2:]\n'
                        'runpy.run_path(entry,run_name="__main__",init_globals={"FIXED_RUN_CODE_ROOT":root})',
                        str(ROOT), metadata_entry]
-        return self.call([*command,mode,'--input',str(inp),'--output',str(out)],d,tag,out)
+        options = {'yield_metadata': True} if mode in DF_METADATA_SERVICES else {}
+        if mode == 'df-stage':
+            options['yield_directory'] = ROOT/request['directory']
+        reads_df_inputs = (mode in DF_METADATA_SERVICES
+                           or (mode == 'intake' and request.get('method') == 'PR_DF'))
+        slot = nullcontext()
+        if (reads_df_inputs and getattr(self, 'df_metadata_lane', None) is not None
+                and not (d/(tag+'.RETURN.json')).is_file()):
+            slot = self._df_metadata_slot(tag, delivery=mode != 'df-plan')
+        with slot:
+            return self.call([*command,mode,'--input',str(inp),'--output',str(out)],d,tag,out,**options)
 
     def saved_df_descriptor(self,request):
         if request.get('tail_descriptor'):return request['tail_descriptor']
@@ -1774,21 +1930,69 @@ class Completion:
                     generated=self.service('df-generate',request,d,tag='DF_GENERATE_WITH_DESCRIPTOR')
                 if generated['status']!='CONFIGURATION_READY':raise Held('CONFIGURATION:'+str(generated))
                 config=generated['configuration'];prepared=None
+                descriptor_source = generated.get('descriptor_source') or {}
+                prefix = (request.get('design') or {}).get('L_D')
+                if (not request.get('tail_descriptor') and descriptor_source.get('context_sha256')
+                        and descriptor_source.get('selector') == ['prefixes', str(prefix)]):
+                    # Generation already verified the built-in descriptor.
+                    # Only this shared dependency is resolved. Each new
+                    # candidate still runs its own fixed generation and
+                    # stage/ownership checks.
+                    self.fixed_df_prefixes.add(prefix)
             physical=physical_evaluation_contract(config)
+            rounds=physical_round_order(config)
+            fixed_root = str(ROOT.resolve())
             physical_guard=self.shared_preparation_lock(dict(method=request['method'],physical=physical))
             physical_guard.acquire()
             if request.get('design')and dec(config['spec']['kappa']['value'])!=dec(request['design']['kappa']):raise Held('ABSOLUTE_KAPPA_MISMATCH')
-            put(d/'CONFIGURATION.json',config);commit=publish([d],'Fix selected PR candidate configuration')
-            cref=dict(commit=commit,path=rel(d/'CONFIGURATION.json'));rec.update(configuration=cref,configuration_id=config['id'])
+            metadata_stopped = getattr(self, 'metadata_stop_requested',
+                                      getattr(self, 'stop_requested', lambda: False))
+            if metadata_stopped():
+                raise PreparationYield('CONFIGURATION_PUBLISH')
+            began = time.monotonic()
+            configuration_file = d/'CONFIGURATION.json'
+            configuration_path = rel(configuration_file)
+            put(configuration_file, config)
+            cref = None
+            previous = (old or {}).get('configuration')
+            if (previous and previous.get('path') == configuration_path and not previous.get('selector')
+                    and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', str(previous.get('commit')))):
+                try:
+                    if (json.dumps(value(previous), sort_keys=True, allow_nan=False)
+                            == json.dumps(config, sort_keys=True, allow_nan=False)):
+                        cref = previous
+                except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+                    pass  # Publish and bind the configuration through the normal path.
+            reused = cref is not None
+            if not reused:
+                commit = publish([d], 'Fix selected PR candidate configuration')
+                cref = dict(commit=commit, path=configuration_path)
+            rec.update(configuration=cref, configuration_id=config['id'])
+            self.log(event='STAGE_TIMING', stage='configuration_publish', method=request['method'],
+                     key=rec['key'], seconds=time.monotonic()-began, reused=reused)
             # A declaration can differ while the complete physical schedule and
             # evaluation contract are identical. Reuse READY inputs before any
             # scientific leaf; install() retains both declarations as aliases.
             with self.lock:
                 records=list(self.state['records'].values())
+            began = time.monotonic()
+            next_stop_check = began
+
+            def matches_history(previous):
+                nonlocal next_stop_check
+                now = time.monotonic()
+                if now >= next_stop_check:
+                    if metadata_stopped():
+                        raise PreparationYield('CONFIGURATION_HISTORY')
+                    next_stop_check = now + 0.5
+                return matching_physical_configuration(fixed_root, previous['configuration'], rounds, physical)
+
             twin=next((old for old in records
                 if old is not rec and old.get('method')==request['method']and old.get('status')=='READY_FOR_SEARCH'
-                and old.get('configuration')and physical_evaluation_contract(value(old['configuration']))==physical),None)
+                and old.get('configuration') and matches_history(old)),None)
             if twin is not None:
+                self.log(event='STAGE_TIMING', stage='configuration_history', method=request['method'],
+                         key=rec['key'], seconds=time.monotonic()-began, reused=True)
                 rec.update(status='READY_FOR_SEARCH',signal=deepcopy(twin['signal']),intake=deepcopy(twin['intake']),
                     quote=deepcopy(twin['quote']),prices=deepcopy(twin['prices']),price_policy=twin.get('price_policy','MODEL'),
                     reused_physical_configuration=twin['configuration'],new_scientific_calls=0,
@@ -1806,7 +2010,9 @@ class Completion:
             failed_twin=next((old for old in records
                 if old is not rec and old.get('method')==request['method']and preparation_retry_protected(old)
                 and not repaired_twin(old)
-                and old.get('configuration')and physical_evaluation_contract(value(old['configuration']))==physical),None)
+                and old.get('configuration') and matches_history(old)),None)
+            self.log(event='STAGE_TIMING', stage='configuration_history', method=request['method'],
+                     key=rec['key'], seconds=time.monotonic()-began, reused=False)
             if failed_twin is not None:
                 raise Held('PRIOR_PHYSICAL_PREPARATION_FAILED_NO_AUTOMATIC_RETRY:'+failed_twin['key'])
             initial_registry = self.price_registry_digest()
@@ -1863,6 +2069,15 @@ class Completion:
                         df_plan = self.service('df-plan', plan_args, d, tag='DF_SAVED_PLAN_'+key(plan_args))
                     else:
                         df_plan = self.service('df-plan', plan_args, d)
+                    matching_packets = df_plan.pop('matching_saved_packets', None)
+                    if (isinstance(matching_packets, dict) and isinstance(matching_packets.get('packets'), list)
+                            and not (request.get('horizon_parent') or saved_df_repair)
+                            and matching_packets.get('inventory_sha256') == hashlib.sha256(
+                                json.dumps(df_bundles, sort_keys=True).encode()).hexdigest()):
+                        # The planner has checked the complete inventory for
+                        # the candidate. Keep only packets containing its
+                        # physical rounds for the original staging validator.
+                        df_bundles = [packet for packet in df_bundles if packet in matching_packets['packets']]
                     conflicts=df_plan.get('saved_signal_conflicts',[])
                     if conflicts:
                         rec['conflicting_signal_rounds']=conflicts
@@ -3497,6 +3712,86 @@ class Completion:
             except (KeyError,ValueError,TypeError,OSError,subprocess.CalledProcessError)as exc:
                 c['execution_binding_hold']=str(exc)
         return routes
+
+    def prefetch_preparation_history(self, *, stop_requested):
+        """Warm schedule comparisons from immutable configuration blobs in batches."""
+        from itertools import islice
+        from types import SimpleNamespace
+        from .rpe_method_optimizer import _read_price_registry_batch
+
+        root = str(ROOT.resolve())
+        with self.lock:
+            history = list(self.state['records'].values())
+        locators = {}
+        for record in history:
+            if record['status'] != 'READY_FOR_SEARCH' and not preparation_retry_protected(record):
+                continue
+            locator = record.get('configuration') or {}
+            commit, path = locator.get('commit'), locator.get('path')
+            selector = tuple(locator.get('selector') or ())
+            if (not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit)
+                    or not isinstance(path, str) or any(c in path for c in '\r\n\x00')
+                    or any(type(key) not in (str, int) for key in selector)):
+                continue
+            identity = (root, commit, path, selector)
+            if identity not in _prefetched_round_orders:
+                locators[identity] = locator
+        reader = SimpleNamespace(root=root, commit=lambda fixed: fixed, read=value)
+        pending = iter(locators.items())
+        began, warmed = time.monotonic(), 0
+        while not stop_requested() and (batch := list(islice(pending, 16))):
+            try:
+                # Bound optional warming so STOP never joins a long Git scan.
+                documents = _read_price_registry_batch(reader, (
+                    dict(commit=locator['commit'], path=locator['path']) for _, locator in batch),
+                    timeout=5, fallback=False)
+                orders = {}
+                for (identity, _), document in zip(batch, documents, strict=True):
+                    for key in identity[-1]:
+                        document = document[key]
+                    orders[identity] = physical_round_order(document)
+            except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
+                continue  # Foreground exact lookup still enforces the same checks.
+            with _fixed_locator_lock:
+                for identity, order in orders.items():
+                    if len(_prefetched_round_orders) >= 4096:
+                        _prefetched_round_orders.pop(next(iter(_prefetched_round_orders)))
+                    _prefetched_round_orders[identity] = order
+                warmed += len(orders)
+        self.log(event='CONFIGURATION_HISTORY_WARMED',entries=warmed,seconds=time.monotonic()-began)
+
+    def prefetch_install_inputs(self, records, workers):
+        """Read immutable input bytes in parallel before the serial route/alias checks."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        locators = set()
+        for record in records:
+            if record['status'] != 'READY_FOR_SEARCH':
+                continue
+            intake = record.get('intake') or {}
+            for locator in (record.get('configuration'), record.get('quote'), intake.get('configuration'),
+                            (record.get('request', {}).get('horizon_parent') or {}).get('configuration')):
+                if not isinstance(locator, dict):
+                    continue
+                commit, path = locator.get('commit'), locator.get('path')
+                if (isinstance(path, str) and isinstance(commit, str) and len(commit) in (40, 64)
+                        and all(c in '0123456789abcdef' for c in commit)):
+                    locators.add((commit, path))
+        root = str(ROOT.resolve())
+        with _fixed_locator_lock:
+            missing = [item for item in sorted(locators) if (root, *item) not in _fixed_locator_cache]
+        if len(missing) < 2:
+            return
+
+        def preload(item):
+            try:
+                _fixed_json_locator(root, *item)
+            except (OSError, subprocess.CalledProcessError, _LargeFixedLocator):
+                pass  # The usual installation supplies any candidate-specific diagnostic.
+
+        with ThreadPoolExecutor(max_workers=min(16, workers, len(missing))) as pool:
+            for _ in pool.map(preload, missing):
+                pass
 
     def install_snapshot(self,context,problem,keys):
         """Install immutable READY rows while the producer continues elsewhere.

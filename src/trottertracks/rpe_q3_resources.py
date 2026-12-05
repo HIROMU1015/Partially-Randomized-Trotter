@@ -269,6 +269,54 @@ def resource_snapshot(profile, *, proc_root='/proc', cgroup_root='/sys/fs/cgroup
         observational_only=True)
 
 
+def node_cpu_ticks(proc_root='/proc'):
+    """Return aggregate Linux busy and total CPU ticks for the node."""
+    raw = _read(Path(proc_root)/'stat')
+    values = raw.partition('\n')[0].split() if raw else []
+    if not values or values[0] != 'cpu' or len(values) < 5:
+        return None
+    try:
+        # Guest time is already included in user/nice. I/O wait is idle CPU.
+        ticks = [int(value) for value in values[1:9]]
+    except ValueError:
+        return None
+    total = sum(ticks)
+    return total - sum(ticks[3:5]), total
+
+
+def pbs_utilization(resources, jobs, observed, previous_cpu, cpu):
+    """Summarize observed node use and the owned attempts' fresh PSS."""
+    cpu_percent = None
+    if cpu is not None and previous_cpu is not None:
+        busy = cpu[0] - previous_cpu[0]
+        total = cpu[1] - previous_cpu[1]
+        if 0 <= busy <= total and total > 0:
+            cpu_percent = round(100 * busy / total, 1)
+    total_memory = _positive(resources.get('machine_mem_total_bytes'))
+    free_memory = resources.get('machine_mem_available_bytes')
+    memory_percent = (round(100 * (total_memory-free_memory) / total_memory, 1)
+                      if total_memory and type(free_memory) is int and 0 <= free_memory <= total_memory else None)
+    owners = [job for job in jobs if job['state'] in OCCUPIED]
+    pss = []
+    for job in owners:
+        last = job.get('pss_last_attempt') or {}
+        value = job.get('current_pss_bytes')
+        if (type(value) is int and value > 0 and last.get('clock_id')==observed['clock_id']
+                and 0 <= observed['monotonic']-last.get('monotonic',-math.inf) <= PSS_SAMPLE_MAX_AGE):
+            pss.append(value)
+    allowed = _positive(resources.get('allowed_memory_bytes'))
+    owned_percent = round(100 * sum(pss) / allowed, 1) if allowed and len(pss)==len(owners) else None
+    node_percent = max((v for v in (cpu_percent, memory_percent) if v is not None), default=None)
+    running = Counter(job['resource_class'].split(':')[1]
+                      if job.get('resource_class','').startswith('preparation:') else 'q3'
+                      for job in owners if job['state']=='RUNNING')
+    return dict(node_cpu_percent=cpu_percent, node_memory_percent=memory_percent,
+                node_max_resource_percent=node_percent, allocation_memory_bytes=resources.get('allowed_memory_bytes'),
+                owned_pss_memory_scope=resources.get('memory_scope'),
+                owned_pss_bytes=sum(pss), owned_pss_percent=owned_percent,
+                owned_pss_observed_jobs=len(pss), owned_jobs=len(owners), running_by_stage=dict(running))
+
+
 def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False):
     """Sample only explicitly owned supervisor/child PIDs, without process scans."""
     proc = Path(proc_root); todo = [pid]; seen = set(); rss = 0; hwm = 0; cpu = 0.
@@ -1244,7 +1292,7 @@ def _q3_bit_growth(local_peaks, kind, memory_basis):
     return None
 
 
-def _adjacent_q3_trial_memory(measured, kind, configured, *, local_peaks=None):
+def _adjacent_q3_trial_memory(measured, kind, configured, *, local_peaks=None, default_one_bit_growth=4):
     """A single provisional estimate from compatible, nearby Q3 measurements.
 
     An explicitly configured reservation remains available as a fallback.
@@ -1274,6 +1322,7 @@ def _adjacent_q3_trial_memory(measured, kind, configured, *, local_peaks=None):
         if old_workers < workers or not rounds <= old_rounds <= rounds + 2 or old_bits < bits - 1:
             continue
         growth = None
+        fallback_growth = 4
         basis = sample.get('memory_basis', 'RSS_FALLBACK')
         local_anchor = (local_peaks or {}).get(previous, {})
         if (old_bits == bits - 1 and old_workers == workers and old_rounds == rounds
@@ -1282,8 +1331,10 @@ def _adjacent_q3_trial_memory(measured, kind, configured, *, local_peaks=None):
             if basis not in growth_by_basis:
                 growth_by_basis[basis] = _q3_bit_growth(local_peaks, kind, basis)
             growth = growth_by_basis[basis]
+            if basis == 'PSS':
+                fallback_growth = default_one_bit_growth
         # Keep the existing 1.5x margin on either empirical or default growth.
-        multiplier = (growth or 4) if old_bits < bits else 1
+        multiplier = (growth or fallback_growth) if old_bits < bits else 1
         estimate = (math.ceil(peak * 1.5 * multiplier), growth is not None)
         if basis == 'PSS':
             (physical if old_workers==workers else physical_wider).append(estimate)
@@ -1675,7 +1726,7 @@ def _coarse_hchain_reservations(measured, waiting):
 
 
 def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cpus, fallback,
-                   active_trials, *, adjacent_memory=False, local_peaks=None):
+                   active_trials, *, adjacent_memory=False, local_peaks=None, default_one_bit_growth=4):
     """Reserve cold classes independently, using bounded empirical estimates.
 
     A configured-only startup reservation still permits just one speculative
@@ -1709,13 +1760,15 @@ def _cold_q3_trial(measured, known, waiting, jobs, resources, memory, runtime_cp
         cpus = job.get('dp_workers') if job is not None else runtime_cpus.get(kind)
         if type(cpus) is not int or cpus <= 0:
             continue
-        empirical = (_adjacent_q3_trial_memory(measured, kind, 0, local_peaks=local_peaks)
+        empirical = (_adjacent_q3_trial_memory(measured, kind, 0, local_peaks=local_peaks,
+                                               default_one_bit_growth=default_one_bit_growth)
                      if adjacent_memory else 0)
         if not measured_work and not empirical and not (job is not None and previous):
             continue
         if job is None and result and (not adjacent_memory or not empirical or configured_only):
             continue
-        estimate = (_adjacent_q3_trial_memory(measured, kind, memory, local_peaks=local_peaks)
+        estimate = (_adjacent_q3_trial_memory(measured, kind, memory, local_peaks=local_peaks,
+                                              default_one_bit_growth=default_one_bit_growth)
                     if adjacent_memory else memory)
         if job is not None and previous:
             estimate = max(estimate, previous.get('reservation_bytes', 0))
@@ -2066,6 +2119,81 @@ def _growth_bounded_light_backfill(isolated, waiting, measured, effective, jobs,
                 available_bytes=int(min(available)))
 
 
+def _pbs_overlap_offer(report, jobs, measured_local, peaks, policy, clock):
+    """Admit measured local Q3 from observed headroom during an opt-in trial."""
+    limits = report['limits']
+    occupied = report['occupied']
+    if (report['stage'] not in ('MEASURED_TASK_HEADROOM', 'DECLARED_OR_MEASURED_TASK_HEADROOM')
+            or report['slots'] or limits['memory_slots'] > occupied or limits['cpu_slots'] <= occupied
+            or not report['feedback'].get('mixed_task_class_quotas')):
+        return None
+    resources = report['resources']
+    total = _positive(resources.get('allowed_memory_bytes'))
+    cpus = _positive(resources.get('allowed_cpu_count'))
+    cpu_used = report.get('occupied_cpu_cores')
+    if not total or not cpus or _positive(cpu_used) is None or resources.get('allocation_bounds_complete') is not True:
+        return None
+    running = [job for job in jobs if job['state'] in OCCUPIED]
+    if not running or any(job['state'] != 'RUNNING' or job.get('memory_basis') != 'PSS'
+                          or not _positive(job.get('current_pss_charge_bytes')) for job in running):
+        return None
+    from .rpe_pbs_attempt_control import STOP_GRACE_SECONDS
+
+    horizon = 2 * PSS_SAMPLE_MAX_AGE + STOP_GRACE_SECONDS
+    used = sum(job['current_pss_charge_bytes'] for job in running)
+    limits_now = [value for key in ('machine_mem_available_bytes', 'remaining_group_memory_bytes')
+                  if type(value := resources.get(key)) is int and value >= 0]
+    if not limits_now:
+        return None
+    free = min(total - used, *limits_now)
+    growth, bursts = 0., []
+    for job in running:
+        history = [point for point in job.get('pss_history', ()) if point.get('clock_id') == clock['clock_id']
+                   and 0 <= clock['monotonic'] - point['monotonic'] <= horizon]
+        if len(history) < 3 or clock['monotonic'] - history[-1]['monotonic'] > PSS_SAMPLE_MAX_AGE:
+            return None
+        intervals = [(b['monotonic'] - a['monotonic'], max(0, b['bytes'] - a['bytes']))
+                     for a,b in zip(history, history[1:])]
+        if any(not 0 < elapsed <= PSS_SAMPLE_MAX_AGE for elapsed, _ in intervals):
+            return None
+        growth += max(increase / elapsed for elapsed, increase in intervals) * horizon
+        footprint = peaks.get(job['resource_class'], {})
+        if not _positive(footprint.get('peak_rss_bytes')):
+            return None
+        bursts.append(max(0, class_memory_reservation(footprint) - job['current_pss_charge_bytes']))
+    # Keep a common margin for coincident large jumps and the observed trend.
+    # Do not debit the sum of all active task peaks from the available memory.
+    guard = max(1024**3, math.ceil(2*growth), sum(sorted(bursts, reverse=True)[:2]))
+    headroom = free - guard
+    cpu_headroom = cpus - cpu_used
+    available = (policy.get('max_slots') or math.floor(cpus)) - occupied
+    feedback = report['feedback']
+    waiting = Counter((feedback.get('ready_task_class_order') or ())[:feedback.get('ready_jobs_now', 0)])
+    candidates = []
+    for kind, demand in waiting.items():
+        sample = measured_local.get(kind, {})
+        if (kind.startswith('q3:') and sample.get('memory_basis') == 'PSS'
+                and sample.get('terminal_samples', 0) >= 5 and sample.get('peak_rss_bytes')):
+            charge = class_memory_reservation(sample)
+            declared = (feedback.get('declared_task_class_resources') or {}).get(kind, {})
+            width = max(_class_cpu_charge(sample, cpus), declared.get('cpu', 0))
+            candidates.append((charge, kind, width, demand))
+    offered = {}
+    admitted_bytes = 0
+    for charge, kind, width, demand in sorted(candidates):
+        fits = min(demand, math.floor(headroom / charge), math.floor(cpu_headroom / width), available)
+        if fits > 0:
+            offered[kind] = fits
+            batch = fits * charge
+            headroom -= batch
+            admitted_bytes += batch
+            cpu_headroom -= fits * width
+            available -= fits
+    return dict(quotas=offered, slots=sum(offered.values()), baseline_slots=report['slots'],
+                observed_pss_bytes=used, available_bytes=int(free), growth_guard_bytes=guard,
+                new_batch_bytes=admitted_bytes, response_seconds=horizon)
+
+
 def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None, peer_peaks=None):
     """Pure bounded one-slot trials; reductions drain, and never signal a job."""
     now = time.monotonic() if now is None else float(now)
@@ -2276,7 +2404,8 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                 policy.get('q3_trial_memory_bytes', 0), feedback.get('q3_trial_runtime_cpus') or {}, fallback,
                 dict.fromkeys(offers) | active_trials,
                 adjacent_memory=policy.get('adjacent_q3_trial_memory') is True,
-                local_peaks=local_measured_peaks)
+                local_peaks=local_measured_peaks,
+                default_one_bit_growth=policy.get('q3_default_one_bit_growth', 4))
             peaks.update(provisional)
             q3_trials.update(provisional)
             for kind in q3_trials & occupied_classes:
@@ -2648,6 +2777,14 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
         report['admitted_task_class_slots'] = class_quotas
     if isolated is not None:
         report['isolated_resource_class'] = isolated
+    if (policy.get('pbs_overlap_pilot') is True and use_pss and pack_classes
+            and policy.get('separate_task_resources')):
+        offer = _pbs_overlap_offer(report, jobs, local_measured_peaks, peaks, policy, decision_clock)
+        if offer is not None:
+            report['pbs_overlap_pilot'] = offer
+            if offer['slots']:
+                report.update(slots=offer['slots'], capacity=occupied+offer['slots'],
+                    admitted_task_classes=list(offer['quotas']), admitted_task_class_slots=offer['quotas'])
     return state, report
 
 

@@ -302,6 +302,43 @@ class WorkerTests(unittest.TestCase):
         worker._prefetch_delivered_readiness(response, offer, failed={'failed'})
         assert submitted == ['light']
 
+    def test_native_readiness_keeps_a_preparation_check_moving_during_q3_refill(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        worker = object.__new__(W.Worker)
+        worker.profile = {'parallel_hchain_readiness': True}
+        worker._native_proofs, worker._native_probes = {}, {}
+        worker._native_readiness = SimpleNamespace(submit=lambda *_: Future())
+        challenges = [dict(job_id=job, request=dict(route=dict(kind=kind)))
+                      for job,kind in (('q1','hchain_scoped_q3'), ('q2','hchain_scoped_q3'),
+                                       ('compile1','preparation'), ('compile2','preparation'))]
+        worker._submit_native_readiness(challenges, {'slots':2})
+        self.assertEqual(list(worker._native_probes), ['q1','q2','compile1'])
+        worker._submit_native_readiness(challenges, {'slots':2})
+        self.assertEqual(list(worker._native_probes), ['q1','q2','compile1'])
+
+    def test_independent_pbs_utilization_records_periodic_counts_with_stable_capacity(self):
+        worker = object.__new__(W.Worker)
+        worker._resource_host = 'fixture-node'
+        worker.profile = {'host_id':'local'}
+        report = dict(resources=dict(machine_mem_total_bytes=100, machine_mem_available_bytes=25),
+                      feedback=dict(ready_jobs_now=3, wait_counts={'WORKER_READINESS_CHECK_WAIT':4}),
+                      stage='MEASURED_TASK_HEADROOM')
+        with patch.dict(os.environ, {'PBS_JOBID':'fixture-job'}), \
+             patch.object(W.time, 'monotonic', side_effect=[10., 59., 70.]), \
+             patch.object(W, 'stamp', return_value={'clock_id':'fixture','monotonic':80.}), \
+             patch.object(W.Resources, 'node_cpu_ticks', side_effect=[(10,100),(60,160)]), \
+             patch.object(W, 'event') as emit:
+            for _ in range(3):
+                worker._record_pbs_utilization(report, [])
+        self.assertEqual(emit.call_count, 2)
+        record = emit.call_args.kwargs
+        self.assertEqual(record['interval_seconds'], 60.)
+        self.assertEqual(record['node_cpu_percent'], 83.3)
+        self.assertEqual(record['node_max_resource_percent'], 83.3)
+        self.assertEqual(record['wait_counts'], {'WORKER_READINESS_CHECK_WAIT':4})
+
     def test_native_resource_offer_does_not_reread_transferred_history(self):
         with tempfile.TemporaryDirectory() as directory:
             profile,assignment=fixture(directory)
@@ -1209,6 +1246,73 @@ def test_fixed_git_blob_cache_keeps_full_sha_and_resolves_locator():
     assert Q._immutable_git_blob_sha.cache_info().hits==1
 
 
+def test_concurrent_fixed_blob_read_keeps_single_exact_result_and_retries_errors(monkeypatch):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    import pytest
+    from trottertracks import rpe_q3_coordinator as Q
+
+    reading = threading.Event()
+    sharing = threading.Event()
+    release = threading.Event()
+    reads = []
+
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            sharing.set()
+            return super().result(timeout)
+
+    def read(root, object_id):
+        reads.append((root, object_id))
+        reading.set()
+        assert release.wait(5)
+        if len(reads) == 1:
+            raise OSError('temporary fixture read error')
+        return 'f' * 64
+
+    monkeypatch.setattr(Q, 'Future', ObservedFuture)
+    monkeypatch.setattr(Q, '_immutable_git_blob_sha', read)
+    key = ('fixture-root', 'a' * 40)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(Q._shared_immutable_git_blob_sha, *key)
+        assert reading.wait(5)
+        again = pool.submit(Q._shared_immutable_git_blob_sha, *key)
+        try:
+            assert sharing.wait(5)
+        finally:
+            release.set()
+        for pending in (first, again):
+            with pytest.raises(OSError, match='temporary fixture'):
+                pending.result(timeout=5)
+    assert reads == [key]
+    assert Q._shared_immutable_git_blob_sha(*key) == 'f' * 64
+    assert reads == [key, key]
+
+
+def test_assignment_verifies_fixed_inputs_with_one_git_locator_read(tmp_path, monkeypatch):
+    import pytest
+    from trottertracks import rpe_q3_coordinator as Q
+    profile, assignment = fixture(str(tmp_path))
+    commit = assignment['source_manifest']['commit']
+    paths = ['AGENTS.md', 'PROJECT_MAP.md']
+    assignment['input_hashes'] = [
+        dict(commit=commit, path=path, sha256=hashlib.sha256(subprocess.check_output(
+            ['git', 'show', commit + ':' + path], cwd=ROOT)).hexdigest()) for path in paths
+    ]
+    original = Q._fixed_blob_locations
+    calls = []
+    def resolve(root, locators):
+        calls.append(tuple(locators))
+        return original(root, locators)
+    monkeypatch.setattr(Q, '_fixed_blob_locations', resolve)
+    assert W.validate_assignment(profile, assignment)['request_id'] == assignment['job_id']
+    assert calls == [tuple((commit, path) for path in paths)]
+    assignment['input_hashes'][1]['sha256'] = '0' * 64
+    with pytest.raises(ValueError, match='Fixed input hash differs: PROJECT_MAP.md'):
+        W.validate_assignment(profile, assignment)
+    with pytest.raises(Q.FixedGitBlobMissing, match='missing'):
+        Q.fixed_git_blob_hashes(ROOT, [(commit, paths[0]), (commit, 'missing')])
+
+
 def test_native_overlay_import_check_rejects_stale_bound_attribute():
     import run_rpe_native_worker_overlay as overlay
     from trottertracks import rpe_host_profiles as profiles,rpe_q3_timing as timing
@@ -1305,6 +1409,7 @@ def test_legacy_overlay_missing_new_hash_helpers_still_checks_fixed_content(tmp_
     blob=subprocess.check_output(['git','show',commit+':'+path],cwd=ROOT)
     assignment['input_hashes']=[dict(commit=commit,path=path,sha256=hashlib.sha256(blob).hexdigest())]
     monkeypatch.delattr(W.Preparation,'fixed_file_sha')
+    monkeypatch.delattr(Q,'fixed_git_blob_hashes')
     monkeypatch.delattr(Q,'fixed_git_blob_sha')
     assert W.validate_assignment(profile,assignment)['request_id']==assignment['job_id']
     assignment['input_hashes'][0]['sha256']='0'*64
@@ -1341,6 +1446,81 @@ def test_mailbox_terminal_index_avoids_repeat_assignment_json_reads(tmp_path,mon
         assert attempt in second._terminal_resources and attempt not in second.records
         assert second._resource_offer()['occupied']==0
     finally:second.close()
+
+
+def test_native_pbs_restart_reuses_terminal_facts_and_loads_active_attempts(tmp_path,monkeypatch):
+    profile,assignment=fixture(str(tmp_path))
+    profile['host_id']='local'
+    assignment=dict(assignment,host_id='local')
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION','1')
+    monkeypatch.setenv('RPE_PBS_LOCAL_HORIZON','{}')
+    monkeypatch.setattr(W.Resources,'physical_resource_host',lambda clock=None:'pbs-fixture')
+    work=Path(profile['work_dir'])
+    terminal=work/assignment['job_id']/assignment['attempt_id']
+    active=terminal.with_name('active-attempt')
+    for path, state in ((terminal,'TRANSFERRED'),(active,'RUNNING')):
+        path.mkdir(parents=True)
+        W.atomic(path/'ASSIGNMENT.json',dict(assignment,attempt_id=path.name))
+        W.atomic(path/'WORKER_STATE.json',dict(state=state,detail={}))
+    first=W.Worker(profile,'http://unused')
+    try:first._resource_offer()
+    finally:first.close()
+    original=W.read
+    def read(path):
+        assert Path(path) != terminal/'ASSIGNMENT.json'
+        return original(path)
+    monkeypatch.setattr(W,'read',read)
+    second=W.Worker(profile,'http://unused')
+    try:
+        assert terminal in second._terminal_resources
+        assert list(second.records)==[active]
+        assert second.pending()
+    finally:second.close()
+    monkeypatch.setattr(W,'read',original)
+    W.atomic(terminal/'WORKER_STATE.json',dict(state='COMPLETED_PENDING_TRANSFER',detail={}))
+    third=W.Worker(profile,'http://unused')
+    try:
+        assert terminal not in third._terminal_resources
+        assert set(third.records)=={active,terminal}
+    finally:third.close()
+
+
+def test_native_pbs_stale_terminal_measurements_do_not_block_first_poll(tmp_path, monkeypatch):
+    profile, assignment = fixture(str(tmp_path))
+    profile['host_id'] = assignment['host_id'] = 'local'
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+    monkeypatch.setenv('RPE_PBS_LOCAL_HORIZON', '{}')
+    monkeypatch.setattr(W.Resources, 'physical_resource_host', lambda clock=None: 'pbs-fixture')
+    attempt = Path(profile['work_dir'])/assignment['job_id']/assignment['attempt_id']
+    attempt.mkdir(parents=True)
+    W.atomic(attempt/'ASSIGNMENT.json', assignment)
+    W.atomic(attempt/'WORKER_STATE.json', dict(state='TRANSFERRED', detail={}))
+    old = W.Worker(profile, 'http://unused')
+    try:
+        old._terminal_profile_key = 'legacy-transport-profile'
+        old._remember_terminal(attempt, assignment)
+    finally:
+        old.close()
+
+    worker = W.Worker(profile, 'http://unused')
+    try:
+        assert not worker.records and not worker.pending()
+        assert worker._resource_offer()['occupied'] == 0
+        assert attempt not in worker._terminal_resources
+        worker._open_native_lanes()
+        worker._rebuild_terminal_metadata(worker._native_collection)
+        worker._terminal_rebuild_future.result(timeout=5)
+        worker._rebuild_terminal_metadata(worker._native_collection)
+        assert worker._terminal_resources[attempt]['state'] == 'TRANSFERRED'
+    finally:
+        worker.close()
+
+    updated = W.Worker(dict(profile, transport_generation='new-common-release'), 'http://unused')
+    try:
+        assert attempt in updated._terminal_resources
+        assert not updated._terminal_rebuild
+    finally:
+        updated.close()
 
 
 def test_exclusive_mailbox_restart_scans_only_active(tmp_path,monkeypatch):

@@ -3,6 +3,7 @@
 A detached per-attempt supervisor preserves adapter exit evidence if the network
 or polling daemon disappears. An ambiguous launch is never retried elsewhere.
 """
+from collections import deque
 from copy import deepcopy
 from .rpe_dry_check_recovery import dry_check_rejection, failed_dry_check_released
 from .rpe_q3_timing import stamp, append as timing_append, read_lines as timing_read
@@ -21,6 +22,7 @@ import json
 import errno
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,36 @@ if hasattr(sys, 'set_int_max_str_digits'):
 
 STATES = {'ASSIGNED', 'STARTING', 'RUNNING', 'UNKNOWN', 'COMPLETED_PENDING_TRANSFER', 'TRANSFERRED', 'SUPERSEDED'}
 TERMINAL_RESOURCE_VERSION = 3
+
+
+def pbs_backfill_tuning_path(work, job):
+    key = hashlib.sha256(os.fsencode(work) + b'\x00' + job.encode()).hexdigest()[:32]
+    return Path('/tmp') / f'rpe-pbs-backfill-{os.getuid()}-{key}.json'
+
+
+def pbs_backfill_tuning(path, clock):
+    """Read an expiring, node-local override for new admission decisions."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            entry = os.fstat(fd)
+            if entry.st_uid != os.getuid() or not stat.S_ISREG(entry.st_mode):
+                return {}
+            data = json.loads(stream.read(1024))
+    except (OSError, ValueError):
+        return {}
+    if (not isinstance(data, dict)
+            or set(data) - {'overlap_pilot'} != {'clock_id', 'until_monotonic', 'window_seconds', 'one_bit_growth'}
+            or data['clock_id'] != clock['clock_id']
+            or type(data['until_monotonic']) not in (int, float)
+            or not 0 < data['until_monotonic'] - clock['monotonic'] <= 600
+            or type(data['window_seconds']) is not int or not 60 <= data['window_seconds'] <= 180
+            or type(data['one_bit_growth']) not in (int, float) or not 3 <= data['one_bit_growth'] <= 4
+            or type(data.get('overlap_pilot', False)) is not bool):
+        return {}
+    return dict(dynamic_backfill_max_seconds=data['window_seconds'],
+                q3_default_one_bit_growth=data['one_bit_growth'],
+                **({'pbs_overlap_pilot': True} if data.get('overlap_pilot') else {}))
 
 
 def canonical(value):
@@ -271,13 +303,23 @@ def validate_assignment(profile, assignment, *, runtime_cache=None):
         if not path.is_file() or getattr(Preparation,'fixed_file_sha',
             lambda p:hashlib.sha256(p.read_bytes()).hexdigest())(path)!=expected:
             raise ValueError('Worker SOURCE hash differs: ' + name)
-    for locator in assignment.get('input_hashes', []):
-        safe_relative(locator['path'])
+    hashes = assignment.get('input_hashes', [])
+    if hashes:
         from . import rpe_q3_coordinator as coordinator
-        fixed_git_blob_sha=getattr(coordinator,'fixed_git_blob_sha',
-            lambda root,commit,path:hashlib.sha256(subprocess.check_output(['git','show',commit+':'+path],cwd=root)).hexdigest())
-        if fixed_git_blob_sha(root,locator['commit'],locator['path']) != locator['sha256']:
-            raise ValueError('Fixed input hash differs: ' + locator['path'])
+        keys = [(row['commit'], row['path']) for row in hashes]
+        for _, path in keys:
+            safe_relative(path)
+        if verify_batch := getattr(coordinator, 'fixed_git_blob_hashes', None):
+            observed = verify_batch(root, keys)
+        else:
+            # Older pinned coordinators still support the per-locator path.
+            verify_one = getattr(coordinator, 'fixed_git_blob_sha',
+                lambda root, commit, path: hashlib.sha256(subprocess.check_output(
+                    ['git', 'show', commit + ':' + path], cwd=root)).hexdigest())
+            observed = {key: verify_one(root, *key) for key in keys}
+        for key, locator in zip(keys, hashes, strict=True):
+            if observed[key] != locator['sha256']:
+                raise ValueError('Fixed input hash differs: ' + locator['path'])
     resolved = resolve_hchain_q3(deepcopy(request), profile)
     rule = resolved['route']
     rule['interpreter'] = profile['interpreter']
@@ -708,9 +750,24 @@ class Worker:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             self.lock.close(); raise ValueError('Another polling worker owns this work_dir')
-        self._metadata_fast=metadata_fast
         self._indexed_spool=profile.get('mailbox_indexed_spool') is True
-        self._terminal_profile_key = digest(dict(profile=self.profile, resource_version=TERMINAL_RESOURCE_VERSION)) if metadata_fast and not self._indexed_spool else None
+        # A native PBS restart commonly sees thousands of terminal leaves.
+        # Reuse the existing verified terminal facts under the spool lock.
+        # Assigned, running, and uncollected attempts still load normally.
+        metadata_fast = metadata_fast or bool(local_pbs and self._resource_host and not self._indexed_spool)
+        self._metadata_fast=metadata_fast
+        independent_terminal = bool(local_pbs and self._resource_host and not self._indexed_spool
+                                    and type(self) is Worker and mailbox_attempt is None)
+        self._terminal_rebuild = deque()
+        self._terminal_rebuild_future = None
+        # Every resource sample comes from the attempt's saved profile and
+        # receipts. A transport deployment no longer invalidates the spool
+        # merely by changing the current gateway paths or polling settings.
+        terminal_profile = (dict(host_id=self.host_id, mode=(self.profile.get('slot_policy') or {}).get('mode'))
+                            if independent_terminal else self.profile)
+        self._terminal_profile_key = (digest(dict(profile=terminal_profile, resource_version=TERMINAL_RESOURCE_VERSION,
+                                                 resource_host=self._resource_host))
+                                      if metadata_fast and not self._indexed_spool else None)
         self._indexed_active=set()
         index_path=self.work/'MAILBOX_ACTIVE_V1.json'
         if index_path.exists() and not self._indexed_spool:
@@ -733,14 +790,27 @@ class Worker:
             if mailbox_attempt is None and self._indexed_spool and str(path.parent.relative_to(self.work)) not in self._indexed_active and metadata_fast:
                 continue
             entry=saved_index.get(str(path.parent.relative_to(self.work)))
-            if entry and entry.get('identity')==self._terminal_identity(path.parent):
-                self._cache_terminal_summary(path.parent,entry['job'],entry.get('prefix'),entry.get('observation'))
+            cached_job = entry.get('job') if entry else None
+            try:
+                reusable = (isinstance(cached_job, dict) and cached_job.get('state') == 'TRANSFERRED'
+                            and entry.get('identity') == self._terminal_identity(path.parent))
+            except OSError:
+                reusable = False  # use the authoritative files if the hint cannot be checked
+            if reusable:
+                self._cache_terminal_summary(path.parent,cached_job,entry.get('prefix'),entry.get('observation'))
                 continue
             assignment = read(path)
             if assignment.get('host_id', self.host_id) != self.host_id:
                 self.lock.close();raise ValueError('Spool belongs to another host ID')
             if mailbox_attempt is not None and (assignment['job_id'],assignment['attempt_id'])!=mailbox_attempt:
                 self.lock.close();raise ValueError('Mailbox completion owner differs')
+            if independent_terminal and cached_job and cached_job.get('state') == 'TRANSFERRED':
+                try:
+                    if read(path.parent/'WORKER_STATE.json')['state'] == 'TRANSFERRED':
+                        self._terminal_rebuild.appendleft((path.parent, assignment))
+                        continue
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass  # Reconcile uncertain states through the normal spool path.
             self.records[path.parent] = assignment
         if controller!='http://127.0.0.1:1':  # one-shot mailbox is not a daemon start
             event(self.profile, 'WORKER_START', source_sha=self.source_sha, slots=self.slots)
@@ -809,7 +879,8 @@ class Worker:
     def _terminal_identity(self,attempt):
         facts=[]
         for name in ('ASSIGNMENT.json','WORKER_STATE.json','WORKER_PROFILE.json','OWNED_RESOURCES.json',
-                     'Q3_EXECUTION_RESOURCES.json','PROCESS_RETURN.json','OUTCOME.json','PREPARATION_OBSERVATION_ACK.json'):
+                     'Q3_EXECUTION_RESOURCES.json','PROCESS_RETURN.json','OUTCOME.json',
+                     'PREPARATION_OBSERVATION_ACK.json','TRANSPORT_TIMING.jsonl'):
             try:
                 info=(attempt/name).lstat()
                 facts.append([info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns])
@@ -845,9 +916,9 @@ class Worker:
 
     def _append_terminal_index(self,attempt,job,prefix,observation):
         if not getattr(self,'_metadata_fast',False) or getattr(self,'_indexed_spool',False):return
-        row=dict(path=str(attempt.relative_to(self.work)),identity=self._terminal_identity(attempt),
-                 job=job,prefix=prefix,observation=observation)
         try:
+            row=dict(path=str(attempt.relative_to(self.work)),identity=self._terminal_identity(attempt),
+                     job=job,prefix=prefix,observation=observation)
             with (self.work/'TERMINAL_METADATA.jsonl').open('a') as stream:
                 stream.write(json.dumps(row,separators=(',',':'))+'\n')
         except OSError:pass # advisory index, authoritative spool remains intact
@@ -880,6 +951,31 @@ class Worker:
     def resource_snapshot(self):
         return Resources.resource_snapshot(self.profile)
 
+    def _record_pbs_utilization(self, report, jobs, *, overlap_enabled=False):
+        job_id = os.environ.get('PBS_JOBID')
+        if not getattr(self, '_resource_host', None) or not job_id:
+            return
+        now = time.monotonic()
+        previous_at = getattr(self, '_last_utilization_at', None)
+        if previous_at is not None and now-previous_at < 60:
+            return
+        self._last_utilization_at = now
+        previous_cpu = getattr(self, '_previous_utilization_cpu', None)
+        self._previous_utilization_cpu = cpu = Resources.node_cpu_ticks()
+        resources = report.get('resources') or self.resource_snapshot()
+        usage = Resources.pbs_utilization(resources, jobs, stamp(), previous_cpu, cpu)
+        feedback = report.get('feedback') or {}
+        try:
+            event(self.profile, 'PBS_RESOURCE_USAGE', pbs_job_id=job_id,
+                  interval_seconds=None if previous_at is None else round(now-previous_at, 1),
+                  ready_jobs=feedback.get('ready_jobs_now'), wait_counts=feedback.get('wait_counts', {}),
+                  readiness_inflight=len(getattr(self, '_native_probes', ())),
+                  memory_overlap_enabled=overlap_enabled,
+                  overlap_offered_slots=(report.get('pbs_overlap_pilot') or {}).get('slots', 0),
+                  stage=report.get('stage'), **usage)
+        except OSError:
+            pass  # An unavailable advisory log does not interrupt the worker.
+
     def _storage_offer(self, report):
         background = getattr(self, '_background_storage', None)
         storage = background.poll() if background is not None else Storage.report(
@@ -897,7 +993,19 @@ class Worker:
         """A TRANSFERRED attempt cannot consume resources again in this spool."""
         if attempt in self._terminal_resources:
             return
+        job, observation = self._terminal_summary(attempt, assignment)
+        prefix = assignment.get('prefix_key')
+        self._cache_terminal_summary(attempt,job,prefix,observation)
+        self._append_terminal_index(attempt,job,prefix,observation)
+        if getattr(self,'_indexed_spool',False):
+            self._indexed_active.discard(str(attempt.relative_to(self.work)))
+            if persist_index:
+                self._save_indexed_spool(required=False)
+
+    def _terminal_summary(self, attempt, assignment):
+        """Read advisory resource facts without changing the spool or accounting."""
         job = dict(state='TRANSFERRED')
+        observation = None
         if (self.profile.get('slot_policy') or {}).get('mode') == 'auto':
             saved = read(attempt/'WORKER_PROFILE.json')
             path = attempt/'OWNED_RESOURCES.json'
@@ -932,14 +1040,45 @@ class Worker:
                 marker=attempt/'PREPARATION_OBSERVATION_ACK.json'
                 try:ack=read(marker) if marker.is_file() else {}
                 except (OSError,ValueError):ack={}
-                if ack.get('sha256') != digest(observation):
-                    self._terminal_preparation_observations[attempt] = observation
-        self._cache_terminal_summary(attempt,job,assignment.get('prefix_key'),self._terminal_preparation_observations.get(attempt))
-        self._append_terminal_index(attempt,job,assignment.get('prefix_key'),self._terminal_preparation_observations.get(attempt))
-        if getattr(self,'_indexed_spool',False):
-            self._indexed_active.discard(str(attempt.relative_to(self.work)))
-            if persist_index:
-                self._save_indexed_spool(required=False)
+                if ack.get('sha256') == digest(observation):
+                    observation = None
+            else:
+                observation = None
+        return job, observation
+
+    def _read_terminal_batch(self, batch):
+        summaries = []
+        for attempt, assignment in batch:
+            try:
+                identity = self._terminal_identity(attempt)
+                if read(attempt/'WORKER_STATE.json')['state'] != 'TRANSFERRED':
+                    summaries.append((attempt, assignment, None, None))
+                    continue
+                job, observation = self._terminal_summary(attempt, assignment)
+                summaries.append((attempt, assignment, identity, (job, observation)))
+            except (OSError, ValueError, TypeError, KeyError):
+                continue  # Reclaimed or invalid optional resource files supply no sample.
+        return summaries
+
+    def _rebuild_terminal_metadata(self, pool):
+        future = self._terminal_rebuild_future
+        if future is not None:
+            if not future.done():
+                return
+            self._terminal_rebuild_future = None
+            for attempt, assignment, identity, summary in future.result():
+                if identity is None:
+                    self.records[attempt] = assignment
+                elif identity == self._terminal_identity(attempt):
+                    job, observation = summary
+                    prefix = assignment.get('prefix_key')
+                    self._cache_terminal_summary(attempt,job,prefix,observation)
+                    self._append_terminal_index(attempt,job,prefix,observation)
+                else:
+                    self._terminal_rebuild.append((attempt, assignment))
+        if self._terminal_rebuild:
+            batch = [self._terminal_rebuild.popleft() for _ in range(min(16, len(self._terminal_rebuild)))]
+            self._terminal_rebuild_future = pool.submit(self._read_terminal_batch, batch)
 
     def _bind_observation_host(self,observation,host):
         observation['physical_host']=host
@@ -1065,7 +1204,9 @@ class Worker:
                 jobs.append(dict(state=state))
             _, report = Resources.decide_slots(self.profile, {}, {}, jobs)
             self.slots = report['capacity']
-            return self._storage_offer(report)
+            self._storage_offer(report)
+            self._record_pbs_utilization(report, jobs)
+            return report
         jobs = []
         preparation_observations = []
         for attempt, assignment in self.records.items():
@@ -1167,12 +1308,26 @@ class Worker:
         feedback['mixed_task_class_quotas'] = getattr(self, 'mixed_task_class_quotas', False)
         previous = read(state_path) if state_path.exists() else {}
         resources = self.resource_snapshot() if (self.profile.get('slot_policy') or {}).get('mode') == 'auto' else {}
-        state, report = Resources.decide_slots(self.profile, previous, resources, jobs, feedback,
+        profile = self.profile
+        tuning = {}
+        job = os.environ.get('PBS_JOBID')
+        if getattr(self, '_resource_host', None) and job:
+            tuning = pbs_backfill_tuning(pbs_backfill_tuning_path(self.work, job), stamp())
+            if tuning:
+                profile = dict(profile, slot_policy=dict(profile['slot_policy'], **tuning))
+        state, report = Resources.decide_slots(profile, previous, resources, jobs, feedback,
             peer_peaks=self._peer_resource_samples())
+        if tuning:
+            state['pbs_backfill_tuning'] = dict(tuning, decision_stage=report['stage'],
+                offered_slots=report['slots'], **({'overlap': report['pbs_overlap_pilot']}
+                    if 'pbs_overlap_pilot' in report else {}))
+        else:
+            state.pop('pbs_backfill_tuning', None)
         if preparation_observations:report['preparation_observations'] = preparation_observations
         report['preparation_class_version'] = 3
         self.slots = report['capacity']
         self._storage_offer(report)
+        self._record_pbs_utilization(report, jobs, overlap_enabled=tuning.get('pbs_overlap_pilot') is True)
         if report['mode'] == 'AUTO':
             if previous.get('target_slots') != report['capacity'] or previous.get('stage') != report['stage']:
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
@@ -1492,9 +1647,8 @@ class Worker:
         q3_pending = len(pending) - preparation_pending
         runtime_cache = None
         if mixed_readiness:
-            # Preparations may fill their entire metadata window while
-            # every execution slot is busy. A Q3 gets one independent
-            # check, not a new execution reservation.
+            # Give the first Q3 check priority, while keeping a check for
+            # the other kind moving during a burst of work.
             challenges = list(challenges)
             index = next((i for i,item in enumerate(challenges) if not Preparation.is_preparation(item)), None)
             if index is not None:
@@ -1502,12 +1656,12 @@ class Worker:
         for item in challenges:
             job = item['job_id']
             preparation = Preparation.is_preparation(item)
-            if len(pending) >= limit and not (mixed_readiness and not preparation and not q3_pending):
-                # The Q3 head already had its turn. A full preparation
-                # window must not queue an unbounded second batch.
-                if not mixed_readiness or preparation:
+            if len(pending) >= limit:
+                if not mixed_readiness:
                     break
-                continue
+                pending_of_kind = preparation_pending if preparation else q3_pending
+                if pending_of_kind:
+                    continue
             if job in cache or job in pending or job in failed:
                 continue
             if preparation and preparation_pending >= preparation_limit:
@@ -1697,13 +1851,20 @@ class Worker:
                         if not future.done() and isinstance(item.get('request_sha256'), str)
                     }
                 checked_at = time.monotonic()
+                if report['slots'] and report.get('pbs_overlap_pilot') and checked_at-offered_at > Resources.PSS_SAMPLE_MAX_AGE:
+                    report.update(slots=0, capacity=active, admitted_task_classes=[], admitted_task_class_slots={})
+                    report.pop('pbs_overlap_pilot')
+                    payload.update(slots=0, capacity=active)
+                    self.slots = active
                 response = self._post('/v1/poll', payload)
                 replied_at = time.monotonic()
                 self._capacity_feedback(response)
                 self.eligibility_challenges = response.get('eligibility_challenges', [])
                 if not self.inline_readiness_retry:
                     self._readiness_delivered(response)
-                elif storage_accepting and not response.get('assignments') and self.eligibility_challenges:
+                elif (storage_accepting and not response.get('assignments') and self.eligibility_challenges
+                      and (not report.get('pbs_overlap_pilot')
+                           or time.monotonic()-offered_at <= Resources.PSS_SAMPLE_MAX_AGE)):
                     payload.update(self._poll_readiness(report, storage_accepting))
                     response = self._post('/v1/poll', payload)
                     self._capacity_feedback(response)
@@ -1715,6 +1876,10 @@ class Worker:
                     raise ValueError('Controller overfilled announced slots')
                 for assignment in assignments:
                     self._receive_assignment(assignment)
+                if new_assignments and report.get('pbs_overlap_pilot'):
+                    event(self.profile, 'PBS_MEMORY_OVERLAP_ASSIGN', jobs=[
+                        {key: a[key] for key in PBSAttempt.IDENTITY} for a in new_assignments],
+                        offer=report['pbs_overlap_pilot'])
                 if response.get('stop'):
                     self.stop.set()
                 elif storage_accepting and not self.inline_readiness_retry:
@@ -1733,6 +1898,7 @@ class Worker:
         self._reap_supervisors()
         pool = getattr(self, '_native_collection', None)
         if pool is not None:
+            self._rebuild_terminal_metadata(pool)
             launches = self._native_launches
             for pending in (launches, self._native_receipts):
                 for attempt, future in list(pending.items()):
@@ -1865,6 +2031,7 @@ class Worker:
 
     def run(self, *, once=False, drain=False, controller_owner_pid=None):
         polled = False
+        first_tick = True
         rollover_part = (PBSAttempt.controller_rollover_part()
                          if hasattr(PBSAttempt, 'controller_rollover_part') else None)
         try:
@@ -1875,7 +2042,12 @@ class Worker:
                 if rollover_part is not None and PBSAttempt.controller_rollover_requested(rollover_part):
                     break
                 acquire = not drain and not self.stop.is_set() and not (once and polled)
+                started = time.monotonic()
                 self.tick(acquire=acquire)
+                if first_tick and rollover_part is not None:
+                    event(self.profile, 'PBS_WORKER_FIRST_TICK', seconds=time.monotonic()-started,
+                          restored_terminal=len(self._terminal_resources))
+                first_tick = False
                 if acquire:
                     polled = True
                 if (drain or once or self.stop.is_set()) and not self.pending():

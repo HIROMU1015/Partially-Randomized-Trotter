@@ -644,6 +644,38 @@ def test_advisory_wait_does_not_recompute_on_every_telemetry_notification():
     assert 1<=len(calls)<=3
 
 
+def test_answer_now_checks_old_ownership_only_when_the_queue_is_full():
+    queued = []
+    owner_checks = []
+    queue_has_room = True
+    def has_job(proposal):
+        owner_checks.append(proposal)
+        return False
+    def enqueue(proposal):
+        queued.append(proposal)
+        return C._CHECK_PENDING
+    ex = types.SimpleNamespace(
+        state=types.SimpleNamespace(cv=threading.Condition()),
+        store=types.SimpleNamespace(row=lambda job_id: None),
+        _user_stop_requested=lambda: False,
+        _wait_candidate_preparation=lambda *_, **__: None,
+        route=lambda cid: {},
+        job_dir=lambda proposal: Path('job'),
+        _budget_reserved=lambda: False,
+        _demand_has_queue_room=lambda: queue_has_room,
+        has_job=has_job,
+        _enqueue_demand=enqueue,
+    )
+    proposal = dict(configuration_id='fixture')
+    assert C.DistributedExecutor.answer_now(ex, proposal)['reason'] == 'Q3_PREFLIGHT_OR_RESULT_PENDING'
+    assert queued == [proposal]
+    assert owner_checks == []
+    queue_has_room = False
+    assert C.DistributedExecutor.answer_now(ex, proposal)['reason'] == 'Q3_QUEUE_WINDOW_FULL'
+    assert queued == [proposal]
+    assert owner_checks == [proposal]
+
+
 def test_finished_prior_owner_memo_revalidates_changed_receipts_and_respects_new_holds(tmp_path):
     from trottertracks.rpe_plan_history_cache import HistoryInventory
     from types import SimpleNamespace
@@ -699,6 +731,9 @@ def test_finished_prior_owner_checks_export_record_and_route_each_time(tmp_path)
     prop=dict(configuration_id='fixed',vector=(1,2))
     with patch.object(view,'prior_same_route',return_value=False) as route, \
          patch.object(view,'_prior_completed_receipt',wraps=view._prior_completed_receipt) as proof:
+        assert selection_has_job(prop)  # a cold result is a possible owner for ranking
+        proof.assert_not_called()
+        route.assert_not_called()
         assert view.prior_job(prop) is None
         assert view.prior_job(prop) is None
         assert proof.call_count==2 and route.call_count==2
@@ -718,10 +753,10 @@ def test_finished_prior_owner_checks_export_record_and_route_each_time(tmp_path)
         assert view.prior_job(prop)==job  # same size, but a changed receipt hash
         assert proof.call_count==3
         assert view.prior_job(prop,advisory=True)==job  # authoritative failure invalidated the advice
-        assert proof.call_count==4
+        assert proof.call_count==3
         manifest.write_text('{}')
         assert view.prior_job(prop)==job  # not proven ended any more
-        assert proof.call_count==5
+        assert proof.call_count==4
 
 
 def test_finished_prior_owner_rechecks_sqlite_wal_export_changes(tmp_path):

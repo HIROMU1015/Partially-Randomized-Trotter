@@ -229,3 +229,47 @@ def test_preparation_forecast_separates_pss_and_rss(monkeypatch):
     assert a['memory_bytes']==12000 and b['memory_bytes']==1800
     assert R.comparable_preparation_memory({},[raw,pss],cpu_count=2,host='local',prefer_pss=True)==1800
     assert index.forecast({},cpu_count=2,host='foreign',prefer_pss=True)['memory_bytes']==12000
+def test_pbs_backfill_tuning_expires_and_requires_the_node_clock(tmp_path):
+    import json
+
+    from trottertracks.rpe_q3_worker import pbs_backfill_tuning
+
+    path = tmp_path / 'tuning.json'
+    data = dict(clock_id='node:current-boot', until_monotonic=120, window_seconds=90, one_bit_growth=3.5)
+    clock = dict(clock_id=data['clock_id'], monotonic=60)
+    path.write_text(json.dumps(data))
+    assert pbs_backfill_tuning(path, clock) == dict(dynamic_backfill_max_seconds=90,
+                                                  q3_default_one_bit_growth=3.5)
+    assert not pbs_backfill_tuning(path, dict(clock, monotonic=120))
+    assert not pbs_backfill_tuning(path, dict(clock, clock_id='node:old-boot'))
+    path.write_text(json.dumps(dict(data, overlap_pilot=True)))
+    assert pbs_backfill_tuning(path, clock)['pbs_overlap_pilot'] is True
+    path.write_text(json.dumps(dict(data, one_bit_growth=2)))
+    assert not pbs_backfill_tuning(path, clock)
+
+
+def test_pbs_overlap_pilot_uses_headroom_without_reopening_unknown_classes():
+    ready = 'q3:count_dp:PR_DF:view:adapter:1:26:7'
+    unmeasured = 'q3:count_dp:TRUNCATED_PF:view:adapter:1:26:9'
+    clock = dict(clock_id='node:boot', monotonic=30)
+    report = dict(stage='DECLARED_OR_MEASURED_TASK_HEADROOM', occupied=3, slots=0,
+                  occupied_cpu_cores=4, limits=dict(memory_slots=3, cpu_slots=16),
+                  resources=dict(allowed_memory_bytes=100*G, allowed_cpu_count=16,
+                                 machine_mem_available_bytes=85*G, allocation_bounds_complete=True),
+                  feedback=dict(mixed_task_class_quotas=True, ready_jobs_now=8,
+                      ready_task_class_order=[unmeasured, ready, ready, ready, ready, ready, ready, ready, ready],
+                      declared_task_class_resources={ready: dict(cpu=2)}))
+    job = dict(state='RUNNING', resource_class=unmeasured, memory_basis='PSS',
+               current_pss_charge_bytes=5*G,
+               pss_history=[dict(clock_id='node:boot', monotonic=t, bytes=5*G) for t in (12,20,28)])
+    peaked = dict(peak_rss_bytes=30*G, trial_reservation_bytes=30*G)
+    light = dict(peak_rss_bytes=2*G, memory_basis='PSS', terminal_samples=10, dp_workers=1)
+    test = lambda r, jobs: R._pbs_overlap_offer(r, jobs, {ready: light}, {unmeasured: peaked},
+                                               {'max_slots':16}, clock)
+    offer = test(report, [job]*3)
+    assert offer['quotas'] == {ready:6}
+    assert offer['growth_guard_bytes'] == 50*G
+    scarce = dict(report, resources=dict(report['resources'], remaining_group_memory_bytes=51*G))
+    assert test(scarce, [job]*3)['slots'] == 0
+    assert test(report, [job, job, dict(job, state='STARTING')]) is None
+    assert test(dict(report, limits=dict(memory_slots=3, cpu_slots=3)), [job]*3) is None
