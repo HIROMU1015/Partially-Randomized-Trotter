@@ -3395,11 +3395,12 @@ class DistributedExecutor(ConcurrentExecutor):
     def _standby_check_limit(self):
         """Pending standby checks per refill pass.
 
-        A straggling check is popped again as CHECK_PENDING on every pass.
-        Do not let it consume the window that later proposals need.
+        A slow host check or pre-dispatch input check is still popped as
+        CHECK_PENDING. Leave room to examine later proposals in either case.
         """
         window = self._live_readiness_window()
-        return window+min(self._readiness_stragglers(), window)
+        delayed = self._readiness_stragglers() + self._stale_readiness_planning()
+        return window + min(delayed, window)
 
     def _fill_standby(self):
         if not (self.live_readiness_pool and (self.controller_parallel or

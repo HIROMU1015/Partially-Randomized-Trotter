@@ -21,6 +21,7 @@ import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
@@ -240,8 +241,10 @@ def test_straggling_check_no_longer_holds_window_one_lane():
         assert not ex._live_readiness_has_room('local')
 
 
-def test_runnable_q3_is_reserved_while_an_eligibility_check_is_slow():
+@pytest.mark.parametrize('pre_dispatch', [False, True], ids=['host-check', 'input-check'])
+def test_runnable_q3_is_reserved_while_an_eligibility_check_is_slow(pre_dispatch):
     ex = _executor(window=1)
+    ex.live_readiness_planning_started = {}
     slow, fast = dict(configuration_id='slow', vector=(1, 1)), dict(configuration_id='fast', vector=(1, 1))
     ex.standby = deque([slow, fast])
     reserved = []
@@ -261,15 +264,22 @@ def test_runnable_q3_is_reserved_while_an_eligibility_check_is_slow():
     with patch.object(ex, '_standby_can_fill', side_effect=lambda: bool(ex.standby)), \
             patch.object(ex, '_independent_q3_supply_lanes', return_value=0):
         # While the slow check is within its normal latency the lane is full.
-        ex.live_readiness_check_started['slow'] = ('local', time.monotonic(), 'TRUNCATED_PF')
+        if pre_dispatch:
+            key = ('slow', 'sha')
+            limit = ex.READINESS_PLANNING_STRAGGLER_SECONDS
+            ex._mark_readiness_planning(key)
+        else:
+            limit = ReadinessIOLane.STRAGGLER_MIN_SECONDS
+            ex.live_readiness_check_started['slow'] = ('local', time.monotonic(), 'TRUNCATED_PF')
         ex._fill_standby()
         assert reserved == [] and list(ex.standby) == [slow, fast]
-        # The refill is re-armed for the moment the check becomes a straggler.
-        assert ex._standby_probe_retry_at is not None
-        assert ex._standby_probe_retry_at-time.monotonic() <= ReadinessIOLane.STRAGGLER_MIN_SECONDS
-        # Once it is a straggler, the next runnable Q3 is reserved anyway.
-        ex.live_readiness_check_started['slow'] = (
-            'local', time.monotonic()-ReadinessIOLane.STRAGGLER_MIN_SECONDS-1, 'TRUNCATED_PF')
+        # The refill is re-armed for the moment the delayed check stops blocking.
+        assert 0 < ex._standby_probe_retry_at-time.monotonic() <= limit
+        begun = time.monotonic()-limit-1
+        if pre_dispatch:
+            ex.live_readiness_planning_started[key] = begun
+        else:
+            ex.live_readiness_check_started['slow'] = ('local', begun, 'TRUNCATED_PF')
         ex._fill_standby()
     assert reserved == ['fast']
     assert list(ex.standby) == [slow]  # still pending; its own result decides it
