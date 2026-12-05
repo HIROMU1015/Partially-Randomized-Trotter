@@ -8,7 +8,7 @@ import ast
 from contextlib import contextmanager
 from copy import deepcopy
 from fractions import Fraction
-from functools import lru_cache
+from functools import lru_cache, partial
 import importlib.util
 import hashlib
 import json
@@ -614,6 +614,13 @@ def df_entry(tail_descriptor=None,saved_bundles=(),configuration=None,cache_dir=
             return dict(original_plan(config), terminal_reference=terminal_reference)
 
         entry.plan = terminal_plan
+    else:
+        provider = runtime.provider
+        # Each fixed lookup applies its usual binding and time checks. Share
+        # only the immutable reference document across the rounds of this plan.
+        runtime.provider = SimpleNamespace(**vars(provider))
+        runtime.provider.saved_h4_reference = partial(provider.saved_h4_reference,
+                                                        store=runtime.common.SavedArtifacts(ROOT))
     if configuration is not None and not entry._support(configuration):
         scope = None
         if cache_dir is not None:
