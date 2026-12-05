@@ -19,6 +19,7 @@ import threading
 import time
 
 from .rpe_q3_worker import atomic, digest, read
+from .rpe_saved_report import report_sha256, saved_report_path
 
 
 BLOCK_REPORT_FORMAT = 2
@@ -337,7 +338,7 @@ def register_local_handoff_completion(plan,directory):
                 placeholders=','.join('?' for _ in block)
                 if db.execute(f"SELECT 1 FROM jobs WHERE state!='CANCELLED' AND job_id IN ({placeholders}) LIMIT 1",block).fetchone():
                     raise ValueError('Local child job has another local owner')
-    files={name:hashlib.sha256((child/name).read_bytes()).hexdigest() for name in ('ROUND_RESULT.json','SEARCH_TERMINATION.json')}
+    files={name:report_sha256(child/name) for name in ('ROUND_RESULT.json','SEARCH_TERMINATION.json')}
     if (child/'SCOPE_MAP.json').is_file():files['SCOPE_MAP.json']=hashlib.sha256((child/'SCOPE_MAP.json').read_bytes()).hexdigest()
     completion=dict(handoff=receipt,termination=termination,child=str(child),files=files,counts=dict(counts))
     marker=directory/'LOCAL_COMPLETION.json'
@@ -1988,7 +1989,7 @@ class OfflineSearch:
                 if not sqlite_busy(error):
                     raise
                 return None  # Do not reopen a held block on an unknown revision.
-        paths = (part/'ROUND_RESULT.json', part/'KAPPA_STATE.json',
+        paths = (saved_report_path(part/'ROUND_RESULT.json'), part/'KAPPA_STATE.json',
                  part/'ROUND.json', part/'PROBLEM.json')
         if child_exit:
             # An orphaned worker can finish before its controller records a new event.
@@ -2011,7 +2012,7 @@ class OfflineSearch:
         current = read(path) if path.is_file() else {}
         revision = self._input_revision(part, child_exit=True)
         reasons = []
-        if (part/'ROUND_RESULT.json').is_file():
+        if saved_report_path(part/'ROUND_RESULT.json').is_file():
             reasons = sorted({row['stop_reason'] for row in read(part/'ROUND_RESULT.json').get('methods',{}).values()
                               if row.get('stop_reason')})
         diagnostic = ''
@@ -2043,7 +2044,7 @@ class OfflineSearch:
     def _hold_input_wait(self, part):
         if (part/'SEARCH_TERMINATION.json').exists() or (part/'STOP_REQUESTED.json').exists():
             return
-        result = part/'ROUND_RESULT.json'
+        result = saved_report_path(part/'ROUND_RESULT.json')
         state = part/'KAPPA_STATE.json'
         reasons = set()
         if result.is_file():
@@ -2336,7 +2337,7 @@ class OfflineSearch:
                     return False
         entry = self._entry()
         held_methods = []
-        if self.plan['round'].get('hchain') and (path/'ROUND_RESULT.json').is_file():
+        if self.plan['round'].get('hchain') and saved_report_path(path/'ROUND_RESULT.json').is_file():
             outcomes = read(path/'ROUND_RESULT.json').get('methods', {})
             reasons = {r['stop_reason'] for r in outcomes.values() if r.get('stop_reason')}
             marker = path/'STOP_REQUESTED.json'
@@ -3014,7 +3015,7 @@ class OfflineSearch:
         changed = False
         names = ('SCOPE_MAP.json','ROUND_RESULT.json')
         for name in names:
-            source, target = part/name, reports/name
+            source, target = saved_report_path(part/name), reports/name
             if not source.is_file():
                 continue
             source_mtime = source.stat().st_mtime_ns
@@ -3039,7 +3040,7 @@ class OfflineSearch:
         observed['report_revision'] = max(max((info.st_mtime_ns for info in stats.values()),default=0),
                                           previous.get('report_revision',0)+int(changed))
         if 'ROUND_RESULT.json' in stats:
-            if (part/'ROUND_RESULT.json').is_file():
+            if saved_report_path(part/'ROUND_RESULT.json').is_file():
                 observed['block_report_format'] = BLOCK_REPORT_FORMAT
             elif 'block_report_format' in previous:
                 observed['block_report_format'] = previous['block_report_format']
@@ -3063,7 +3064,7 @@ class OfflineSearch:
                 previous = status['parts'].get(key)
                 part = self.parts_dir/key
                 if (previous is None or previous.get('block_report_format')==BLOCK_REPORT_FORMAT
-                        or not (part/'ROUND_RESULT.json').is_file()):
+                        or not saved_report_path(part/'ROUND_RESULT.json').is_file()):
                     continue
                 status['parts'][key] = dict(previous,**self._block_reports(part,previous))
                 changed = True
@@ -3475,7 +3476,7 @@ def publish_partition_view(run, *, locked=False):
     plan=read(run/'PBS_PARTITION_PLAN.json')
     history=run/'distributed'/'pbs'/'offline-history'
     def optional(path):
-        return read(path) if path.is_file() else None
+        return read(path) if saved_report_path(path).is_file() else None
     remote_maps={}
     remote_reports={}
     coverage={}
@@ -3494,7 +3495,8 @@ def publish_partition_view(run, *, locked=False):
     files=[run/'SCOPE_MAP_CENTRAL.json',run/'ROUND_RESULT_CENTRAL.json']
     files.extend(root/name for _,root in report_paths for name in ('SCOPE_MAP.json','ROUND_RESULT.json'))
     revision = [['partition_report_format',PARTITION_REPORT_FORMAT]]
-    revision += [[str(path),path.stat().st_mtime_ns,path.stat().st_size] for path in files if path.is_file()]
+    revision += [[str(path),path.stat().st_mtime_ns,path.stat().st_size]
+                 for path in map(saved_report_path,files) if path.is_file()]
     revision += [[key,row.get('termination')] for key,row in sorted(coverage.items()) if row.get('termination')]
     status=optional(run/'PBS_PARTITION_STATUS.json') or {}
     result_path = run/'ROUND_RESULT.json'

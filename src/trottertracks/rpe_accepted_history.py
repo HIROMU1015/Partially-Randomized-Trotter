@@ -9,6 +9,8 @@ import json
 from pathlib import Path
 import sqlite3
 
+from .rpe_saved_report import read_saved_report, saved_report_path
+
 
 def _identity(path):
     stat = path.stat()
@@ -18,7 +20,7 @@ def _identity(path):
 @lru_cache(maxsize=2)
 def _index(path, identity):
     from . import rpe_method_optimizer as O
-    report = json.loads(path.read_bytes(),parse_int=O._outcome_int)
+    report = read_saved_report(path,parse_int=O._outcome_int)
     records = {}
     if report.get('resume_records_exported') is False:
         return records
@@ -70,9 +72,17 @@ def accepted_summary(job, *, request=None, root=None):
                             source='ACCEPTED_CENTRAL_SUMMARY',calls=0,job=str(job),label=None)
         if status not in (O.PASS,O.FAIL,'INCONCLUSIVE'):return None
         for name in ('ROUND_RESULT.json','ROUND_RESULT_CENTRAL.json'):
-            path=parent/name
-            if not path.is_file():continue
-            for record in _index(path,_identity(path)).get((row[0],job.name),()):
+            logical=parent/name
+            records={}
+            for _ in range(2):
+                path=saved_report_path(logical)
+                if not path.is_file():break
+                try:
+                    records=_index(path,_identity(path))
+                    break
+                except FileNotFoundError:
+                    continue  # The ordinary name could have become an archive.
+            for record in records.get((row[0],job.name),()):
                 locator=Path(record['job'])
                 if not locator.is_absolute():
                     if root is None:continue

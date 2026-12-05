@@ -47,6 +47,7 @@ if COMMON_CONTROLLER_SOURCE is None:
 else:
     sys.path[:0] = [str(CODE_ROOT/'src'), str(CODE_ROOT/'scripts')]
 from trottertracks import rpe_method_optimizer as O  # noqa: E402
+from trottertracks.rpe_saved_report import saved_report_path  # noqa: E402
 from trottertracks import rpe_kappa_schedule as KS  # noqa: E402
 from trottertracks import rpe_schedule_search as W  # noqa: E402
 import run_rpe_kappa_neighbourhood as K  # noqa: E402
@@ -1405,7 +1406,7 @@ class WidthDriver:
             self.seed();self.log(event='SEED_END',wall_seconds=time.monotonic()-started,families=len(self.state['families']))
         self.recheck_unsupported_families()
         if self.scaled_shots and not (self.run/'SCOPE_MAP.json').is_file():
-            previous=self.run/('ROUND_RESULT_CENTRAL.json' if self.partition_plan else 'ROUND_RESULT.json')
+            previous=saved_report_path(self.run/('ROUND_RESULT_CENTRAL.json' if self.partition_plan else 'ROUND_RESULT.json'))
             self.write_scope_map(O.load_json(previous)['methods'] if previous.is_file() else None)
 
     def log(self, **row):
@@ -2821,7 +2822,7 @@ class WidthDriver:
         if exploratory:
             shortlist = self.state.get('shortlist_price_candidates')
             if shortlist is None:
-                previous_report = self.run/('ROUND_RESULT_CENTRAL.json' if getattr(self,'partition_plan',None) else 'ROUND_RESULT.json')
+                previous_report = saved_report_path(self.run/('ROUND_RESULT_CENTRAL.json' if getattr(self,'partition_plan',None) else 'ROUND_RESULT.json'))
                 shortlist = shortlist_price_ids(O.load_json(previous_report)['methods']) if previous_report.is_file() else {}
                 self.state['shortlist_price_candidates'] = shortlist
             live_price = LivePriceWork(self.run, shortlist)

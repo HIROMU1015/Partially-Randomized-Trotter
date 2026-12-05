@@ -50,7 +50,9 @@ def digest(value):
 
 
 def read(path):
-    return json.loads(Path(path).read_text())
+    from .rpe_saved_report import read_saved_report
+
+    return read_saved_report(path)
 
 
 def atomic(path, value, *, publish_once=False):

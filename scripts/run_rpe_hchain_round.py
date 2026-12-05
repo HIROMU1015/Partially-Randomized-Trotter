@@ -1482,7 +1482,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     if pbs_held_methods:
         if partition is not None or 'case_ids' not in settings:
             raise ValueError('Method holds require an independent PBS package')
-        previous = json.loads((run/'ROUND_RESULT.json').read_bytes(), parse_int=optimizer._outcome_int)['methods']
+        from trottertracks.rpe_saved_report import read_saved_report
+        previous = read_saved_report(run/'ROUND_RESULT.json', parse_int=optimizer._outcome_int)['methods']
         for method in pbs_held_methods:
             if (method not in spec['methods'] or previous[method]['stop_reason'] not in
                     ('UNKNOWN_RESULT','STALE_JOB_NEEDS_REVIEW','NO_ROUTE_ADAPTER')):
@@ -1518,7 +1519,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         checkpoint = run/'ADAPTIVE_CASES.json'
         protected = None
         if (settings.get('deduplicate_untried_legacy_seeds') is True and not checkpoint.exists()
-                and not any((run/name).exists() for name in ('distributed/QUEUE.sqlite3','jobs','ROUND_RESULT.json'))):
+                and not any((run/name).exists() for name in ('distributed/QUEUE.sqlite3','jobs','ROUND_RESULT.json','ROUND_RESULT.json.gz'))):
             from rpe_hchain_pbs_history import protected_seed_ids
             protected = protected_seed_ids(settings, full_plan, seed_cases, pbs_history, extra, spec['executor'])
         if pbs_history:

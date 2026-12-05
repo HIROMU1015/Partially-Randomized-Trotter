@@ -8,6 +8,7 @@ import json
 import logging
 
 from .rpe_kappa_schedule import _frac
+from .rpe_saved_report import read_saved_report, saved_report_path
 
 SUMMARY = 'SEARCH_MAP_SUMMARY.json'
 RESULT = 'ROUND_RESULT.json'
@@ -32,7 +33,7 @@ def report_revision(stat):
 
 
 def read_report(path):
-    return json.loads(path.read_bytes(), parse_int=lambda text: text if len(text) > 1000 else int(text))
+    return read_saved_report(path, parse_int=lambda text: text if len(text) > 1000 else int(text))
 
 
 def display(value):
@@ -170,6 +171,7 @@ def publish_search_view(report, document=None, *, logical_run_id=None):
     from .rpe_local0_search import write
 
     try:
+        report = saved_report_path(report)
         if not report.with_name('APPLIED_SCOPE.json').is_file():
             return
         target = report.with_name(SUMMARY)

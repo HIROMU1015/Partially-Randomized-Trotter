@@ -8,12 +8,13 @@ from pathlib import Path
 import sqlite3
 
 from .rpe_release_registry import fingerprint
+from .rpe_saved_report import read_saved_report, saved_report_path
 
 
 def load(path):
     from .rpe_pbs_state import is_pbs_state,read_pbs_state
     if is_pbs_state(path):return read_pbs_state(path)
-    return json.loads(path.read_bytes())
+    return read_saved_report(path)
 
 
 def terminal_hchain_pbs_parent(parent, spec, evidence, launch, driver, stop):
@@ -736,7 +737,7 @@ def verify(run, problem, spec):
         relay = previous/'distributed/relay/STATUS.json'
         if relay.exists() and load(relay).get('stopped') is not True:
             raise ValueError('Continuation parent relay is not stopped')
-    result = previous/'ROUND_RESULT.json'
+    result = saved_report_path(previous/'ROUND_RESULT.json')
     if result.exists() or not repair:
         reasons = {row['stop_reason'] for row in load(result)['methods'].values()}
         if reasons & {'UNKNOWN_RESULT', 'STALE_JOB_NEEDS_REVIEW', 'NO_ROUTE_ADAPTER', 'HOST_ELIGIBILITY_HOLD'}:
