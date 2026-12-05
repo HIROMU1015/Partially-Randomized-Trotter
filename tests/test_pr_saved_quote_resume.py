@@ -55,6 +55,32 @@ class SavedQuotes(unittest.TestCase):
             configuration_source=source,means=[dict(source=source)])),saved_index=lambda:{'physical':'original'})
         self.assertEqual(service.validated_packet_index(entry,source,None,'fixed'),{'physical':'original'})
 
+    def test_warm_df_packet_index_requires_the_observed_blob_and_scope(self):
+        spec = importlib.util.spec_from_file_location('_batch_df_packet_service', ROOT/'scripts/pr_candidate_services.py')
+        service = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(service)
+        source = dict(commit='1'*40, path='packet.json')
+        packet = dict(configuration_source=source, means=[dict(source=source)])
+        with tempfile.TemporaryDirectory() as cache:
+            entry = SimpleNamespace(reader=SimpleNamespace(), saved_index=lambda:{'physical':'first'})
+            with patch.object(entry.reader, 'read', create=True, return_value=packet) as reader:
+                self.assertEqual(service.validated_packet_index(entry, source, cache, 'scope', packet_blob='a'*40),
+                                 {'physical':'first'})
+                reader.assert_called_once_with(source)
+                reader.reset_mock()
+                self.assertEqual(service.validated_packet_index(entry, source, cache, 'scope', packet_blob='a'*40),
+                                 {'physical':'first'})
+                reader.assert_not_called()
+            with patch.object(entry.reader, 'read', create=True, side_effect=FileNotFoundError):
+                with self.assertRaises(FileNotFoundError):
+                    service.validated_packet_index(entry, source, cache, 'scope')
+            with patch.object(entry.reader, 'read', create=True, return_value=packet):
+                entry.saved_index = lambda:{'physical':'changed'}
+                self.assertEqual(service.validated_packet_index(entry, source, cache, 'scope', packet_blob='b'*40),
+                                 {'physical':'changed'})
+                self.assertEqual(service.validated_packet_index(entry, source, cache, 'new-scope', packet_blob='b'*40),
+                                 {'physical':'changed'})
+
     def test_df_extended_packet_checks_the_reissued_prefix_carrier(self):
         spec = importlib.util.spec_from_file_location('_df_horizon_service', ROOT/'scripts/pr_candidate_services.py')
         service = importlib.util.module_from_spec(spec)
@@ -214,6 +240,7 @@ class SavedQuotes(unittest.TestCase):
                 configuration=['own','shared','unobserved']
                 conflicts=service.scope_df_saved_index(entry,configuration)
                 self.assertEqual(entry.saved,['packet1','packet2'])
+                self.assertEqual(entry._checked_packet_selection,['packet1','packet2'])
                 self.assertEqual(calls,['packet1','packet2'])
                 self.assertEqual(entry._index['own'],{'source':'a'})
                 with tempfile.TemporaryDirectory() as tmp:
@@ -253,7 +280,9 @@ class SavedQuotes(unittest.TestCase):
                     self.assertNotIn('request',plan['rounds'][1])
                     self.assertEqual(plan['counts'],{'REUSE':1,'UNSUPPORTED':1,'REQUEST':1})
                     self.assertEqual(plan['saved_signal_conflicts'],[conflicts[1]])
-                    self.assertFalse(service.scope_df_saved_index(Entry(),['own']))
+                    unrelated = Entry()
+                    self.assertFalse(service.scope_df_saved_index(unrelated,['unobserved']))
+                    self.assertEqual(unrelated._checked_packet_selection, [])
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

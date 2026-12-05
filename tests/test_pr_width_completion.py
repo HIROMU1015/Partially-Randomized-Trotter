@@ -535,6 +535,27 @@ class WidthCompletionTests(unittest.TestCase):
             changed=deepcopy(alias);mutate(changed)
             self.assertNotEqual(C.physical_evaluation_contract(cfg),C.physical_evaluation_contract(changed))
 
+    def test_fixed_round_screen_keeps_exact_physical_alias_validation(self):
+        cfg = enrich(config())
+        contract = C.physical_evaluation_contract(cfg)
+        rounds = C.physical_round_order(cfg)
+        locator = dict(commit='e'*40, path='configuration.json')
+        previous = deepcopy(cfg)
+        previous['rounds'][0]['R_outer'] += 1
+        C.fixed_physical_round_order.cache_clear()
+        self.addCleanup(C.fixed_physical_round_order.cache_clear)
+        with patch.object(C, '_fixed_json_locator', return_value=json.dumps(previous).encode()) as load:
+            with patch.object(C, 'value', side_effect=AssertionError('Different schedule reached full comparison')):
+                self.assertFalse(C.matching_physical_configuration('/fixed', locator, rounds, contract))
+                self.assertFalse(C.matching_physical_configuration('/fixed', locator, rounds, contract))
+            load.assert_called_once()
+        previous = deepcopy(cfg)
+        previous['spec']['binding']['state'] = 'DIFFERENT'
+        C.fixed_physical_round_order.cache_clear()
+        with patch.object(C, '_fixed_json_locator', return_value=json.dumps(previous).encode()):
+            with patch.object(C, 'value', return_value=previous):
+                self.assertFalse(C.matching_physical_configuration('/fixed', locator, rounds, contract))
+
     def test_early_ready_alias_skips_all_scientific_leaves(self):
         reader,cfg,imp,package=pauli_fixture();enrich(cfg)
         old=deepcopy(cfg);old['id']='OLD_PHYSICAL';oldref=reader.add('OLD.json',old)

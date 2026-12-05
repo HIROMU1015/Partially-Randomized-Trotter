@@ -8,6 +8,7 @@ from collections import defaultdict
 from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from fractions import Fraction
+from functools import lru_cache
 import hashlib
 import ast
 import json
@@ -251,6 +252,7 @@ def _clear_fixed_locator_cache():
     with _fixed_locator_lock:
         _fixed_locator_cache.clear();_fixed_locator_bytes=0
         _fixed_schedule_cache.clear();_fixed_schedule_bytes=0
+    fixed_physical_round_order.cache_clear()
 
 
 _fixed_json_locator.cache_clear = _clear_fixed_locator_cache
@@ -339,6 +341,32 @@ def physical_evaluation_contract(config):
             actual_delta_pf=row['actual_delta_pf'],structure=row['structure'],
             law_binding=law,physical_candidate=physical,candidate=candidate))
     return dict(spec=spec,rounds=rows)
+
+
+def physical_round_order(config):
+    """Necessary equality test before comparing the complete physical contract."""
+    return tuple((row['m'], row['q_PF'], row['R_outer']) for row in sorted(config['rounds'], key=lambda r: r['m']))
+
+
+@lru_cache(maxsize=2048)
+def fixed_physical_round_order(root, commit, path, selector):
+    try:
+        raw = _fixed_json_locator(root, commit, path)
+    except _LargeFixedLocator as error:
+        raw = error.args[0]
+    config = json.loads(raw)
+    for key in selector:
+        config = config[key]
+    return physical_round_order(config)
+
+
+def matching_physical_configuration(root, locator, rounds, contract):
+    commit = locator.get('commit')
+    if isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit):
+        order = fixed_physical_round_order(root, commit, locator['path'], tuple(locator.get('selector', ())))
+        if order != rounds:
+            return False
+    return physical_evaluation_contract(value(locator)) == contract
 
 
 class Held(Exception):pass
@@ -1775,6 +1803,8 @@ class Completion:
                 if generated['status']!='CONFIGURATION_READY':raise Held('CONFIGURATION:'+str(generated))
                 config=generated['configuration'];prepared=None
             physical=physical_evaluation_contract(config)
+            rounds=physical_round_order(config)
+            fixed_root = str(ROOT.resolve())
             physical_guard=self.shared_preparation_lock(dict(method=request['method'],physical=physical))
             physical_guard.acquire()
             if request.get('design')and dec(config['spec']['kappa']['value'])!=dec(request['design']['kappa']):raise Held('ABSOLUTE_KAPPA_MISMATCH')
@@ -1787,7 +1817,7 @@ class Completion:
                 records=list(self.state['records'].values())
             twin=next((old for old in records
                 if old is not rec and old.get('method')==request['method']and old.get('status')=='READY_FOR_SEARCH'
-                and old.get('configuration')and physical_evaluation_contract(value(old['configuration']))==physical),None)
+                and old.get('configuration') and matching_physical_configuration(fixed_root, old['configuration'], rounds, physical)),None)
             if twin is not None:
                 rec.update(status='READY_FOR_SEARCH',signal=deepcopy(twin['signal']),intake=deepcopy(twin['intake']),
                     quote=deepcopy(twin['quote']),prices=deepcopy(twin['prices']),price_policy=twin.get('price_policy','MODEL'),
@@ -1806,7 +1836,7 @@ class Completion:
             failed_twin=next((old for old in records
                 if old is not rec and old.get('method')==request['method']and preparation_retry_protected(old)
                 and not repaired_twin(old)
-                and old.get('configuration')and physical_evaluation_contract(value(old['configuration']))==physical),None)
+                and old.get('configuration') and matching_physical_configuration(fixed_root, old['configuration'], rounds, physical)),None)
             if failed_twin is not None:
                 raise Held('PRIOR_PHYSICAL_PREPARATION_FAILED_NO_AUTOMATIC_RETRY:'+failed_twin['key'])
             initial_registry = self.price_registry_digest()
@@ -1863,6 +1893,15 @@ class Completion:
                         df_plan = self.service('df-plan', plan_args, d, tag='DF_SAVED_PLAN_'+key(plan_args))
                     else:
                         df_plan = self.service('df-plan', plan_args, d)
+                    matching_packets = df_plan.pop('matching_saved_packets', None)
+                    if (isinstance(matching_packets, dict) and isinstance(matching_packets.get('packets'), list)
+                            and not (request.get('horizon_parent') or saved_df_repair)
+                            and matching_packets.get('inventory_sha256') == hashlib.sha256(
+                                json.dumps(df_bundles, sort_keys=True).encode()).hexdigest()):
+                        # The planner has checked the complete inventory for
+                        # the candidate. Keep only packets containing its
+                        # physical rounds for the original staging validator.
+                        df_bundles = [packet for packet in df_bundles if packet in matching_packets['packets']]
                     conflicts=df_plan.get('saved_signal_conflicts',[])
                     if conflicts:
                         rec['conflicting_signal_rounds']=conflicts
