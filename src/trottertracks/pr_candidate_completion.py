@@ -544,6 +544,7 @@ class Completion:
         self.pauli_metadata_lock=threading.RLock()
         self.stage_executor=None
         self.shared_preparation_locks={}
+        self.fixed_df_prefixes=set()
         self.registry=self.directory/'PRICE_RULES_REGISTRY.json'
         if not self.registry.exists():
             provided=settings.get('price_registry_source')or settings.get('price_registry_file')
@@ -1098,9 +1099,10 @@ class Completion:
         """
         method=request['method']
         if method == 'PR_DF':
-            if self.saved_df_descriptor(request):
+            prefix = request.get('design', {}).get('L_D')
+            if prefix in getattr(self, 'fixed_df_prefixes', ()) or self.saved_df_descriptor(request):
                 return None
-            return ('descriptor', request.get('design', {}).get('L_D'))
+            return ('descriptor', prefix)
         if method == 'PR_PAULI' and self.parallel_pauli_preparation():
             return None  # metadata/cache and shared prices have their own locks
         return ('method', method)
@@ -1802,6 +1804,15 @@ class Completion:
                     generated=self.service('df-generate',request,d,tag='DF_GENERATE_WITH_DESCRIPTOR')
                 if generated['status']!='CONFIGURATION_READY':raise Held('CONFIGURATION:'+str(generated))
                 config=generated['configuration'];prepared=None
+                descriptor_source = generated.get('descriptor_source') or {}
+                prefix = (request.get('design') or {}).get('L_D')
+                if (not request.get('tail_descriptor') and descriptor_source.get('context_sha256')
+                        and descriptor_source.get('selector') == ['prefixes', str(prefix)]):
+                    # Generation already verified the built-in descriptor.
+                    # Only this shared dependency is resolved. Each new
+                    # candidate still runs its own fixed generation and
+                    # stage/ownership checks.
+                    self.fixed_df_prefixes.add(prefix)
             physical=physical_evaluation_contract(config)
             rounds=physical_round_order(config)
             fixed_root = str(ROOT.resolve())

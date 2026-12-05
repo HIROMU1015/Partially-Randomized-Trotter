@@ -556,6 +556,14 @@ class WidthCompletionTests(unittest.TestCase):
             with patch.object(C, 'value', return_value=previous):
                 self.assertFalse(C.matching_physical_configuration('/fixed', locator, rounds, contract))
 
+    def test_builtin_df_descriptor_releases_only_its_completed_prefix(self):
+        completion = C.Completion.__new__(C.Completion)
+        completion.saved_df_descriptor = lambda _: None
+        completion.fixed_df_prefixes = {2}
+        self.assertIsNone(completion.preparation_dependency_key(dict(method='PR_DF', design={'L_D':2})))
+        self.assertEqual(completion.preparation_dependency_key(dict(method='PR_DF', design={'L_D':1})),
+                         ('descriptor', 1))
+
     def test_early_ready_alias_skips_all_scientific_leaves(self):
         reader,cfg,imp,package=pauli_fixture();enrich(cfg)
         old=deepcopy(cfg);old['id']='OLD_PHYSICAL';oldref=reader.add('OLD.json',old)
