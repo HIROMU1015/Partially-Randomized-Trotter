@@ -1219,7 +1219,11 @@ def validate_release_update(update):
         raise ValueError('A live controller update changes only the controller and its local poller')
     runtime_inputs(update)
     if 'q3_storage_adapter' in update:
-        validate_q3_storage_adapter(update['q3_storage_adapter'])
+        adapter = update['q3_storage_adapter']
+        validate_q3_storage_adapter(adapter)
+        runtime, adapter_root = Path(update['worker_root']), Path(adapter['adapter_root'])
+        if runtime.is_relative_to(adapter_root) or adapter_root.is_relative_to(runtime):
+            raise ValueError('Use separate fixed transport and Q3 adapter directories')
     if 'launcher' in update:
         launcher = update['launcher']
         if (not isinstance(launcher, dict) or set(launcher) != {'path', 'sha256'}

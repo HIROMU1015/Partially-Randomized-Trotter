@@ -15,13 +15,8 @@ def file_sha(path):
         return hashlib.file_digest(stream,'sha256').hexdigest()
 
 
-def build_payload(directory, repository, update, launcher=None, *, git_inputs=(), extra_files=()):
-    """Build the pack from Git objects, never from a dirty working copy."""
-    directory, repository = Path(directory), Path(repository)
-    source = update['worker_source']
-    fixed_files, fixed_inputs = runtime_inputs(update)
-    extra_files = (*fixed_files, *extra_files)
-    git_inputs = (*fixed_inputs, *git_inputs)
+def build_runtime_pack(pack, repository, source, *, git_inputs=(), extra_files=()):
+    """Pack a fixed sparse checkout and the Git objects it explicitly reads."""
     selected = {p.strip('/').encode() for p in PATTERNS}
     extras = set()
     for value in extra_files:
@@ -63,14 +58,28 @@ def build_payload(directory, repository, update, launcher=None, *, git_inputs=()
         for parent in path.parents:
             if parent.parts:
                 objects.add(git('rev-parse', f'{commit}:{parent}'))
-    pack = directory/'runtime.pack'
     with pack.open('xb') as stream:
         subprocess.run(['git','-C',str(repository),'pack-objects','--stdout'],
                        input=('\n'.join(sorted(objects))+'\n').encode(),stdout=stream,check=True)
-    manifest = dict(head=source,target=update['worker_root'],patterns=patterns,
-                    sha256=file_sha(pack))
+    manifest = dict(head=source, patterns=patterns, sha256=file_sha(pack))
     if historical:
         manifest['git_inputs'] = historical
+    return manifest
+
+
+def build_payload(directory, repository, update, launcher=None, *, git_inputs=(), extra_files=()):
+    """Build the release from Git objects, using independent fixed adapter files."""
+    directory, repository = Path(directory), Path(repository)
+    fixed_files, fixed_inputs = runtime_inputs(update)
+    manifest = build_runtime_pack(directory/'runtime.pack', repository, update['worker_source'],
+                                  git_inputs=(*fixed_inputs, *git_inputs),
+                                  extra_files=(*fixed_files, *extra_files))
+    manifest['target'] = update['worker_root']
+    if adapter := update.get('q3_storage_adapter'):
+        binding = adapter['adapter_manifest']
+        manifest['q3_adapter'] = build_runtime_pack(directory/'q3-adapter.pack', repository, binding['commit'],
+                                                   extra_files=binding['files'])
+        manifest['q3_adapter']['target'] = adapter['adapter_root']
     if binding := update.get('launcher'):
         if launcher is None or file_sha(launcher) != binding['sha256']:
             raise ValueError('Supply the exact fixed launcher file')
@@ -99,38 +108,52 @@ if update!=json.loads(expected) or manifest!=json.loads(expected_manifest) or ma
     raise ValueError('Staged transport binding differs')
 def sha(path):
     with path.open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()
-archive=directory/'runtime.pack'
-if sha(archive)!=manifest['sha256']:raise ValueError('Staged runtime pack differs')
-target=Path(manifest['target'])
 def git(path,*args,**kw):
     return subprocess.check_output(['git','-c','gc.autoDetach=false','-c','maintenance.auto=false','-C',str(path),*args],stderr=subprocess.PIPE,**kw)
-def verify(path):
+def verify(path,binding,*,required=(),hashes=None):
     if (path.resolve()!=path or Path(git(path,'rev-parse','--show-toplevel').decode().strip())!=path
-            or git(path,'rev-parse','HEAD').decode().strip()!=manifest['head']
-            or git(path,'diff','--name-only',manifest['head'],'--')
-            or not (path/'scripts/rpe_pbs_file_assignment.py').is_file()):
+            or git(path,'rev-parse','HEAD').decode().strip()!=binding['head']
+            or git(path,'diff','--name-only',binding['head'],'--')):
         raise ValueError('Fixed transport runtime differs')
-    for name in update.get('runtime_inputs', {}).get('extra_files', []):
+    for name in required:
         if not (path/name).is_file():
             raise ValueError('Fixed runtime dependency is missing: '+name)
-    for expression, blob in manifest.get('git_inputs', {}).items():
+    for name, expected_sha in (hashes or {}).items():
+        if sha(path/name)!=expected_sha:
+            raise ValueError('Fixed Q3 adapter dependency differs: '+name)
+    for expression, blob in binding.get('git_inputs', {}).items():
         if git(path,'rev-parse',expression).decode().strip()!=blob or git(path,'cat-file','-t',blob)!=b'blob\n':
             raise ValueError('Fixed historical Git input differs: '+expression)
-target.parent.mkdir(parents=True,exist_ok=True)
-with (target.parent/('.'+target.name+'.stage.lock')).open('a+b') as lock:
-    fcntl.flock(lock,fcntl.LOCK_EX)
-    if not target.exists():
-        with tempfile.TemporaryDirectory(prefix='.runtime-stage-',dir=target.parent) as tmp:
-            view=Path(tmp)/'view';view.mkdir()
-            git(view,'init','-q')
-            with archive.open('rb') as pack:git(view,'index-pack','--stdin',stdin=pack)
-            shallow={manifest['head'], *(key.split(':',1)[0] for key in manifest.get('git_inputs',{}))}
-            (view/'.git/shallow').write_text(''.join(commit+'\n' for commit in sorted(shallow)))
-            git(view,'sparse-checkout','set','--no-cone',*manifest['patterns'])
-            git(view,'checkout','--detach',manifest['head'])
-            verify(view)
-            view.rename(target)
-    verify(target)
+def stage(archive,binding,**checks):
+    if sha(archive)!=binding['sha256']:raise ValueError('Staged runtime pack differs')
+    target=Path(binding['target'])
+    target.parent.mkdir(parents=True,exist_ok=True)
+    with (target.parent/('.'+target.name+'.stage.lock')).open('a+b') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if not target.exists():
+            with tempfile.TemporaryDirectory(prefix='.runtime-stage-',dir=target.parent) as tmp:
+                view=Path(tmp)/'view';view.mkdir()
+                git(view,'init','-q')
+                with archive.open('rb') as pack:git(view,'index-pack','--stdin',stdin=pack)
+                shallow={binding['head'], *(key.split(':',1)[0] for key in binding.get('git_inputs',{}))}
+                (view/'.git/shallow').write_text(''.join(commit+'\n' for commit in sorted(shallow)))
+                git(view,'sparse-checkout','set','--no-cone',*binding['patterns'])
+                git(view,'checkout','--detach',binding['head'])
+                verify(view,binding,**checks)
+                view.rename(target)
+        verify(target,binding,**checks)
+    return target
+adapter=update.get('q3_storage_adapter')
+adapter_binding=manifest.get('q3_adapter')
+if adapter is not None:
+    if (not adapter_binding or adapter_binding['head']!=adapter['adapter_manifest']['commit']
+            or adapter_binding['target']!=adapter['adapter_root']):
+        raise ValueError('Staged Q3 adapter binding differs')
+    stage(directory/'q3-adapter.pack',adapter_binding,hashes=adapter['adapter_manifest']['files'])
+elif adapter_binding is not None:
+    raise ValueError('Unexpected Q3 adapter in staged release')
+required=['scripts/rpe_pbs_file_assignment.py',*update.get('runtime_inputs',{}).get('extra_files',[])]
+target=stage(directory/'runtime.pack',manifest,required=required)
 def publish(source,target,digest):
     target.parent.mkdir(parents=True,exist_ok=True)
     if sha(source)!=digest:raise ValueError('Staged fixed file differs')

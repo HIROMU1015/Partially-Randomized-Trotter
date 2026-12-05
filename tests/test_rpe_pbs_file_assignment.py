@@ -2332,7 +2332,8 @@ def test_rollout_compute_uses_only_attached_node(monkeypatch,tmp_path):
                            '/fixed/entry','--apply','/fixed/inbox')=='{}'
 
 
-def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
+@pytest.mark.parametrize('storage_adapter', [False, True])
+def test_rollout_build_and_stage_exact_sparse_release(tmp_path, storage_adapter):
     import os
     import socket
     import shutil
@@ -2348,11 +2349,21 @@ def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     (repo/'scripts/rpe_pbs_file_assignment.py').write_text('# fixed entry\n')
     (repo/'src').mkdir()
     (repo/'src/固定.py').write_text('# fixed transport\n')
+    adapter_files = {'scripts/run_rpe_optimizer_q3_job.py': b'# fixed Q3 wrapper\n',
+                     'src/trottertracks/rpe_q3_evidence.py': b'# fixed Q3 proof storage\n'}
+    if storage_adapter:
+        for name, raw in adapter_files.items():
+            path = repo/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
     (repo/'docs').mkdir()
     (repo/'docs/raw.data').write_text('not transport')
     (repo/'docs/runtime.py').write_text('# supplied dependency\n')
     git('add','.');git('commit','-qm','historical fixture')
     historical = git('rev-parse','HEAD')
+    if storage_adapter:
+        for name in adapter_files:
+            (repo/name).unlink()
     (repo/'docs/raw.data').write_text('current evidence')
     git('add','.');git('commit','-qm','fixture')
     source=git('rev-parse','HEAD')
@@ -2364,6 +2375,12 @@ def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     update=dict(worker_source=source,worker_root=str(runtime),launcher=dict(path=str(dst),sha256=file_sha(launcher)),
                 runtime_inputs=dict(extra_files=['docs/runtime.py'],
                                     git_inputs=[dict(commit=historical, path='docs/raw.data')]))
+    adapter = tmp_path/'adapter'
+    if storage_adapter:
+        update['q3_storage_adapter'] = {
+            'route_kind': 'pf_b_pf6', 'previous_commit': 'a'*40, 'adapter_root': str(adapter),
+            'adapter_manifest': {'commit': historical, 'files': {
+                name: hashlib.sha256(raw).hexdigest() for name, raw in adapter_files.items()}}}
     assignment.validate_release_update(update)
     manifest=build_payload(payload,repo,update,launcher)
     assert file_sha(payload/'runtime.pack')==manifest['sha256']
@@ -2391,6 +2408,16 @@ def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     probe=[sys.executable,'-B','-c',PROBE,str(tmp_path/'run'),'b'*32,str(release),
            assignment.encode(update).decode(),job,node,str(tmp_path/'packet'),'allow-missing-release']
     assert json.loads(subprocess.check_output(probe,env=env))['staged_release_ready']
+    if storage_adapter:
+        assert all((adapter/name).read_bytes() == raw for name, raw in adapter_files.items())
+        assert not any((runtime/name).exists() for name in adapter_files)
+        changed = adapter/'scripts/run_rpe_optimizer_q3_job.py'
+        changed.write_text('# changed adapter')
+        with pytest.raises(subprocess.CalledProcessError):
+            subprocess.check_output(cmd, env=env, stderr=subprocess.PIPE)
+        with pytest.raises(subprocess.CalledProcessError):
+            subprocess.check_output(probe, env=env, stderr=subprocess.PIPE)
+        changed.write_bytes(adapter_files['scripts/run_rpe_optimizer_q3_job.py'])
     # A changed fixed release must not be overwritten by a repeat build.
     (runtime/'src/固定.py').write_text('# changed')
     with pytest.raises(subprocess.CalledProcessError):

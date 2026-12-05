@@ -1595,7 +1595,7 @@ H-chainの独立RUNを停止・引継ぎする際、HCHAIN_SCOPED準備試行が
 
 終了済み独立PBSの配送cacheは、参照のないものから `compact_rpe_pbs_delivery_cache.py` で可逆圧縮できる。保存済みREQUEST/readinessが参照する配送cacheも、同じバイト列の冷保管として扱う場合は `--preserve-referenced` を明示し、共通版の遅延復元が使えることを確認する。未確定の試行と結果artifact、他RUNの参照を保護し、終了・所有を確認した旧partのみ対象とする。元のSHAを全件復元確認したarchiveを原子的に公開してから冗長な生配送packを整理する。新しいCASの通常 `missing` 経路で必要なSHAのみ復元できる。固定旧版を直接再開する場合は保存archiveから元cacheを復元してから通常Resumeする。科学計算・原本取込み・STOPには変更を加えない。
 
-同一RUNの通常の版切替では、`UPDATE.json` の `q3_storage_adapter` で保存処理だけを更新した固定アダプターを選べる。先に別の場所へ固定版を配置し、`route_kind`、置換前の `previous_commit`、新しい `adapter_root` と `adapter_manifest` を指定する。旧sessionを停止する前に対象経路と固定ファイルを照合し、再開後の新規割当に適用する。すでに所有されたattemptは保存済みworker profileを使う。H-chain経路は既存の `GZIP_JSON_V1` を使い、H4旧PF経路では正常終了した `RESULT.json` または `FINITE_SUPPORT.json` を丸ごとgzipにする。元と同じバイト列を復元できる補助記録は検証用のハッシュを保存して整理できる。
+同一RUNの通常の版切替では、`UPDATE.json` の `q3_storage_adapter` で保存処理だけを更新した固定アダプターを選べる。`route_kind`、置換前の `previous_commit`、新しい `adapter_root` と `adapter_manifest` を指定する。通常のrolloutによる配置は、共通版と固定アダプターをそれぞれのディレクトリに展開する。旧sessionを停止する前に対象経路と固定ファイルを照合し、再開後の新規割当に適用する。すでに所有されたattemptは保存済みworker profileを使う。H-chain経路は既存の `GZIP_JSON_V1` を使い、H4旧PF経路では正常終了した `RESULT.json` または `FINITE_SUPPORT.json` を丸ごとgzipにする。元と同じバイト列を復元できる補助記録は検証用のハッシュを保存して整理できる。
 
 通常引継ぎで終了したPBS partの採用済みQ3原本は、対応版の履歴読込みが使われていることを確認してから、割当済み計算ノード内で `compact_rpe_pbs_q3_results.py --part PART --storage-lock LOCK --apply` で可逆圧縮できる。稼働RUNの受理済み原本を移す場合も、通常の引継ぎで所有を確定し、次のsessionを接続する前にこの入口を使う。元の台帳と採用済み転送のdigestを照合し、原本の全ハードリンクが当該partにあることを確認する。復元情報を公開し、圧縮後も元の相対ファイル名・バイト列で完了digestが一致してから元パスを解放する。履歴読込みは圧縮原本を直接検証する。対応前の固定版や原ファイルを直接使う作業では、同じ入口の `--restore` で元のパスとハードリンクを復元する。
 

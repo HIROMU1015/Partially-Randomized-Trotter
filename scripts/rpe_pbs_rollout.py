@@ -67,12 +67,16 @@ if update_file:
 staged_ready=bool(release_present and
     (Path(update['worker_root'])/'scripts/rpe_pbs_file_assignment.py').is_file()
     and ('launcher' not in update or Path(update['launcher']['path']).is_file()))
+adapter=update.get('q3_storage_adapter')
+if adapter:
+    adapter_root=Path(adapter['adapter_root'])
+    staged_ready=staged_ready and (adapter_root/'scripts/run_rpe_optimizer_q3_job.py').is_file()
 if staged_ready and optional==['allow-missing-release']:
     # Reuse an already staged fixed runtime only after the same clean
     # checkout check as the placement path. No pack rebuild or transfer.
     runtime=Path(update['worker_root'])
-    def git(*args):
-        return subprocess.check_output(['git','-c','gc.autoDetach=false','-c','maintenance.auto=false','-C',str(runtime),*args])
+    def git(*args, path=runtime):
+        return subprocess.check_output(['git','-c','gc.autoDetach=false','-c','maintenance.auto=false','-C',str(path),*args])
     if (runtime.resolve()!=runtime or Path(git('rev-parse','--show-toplevel').decode().strip())!=runtime
             or git('rev-parse','HEAD').decode().strip()!=update['worker_source']
             or git('diff','--name-only',update['worker_source'],'--')):
@@ -84,6 +88,17 @@ if staged_ready and optional==['allow-missing-release']:
     for row in dependencies.get('git_inputs', []):
         if git('cat-file','-t',row['commit']+':'+row['path'])!=b'blob\n':
             raise ValueError('Existing fixed Git dependency differs: '+row['path'])
+    if adapter:
+        manifest=adapter['adapter_manifest']
+        if (adapter_root.resolve()!=adapter_root
+                or Path(git('rev-parse','--show-toplevel',path=adapter_root).decode().strip())!=adapter_root
+                or git('rev-parse','HEAD',path=adapter_root).decode().strip()!=manifest['commit']
+                or git('diff','--name-only',manifest['commit'],'--',path=adapter_root)):
+            raise ValueError('Existing fixed Q3 adapter differs')
+        for name,digest in manifest['files'].items():
+            with (adapter_root/name).open('rb') as stream:
+                if hashlib.file_digest(stream,'sha256').hexdigest()!=digest:
+                    raise ValueError('Existing fixed Q3 adapter dependency differs: '+name)
     if binding:=update.get('launcher'):
         with Path(binding['path']).open('rb') as stream:
             if hashlib.file_digest(stream,'sha256').hexdigest()!=binding['sha256']:
@@ -306,6 +321,8 @@ def stage_runtime(args, update, alias, binding, interpreter):
     paths = [release_file,Path(update['worker_root'])]
     if 'launcher' in update:
         paths.append(Path(update['launcher']['path']))
+    if 'q3_storage_adapter' in update:
+        paths.append(Path(update['q3_storage_adapter']['adapter_root']))
     if any(not re.fullmatch(r'/[A-Za-z0-9_./-]+',str(p)) or '..' in p.parts for p in paths):
         raise ValueError('Use fixed absolute release paths for staged transfer')
     stage = release_file.parent/('.rollout-stage-'+uuid.uuid4().hex)
