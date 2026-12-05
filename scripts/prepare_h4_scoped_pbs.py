@@ -62,7 +62,7 @@ def scoped_parameters(prior, price_paths, calibration_max_m):
 
 def source_files():
     return sorted(set(SOURCE_FILES[1:]) |
-                  set(adapter_capability_files(ROOT, mapper=True, price=True, h4_raw=True)) |
+                  set(adapter_capability_files(ROOT, mapper=True, price=True, h4_raw=True, lowering=True)) |
                   {'scripts/h2_df/h4_scope_worker.py', 'scripts/run_pr_df_candidate_prices.py'})
 
 
@@ -78,7 +78,6 @@ def source_manifest(commit, names):
 def git_inputs(state):
     return [
         provider.PROTOTYPE, provider.TARGET, provider.descriptor.INDEX,
-        provider.LOWERING,
         *(row['tail_descriptor'] for row in state.raw_sources.values() if 'tail_descriptor' in row),
         *state.scalar_sources.values(),
         dict(commit=pf.CORE, path='scripts/h46_new2_core.py'),

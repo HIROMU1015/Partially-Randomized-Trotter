@@ -7,11 +7,12 @@ from pathlib import Path
 
 
 @lru_cache(maxsize=8)
-def adapter_capability_files(root, *, mapper=False, price=False, h4_raw=False):
+def adapter_capability_files(root, *, mapper=False, price=False, h4_raw=False, lowering=False):
     """The few new transport dependencies, for ordinary fixed adapter binding."""
     names = ['scripts/run_rpe_hchain_preparation.py']
     if mapper or h4_raw:names.append('src/trottertracks/rpe_hchain_mapper.py')
     if price:names.append('src/trottertracks/rpe_hchain_adaptive_price.py')
+    if lowering:names.append('src/trottertracks/rpe_hchain_price_lowering.py')
     if h4_raw:
         names.extend('src/trottertracks/'+name+'.py' for name in (
             'rpe_h4_raw_inputs', 'rpe_q3_evaluation', 'pr_rpe_signal_provider',

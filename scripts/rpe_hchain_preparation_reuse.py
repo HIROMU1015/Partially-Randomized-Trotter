@@ -18,7 +18,7 @@ from trottertracks.rpe_preparation_artifacts import ArtifactCache
 from trottertracks.rpe_q3_coordinator import digest
 from trottertracks.rpe_completion_acceptance import preparation_result_manifest
 
-PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort",
+PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort","pr_df_price_lowering",
              "verified_saved_preparations","provider_contract")
 
 

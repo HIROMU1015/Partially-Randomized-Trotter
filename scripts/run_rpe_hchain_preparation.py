@@ -82,7 +82,8 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     preparation policy. The provider does no independent dispatch.
     """
     outputs = []
-    for cell, _, name in leaves(plan, stage, targets):
+    selected = list(leaves(plan, stage, targets))
+    for cell, _, name in selected:
         outputs.append(name)
         if stage != "signal" and cell["R_outer"] is not None and cell["R_outer"] > 0:
             outputs.append(str(Path(name).with_suffix(".events.json.xz")))
@@ -119,9 +120,11 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     price = stage != 'signal' and plan.get('adaptive_price_calibration') is True
     declaration = plan.get('provider_contract') or {}
     h4_raw = stage == 'signal' and bool(declaration.get('pr_df_signal_recipe') or declaration.get('pf_signal_recipe'))
-    if mapper or price or h4_raw:
+    lowering = (stage != 'signal' and bool(plan.get('pr_df_price_lowering'))
+                and any(cell['method'] == 'PR' for cell, _, _ in selected))
+    if mapper or price or h4_raw or lowering:
         request['preparation']['required_adapter_files'] = transport_module('rpe_hchain_mapper').adapter_capability_files(
-            Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw)
+            Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering)
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
     # H8 startup also compares a reconstructed numerical identity. Its
@@ -513,11 +516,18 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             path.parent.mkdir(parents=True, exist_ok=True)
             provider.write(path, dict(value, owner=owner))
     else:
+        from contextlib import nullcontext
+
         for cell, index, name in selected:
             path = output / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            with price_axis_slot(provider, cpus):
+            context = nullcontext()
+            if plan.get('pr_df_price_lowering'):
+                context = transport_module('rpe_hchain_price_lowering').price_context(plan, provider, state, cell)
+            with price_axis_slot(provider, cpus), context as lowering:
                 value = provider.price(cell, index, cohort)
+            if lowering is not None:
+                value['pr_df_price_lowering'] = lowering
             provider.write_price(path, dict(value, owner=owner))
 
 

@@ -117,10 +117,15 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
                                check_startup=True, check_full_startup=True)
     assert identity["status"] == "HCHAIN_STARTUP_IDENTITY_PASS"
     # The distributed stage may be the first writer in a fresh work directory.
-    probe = plan["designs"][0]["anchors"][0]
+    probe = next(cell for design in plan["designs"] for cell in design["anchors"] if cell["method"] == "PR")
     scratch = tmp_path / "fresh-worker"
     preparation.run(plan, "compile", [[probe["id"], 0]], tmp_path, scratch, worker, cpus=2)
-    assert entry.receipt_counts(plan, probe, scratch / "prices" / (probe["id"] + "-0.json"), 0)
+    receipt_path = scratch / "prices" / (probe["id"] + "-0.json")
+    assert entry.receipt_counts(plan, probe, receipt_path, 0)
+    priced = worker.read_price(receipt_path)
+    assert priced["pr_df_price_lowering"] == plan["pr_df_price_lowering"]
+    legacy = worker.price(probe, 0, plan["price_cohort"])
+    assert priced["seeds"] == legacy["seeds"] and priced["laws"] == legacy["laws"]
     (tmp_path / "signals").mkdir()
     for case in plan["cases"]:
         for cell in case["rounds"]:
@@ -215,6 +220,11 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch):
                   hchain_profiles={"H2": dict(entry="method", round=str(template), hchain=settings)})
     preview = central.Gateway(config).handle(dict(action="preview", scope=dict(system="H2", widths_to_two=1)))
     assert preview["status"] == "PREVIEW" and not preview["started"]
+    _, spec, canonical = central.resolve(central.request_service(config, {'scope': {'system': 'H2'}}),
+                                         {'action': 'preview', 'scope': {'system': 'H2'}})
+    assert spec['hchain']['exploratory_cost'] is True and spec['hchain']['matched_pr_price'] is True
+    assert canonical['q3_evaluation_policy'] == 'ADAPTIVE_BOUNDED_COUNT_SUPPORT_V2'
+    assert canonical['pr_df_price_lowering'] == 'CONTROLLED_ZZ_CX_CRZ_CX_V1'
     shots = preview["applied"]["search"]["scaled_shots"]
     assert shots["adaptive_bounds"] and len(allocation_menu(12, shots)) == 29
     real_entry, real_worker = runner.load_provider(ROOT / backend.WORKER_DIR, plan["provider_contract"])
@@ -273,3 +283,22 @@ def test_adaptive_prices_require_matching_cohort_and_holdout(tmp_path, monkeypat
         c = case["rounds"][axis["m"]]
         expected = 7.5 + c["q"] + c["q"]*c["R_outer"] + (2 if axis["axis"] == "Y" else 0)
         assert entry.exact(axis["unit_price_RZ"]) == expected
+
+
+def test_common_zz_lowering_keeps_control_phase_and_restores_builder():
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+    from trottertracks.rpe_hchain_price_lowering import controlled_zz
+    from h2_df import h2_df_circuits as circuits
+
+    original = circuits.QiskitDFRTEEventCircuitBuilder
+    event = SimpleNamespace(unsigned_rotation_angle=.11)
+    application = SimpleNamespace(role='rotation', diagonal_pauli_support=(0, 1))
+    previous, revised = QuantumCircuit(3), QuantumCircuit(3)
+    original._append_central_application(previous,event,application,controlled=True,ancilla_qubit=2)
+    with controlled_zz(circuits):
+        circuits.QiskitDFRTEEventCircuitBuilder._append_central_application(
+            revised,event,application,controlled=True,ancilla_qubit=2)
+    assert [gate.operation.name for gate in revised.data] == ['cx','crz','cx']
+    assert np.allclose(Operator(previous).data, Operator(revised).data, rtol=0, atol=1e-14)
+    assert circuits.QiskitDFRTEEventCircuitBuilder is original

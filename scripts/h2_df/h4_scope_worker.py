@@ -1,14 +1,12 @@
 """H4 DF10 provider for the shared scoped preparation worker."""
 from contextlib import nullcontext
 from fractions import Fraction
-from functools import lru_cache
 import hashlib
 import json
 import math
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'scripts')]
@@ -20,6 +18,7 @@ from h2_df_prices import candidate_inputs, features, price_models, ready_batch, 
 
 from trottertracks import pr_df_descriptor_extension as descriptor
 from trottertracks.rpe_h4_raw_inputs import H4_B0I_SCALAR_SOURCE, prefix_configuration
+from trottertracks.rpe_hchain_price_lowering import CONTROLLED_ZZ, controlled_zz, exploratory_plan as priced_plan
 
 WORKER_DIR = 'scripts/h2_df'
 PACKAGES = {'numpy': '1.26.4', 'qiskit': '1.3.0'}
@@ -37,8 +36,7 @@ TAILS = {
     '8': dict(commit='148f47e89a9e6fcc6b955097a69992b0438cbf88',
               path='docs/research/rpe_reviewed_fleet_20261118/PR_DF_LD8_DESCRIPTOR.json'),
 }
-LOWERING = dict(commit='e827367629ca6c2920d9d908fc1631314399db86',
-                path='src/trottertracks/efficient_controlled_zz.py')
+PR_DF_PRICE_LOWERING = CONTROLLED_ZZ
 STATE = None
 
 
@@ -87,7 +85,7 @@ def source_inputs(assets, scope):
         if type(scalar) not in (int, float) or not math.isfinite(scalar):
             raise ValueError('Invalid fixed H4 B0I scalar')
     prices = {str(p): digest(dict(binding=binding, prefix=p, pr=raw_sources.get(str(p)),
-                 b0i=scalar_sources.get(str(p)), lowering=LOWERING))
+                 b0i=scalar_sources.get(str(p)), lowering=PR_DF_PRICE_LOWERING))
               for p in sorted({case['prefix'] for case in cases})}
     return SimpleNamespace(binding=binding, target=target, tails=tails, raw_sources=raw_sources,
                            scalar_sources=scalar_sources, prices=prices, cases=cases)
@@ -129,17 +127,7 @@ def scoped_plan(assets, scope, provider_files):
                 adaptive_kappa_mapper={str(p): enc(value) for p, value in state.lambdas.items()})
     plan, index = exploratory_plan(plan, requests={}, prefix_inputs=state.raw_sources or None)
     plan['price_cohort'] = 'H4_SCOPE_' + plan['owner']
-    return plan, index
-
-
-@lru_cache(maxsize=1)
-def lowerer():
-    from trottertracks.baseline_signal_pipeline import blob
-
-    namespace = {}
-    raw = blob(ROOT, LOWERING['commit'], LOWERING['path'])
-    exec(compile(raw, LOWERING['path'], 'exec'), namespace)
-    return namespace['make_builder_class']
+    return priced_plan(plan), index
 
 
 def price(cell, index, cohort):
@@ -177,8 +165,7 @@ def price(cell, index, cohort):
         tail = prep.extracted_identity_coefficient
         if (state.ham.constant + tail).hex() != (state.ham.constant + saved['scalar']).hex():
             raise ValueError('Native H4 total phase differs from the fixed tail scalar')
-        builder = lowerer()(circuits.QiskitDFRTEEventCircuitBuilder)
-        lowering = patch.object(circuits, 'QiskitDFRTEEventCircuitBuilder', builder)
+        lowering = controlled_zz(circuits)
     elif method == 'B0I':
         tail = descriptor.read(ROOT, state.scalar_sources[str(prefix)])
     with lowering:

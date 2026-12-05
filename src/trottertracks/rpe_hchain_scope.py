@@ -147,6 +147,7 @@ def verify_startup_contract(settings,plan,distributed):
 def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods, *, plan=None):
     """New capabilities require a matching worker before ordinary Start."""
     from .rpe_hchain_mapper import adapter_capability_files
+    from .rpe_hchain_price_lowering import selected as price_lowering
     root = Path(__file__).resolve().parents[2]
     required = {}
     contract = (plan or {}).get('provider_contract') or {}
@@ -155,9 +156,12 @@ def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods, *,
                   or ({'FULL_PF', 'TRUNCATED_PF'}.intersection(methods) and contract.get('pf_signal_recipe')))
     if budgets.get('signal') and (mapper or h4_raw):
         required['signal'] = adapter_capability_files(root, mapper=mapper, h4_raw=h4_raw)
-    if settings.get('adaptive_price_calibration') is True:
+    lowering = 'PR_DF' in methods and price_lowering(plan or {}) is not None
+    price = settings.get('adaptive_price_calibration') is True
+    if price or lowering:
         for stage in ('compile','audit'):
-            if budgets.get(stage):required[stage] = adapter_capability_files(root, price=True)
+            if budgets.get(stage):
+                required[stage] = adapter_capability_files(root, price=price, lowering=lowering)
     if not required:return
     profiles = distributed.get('preparation_profiles') or {}
     hosts = (distributed.get('preparation_provider_hosts') or {}).get('HCHAIN_SCOPED', profiles)
@@ -199,6 +203,10 @@ def resolve(config, requested):
                  "q3_evaluation_policy", "exploratory_cost", "matched_pr_price"}, "scope")
     try:
         settings = deepcopy(config["hchain"])
+        _, plan = fixed_plan(settings)
+        from .rpe_hchain_price_lowering import selected as price_lowering
+        if price_lowering(plan):
+            settings.setdefault("exploratory_cost", True)
         if 'exploratory_cost' in scope:
             if type(scope['exploratory_cost']) is not bool:
                 raise ValueError('exploratory_cost must be a boolean')
@@ -232,7 +240,6 @@ def resolve(config, requested):
             if "pbs_offline_search" in settings and settings["pbs_offline_search"] != policy["pbs_offline_search"]:
                 raise ValueError("Conflicting independent PBS deployment settings")
             settings["pbs_offline_search"] = policy["pbs_offline_search"]
-        _, plan = fixed_plan(settings)
         frozen = plan["scope"]
         system = frozen["system"]
         methods = scope.get("methods", list(frozen["methods"]))
@@ -367,6 +374,8 @@ def resolve(config, requested):
             raise ValueError('Declare batch_sizes for the fixed preparation stages')
         canonical = dict(system=system, methods=methods, hchain_scope=frozen, execution_hosts=host_ids,
                          preparation_budgets=prep, stop=stop)
+        if price_lowering(plan) and 'PR_DF' in methods:
+            canonical['pr_df_price_lowering'] = price_lowering(plan)
         if 'exploratory_cost' in settings:
             canonical['exploratory_cost'] = settings['exploratory_cost']
         if settings.get('exploratory_cost') is True:

@@ -165,10 +165,13 @@ def fixed_plan(scope, state):
     prep_ids = state.preparation_sources
     source = source_hashes()
     owner = digest(dict(scope=scope, binding=state.binding, preparations=prep_ids, contract=contract, source=source))
-    return dict(scope=scope, cases=state.cases, designs=list(calibration_design(state.cases, scope).values()),
+    from trottertracks.rpe_hchain_price_lowering import exploratory_plan
+
+    plan = dict(scope=scope, cases=state.cases, designs=list(calibration_design(state.cases, scope).values()),
                 provider_contract=contract, verified_saved_preparations=prep_ids, owner=owner, price_cohort="H2_SCOPE_" + owner, binding=state.binding,
                 target=state.target, compiler=state.compiler, provider_files=source,
                 adaptive_kappa_mapper={str(p): enc(value) for p, value in state.lambdas.items()})
+    return exploratory_plan(plan)
 
 
 def deployment_profile(plan_path, assets, round_path, pbs_settings_path):
