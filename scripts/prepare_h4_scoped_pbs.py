@@ -138,7 +138,7 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
     locations = list({(item['commit'], item['path']): dict(commit=item['commit'], path=item['path'])
                       for item in git_inputs(provider.source_inputs(assets, scope))}.values())
     from trottertracks.rpe_q3_coordinator import fixed_git_blob_sha
-    plan['provider_contract']['startup_git_inputs'] = [
+    plan['startup_git_inputs'] = [
         dict(item, sha256=fixed_git_blob_sha(ROOT, item['commit'], item['path'])) for item in locations]
     if set(plan['scope']['methods']) != set(prior['round']['max_new_q3_per_method']):
         raise ValueError('Fixed PBS method budgets differ')

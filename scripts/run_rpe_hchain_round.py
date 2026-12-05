@@ -179,7 +179,7 @@ def batch_definition(executor, plan, batch, settings, budgets):
     metadata = {k: plan[k] for k in (
         "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations", "provider_contract",
         "adaptive_price_calibration", "matched_pr_price", "pr_df_price_lowering",
-        "preparation_validation", "price_input_sources") if k in plan}
+        "preparation_validation", "price_input_sources", "startup_git_inputs") if k in plan}
     stage = batch[0][0]
     cells = {cell["id"]: cell for _, cell, _ in batch}
     packet = dict(metadata, cases=[], designs=[])

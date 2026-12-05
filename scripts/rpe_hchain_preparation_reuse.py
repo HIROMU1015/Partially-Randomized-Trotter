@@ -22,7 +22,8 @@ from trottertracks.rpe_hchain_mapper import H4_SIGNAL_ADAPTER_FILES
 from trottertracks.rpe_q3_evaluation import validate_prepared_signal
 
 PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort","pr_df_price_lowering",
-             "verified_saved_preparations","provider_contract","price_input_sources","preparation_validation")
+             "verified_saved_preparations","provider_contract","price_input_sources","preparation_validation",
+             "startup_git_inputs")
 
 
 def _read(path):

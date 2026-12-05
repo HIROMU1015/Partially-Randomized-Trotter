@@ -116,7 +116,7 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
                              "--provider", "@SOURCE@/"+(plan.get("provider_contract") or {}).get("provider_directory","scripts/h6_fixed_run"), "--assets", "@PATH:hchain_assets@",
                              "--plan", "@INPUTS@/PLAN.json", "--output", "@WORK@",
                              "--stage", stage, "--targets", json.dumps(targets, separators=(",", ":"))]))
-    if (startup_git := (plan.get('provider_contract') or {}).get('startup_git_inputs')):
+    if startup_git := plan.get('startup_git_inputs'):
         request['preparation']['input_hashes'] = startup_git
     mapper = bool(plan.get('adaptive_cases')) and (stage == 'signal' or plan.get('matched_pr_price') is True)
     price = stage != 'signal' and plan.get('adaptive_price_calibration') is True
