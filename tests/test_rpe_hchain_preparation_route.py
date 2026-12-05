@@ -668,3 +668,16 @@ def test_range_hold_publishes_valid_neighbors_and_keeps_original(tmp_path, cpus,
     assert {path.stem for path in (destination/'signals').iterdir()} == {'first','last'}
     assert not (destination/SIGNAL_RANGE_HOLD).exists()
     assert result['status'] == 'PREPARATION_FAILED' and adopted == ['test', 'test']
+
+
+def test_h4_pr_numerical_failure_holds_a_round_but_preserves_the_scope_stop():
+    from trottertracks.pr_rpe_signal_provider import NumericalFailure
+
+    def evaluate(_):
+        raise NumericalFailure(reason, {})
+
+    for reason in ('Invalid raw signal normalizer', 'Nonfinite raw signal head diagnostic'):
+        assert hchain.validate_signal_leaf(evaluate, 'H4', {}) is None
+    reason = 'Finite-normalizer scope exhausted'
+    with pytest.raises(NumericalFailure, match=reason):
+        hchain.validate_signal_leaf(evaluate, 'H4', {})

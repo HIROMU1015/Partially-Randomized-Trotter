@@ -388,7 +388,10 @@ def validate_signal_leaf(evaluate, system, cell):
             return None
         raise
     except ValueError as error:
-        if str(error) in ('RAW_OUTCOME_RANGE', f'Invalid normalized {system} raw measurement mean'):
+        reason = str(error)
+        if reason in ('RAW_OUTCOME_RANGE', f'Invalid normalized {system} raw measurement mean'):
+            return None
+        if system == 'H4' and reason in ('Invalid raw signal normalizer', 'Nonfinite raw signal head diagnostic'):
             return None
         raise
 
