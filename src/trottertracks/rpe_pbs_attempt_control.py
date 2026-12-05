@@ -55,9 +55,22 @@ def controller_rollover_for_run(run):
 
 def defer_rollover_reports(results):
     """Keep normal reporting for terminal decisions and unresolved evidence."""
-    return all(result.get('stop_reason') in ('USER_REQUESTED_STOP', 'WAITING_FOR_INPUTS', 'JOB_IN_PROGRESS')
-               and not any(row.get('status') == 'UNKNOWN' for row in result.get('execution_holds', ()))
-               for result in results.values())
+    for result in results.values():
+        reason = result.get('stop_reason')
+        holds = result.get('execution_holds', ())
+        if reason in ('USER_REQUESTED_STOP', 'WAITING_FOR_INPUTS', 'JOB_IN_PROGRESS'):
+            if any(row.get('status') == 'UNKNOWN' for row in holds):
+                return False
+            continue
+        if holds or result.get('prior_q3_holds') or result.get('new_calls') != 0:
+            return False
+        if reason == 'WORK_SLICE_YIELDED':
+            continue
+        scaled = result.get('scaled_shots', {})
+        if (reason != 'UNRESOLVED_SCALED_SCOPE' or scaled.get('scope_wait_is_replayable') is not True
+                or scaled.get('technical_recovery')):
+            return False
+    return True
 
 
 def unreleased_unknown(attempt, state):

@@ -99,8 +99,9 @@ class WidthOverlap(unittest.TestCase):
                 def select(*args, **kwargs):
                     selections.append(True)
                     result = optimize(*args, **kwargs)
-                    for report in result.values():
-                        report['stop_reason'] = 'WAITING_FOR_INPUTS'
+                    result['PR_DF'].update(stop_reason='WORK_SLICE_YIELDED', new_calls=0)
+                    result['PR_PAULI'].update(stop_reason='UNRESOLVED_SCALED_SCOPE', new_calls=0,
+                                              scaled_shots=dict(scope_wait_is_replayable=True))
                     F.write(run/'STOP_REQUESTED.json',
                             dict(reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=CONTROLLER_ROLLOVER_PROTOCOL)))
                     return result
@@ -115,7 +116,7 @@ class WidthOverlap(unittest.TestCase):
             self.assertTrue(any(row['event'] == 'WIDTH_BATCH_ROLLOVER_DEFERRED'
                                 for row in records(run/'DRIVER_PROGRESS.jsonl')))
             phases = records(run/'ROUND_STAGES.jsonl')
-            self.assertFalse(any(row['phase'] == 'WIDTH_SEARCH_AND_Q3' for row in phases))
+            self.assertFalse(any(row['phase'] in ('WIDTH_SEARCH_AND_Q3', 'WIDTH_RESULT_BOUNDS') for row in phases))
             self.assertTrue(list(run.glob('jobs/*/*/OUTCOME.json')))
 
     def test_explicit_overlap_advances_ready_queue_and_keeps_late_work_same_invocation_and_budget(self):

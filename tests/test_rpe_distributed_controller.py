@@ -36,6 +36,15 @@ def test_rollover_report_reduction_preserves_unresolved_and_terminal_stops():
     assert not defer_rollover_reports({'PR_DF': {'stop_reason':'STALE_JOB_NEEDS_REVIEW'}})
     assert not defer_rollover_reports({'PR_DF': {'stop_reason':'USER_REQUESTED_STOP',
                                                     'execution_holds':[{'status':'UNKNOWN'}]}})
+    yielded = dict(stop_reason='WORK_SLICE_YIELDED', new_calls=0)
+    waiting = dict(stop_reason='UNRESOLVED_SCALED_SCOPE', new_calls=0,
+                   scaled_shots=dict(scope_wait_is_replayable=True))
+    assert defer_rollover_reports({'PR_DF': yielded, 'FULL_PF': waiting})
+    assert not defer_rollover_reports({'PR_DF': dict(yielded, new_calls=1)})
+    assert not defer_rollover_reports({'FULL_PF': dict(waiting, scaled_shots={})})
+    assert not defer_rollover_reports({'FULL_PF': dict(waiting, prior_q3_holds=[{'status':'HELD'}])})
+    assert not defer_rollover_reports({'FULL_PF': dict(waiting,
+        scaled_shots=dict(scope_wait_is_replayable=True, technical_recovery=[{'status':'UNKNOWN'}]))})
 
 
 class ControllerFailures(unittest.TestCase):

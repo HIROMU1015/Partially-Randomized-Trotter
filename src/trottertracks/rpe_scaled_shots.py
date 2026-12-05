@@ -1338,6 +1338,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         has_pending = any(r['status'] == 'PENDING' for g in rows for r in g['allocations'])
         budget_exhausted = (pending is not None and has_pending and budget is not None
                             and spent + used >= budget)
+        scope_wait_is_replayable = False
         if conflicts:
             stop = 'UNRESOLVED_SCALED_SCOPE'
         elif fatal:
@@ -1349,6 +1350,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         elif (not rows or coverage['missing_count']) or unresolved_rows or (
                 exploratory and any(row.get('mse_feasible') is not None and row.get('cost_status') == 'UNAVAILABLE' for row in rows)):
             stop = 'UNRESOLVED_SCALED_SCOPE'
+            scope_wait_is_replayable = not closure_confirmations and not any(
+                allocation['status'] in ('TECHNICAL_HOLD', 'UNKNOWN', 'INCONCLUSIVE')
+                for group in rows for allocation in group['allocations'])
         elif any(row['minimum_status'] == 'OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN' for row in rows):
             stop = 'SCALED_SCOPE_INCLUDES_UNSUPPORTED_HORIZON'
         else:
@@ -1397,6 +1401,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     input_requests=input_requests,
                     trace=trace, held=holds, dispatch_wait=list(deferred.values()), pending_request=pending if pending is None or pending['status'] == 'PENDING' else None, new_calls=used, stop_reason=stop,
                     by_configuration=rows, scaled_shots=dict(policy=policy, scope_coverage=coverage,
+                        scope_wait_is_replayable=scope_wait_is_replayable,
                         dominated_inconclusive=dominated_inconclusive, M12_best=external(baseline),
                         M12_minimum_status=scope_status(baseline, [r for r in rows if r['M'] == 12]),
                         all_M_best=external(winning), all_M_minimum_status=scope_status(winning, rows),

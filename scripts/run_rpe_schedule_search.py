@@ -4111,7 +4111,7 @@ def main(argv=None, *, driver_factory=None):
                 if manager is not None and manager.detached:
                     manager.close()
     if (a.run_dir/'STOP_REQUESTED.json').exists() and d.state.get('stop',{}).get('reason') not in (
-            'V2_RESULT_REQUIRES_REVIEW','RUNTIME_EXCEPTION'):
+            'V2_RESULT_REQUIRES_REVIEW','RUNTIME_EXCEPTION','USER_REQUESTED_STOP'):
         d.state['stop']=dict(reason='USER_REQUESTED_STOP',UTC=K.now());d.save()
     d.log(event='DRIVER_END', stop=d.state.get('stop'))
     termination_reasons = ('REQUESTED_WIDTH_RULE_EXHAUSTED', 'EXPLICIT_STEP_LIMIT', 'Q3_BUDGET_EXHAUSTED')
