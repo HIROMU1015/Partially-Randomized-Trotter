@@ -228,6 +228,21 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
         options = ['--check-imports']
         probe = {}
         if 'q3_storage_adapter' in pbs:
+            python = Path(spec['python'])
+            if python.suffix == '.pyz':
+                from zipfile import ZipFile
+
+                bundled_sources = {
+                    'rpe_pbs_offline.py': 'rpe_pbs_offline.py',
+                    '_pipeline_q3_coordinator.py': 'rpe_q3_coordinator.py',
+                    '_collection_q3_worker.py': '_pipeline_pbs_q3_worker.py',
+                }
+                with ZipFile(python) as bundle:
+                    for member, source in bundled_sources.items():
+                        name = 'trottertracks/' + member
+                        if (name in bundle.namelist()
+                                and bundle.read(name) != (common_root/'src/trottertracks'/source).read_bytes()):
+                            raise ValueError('Q3 storage update requires the matching worker launcher: '+name)
             options.append('--check-q3-storage-profile')
             probe['input'] = json.dumps(spec['profile'])
         result = subprocess.run([settings['interpreter'], '-B', str(common_root/'scripts/run_rpe_pbs_controller.py'),

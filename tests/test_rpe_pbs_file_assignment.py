@@ -2443,6 +2443,38 @@ def test_rollout_status_file_reuses_actual_node_and_checks_session(tmp_path):
         rollout.status_node_values(['pbs-a='+str(file)],rows,tmp_path,False)
 
 
+def test_q3_storage_runtime_probe_rejects_stale_bundled_export_reader(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+
+    source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    launcher = tmp_path/'worker.pyz'
+    member = 'trottertracks/_pipeline_q3_coordinator.py'
+    with ZipFile(launcher, 'w') as bundle:
+        bundle.writestr(member, b'# old completion verifier')
+    profile = {'pbs': {'offline_common_controller': True, 'worker_root': str(ROOT),
+                       'worker_source': source, 'q3_storage_adapter': {'route_kind': 'pf_b_pf6'}}}
+    spec = {'python': str(launcher), 'transport_root': str(ROOT), 'profile': profile}
+    plan = {'settings': {'code_root': str(ROOT), 'source': source, 'interpreter': sys.executable}, 'round': {}}
+    with pytest.raises(ValueError, match='requires the matching worker launcher'):
+        assignment.verify_assignment_runtime(spec, plan)
+    with ZipFile(launcher, 'w') as bundle:
+        bundle.writestr(member, (ROOT/'src/trottertracks/rpe_q3_coordinator.py').read_bytes())
+    commands = []
+    run = subprocess.run
+
+    def record_probe(args, **kwargs):
+        if args[-2:] == ['--check-imports', '--check-q3-storage-profile']:
+            commands.append((args, kwargs))
+            return
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(assignment.subprocess, 'run', record_probe)
+    assignment.verify_assignment_runtime(spec, plan)
+    args, options = commands[0]
+    assert args[-2:] == ['--check-imports', '--check-q3-storage-profile']
+    assert json.loads(options['input']) == profile
+
+
 @pytest.mark.parametrize('age,matching_job,expected',[(1,True,True),(120,True,False),(1,False,False)])
 def test_rollout_probe_checks_actual_heartbeat_freshness(tmp_path,age,matching_job,expected):
     import os
