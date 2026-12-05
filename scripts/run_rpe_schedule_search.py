@@ -3151,8 +3151,11 @@ class WidthDriver:
                             # entries. Re-enumerating every method and re-quoting every
                             # unchanged candidate can leave the workers idle for minutes.
                             delta = dict(registry, configurations=additions)
-                            expected = pf_registry.hydrate(ROOT, O.Reader(ROOT), dict(problem, search=search),
-                                updated['candidates'], delta, updated['facts'])
+                            expected = pf_candidate_selection.hydrate_publication(
+                                ROOT, O.Reader(ROOT), dict(problem, search=search), updated['candidates'],
+                                delta, updated['facts'], stopped)
+                            if expected is None:
+                                return pf_context, pf_routes
                             for cid, binding in expected.items():
                                 prior = updated['expected'].get(cid) or {}
                                 for field in ('total_configuration_id', 'binding_id'):

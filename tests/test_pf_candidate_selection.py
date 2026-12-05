@@ -109,6 +109,45 @@ def context():
         configuration_id='saved7')]),candidates=[candidate('saved7',7),candidate('missing',0)])
 
 
+def test_pf_wave_defers_unpublished_metadata_at_handoff(tmp_path, monkeypatch):
+    from trottertracks import rpe_method_optimizer
+
+    ctx = dict(context(), facts={}, expected={},
+               pf_evidence_registry=dict(schema=S.PF.SCHEMA, configurations={}))
+    problem = dict(search={'exploratory_cost': True}, methods={'TRUNCATED_PF': {}})
+    routes = {'TRUNCATED_PF': []}
+    wave = tmp_path/'pf_auto'/'WAVES.json'
+    wave.parent.mkdir()
+    entry = dict(configuration={'path': 'CONFIGURATION.json'}, signal_packet={'path': 'MEAN_HANDOFF.json'})
+    record = {'missing': dict(status='READY_RETURNED_TO_SAME_OPTIMIZER', configurations={'missing': entry})}
+    wave.write_text(json.dumps(record))
+    original = wave.read_bytes()
+    reads = []
+    stopping = False
+
+    def read(locator):
+        nonlocal stopping
+        reads.append(locator['path'])
+        stopping = True
+
+    def hydrate(root, reader, plan, candidates, registry, facts):
+        candidates[-1]['ready'] = True
+        for field in ('configuration', 'signal_packet'):
+            reader.read(registry['configurations']['missing'][field])
+        return {}
+
+    monkeypatch.setattr(rpe_method_optimizer, 'Reader', lambda root: SimpleNamespace(read=read))
+    monkeypatch.setattr(S.PF, 'hydrate', hydrate)
+    restored, selected_routes, result = S.prepare_next(
+        tmp_path, problem, ctx, {'methods': list(routes)}, tmp_path, routes, None,
+        stop_requested=lambda: stopping)
+    assert reads == ['CONFIGURATION.json']
+    assert restored is ctx and selected_routes is routes
+    assert not ctx['candidates'][-1]['ready']
+    assert result['status'] == 'PREPARATION_WAVE_YIELDED'
+    assert wave.read_bytes() == original
+
+
 class Selection(unittest.TestCase):
     def test_feasible_unpriced_candidate_recovers_audit_and_remains_selectable(self):
         ctx = context()

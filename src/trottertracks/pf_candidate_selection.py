@@ -214,8 +214,32 @@ def _artifact_mode(settings,routes,methods):
     return True
 
 
-def _refresh(root,problem,context,methods,registry,artificial):
+def hydrate_publication(root, reader, problem, candidates, registry, facts, stop_requested=None):
+    """Yield a private metadata snapshot between reads when its consumer stops."""
+    if stop_requested is None:
+        return PF.hydrate(root, reader, problem, candidates, registry, facts)
+
+    from types import SimpleNamespace
+
+    class PublicationDeferred(Exception):
+        pass
+
+    def read(locator):
+        if stop_requested():
+            raise PublicationDeferred
+        return reader.read(locator)
+
+    try:
+        expected = PF.hydrate(root, SimpleNamespace(read=read), problem, candidates, registry, facts)
+    except PublicationDeferred:
+        return None
+    return None if stop_requested() else expected
+
+
+def _refresh(root,problem,context,methods,registry,artificial,*,stop_requested=None):
     from . import rpe_method_optimizer as O
+    if stop_requested is not None and stop_requested():
+        return None
     if (not artificial and problem.get('search', {}).get('exploratory_cost') is True
             and 'facts' in context and 'expected' in context):
         from .rpe_preparation_round import snapshot_context
@@ -230,8 +254,10 @@ def _refresh(root,problem,context,methods,registry,artificial):
             return context
         updated = snapshot_context(context)
         plan = dict(problem, methods={m: problem['methods'][m] for m in methods})
-        expected = PF.hydrate(root, reader, plan, updated['candidates'],
-                              dict(received, configurations=additions), context['facts'])
+        expected = hydrate_publication(root, reader, plan, updated['candidates'],
+                                       dict(received, configurations=additions), context['facts'], stop_requested)
+        if expected is None:
+            return None
         for cid, binding in expected.items():
             previous = updated['expected'].get(cid) or {}
             for key in ('total_configuration_id', 'binding_id'):
@@ -818,10 +844,17 @@ def prepare_next(root,problem,context,spec,run,routes,stage_executor,*,stop_requ
     registry=deepcopy(context['pf_evidence_registry'])
     for record in records.values():
         registry['configurations'].update(record.get('configurations',{}))
+    if stop_requested is not None and stop_requested():
+        return context,routes,dict(status='PREPARATION_WAVE_YIELDED',records=records)
+    stop_options = {} if stop_requested is None else {'stop_requested': stop_requested}
     if records:
         restored = registry != context['pf_evidence_registry']
         if restored:
-            context=_refresh(root,problem,context,spec['methods'],registry,registry.get('artificial',False))
+            refreshed = _refresh(root,problem,context,spec['methods'],registry,registry.get('artificial',False),
+                                 **stop_options)
+            if refreshed is None:
+                return context,routes,dict(status='PREPARATION_WAVE_YIELDED',records=records)
+            context = refreshed
         routes=PF.registry_routes(routes,registry)
         if restored and announce is not None:
             announce(context, routes)
@@ -1100,13 +1133,18 @@ def prepare_next(root,problem,context,spec,run,routes,stage_executor,*,stop_requ
                 # Publish each catalog snapshot after its wave record is durable.
                 # The other candidates in this wave keep the original context.
                 snapshot = deepcopy(registry)
-                current = (_refresh(root, problem, context, spec['methods'], snapshot, snapshot.get('artificial', False)),
-                           PF.registry_routes(routes, snapshot))
-                announce(*current)
+                base = current[0] if current is not None else context
+                refreshed = _refresh(root, problem, base, spec['methods'], snapshot, snapshot.get('artificial', False),
+                                     **stop_options)
+                if refreshed is not None:
+                    current = (refreshed, PF.registry_routes(routes, snapshot))
+                    announce(*current)
     if current is not None:
         context, routes = current
     elif updated:
-        context=_refresh(root,problem,context,spec['methods'],registry,registry.get('artificial',False))
-        routes=PF.registry_routes(routes,registry)
+        refreshed = _refresh(root,problem,context,spec['methods'],registry,registry.get('artificial',False),
+                             **stop_options)
+        if refreshed is not None:
+            context, routes = refreshed, PF.registry_routes(routes,registry)
     return context,routes,dict(status='PREPARATION_WAVE_PROCESSED' if processed else 'PREPARATION_WAVE_YIELDED',
                               records=records)
