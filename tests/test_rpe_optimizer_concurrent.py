@@ -731,6 +731,9 @@ def test_finished_prior_owner_checks_export_record_and_route_each_time(tmp_path)
     prop=dict(configuration_id='fixed',vector=(1,2))
     with patch.object(view,'prior_same_route',return_value=False) as route, \
          patch.object(view,'_prior_completed_receipt',wraps=view._prior_completed_receipt) as proof:
+        assert selection_has_job(prop)  # a cold result is a possible owner for ranking
+        proof.assert_not_called()
+        route.assert_not_called()
         assert view.prior_job(prop) is None
         assert view.prior_job(prop) is None
         assert proof.call_count==2 and route.call_count==2
@@ -750,10 +753,10 @@ def test_finished_prior_owner_checks_export_record_and_route_each_time(tmp_path)
         assert view.prior_job(prop)==job  # same size, but a changed receipt hash
         assert proof.call_count==3
         assert view.prior_job(prop,advisory=True)==job  # authoritative failure invalidated the advice
-        assert proof.call_count==4
+        assert proof.call_count==3
         manifest.write_text('{}')
         assert view.prior_job(prop)==job  # not proven ended any more
-        assert proof.call_count==5
+        assert proof.call_count==4
 
 
 def test_finished_prior_owner_rechecks_sqlite_wal_export_changes(tmp_path):

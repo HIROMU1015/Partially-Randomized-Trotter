@@ -538,9 +538,14 @@ class ConcurrentExecutor(O.Executor):
                     retired.add(job)
                     continue
                 if marker == 'OUTCOME.json':
-                    if advisory and self._ended_incompatible_prior(job, proposal, advice_only=True):
-                        retired.add(job)
-                        continue
+                    if advisory:
+                        if self._ended_incompatible_prior(job, proposal, advice_only=True):
+                            retired.add(job)
+                            continue
+                        # A selector only needs to know that this allocation
+                        # may already have an owner. Check its route and
+                        # receipts when it is read or actually reserved.
+                        return job
                     if self.prior_same_route(job, cid):
                         return job
                     if self._ended_incompatible_prior(job, proposal):
