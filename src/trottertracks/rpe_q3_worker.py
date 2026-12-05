@@ -3,6 +3,7 @@
 A detached per-attempt supervisor preserves adapter exit evidence if the network
 or polling daemon disappears. An ambiguous launch is never retried elsewhere.
 """
+from collections import deque
 from copy import deepcopy
 from .rpe_dry_check_recovery import dry_check_rejection, failed_dry_check_released
 from .rpe_q3_timing import stamp, append as timing_append, read_lines as timing_read
@@ -743,7 +744,16 @@ class Worker:
         # Assigned, running, and uncollected attempts still load normally.
         metadata_fast = metadata_fast or bool(local_pbs and self._resource_host and not self._indexed_spool)
         self._metadata_fast=metadata_fast
-        self._terminal_profile_key = (digest(dict(profile=self.profile, resource_version=TERMINAL_RESOURCE_VERSION,
+        independent_terminal = bool(local_pbs and self._resource_host and not self._indexed_spool
+                                    and type(self) is Worker and mailbox_attempt is None)
+        self._terminal_rebuild = deque()
+        self._terminal_rebuild_future = None
+        # Every resource sample comes from the attempt's saved profile and
+        # receipts. A transport deployment no longer invalidates the spool
+        # merely by changing the current gateway paths or polling settings.
+        terminal_profile = (dict(host_id=self.host_id, mode=(self.profile.get('slot_policy') or {}).get('mode'))
+                            if independent_terminal else self.profile)
+        self._terminal_profile_key = (digest(dict(profile=terminal_profile, resource_version=TERMINAL_RESOURCE_VERSION,
                                                  resource_host=self._resource_host))
                                       if metadata_fast and not self._indexed_spool else None)
         self._indexed_active=set()
@@ -782,6 +792,13 @@ class Worker:
                 self.lock.close();raise ValueError('Spool belongs to another host ID')
             if mailbox_attempt is not None and (assignment['job_id'],assignment['attempt_id'])!=mailbox_attempt:
                 self.lock.close();raise ValueError('Mailbox completion owner differs')
+            if independent_terminal and cached_job and cached_job.get('state') == 'TRANSFERRED':
+                try:
+                    if read(path.parent/'WORKER_STATE.json')['state'] == 'TRANSFERRED':
+                        self._terminal_rebuild.appendleft((path.parent, assignment))
+                        continue
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass  # Reconcile uncertain states through the normal spool path.
             self.records[path.parent] = assignment
         if controller!='http://127.0.0.1:1':  # one-shot mailbox is not a daemon start
             event(self.profile, 'WORKER_START', source_sha=self.source_sha, slots=self.slots)
@@ -964,7 +981,19 @@ class Worker:
         """A TRANSFERRED attempt cannot consume resources again in this spool."""
         if attempt in self._terminal_resources:
             return
+        job, observation = self._terminal_summary(attempt, assignment)
+        prefix = assignment.get('prefix_key')
+        self._cache_terminal_summary(attempt,job,prefix,observation)
+        self._append_terminal_index(attempt,job,prefix,observation)
+        if getattr(self,'_indexed_spool',False):
+            self._indexed_active.discard(str(attempt.relative_to(self.work)))
+            if persist_index:
+                self._save_indexed_spool(required=False)
+
+    def _terminal_summary(self, attempt, assignment):
+        """Read advisory resource facts without changing the spool or accounting."""
         job = dict(state='TRANSFERRED')
+        observation = None
         if (self.profile.get('slot_policy') or {}).get('mode') == 'auto':
             saved = read(attempt/'WORKER_PROFILE.json')
             path = attempt/'OWNED_RESOURCES.json'
@@ -999,14 +1028,45 @@ class Worker:
                 marker=attempt/'PREPARATION_OBSERVATION_ACK.json'
                 try:ack=read(marker) if marker.is_file() else {}
                 except (OSError,ValueError):ack={}
-                if ack.get('sha256') != digest(observation):
-                    self._terminal_preparation_observations[attempt] = observation
-        self._cache_terminal_summary(attempt,job,assignment.get('prefix_key'),self._terminal_preparation_observations.get(attempt))
-        self._append_terminal_index(attempt,job,assignment.get('prefix_key'),self._terminal_preparation_observations.get(attempt))
-        if getattr(self,'_indexed_spool',False):
-            self._indexed_active.discard(str(attempt.relative_to(self.work)))
-            if persist_index:
-                self._save_indexed_spool(required=False)
+                if ack.get('sha256') == digest(observation):
+                    observation = None
+            else:
+                observation = None
+        return job, observation
+
+    def _read_terminal_batch(self, batch):
+        summaries = []
+        for attempt, assignment in batch:
+            try:
+                identity = self._terminal_identity(attempt)
+                if read(attempt/'WORKER_STATE.json')['state'] != 'TRANSFERRED':
+                    summaries.append((attempt, assignment, None, None))
+                    continue
+                job, observation = self._terminal_summary(attempt, assignment)
+                summaries.append((attempt, assignment, identity, (job, observation)))
+            except (OSError, ValueError, TypeError, KeyError):
+                continue  # Reclaimed or invalid optional resource files supply no sample.
+        return summaries
+
+    def _rebuild_terminal_metadata(self, pool):
+        future = self._terminal_rebuild_future
+        if future is not None:
+            if not future.done():
+                return
+            self._terminal_rebuild_future = None
+            for attempt, assignment, identity, summary in future.result():
+                if identity is None:
+                    self.records[attempt] = assignment
+                elif identity == self._terminal_identity(attempt):
+                    job, observation = summary
+                    prefix = assignment.get('prefix_key')
+                    self._cache_terminal_summary(attempt,job,prefix,observation)
+                    self._append_terminal_index(attempt,job,prefix,observation)
+                else:
+                    self._terminal_rebuild.append((attempt, assignment))
+        if self._terminal_rebuild:
+            batch = [self._terminal_rebuild.popleft() for _ in range(min(16, len(self._terminal_rebuild)))]
+            self._terminal_rebuild_future = pool.submit(self._read_terminal_batch, batch)
 
     def _bind_observation_host(self,observation,host):
         observation['physical_host']=host
@@ -1826,6 +1886,7 @@ class Worker:
         self._reap_supervisors()
         pool = getattr(self, '_native_collection', None)
         if pool is not None:
+            self._rebuild_terminal_metadata(pool)
             launches = self._native_launches
             for pending in (launches, self._native_receipts):
                 for attempt, future in list(pending.items()):

@@ -2792,23 +2792,33 @@ class WidthDriver:
                     p['evaluation_configuration_id']=canonical
                     self.checkpoint_point(p)
             return current_routes
-        refresh_selected_prices(startup=True)
-        install_began = time.monotonic()
-        base=None
         independent = os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
-        if (prepare_during and search.get('controller_parallel') is True
-                and hasattr(comp,'restore_cycle_installation')):
+        reuse_installation = (prepare_during and search.get('controller_parallel') is True
+                              and hasattr(comp, 'restore_cycle_installation'))
+        prior_installation = getattr(self, '_cycle_installation_cache', None)
+        if independent and reuse_installation and prior_installation is None:
+            from concurrent.futures import ThreadPoolExecutor
+            from trottertracks.rpe_q3_resources import controller_metadata_workers
+
+            keys = accepted_keys()
+            records = [dict(r) for r in comp.state['records'].values() if r.get('key') in keys]
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-startup-inputs') as pool:
+                warmed = pool.submit(comp.prefetch_install_inputs, records,
+                                     controller_metadata_workers(concurrent_producers=3))
+                refresh_selected_prices(startup=True)
+                warmed.result()
+        else:
+            refresh_selected_prices(startup=True)
+        install_began = time.monotonic()
+        base = None
+        if reuse_installation:
             base=comp.installation_base(context,problem,routes)
             keys=accepted_keys()
             records=[r for r in comp.state['records'].values() if r.get('key') in keys]
-            prior_installation = getattr(self, '_cycle_installation_cache', None)
             restored=comp.restore_cycle_installation(base,context,records,prior_installation)
             if restored is not None:
                 routes,persisted_installs=restored
                 self.log(event='CONTROLLER_CYCLE_READY_INSTALL_REUSED',records=len(persisted_installs))
-            elif independent and prior_installation is None:
-                from trottertracks.rpe_q3_resources import controller_metadata_workers
-                comp.prefetch_install_inputs(records, controller_metadata_workers(concurrent_producers=3))
         routes=install_ready(routes)
         if base is not None:
             keys=accepted_keys()
@@ -3280,6 +3290,13 @@ class WidthDriver:
                     return refill_price_work()
 
                 def optimize_with_price_watch(options):
+                    if independent:
+                        # Fit unserved prepared points into the first history
+                        # windows. The selectors still check their prior results
+                        # and decide eligibility and priority in the usual way.
+                        search['prior_history_first_ready'] = tuple(
+                            cid for p in self.state['points'] if p['status']=='REGISTERED' and p.get('best') is None
+                            for cid in (p.get('configuration_id'),p.get('evaluation_configuration_id')) if cid)
                     arguments = dict(context=snapshot_context(context) if live_price_watch else context,
                         methods=self.methods, initial=self.spec.get('initial','all'),max_new=budgets,
                         executor=executor,science_approved=self.spec.get('science_approved') is True,**options)

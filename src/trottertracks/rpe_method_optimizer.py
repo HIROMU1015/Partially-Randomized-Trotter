@@ -1990,6 +1990,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             recoveries = {cid for _, cid in recovery_candidate_ids(prior_q3_holds)}
             initial_ready = [c for c in cands if c['ready'] and c.get('configuration_id')
                              and c['configuration_id'] not in recoveries]
+            first_ready = set(search.get('prior_history_first_ready', ()))
+            if first_ready:
+                initial_ready.sort(key=lambda c: c['configuration_id'] not in first_ready
+                                   and c.get('source_configuration_id') not in first_ready)
             streamed = {id(c) for c in initial_ready}
             cands = [c for c in cands if id(c) not in streamed]
         start = initial if isinstance(initial, str) else initial.get(name, [])

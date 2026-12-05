@@ -1417,6 +1417,44 @@ def test_native_pbs_restart_reuses_terminal_facts_and_loads_active_attempts(tmp_
     finally:third.close()
 
 
+def test_native_pbs_stale_terminal_measurements_do_not_block_first_poll(tmp_path, monkeypatch):
+    profile, assignment = fixture(str(tmp_path))
+    profile['host_id'] = assignment['host_id'] = 'local'
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+    monkeypatch.setenv('RPE_PBS_LOCAL_HORIZON', '{}')
+    monkeypatch.setattr(W.Resources, 'physical_resource_host', lambda clock=None: 'pbs-fixture')
+    attempt = Path(profile['work_dir'])/assignment['job_id']/assignment['attempt_id']
+    attempt.mkdir(parents=True)
+    W.atomic(attempt/'ASSIGNMENT.json', assignment)
+    W.atomic(attempt/'WORKER_STATE.json', dict(state='TRANSFERRED', detail={}))
+    old = W.Worker(profile, 'http://unused')
+    try:
+        old._terminal_profile_key = 'legacy-transport-profile'
+        old._remember_terminal(attempt, assignment)
+    finally:
+        old.close()
+
+    worker = W.Worker(profile, 'http://unused')
+    try:
+        assert not worker.records and not worker.pending()
+        assert worker._resource_offer()['occupied'] == 0
+        assert attempt not in worker._terminal_resources
+        worker._open_native_lanes()
+        worker._rebuild_terminal_metadata(worker._native_collection)
+        worker._terminal_rebuild_future.result(timeout=5)
+        worker._rebuild_terminal_metadata(worker._native_collection)
+        assert worker._terminal_resources[attempt]['state'] == 'TRANSFERRED'
+    finally:
+        worker.close()
+
+    updated = W.Worker(dict(profile, transport_generation='new-common-release'), 'http://unused')
+    try:
+        assert attempt in updated._terminal_resources
+        assert not updated._terminal_rebuild
+    finally:
+        updated.close()
+
+
 def test_exclusive_mailbox_restart_scans_only_active(tmp_path,monkeypatch):
     profile,assignment=fixture(str(tmp_path));profile['mailbox_indexed_spool']=True
     worker=W.Worker(profile,'http://unused',metadata_fast=True)
