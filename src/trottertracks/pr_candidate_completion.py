@@ -1135,7 +1135,7 @@ class Completion:
         if not source or spec.get('A_release')!=source:raise Held('MAX_WIDTH_SOURCE_NOT_SELECTED')
         return source
 
-    def call(self,cmd,d,stage,output=None,science=False,*,poll=False):
+    def call(self,cmd,d,stage,output=None,science=False,*,poll=False,yield_metadata=False):
         d=Path(d);d.mkdir(parents=True,exist_ok=True);done=d/(stage+'.RETURN.json');started=d/(stage+'.STARTED.json')
         runtime=getattr(self,'stage_executor',None)
         if done.exists():
@@ -1159,7 +1159,10 @@ class Completion:
         if poll and runtime is not None:
             raise PreparationWait('NO_DISTRIBUTED_PREPARATION_PROVIDER:'+stage)
         if started.exists():raise Held('IN_PROGRESS_OR_AMBIGUOUS_NO_DUPLICATE:'+stage)
-        if getattr(self,'stop_requested',lambda:False)():
+        stop_requested = getattr(self, 'stop_requested', lambda: False)
+        if yield_metadata and not science:
+            stop_requested = getattr(self, 'metadata_stop_requested', stop_requested)
+        if stop_requested():
             self.log(event='STAGE_YIELDED_AFTER_ORCHESTRATOR_FAILURE',stage=stage,directory=rel(d))
             raise PreparationYield(stage)
         source=self.stage_source(stage)
@@ -1174,7 +1177,31 @@ class Completion:
         with(d/(stage+'.log')).open('w')as f:
             p=subprocess.Popen(cmd,cwd=ROOT,env=environment,stdout=f,stderr=subprocess.STDOUT)
             put(started,dict(command=cmd,source=source,pid=p.pid,science=science,automatic_retry=False))
-            code=p.wait()
+            if yield_metadata and not science:
+                while True:
+                    try:
+                        code = p.wait(timeout=0.25)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if not stop_requested():
+                            continue
+                        p.terminate()
+                        try:
+                            code = p.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+                            code = p.wait()
+                        if code < 0:
+                            # The planner only reads immutable inputs and writes
+                            # derived metadata. Drop any incomplete plan output.
+                            if output is not None:
+                                Path(output).unlink(missing_ok=True)
+                            started.unlink()
+                            self.log(event='STAGE_METADATA_YIELDED',stage=stage,directory=rel(d))
+                            raise PreparationYield(stage)
+                        break
+            else:
+                code=p.wait()
         put(done,dict(returncode=code if code>=0 else None,signal=-code if code<0 else None,seconds=time.time()-t,source=source))
         self.log(event='STAGE_RETURN',stage=stage,returncode=code,seconds=time.time()-t)
         if code!=0:
@@ -1204,7 +1231,8 @@ class Completion:
                        'sys.argv=sys.argv[2:]\n'
                        'runpy.run_path(entry,run_name="__main__",init_globals={"FIXED_RUN_CODE_ROOT":root})',
                        str(ROOT), metadata_entry]
-        return self.call([*command,mode,'--input',str(inp),'--output',str(out)],d,tag,out)
+        options = {'yield_metadata': True} if mode == 'df-plan' else {}
+        return self.call([*command,mode,'--input',str(inp),'--output',str(out)],d,tag,out,**options)
 
     def saved_df_descriptor(self,request):
         if request.get('tail_descriptor'):return request['tail_descriptor']

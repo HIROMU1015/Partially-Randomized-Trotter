@@ -3014,6 +3014,7 @@ class WidthDriver:
 
                 executor.state.failure_callback=lambda error:stop_preparing()
                 comp.stop_requested=preparation_stopped
+                comp.metadata_stop_requested=lambda:stop_preparation.is_set() or user_stopped()
                 supports_stop='stop_requested'in inspect.signature(self.complete_points).parameters
                 prepare_options = {'stop_requested': preparation_stopped} if supports_stop else {}
                 # Overlap mode has producer lanes even when late READY

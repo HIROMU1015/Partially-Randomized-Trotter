@@ -240,6 +240,45 @@ class FailureContinuity(unittest.TestCase):
             starts=[r for r in events if r['event']=='STAGE_START']
             self.assertEqual([r['stage']for r in starts],['FIRST','NEXT'])
 
+    def test_release_yields_running_df_metadata_and_reuses_the_same_stage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            comp = C.Completion.__new__(C.Completion)
+            comp.source, comp.settings = 'ARTIFICIAL', {}
+            started = root/'CHILD_READY'
+            stop = threading.Event()
+            comp.stop_requested = stop.is_set
+            events = []
+            comp.log = lambda **row: events.append(row)
+            child = [
+                sys.executable, '-c',
+                'import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(4)',
+                str(started),
+            ]
+
+            def request_stop():
+                deadline = time.monotonic() + 3
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(.005)
+                stop.set()
+
+            monitor = threading.Thread(target=request_stop)
+            monitor.start()
+            try:
+                with patch.object(C, 'ROOT', root):
+                    with self.assertRaises(C.PreparationYield):
+                        comp.call(child, root, 'df-plan', yield_metadata=True)
+                    self.assertTrue(started.exists())
+                    self.assertFalse((root/'df-plan.STARTED.json').exists())
+                    self.assertFalse((root/'df-plan.RETURN.json').exists())
+                    stop.clear()
+                    result = comp.call([sys.executable, '-c', 'pass'], root, 'df-plan',
+                                       yield_metadata=True)
+                    self.assertEqual(result['returncode'], 0)
+            finally:
+                monitor.join()
+            self.assertIn('STAGE_METADATA_YIELDED', [row['event'] for row in events])
+
     def test_completion_request_is_immutable_and_historical_key_is_preserved(self):
         with tempfile.TemporaryDirectory()as tmp:
             root=pathlib.Path(tmp);comp=C.Completion.__new__(C.Completion)
