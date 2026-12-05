@@ -2122,6 +2122,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     view = ex.for_method(name)
                     view.routes, view.expected = dict(ex.routes), dict(ex.expected)
                     view.prior_ready_history_cancelled = abandon_history.is_set
+                    if history_io is not None:
+                        # Routes in this cohort often refer to the same fixed
+                        # configuration, signal and template across assignments.
+                        view.prior_route_reader = Reader(getattr(view, 'root', root))
                     view.log(event='PRIOR_READY_INGEST_START', configurations=len(added), lane=lane[0])
                     future = history_pool.submit(validate_ready, view, added, saved_snapshot, lane[0] == 'initial')
                     ready_history[lane] = future

@@ -627,6 +627,7 @@ class ConcurrentExecutor(O.Executor):
                     return False
                 data['entry'] = {k: v for k, v in data['entry'].items() if k != 'binding_id'}
                 data['expected'] = {k: v for k, v in identity.items() if k != 'binding_id'}
+            reader = getattr(self, 'prior_route_reader', None)
             if route['kind'] == 'pf_b_pf6':
                 # Compare the effective template case and its evaluator
                 # contract, not unrelated cases in the same publication.
@@ -635,7 +636,7 @@ class ConcurrentExecutor(O.Executor):
                          for n in ast.parse(Path(self.adapter).read_text()).body
                          if isinstance(n, ast.Assign) and len(n.targets)==1 and isinstance(n.targets[0], ast.Name)
                          and n.targets[0].id in ('DROP','CONTRACT')}
-                reader=O.Reader(self.root)
+                reader = reader if reader is not None else O.Reader(self.root)
                 for data, rule, identity in ((older,old['route'],before),(newer,route,expected)):
                     template=reader.read(self.pf_template_source(rule,cid))
                     source_cid=(rule.get('horizon_projection') or {}).get('source_configuration_id',cid)
@@ -649,7 +650,8 @@ class ConcurrentExecutor(O.Executor):
             with inventory.lock:
                 same = inventory.route_equivalence.get(key)
             if same is None:
-                same = self._same_fixed_data(older, newer, O.Reader(self.root), set(),
+                reader = reader if reader is not None else O.Reader(self.root)
+                same = self._same_fixed_data(older, newer, reader, set(),
                                              df_signal=route['kind'] == 'prdf_d2_common_entry')
                 with inventory.lock:
                     inventory.route_equivalence[key] = same
