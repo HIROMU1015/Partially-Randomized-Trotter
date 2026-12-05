@@ -3702,7 +3702,7 @@ class Completion:
             configurations={cid:dict(configuration=configuration,signal_packet=packet,
                 binding_id=binding['binding_id'],total_configuration_id=binding['total_configuration_id'])})
 
-    def install_saved_routes(self,context,routes, *, view_commits=None):
+    def install_saved_routes(self,context,routes, *, view_commits=None, only_configurations=None):
         """Reconnect catalog-only PR cases through their own source-bound metadata.
 
         Existing usable routes remain unchanged, preserving prior-job reuse.
@@ -3731,6 +3731,8 @@ class Completion:
         for c in context['candidates']:
             method=c['method'];cid=c.get('configuration_id')
             if method not in('PR_PAULI','PR_DF')or not cid or not c.get('ready'):continue
+            if only_configurations is not None and (method, cid) not in only_configurations:
+                continue
             usable=False
             for rule in (*named[method, cid], *wildcard[method]):
                 try:usable=O.route_supports_configuration(rule,cid,reader)
@@ -3862,7 +3864,7 @@ class Completion:
             for _ in pool.map(preload, batches):
                 pass
 
-    def install_snapshot(self,context,problem,keys):
+    def install_snapshot(self,context,problem,keys,*,selected_routes_only=False):
         """Install immutable READY rows while the producer continues elsewhere.
 
         Do not mutate/save the producer's state from the queue thread. The
@@ -3870,13 +3872,18 @@ class Completion:
         """
         with self.lock:
             records=deepcopy([r for r in self.state['records'].values()if r.get('key')in keys and r['status']=='READY_FOR_SEARCH'])
-        return self._install_records_snapshot(context,problem,records),records
+        return self._install_records_snapshot(context,problem,records,selected_routes_only=selected_routes_only),records
 
-    def _install_records_snapshot(self,context,problem,records):
+    def install_live_snapshot(self, context, problem, keys):
+        """Check the newly announced candidates against the selector's existing route view."""
+        return self.install_snapshot(context, problem, keys, selected_routes_only=True)
+
+    def _install_records_snapshot(self,context,problem,records,*,selected_routes_only=False):
         snapshot=object.__new__(type(self));snapshot.__dict__.update(self.__dict__)
         snapshot.state=dict(self.state,records={r['key']:r for r in records});snapshot.save=lambda:None
         snapshot.save_record=lambda _record:None
-        return snapshot.install(context,problem,records)
+        options = {'selected_routes_only': True} if selected_routes_only else {}
+        return snapshot.install(context,problem,records,**options)
 
     @staticmethod
     def _installation_route_index(routes):
@@ -4055,7 +4062,7 @@ class Completion:
                 del previous[key]
         return routes,[previous[key][1] for key in ordered]
 
-    def install(self,context,problem,records):
+    def install(self,context,problem,records,*,selected_routes_only=False):
         from . import rpe_method_optimizer as O,rpe_candidate_preparation as R
         from .rpe_df_closure_screening import closure_observation, packet_screening, screening_locator
         routes=deepcopy(problem['execution_routes'])
@@ -4214,7 +4221,11 @@ class Completion:
                 rule.update(horizon_parent=parent,horizon_risk_source=deepcopy(M13_RISK))
             routes[method]=[rule]+[old for old in routes.get(method,[]) if old!=rule and not (
                 not screening and old.get('closure_screening_rounds') and cid in old.get('configuration_ids',()))]
-        routes=self.install_saved_routes(context,routes,view_commits=view_commits)
+        targets = None
+        if selected_routes_only:
+            targets = {(rec['method'], cid) for rec in records
+                       for cid in (rec.get('configuration_id'), rec.get('installed_configuration_id')) if cid}
+        routes=self.install_saved_routes(context,routes,view_commits=view_commits,only_configurations=targets)
         for rec in records:
             if rec.get('key') in own and own[rec['key']]!=json.dumps(rec,sort_keys=True,default=str):
                 self.save_record(rec)

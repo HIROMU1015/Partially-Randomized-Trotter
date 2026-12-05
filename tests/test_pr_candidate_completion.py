@@ -551,6 +551,25 @@ def test_ready_installation_reads_carriers_with_a_full_shared_cache(tmp_path, mo
     assert seen == [[(commit, loc['path']) for loc in (a,b,packet)]] * 2
 
 
+def test_saved_route_checks_can_be_limited_to_the_published_candidates(monkeypatch):
+    comp = C.Completion.__new__(C.Completion)
+    candidates = [dict(method='PR_DF', configuration_id=cid, ready=True) for cid in ('existing', 'arriving')]
+    context = dict(candidates=candidates)
+    routes = {'PR_DF': [dict(kind='fixture', configuration_ids=['existing', 'arriving'])]}
+    checked = []
+
+    def supports(rule, cid, reader):
+        checked.append(cid)
+        return True
+
+    monkeypatch.setattr(O, 'route_supports_configuration', supports)
+    assert comp.install_saved_routes(context, routes, only_configurations={('PR_DF', 'arriving')}) == routes
+    assert checked == ['arriving']
+    checked.clear()
+    assert comp.install_saved_routes(context, routes) == routes
+    assert checked == ['existing', 'arriving']
+
+
 def test_df_metadata_prefers_completed_signals_over_new_plans():
     comp = C.Completion.__new__(C.Completion)
     comp.df_metadata_condition = threading.Condition()

@@ -2575,6 +2575,8 @@ class WidthDriver:
                     scratch = snapshot_context(scratch)
                     scratch, routes = _merge_pf(scratch, pf[0], dict(view.routes), pf[1], [method])
                     registered = {c['configuration_id'] for c in scratch['candidates'] if c['method'] == method}
+                elif hasattr(completion, 'install_live_snapshot'):
+                    routes, records = completion.install_live_snapshot(scratch, scoped, keys)
                 elif hasattr(completion, 'install_snapshot'):
                     routes, records = completion.install_snapshot(scratch, scoped, keys)
                 else:
