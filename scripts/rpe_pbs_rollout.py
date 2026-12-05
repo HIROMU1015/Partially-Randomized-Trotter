@@ -77,6 +77,13 @@ if staged_ready and optional==['allow-missing-release']:
             or git('rev-parse','HEAD').decode().strip()!=update['worker_source']
             or git('diff','--name-only',update['worker_source'],'--')):
         raise ValueError('Existing fixed transport runtime differs')
+    dependencies=update.get('runtime_inputs', {})
+    for name in dependencies.get('extra_files', []):
+        if not (runtime/name).is_file():
+            raise ValueError('Existing fixed transport dependency is missing: '+name)
+    for row in dependencies.get('git_inputs', []):
+        if git('cat-file','-t',row['commit']+':'+row['path'])!=b'blob\n':
+            raise ValueError('Existing fixed Git dependency differs: '+row['path'])
     if binding:=update.get('launcher'):
         with Path(binding['path']).open('rb') as stream:
             if hashlib.file_digest(stream,'sha256').hexdigest()!=binding['sha256']:

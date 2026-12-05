@@ -208,6 +208,8 @@ def resolve(config, requested):
         _, plan = fixed_plan(settings)
         from .rpe_hchain_price_lowering import selected as price_lowering
         if price_lowering(plan):
+            if settings.get('saved_price_screen'):
+                raise ValueError('The legacy price screen cannot use the scoped PR-DF lowering')
             settings.setdefault("exploratory_cost", True)
         if 'exploratory_cost' in scope:
             if type(scope['exploratory_cost']) is not bool:

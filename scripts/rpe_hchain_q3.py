@@ -106,7 +106,7 @@ def declared_provider_contract(binding, contract):
     if contract is None:return None
     required={'system','rank','packages'}
     optional={'openblas_coretype','provider_directory','entry_module','worker_module','priority_function',
-              'startup_source_files','startup_asset_files','signal_phase_cache_policy','saved_preparation_export','startup_prefixes',
+              'startup_source_files','startup_asset_files','startup_git_inputs','signal_phase_cache_policy','saved_preparation_export','startup_prefixes',
               *EVALUATION.EXPLORATORY_SIGNAL_RECIPES, 'h4_signal_request_index', 'h4_scoped_pr_df_requests',
               'horizon_risk_source'}
     if not isinstance(contract,dict) or not required<=contract.keys() or set(contract)-required-optional:
@@ -134,6 +134,16 @@ def declared_provider_contract(binding, contract):
                   or '..' in PurePosixPath(path).parts for path in paths):
                 raise ValueError('Invalid provider startup path')
         if key=='startup_prefixes' and type(value) is not bool:raise ValueError('Invalid prefix-scoped startup declaration')
+        if key == 'startup_git_inputs':
+            from trottertracks.rpe_preparation_artifacts import artifact_hash, artifact_path
+            if (not isinstance(value, list) or not value or any(
+                    not isinstance(item, dict) or set(item) != {'commit', 'path', 'sha256'}
+                    or not isinstance(item['commit'], str) or len(item['commit']) != 40
+                    or any(c not in '0123456789abcdef' for c in item['commit']) for item in value)):
+                raise ValueError('Invalid fixed startup Git inputs')
+            for item in value:
+                artifact_path(item['path'])
+                artifact_hash(item['sha256'])
         if key in EVALUATION.EXPLORATORY_SIGNAL_RECIPES:
             if binding['system'] != 'H4' or value != EVALUATION.EXPLORATORY_SIGNAL_RECIPES[key]:
                 raise ValueError('Unsupported scoped H4 signal recipe')

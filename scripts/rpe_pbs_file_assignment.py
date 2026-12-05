@@ -8,7 +8,7 @@ from copy import deepcopy
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import runpy
 import shlex
@@ -1147,19 +1147,41 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
     return result
 
 
+def runtime_inputs(update):
+    """Return sparse paths and historical inputs carried by a fixed release."""
+    inputs = update.get('runtime_inputs', {})
+    if not isinstance(inputs, dict) or set(inputs) - {'extra_files', 'git_inputs'}:
+        raise ValueError('Invalid fixed runtime inputs')
+    files, locators = inputs.get('extra_files', []), inputs.get('git_inputs', [])
+
+    def relative(value):
+        return (isinstance(value, str) and bool(value) and value != '.'
+                and not PurePosixPath(value).is_absolute() and '..' not in PurePosixPath(value).parts
+                and str(PurePosixPath(value)) == value)
+
+    if (not isinstance(files, list) or not all(relative(path) for path in files)
+            or not isinstance(locators, list) or not all(
+                isinstance(row, dict) and set(row) == {'commit', 'path'} and relative(row['path'])
+                and isinstance(row['commit'], str) and re.fullmatch(r'[0-9a-f]{40}', row['commit'])
+                for row in locators)):
+        raise ValueError('Expected fixed runtime files and Git input locators')
+    return files, locators
+
+
 def validate_release_update(update):
     """Only transport, queue supply and explicit storage watermarks may change."""
     if (not isinstance(update, dict)
             or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
                               'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit',
-                              'keep_running_attempts'}
+                              'keep_running_attempts', 'runtime_inputs'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
     if 'keep_running_attempts' in update and (
             update['keep_running_attempts'] is not True
-            or set(update) != {'worker_source','worker_root','keep_running_attempts'}):
+            or set(update) - {'runtime_inputs'} != {'worker_source','worker_root','keep_running_attempts'}):
         raise ValueError('A live controller update changes only the controller and its local poller')
+    runtime_inputs(update)
     if 'launcher' in update:
         launcher = update['launcher']
         if (not isinstance(launcher, dict) or set(launcher) != {'path', 'sha256'}

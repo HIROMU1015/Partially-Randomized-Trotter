@@ -894,6 +894,10 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
 def price_screen(provider, plan, run, settings, *, full_plan=None):
     if not settings.get("saved_price_screen"):
         return None
+    from trottertracks.rpe_hchain_price_lowering import selected
+
+    if selected(plan):
+        raise ValueError('The legacy price screen cannot use the scoped PR-DF lowering')
     if plan.get("scope", {}).get("system") == "H6" and settings.get("legacy") and full_plan is not None:
         # Preserve the already accepted H6 screening, rather than fitting a new
         # model or introducing additional exclusions on a partition boundary.

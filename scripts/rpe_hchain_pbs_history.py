@@ -20,7 +20,7 @@ from rpe_hchain_q3 import (Q3HistoryInputCache, declared_provider_contract, inst
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
 from trottertracks.rpe_hchain_mapper import family_key
-from trottertracks.rpe_hchain_preparation_validation import fixed_validation_upgrade
+from trottertracks.rpe_hchain_preparation_validation import compatible_fixed_plan
 from trottertracks.rpe_q3_coordinator import verified_staged_result, _same_artifact
 from trottertracks.rpe_q3_store import digest
 
@@ -271,7 +271,7 @@ def check_predecessor_coverage(settings):
         plan = read_ended_pbs_plan(source, session=ref['session_directory'])
         old = plan.get('round', {}).get('hchain', {})
         # Preparation-only reuse can legitimately point to another study.
-        if not old.get('plan') or old['plan'].get('sha256') != settings['plan']['sha256']:
+        if not compatible_fixed_plan(old, settings):
             if ref is parent:
                 raise ValueError('Continuation parent belongs to a different scientific plan')
             continue
@@ -317,8 +317,7 @@ def predecessors(settings, plan, worker):
         if (any(old.get(k) != settings.get(k) for k in
                        ('provider_source', 'adaptive_kappa', 'adaptive_shots',
                         'adaptive_price_calibration', 'spectral_signals'))
-                or (old['plan']['sha256'] != settings['plan']['sha256']
-                    and not fixed_validation_upgrade(old, settings, plan))):
+                or not compatible_fixed_plan(old, settings, current_plan=plan)):
             raise ValueError('Previous PBS Q3 package has different scientific conditions')
         ids = set(old['case_ids'])
         seeds = [c for c in plan['cases'] if c['id'] in ids]
