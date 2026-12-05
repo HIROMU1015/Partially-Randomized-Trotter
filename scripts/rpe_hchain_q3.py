@@ -681,7 +681,8 @@ def run(request, output, mode, *, route_views=None):
         from trottertracks.rpe_total_dp_parallel import Accelerator
 
         Accelerator(workers=1)
-        report = dict(status="DRY_CHECK_PASS", source=source, identity=identity, scientific_evaluation_calls=0)
+        report = dict(status="DRY_CHECK_PASS", request_id=request['request_id'], route=KIND, mode='dry-check',
+                      source=source, identity=identity, scientific_evaluation_calls=0)
         if 'q3_evaluation_policy' in source:
             report.update(q3_evaluation_policy=source['q3_evaluation_policy'], evaluator=source['evaluator'])
         write(output / "DRY_CHECK.json", report)

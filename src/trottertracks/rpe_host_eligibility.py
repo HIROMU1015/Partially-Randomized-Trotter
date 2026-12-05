@@ -34,6 +34,8 @@ def _inputs(rows):
 
 
 def _effective_profile(profile, assignment):
+    from .rpe_host_profiles import scoped_horizon_view
+
     route = assignment['request']['route']
     effective = dict(host_id=profile['host_id'], root=profile['root'], interpreter=profile['interpreter'],
                 route_view=profile['route_views'][route['view_commit']],
@@ -42,6 +44,8 @@ def _effective_profile(profile, assignment):
     for key in ('adapter_root', 'adapter_manifest', 'runtime_checks'):
         if key in profile:
             effective[key] = deepcopy(profile[key])
+    if horizon := scoped_horizon_view(route, profile):
+        effective['horizon_risk_view'] = dict([horizon])
     return effective
 
 
@@ -52,9 +56,13 @@ def _resolved_request(assignment, profile):
     Its fixed-source/input checks are instead bound by saved evidence and the
     worker's current_host_fingerprint at each poll.
     """
+    from .rpe_host_profiles import scoped_horizon_view
+
     request = deepcopy(assignment['request'])
     request['route']['interpreter'] = profile['interpreter']
     request['route']['view'] = profile['route_views'][request['route']['view_commit']]
+    if horizon := scoped_horizon_view(request['route'], profile):
+        request['route_views'] = dict([horizon])
     execution = request.setdefault('execution_profile', {})
     if profile.get('dp_workers') is not None:
         execution['dp_workers'] = profile['dp_workers']
@@ -66,6 +74,8 @@ def _resolved_request(assignment, profile):
 
 
 def _fingerprint(assignment, profile, runtime, views=None, actual=None, runtime_precheck=None):
+    from .rpe_host_profiles import scoped_horizon_view
+
     route = assignment['request']['route']
     selected = profile['route_views'][route['view_commit']]
     if actual is None:
@@ -80,6 +90,9 @@ def _fingerprint(assignment, profile, runtime, views=None, actual=None, runtime_
                                      clean_tracked=not view.get('tracked_changes', {})))
     if not normalized_views:
         normalized_views.append(dict(path=selected, commit=route['view_commit'], clean_tracked=True))
+    if (horizon := scoped_horizon_view(route, profile)) and not any(
+            view['commit'] == horizon[0] and view['clean_tracked'] for view in normalized_views):
+        raise ValueError('Scoped horizon risk view has no matching readiness evidence')
     runtime_identity = dict(executable=runtime['executable'], version=runtime['version'])
     if profile.get('runtime_checks'):
         runtime_identity = deepcopy(runtime)

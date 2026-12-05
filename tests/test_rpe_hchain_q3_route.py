@@ -56,7 +56,10 @@ def prepared(tmp_path, cid, *, owner="fixture", horizon=0, raw_real=1.0, price_i
     return route
 
 
-def test_scoped_q3_binds_fourteen_rounds_to_the_fixed_risk_source(tmp_path):
+@pytest.mark.parametrize(('shots', 'evaluator'), [(1, 'RPE_COUNT_DP'), (128, 'RPE_FINITE_SUPPORT_MSE_V1')])
+def test_scoped_q3_binds_fourteen_rounds_to_the_fixed_risk_source(tmp_path, monkeypatch, shots, evaluator):
+    from trottertracks import rpe_host_eligibility as eligibility
+    from trottertracks.rpe_plan_readiness import dry_check_fingerprint
     from trottertracks.rpe_hchain_scope import verify_startup_contract
 
     risk = hchain.EVALUATION.M13_RISK
@@ -70,7 +73,7 @@ def test_scoped_q3_binds_fourteen_rounds_to_the_fixed_risk_source(tmp_path):
         prepared(tmp_path, 'unqualified', horizon=13)
     route = prepared(tmp_path, 'qualified', horizon=13, price_independent=True, provider_contract=contract)
     request = dict(request_id='fixture', configuration_id='qualified', method='PR_DF',
-                   N_X=[1]*14, N_Y=[1]*14, expected=dict(configuration_id='qualified', M=13),
+                   N_X=[shots]*14, N_Y=[shots]*14, expected=dict(configuration_id='qualified', M=13),
                    cost=None, route=route)
     _, rows, _, _, _, source, identity = hchain.request_inputs(request)
     assert len(rows) == 14 and identity['M'] == 13 and source['horizon_risk_source'] == risk
@@ -80,24 +83,81 @@ def test_scoped_q3_binds_fourteen_rounds_to_the_fixed_risk_source(tmp_path):
     if view := os.environ.get('RPE_M13_FIXED_VIEW'):
         from test_rpe_large_shot_bounds import FIXTURE
 
-        request['route']['view'] = str(FIXTURE)
         request['origin'] = dict(kind='RPE_SCALED_SHOTS_V1', M=13)
         request['execution_profile'] = dict(q3_evaluation_policy=hchain.EVALUATION.BOUNDED)
+        profile = dict(host_id='local', root=str(ROOT), interpreter=sys.executable,
+                       route_views={hchain.RISK_COMMIT:str(FIXTURE), risk['commit']:view})
+        manifest = dict(commit=worker.head(ROOT), files={})
+        assignment = dict(request=request, request_sha256=worker.digest(request),
+                          job_id='fixture', method='PR_DF', source_manifest=manifest)
+        resolved = worker.validate_assignment(profile, assignment)
+        assert resolved == eligibility._resolved_request(assignment, profile)
+        assert eligibility._effective_profile(profile, assignment)['horizon_risk_view'] == {risk['commit']:view}
+        runtime = dict(executable=sys.executable, version=sys.version)
+        facts = dry_check_fingerprint(ROOT, assignment, profile, verified_assignment=True, runtime=runtime)
+        assert {item['head'] for item in facts['views']} == {hchain.RISK_COMMIT, risk['commit']}
+        with monkeypatch.context() as patches:
+            patches.setattr('trottertracks.rpe_preparation_worker.fixed_file_sha', lambda _: 'wrong')
+            with pytest.raises(ValueError, match='fixed risk SOURCE'):
+                dry_check_fingerprint(ROOT, assignment, profile, verified_assignment=True, runtime=runtime)
+        with pytest.raises(ValueError, match='missing from the assigned host'):
+            worker.validate_assignment(dict(profile, route_views={hchain.RISK_COMMIT: str(FIXTURE)}), assignment)
         request_path, views_path = tmp_path/'REQUEST.json', tmp_path/'VIEWS.json'
-        write(request_path, request)
+        write(request_path, resolved)
         write(views_path, {risk['commit']: view})
         output = tmp_path/'q3'
         command = [sys.executable, '-B', str(ROOT/'scripts/run_rpe_optimizer_q3_job.py'),
-                   '--request', str(request_path), '--output', str(output), '--route-views', str(views_path)]
+                   '--request', str(request_path), '--output', str(output)]
+        if shots == 1:
+            command.extend(['--route-views', str(views_path)])
         subprocess.run([*command, '--mode', 'dry-check'], check=True, timeout=30)
-        assert json.loads((output/'DRY_CHECK.json').read_bytes())['source']['horizon_risk_source'] == risk
+        dry = json.loads((output/'DRY_CHECK.json').read_bytes())
+        assert dry['source']['horizon_risk_source'] == risk and dry['evaluator'] == evaluator
+        assert (dry['request_id'], dry['route'], dry['mode']) == ('fixture', hchain.KIND, 'dry-check')
         subprocess.run([*command, '--mode', 'execute'], check=True, timeout=30)
         before = (output/'OUTCOME.json').read_bytes()
         result = json.loads(before)
         assert result['identity']['M'] == 13 and result['horizon_risk_source'] == risk
+        assert result['evaluator'] == evaluator
         assert result['MSE_lower'] is not None and result['MSE_upper'] is not None
         subprocess.run([*command, '--mode', 'collect'], check=True, timeout=30)
         assert (output/'OUTCOME.json').read_bytes() == before
+
+
+def test_h4_scoped_signal_prepares_the_original_terminal_request(tmp_path, monkeypatch):
+    from run_rpe_hchain_preparation import run as prepare
+    from test_pr_df_candidate_signal_jobs import ExploratoryRawSignalTests as fixture
+    from trottertracks import pr_df_descriptor_extension as descriptor
+    from trottertracks.rpe_h4_raw_inputs import REQUEST_INDEX
+
+    context = fixture.artificial_context()
+    job = fixture.artificial_job(context, 1, '2nd')
+    job.update(m=13, q_RPE=8192)
+    job['B_identity'].update(m=13, q_RPE=8192)
+    physical = job['physical_context']['physical_candidate']
+    cell = dict(physical, m=13, actual_step=physical['delta'])
+    configuration = dict(id=job['B_configuration_id'], spec=dict(
+        binding=context.binding, M=13, L_D=1, split=job['physical_context']['split']))
+    terminal = dict(m=13, job=job, decision='REQUEST')
+    original = dict(configuration=configuration, plan=dict(configuration_id=configuration['id'],
+                    terminal_reference={'fixture': '14-round reference'}, rounds=[None] * 13 + [terminal]))
+    locator = dict(commit='a'*40, path='fixed/DF_SIGNAL_REQUEST.json')
+    write(tmp_path/REQUEST_INDEX, dict(binding=context.binding, requests={cell['id']:locator}))
+    monkeypatch.setattr(descriptor, 'read', lambda root, ref: {locator['path']: original}[ref['path']])
+    monkeypatch.setattr(descriptor, 'context', lambda *args, **kwargs: context)
+    context.target, context.compiler, context.cases = -1., 'fixture', [dict(rounds=[cell])]
+    provider = SimpleNamespace(startup=lambda *_: context, __file__=__file__, write=write)
+    contract = dict(pr_df_signal_recipe=hchain.EVALUATION.EXPLORATORY_RAW_RECIPE,
+                    h4_signal_request_index=REQUEST_INDEX, horizon_risk_source=hchain.EVALUATION.M13_RISK)
+    packet = dict(owner='fixture', binding=context.binding, target=context.target, compiler=context.compiler,
+                  scope=dict(M=13), provider_contract=contract, cases=context.cases)
+    targets = [(cell['id'], 0)]
+    prepare(packet, 'signal', targets, tmp_path, tmp_path, provider)
+    receipt = json.loads((tmp_path/'signals'/(cell['id']+'.json')).read_bytes())
+    assert receipt['m'] == 13 and receipt['signal_closure']['status'] == 'UNMEASURED'
+    assert receipt['B_identity'] == job['B_identity']
+    with pytest.raises(ValueError, match='fixed fourteen-round scope'):
+        prepare(dict(packet, scope=dict(M=12)), 'signal', targets, tmp_path, tmp_path, provider)
 
 
 @pytest.mark.parametrize(('residual','allowance','reason'), [

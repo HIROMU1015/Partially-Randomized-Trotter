@@ -295,7 +295,8 @@ class RuntimeProbeBatch:
 def dry_check_fingerprint(root, assignment, profile, *, verified_assignment=False, runtime=None, runtime_cache=None):
     """Refresh source/input/route/runtime evidence before considering a cache."""
     from .rpe_host_profiles import (COMPACT_Q3_RUNTIME_PROBE, check_compact_q3_runtime,
-                                    needs_compact_q3_runtime, select_host_profile, profile_core)
+                                    needs_compact_q3_runtime, select_host_profile, profile_core,
+                                    scoped_horizon_view)
     profile = select_host_profile(profile, assignment)
     root = Path(profile['root'])
     route = assignment['request']['route']
@@ -321,6 +322,16 @@ def dry_check_fingerprint(root, assignment, profile, *, verified_assignment=Fals
     stat = executable.stat()
     fingerprint_view = runtime_cache.view if runtime_cache is not None else _view_fingerprint
     views = [fingerprint_view(view)]
+    if horizon := scoped_horizon_view(route, profile):
+        from .rpe_preparation_worker import fixed_file_sha
+        from .rpe_q3_evaluation import M13_RISK
+
+        commit, risk_view = horizon
+        observed = fingerprint_view(risk_view)
+        if (route['horizon_risk_source'] != M13_RISK or observed['head'] != commit
+                or fixed_file_sha(Path(observed['path']) / M13_RISK['path']) != M13_RISK['sha256']):
+            raise ValueError('Scoped horizon view differs from the fixed risk SOURCE')
+        views.append(observed)
     # The pinned PR-DF caller loads this nested absolute view before runtime_check.
     if route['kind'].startswith('prdf_d2'):
         if profile.get('adapter_root'):

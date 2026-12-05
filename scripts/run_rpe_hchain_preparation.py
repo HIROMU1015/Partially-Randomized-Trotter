@@ -480,8 +480,10 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                 source_root = Path(subprocess.check_output(['git', 'rev-parse', '--show-toplevel'],
                     cwd=Path(provider.__file__).resolve().parent, text=True).strip())
                 lambdas = state.lambdas if contract.get('h4_scoped_pr_df_requests') is True else None
-                inputs = h4_raw_adapter().FixedH4RawInputs(source_root, assets, plan['binding'], index,
-                                                          lambdas=lambdas)
+                adapter = h4_raw_adapter()
+                M = plan['scope']['M']
+                inputs = adapter.FixedH4RawInputs(source_root, assets, plan['binding'], index, lambdas=lambdas,
+                    terminal_round=M == 13 and adapter.scoped_horizon(M, contract))
                 for cell, _, _ in selected:
                     if ((cell['method'] == 'PR' and index)
                             or (cell['method'] in ('FULL', 'B0I') and contract.get('pf_signal_recipe'))):

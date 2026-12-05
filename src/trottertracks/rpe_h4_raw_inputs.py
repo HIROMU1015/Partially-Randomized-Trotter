@@ -126,7 +126,7 @@ def verify_scoped_index(plan, index, root, *, asset_files=None):
 class FixedH4RawInputs:
     """Load one saved context per prefix and original tail descriptor."""
 
-    def __init__(self, root, assets, binding, index_name=None, *, lambdas=None):
+    def __init__(self, root, assets, binding, index_name=None, *, lambdas=None, terminal_round=False):
         self.root, self.assets, self.binding = root, Path(assets), binding
         self.pf_context = None
         self.pf_scalar_prefixes = set()
@@ -135,6 +135,7 @@ class FixedH4RawInputs:
         self.loaded_requests = {}
         self.prefix_inputs = {}
         self.lambdas = lambdas
+        self.terminal_round = terminal_round
         self.prefix_configs = {}
         if index_name is not None:
             index = json.loads(self.asset_path(signal_index_name(index_name)).read_bytes())
@@ -205,7 +206,10 @@ class FixedH4RawInputs:
                 self.loaded_requests[source] = request, config
             request, config = self.loaded_requests[source]
             plan = request['plan']
-            if (plan.get('terminal_reference') or plan['configuration_id'] != config['id']
+            if (plan.get('terminal_reference') is not None
+                    and (not self.terminal_round or config['spec'].get('M') != 13)):
+                raise ValueError('H4 terminal signal request requires the fixed fourteen-round scope')
+            if (plan['configuration_id'] != config['id']
                     or config['spec']['binding'] != self.binding):
                 raise ValueError('H4 exploratory input differs from the fixed PR-DF configuration')
             row = plan['rounds'][cell['m']]

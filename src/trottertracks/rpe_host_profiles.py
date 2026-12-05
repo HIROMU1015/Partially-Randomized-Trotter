@@ -71,6 +71,17 @@ def route_matches(rule, assignment):
             and rule.get('horizon_risk_commit') == risk.get('commit'))
 
 
+def scoped_horizon_view(route, profile):
+    """Resolve the host's extra fixed Q3 view for a scoped horizon."""
+    if route.get('kind') != 'hchain_scoped_q3' or 'horizon_risk_source' not in route:
+        return None
+    commit = route['horizon_risk_source']['commit']
+    view = profile.get('route_views', {}).get(commit)
+    if not view:
+        raise ValueError('Scoped horizon risk view is missing from the assigned host profile')
+    return commit, str(view)
+
+
 def validate_adapter_profile(profile, *, readiness_cache=None):
     root, manifest = profile.get('adapter_root'), profile.get('adapter_manifest')
     if root is None and manifest is None:
