@@ -279,6 +279,38 @@ class FailureContinuity(unittest.TestCase):
                 monitor.join()
             self.assertIn('STAGE_METADATA_YIELDED', [row['event'] for row in events])
 
+    def test_release_discards_only_a_carrier_created_by_the_stopped_metadata_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            comp = C.Completion.__new__(C.Completion)
+            comp.source, comp.settings = 'ARTIFICIAL', {}
+            comp.log = lambda **row: None
+            signals = root/'DF_SIGNALS.RETURN.json'
+            signals.write_text('original receipt')
+            carrier = root/'df_carrier'
+            partial = carrier/'raw.json'
+            output = root/'df-stage.json'
+            comp.metadata_stop_requested = partial.exists
+            cmd = [sys.executable, '-c',
+                   'from pathlib import Path; import sys,time; p=Path(sys.argv[1]);'
+                   'p.mkdir(); (p / "raw.json").write_text("derived"); time.sleep(8)', str(carrier)]
+
+            with patch.object(C, 'ROOT', root):
+                with self.assertRaises(C.PreparationYield):
+                    comp.call(cmd, root, 'df-stage', output, yield_metadata=True, yield_directory=carrier)
+                self.assertFalse(carrier.exists())
+                self.assertFalse((root/'df-stage.STARTED.json').exists())
+                self.assertFalse((root/'df-stage.RETURN.json').exists())
+                self.assertEqual(signals.read_text(), 'original receipt')
+
+                carrier.mkdir()
+                original = carrier/'saved.json'
+                original.write_text('existing evidence')
+                done = comp.call([sys.executable, '-c', 'pass'], root, 'df-stage', output,
+                                 yield_metadata=True, yield_directory=carrier)
+                self.assertEqual(done['returncode'], 0)
+                self.assertEqual(original.read_text(), 'existing evidence')
+
     def test_completion_request_is_immutable_and_historical_key_is_preserved(self):
         with tempfile.TemporaryDirectory()as tmp:
             root=pathlib.Path(tmp);comp=C.Completion.__new__(C.Completion)

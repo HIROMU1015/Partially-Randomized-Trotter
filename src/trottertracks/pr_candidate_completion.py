@@ -15,6 +15,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1165,7 +1166,7 @@ class Completion:
         if not source or spec.get('A_release')!=source:raise Held('MAX_WIDTH_SOURCE_NOT_SELECTED')
         return source
 
-    def call(self,cmd,d,stage,output=None,science=False,*,poll=False,yield_metadata=False):
+    def call(self,cmd,d,stage,output=None,science=False,*,poll=False,yield_metadata=False,yield_directory=None):
         d=Path(d);d.mkdir(parents=True,exist_ok=True);done=d/(stage+'.RETURN.json');started=d/(stage+'.STARTED.json')
         runtime=getattr(self,'stage_executor',None)
         if done.exists():
@@ -1195,6 +1196,12 @@ class Completion:
         if stop_requested():
             self.log(event='STAGE_YIELDED_AFTER_ORCHESTRATOR_FAILURE',stage=stage,directory=rel(d))
             raise PreparationYield(stage)
+        if yield_directory is not None:
+            yield_directory = Path(yield_directory)
+            # A carrier created by this call can be rebuilt from its immutable
+            # sources. A pre-existing directory may also contain evidence.
+            yield_metadata = (yield_metadata and yield_directory.parent == d.resolve()
+                              and not yield_directory.exists() and not yield_directory.is_symlink())
         source=self.stage_source(stage)
         cmd = accelerate_df_price_command(cmd, stage, DF_PRICE_FLANKS)
         put(started,dict(command=cmd,source=source,science=science,automatic_retry=False))
@@ -1222,10 +1229,12 @@ class Completion:
                             p.kill()
                             code = p.wait()
                         if code < 0:
-                            # The planner only reads immutable inputs and writes
-                            # derived metadata. Drop any incomplete plan output.
+                            # The original signals and their receipts are outside
+                            # these newly created, unpublished carrier outputs.
                             if output is not None:
                                 Path(output).unlink(missing_ok=True)
+                            if yield_directory is not None and yield_directory.exists():
+                                shutil.rmtree(yield_directory)
                             started.unlink()
                             self.log(event='STAGE_METADATA_YIELDED',stage=stage,directory=rel(d))
                             raise PreparationYield(stage)
@@ -1302,7 +1311,9 @@ class Completion:
                        'sys.argv=sys.argv[2:]\n'
                        'runpy.run_path(entry,run_name="__main__",init_globals={"FIXED_RUN_CODE_ROOT":root})',
                        str(ROOT), metadata_entry]
-        options = {'yield_metadata': True} if mode == 'df-plan' else {}
+        options = {'yield_metadata': True} if mode in ('df-plan', 'df-stage', 'df-bundle') else {}
+        if mode == 'df-stage':
+            options['yield_directory'] = ROOT/request['directory']
         reads_df_inputs = (mode in ('df-plan','df-stage','df-bundle')
                            or (mode == 'intake' and request.get('method') == 'PR_DF'))
         slot = nullcontext()
