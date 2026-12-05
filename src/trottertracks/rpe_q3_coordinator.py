@@ -4,6 +4,7 @@ SSH supplies the connection boundary. This module never chooses scientific
 candidates, creates approvals, expires leases, or starts a numerical worker.
 """
 import base64
+from concurrent.futures import Future
 import errno
 import hashlib
 from functools import lru_cache
@@ -102,6 +103,35 @@ def _immutable_git_blob_sha(root, object_id):
     return hashlib.sha256(blob).hexdigest()
 
 
+_blob_reads = {}
+_blob_reads_lock = threading.Lock()
+
+
+def _shared_immutable_git_blob_sha(root, object_id):
+    """Let concurrent Q3 preflights share the same cold, exact object read."""
+    key = root, object_id
+    with _blob_reads_lock:
+        reading = _blob_reads.get(key)
+        if reading is None:
+            reading = _blob_reads[key] = Future()
+            first = True
+        else:
+            first = False
+    if not first:
+        return reading.result()
+    try:
+        value = _immutable_git_blob_sha(*key)
+    except BaseException as error:
+        reading.set_exception(error)
+        raise
+    else:
+        reading.set_result(value)
+        return value
+    finally:
+        with _blob_reads_lock:
+            del _blob_reads[key]
+
+
 class FixedGitBlobMissing(ValueError):
     """The local fixed checkout lacks a requested Git input."""
 
@@ -137,7 +167,7 @@ def fixed_git_blob_sha(root, commit, path):
         # One batch-check resolves the locator and verifies that the blob
         # exists even on a cache hit (sparse/promisor roots).
         key = (commit, path)
-        return _immutable_git_blob_sha(root, _fixed_blob_locations(root, [key])[key])
+        return _shared_immutable_git_blob_sha(root, _fixed_blob_locations(root, [key])[key])
     return hashlib.sha256(subprocess.check_output(['git','show',locator],cwd=root)).hexdigest()
 
 
@@ -149,7 +179,7 @@ def fixed_git_blob_hashes(root, locators):
     if len(batch) > 1:
         fixed_root = str(Path(root).resolve())
         for key, object_id in _fixed_blob_locations(fixed_root, batch).items():
-            hashes[key] = _immutable_git_blob_sha(fixed_root, object_id)
+            hashes[key] = _shared_immutable_git_blob_sha(fixed_root, object_id)
     for key in keys:
         if key not in hashes:
             hashes[key] = fixed_git_blob_sha(root, *key)

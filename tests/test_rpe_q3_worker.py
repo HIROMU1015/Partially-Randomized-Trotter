@@ -1246,6 +1246,48 @@ def test_fixed_git_blob_cache_keeps_full_sha_and_resolves_locator():
     assert Q._immutable_git_blob_sha.cache_info().hits==1
 
 
+def test_concurrent_fixed_blob_read_keeps_single_exact_result_and_retries_errors(monkeypatch):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    import pytest
+    from trottertracks import rpe_q3_coordinator as Q
+
+    reading = threading.Event()
+    sharing = threading.Event()
+    release = threading.Event()
+    reads = []
+
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            sharing.set()
+            return super().result(timeout)
+
+    def read(root, object_id):
+        reads.append((root, object_id))
+        reading.set()
+        assert release.wait(5)
+        if len(reads) == 1:
+            raise OSError('temporary fixture read error')
+        return 'f' * 64
+
+    monkeypatch.setattr(Q, 'Future', ObservedFuture)
+    monkeypatch.setattr(Q, '_immutable_git_blob_sha', read)
+    key = ('fixture-root', 'a' * 40)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(Q._shared_immutable_git_blob_sha, *key)
+        assert reading.wait(5)
+        again = pool.submit(Q._shared_immutable_git_blob_sha, *key)
+        try:
+            assert sharing.wait(5)
+        finally:
+            release.set()
+        for pending in (first, again):
+            with pytest.raises(OSError, match='temporary fixture'):
+                pending.result(timeout=5)
+    assert reads == [key]
+    assert Q._shared_immutable_git_blob_sha(*key) == 'f' * 64
+    assert reads == [key, key]
+
+
 def test_assignment_verifies_fixed_inputs_with_one_git_locator_read(tmp_path, monkeypatch):
     import pytest
     from trottertracks import rpe_q3_coordinator as Q
