@@ -462,7 +462,7 @@ class AdoptedReceiptMemo:
 
 # Raise whenever the accepted-history rules elided by a sealed import change.
 # tests/test_rpe_hchain_q3_route.py pins the sources this version vouches for.
-HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v5'
+HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v6'
 
 
 class PredecessorHistorySeal:
