@@ -148,6 +148,38 @@ def test_pf_wave_defers_unpublished_metadata_at_handoff(tmp_path, monkeypatch):
     assert wave.read_bytes() == original
 
 
+def test_pf_publication_batches_git_reads_with_the_same_selectors(tmp_path, monkeypatch):
+    from trottertracks import rpe_method_optimizer
+
+    source = 'a' * 40
+    config = dict(commit='fixed', path='CONFIGURATION.json', selector=['cases', '0'])
+    signal = dict(commit='fixed', path='MEAN_HANDOFF.json')
+    price = dict(commit='fixed', path='PRICE.json')
+    entry = dict(configuration=config, signal_packet=signal, prices=price)
+    seen = []
+
+    def blobs(root, keys, *, timeout):
+        assert root == tmp_path and timeout == 5
+        seen.append(list(keys))
+        return {(source, config['path']): b'{"cases":[{"id":"same"}]}',
+                (source, signal['path']): b'{"means":[]}'}
+
+    def fallback(locator):
+        assert locator == price
+        return {'axes': []}
+
+    def hydrate(root, reader, problem, candidates, registry, facts):
+        actual = registry['configurations']['candidate']
+        return {'candidate': [reader.read(actual[k]) for k in ('configuration', 'signal_packet', 'prices')]}
+
+    reader = SimpleNamespace(root=tmp_path, commit=lambda commit: source, read=fallback)
+    monkeypatch.setattr(rpe_method_optimizer, '_read_git_blobs', blobs)
+    monkeypatch.setattr(S.PF, 'hydrate', hydrate)
+    assert S.hydrate_publication(tmp_path, reader, {}, [], {'configurations': {'candidate': entry}},
+                                  {}, lambda: False) == {'candidate': [{'id': 'same'}, {'means': []}, {'axes': []}]}
+    assert seen == [[(source, locator['path']) for locator in (config, signal, price)]]
+
+
 class Selection(unittest.TestCase):
     def test_feasible_unpriced_candidate_recovers_audit_and_remains_selectable(self):
         ctx = context()

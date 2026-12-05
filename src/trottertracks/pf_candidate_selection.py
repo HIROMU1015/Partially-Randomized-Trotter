@@ -219,18 +219,61 @@ def hydrate_publication(root, reader, problem, candidates, registry, facts, stop
     if stop_requested is None:
         return PF.hydrate(root, reader, problem, candidates, registry, facts)
 
+    from itertools import islice
     from types import SimpleNamespace
+    from .rpe_method_optimizer import _read_git_blobs
 
     class PublicationDeferred(Exception):
         pass
 
-    def read(locator):
+    def check_stop():
         if stop_requested():
             raise PublicationDeferred
+
+    def preload(rows):
+        locators = {}
+        for entry in rows.values():
+            parent = entry.get('horizon_parent') or {}
+            for loc in (entry.get('configuration'), entry.get('signal_packet'), entry.get('prices'),
+                        entry.get('q3_inputs'), parent.get('configuration'), parent.get('signal_packet')):
+                if (isinstance(loc, dict) and isinstance(loc.get('commit'), str)
+                        and isinstance(loc.get('path'), str)):
+                    locators[loc['commit'], loc['path']] = None
+        if len(locators) < 2:
+            return {}
+        try:
+            resolved = {}
+            for commit, path in locators:
+                check_stop()
+                resolved[commit, path] = (reader.commit(commit), path)
+            raw = _read_git_blobs(reader.root, resolved.values(), timeout=5)
+        except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+            return {}  # Ordinary hydration still supplies binding and input errors.
+        return {key: raw[source] for key, source in resolved.items() if source in raw}
+
+    blobs = {}
+
+    def read(locator):
+        check_stop()
+        raw = blobs.get((locator.get('commit'), locator.get('path')))
+        if raw is not None:
+            value = json.loads(raw)
+            for key in locator.get('selector', []):
+                value = value[int(key)] if isinstance(value, list) else value[key]
+            return value
         return reader.read(locator)
 
+    if not registry['configurations'] or registry.get('artificial') is True:
+        return None if stop_requested() else PF.hydrate(root, reader, problem, candidates, registry, facts)
+    guarded = SimpleNamespace(read=read)
+    entries = iter(registry['configurations'].items())
+    expected = {}
     try:
-        expected = PF.hydrate(root, SimpleNamespace(read=read), problem, candidates, registry, facts)
+        while batch := dict(islice(entries, 8)):
+            check_stop()
+            blobs = preload(batch)
+            expected.update(PF.hydrate(root, guarded, problem, candidates,
+                                       dict(registry, configurations=batch), facts))
     except PublicationDeferred:
         return None
     return None if stop_requested() else expected
