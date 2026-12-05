@@ -2324,6 +2324,9 @@ def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     (repo/'src/固定.py').write_text('# fixed transport\n')
     (repo/'docs').mkdir()
     (repo/'docs/raw.data').write_text('not transport')
+    git('add','.');git('commit','-qm','historical fixture')
+    historical = git('rev-parse','HEAD')
+    (repo/'docs/raw.data').write_text('current evidence')
     git('add','.');git('commit','-qm','fixture')
     source=git('rev-parse','HEAD')
     (repo/'src/固定.py').write_text('# dirty and not authorized\n')
@@ -2332,7 +2335,8 @@ def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     runtime=tmp_path/'runtime';release=tmp_path/'release/UPDATE.json'
     dst=release.parent/'launcher.pyz'
     update=dict(worker_source=source,worker_root=str(runtime),launcher=dict(path=str(dst),sha256=file_sha(launcher)))
-    manifest=build_payload(payload,repo,update,launcher)
+    manifest=build_payload(payload,repo,update,launcher,
+                           git_inputs=[dict(commit=historical,path="docs/raw.data")])
     assert file_sha(payload/'runtime.pack')==manifest['sha256']
     job='123.fixture';node=socket.gethostname()
     nodefile=tmp_path/'nodes';nodefile.write_text(node+'\n')
@@ -2342,6 +2346,8 @@ def test_rollout_build_and_stage_exact_sparse_release(tmp_path):
     assert json.loads(subprocess.check_output(cmd,env=env))['status']=='STAGED'
     assert (runtime/'src/固定.py').read_text()=='# fixed transport\n'
     assert not (runtime/'docs/raw.data').exists()
+    assert subprocess.check_output(['git','-C',str(runtime),'show',
+                                    historical+':docs/raw.data']) == b'not transport'
     assert assignment.read(release)==update and dst.read_bytes()==launcher.read_bytes()
     assert dst.stat().st_mode & 0o100
     inode=runtime.stat().st_ino

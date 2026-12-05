@@ -121,29 +121,29 @@ def signal(cell):
     return dict(candidate=cell, signal={"raw": {"real": z.real, "imag": z.imag}})
 
 
-def price(cell, index, cohort):
+def native_price(state, cell, index, cohort, scalar):
     from h2_df.h2_df_circuits import PriceFingerprints, fingerprint_context, hadamard_wrapper, reuse_sampled_events
     from trotterlib.rte import CompilerSettings
     from trotterlib.rte_compiled_cost import transpile_and_measure_cost
 
-    prep = STATE.preparations[cell["prefix"]]
+    prep = state.preparations[cell["prefix"]]
     if cell["R_outer"] is None:
         requests, seeds, laws = [], [], []
     else:
         with reuse_sampled_events():
-            requests, seeds, laws = STATE.helpers["sample_requests"](cell, prep, cohort, index)
+            requests, seeds, laws = state.helpers["sample_requests"](cell, prep, cohort, index)
     compiler = CompilerSettings(("rz", "sx", "x", "cx"), None, None, 1, None, None, 17, "1.3.0")
     with fingerprint_context()() as session:
         fp = PriceFingerprints(session)
-        evolution = STATE.pieces[cell["prefix"]].assemble(
-            cell, STATE.helpers["core"], requests, scalar(cell), fp.prepare,
+        evolution = state.pieces[cell["prefix"]].assemble(
+            cell, state.helpers["core"], requests, scalar, fp.prepare,
         )
         def compile_axis(native, evolution, fp):
             wrapper = hadamard_wrapper(evolution.circuit, native)
             cost = transpile_and_measure_cost(wrapper, compiler, actual_circuit_fingerprint=fp.axes[native])
-            if (cost.compiler_settings_hash != STATE.compiler or session.fingerprint(wrapper) != fp.axes[native]
+            if (cost.compiler_settings_hash != state.compiler or session.fingerprint(wrapper) != fp.axes[native]
                     or cost.rz_count <= 0):
-                raise ValueError("Compiled H2 receipt fails compiler, fingerprint or price binding")
+                raise ValueError("Compiled native receipt fails compiler, fingerprint or price binding")
             receipt = dict(rz=cost.rz_count, fingerprint=fp.axes[native],
                 metrics={key: getattr(cost, key) for key in ("rz_depth", "cx_count", "cx_depth", "total_depth", "circuit_size")})
             return receipt
@@ -155,8 +155,12 @@ def price(cell, index, cohort):
             prices = {native: compile_axis(native, evolution, fp) for _, native in axes}
         result = {axis: prices[native] for axis, native in axes}
     events = [request.rte_occurrence.events for request in requests]
-    return dict(candidate=cell, index=index, cohort=cohort, axes=result, compiler=STATE.compiler,
+    return dict(candidate=cell, index=index, cohort=cohort, axes=result, compiler=state.compiler,
                 preparation_hash=prep.preparation_hash, seeds=seeds, laws=laws, events=events)
+
+
+def price(cell, index, cohort):
+    return native_price(STATE, cell, index, cohort, scalar(cell))
 
 
 def preparation_priority(plan, run, size):

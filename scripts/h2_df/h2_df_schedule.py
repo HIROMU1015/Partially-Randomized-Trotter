@@ -78,9 +78,14 @@ def case_rows(scope, rank):
 
 
 
+def requested_width(scope, case):
+    width = Fraction(float(exact(scope["h"]))) * exact(case["width_over_h"])
+    return min(width, exact(scope.get("requested_step_cap", width)))
+
+
 def rounds(scope, case, lambda_R=None):
     h = Fraction(float(exact(scope["h"])))
-    width = h * exact(case["width_over_h"])
+    width = requested_width(scope, case)
     for m in range(scope["M"] + 1):
         T = h * (1 << m)
         q = math.ceil(T / width)

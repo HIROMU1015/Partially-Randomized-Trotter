@@ -1,6 +1,6 @@
 """Package and place an exact sparse common transport release, not scientific SOURCE."""
 import hashlib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 
@@ -15,7 +15,7 @@ def file_sha(path):
         return hashlib.file_digest(stream,'sha256').hexdigest()
 
 
-def build_payload(directory, repository, update, launcher=None):
+def build_payload(directory, repository, update, launcher=None, *, git_inputs=()):
     """Build the pack from Git objects, never from a dirty working copy."""
     directory, repository = Path(directory), Path(repository)
     source = update['worker_source']
@@ -35,12 +35,29 @@ def build_payload(directory, repository, update, launcher=None):
         _,kind,oid = meta.split()
         if kind == b'tree' or path.split(b'/')[0] in selected:
             objects.add(oid.decode())
+    historical = {}
+    for locator in git_inputs:
+        commit = locator['commit']
+        path = PurePosixPath(locator['path'])
+        if (path.is_absolute() or '..' in path.parts or not path.parts
+                or git('rev-parse', commit+'^{commit}') != commit):
+            raise ValueError('Expected a fixed source Git blob')
+        blob = git('rev-parse', f'{commit}:{path}')
+        if git('cat-file', '-t', blob) != 'blob':
+            raise ValueError('Expected a Git blob: '+str(path))
+        historical[f'{commit}:{path}'] = blob
+        objects.update((commit, git('rev-parse', commit+'^{tree}'), blob))
+        for parent in path.parents:
+            if parent.parts:
+                objects.add(git('rev-parse', f'{commit}:{parent}'))
     pack = directory/'runtime.pack'
     with pack.open('xb') as stream:
         subprocess.run(['git','-C',str(repository),'pack-objects','--stdout'],
                        input=('\n'.join(sorted(objects))+'\n').encode(),stdout=stream,check=True)
     manifest = dict(head=source,target=update['worker_root'],patterns=PATTERNS,
                     sha256=file_sha(pack))
+    if historical:
+        manifest['git_inputs'] = historical
     if binding := update.get('launcher'):
         if launcher is None or file_sha(launcher) != binding['sha256']:
             raise ValueError('Supply the exact fixed launcher file')
@@ -80,6 +97,9 @@ def verify(path):
             or git(path,'diff','--name-only',manifest['head'],'--')
             or not (path/'scripts/rpe_pbs_file_assignment.py').is_file()):
         raise ValueError('Fixed transport runtime differs')
+    for expression, blob in manifest.get('git_inputs', {}).items():
+        if git(path,'rev-parse',expression).decode().strip()!=blob or git(path,'cat-file','-t',blob)!=b'blob\n':
+            raise ValueError('Fixed historical Git input differs: '+expression)
 target.parent.mkdir(parents=True,exist_ok=True)
 with (target.parent/('.'+target.name+'.stage.lock')).open('a+b') as lock:
     fcntl.flock(lock,fcntl.LOCK_EX)
@@ -88,7 +108,8 @@ with (target.parent/('.'+target.name+'.stage.lock')).open('a+b') as lock:
             view=Path(tmp)/'view';view.mkdir()
             git(view,'init','-q')
             with archive.open('rb') as pack:git(view,'index-pack','--stdin',stdin=pack)
-            (view/'.git/shallow').write_text(manifest['head']+'\n')
+            shallow={manifest['head'], *(key.split(':',1)[0] for key in manifest.get('git_inputs',{}))}
+            (view/'.git/shallow').write_text(''.join(commit+'\n' for commit in sorted(shallow)))
             git(view,'sparse-checkout','set','--no-cone',*manifest['patterns'])
             git(view,'checkout','--detach',manifest['head'])
             verify(view)

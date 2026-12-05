@@ -15,7 +15,7 @@ def adapter_capability_files(root, *, mapper=False, price=False, h4_raw=False):
     if h4_raw:
         names.extend('src/trottertracks/'+name+'.py' for name in (
             'rpe_h4_raw_inputs', 'rpe_q3_evaluation', 'pr_rpe_signal_provider',
-            'pr_df_descriptor_extension', 'baseline_signal_numerics', 'pr_df_max_width'))
+            'pr_df_descriptor_extension', 'baseline_signal_numerics', 'pf_pr_rpe_pipeline', 'pr_df_max_width'))
     return {name:hashlib.sha256((Path(root)/name).read_bytes()).hexdigest() for name in names}
 
 
@@ -43,6 +43,9 @@ def mapped_case(plan, seed, kappa, worker, lambdas):
     kappa = _frac(kappa)
     if seed['method'] != 'PR_DF' or kappa <= 0 or (kappa * 10).denominator != 1:
         raise ValueError('Adaptive κ must be a positive exact decimal tenth')
+    limit = plan['scope'].get('maximum_kappa')
+    if limit is not None and kappa > _frac(limit):
+        raise ValueError('Adaptive κ exceeds the fixed PLAN limit')
     row = {k: deepcopy(v) for k, v in seed.items() if k not in ('rounds', 'id')}
     row['kappa'] = encode(kappa)
     row['rounds'] = list(worker.rounds(plan['scope'], row, _frac(lambdas[str(row['prefix'])])))

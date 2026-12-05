@@ -79,6 +79,8 @@ def structure(c):
     """Declared saved recipe, not a compiled-price or action qualification."""
     if c['formula'] == '2nd':
         weights, formula_id = [1.], 'S2'
+    elif c['formula'] == '4th' and arm(c) == 'PF':
+        weights, formula_id = list(_schedule().weights(c['formula'])), 'Y4'
     elif c['formula'] == '4th(m5_best)':
         # Read the existing fixed binary64 schedule through its passive module.
         schedule=_schedule()

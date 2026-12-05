@@ -27,7 +27,7 @@ def seed_scope(scope, *, width_increment=1):
     return result
 
 
-def kappa_frontier(cases, results, aliases=None):
+def kappa_frontier(cases, results, aliases=None, *, maximum=None):
     """Next exact κ per physical family, with unresolved results kept separate.
 
     Never treats an incomplete shot search or cost/method hold as an evaluated
@@ -71,6 +71,10 @@ def kappa_frontier(cases, results, aliases=None):
     frontier = []
     for (formula, prefix, width, order), points in sorted(families.items(), key=lambda item: str(item[0])):
         choices, status = adaptive_kappa_points(points)
+        if maximum is not None and any(kappa > maximum for kappa, _ in choices):
+            choices = [(kappa, reason) for kappa, reason in choices if kappa <= maximum]
+            if not choices:
+                status = 'KAPPA_LIMIT_REACHED'
         frontier.append(dict(formula=formula, prefix=prefix, width_over_h=str(width), K=order,
                              status=status, next=[dict(kappa=str(kappa), reason=reason) for kappa, reason in choices]))
         blocked = [p['blocker'] for p in points if p['blocker']]
@@ -155,7 +159,9 @@ class AdaptiveCases:
         self.ids.add(case['id'])
 
     def frontier(self, results):
-        return kappa_frontier(self.cases, results, self.aliases)
+        maximum = self.plan["scope"].get("maximum_kappa")
+        return kappa_frontier(self.cases, results, self.aliases,
+                              maximum=None if maximum is None else _frac(maximum))
 
     def advance(self, results):
         added = []

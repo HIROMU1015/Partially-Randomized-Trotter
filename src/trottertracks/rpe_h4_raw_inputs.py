@@ -76,10 +76,24 @@ def prefix_configuration(root, binding, prefix, source, fixed_lambda):
     """Check the fixed Git metadata without opening the snapshot or running startup."""
     from . import pr_df_descriptor_extension as descriptor
 
-    locator = source['configuration']
+    template = 'configuration' not in source
+    locator = source['prototype'] if template else source['configuration']
     fixed_locator(locator)
     config = descriptor.read(root, locator)
     spec = config['spec']
+    if template:
+        tail = source.get('tail_descriptor')
+        if tail is not None:
+            fixed_locator(tail)
+        original = descriptor.read(root, descriptor.INDEX)['T20_reference_files']['H4']
+        split = dict(spec['split'], L_D=prefix, lambda_R=fixed_lambda,
+                     lambda_source=tail or dict(index=descriptor.INDEX, context_sha256=original['sha256'],
+                                                selector=['prefixes', str(prefix)]))
+        if prefix == 0:
+            split['one_body_policy'] = 'DETERMINISTIC'
+        spec = dict(spec, L_D=prefix, split=split)
+        identity = json.dumps([locator, prefix, split], sort_keys=True, separators=(',', ':'))
+        config = dict(config, spec=spec, id=hashlib.sha256(identity.encode()).hexdigest())
     split = spec['split']
     if (config['schema'] != 'PR_RPE_RMSE_V2' or spec['binding'] != binding or spec['method'] != 'PR'
             or spec['law'].get('model') != 'ideal_finite_RTE_law' or not spec['law'].get('source')
@@ -184,7 +198,9 @@ class FixedH4RawInputs:
                        binding=self.binding, split=spec['split'], law=spec['law'],
                        numerical_recipe=provider.numerical_recipe(spec['law']['source']))
         job = dict(kind=SCOPED_REQUEST, m=cell['m'], physical_context=context,
-                   prefix_configuration=source['configuration'], prefix_configuration_id=config['id'],
+                   prefix_configuration=(source['configuration'] if 'configuration' in source
+                                         else {'binding_template': source['prototype']}),
+                   prefix_configuration_id=config['id'],
                    tail_descriptor=source.get('tail_descriptor'))
         return self._df_context(config, source.get('tail_descriptor')), job
 

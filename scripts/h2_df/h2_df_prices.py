@@ -3,7 +3,7 @@ from collections import Counter
 from fractions import Fraction
 import hashlib
 from trottertracks import price_model_validation as linear
-from h2_df_schedule import AXES, LABELS, design_key, digest, enc, exact, group_key, path_count, read, select_cases
+from h2_df_schedule import AXES, LABELS, design_key, digest, enc, exact, group_key, path_count, read, requested_width, select_cases
 from h2_df_worker import read_price, write
 
 
@@ -18,11 +18,17 @@ def features(cell):
 
 def receipt_counts(plan, cell, path, index):
     receipt = read_price(path)
+    prefix = str(cell["prefix"])
+    if "price_input_sources" in plan:
+        identity = (receipt.get("price_input_source") == plan["price_input_sources"][prefix]
+                    and bool(receipt.get("preparation_hash")))
+    else:
+        identity = receipt["preparation_hash"] == plan["verified_saved_preparations"][prefix]
     if (receipt["owner"] != plan["owner"] or receipt["compiler"] != plan["compiler"]
             or receipt["candidate"] != cell or receipt["index"] != index
             or receipt["cohort"] != plan["price_cohort"]
-            or receipt["preparation_hash"] != plan["verified_saved_preparations"][str(cell["prefix"])]):
-        raise ValueError("H2 calibration receipt identity differs")
+            or not identity):
+        raise ValueError("Calibration receipt identity differs")
     values = {axis: receipt["axes"][axis]["rz"] for axis in AXES}
     if any(type(value) is not int or value <= 0 for value in values.values()):
         raise ValueError("H2 calibration receipt contains an invalid RZ count")
@@ -181,7 +187,7 @@ def candidate_inputs(run, plan, case, models):
             axes.append(dict(m=m, axis=axis, kind=kind, status="ADMITTED", qualified_E_C=False,
                              unit_price_RZ=enc(price), price_evidence=evidence, physical_id=cell["id"]))
     evaluation = dict(binding=plan["binding"], M=M, formula=case["formula"], L_D=case["prefix"],
-                      h=enc(Fraction(h)), delta_pf=enc(Fraction(h) * exact(case["width_over_h"])))
+                      h=enc(Fraction(h)), delta_pf=enc(requested_width(scope, case)))
     config_path = folder / "CONFIGURATION.json"
     retain(config_path, dict(id=cid, spec=evaluation, rounds=canonical))
     signal_path = folder / "SIGNALS.json"

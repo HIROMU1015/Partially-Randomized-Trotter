@@ -314,7 +314,8 @@ def test_h4_raw_signal_uses_normal_scoped_q3_and_resume(tmp_path, monkeypatch):
     assert restored['signal_closure'] == resumed['signal_closure']
 
 
-def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source_kind", ["configuration", "prototype"])
+def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatch, source_kind):
     from h2_df import h2_df_schedule as schedule
     from run_rpe_hchain_preparation import StartupMismatch, run as prepare
     from run_rpe_hchain_round import batch_definition
@@ -336,7 +337,7 @@ def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatc
     config = dict(schema='PR_RPE_RMSE_V2', id='saved-configuration',
                   spec=dict(binding=binding, L_D=1, method='PR', split=physical['split'], law=law))
     locator = dict(commit='a'*40, path='fixed/CONFIGURATION.json')
-    prefix_inputs = {'1': dict(configuration=locator)}
+    prefix_inputs = {'1': {source_kind: locator}}
     sources = {locator['path']: config, descriptor.INDEX['path']: dict(
         T20_reference_files={'H4': saved}, saved_inputs={'H4': dict(inputs={})})}
     reads = []
@@ -344,7 +345,12 @@ def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatc
 
     def context_for(root, configuration, tail, provider, *, path_for):
         reads.append(configuration['id'])
-        assert configuration == config and tail is None
+        assert tail is None
+        if source_kind == 'configuration':
+            assert configuration == config
+        else:
+            assert configuration['id'] != config['id']
+            assert configuration['spec']['split']['lambda_source'] == context.tails[1]['source']
         return context
 
     monkeypatch.setattr(descriptor, 'context', context_for)
@@ -355,7 +361,7 @@ def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatc
                                __file__=__file__)
     setup = dict(owner='fixture', binding=binding, target=context.target, compiler=context.compiler,
                  provider_contract=dict(system='H4', rank=2, packages=dict(numpy='test', qiskit='test')),
-                 scope=dict(system='H4', M=1, h=1.0), adaptive_kappa_mapper={'1': schedule.enc(lam)})
+                 scope=dict(system='H4', M=1, h=1.0, maximum_kappa=64), adaptive_kappa_mapper={'1': schedule.enc(lam)})
     family = dict(method='PR_DF', prefix=1, formula='2nd', K=2, width_over_h=1)
     setup['cases'] = [mapped_case(setup, family, k, provider, setup['adaptive_kappa_mapper']) for k in (1, 2, 4)]
     plan, index = exploratory_plan(setup, {}, prefix_inputs=prefix_inputs)
@@ -372,11 +378,13 @@ def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatc
     with pytest.raises(ValueError, match='differs from the fixed assets'):
         verify_startup_contract(settings, plan, {})
     assets['files'][REQUEST_INDEX] = write(asset_path, index)
-    sources[locator['path']] = dict(config, spec=dict(config['spec'], split=dict(physical['split'], lambda_R=.5)))
+    sources[locator['path']] = dict(config, spec=dict(config['spec'], law=dict(law, model='WRONG')))
     with pytest.raises(ValueError, match='fixed binding, law or lambda'):
         verify_startup_contract(settings, plan, {})
     sources[locator['path']] = config
 
+    with pytest.raises(ValueError, match='exceeds the fixed PLAN limit'):
+        mapped_case(plan, family, 65, provider, plan['adaptive_kappa_mapper'])
     adaptive = mapped_case(plan, family, Fraction(51, 10), provider, plan['adaptive_kappa_mapper'])
     fresh = adaptive['rounds'][1]
     assert fresh['id'] not in {c['id'] for seed in setup['cases'] for c in seed['rounds']}
@@ -389,10 +397,13 @@ def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatc
     assert packet['adaptive_cases'] == [adaptive]
     targets = [(cell['id'], 0) for cell in adaptive['rounds']]
     prepare(packet, 'signal', targets, tmp_path, tmp_path, provider, cpus=2)
-    assert reads == ['saved-configuration']
+    assert len(reads) == 1
+    if source_kind == 'configuration':
+        assert reads == ['saved-configuration']
     receipt = provider.read(tmp_path/'signals'/(fresh['id']+'.json'))
     assert receipt['scoped_request']['kind'] == SCOPED_REQUEST
-    assert receipt['scoped_request']['prefix_configuration'] == locator
+    assert receipt['scoped_request']['prefix_configuration'] == (
+        locator if source_kind == 'configuration' else {'binding_template': locator})
     assert receipt['candidate'] == fresh and receipt['signal_closure']['status'] == 'UNMEASURED'
     assert 'B_candidate_id' not in receipt
     _, route = hchain.prepared_signals(provider, tmp_path, plan, adaptive, interpreter=sys.executable)
@@ -409,8 +420,9 @@ def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatc
         prepare(dict(plan, cases=[seed]), 'signal', [(seed['rounds'][0]['id'], 0)], tmp_path, tmp_path, provider)
 
 
+@pytest.mark.parametrize('formula', ['2nd', '4th'])
 @pytest.mark.parametrize(('method', 'physical', 'prefix'), [('FULL_PF', 'FULL', 2), ('TRUNCATED_PF', 'B0I', 1)])
-def test_h4_raw_pf_worker_reuses_the_fixed_signal_and_q3_intake(tmp_path, monkeypatch, method, physical, prefix):
+def test_h4_raw_pf_worker_reuses_the_fixed_signal_and_q3_intake(tmp_path, monkeypatch, method, physical, prefix, formula):
     from run_rpe_hchain_preparation import run as prepare
     from run_rpe_hchain_round import candidate, install_signal_ready
     from test_pr_df_candidate_signal_jobs import ExploratoryRawSignalTests as fixture
@@ -424,8 +436,8 @@ def test_h4_raw_pf_worker_reuses_the_fixed_signal_and_q3_intake(tmp_path, monkey
     metadata = dict(prefixes={'1': dict(scalar=-.11)})
     ctx = pf.Context(ROOT, saved, pr.binding, metadata)
     cell = dict(id='cell', m=0, system='H4', method=physical, prefix=prefix, q=2,
-                T=.11, actual_step=.055, R_outer=None, K=None, formula='2nd')
-    case = dict(id='case', method=method, prefix=prefix, formula='2nd', width_over_h=1, rounds=[cell])
+                T=.11, actual_step=.055, R_outer=None, K=None, formula=formula)
+    case = dict(id='case', method=method, prefix=prefix, formula=formula, width_over_h=1, rounds=[cell])
     plan = dict(owner='fixture', binding=pr.binding, scope=dict(system='H4', M=0, h=.11),
                 target=-1.0, compiler='fixture', cases=[case],
                 provider_contract=dict(system='H4', rank=2, packages=dict(numpy='1.26.4', qiskit='fixture')))
