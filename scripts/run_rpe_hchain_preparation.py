@@ -162,8 +162,26 @@ def preparation_graph(plan, plan_sha, ordered_batches, *, source, assets, budget
 
 
 def replacement_adapter(distributed, row, spec, failed_commit):
-    """Find the configured adapter for the same fixed provider and stage."""
+    """Find updated transport that preserves the fixed provider and evaluator."""
     from trottertracks.rpe_preparation_worker import select_preparation_profile
+
+    required = dict(spec.get('required_adapter_files') or {})
+    runner = 'scripts/run_rpe_hchain_preparation.py'
+    if 'src/trottertracks/rpe_h4_raw_inputs.py' in required:
+        # Older H4 requests omitted some evaluator dependencies. Recover their
+        # original hashes from the failed adapter's fixed commit before retrying.
+        known = transport_module('rpe_hchain_mapper').H4_SIGNAL_ADAPTER_FILES
+        missing = [name for name in known if name not in required]
+        if missing:
+            from trottertracks.rpe_q3_coordinator import fixed_git_blob_sha
+
+            if len(failed_commit) != 40 or any(c not in '0123456789abcdef' for c in failed_commit):
+                return None
+            root = Path(__file__).resolve().parents[1]
+            try:
+                required.update({name: fixed_git_blob_sha(root, failed_commit, name) for name in missing})
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return None
 
     profiles = dict(distributed.get('preparation_profiles') or {})
     local = distributed.get('local_worker') or {}
@@ -184,9 +202,12 @@ def replacement_adapter(distributed, row, spec, failed_commit):
             manifest = select_preparation_profile(profiles[host], request).get('preparation_adapter_manifest')
         except ValueError:
             continue
-        if (manifest and manifest.get('commit') and manifest['commit'] != failed_commit
-                and set(spec.get('required_adapter_files', ())) <= manifest['files'].keys()):
-            return manifest
+        if not manifest or not manifest.get('commit') or manifest['commit'] == failed_commit:
+            continue
+        files = manifest['files']
+        if required.keys() <= files.keys() and all(
+                name == runner or files[name] == sha for name, sha in required.items()):
+            return dict(commit=manifest['commit'], files={name: files[name] for name in required})
 
 
 def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
@@ -230,8 +251,7 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
             return dict(status='PREPARATION_RETRY_WAITING_FOR_SOURCE', job_id=job_id,
                         adapter_commit=failure['adapter_commit'], reason=failure['reason'])
         spec['required_adapter_commit'] = adapter['commit']
-        spec['required_adapter_files'] = {name: adapter['files'][name]
-                                          for name in spec.get('required_adapter_files', ())}
+        spec['required_adapter_files'] = adapter['files']
     saved = failure['artifacts']
     if not set(saved) <= set(spec['outputs']):
         return None

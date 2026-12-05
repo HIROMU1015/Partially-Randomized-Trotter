@@ -11,7 +11,8 @@ H4_SIGNAL_ADAPTER_FILES = tuple('src/trottertracks/'+name+'.py' for name in (
     'pr_rpe_signal_plan', 'pr_rpe_rmse', 'pr_df_descriptor_extension', 'pr_df_max_width', 'rpe_scope_map',
     'baseline_signal_numerics', 'baseline_signal_pipeline', 'pf_pr_rpe_pipeline',
     'r_price_phase1_science', 'r_price_phase1_runner', 'rpe_df_closure_screening', 'h4_pr_rmse_completion',
-    'h4_pr_m1_rmse', 'pr_rpe_power_mean', 'h4_df10_rpe_connection', 'h4_df10_rpe_batch_provider')
+    'h4_pr_m1_rmse', 'pr_rpe_power_mean', 'h4_df10_rpe_connection', 'h4_df10_rpe_batch_provider',
+    'h6_df19_rpe_d2', 'h4_four_method_screen')
 ) + ('src/trotterlib/rte.py',)
 
 

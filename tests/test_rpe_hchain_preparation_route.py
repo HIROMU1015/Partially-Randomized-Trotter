@@ -295,7 +295,7 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
     provider = tmp_path/'provider'
     provider.mkdir()
     (provider/'h6_scope_worker.py').write_text('import unavailable_hchain_fixture_dependency\n')
-    plan = dict(owner='fixture', binding={'system': 'H6'}, scope={'price_paths': 1},
+    plan = dict(owner='fixture', binding={'system': 'H6'}, scope={'price_paths': 1}, adaptive_price_calibration=True,
                 designs=[dict(anchors=[dict(id='leaf', method='FULL', R_outer=None)], holdout=None)])
     plan_path = tmp_path/'plan.json'
     plan_path.write_text(json.dumps(plan))
@@ -340,9 +340,18 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
     rewatch_preparation_imports(queue, 'fixture', pending, requests, audits, signals)
     assert pending == {job} and audits == {('compile', 'leaf', 0)} and not signals
 
-    def profile(host, commit):
+    runner = 'scripts/run_rpe_hchain_preparation.py'
+    evaluator = 'src/trottertracks/rpe_hchain_adaptive_price.py'
+    fixed_files = request['preparation']['required_adapter_files']
+
+    def profile(host, commit, *, evaluator_changed=False):
+        files = dict(fixed_files)
+        if commit != 'old':
+            files[runner] = '0'*64
+        if evaluator_changed:
+            files[evaluator] = '1'*64
         return dict(host_id=host, preparation_provider='HCHAIN_SCOPED', preparation_stage='compile',
-                    preparation_adapter_manifest=dict(commit=commit, files={}))
+                    preparation_adapter_manifest=dict(commit=commit, files=files))
 
     issued = []
 
@@ -360,6 +369,10 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
     output = tmp_path/'results'
     assert hchain.recover_failed_batch(executor, job, output, budgets)['status'] == 'PREPARATION_RETRY_WAITING_FOR_SOURCE'
     assert not issued
+    executor.distributed['preparation_profiles']['replacement-host'] = profile(
+        'replacement-host', 'changed-evaluator', evaluator_changed=True)
+    assert hchain.recover_failed_batch(executor, job, output, budgets)['status'] == 'PREPARATION_RETRY_WAITING_FOR_SOURCE'
+    assert not issued
     executor.distributed['preparation_profiles']['replacement-host'] = profile('replacement-host', 'corrected')
     retry = hchain.recover_failed_batch(executor, job, output, budgets)
     assert retry['status'] == 'TECHNICAL_RETRY_PENDING'
@@ -367,12 +380,49 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
     assert replacement['original_contract'] == request['original_contract']
     for field in ('command', 'inputs', 'outputs', 'source'):
         assert replacement['preparation'][field] == request['preparation'][field]
+    assert replacement['preparation']['required_adapter_files'] == dict(fixed_files, **{runner:'0'*64})
+    assert replacement['preparation']['required_adapter_files'][evaluator] == fixed_files[evaluator]
     assert replacement['preparation']['supersedes_preparation']['attempt_id'] == attempt
     assert queue.row(job) == original
     with pytest.raises(ValueError, match='selected replacement adapter'):
         select_preparation_profile(profile('original-host', 'old'), replacement)
     assert hchain.recover_failed_batch(executor, job, output, budgets)['job_id'] == retry['job_id']
     assert len(issued) == 1
+
+
+def test_h4_import_retry_recovers_missing_dependency_hashes_from_fixed_git(monkeypatch):
+    from trottertracks import rpe_q3_coordinator as coordinator
+
+    failed = 'a'*40
+    dependencies = ['src/trottertracks/h6_df19_rpe_d2.py', 'src/trottertracks/h4_four_method_screen.py']
+    adapter = hchain.transport_module('rpe_hchain_mapper')
+    original = adapter.adapter_capability_files(ROOT, h4_raw=True)
+    assert all(name in original for name in dependencies)
+    before = {name: sha for name, sha in original.items() if name not in dependencies}
+    spec = dict(provider='HCHAIN_SCOPED', stage='signal', source={'commit':'c'*40,'files':{}},
+                required_adapter_files=before)
+    row = dict(job_id='fixture', host_id='host')
+    manifest = dict(commit='b'*40, files=dict(original))
+    distributed = dict(preparation_profiles={'host':dict(host_id='host', preparation_provider='HCHAIN_SCOPED',
+        preparation_stage='signal', preparation_adapter_manifest=manifest)})
+
+    def fixed_hash(root, commit, name):
+        assert root == ROOT and commit == failed and name in dependencies
+        return original[name]
+
+    monkeypatch.setattr(coordinator, 'fixed_git_blob_sha', fixed_hash)
+    for name in dependencies:
+        manifest['files'][name] = '0'*64
+        assert hchain.replacement_adapter(distributed, row, spec, failed) is None
+        manifest['files'][name] = original[name]
+    assert hchain.replacement_adapter(distributed, row, spec, failed) == manifest
+    assert spec['required_adapter_files'] == before
+
+    def missing(*_):
+        raise coordinator.FixedGitBlobMissing('Unverified old adapter dependency')
+
+    monkeypatch.setattr(coordinator, 'fixed_git_blob_sha', missing)
+    assert hchain.replacement_adapter(distributed, row, spec, failed) is None
 
 
 def test_startup_hold_is_shared_by_batches_of_the_same_fixed_owner(tmp_path):
