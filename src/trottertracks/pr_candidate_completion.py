@@ -1863,6 +1863,10 @@ class Completion:
             physical_guard=self.shared_preparation_lock(dict(method=request['method'],physical=physical))
             physical_guard.acquire()
             if request.get('design')and dec(config['spec']['kappa']['value'])!=dec(request['design']['kappa']):raise Held('ABSOLUTE_KAPPA_MISMATCH')
+            metadata_stopped = getattr(self, 'metadata_stop_requested',
+                                      getattr(self, 'stop_requested', lambda: False))
+            if metadata_stopped():
+                raise PreparationYield('CONFIGURATION_PUBLISH')
             began = time.monotonic()
             put(d/'CONFIGURATION.json',config);commit=publish([d],'Fix selected PR candidate configuration')
             cref=dict(commit=commit,path=rel(d/'CONFIGURATION.json'));rec.update(configuration=cref,configuration_id=config['id'])
@@ -1874,9 +1878,20 @@ class Completion:
             with self.lock:
                 records=list(self.state['records'].values())
             began = time.monotonic()
+            next_stop_check = began
+
+            def matches_history(previous):
+                nonlocal next_stop_check
+                now = time.monotonic()
+                if now >= next_stop_check:
+                    if metadata_stopped():
+                        raise PreparationYield('CONFIGURATION_HISTORY')
+                    next_stop_check = now + 0.5
+                return matching_physical_configuration(fixed_root, previous['configuration'], rounds, physical)
+
             twin=next((old for old in records
                 if old is not rec and old.get('method')==request['method']and old.get('status')=='READY_FOR_SEARCH'
-                and old.get('configuration') and matching_physical_configuration(fixed_root, old['configuration'], rounds, physical)),None)
+                and old.get('configuration') and matches_history(old)),None)
             if twin is not None:
                 self.log(event='STAGE_TIMING', stage='configuration_history', method=request['method'],
                          key=rec['key'], seconds=time.monotonic()-began, reused=True)
@@ -1897,7 +1912,7 @@ class Completion:
             failed_twin=next((old for old in records
                 if old is not rec and old.get('method')==request['method']and preparation_retry_protected(old)
                 and not repaired_twin(old)
-                and old.get('configuration') and matching_physical_configuration(fixed_root, old['configuration'], rounds, physical)),None)
+                and old.get('configuration') and matches_history(old)),None)
             self.log(event='STAGE_TIMING', stage='configuration_history', method=request['method'],
                      key=rec['key'], seconds=time.monotonic()-began, reused=False)
             if failed_twin is not None:
