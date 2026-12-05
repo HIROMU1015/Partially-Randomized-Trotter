@@ -21,6 +21,7 @@ import json
 import errno
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,36 @@ if hasattr(sys, 'set_int_max_str_digits'):
 
 STATES = {'ASSIGNED', 'STARTING', 'RUNNING', 'UNKNOWN', 'COMPLETED_PENDING_TRANSFER', 'TRANSFERRED', 'SUPERSEDED'}
 TERMINAL_RESOURCE_VERSION = 3
+
+
+def pbs_backfill_tuning_path(work, job):
+    key = hashlib.sha256(os.fsencode(work) + b'\x00' + job.encode()).hexdigest()[:32]
+    return Path('/tmp') / f'rpe-pbs-backfill-{os.getuid()}-{key}.json'
+
+
+def pbs_backfill_tuning(path, clock):
+    """Read an expiring, node-local override for new admission decisions."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            entry = os.fstat(fd)
+            if entry.st_uid != os.getuid() or not stat.S_ISREG(entry.st_mode):
+                return {}
+            data = json.loads(stream.read(1024))
+    except (OSError, ValueError):
+        return {}
+    if (not isinstance(data, dict)
+            or set(data) - {'overlap_pilot'} != {'clock_id', 'until_monotonic', 'window_seconds', 'one_bit_growth'}
+            or data['clock_id'] != clock['clock_id']
+            or type(data['until_monotonic']) not in (int, float)
+            or not 0 < data['until_monotonic'] - clock['monotonic'] <= 600
+            or type(data['window_seconds']) is not int or not 60 <= data['window_seconds'] <= 180
+            or type(data['one_bit_growth']) not in (int, float) or not 3 <= data['one_bit_growth'] <= 4
+            or type(data.get('overlap_pilot', False)) is not bool):
+        return {}
+    return dict(dynamic_backfill_max_seconds=data['window_seconds'],
+                q3_default_one_bit_growth=data['one_bit_growth'],
+                **({'pbs_overlap_pilot': True} if data.get('overlap_pilot') else {}))
 
 
 def canonical(value):
@@ -1178,8 +1209,21 @@ class Worker:
         feedback['mixed_task_class_quotas'] = getattr(self, 'mixed_task_class_quotas', False)
         previous = read(state_path) if state_path.exists() else {}
         resources = self.resource_snapshot() if (self.profile.get('slot_policy') or {}).get('mode') == 'auto' else {}
-        state, report = Resources.decide_slots(self.profile, previous, resources, jobs, feedback,
+        profile = self.profile
+        tuning = {}
+        job = os.environ.get('PBS_JOBID')
+        if getattr(self, '_resource_host', None) and job:
+            tuning = pbs_backfill_tuning(pbs_backfill_tuning_path(self.work, job), stamp())
+            if tuning:
+                profile = dict(profile, slot_policy=dict(profile['slot_policy'], **tuning))
+        state, report = Resources.decide_slots(profile, previous, resources, jobs, feedback,
             peer_peaks=self._peer_resource_samples())
+        if tuning:
+            state['pbs_backfill_tuning'] = dict(tuning, decision_stage=report['stage'],
+                offered_slots=report['slots'], **({'overlap': report['pbs_overlap_pilot']}
+                    if 'pbs_overlap_pilot' in report else {}))
+        else:
+            state.pop('pbs_backfill_tuning', None)
         if preparation_observations:report['preparation_observations'] = preparation_observations
         report['preparation_class_version'] = 3
         self.slots = report['capacity']
@@ -1708,13 +1752,20 @@ class Worker:
                         if not future.done() and isinstance(item.get('request_sha256'), str)
                     }
                 checked_at = time.monotonic()
+                if report['slots'] and report.get('pbs_overlap_pilot') and checked_at-offered_at > Resources.PSS_SAMPLE_MAX_AGE:
+                    report.update(slots=0, capacity=active, admitted_task_classes=[], admitted_task_class_slots={})
+                    report.pop('pbs_overlap_pilot')
+                    payload.update(slots=0, capacity=active)
+                    self.slots = active
                 response = self._post('/v1/poll', payload)
                 replied_at = time.monotonic()
                 self._capacity_feedback(response)
                 self.eligibility_challenges = response.get('eligibility_challenges', [])
                 if not self.inline_readiness_retry:
                     self._readiness_delivered(response)
-                elif storage_accepting and not response.get('assignments') and self.eligibility_challenges:
+                elif (storage_accepting and not response.get('assignments') and self.eligibility_challenges
+                      and (not report.get('pbs_overlap_pilot')
+                           or time.monotonic()-offered_at <= Resources.PSS_SAMPLE_MAX_AGE)):
                     payload.update(self._poll_readiness(report, storage_accepting))
                     response = self._post('/v1/poll', payload)
                     self._capacity_feedback(response)
@@ -1726,6 +1777,10 @@ class Worker:
                     raise ValueError('Controller overfilled announced slots')
                 for assignment in assignments:
                     self._receive_assignment(assignment)
+                if new_assignments and report.get('pbs_overlap_pilot'):
+                    event(self.profile, 'PBS_MEMORY_OVERLAP_ASSIGN', jobs=[
+                        {key: a[key] for key in PBSAttempt.IDENTITY} for a in new_assignments],
+                        offer=report['pbs_overlap_pilot'])
                 if response.get('stop'):
                     self.stop.set()
                 elif storage_accepting and not self.inline_readiness_retry:

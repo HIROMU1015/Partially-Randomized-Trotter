@@ -1677,6 +1677,25 @@ def test_adjacent_q3_growth_uses_nearby_successes_of_exact_class():
     assert R._adjacent_q3_trial_memory(local, far, 0, local_peaks=local) == 16800
 
 
+def test_pbs_tuning_only_lowers_exact_local_one_bit_fallback():
+    prefix = 'q3:count_dp:TRUNCATED_PF:base:worker:7:20'
+    target = f'{prefix}:9'
+    sample = dict(peak_rss_bytes=100, terminal_samples=5, memory_basis='PSS')
+    peaks = {f'{prefix}:8': sample}
+    assert R._adjacent_q3_trial_memory(peaks, target, 0, local_peaks=peaks) == 600
+    assert R._adjacent_q3_trial_memory(peaks, target, 0, local_peaks=peaks,
+                                     default_one_bit_growth=3) == 450
+    assert R._adjacent_q3_trial_memory(peaks, target, 0, default_one_bit_growth=3) == 600
+    assert R._adjacent_q3_trial_memory(peaks, f'{prefix}:10', 0, local_peaks=peaks,
+                                     default_one_bit_growth=3) == 2400
+    running = [dict(state='RUNNING', resource_class=target, dp_workers=7)]
+    limits = dict(allowed_memory_bytes=2500, allowed_cpu_count=12)
+    trial = R._cold_q3_trial(peaks, peaks, [target], running, limits, 1000,
+                            {target: 7}, (), {target: {'reservation_bytes': 600}},
+                            adjacent_memory=True, local_peaks=peaks, default_one_bit_growth=3)
+    assert trial[target]['trial_reservation_bytes'] == 600
+
+
 def test_adjacent_q3_growth_ignores_peer_peaks_already_merged_into_slot_state():
     mib = 2**20
     stem = 'q3:count_dp:TRUNCATED_PF:view:adapter:3:26:'
