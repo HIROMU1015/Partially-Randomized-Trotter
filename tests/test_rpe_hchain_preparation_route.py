@@ -553,3 +553,22 @@ def test_startup_oserror_is_consumed_with_io_diagnostic(tmp_path):
     assert result['phase'] == 'HCHAIN_STARTUP_IO'
     assert result['budget_disposition'] == 'CONSUMED_STARTUP'
     assert result['automatic_retry'] is False
+
+
+def test_adaptive_audit_can_share_probe_with_matched_price_anchor(tmp_path, monkeypatch):
+    shared = dict(id='same-probe', method='PR', q=4, R_outer=2)
+    anchor = dict(id='other-probe', method='PR', q=2, R_outer=1)
+    worker = SimpleNamespace(
+        startup=lambda *_: SimpleNamespace(cases=[], binding={'system': 'H4'}, target=-1, compiler='fixed'))
+    model = SimpleNamespace(
+        allowed_designs=lambda *_: [dict(anchors=[anchor], holdout=shared)],
+        matched_designs=lambda *_: {'matched': dict(anchors=[shared], adaptive_holdouts=[])})
+    monkeypatch.setattr(hchain, 'transport_module', lambda _: model)
+    plan = dict(cases=[], designs=[dict(anchors=[], holdout=shared)], scope=dict(price_paths=1),
+                owner='fixture', binding={'system': 'H4'}, target=-1, compiler='fixed',
+                adaptive_price_calibration=True, matched_pr_price=True)
+    result = hchain.run(plan, 'audit', [(shared['id'], 0)], tmp_path, tmp_path, worker, check_startup=True)
+    assert result['status'] == 'HCHAIN_STARTUP_IDENTITY_PASS'
+    forged = dict(plan, designs=[dict(anchors=[], holdout=dict(shared, R_outer=3))])
+    with pytest.raises(hchain.StartupMismatch, match='schedule:same-probe'):
+        hchain.run(forged, 'audit', [(shared['id'], 0)], tmp_path, tmp_path, worker, check_startup=True)

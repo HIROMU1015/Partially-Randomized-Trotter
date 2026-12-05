@@ -13,7 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'scripts')]
 
-from h2_df_schedule import (calibration_design, case_rows, design_key, digest, enc, group_key,
+from h2_df_schedule import (calibration_design, case_rows, design_key, digest, enc, exact, group_key,
                             path_count, read, rounds, select_cases)
 from h2_df_worker import native_price, pool, preparation_priority, write, write_price
 from h2_df_prices import candidate_inputs, features, price_models, ready_batch, receipt_counts, retain, sha

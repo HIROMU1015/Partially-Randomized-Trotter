@@ -458,9 +458,23 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                                                      for point in design['adaptive_holdouts'])
         else:
             restored_plan["designs"] = provider.calibration_design(state.cases, plan["scope"]).values()
-    restored = planned_inputs(restored_plan, stage)
-    for cell, _, _ in selected:
-        mismatch('schedule:'+cell['id'], cell, restored.get(cell['id']))
+    if stage != 'signal' and plan.get('adaptive_price_calibration') is True:
+        # A probe can be an anchor in one campaign and a holdout in another.
+        # Check the requested role without excluding proofs used by other fits.
+        restored = {}
+        for design in restored_plan['designs']:
+            role = design['anchors'] if stage == 'compile' else (design['holdout'],)
+            for cell in role:
+                if cell is not None:
+                    restored.setdefault(cell['id'], []).append(cell)
+        for cell, _, _ in selected:
+            choices = restored.get(cell['id'], [])
+            if cell not in choices:
+                mismatch('schedule:'+cell['id'], cell, choices)
+    else:
+        restored = planned_inputs(restored_plan, stage)
+        for cell, _, _ in selected:
+            mismatch('schedule:'+cell['id'], cell, restored.get(cell['id']))
     if check_startup:
         return dict(status='HCHAIN_STARTUP_IDENTITY_PASS',leaf_calls=0, numerical_startup=True)
     if prepare_spectra is not None:
