@@ -332,6 +332,45 @@ class SavedHistoryDeltas(unittest.TestCase):
         known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
         self.assertEqual(known['cfg',(1,1)]['status'], O.FAIL)
 
+    def test_warm_pbs_exports_share_one_owner_read_and_detect_changed_owner(self):
+        from trottertracks import rpe_pbs_offline as offline
+
+        jobs = [self.evidence(n) for n in range(1, 17)]
+        for job in jobs:
+            (job/'LAUNCH.json').unlink()
+        manifest = self.prior/'RESULTS.json'
+        records = {f'{job.parent.name}/{job.name}': {'attempt_id': 'old'} for job in jobs}
+        manifest.write_text(json.dumps(records))
+        inventory = self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(inventory.close)
+        self.executor.prior_export_record = offline.independent_q3_export_record
+        self.executor.prior_export_records = offline.independent_q3_export_records
+
+        expected, refused, _ = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual(len(expected), 16)
+        self.assertFalse(refused)
+        with patch.object(offline, '_read_export_manifest', wraps=offline._read_export_manifest) as observe:
+            with patch.object(self.executor, 'prior_export_records', None):
+                serial, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+            self.assertEqual(serial, expected)
+            self.assertFalse(refused)
+            self.assertEqual(stats['cache_hits'], 16)
+            self.assertEqual(observe.call_count, 16)
+            observe.reset_mock()
+            known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+            self.assertEqual(known, expected)
+            self.assertFalse(refused)
+            self.assertEqual(stats['cache_hits'], 16)
+            self.assertEqual(stats['lookup_timing']['export_owner_grouped_jobs'], 16)
+            self.assertEqual(observe.call_count, 1)
+
+        records[f'{jobs[0].parent.name}/{jobs[0].name}']['attempt_id'] = 'new'
+        manifest.write_text(json.dumps(records))
+        known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual(known, expected)
+        self.assertFalse(refused)
+        self.assertEqual((stats['cache_hits'], stats['validated_jobs']), (15, 1))
+
     def test_persistent_warm_results_exact_and_current_prices(self):
         self.evidence(4)
         self.evidence(5, O.FAIL)

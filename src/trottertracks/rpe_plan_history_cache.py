@@ -901,8 +901,23 @@ class HistoryCache:
                      context_changes={}, current_unresolved=[], evidence=[], scientific_calls=0, collection_calls=0,
                      indexed_out_of_scope=0, memory_hits=0, interrupted=False, process_decodes=0)
 
-        timings = dict(index_seconds=0., header_seconds=0., marker_seconds=0., payload_seconds=0.,
-                       validation_seconds=0., reuse_seconds=0.)
+        timings = dict(setup_seconds=time.monotonic()-started, index_seconds=0.,
+                       header_seconds=0., marker_seconds=0., payload_seconds=0.,
+                       candidate_metadata_seconds=0., stop_seconds=0., prefetch_seconds=0.,
+                       export_owner_seconds=0., export_owner_batches=0, export_owner_grouped_jobs=0,
+                       route_seconds=0., validation_seconds=0., reuse_seconds=0., cost_seconds=0.)
+        export_reader = getattr(executor, 'prior_export_record', None)
+        batch_exports = getattr(executor, 'prior_export_records', None)
+        if stopped is not None:
+            stop_requested = stopped
+
+            def stopped():
+                began = time.monotonic()
+                try:
+                    return stop_requested()
+                finally:
+                    timings['stop_seconds'] += time.monotonic() - began
+
         if record_reuse is not None:
             record_reuse_now = record_reuse
             def record_reuse(job):
@@ -949,11 +964,14 @@ class HistoryCache:
         def prefetch(batch, headers, signatures):
             pending = {}
             if details or inventory is None:
-                return pending
+                return pending, {}
             # The canonical loop below checks the stop marker before every
             # job. This speculative window needs only one shared-FS check.
             if stopped is not None and stopped():
-                return pending
+                return pending, {}
+            began = time.monotonic()
+            export_jobs = []
+            configuration_by_context = {}
             for job, _ in batch:
                 if held and resolved_job(job) in held:
                     continue
@@ -963,11 +981,18 @@ class HistoryCache:
                 header = headers.get(str(resolved_job(job)))
                 if header and header[1]:
                     try:
-                        old = json.loads(header[1])
-                        cid = old['context']['expected']['configuration_id']
+                        context = header[1]
+                        if context not in configuration_by_context:
+                            old = json.loads(context)
+                            configuration_by_context[context] = old['context']['expected']['configuration_id']
+                        cid = configuration_by_context[context]
                         if cid in ready and cid not in contexts:
                             contexts[cid] = _json(dict(schema=SCHEMA, validator=validator, context=_context(executor, cid)))
-                        if header[1] == contexts.get(cid):
+                        if context == contexts.get(cid):
+                            if batch_exports is not None:
+                                marks = dict(signatures[job])
+                                if marks['OUTCOME.json'] is not None and marks['LAUNCH.json'] is None:
+                                    export_jobs.append(job)
                             continue
                     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError):
                         pass  # A speculative miss still goes through full validation.
@@ -981,7 +1006,17 @@ class HistoryCache:
                     pending[job] = (signature, inventory.decode_async(job, signature))
                 except (OSError, RuntimeError):
                     break  # canonical serial read remains available
-            return pending
+            timings['prefetch_seconds'] += time.monotonic() - began
+            owners = {}
+            if len(export_jobs) > 1:
+                began = time.monotonic()
+                evidence = batch_exports(export_jobs)
+                timings['export_owner_seconds'] += time.monotonic() - began
+                if evidence is not None:
+                    timings['export_owner_batches'] += 1
+                    timings['export_owner_grouped_jobs'] += len(export_jobs)
+                    owners = {job: evidence.get(job) for job in export_jobs}
+            return pending, owners
         for base in executor.prior_run_dirs:
             directory = Path(base) / 'jobs' / executor.method
             if inventory is None and not directory.exists():
@@ -997,6 +1032,7 @@ class HistoryCache:
                         stats['interrupted'] = True
                         break
                     continue
+                began = time.monotonic()
                 matching = {name for cid in ready for name in index.configurations.get(cid, ())}
                 if held:
                     resolved_directory = directory.resolve()
@@ -1004,6 +1040,7 @@ class HistoryCache:
                 stats['indexed_out_of_scope'] += len(index.names) - len(matching & index.names.keys())
                 jobs = [(directory/name, None) for name in sorted(matching)
                         if (directory/name/'OUTCOME.json').is_file() or (directory/name/'LAUNCH.json').is_file()]
+                timings['candidate_metadata_seconds'] += time.monotonic() - began
             else:
                 jobs = [(job,None) for job in sorted({p.parent for marker in ('*/OUTCOME.json','*/LAUNCH.json') for p in directory.glob(marker)})]
             pending = {}
@@ -1015,7 +1052,7 @@ class HistoryCache:
                     batch = jobs[offset:offset+16]
                     signatures = observe_batch(batch) if inventory is not None else {}
                     headers = read_headers(batch) if inventory is not None else {}
-                    pending = prefetch(batch, headers, signatures)
+                    pending, export_owners = prefetch(batch, headers, signatures)
                 if stopped is not None and stopped():
                     stats['interrupted'] = True
                     break
@@ -1156,9 +1193,14 @@ class HistoryCache:
                         hit = not comparisons[pair]
                         for field in comparisons[pair]:
                             stats['context_changes'][field] = stats['context_changes'].get(field, 0) + 1
-                    export_reader = getattr(executor, 'prior_export_record', None)
-                    exported_owner = (export_reader(job) if export_reader is not None and 'LAUNCH.json' not in present
-                                      else None)
+                    exported_owner = None
+                    if export_reader is not None and 'LAUNCH.json' not in present:
+                        if hit and job in export_owners:
+                            exported_owner = export_owners[job]
+                        else:
+                            began = time.monotonic()
+                            exported_owner = export_reader(job)
+                            timings['export_owner_seconds'] += time.monotonic() - began
                     if hit and cached.get('exported_owner') != exported_owner:
                         hit = False
                     if hit:
@@ -1167,7 +1209,13 @@ class HistoryCache:
                     else:
                         if saved is not None:
                             stats['invalidated_jobs'] += 1
-                        if executor.job_dir(proposal).name != job.name or not executor.prior_same_route(job, cid, request=request):
+                        began = time.monotonic()
+                        try:
+                            route_matches = (executor.job_dir(proposal).name == job.name
+                                             and executor.prior_same_route(job, cid, request=request))
+                        finally:
+                            timings['route_seconds'] += time.monotonic() - began
+                        if not route_matches:
                             refused.append(dict(job=str(job), reason='DIFFERENT_JOB_KEY_OR_ROUTE'))
                             continue
                         prepared = pending.pop(job, None)
@@ -1217,9 +1265,10 @@ class HistoryCache:
                     if updated:
                         save(key, signature, context, cached)
                     job_path = str(job.relative_to(executor.root)) if job.is_relative_to(executor.root) else str(job)
-                    known[(cid, proposal['vector'])] = dict(record, job=job_path, source='PRIOR_ROUND_JOB',
-                                                          cost=None if candidate['prices'] is None else
-                                                          O.cost(proposal['vector'], candidate['prices']))
+                    began = time.monotonic()
+                    cost = None if candidate['prices'] is None else O.cost(proposal['vector'], candidate['prices'])
+                    timings['cost_seconds'] += time.monotonic() - began
+                    known[(cid, proposal['vector'])] = dict(record, job=job_path, source='PRIOR_ROUND_JOB', cost=cost)
                 except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
                     refused.append(dict(job=str(job), reason='HISTORY_METADATA_ERROR:' + str(exc)))
             if stats['interrupted']:

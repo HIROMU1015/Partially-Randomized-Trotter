@@ -657,6 +657,13 @@ class ConcurrentExecutor(O.Executor):
         from .rpe_pbs_offline import independent_q3_export_record
         return independent_q3_export_record(job)
 
+    def prior_export_records(self, jobs):
+        from .rpe_pbs_offline import independent_q3_export_records
+        # Specialized readers retain their individual ownership checks.
+        if self.prior_export_record is not ConcurrentExecutor.prior_export_record:
+            return None
+        return independent_q3_export_records(jobs)
+
     def _prior_completed_receipt(self, job, receipt):
         if type(receipt.get('returncode')) is not int or receipt['returncode'] != 0 or receipt.get('signal') is not None:
             return False
