@@ -2769,7 +2769,7 @@ class WidthDriver:
             if not exploratory or not hasattr(comp, 'refresh_exploratory_prices'):
                 return
             kwargs = {}
-            if (startup and search.get('controller_parallel') is True
+            if (search.get('controller_parallel') is True
                     and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'):
                 from trottertracks.rpe_q3_resources import controller_metadata_workers
                 kwargs = dict(workers=controller_metadata_workers(concurrent_producers=3),
@@ -2783,8 +2783,9 @@ class WidthDriver:
                 comp.refresh_exploratory_prices(selected_keys=accepted_keys() - {None}, configuration_ids=ids, **kwargs)
             else:
                 comp.refresh_exploratory_prices(**kwargs)
-            if startup and kwargs:
-                self.log(event='PBS_INITIAL_PRICE_REFRESH', seconds=time.monotonic()-began,workers=kwargs['workers'])
+            if kwargs:
+                self.log(event='PBS_INITIAL_PRICE_REFRESH' if startup else 'PBS_BATCH_PRICE_REFRESH',
+                         seconds=time.monotonic()-began,workers=kwargs['workers'])
         def install_ready(current_routes, snapshot=False):
             accepted=accepted_keys()
             if snapshot and hasattr(comp,'install_snapshot_delta'):
