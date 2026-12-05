@@ -5,7 +5,7 @@ The public API accepts the optimizer's input request/canonical configuration.
 """
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import defaultdict
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from fractions import Fraction
 from functools import lru_cache
@@ -567,6 +567,14 @@ class Completion:
         self.stage_executor=None
         self.shared_preparation_locks={}
         self.fixed_df_prefixes=set()
+        if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
+            from .rpe_q3_resources import controller_metadata_workers
+            from .rpe_readiness_io import ReadinessIOLane
+            self.df_metadata_condition = threading.Condition()
+            self.df_metadata_limit = controller_metadata_workers(concurrent_producers=3)
+            self.df_metadata_lane = ReadinessIOLane(min(2, self.df_metadata_limit))
+            self.df_metadata_active = 0
+            self.df_metadata_waiting_for_delivery = 0
         self.registry=self.directory/'PRICE_RULES_REGISTRY.json'
         if not self.registry.exists():
             provided=settings.get('price_registry_source')or settings.get('price_registry_file')
@@ -1231,6 +1239,47 @@ class Completion:
             raise Held('STAGE_FAILED:'+stage+':'+str(detail.get('status'))+':'+str(detail.get('reason'))+':'+str(d/(stage+'.log')))
         return read(output)if output and Path(output).exists()else read(done)
 
+    @contextmanager
+    def _df_metadata_slot(self, stage, *, delivery):
+        lane = getattr(self, 'df_metadata_lane', None)
+        if lane is None:
+            yield
+            return
+        condition = self.df_metadata_condition
+        stopped = getattr(self, 'metadata_stop_requested', lambda: False)
+        with condition:
+            self.df_metadata_waiting_for_delivery += int(delivery)
+            if delivery:
+                condition.notify_all()
+            try:
+                while (self.df_metadata_active >= lane.window
+                        or (not delivery and self.df_metadata_waiting_for_delivery)):
+                    if stopped():
+                        raise PreparationYield(stage)
+                    condition.wait(0.5)
+                if stopped():
+                    raise PreparationYield(stage)
+                self.df_metadata_active += 1
+            finally:
+                self.df_metadata_waiting_for_delivery -= int(delivery)
+                condition.notify_all()
+        began = time.monotonic()
+        success = False
+        try:
+            yield
+            success = True
+        finally:
+            seconds = time.monotonic()-began
+            with condition:
+                active = self.df_metadata_active
+                self.df_metadata_active -= 1
+                change = lane.observe(dict(status='PASS' if success else 'HOLD', readiness_seconds=seconds),
+                                      inflight=active, maximum=self.df_metadata_limit)
+                condition.notify_all()
+            if change:
+                self.log(event='DF_METADATA_IO_WINDOW', stage=stage, old=change[0],
+                         new=change[1], seconds=seconds)
+
     def service(self,mode,request,d,tag=None,python=None):
         python=python or self.path("NATIVE")
         request=dict(request,controller_paths=self.settings.get("controller_paths",{}))
@@ -1254,7 +1303,14 @@ class Completion:
                        'runpy.run_path(entry,run_name="__main__",init_globals={"FIXED_RUN_CODE_ROOT":root})',
                        str(ROOT), metadata_entry]
         options = {'yield_metadata': True} if mode == 'df-plan' else {}
-        return self.call([*command,mode,'--input',str(inp),'--output',str(out)],d,tag,out,**options)
+        reads_df_inputs = (mode in ('df-plan','df-stage','df-bundle')
+                           or (mode == 'intake' and request.get('method') == 'PR_DF'))
+        slot = nullcontext()
+        if (reads_df_inputs and getattr(self, 'df_metadata_lane', None) is not None
+                and not (d/(tag+'.RETURN.json')).is_file()):
+            slot = self._df_metadata_slot(tag, delivery=mode != 'df-plan')
+        with slot:
+            return self.call([*command,mode,'--input',str(inp),'--output',str(out)],d,tag,out,**options)
 
     def saved_df_descriptor(self,request):
         if request.get('tail_descriptor'):return request['tail_descriptor']

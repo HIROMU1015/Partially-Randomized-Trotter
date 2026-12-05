@@ -486,6 +486,30 @@ def test_preparation_history_warms_round_keys_from_fixed_configuration_bytes(tmp
         C._fixed_json_locator.cache_clear()
 
 
+def test_df_metadata_prefers_completed_signals_over_new_plans():
+    comp = C.Completion.__new__(C.Completion)
+    comp.df_metadata_condition = threading.Condition()
+    comp.df_metadata_lane = SimpleNamespace(window=1, observe=lambda *args, **kwargs: None)
+    comp.df_metadata_limit = 1
+    comp.df_metadata_active = 0
+    comp.df_metadata_waiting_for_delivery = 0
+    order = []
+    def read(stage, *, delivery):
+        with comp._df_metadata_slot(stage, delivery=delivery):
+            order.append(stage)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with comp._df_metadata_slot('owner', delivery=False):
+            future_plan = pool.submit(read, 'plan', delivery=False)
+            future_stage = pool.submit(read, 'delivery', delivery=True)
+            with comp.df_metadata_condition:
+                assert comp.df_metadata_condition.wait_for(
+                    lambda: comp.df_metadata_waiting_for_delivery == 1, timeout=3)
+            assert not order
+        future_plan.result(3)
+        future_stage.result(3)
+    assert order == ['delivery', 'plan']
+
+
 def test_held_quote_does_not_hold_global_lock_and_is_candidate_local(tmp_path):
     c=object.__new__(C.Completion);c.lock=threading.RLock()
     a={'key':'a','status':'HELD_WITH_REASON'}; b={'key':'b','status':'HELD_WITH_REASON'}
