@@ -153,6 +153,20 @@ def test_storage_scan_cadence_reuses_only_the_existing_fresh_window():
     assert interval(None)==5
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process group only')
+def test_slow_probe_start_reads_the_entire_request_after_a_stop_poll():
+    data = 'x' * (512 * 1024)
+    script = (
+        'import json, sys, time; time.sleep(1.15); '
+        'print(len(json.load(sys.stdin)["data"]))'
+    )
+    result = live.run_local_readiness_probe(
+        [sys.executable, '-B', '-c', script],
+        {'local_probe_group': True, 'data': data}, timeout=5, stopped=lambda: False)
+    assert result.returncode == 0, result.stderr
+    assert int(result.stdout) == len(data)
+
+
 @pytest.mark.skipif(os.name!='posix',reason='POSIX process group only')
 @pytest.mark.parametrize('stopped', [False, True], ids=['timeout', 'controller_stop'])
 def test_closed_local_readiness_probe_kills_its_synthetic_children(tmp_path, stopped):

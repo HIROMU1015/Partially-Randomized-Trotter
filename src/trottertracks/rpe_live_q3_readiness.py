@@ -254,10 +254,15 @@ def run_local_readiness_probe(command, payload, *, timeout=120, stopped=None):
         return subprocess.run(command,input=json.dumps(payload),text=True,
                               capture_output=True,timeout=timeout)
     import signal
-    process = subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE,text=True,start_new_session=True)
+    # communicate(None) does not resume writing stdin after a timed-out
+    # communicate(payload) on POSIX. Give the probe its complete request
+    # before polling it so a slow startup cannot leave it waiting for EOF.
+    with tempfile.TemporaryFile(mode='w+', encoding='utf-8', dir='/tmp') as request:
+        json.dump(payload, request)
+        request.seek(0)
+        process = subprocess.Popen(command, stdin=request, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
-        message = json.dumps(payload)
         deadline = time.monotonic() + timeout
         while True:
             if stopped is not None and stopped():
@@ -266,12 +271,11 @@ def run_local_readiness_probe(command, payload, *, timeout=120, stopped=None):
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(command, timeout)
             try:
-                stdout, stderr = process.communicate(message,timeout=min(remaining, 1) if stopped else remaining)
+                stdout, stderr = process.communicate(timeout=min(remaining, 1) if stopped else remaining)
                 break
             except subprocess.TimeoutExpired:
                 if stopped is None:
                     raise
-                message = None
     except (InterruptedError, subprocess.TimeoutExpired):
         try:os.killpg(process.pid,signal.SIGKILL)
         except ProcessLookupError:pass
