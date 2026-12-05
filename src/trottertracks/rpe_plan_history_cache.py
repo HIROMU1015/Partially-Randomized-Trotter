@@ -523,6 +523,9 @@ class HistoryInventory:
         self.initial_history_io = {}
         self.prior_finished = OrderedDict()
         self.prior_export_advice = OrderedDict()
+        # (job, method, configuration, vector) -> monotonic time of its last
+        # PRIOR_Q3_OWNER_FINISHED_DIFFERENT_EVALUATION record (rate limit only).
+        self.prior_finished_reported = OrderedDict()
         self.decode_pool = None
         self.metadata_pool = None
         self.seed_paths = {}

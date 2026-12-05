@@ -849,8 +849,36 @@ class ConcurrentExecutor(O.Executor):
                 inventory.prior_finished.move_to_end(key)
                 while len(inventory.prior_finished)>4096:
                     inventory.prior_finished.popitem(last=False)
-        self.log(event='PRIOR_Q3_OWNER_FINISHED_DIFFERENT_EVALUATION', job=job,
-                 prior_job=str(job), configuration=proposal['configuration_id'])
+        if self._report_prior_finished(inventory, key):
+            self.log(event='PRIOR_Q3_OWNER_FINISHED_DIFFERENT_EVALUATION', job=job,
+                     prior_job=str(job), configuration=proposal['configuration_id'])
+        return True
+
+    PRIOR_FINISHED_REPORT_SECONDS = 300
+
+    @classmethod
+    def _report_prior_finished(cls, inventory, key):
+        """Rate-limit the diagnostic record, never the ownership check.
+
+        An exported prior owner without LAUNCH.json is verified again on
+        every lookup (by design). A selector that re-answers the same head
+        several times per second then wrote one record per lookup: about
+        8 records/s for hours on the shared PROGRESS.jsonl (H4, 2026-12-06).
+        """
+        if inventory is None:
+            return True
+        reported = getattr(inventory, 'prior_finished_reported', None)
+        if reported is None:
+            return True
+        now = time.monotonic()
+        with inventory.lock:
+            last = reported.get(key)
+            if last is not None and now-last < cls.PRIOR_FINISHED_REPORT_SECONDS:
+                return False
+            reported[key] = now
+            reported.move_to_end(key)
+            while len(reported) > 4096:
+                reported.popitem(last=False)
         return True
 
     def selection_has_job(self):
@@ -1809,7 +1837,11 @@ class DistributedExecutor(ConcurrentExecutor):
         self.live_readiness_grid_coordinates = {}
         self.live_readiness_partial = {}
         self.live_readiness_planning = set()
+        # request key -> monotonic start of its pre-dispatch readiness work
+        self.live_readiness_planning_started = {}
         self.live_readiness_host_counts = Counter()
+        # future -> (host, monotonic start, kind) of each in-flight host check
+        self.live_readiness_check_started = {}
         self.live_readiness_host_pools = {}
         self.readiness_io_lane = None
         self.readiness_metadata_cache = None
@@ -3185,14 +3217,83 @@ class DistributedExecutor(ConcurrentExecutor):
         capacity = max(self.hosts.get(host, {}).get('capacity') or 0, self._independent_q3_supply_lanes(host))
         return min(window, self.ready_queue_waves * capacity) if capacity else window
 
+    def _readiness_stragglers(self, host=None):
+        """In-flight checks far beyond the normal latency of their own kind.
+
+        One slow or hanging dry check (for example one that will reach the
+        120 s probe timeout) must not hold the readiness lane from other
+        candidates that fit the current resources. Only measured kinds can
+        have stragglers; the callers exclude at most one window of them.
+        """
+        lane = getattr(self, 'readiness_io_lane', None)
+        started = getattr(self, 'live_readiness_check_started', None)
+        if lane is None or not started:
+            return 0
+        now = time.monotonic()
+        count = 0
+        for observed, begun, kind in list(started.values()):
+            limit = lane.straggler_seconds(kind)
+            if (host is None or observed == host) and limit is not None and now-begun >= limit:
+                count += 1
+        return count
+
+    def _next_readiness_straggler_at(self):
+        """Monotonic time at which the next in-flight check becomes a straggler."""
+        lane = getattr(self, 'readiness_io_lane', None)
+        started = getattr(self, 'live_readiness_check_started', None) or {}
+        planning = getattr(self, 'live_readiness_planning_started', None) or {}
+        now = time.monotonic()
+        times = [begun+limit for _, begun, kind in list(started.values())
+                 if lane is not None and (limit := lane.straggler_seconds(kind)) is not None
+                 and begun+limit > now]
+        times.extend(begun+self.READINESS_PLANNING_STRAGGLER_SECONDS for begun in list(planning.values())
+                     if begun+self.READINESS_PLANNING_STRAGGLER_SECONDS > now)
+        return min(times, default=None)
+
+    READINESS_PLANNING_STRAGGLER_SECONDS = 60.
+
+    def _stale_readiness_planning(self):
+        """Pre-dispatch readiness work (input hashing) far beyond normal.
+
+        Planning normally ends within seconds, when the per-host checks are
+        dispatched. One stuck or abandoned planning entry must not hold a
+        one-check window from every other request.
+        """
+        started = getattr(self, 'live_readiness_planning_started', None)
+        if not started:
+            return 0
+        limit = time.monotonic()-self.READINESS_PLANNING_STRAGGLER_SECONDS
+        return sum(1 for key, begun in list(started.items())
+                   if begun <= limit and key in self.live_readiness_planning)
+
+    def _blocking_readiness_planning(self):
+        window = self._live_readiness_window()
+        return len(self.live_readiness_planning)-min(self._stale_readiness_planning(), window)
+
+    def _mark_readiness_planning(self, key):
+        self.live_readiness_planning.add(key)
+        started = getattr(self, 'live_readiness_planning_started', None)
+        if started is not None:
+            started[key] = time.monotonic()
+
+    def _clear_readiness_planning(self, key):
+        self.live_readiness_planning.discard(key)
+        started = getattr(self, 'live_readiness_planning_started', None)
+        if started is not None:
+            started.pop(key, None)
+
+    def _blocking_readiness_count(self, host):
+        count = self.live_readiness_host_counts[host]
+        return count-min(self._readiness_stragglers(host), self._host_readiness_limit(host))
+
     def _live_readiness_has_room(self, host=None):
         if not self.controller_parallel:
             return len(self.live_readiness_inflight) < self._live_readiness_window()
-        if len(self.live_readiness_planning) >= self._live_readiness_window():
+        if self._blocking_readiness_planning() >= self._live_readiness_window():
             return False
         hosts = [host] if host else [name for name, row in self.hosts.items()
                                     if row.get('accepting_new_jobs', True)]
-        return not hosts or any(self.live_readiness_host_counts[name] < self._host_readiness_limit(name)
+        return not hosts or any(self._blocking_readiness_count(name) < self._host_readiness_limit(name)
                                 for name in hosts)
 
     def _close_live_readiness(self):
@@ -3210,15 +3311,19 @@ class DistributedExecutor(ConcurrentExecutor):
     def _dispatch_live_checks(self, key, participants, check, receive, finish):
         """Use separate bounded lanes and publish each host as it finishes."""
         with self.state.cv:
-            self.live_readiness_planning.discard(key)
+            self._clear_readiness_planning(key)
             if self.state.closed:
                 finish(())
                 return
             checking = {}
             deferred = set()
+            started = getattr(self, 'live_readiness_check_started', None)
+            if started is None:
+                started = self.live_readiness_check_started = {}
+            kind = getattr(self, 'method', None)
             for item in participants:
                 host = item[0]
-                if self.live_readiness_host_counts[host] >= self._host_readiness_limit(host):
+                if self._blocking_readiness_count(host) >= self._host_readiness_limit(host):
                     deferred.add(host)
                     continue
                 pool = self.live_readiness_host_pools.get(host)
@@ -3227,11 +3332,14 @@ class DistributedExecutor(ConcurrentExecutor):
                         max_workers=self.live_readiness_max_workers or self.live_readiness_workers,
                         thread_name_prefix='rpe-q3-readiness-'+host)
                 self.live_readiness_host_counts[host] += 1
-                checking[pool.submit(check, item)] = host
+                future = pool.submit(check, item)
+                checking[future] = host
+                started[future] = (host, time.monotonic(), kind)
 
             def complete(future):
                 with self.state.cv:
                     host = checking.pop(future)
+                    started.pop(future, None)
                     self.live_readiness_host_counts[host] -= 1
                     try:
                         if not self.state.closed and not future.cancelled():
@@ -3240,7 +3348,8 @@ class DistributedExecutor(ConcurrentExecutor):
                             local = self.distributed.get('local_worker') or {}
                             if lane is not None and host == local.get('host_id'):
                                 change = lane.observe(result, inflight=self.live_readiness_host_counts[host]+1,
-                                    maximum=self.live_readiness_max_workers or self.live_readiness_workers)
+                                    maximum=self.live_readiness_max_workers or self.live_readiness_workers,
+                                    kind=kind)
                                 if change:
                                     self.log(event='Q3_READINESS_IO_WINDOW',host_id=host,old=change[0],
                                              new=change[1],seconds=result.get('readiness_seconds'),
@@ -3283,6 +3392,15 @@ class DistributedExecutor(ConcurrentExecutor):
         self._standby_short_check_started=waits
         return min(deadlines,default=None)
 
+    def _standby_check_limit(self):
+        """Pending standby checks per refill pass.
+
+        A straggling check is popped again as CHECK_PENDING on every pass.
+        Do not let it consume the window that later proposals need.
+        """
+        window = self._live_readiness_window()
+        return window+min(self._readiness_stragglers(), window)
+
     def _fill_standby(self):
         if not (self.live_readiness_pool and (self.controller_parallel or
                 self.ready_queue_waves > 1 and self.distributed.get('work_conserving_search'))):
@@ -3292,6 +3410,7 @@ class DistributedExecutor(ConcurrentExecutor):
         waiting = []
         checking = []
         retry_at = None
+        check_limit = getattr(self, '_standby_check_limit', None) or self._live_readiness_window
         with self.state.cv:
             revision = getattr(self.state, 'probe_revision', 0)
             standby = getattr(self, 'standby', None)
@@ -3314,7 +3433,7 @@ class DistributedExecutor(ConcurrentExecutor):
             if deadline is not None:
                 waiting.append(proposal)
                 retry_at=min(retry_at or deadline,deadline)
-                if len(waiting)>=self._live_readiness_window():break
+                if len(waiting)>=check_limit():break
                 continue
             task = self._enqueue(proposal, defer_readiness=True)
             key=(proposal.get('configuration_id'),tuple(proposal.get('vector',())))
@@ -3326,7 +3445,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     getattr(self,'_standby_short_check_started',{}).pop(key,None)
                     deadline=now+LIVE_READINESS_RETRY_SECONDS
                     retry_at=min(retry_at or deadline,deadline)
-                if len(waiting) >= self._live_readiness_window():
+                if len(waiting) >= check_limit():
                     break
             else:
                 getattr(self,'_standby_short_check_started',{}).pop(key,None)
@@ -3334,6 +3453,12 @@ class DistributedExecutor(ConcurrentExecutor):
             if waiting and self.standby is standby:
                 standby.extendleft(reversed(waiting))
                 self._awaiting_probe_revision = revision
+                # Revisit when a pending check turns into a straggler, so the
+                # next candidates do not wait for its (possibly 120 s) result.
+                next_straggler = getattr(self, '_next_readiness_straggler_at', None)
+                straggler_at = next_straggler() if next_straggler else None
+                if straggler_at is not None:
+                    retry_at = min(retry_at or straggler_at, straggler_at)
                 # Admission can return without publishing a dry-check result.
                 self._standby_probe_retry_at = retry_at
             # Count only new durable reservations, as the base refill does.
@@ -4766,7 +4891,7 @@ class DistributedExecutor(ConcurrentExecutor):
                             self.live_readiness_partial.pop(key, None)
                             self.live_readiness_inflight.pop(key, None)
                             self.live_readiness_grid_coordinates.pop(key, None)
-                            self.live_readiness_planning.discard(key)
+                            self._clear_readiness_planning(key)
                             if not decision.get('deferred_hosts') or decision['eligible_host_ids']:
                                 self.state.probe_revision = getattr(self.state, 'probe_revision', 0) + 1
                             self.state.cv.notify_all()
@@ -4777,10 +4902,14 @@ class DistributedExecutor(ConcurrentExecutor):
                         def finish_checks(deferred_hosts):
                             try:
                                 decision = snapshot(deferred_hosts)
-                            except OSError as error:
+                            except Exception as error:
+                                # Any failure to save the receipt (also e.g. a
+                                # locked queue database) must still release the
+                                # request's in-flight marker below.
                                 decision = deepcopy(self.live_readiness_partial.get(key, result))
                                 if not decision['eligible_host_ids']:
-                                    decision['reasons'] = [str(error)]
+                                    decision['reasons'] = [str(error) if isinstance(error, OSError)
+                                                           else f'{type(error).__name__}: {error}']
                             finish(decision)
 
                         self._dispatch_live_checks(key, participants, check_host, receive, finish_checks)
@@ -4791,6 +4920,12 @@ class DistributedExecutor(ConcurrentExecutor):
                             decision = probe(self, request, job_id, deepcopy(result), publish=publish, **options)
                         except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                             decision = dict(result, reasons=[*result['reasons'], str(exc)])
+                        except Exception as exc:
+                            # An unexpected error used to end this future with
+                            # the request still in flight and planning: the
+                            # request (and with a one-check window every other
+                            # request) then waited forever. It is a HOLD.
+                            decision = dict(result, reasons=[*result['reasons'], f'{type(exc).__name__}: {exc}'])
                         if decision is not None:
                             finish(decision)
 
@@ -4802,7 +4937,7 @@ class DistributedExecutor(ConcurrentExecutor):
                             lane = q3_dispatch_lane(request, request['method'])
                             self.live_readiness_grid_coordinates[key] = (*point, lane) if lane is not None else point
                     if self.controller_parallel:
-                        self.live_readiness_planning.add(key)
+                        self._mark_readiness_planning(key)
             if not blocking or future is None or eligible['eligible_host_ids']:
                 return deepcopy(eligible)
             while key in self.live_readiness_inflight and not self._user_stop_requested():

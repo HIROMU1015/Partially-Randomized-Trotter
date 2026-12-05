@@ -16,15 +16,38 @@ HINT_SECONDS = 30
 
 
 class ReadinessIOLane:
-    """Grow with successful saturated waves; back off on slow/failed I/O."""
+    """Grow with successful saturated waves; back off on slow/failed I/O.
+
+    Checks of different kinds (for example PR_DF and Trotter-PF requests)
+    have different uncongested service times. With ``kind`` the latency
+    reference is learned per kind, so an ordinary 50 s PR_DF dry check is not
+    mistaken for congestion of 12 s PF checks. Without it there is a single
+    reference, exactly as before.
+    """
+    # A check this far beyond the normal latency of its kind no longer holds
+    # the lane from other candidates (see straggler_seconds).
+    STRAGGLER_FACTOR = 2.
+    STRAGGLER_MIN_SECONDS = 30.
+
     def __init__(self, initial):
         self.window = max(1, initial)
         self.successes = 0
         self.latency_reference = None
-        self.slow_completions = 0
+        self.latency_references = {}
+        self.slow_completions = {}  # consecutive inflated completions per kind
         self.outstanding_after_backoff = 0
 
-    def observe(self, result, *, inflight, maximum):
+    def reference(self, kind=None):
+        return self.latency_reference if kind is None else self.latency_references.get(kind)
+
+    def straggler_seconds(self, kind=None):
+        """Elapsed time after which an in-flight check is a straggler, or None."""
+        reference = self.reference(kind)
+        if reference is None:
+            return None  # no measured normal latency: keep counting it
+        return max(self.STRAGGLER_MIN_SECONDS, self.STRAGGLER_FACTOR*reference)
+
+    def observe(self, result, *, inflight, maximum, kind=None):
         """Called under the controller lock; inflight includes this result."""
         old = self.window
         elapsed = result.get('readiness_seconds')
@@ -33,25 +56,33 @@ class ReadinessIOLane:
                    or 'timeout' in reason and 'readiness' in reason)
         measured = type(elapsed) in (int,float) and 0 <= elapsed < float('inf')
         saturated = inflight >= min(self.window,maximum)
-        slow = measured and elapsed >= 60  # ahead of the 90 s dry-check timeout
-        if (measured and self.latency_reference is not None and saturated
-                and elapsed >= max(10., 3*self.latency_reference)):
-            self.slow_completions += 1
+        reference = self.reference(kind)
+        # Ahead of the 90 s dry-check timeout. A kind whose normal latency is
+        # already close to 60 s is slow only well beyond its own reference.
+        slow = measured and elapsed >= (60 if kind is None or reference is None else max(60, 1.5*reference))
+        if (measured and reference is not None and saturated
+                and elapsed >= max(10., 3*reference)):
+            self.slow_completions[kind] = self.slow_completions.get(kind, 0)+1
         else:
-            self.slow_completions = 0
+            self.slow_completions[kind] = 0
         if measured and result.get('status') == 'PASS' and not slow:
-            if self.latency_reference is None:
-                self.latency_reference = elapsed
-            elif elapsed < 2*self.latency_reference:
+            if reference is None:
+                reference = elapsed
+            elif elapsed < 2*reference:
                 # Learn a fast service-time reference, not the overloaded
                 # times that caused demand to inflate the previous window.
-                self.latency_reference = .8*self.latency_reference + .2*elapsed
+                reference = .8*reference + .2*elapsed
+            if kind is None:
+                self.latency_reference = reference
+            else:
+                self.latency_references[kind] = reference
         if self.outstanding_after_backoff:
             self.outstanding_after_backoff -= 1
             return None
-        if timeout or slow or self.slow_completions>=2:
+        if timeout or slow or self.slow_completions[kind]>=2:
             self.window = max(1, (self.window+1)//2)
-            self.successes = self.slow_completions = 0
+            self.successes = 0
+            self.slow_completions.clear()
             # Do not contract repeatedly for failures from the same old wave.
             self.outstanding_after_backoff = max(0, inflight-1)
         elif result.get('status') == 'PASS' and type(elapsed) in (int,float) and 0 <= elapsed < 60:

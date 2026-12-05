@@ -911,6 +911,24 @@ def policy_used_bytes(policy,roots,*,timeout,excluded_paths=(),observations=None
 
 
 HISTORICAL_STORAGE_RECHECK = 1200
+# Start the replacement scan while the current ended-run subtotal is still
+# valid. The 1200 s lease itself is unchanged. Starting the renewal only at
+# expiry made every reader report STORAGE_USAGE_UNAVAILABLE for the whole
+# renewal (about two minutes in every ~21 minutes on the PBS molecules).
+HISTORICAL_RENEWAL_MIN_LEAD = 300
+
+
+def historical_renewal_lead(report):
+    """Seconds before HISTORICAL_STORAGE_RECHECK at which renewal starts.
+
+    Leave twice the last ended-run renewal plus one ordinary sample and a
+    scheduling margin, but never renew more often than every half lease.
+    """
+    def seconds(key):
+        value = (report or {}).get(key)
+        return value if type(value) in (int, float) and 0 <= value < float('inf') else 0
+    lead = 2*seconds('historical_renewal_seconds') + seconds('measurement_seconds') + 60
+    return int(min(HISTORICAL_STORAGE_RECHECK//2, max(HISTORICAL_RENEWAL_MIN_LEAD, lead)))
 
 
 def _historical_storage_measure(policy, identity, sample, *, timeout, observations):
@@ -978,7 +996,9 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
         # the historical subtotal without throwing away the split path.
         # Cross-scope hardlinks can overcount; the reserve check below
         # still selects a joint walk if that conservative sum is too high.
-        if age is not None:
+        # Renew inside the final lead of the lease, while readers can still
+        # use the previous subtotal; reuse never extends past the lease.
+        if age is not None and age < HISTORICAL_STORAGE_RECHECK-historical_renewal_lead(report):
             historical_epoch=time.time()-age
             subtotal = saved['bytes']
             if type(subtotal) is not int or subtotal < 0:
@@ -991,13 +1011,15 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
             # full walk now AND a second full walk on the next sample. The
             # exact joint walk remains mandatory near the hard reserve.
             old = {}
+            renewal_started = time.monotonic()
             subtotal = _parallel_used_bytes(binding,timeout=timeout,excluded_paths=(),observations=old)
             if generation() != binding:
                 return None
             clock=stamp()
             historical_epoch=clock['epoch']
             saved = dict(policy=identity,generation=binding,epoch=historical_epoch,clock=clock,
-                         bytes=subtotal,free_bytes=shutil.disk_usage(molecule).free,subtotals=old)
+                         bytes=subtotal,free_bytes=shutil.disk_usage(molecule).free,subtotals=old,
+                         renewal_seconds=time.monotonic()-renewal_started)
             atomic_json(cache,saved)
             historical_loss = max(0,free-saved['free_bytes'])
             reused = False
@@ -1017,6 +1039,9 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
         observations.update({name:dict(row,reused=reused) for name,row in saved['subtotals'].items()})
         observations[str(molecule)]['historical_subtotal_epoch'] = historical_epoch
         observations[str(molecule)]['historical_free_loss_bytes'] = loss
+        renewal = saved.get('renewal_seconds')
+        if type(renewal) in (int,float) and 0 <= renewal < float('inf'):
+            observations[str(molecule)]['historical_renewal_seconds'] = renewal
         return used,False  # Not an immutable or certified upper bound.
     except (OSError,ValueError,KeyError,TypeError):
         return None
@@ -2657,6 +2682,11 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                                   if 'historical_subtotal_epoch' in row]
                 if history_epochs:
                     measured.update(used_bytes_estimate=True,historical_subtotal_epoch=min(history_epochs))
+                    renewals = [row['historical_renewal_seconds'] for row in observations.values()
+                                if type(row.get('historical_renewal_seconds')) in (int,float)]
+                    if renewals:
+                        # Lets the sampler schedule the next renewal early.
+                        measured['historical_renewal_seconds'] = max(renewals)
                 if _cleanup_on_completion(policy) and type(measured.get('used_bytes')) is int:
                     growth = 0
                     try:

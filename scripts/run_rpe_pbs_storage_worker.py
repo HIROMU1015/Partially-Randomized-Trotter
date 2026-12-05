@@ -50,7 +50,35 @@ def storage_retry_delay(report):
     return max(60, min(900, seconds))
 
 
+def historical_renewal_scan_age(record, *, sample_seconds):
+    """Sample age at which the ended-run subtotal enters its renewal lead.
+
+    The renewal then runs while readers still use the previous, unexpired
+    subtotal. Returns None when the sample carries no historical subtotal.
+    """
+    report = (record or {}).get('report') or {}
+    historical, sampled = report.get('historical_subtotal_epoch'), (record or {}).get('sampled_epoch')
+    if (type(historical) not in (int, float) or type(sampled) not in (int, float)
+            or not 0 <= sampled-historical < float('inf')):
+        return None
+    try:
+        from trottertracks.rpe_worker_storage import HISTORICAL_STORAGE_RECHECK, historical_renewal_lead
+    except ImportError:
+        return None  # an older storage module keeps its original cadence
+    remaining = HISTORICAL_STORAGE_RECHECK-historical_renewal_lead(report)-(sampled-historical)
+    # One sample period past the threshold, so the scan observes the lead.
+    return max(sample_seconds, int(remaining)+sample_seconds)
+
+
 def next_storage_scan_age(record, *, max_age, sample_seconds, low_water_seconds=0):
+    """Scan before the low-water lease or the historical subtotal expires."""
+    due = _lease_storage_scan_age(record, max_age=max_age, sample_seconds=sample_seconds,
+                                  low_water_seconds=low_water_seconds)
+    renewal = historical_renewal_scan_age(record, sample_seconds=sample_seconds)
+    return due if renewal is None else min(due, renewal)
+
+
+def _lease_storage_scan_age(record, *, max_age, sample_seconds, low_water_seconds=0):
     """Keep low-water samples until safely before their existing expiry.
 
     Near the reclaim threshold positive samples keep the original cadence.
