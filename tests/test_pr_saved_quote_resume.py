@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 import json
+import subprocess
 import sys
 import tempfile
 import threading
@@ -137,6 +138,24 @@ class SavedQuotes(unittest.TestCase):
                     release.set()
                 self.assertEqual(leader.result(3), follower.result(3))
                 validate.assert_called_once()
+
+    def test_fixed_df_documents_use_one_git_reader_and_keep_canonical_fallback(self):
+        spec = importlib.util.spec_from_file_location('_df_batch_documents', ROOT/'scripts/pr_candidate_services.py')
+        service = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(service)
+        source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+        path = 'artifacts/validation_manifest.json'
+        raw = subprocess.check_output(['git', 'show', source+':'+path], cwd=ROOT)
+        fallback = object()
+        reader = SimpleNamespace(root=ROOT, document=lambda commit, name: fallback)
+        ordinary = reader.document
+        with patch.object(service.subprocess, 'Popen', wraps=subprocess.Popen) as publisher:
+            with service._batch_fixed_documents(reader):
+                self.assertEqual(reader.document(source, path), json.loads(raw))
+                self.assertIs(reader.document(source, 'synthetic-missing-document.json'), fallback)
+                self.assertEqual(reader.document(source, path), json.loads(raw))
+            publisher.assert_called_once()
+        self.assertIs(reader.document, ordinary)
 
     def test_df_extended_packet_checks_the_reissued_prefix_carrier(self):
         spec = importlib.util.spec_from_file_location('_df_horizon_service', ROOT/'scripts/pr_candidate_services.py')

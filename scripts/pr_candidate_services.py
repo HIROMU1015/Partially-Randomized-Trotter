@@ -5,8 +5,10 @@ Numerical signal and compile work is delegated to the separate fixed workers.
 """
 import argparse
 import ast
+from contextlib import contextmanager
 from copy import deepcopy
 from fractions import Fraction
+from functools import lru_cache
 import importlib.util
 import hashlib
 import json
@@ -147,6 +149,62 @@ def saved_packet_blobs(reader, inventory):
         return {}  # Report missing or invalid packets through the ordinary reader.
 
 
+@contextmanager
+def _batch_fixed_documents(reader):
+    """Use the fixed Reader's selectors and validation with one Git pack reader."""
+    original = getattr(reader, 'document', None)
+    root = getattr(reader, 'root', None)
+    if original is None or root is None:
+        yield
+        return
+    try:
+        git = subprocess.Popen(['git', 'cat-file', '--batch'], cwd=root,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    except OSError:
+        yield
+        return
+    usable = True
+
+    @lru_cache(maxsize=128)
+    def document(commit, path):
+        nonlocal usable
+        expression = commit + ':' + path
+        if (not usable or not fixed_locator(dict(commit=commit, path=path))
+                or any(c in expression for c in '\r\n\x00')):
+            return original(commit, path)
+        try:
+            git.stdin.write(expression.encode() + b'\n')
+            git.stdin.flush()
+            header = git.stdout.readline().split()
+            if len(header) == 3:
+                size = int(header[2])
+                if size < 0:
+                    raise ValueError('Invalid fixed Git blob size')
+                payload = git.stdout.read(size)
+                if len(payload) != size or git.stdout.read(1) != b'\n':
+                    raise ValueError('Truncated fixed Git blob')
+                if header[1] == b'blob':
+                    return json.loads(payload)
+            elif not header or header[-1] != b'missing':
+                usable = False
+        except (OSError, ValueError):
+            usable = False
+        return original(commit, path)
+
+    reader.document = document
+    try:
+        yield
+    finally:
+        reader.document = original
+        git.stdin.close()
+        git.stdout.close()
+        try:
+            git.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            git.kill()
+            git.wait()
+
+
 def _index_packet(entry, source, *, mixed_inventory):
     packet = entry.reader.read(source)
     # DF's fixed validator expects the assembled top-level means bundle.
@@ -241,26 +299,27 @@ def scope_df_saved_index(entry, configuration, *, cache_dir=None, scope=None):
     selected, alternatives, differences, first_records = {}, {}, {}, {}
     relevant_packets = []
     try:
-        for source in inventory:
-            packet_blob = blobs.get((source.get('commit'), source.get('path'))) if fixed_locator(source) else None
-            index = validated_packet_index(entry, source, cache_dir, scope, mixed_inventory=True,
-                                           packet_blob=packet_blob)
-            if wanted.keys() & index.keys():
-                relevant_packets.append(source)
-            for key, item in index.items():
-                if key not in wanted:
-                    continue
-                first = selected.setdefault(key, item)
-                evidence = alternatives.setdefault(key, [])
-                if item in evidence:
-                    continue
-                evidence.append(item)
-                if first['source'] != item['source']:
-                    if key not in first_records:
-                        first_records[key] = entry.reader.read(first['source'])
-                    fields = df_record_differences(first_records[key], entry.reader.read(item['source']))
-                    if fields:
-                        differences.setdefault(key, set()).update(fields)
+        with _batch_fixed_documents(entry.reader):
+            for source in inventory:
+                packet_blob = blobs.get((source.get('commit'), source.get('path'))) if fixed_locator(source) else None
+                index = validated_packet_index(entry, source, cache_dir, scope, mixed_inventory=True,
+                                               packet_blob=packet_blob)
+                if wanted.keys() & index.keys():
+                    relevant_packets.append(source)
+                for key, item in index.items():
+                    if key not in wanted:
+                        continue
+                    first = selected.setdefault(key, item)
+                    evidence = alternatives.setdefault(key, [])
+                    if item in evidence:
+                        continue
+                    evidence.append(item)
+                    if first['source'] != item['source']:
+                        if key not in first_records:
+                            first_records[key] = entry.reader.read(first['source'])
+                        fields = df_record_differences(first_records[key], entry.reader.read(item['source']))
+                        if fields:
+                            differences.setdefault(key, set()).update(fields)
     finally:
         entry.saved = inventory
         entry._index = None
@@ -536,6 +595,8 @@ def df_entry(tail_descriptor=None,saved_bundles=(),configuration=None,cache_dir=
                             for view in views)):
                 scope = dict(views=[subprocess.check_output(['git','rev-parse','HEAD'],cwd=view,text=True).strip()
                                     for view in views], descriptor=tail_descriptor,
+                             mapper=(configuration['spec'].get('A_release')
+                                     if max_width_api().selected(configuration) else None),
                              caller=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                              extension=hashlib.sha256((ROOT/'src/trottertracks/pr_df_descriptor_extension.py').read_bytes()).hexdigest(),
                              validated_metadata=entry.info)
