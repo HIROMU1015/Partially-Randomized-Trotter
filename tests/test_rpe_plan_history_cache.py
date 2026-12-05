@@ -371,6 +371,48 @@ class SavedHistoryDeltas(unittest.TestCase):
         self.assertFalse(refused)
         self.assertEqual((stats['cache_hits'], stats['validated_jobs']), (15, 1))
 
+    def test_history_rejects_incompatible_prdf_paths_before_checking_receipts(self):
+        self.executor = self.executor.for_method('PR_DF')
+        self.executor.routes = {'PR_DF': [self.rule]}
+        self.rule.update(kind='prdf_d2_common_entry', view='/current/view', interpreter='/current/python',
+                         contract_template={'commit': 'fixed', 'path': 'contract.json'},
+                         configurations={'cfg': dict(self.expected['cfg'],
+                             configuration={'commit': 'fixed', 'path': 'case.json'},
+                             signal_packet={'commit': 'fixed', 'path': 'signal.json'})})
+        jobs = [self.evidence(n) for n in range(1, 17)]
+        for job in jobs:
+            path = job/'REQUEST.json'
+            request = json.loads(path.read_bytes())
+            request['route'].update(view='/prior/view', interpreter='/prior/python')
+            path.write_text(json.dumps(request))
+
+        executor = ConcurrentExecutor.__new__(ConcurrentExecutor)
+        vars(executor).update(vars(self.executor))
+        executor.exploratory_cost = True
+        executor.prior_history_inventory = inventory = HistoryInventory()
+        self.addCleanup(inventory.close)
+        executor.retired_pbs_history_roots = set()
+        events = []
+        executor.log = lambda **event: events.append(event)
+        current_route = executor.prior_route_fields(self.rule, 'cfg')['route']
+
+        with patch.object(executor, '_prior_completed_receipt', wraps=executor._prior_completed_receipt) as receipt:
+            with patch.object(executor, 'prior_history_route_excluded', None):
+                expected, expected_refused, _ = self.cache.prior_records(executor, self.candidates, details=False)
+            self.assertFalse(expected)
+            self.assertEqual(len(expected_refused), 16)
+            self.assertEqual(receipt.call_count, 16)
+            receipt.reset_mock()
+            known, refused, stats = self.cache.prior_records(executor, self.candidates, details=False)
+            self.assertEqual((known, refused), (expected, expected_refused))
+            self.assertEqual(stats['lookup_timing']['route_early_rejections'], 16)
+            receipt.assert_not_called()
+            self.assertEqual(events[-1]['route_early_rejections'], 16)
+
+        executor.retired_pbs_history_roots = {self.prior.resolve()}
+        self.assertFalse(executor.prior_history_route_excluded(request, current_route, self.prior.resolve()))
+        self.assertTrue(executor.same_route(jobs[-1], 'cfg', request=request))
+
     def test_persistent_warm_results_exact_and_current_prices(self):
         self.evidence(4)
         self.evidence(5, O.FAIL)

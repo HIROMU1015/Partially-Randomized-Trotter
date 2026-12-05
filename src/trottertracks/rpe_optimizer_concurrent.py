@@ -652,6 +652,26 @@ class ConcurrentExecutor(O.Executor):
         except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.CalledProcessError):
             return False
 
+    def prior_history_route_excluded(self, request, current_route, resolved_root):
+        """Reject a PR-DF path mismatch before invoking the ownership reader."""
+        # The ordinary validator still decides every positive match. Keep its
+        # existing path-relocation exception for verified retired PBS roots.
+        if (getattr(self.prior_same_route, '__func__', None) is not ConcurrentExecutor.prior_same_route
+                or getattr(self.same_route, '__func__', None) is not O.Executor.same_route
+                or getattr(self.prior_route_fields, '__func__', None) is not O.Executor.prior_route_fields):
+            return False
+        previous_route = request.get('route') or {}
+        if previous_route.get('kind') != 'prdf_d2_common_entry' or current_route.get('kind') != 'prdf_d2_common_entry':
+            return False
+        if (resolved_root in getattr(self, 'retired_pbs_history_roots', ())
+                and previous_route.get('view_commit')
+                and previous_route['view_commit'] == current_route.get('view_commit')):
+            return False
+        # The exploratory comparison can resolve Git locators, but does
+        # not normalize these two scalar paths.
+        return any(isinstance(previous_route.get(field), str) and isinstance(current_route.get(field), str)
+                   and previous_route[field] != current_route[field] for field in ('interpreter', 'view'))
+
     @staticmethod
     def prior_export_record(job):
         from .rpe_pbs_offline import independent_q3_export_record

@@ -878,7 +878,7 @@ class HistoryCache:
         inventory = None if details else getattr(executor, 'prior_history_inventory', None)
         seeds = inventory.index_seeds(self, executor) if inventory is not None else ()
         validator = _validator(executor)
-        contexts, comparisons = {}, {}
+        contexts, current_routes, comparisons = {}, {}, {}
         known, refused = {}, []
         writes = {}
 
@@ -905,9 +905,13 @@ class HistoryCache:
                        header_seconds=0., marker_seconds=0., payload_seconds=0.,
                        candidate_metadata_seconds=0., stop_seconds=0., prefetch_seconds=0.,
                        export_owner_seconds=0., export_owner_batches=0, export_owner_grouped_jobs=0,
-                       route_seconds=0., validation_seconds=0., reuse_seconds=0., cost_seconds=0.)
+                       route_seconds=0., route_early_rejections=0,
+                       validation_seconds=0., reuse_seconds=0., cost_seconds=0.)
         export_reader = getattr(executor, 'prior_export_record', None)
         batch_exports = getattr(executor, 'prior_export_records', None)
+        early_route_rejection = None
+        if inventory is not None and executor.method == 'PR_DF':
+            early_route_rejection = getattr(executor, 'prior_history_route_excluded', None)
         if stopped is not None:
             stop_requested = stopped
 
@@ -961,6 +965,12 @@ class HistoryCache:
             timings['marker_seconds'] += time.monotonic() - began
             return signatures
 
+        def cache_context(cid):
+            data = _context(executor, cid)
+            if early_route_rejection is not None:
+                current_routes[cid] = data['route']
+            contexts[cid] = _json(dict(schema=SCHEMA, validator=validator, context=data))
+
         def prefetch(batch, headers, signatures):
             pending = {}
             if details or inventory is None:
@@ -987,7 +997,7 @@ class HistoryCache:
                             configuration_by_context[context] = old['context']['expected']['configuration_id']
                         cid = configuration_by_context[context]
                         if cid in ready and cid not in contexts:
-                            contexts[cid] = _json(dict(schema=SCHEMA, validator=validator, context=_context(executor, cid)))
+                            cache_context(cid)
                         if context == contexts.get(cid):
                             if batch_exports is not None:
                                 marks = dict(signatures[job])
@@ -1019,6 +1029,7 @@ class HistoryCache:
             return pending, owners
         for base in executor.prior_run_dirs:
             directory = Path(base) / 'jobs' / executor.method
+            resolved_root = None
             if inventory is None and not directory.exists():
                 continue
             if details:
@@ -1169,8 +1180,7 @@ class HistoryCache:
                     continue
                 try:
                     if cid not in contexts:
-                        contexts[cid] = _json(dict(schema=SCHEMA, validator=validator,
-                                                  context=_context(executor, cid)))
+                        cache_context(cid)
                     context = contexts[cid]
                     proposal = dict(configuration_id=cid, vector=O.interleave(request['N_X'], request['N_Y']),
                                     origin=request.get('origin', {}))
@@ -1211,6 +1221,13 @@ class HistoryCache:
                             stats['invalidated_jobs'] += 1
                         began = time.monotonic()
                         try:
+                            if early_route_rejection is not None:
+                                if resolved_root is None:
+                                    resolved_root = directory.parent.parent.resolve()
+                                if early_route_rejection(request, current_routes[cid], resolved_root):
+                                    timings['route_early_rejections'] += 1
+                                    refused.append(dict(job=str(job), reason='DIFFERENT_JOB_KEY_OR_ROUTE'))
+                                    continue
                             route_matches = (executor.job_dir(proposal).name == job.name
                                              and executor.prior_same_route(job, cid, request=request))
                         finally:
@@ -1283,7 +1300,7 @@ class HistoryCache:
         stats['cache_busy_open'] = self._busy_open
         stats['cache_busy_reads'] = self._busy_reads
         stats['cache_busy_writes'] = self._busy_writes
-        if inventory is not None and stats['wall_seconds'] >= 2:
+        if inventory is not None and (stats['wall_seconds'] >= 2 or timings['route_early_rejections']):
             executor.log(event='PRIOR_HISTORY_LOOKUP_TIMING', seconds=stats['wall_seconds'],
                          scanned=stats['scanned_jobs'], memory_hits=stats['memory_hits'],
                          cache_hits=stats['cache_hits'], validated=stats['validated_jobs'],
