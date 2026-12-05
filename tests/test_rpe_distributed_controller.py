@@ -1067,6 +1067,32 @@ class ControllerFailures(unittest.TestCase):
         self.assertTrue(all(not call.kwargs['blocking'] for call in calls))
         self.assertTrue(all(executor.store.row(view.job_dir(p).name) for p in (first, second)))
 
+    def test_independent_prefetch_can_check_inputs_before_a_prior_owner_blocks_the_claim(self):
+        executor = self.executor(controller_queue_first=True, live_q3_readiness=True,
+                                 independent_local_search=True, execution_hosts=['local'], work_conserving_search=True)
+        executor.state.budgets['PR_PAULI'] = 'UNLIMITED'
+        executor.live_readiness_workers = 2
+        view = executor.for_method('PR_PAULI')
+        first, second = self.proposal('old-owner'), self.proposal('standby')
+        old_job = self.run/'old'/'jobs'/'PR_PAULI'/view.job_dir(first).name
+        actions = []
+
+        def checked(request, job, *, prefetch=False, **kwargs):
+            if prefetch:
+                actions.append(('check', job))
+            return None
+
+        def prior(proposal, **kwargs):
+            actions.append(('prior', view.job_dir(proposal).name))
+            return old_job if proposal == first else None
+
+        with patch.object(view, '_eligibility_for', side_effect=checked), patch.object(view, 'prior_job', side_effect=prior):
+            view.prefetch_standby(first, [second])
+        first_id, second_id = (view.job_dir(p).name for p in (first, second))
+        self.assertEqual(actions[:3], [('check', first_id), ('check', second_id), ('prior', first_id)])
+        self.assertIsNone(executor.store.row(first_id))
+        self.assertIsNotNone(executor.store.row(second_id))
+
     def test_coordinator_does_not_promote_q3_ahead_of_older_ready_preparation(self):
         from trottertracks.rpe_preparation_queue import normalize_preparation_request
         executor = self.executor(controller_queue_first=True, live_ready_refill=True, work_conserving_search=True)

@@ -141,6 +141,21 @@ def fixed_git_blob_sha(root, commit, path):
     return hashlib.sha256(subprocess.check_output(['git','show',locator],cwd=root)).hexdigest()
 
 
+def fixed_git_blob_hashes(root, locators):
+    """Verify current locator availability together and hash the exact blobs."""
+    keys = tuple(dict.fromkeys(locators))
+    batch = [key for key in keys if _can_batch_fixed_locator(*key)]
+    hashes = {}
+    if len(batch) > 1:
+        fixed_root = str(Path(root).resolve())
+        for key, object_id in _fixed_blob_locations(fixed_root, batch).items():
+            hashes[key] = _immutable_git_blob_sha(fixed_root, object_id)
+    for key in keys:
+        if key not in hashes:
+            hashes[key] = fixed_git_blob_sha(root, *key)
+    return hashes
+
+
 def input_hashes(root, request, cache=None):
     """Hash fixed locator blobs; selectors retain the original full input blob."""
     found = {}
@@ -173,16 +188,8 @@ def input_hashes(root, request, cache=None):
                     cache[dependency_key] = selected['spec']['split'].get('tail_dictionary')
                 visit(cache[dependency_key])
     missing = [key for key in found if key not in cache]
-    batch = [key for key in missing if _can_batch_fixed_locator(*key)]
-    if len(batch) > 1:
-        fixed_root = str(Path(root).resolve())
-        for (commit, path), object_id in _fixed_blob_locations(fixed_root, batch).items():
-            key = (commit, path)
-            cache[key] = dict(commit=commit, path=path, sha256=_immutable_git_blob_sha(fixed_root, object_id))
-    for commit, path in missing:
-        key = (commit, path)
-        if key not in cache:
-            cache[key] = dict(commit=commit, path=path, sha256=fixed_git_blob_sha(root, *key))
+    for (commit, path), sha in fixed_git_blob_hashes(root, missing).items():
+        cache[commit, path] = dict(commit=commit, path=path, sha256=sha)
     return [cache[key] for key in found]
 
 

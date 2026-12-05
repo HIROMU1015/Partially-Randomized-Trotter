@@ -1006,13 +1006,16 @@ class ConcurrentExecutor(O.Executor):
         base=self.run_dir/'jobs'/method
         return sum((d/'LAUNCH.json').exists()or(d/'STARTING.json').exists()for d in base.iterdir())if base.exists()else 0
 
-    def has_job(self,proposal,*,advisory=False):
+    def has_current_job(self,proposal):
         job=self.job_dir(proposal)
         with self.state.cv:
             task=self.state.tasks.get(job)
             queued=task is not None and task.status!='CANCELLED'
         return (queued or (job/'OUTCOME.json').exists() or (job/'LAUNCH.json').exists()
-                or self.prior_job(proposal,advisory=advisory) is not None or (job/'STARTING.json').exists())
+                or (job/'STARTING.json').exists())
+
+    def has_job(self,proposal,*,advisory=False):
+        return self.has_current_job(proposal) or self.prior_job(proposal,advisory=advisory) is not None
 
     def _enqueue(self,proposal,demand=False):
         job=self.job_dir(proposal);s=self.state
@@ -4807,6 +4810,13 @@ class DistributedExecutor(ConcurrentExecutor):
             # candidates together. A check does not create a reservation.
             proposals = list(proposals)
             candidates = ([choice] if choice is not None else []) + proposals
+            overlap_history = (self._independent_local_host('local')
+                               and self.distributed.get('work_conserving_search') is True
+                               and self.state.budgets.get(self.method) == 'UNLIMITED')
+            # For independent PBS prepare the bounded wave while old owners
+            # are being checked. _enqueue still revalidates every owner that
+            # could block a real reservation.
+            already_known = self.has_current_job if overlap_history else self.has_job
             checked = 0
             for proposal in candidates:
                 with self.state.cv:
@@ -4815,7 +4825,7 @@ class DistributedExecutor(ConcurrentExecutor):
                             or not self._live_readiness_has_room()):
                         break
                 # An in-memory task already answers has_job without a ledger read.
-                if (self._standby_has_task(proposal) or self.has_job(proposal)
+                if (self._standby_has_task(proposal) or already_known(proposal)
                         or not self._candidate_preparation_ready(proposal)):
                     continue
                 route = self.route(proposal['configuration_id'])
@@ -6423,9 +6433,9 @@ class DistributedExecutor(ConcurrentExecutor):
     def launched(self, method):
         return self.store.counts(method, started_only=True)
 
-    def has_job(self, proposal, *, advisory=False):
+    def has_current_job(self, proposal):
         row = self.store.row(self.job_dir(proposal).name)
-        return (row is not None and row['state'] != 'CANCELLED') or super().has_job(proposal,advisory=advisory)
+        return (row is not None and row['state'] != 'CANCELLED') or super().has_current_job(proposal)
 
     def _task_release(self, request, host):
         reference = self.distributed.get('required_release')
@@ -8051,11 +8061,16 @@ class DistributedExecutor(ConcurrentExecutor):
         if row and self._technical_q3_waiting(row, job):
             return dict(status='DISPATCH_PENDING', reason='Q3_TECHNICAL_RECOVERY_PENDING',
                         job_id=job.name, calls=0)
-        has_job = self.has_job(proposal)
         with self.state.cv:
             revision = getattr(self.state, 'probe_revision', 0)
-            if (not has_job and not self._budget_reserved() and not self._demand_has_queue_room()):
-                return dict(status='DISPATCH_PENDING', reason='Q3_QUEUE_WINDOW_FULL', job_id=job.name, calls=0)
+            crowded = ((row is None or row['state'] == 'CANCELLED')
+                       and not self._budget_reserved() and not self._demand_has_queue_room())
+        # Normal enqueue already verifies prior ownership. Only check here
+        # when an existing owner would let this head pass a full queue.
+        if crowded and not self.has_job(proposal):
+            with self.state.cv:
+                if not self._budget_reserved() and not self._demand_has_queue_room():
+                    return dict(status='DISPATCH_PENDING', reason='Q3_QUEUE_WINDOW_FULL', job_id=job.name, calls=0)
         task = self._enqueue_demand(proposal)
         if task is _CHECK_PENDING or (task and not task.event.is_set()):
             return dict(status='DISPATCH_PENDING', reason='Q3_PREFLIGHT_OR_RESULT_PENDING',

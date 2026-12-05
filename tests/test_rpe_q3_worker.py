@@ -1246,6 +1246,31 @@ def test_fixed_git_blob_cache_keeps_full_sha_and_resolves_locator():
     assert Q._immutable_git_blob_sha.cache_info().hits==1
 
 
+def test_assignment_verifies_fixed_inputs_with_one_git_locator_read(tmp_path, monkeypatch):
+    import pytest
+    from trottertracks import rpe_q3_coordinator as Q
+    profile, assignment = fixture(str(tmp_path))
+    commit = assignment['source_manifest']['commit']
+    paths = ['AGENTS.md', 'PROJECT_MAP.md']
+    assignment['input_hashes'] = [
+        dict(commit=commit, path=path, sha256=hashlib.sha256(subprocess.check_output(
+            ['git', 'show', commit + ':' + path], cwd=ROOT)).hexdigest()) for path in paths
+    ]
+    original = Q._fixed_blob_locations
+    calls = []
+    def resolve(root, locators):
+        calls.append(tuple(locators))
+        return original(root, locators)
+    monkeypatch.setattr(Q, '_fixed_blob_locations', resolve)
+    assert W.validate_assignment(profile, assignment)['request_id'] == assignment['job_id']
+    assert calls == [tuple((commit, path) for path in paths)]
+    assignment['input_hashes'][1]['sha256'] = '0' * 64
+    with pytest.raises(ValueError, match='Fixed input hash differs: PROJECT_MAP.md'):
+        W.validate_assignment(profile, assignment)
+    with pytest.raises(Q.FixedGitBlobMissing, match='missing'):
+        Q.fixed_git_blob_hashes(ROOT, [(commit, paths[0]), (commit, 'missing')])
+
+
 def test_native_overlay_import_check_rejects_stale_bound_attribute():
     import run_rpe_native_worker_overlay as overlay
     from trottertracks import rpe_host_profiles as profiles,rpe_q3_timing as timing
@@ -1342,6 +1367,7 @@ def test_legacy_overlay_missing_new_hash_helpers_still_checks_fixed_content(tmp_
     blob=subprocess.check_output(['git','show',commit+':'+path],cwd=ROOT)
     assignment['input_hashes']=[dict(commit=commit,path=path,sha256=hashlib.sha256(blob).hexdigest())]
     monkeypatch.delattr(W.Preparation,'fixed_file_sha')
+    monkeypatch.delattr(Q,'fixed_git_blob_hashes')
     monkeypatch.delattr(Q,'fixed_git_blob_sha')
     assert W.validate_assignment(profile,assignment)['request_id']==assignment['job_id']
     assignment['input_hashes'][0]['sha256']='0'*64

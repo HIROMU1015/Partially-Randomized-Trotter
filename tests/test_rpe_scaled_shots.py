@@ -439,6 +439,32 @@ class ScaleTests(unittest.TestCase):
             if budget is None:
                 self.assertEqual(waves[-1], [])  # retire unclaimed, obsolete allocations at exhaustion
 
+    def test_standby_ranks_from_current_jobs_before_checking_the_selected_history(self):
+        policy = S.settings(dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False))
+        candidates = [self.candidate(str(i), [i, i]) for i in range(1, 20)]
+        search = dict(scaled_shots=policy, work_conserving_search=True, lookahead=2)
+        history_checks = []
+        offers = []
+        def free(proposal):
+            history_checks.append(proposal['configuration_id'])
+            return proposal['configuration_id'] == '19'
+        def submit(head, standby):
+            if head is not None:
+                offers.append((head['configuration_id'], list(history_checks)))
+        S.run('PR_PAULI', candidates, {}, None, search, TAU, None, free=free,
+              reservation_free=lambda row: row['configuration_id'] == '19', submit_standby=submit,
+              answer_now=lambda proposal: dict(status='STOP_REQUESTED'))
+        self.assertEqual(offers, [('19', [])])
+
+        # A finite budget still checks which older proposals may be recovered
+        # at the cap. The ranking-only hint may never deny that recovery.
+        history_checks.clear()
+        selected = []
+        S.run('PR_PAULI', candidates, {}, None, search, TAU, 1, spent=1, free=free,
+              reservation_free=lambda row: False,
+              answer_now=lambda proposal: selected.append(proposal['configuration_id']))
+        self.assertEqual(selected, ['19'])
+
     def test_short_q3_preference_interleaves_configurations_and_keeps_circuit_minimum(self):
         for historical in (False, True):
             with self.subTest(historical=historical):

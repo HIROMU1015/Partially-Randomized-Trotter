@@ -301,13 +301,23 @@ def validate_assignment(profile, assignment, *, runtime_cache=None):
         if not path.is_file() or getattr(Preparation,'fixed_file_sha',
             lambda p:hashlib.sha256(p.read_bytes()).hexdigest())(path)!=expected:
             raise ValueError('Worker SOURCE hash differs: ' + name)
-    for locator in assignment.get('input_hashes', []):
-        safe_relative(locator['path'])
+    hashes = assignment.get('input_hashes', [])
+    if hashes:
         from . import rpe_q3_coordinator as coordinator
-        fixed_git_blob_sha=getattr(coordinator,'fixed_git_blob_sha',
-            lambda root,commit,path:hashlib.sha256(subprocess.check_output(['git','show',commit+':'+path],cwd=root)).hexdigest())
-        if fixed_git_blob_sha(root,locator['commit'],locator['path']) != locator['sha256']:
-            raise ValueError('Fixed input hash differs: ' + locator['path'])
+        keys = [(row['commit'], row['path']) for row in hashes]
+        for _, path in keys:
+            safe_relative(path)
+        if verify_batch := getattr(coordinator, 'fixed_git_blob_hashes', None):
+            observed = verify_batch(root, keys)
+        else:
+            # Older pinned coordinators still support the per-locator path.
+            verify_one = getattr(coordinator, 'fixed_git_blob_sha',
+                lambda root, commit, path: hashlib.sha256(subprocess.check_output(
+                    ['git', 'show', commit + ':' + path], cwd=root)).hexdigest())
+            observed = {key: verify_one(root, *key) for key in keys}
+        for key, locator in zip(keys, hashes, strict=True):
+            if observed[key] != locator['sha256']:
+                raise ValueError('Fixed input hash differs: ' + locator['path'])
     resolved = resolve_hchain_q3(deepcopy(request), profile)
     rule = resolved['route']
     rule['interpreter'] = profile['interpreter']

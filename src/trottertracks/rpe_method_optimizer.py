@@ -2245,10 +2245,15 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 with (ThreadPoolExecutor(max_workers=1 + history_lanes if stream_initial else 1, thread_name_prefix='rpe-ready-history')
                       if parallel_history else nullcontext()) as history_pool:
                     from .rpe_q3_recovery import recovery_result_check
+                    current_job = getattr(ex, 'has_current_job', None) if executor is not None else None
+                    reservation_free = None
+                    if history_io is not None and budget is None and current_job is not None:
+                        reservation_free = lambda p: (p['configuration_id'], p['vector']) in table or current_job(p)
                     leverage_sink = (getattr(ex, 'q3_incumbent_leverage_sink', lambda: None)()
                                      if executor is not None else None)
                     result = scaled.run(name, cands, knowledge, answer, search, threshold, budget,
                                         spent=spent, free=free, science_approved=science_approved,
+                                        reservation_free=reservation_free,
                                         method_scope=method_scope, refresh_ready=refresh_ready, submit_standby=submit_standby,
                                         await_ready=await_ready if parallel_history else None,
                                         answer_now=answer_now, await_dispatch=await_dispatch,

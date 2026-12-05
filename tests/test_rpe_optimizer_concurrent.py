@@ -644,6 +644,38 @@ def test_advisory_wait_does_not_recompute_on_every_telemetry_notification():
     assert 1<=len(calls)<=3
 
 
+def test_answer_now_checks_old_ownership_only_when_the_queue_is_full():
+    queued = []
+    owner_checks = []
+    queue_has_room = True
+    def has_job(proposal):
+        owner_checks.append(proposal)
+        return False
+    def enqueue(proposal):
+        queued.append(proposal)
+        return C._CHECK_PENDING
+    ex = types.SimpleNamespace(
+        state=types.SimpleNamespace(cv=threading.Condition()),
+        store=types.SimpleNamespace(row=lambda job_id: None),
+        _user_stop_requested=lambda: False,
+        _wait_candidate_preparation=lambda *_, **__: None,
+        route=lambda cid: {},
+        job_dir=lambda proposal: Path('job'),
+        _budget_reserved=lambda: False,
+        _demand_has_queue_room=lambda: queue_has_room,
+        has_job=has_job,
+        _enqueue_demand=enqueue,
+    )
+    proposal = dict(configuration_id='fixture')
+    assert C.DistributedExecutor.answer_now(ex, proposal)['reason'] == 'Q3_PREFLIGHT_OR_RESULT_PENDING'
+    assert queued == [proposal]
+    assert owner_checks == []
+    queue_has_room = False
+    assert C.DistributedExecutor.answer_now(ex, proposal)['reason'] == 'Q3_QUEUE_WINDOW_FULL'
+    assert queued == [proposal]
+    assert owner_checks == [proposal]
+
+
 def test_finished_prior_owner_memo_revalidates_changed_receipts_and_respects_new_holds(tmp_path):
     from trottertracks.rpe_plan_history_cache import HistoryInventory
     from types import SimpleNamespace

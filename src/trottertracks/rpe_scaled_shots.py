@@ -506,7 +506,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         refresh_completions=None, answer_now=None, await_dispatch=None,
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
-        rollover_requested=None):
+        rollover_requested=None, reservation_free=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -704,8 +704,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             return (*short_q3_order(row), *order)
         return order
 
+    # On a streaming history path ranking may use already-known work. Keep
+    # the full lookup for the selected head, recovery, and scientific pruning.
+    rank_free = reservation_free if reservation_free is not None and budget is None and step_limit is None else free
+
     def reservation_priority(row):
-        return (row['configuration_id'], row['vector']) in yielded, free is None or not free(row)
+        return (row['configuration_id'], row['vector']) in yielded, rank_free is None or not rank_free(row)
 
     walk = None
     lookahead_holds = {}
@@ -1112,19 +1116,20 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         # budget. At the cap, keep collecting existing jobs ahead of new work.
         capped = budget is not None and spent + used >= budget
         choice = next((r for r in proposals if not capped or (free is not None and free(r))), proposals[0])
-        is_free = free is not None and free(choice)
+        can_read_early = balance_horizons and answer_now is not None
+        is_free = free is not None and (capped or can_read_early) and free(choice)
         if flagged_stop is not None and flagged_stop():
             pending = choice
             requested_stop = 'USER_REQUESTED_STOP'
             break
-        if not is_free and budget is not None and spent + used >= budget:
+        if not is_free and capped:
             pending = choice
             break
         # A saved/free head can expose the next cheap allocation in its
         # series. Do not fill the bounded standby queue with expensive work
         # before reading that immediate result. Owned but still running
         # heads keep the ordinary work-conserving standby path.
-        early_answer = balance_horizons and is_free and answer_now is not None
+        early_answer = can_read_early and is_free
         answer = answer_now(choice) if early_answer else None
         revealed_head = (early_answer and answer is not None and
                          answer.get('status') in evaluated)
