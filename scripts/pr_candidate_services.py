@@ -147,24 +147,7 @@ def saved_packet_blobs(reader, inventory):
         return {}  # Report missing or invalid packets through the ordinary reader.
 
 
-def validated_packet_index(entry, source, cache_dir, scope, *, mixed_inventory=False, packet_blob=None):
-    entry.saved = [source]
-    entry._index = None
-    path = None
-    if cache_dir is not None and fixed_locator(source):
-        cache_dir = Path(cache_dir)
-        key = hashlib.sha256(json.dumps([scope, source], sort_keys=True).encode()).hexdigest()
-        path = cache_dir / (key + '.json')
-        try:
-            saved = json.loads(path.read_bytes())
-            if saved['key'] != key or not isinstance(saved['index'], dict):
-                saved = None
-        except (OSError, ValueError, TypeError, KeyError):
-            saved = None
-        # Only a packet previously validated in this exact fixed scope can
-        # bypass loading its full envelope. Missing blobs still fail normally.
-        if packet_blob is not None and saved is not None and saved.get('packet_blob') == packet_blob:
-            return saved['index']
+def _index_packet(entry, source, *, mixed_inventory):
     packet = entry.reader.read(source)
     # DF's fixed validator expects the assembled top-level means bundle.
     # Pauli packets use a different envelope and must not reach that validator
@@ -178,7 +161,7 @@ def validated_packet_index(entry, source, cache_dir, scope, *, mixed_inventory=F
         if mixed_inventory and (method in ('PR_PAULI', 'FULL_PF', 'TRUNCATED_PF')
                 or (method is None and (schema == 'PAULI_SIGNAL_PACKET_V1'
                     or re.fullmatch(r'A_PAULI_LD\d+_ALL_ROUND_SIGNAL_HANDOFF', kind)))):
-            return {}
+            return {}, True
     if (not isinstance(packet, dict) or 'PAULI' in labels
             or packet.get('method') in ('FULL_PF', 'TRUNCATED_PF')
             or not isinstance(packet.get('configuration_source'), dict)
@@ -187,29 +170,64 @@ def validated_packet_index(entry, source, cache_dir, scope, *, mixed_inventory=F
         raise ValueError('DF_SAVED_BUNDLE_EXPECTED: saved_df_bundles requires a DF bundle with configuration_source and top-level means: '+str(source))
     if any('df_closure_screening' in ((mean.get('uncertainty') or {}).get('numerical_observations') or {})
            for mean in packet['means']):
-        return {}
+        return {}, True
     if any('horizon_origin' in mean for mean in packet['means']):
-        return index_reissued_df_packet(entry, source, packet)
-    if path is None:
-        return entry.saved_index()
-    if saved is not None and saved.get('packet_blob') == packet_blob:
-        return saved['index']
+        return index_reissued_df_packet(entry, source, packet), False
     index = entry.saved_index()
-    if not (fixed_locator(packet['configuration_source'])
-            and all(fixed_locator(mean['source']) for mean in packet['means'])):
+    fixed = (fixed_locator(packet['configuration_source'])
+             and all(fixed_locator(mean['source']) for mean in packet['means']))
+    return index, fixed
+
+
+def _read_packet_index(path, key, packet_blob):
+    try:
+        saved = json.loads(path.read_bytes())
+        if saved['key'] == key and saved['packet_blob'] == packet_blob and isinstance(saved['index'], dict):
+            return saved['index']
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def validated_packet_index(entry, source, cache_dir, scope, *, mixed_inventory=False, packet_blob=None):
+    entry.saved = [source]
+    entry._index = None
+    if cache_dir is None or packet_blob is None or not fixed_locator(source):
+        return _index_packet(entry, source, mixed_inventory=mixed_inventory)[0]
+
+    cache_dir = Path(cache_dir)
+    scope_key = hashlib.sha256(json.dumps([scope, mixed_inventory], sort_keys=True).encode()).hexdigest()
+    key = hashlib.sha256(json.dumps([scope_key, source], sort_keys=True).encode()).hexdigest()
+    path = cache_dir / (key + '.json')
+    if (index := _read_packet_index(path, key, packet_blob)) is not None:
         return index
     try:
+        import fcntl
         cache_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode='w', dir=cache_dir, delete=False) as out:
+        lock = (cache_dir / (scope_key + '.lock')).open('a+b')
+    except (ImportError, OSError):
+        return _index_packet(entry, source, mixed_inventory=mixed_inventory)[0]
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError:
+            return _index_packet(entry, source, mixed_inventory=mixed_inventory)[0]
+        # Share validation of the same immutable packet across candidate plans.
+        if (index := _read_packet_index(path, key, packet_blob)) is not None:
+            return index
+        index, cacheable = _index_packet(entry, source, mixed_inventory=mixed_inventory)
+        if cacheable:
             try:
-                json.dump(dict(key=key, index=index, packet_blob=packet_blob), out, allow_nan=False)
-                out.flush()
-                Path(out.name).replace(path)
-            finally:
-                Path(out.name).unlink(missing_ok=True)
-    except OSError:
-        pass  # The original fixed validation remains authoritative.
-    return index
+                with tempfile.NamedTemporaryFile(mode='w', dir=cache_dir, delete=False) as out:
+                    try:
+                        json.dump(dict(key=key, index=index, packet_blob=packet_blob), out, allow_nan=False)
+                        out.flush()
+                        Path(out.name).replace(path)
+                    finally:
+                        Path(out.name).unlink(missing_ok=True)
+            except OSError:
+                pass  # The fixed validation completed; only caching failed.
+        return index
 
 
 def scope_df_saved_index(entry, configuration, *, cache_dir=None, scope=None):
