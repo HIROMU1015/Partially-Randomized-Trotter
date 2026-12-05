@@ -342,8 +342,9 @@ def resolve(config, requested):
             raise ValueError("Use nonnegative task budgets or UNLIMITED")
         verify_adaptive_adapter_profiles(settings,distributed,prep,methods,plan=plan)
         max_steps = stop.get("max_steps_per_method", spec.get("max_steps_per_method", 100000))
-        if type(max_steps) is not int or max_steps < 1:
-            raise ValueError("A positive optimization step limit is required")
+        if (max_steps is not None or "max_steps_per_method" in stop) and (
+                type(max_steps) is not int or max_steps < 1):
+            raise ValueError("An explicit optimization step limit must be a positive integer")
         policy = scaled.settings(dict(frozen["scaled_shots"], M=[frozen["M"]]))
         if "adaptive_shots" in scope:
             if type(scope["adaptive_shots"]) is not bool:

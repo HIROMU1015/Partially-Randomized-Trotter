@@ -126,7 +126,7 @@ def round_template(prior, source, code, inputs):
         distributed.pop(field, None)
     return dict(round_id='H4_DF10_SHARED', executor=dict(scheduler='concurrent', distributed=distributed),
                 max_new_q3_per_method=old['max_new_q3_per_method'],
-                max_steps_per_method=old['max_steps_per_method'] or 100000)
+                max_steps_per_method=old['max_steps_per_method'])
 
 
 def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibration_max_m):
