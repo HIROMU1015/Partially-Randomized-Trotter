@@ -2,7 +2,7 @@
 
 import argparse
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from fractions import Fraction
 import hashlib
@@ -107,7 +107,8 @@ def declared_provider_contract(binding, contract):
     required={'system','rank','packages'}
     optional={'openblas_coretype','provider_directory','entry_module','worker_module','priority_function',
               'startup_source_files','startup_asset_files','signal_phase_cache_policy','saved_preparation_export','startup_prefixes',
-              *EVALUATION.EXPLORATORY_SIGNAL_RECIPES, 'h4_signal_request_index', 'h4_scoped_pr_df_requests'}
+              *EVALUATION.EXPLORATORY_SIGNAL_RECIPES, 'h4_signal_request_index', 'h4_scoped_pr_df_requests',
+              'horizon_risk_source'}
     if not isinstance(contract,dict) or not required<=contract.keys() or set(contract)-required-optional:
         raise ValueError('H-chain provider contract must declare system, rank and runtime packages')
     if (not isinstance(contract['system'],str) or not contract['system']
@@ -143,6 +144,8 @@ def declared_provider_contract(binding, contract):
                 raise ValueError('H4 signal request index must name a fixed PR-DF asset')
         if key == 'h4_scoped_pr_df_requests' and (value is not True or not contract.get('h4_signal_request_index')):
             raise ValueError('H4 scoped PR-DF requests require a fixed signal input index')
+        if key == 'horizon_risk_source' and value != EVALUATION.M13_RISK:
+            raise ValueError('Unsupported fixed scoped horizon risk SOURCE')
         if key=='saved_preparation_export':
             if (not isinstance(value,dict) or set(value)!={'path','key_prefix','hash_field'}
                     or any(not isinstance(v,str) or not v for v in value.values())
@@ -180,6 +183,11 @@ def prepared_route(entry, price_path, *, owner, target, binding, interpreter, vi
         route['price_independent'] = True
     if provider_contract is not None:
         route['provider_contract']=declared_provider_contract(binding,provider_contract)
+    M = json.loads(bundle['configuration']['json'])['spec']['M']
+    if not EVALUATION.scoped_horizon(M, provider_contract or {}):
+        raise ValueError('Scoped Q3 horizon requires matching fixed evaluator support')
+    if M == 13:
+        route['horizon_risk_source'] = dict(EVALUATION.M13_RISK)
     if view is not None:
         route["view"] = str(view)
     return route
@@ -222,6 +230,8 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
             if closure[str(cell['m'])]['status'] not in ('UNMEASURED', 'WITHIN_STRICT_TOLERANCE'):
                 raise ValueError('Scoped Q3 requires a provider-bound allowance for a non-strict closure')
         signal_row = dict(m=cell['m'], candidate=cell, signal=raw['signal'])
+        if (diagnostics := raw.get('signal_diagnostics')) and diagnostics.get('head_unitarity_exceeds_tolerance'):
+            signal_row['signal_diagnostics'] = diagnostics
         if 'scoped_request' in raw:
             if method != 'PR_DF' or not (provider_contract or {}).get('h4_scoped_pr_df_requests'):
                 raise ValueError('Unexpected H4 scoped PR-DF signal receipt')
@@ -250,8 +260,9 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
 
 
 def same_prepared_inputs(cid, left, right):
-    if any((left.get('provider_contract') or {}).get(field) != (right.get('provider_contract') or {}).get(field)
-           for field in EVALUATION.EXPLORATORY_SIGNAL_RECIPES):
+    if (left.get('horizon_risk_source') != right.get('horizon_risk_source')
+            or any((left.get('provider_contract') or {}).get(field) != (right.get('provider_contract') or {}).get(field)
+                   for field in EVALUATION.EXPLORATORY_SIGNAL_RECIPES)):
         return False
     current, previous = (route['configurations'][cid] for route in (left, right))
     # A validated price registry does not alter the scientific inputs.
@@ -381,7 +392,8 @@ def request_inputs(request, *, expected_compiler=None, read_inline_input=None):
         raise ValueError("Scoped Q3 compiler differs from the current price contract")
     binding = config["spec"]["binding"]
     owner = route["scope_owner"]
-    if (type(M) is not int or M < 0 or not 0 < h < math.inf or not math.isfinite(target)
+    if (not EVALUATION.scoped_horizon(M, route.get('provider_contract') or {})
+            or not 0 < h < math.inf or not math.isfinite(target)
             or target != route["target_energy"] or binding != route["binding"]
             or not supported_binding(binding,route.get("provider_contract"))
             or signals["status"] != "SIGNAL_PACKETS_READY" or signals["scope_owner"] != owner
@@ -389,6 +401,10 @@ def request_inputs(request, *, expected_compiler=None, read_inline_input=None):
             or request["expected"]["configuration_id"] != cid
             or request["expected"].get("M", M) != M or request.get("origin", {}).get("M", M) != M):
         raise ValueError("Scoped Q3 inputs disagree on the candidate, binding or evaluation horizon")
+    risk_source = route.get('horizon_risk_source')
+    if (M == 13 and (risk_source != EVALUATION.M13_RISK or route.get('horizon_projection'))
+            or M <= 12 and 'horizon_risk_source' in route):
+        raise ValueError('Scoped Q3 request differs from the fixed horizon risk SOURCE')
     method_rows = signals["methods"][name]
     if (EVALUATION.signal_recipe(route.get('provider_contract') or {}, request['method'])
             and any(set(row['signal']) != {'raw'} for row in method_rows)):
@@ -417,6 +433,8 @@ def request_inputs(request, *, expected_compiler=None, read_inline_input=None):
         validate_request_price(request, bundle, config, signals, documents['registered_prices'], name, M)
     source = dict(view_commit=RISK_COMMIT, source_job=owner, signal_packet_sha256=signal_sha,
                   configuration_id=cid, evaluator="rpe_total_risk", route=KIND)
+    if risk_source is not None:
+        source['horizon_risk_source'] = risk_source
     identity = dict(configuration_id=cid, M=M, contract_matches=True,
                     allocation=[dict(m=m, N_X=n, N_Y=n) for m, n in enumerate(shots)])
     return name, method_rows, shots, h, target, source, identity
@@ -446,7 +464,7 @@ def validate_request_price(request, bundle, config, signals, registry, method, h
 
 
 @contextmanager
-def reuse_round_tables(risk):
+def reuse_round_tables(risk, horizon_bound=None):
     """Share exact count tables for the lifetime of one Q3 allocation."""
     build_table = risk.round_distribution
     tables = {}
@@ -466,11 +484,14 @@ def reuse_round_tables(risk):
             counts["reused"] += 1
         return tables[key]
 
-    with patch.object(risk, "round_distribution", round_distribution):
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(risk, "round_distribution", round_distribution))
+        if horizon_bound is not None:
+            stack.enter_context(patch.dict(horizon_bound.__globals__, round_distribution=round_distribution))
         yield counts
 
 
-def compute(job):
+def compute(job, *, horizon_bound=None):
     # Scoped Q3 evaluator from 9aa6d186b452, scripts/h6_fixed_run/q3-pilot/run_q3.py.
     name, rows, shots, source, workers, h, target = job
     from trottertracks import rpe_deterministic_risk as D, rpe_total_risk as R
@@ -508,10 +529,10 @@ def compute(job):
     spec = importlib.util.spec_from_file_location('_hchain_q3_round_tables', helper)
     acceleration = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(acceleration)
-    with reuse_round_tables(D) as tables:
-        with acceleration.parallel_good_transitions(D, workers) as enabled:
+    with reuse_round_tables(D, horizon_bound) as tables:
+        with acceleration.parallel_good_transitions(D, workers, horizon_bound) as enabled:
             print(f"Q3_PARTIAL_START parallel_closure={enabled}", flush=True)
-            partial = D._bound(entry, options)
+            partial = (horizon_bound or D._bound)(entry, options)
         print(f"Q3_PARTIAL_END elapsed={time.monotonic()-start:.1f}s", flush=True)
         with installed(workers=workers) as engine:
             total = R._total(entry, partial, options)
@@ -553,6 +574,8 @@ def outcome(request, proof):
     result_meta = {}
     if evaluation_policy := proof.get('source', {}).get('q3_evaluation_policy'):
         result_meta.update(q3_evaluation_policy=evaluation_policy, evaluator=proof['source']['evaluator'])
+    if risk_source := proof.get('source', {}).get('horizon_risk_source'):
+        result_meta['horizon_risk_source'] = risk_source
     return dict(request_id=request["request_id"], route=KIND, identity=proof["identity"],
                 status=status, MSE_lower=lower, MSE_upper=upper, scientific_evaluation_calls=1,
                 **result_meta)
@@ -581,10 +604,20 @@ def finite_support_result(kernel, name, rows, h, target, certificates=None):
     return dict(report, method=name, certificates=certificates)
 
 
-def run(request, output, mode):
+def run(request, output, mode, *, route_views=None):
     name, rows, shots, h, target, source, identity = request_inputs(request)
     kernel = None
     risk_loaded = False
+    horizon_bound = None
+    if risk_source := source.get('horizon_risk_source'):
+        fixed_risk_imports(request)
+        risk_loaded = True
+        from trottertracks import rpe_deterministic_risk as D
+
+        views = route_views if route_views is not None else request.get('route_views', {})
+        if risk_source['commit'] not in views:
+            raise ValueError('Scoped M=13 requires the fixed risk view on the assigned host')
+        horizon_bound = EVALUATION.fixed_m13_bound(D, views[risk_source['commit']])
     selected_policy = EVALUATION.request_policy(request)
     if selected_policy is not None:
         if request.get('origin', {}).get('kind') != 'RPE_SCALED_SHOTS_V1':
@@ -596,8 +629,9 @@ def run(request, output, mode):
         large = EVALUATION.large_workload(bounds)
         supported = large and candidate_kernel.supports(raw_rows)
         if supported:
-            fixed_risk_imports(request)
-            risk_loaded = True
+            if not risk_loaded:
+                fixed_risk_imports(request)
+                risk_loaded = True
             from trottertracks import rpe_deterministic_risk as D
             if candidate_kernel.supports_integer_scope(raw_rows, D, D.EXACT_AFFINE):
                 kernel = candidate_kernel
@@ -660,7 +694,8 @@ def run(request, output, mode):
         raise ValueError("Scoped Q3 requires a positive DP worker count")
     receipt = dict(request_id=request["request_id"], source=source, identity=identity)
     write(output / "HCHAIN_STARTED.json", receipt)
-    result = (compute((name, rows, shots, source, min(workers, affinity), h, target)) if kernel is None
+    result = (compute((name, rows, shots, source, min(workers, affinity), h, target),
+                      horizon_bound=horizon_bound) if kernel is None
               else finite_support_result(kernel, name, raw_rows, h, target))
     proof = dict(receipt, result=result)
     if format:
@@ -679,8 +714,10 @@ def main():
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("execute", "collect", "dry-check"), required=True)
+    parser.add_argument("--route-views", type=Path)
     args = parser.parse_args()
-    return run(read(args.request), args.output, args.mode)
+    return run(read(args.request), args.output, args.mode,
+               route_views=read(args.route_views) if args.route_views else None)
 
 
 if __name__ == "__main__":

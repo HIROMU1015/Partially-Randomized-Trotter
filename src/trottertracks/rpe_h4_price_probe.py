@@ -204,7 +204,7 @@ def compare(models, observation):
 def matched_campaign(plan, acquire):
     """Use two independent cohorts through the fixed H4 path-count interface."""
     from statistics import variance
-    from .rpe_hchain_matched_price import comparison, prediction_weights
+    from .rpe_hchain_matched_price import comparison, next_step, prediction_weights
 
     q9 = plan['holdouts'][0]
     initial = []
@@ -227,7 +227,7 @@ def matched_campaign(plan, acquire):
         models = fit_models(plan, calibration)
         latest = obtain(point, models, cohort=cohort)
         checks = {}
-        add_calibration = False
+        matched_variance = {}
         for axis in ('X', 'Y'):
             before = samples(calibration, axis)
             after = samples([*earlier, latest], axis)[tuple(point)]
@@ -237,10 +237,8 @@ def matched_campaign(plan, acquire):
                      for w, (p, values) in zip(weights, before.items(), strict=True)}
             checks[axis] = comparison(predict(models, *point, axis), sum(parts.values()), after,
                                       minimum_samples=min(len(after), *(len(v) for v in before.values())))
-            add_calibration |= (checks[axis]['grade'] == 'HOLD'
-                                and parts[(4, plan['matched_R'])] >= checks[axis]['validation_variance'])
-        grades = {c['grade'] for c in checks.values()}
-        grade = 'FAIL' if 'FAIL' in grades else 'HOLD' if 'HOLD' in grades else 'PASS'
+            matched_variance[axis] = parts[(4, plan['matched_R'])]
+        grade, add_calibration = next_step(checks, matched_variance)
         history.append(dict(status=grade, within=grade == 'PASS', checks=checks, point=point,
                             means_source=latest['means_source'], add_calibration=add_calibration))
         return latest

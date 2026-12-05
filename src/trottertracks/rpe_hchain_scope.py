@@ -79,11 +79,13 @@ def pbs_profiles(distributed, node_count):
 def verify_startup_contract(settings,plan,distributed):
     """Static declaration/placement check; no provider startup or leaf execution."""
     declaration=plan.get('provider_contract') or {}
-    from .rpe_q3_evaluation import EXPLORATORY_SIGNAL_RECIPES
+    from .rpe_q3_evaluation import EXPLORATORY_SIGNAL_RECIPES, scoped_horizon
+    if 'M' in plan['scope'] and not scoped_horizon(plan['scope']['M'], declaration):
+        raise ValueError('Scoped H-chain PLAN requires matching fixed evaluator support for its horizon')
     for field, recipe in EXPLORATORY_SIGNAL_RECIPES.items():
         if field in declaration and (declaration[field] != recipe or plan['binding'].get('system') != 'H4'
-                or settings.get('exploratory_cost') is not True or plan['scope']['M'] > 12):
-            raise ValueError('H4 raw signal recipes require a scoped exploratory run with M at most 12')
+                or settings.get('exploratory_cost') is not True):
+            raise ValueError('H4 raw signal recipes require a scoped exploratory run')
     if index := declaration.get('h4_signal_request_index'):
         from .rpe_h4_raw_inputs import signal_index_name, verify_scoped_index
 

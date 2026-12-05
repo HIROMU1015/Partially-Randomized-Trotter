@@ -1433,9 +1433,13 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
             c['kappa_value'] = kappa
         base_route = executor.route(original_id) if executor is not None and original_id and c['ready'] else None
         if problem.get('problem', {}).get('system') == 'H4' and original_M > 12:
+            from .rpe_q3_evaluation import M13_RISK, scoped_horizon
+
             fixed = (base_route or {}).get('horizon_risk_source')
             parent = (base_route or {}).get('horizon_parent')
-            if not (original_M == 13 and fixed and parent and c.get('source_configuration_id')
+            scoped = ((base_route or {}).get('kind') == 'hchain_scoped_q3' and fixed == M13_RISK
+                      and scoped_horizon(original_M, base_route.get('provider_contract') or {}))
+            if not (original_M == 13 and fixed and (scoped or parent and c.get('source_configuration_id'))
                     and (exploratory or len(c.get('prices') or ()) == 28)):
                 c['execution_needs'] = list(dict.fromkeys([*c.get('execution_needs', []),
                     'OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN']))

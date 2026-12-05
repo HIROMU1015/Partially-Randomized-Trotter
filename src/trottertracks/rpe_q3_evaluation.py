@@ -6,6 +6,10 @@ EXPLORATORY_RAW_RECIPE = 'H4_PR_DF_EXPLORATORY_RAW_V1'
 EXPLORATORY_PF_RECIPE = 'H4_PF_EXPLORATORY_RAW_V1'
 EXPLORATORY_SIGNAL_RECIPES = {'pr_df_signal_recipe': EXPLORATORY_RAW_RECIPE,
                               'pf_signal_recipe': EXPLORATORY_PF_RECIPE}
+M13_RISK = dict(commit='89fcde14f6ac5f4b97be234f9b0822091e7d9ac7',
+                path='src/trottertracks/rpe_deterministic_risk.py',
+                sha256='153f131b76aed35a0043eb60825b89fb62b6fcc616254d56b7a817712a376df3')
+M12_RISK_SHA256 = 'af472d0fdcc0bf797a2815e7d9a6b789b15be9c0e9285a89105109565e160091'
 # Use the existing finite-support cell budget and adopted count evaluator's
 # pair budgets as switching points, not as scientific shot limits.
 ROUND_WORK = 16384
@@ -24,6 +28,33 @@ def signal_recipe(contract, method):
         return contract.get('pr_df_signal_recipe')
     if method in ('FULL_PF', 'TRUNCATED_PF'):
         return contract.get('pf_signal_recipe')
+
+
+def scoped_horizon(M, contract):
+    return type(M) is int and (0 <= M <= 12 or M == 13 and contract.get('horizon_risk_source') == M13_RISK)
+
+
+def fixed_m13_bound(risk, view):
+    """Reuse the published 14-round bound with the baseline risk's globals."""
+    import ast
+    import hashlib
+    from pathlib import Path
+    import subprocess
+
+    if hashlib.sha256(Path(risk.__file__).read_bytes()).hexdigest() != M12_RISK_SHA256:
+        raise ValueError('M=13 requires the validated fixed baseline risk module')
+    view = Path(view).resolve()
+    if subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=view, text=True).strip() != M13_RISK['commit']:
+        raise ValueError('M=13 fixed risk SOURCE HEAD differs')
+    path = view / M13_RISK['path']
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != M13_RISK['sha256']:
+        raise ValueError('M=13 fixed risk SOURCE bytes differ')
+    function, = [node for node in ast.parse(raw).body
+                 if isinstance(node, ast.FunctionDef) and node.name == '_bound']
+    scope = dict(risk._bound.__globals__)
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), 'exec'), scope)
+    return scope['_bound']
 
 
 def policy(value):

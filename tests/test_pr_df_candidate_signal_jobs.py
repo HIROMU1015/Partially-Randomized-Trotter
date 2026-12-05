@@ -296,5 +296,26 @@ class ExploratoryRawSignalTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'RAW_OUTCOME_RANGE'):
                 provider.evaluate_exploratory_raw(ctx, job)
 
+    def test_raw_preparation_keeps_diagnostics_separate_from_signal_validity(self):
+        import numpy as np
+        from trottertracks import pr_rpe_signal_provider as provider
+        from trotterlib import rte
+
+        ctx = self.artificial_context()
+        job = self.artificial_job(ctx, 1, '2nd')
+        diagnostic = dict(operators=[np.eye(len(ctx.state))], maximum_head_unitarity=2e-9,
+                          log_B_per_outer=1000.)
+        with patch.object(provider, '_macros', return_value=(diagnostic, False)):
+            result = provider.evaluate_exploratory_raw(ctx, job)
+        self.assertEqual(result['signal_diagnostics'], dict(maximum_head_unitarity=2e-9,
+                                                            head_unitarity_exceeds_tolerance=True))
+        self.assertEqual(result['signal_closure']['status'], 'UNMEASURED')
+        with patch.object(provider, '_normalizer_log', side_effect=AssertionError('raw path used cumulative B')):
+            provider.evaluate_exploratory_raw(ctx, job)
+        new_context = self.artificial_context()
+        with patch.object(rte, 'finite_rte_distribution', return_value=SimpleNamespace(exact_finite_distribution=0.)):
+            with self.assertRaisesRegex(provider.NumericalFailure, 'Invalid raw signal normalizer'):
+                provider.evaluate_exploratory_raw(new_context, job)
+
 
 if __name__=='__main__':unittest.main(verbosity=2)

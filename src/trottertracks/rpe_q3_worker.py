@@ -286,6 +286,12 @@ def validate_assignment(profile, assignment, *, runtime_cache=None):
             raise ValueError('Route view HEAD differs')
         # Existing route check_source/metadata guards are additionally run by dry-check.
         rule['view'] = str(view)
+        if rule['kind'] == 'hchain_scoped_q3' and (risk := rule.get('horizon_risk_source')):
+            risk_commit = risk['commit']
+            risk_view = profile['route_views'].get(risk_commit)
+            if risk_view is None or head(Path(risk_view)) != risk_commit:
+                raise ValueError('Scoped horizon risk view differs from the assigned fixed SOURCE')
+            resolved['route_views'] = {risk_commit: str(Path(risk_view).resolve())}
     execution = resolved.setdefault('execution_profile', {})
     workers = profile.get('dp_workers')
     if workers is not None:

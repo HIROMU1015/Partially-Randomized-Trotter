@@ -3,6 +3,7 @@ import base64
 from fractions import Fraction
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -27,7 +28,8 @@ def write(path, data):
     return hashlib.sha256(raw).hexdigest()
 
 
-def prepared(tmp_path, cid, *, owner="fixture", horizon=0, raw_real=1.0, price_independent=False):
+def prepared(tmp_path, cid, *, owner="fixture", horizon=0, raw_real=1.0, price_independent=False,
+             provider_contract=None):
     inputs = tmp_path / cid
     inputs.mkdir()
     config, signals, prices = (inputs / name for name in ("configuration", "signals", "prices"))
@@ -49,9 +51,53 @@ def prepared(tmp_path, cid, *, owner="fixture", horizon=0, raw_real=1.0, price_i
     write(prices, dict(compiler="test", signal_packet_sha256=signals_sha,
                        methods={"PR-DF": dict(entry, axes=axes)}))
     route = hchain.prepared_route(entry, None if price_independent else prices, owner=owner, target=-1.0, binding=binding,
-                                  interpreter=sys.executable)
+                                  interpreter=sys.executable, provider_contract=provider_contract)
     shutil.rmtree(inputs)
     return route
+
+
+def test_scoped_q3_binds_fourteen_rounds_to_the_fixed_risk_source(tmp_path):
+    from trottertracks.rpe_hchain_scope import verify_startup_contract
+
+    risk = hchain.EVALUATION.M13_RISK
+    contract = dict(system='H8', rank=28, packages=dict(numpy='test', qiskit='test'),
+                    horizon_risk_source=dict(risk))
+    plan = dict(scope=dict(system='H8', M=13), binding=dict(system='H8'), provider_contract=contract)
+    verify_startup_contract({}, plan, {})
+    with pytest.raises(ValueError, match='matching fixed evaluator'):
+        verify_startup_contract({}, dict(plan, provider_contract={}), {})
+    with pytest.raises(ValueError, match='matching fixed evaluator'):
+        prepared(tmp_path, 'unqualified', horizon=13)
+    route = prepared(tmp_path, 'qualified', horizon=13, price_independent=True, provider_contract=contract)
+    request = dict(request_id='fixture', configuration_id='qualified', method='PR_DF',
+                   N_X=[1]*14, N_Y=[1]*14, expected=dict(configuration_id='qualified', M=13),
+                   cost=None, route=route)
+    _, rows, _, _, _, source, identity = hchain.request_inputs(request)
+    assert len(rows) == 14 and identity['M'] == 13 and source['horizon_risk_source'] == risk
+    with pytest.raises(ValueError, match='fixed horizon risk SOURCE'):
+        hchain.request_inputs(dict(request, route=dict(route, horizon_risk_source={})))
+
+    if view := os.environ.get('RPE_M13_FIXED_VIEW'):
+        from test_rpe_large_shot_bounds import FIXTURE
+
+        request['route']['view'] = str(FIXTURE)
+        request['origin'] = dict(kind='RPE_SCALED_SHOTS_V1', M=13)
+        request['execution_profile'] = dict(q3_evaluation_policy=hchain.EVALUATION.BOUNDED)
+        request_path, views_path = tmp_path/'REQUEST.json', tmp_path/'VIEWS.json'
+        write(request_path, request)
+        write(views_path, {risk['commit']: view})
+        output = tmp_path/'q3'
+        command = [sys.executable, '-B', str(ROOT/'scripts/run_rpe_optimizer_q3_job.py'),
+                   '--request', str(request_path), '--output', str(output), '--route-views', str(views_path)]
+        subprocess.run([*command, '--mode', 'dry-check'], check=True, timeout=30)
+        assert json.loads((output/'DRY_CHECK.json').read_bytes())['source']['horizon_risk_source'] == risk
+        subprocess.run([*command, '--mode', 'execute'], check=True, timeout=30)
+        before = (output/'OUTCOME.json').read_bytes()
+        result = json.loads(before)
+        assert result['identity']['M'] == 13 and result['horizon_risk_source'] == risk
+        assert result['MSE_lower'] is not None and result['MSE_upper'] is not None
+        subprocess.run([*command, '--mode', 'collect'], check=True, timeout=30)
+        assert (output/'OUTCOME.json').read_bytes() == before
 
 
 @pytest.mark.parametrize(('residual','allowance','reason'), [
@@ -1065,10 +1111,11 @@ def test_history_seal_version_pins_the_elided_acceptance_rules():
     import rpe_hchain_pbs_history as history
     from trottertracks import rpe_q3_coordinator as coordinator
     rules = (history._accepted_receipt, history._adopted_summary, history._same_bound_pair,
-             history.raw_history, hchain.request_inputs, hchain.validate_request_price,
+             history.raw_history, hchain.request_inputs, hchain.declared_provider_contract,
+             hchain.EVALUATION.scoped_horizon, hchain.validate_request_price,
              hchain.validate_raw_mean, hchain.EVALUATION.valid_raw_mean,
              hchain.INPUTS.hchain_q3_input_names, coordinator.verified_staged_result,
              optimizer.job_outcome)
-    pinned = {'hchain-pbs-history-seal-v4': '9de61f19753aa4d1b8d19a3f60e203597cb76a43f6bb8667caa1d63448860095'}
+    pinned = {'hchain-pbs-history-seal-v5': '217e3d0bf8858841edafe5c49de783dd44f1a333c01eeda103451004fc4e1745'}
     source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
     assert pinned.get(history.HISTORY_SEAL_VERSION) == source

@@ -117,11 +117,17 @@ def _macros(ctx,c,st,*,raw_only=False):
                 raise NumericalFailure('Finite-normalizer scope exhausted',dict(tau=tau,K=c['K']))
             b=finite_rte_distribution(tau,c['K']).exact_finite_distribution
             if cache is not None:cache[nkey]=b
-        try:
-            log_b = _normalizer_log(b, tau, c['K'])
-        except NumericalFailure as error:
-            error.observed.update(piece_index=len(pieces),signed_time=time,events=count,event_time=dt)
-            raise
+        if raw_only:
+            if not math.isfinite(b) or b < 1.0:
+                raise NumericalFailure('Invalid raw signal normalizer', dict(
+                    piece_index=len(pieces), signed_time=time, events=count, event_time=dt,
+                    tau=tau, normalizer=b if math.isfinite(b) else None))
+        else:
+            try:
+                log_b = _normalizer_log(b, tau, c['K'])
+            except NumericalFailure as error:
+                error.observed.update(piece_index=len(pieces),signed_time=time,events=count,event_time=dt)
+                raise
         # Existing paired-Taylor primitive, with physical A and dt. The
         # polynomial depends on dt*A; lambda is used by its sampling law.
         polynomial=finite_taylor_operator(tail['matrix'],dt,c['K'])
@@ -136,11 +142,15 @@ def _macros(ctx,c,st,*,raw_only=False):
             for factor in head:ops[index]=factor@ops[index]
             ops[index]=update@ops[index]
             for factor in reversed(head):ops[index]=factor@ops[index]
-        logs.append(count*log_b)
-        sensitivities.append(count*(math.log(math.nextafter(b,math.inf))-math.log(math.nextafter(b,0.))))
+        if not raw_only:
+            logs.append(count*log_b)
+            sensitivities.append(count*(math.log(math.nextafter(b,math.inf))-math.log(math.nextafter(b,0.))))
         pieces.append(dict(signed_time=time,events=count,event_time=dt,tau=tau,b=b))
-    packed=dict(operators=ops,log_B_per_outer=math.fsum(logs),pieces=pieces,
-        log_sensitivity_per_outer=math.fsum(sensitivities),maximum_head_unitarity=max(head_errors))
+    if raw_only and not all(math.isfinite(error) for error in head_errors):
+        raise NumericalFailure('Nonfinite raw signal head diagnostic', {})
+    packed=dict(operators=ops,pieces=pieces,maximum_head_unitarity=max(head_errors))
+    if not raw_only:
+        packed.update(log_B_per_outer=math.fsum(logs), log_sensitivity_per_outer=math.fsum(sensitivities))
     ctx.macros[key]=packed
     return packed,False
 
@@ -215,11 +225,6 @@ def _exploratory_raw_mean(ctx, candidate, structure, tail):
     q = candidate['q']
     with np.errstate(over='raise', invalid='raise', divide='raise'):
         macro, cache_hit = _macros(ctx, candidate, structure, raw_only=True)
-        if not 0 <= macro['maximum_head_unitarity'] <= 1e-9:
-            raise ValueError('HEAD_UNITARITY_GATE')
-        log_B = q * macro['log_B_per_outer']
-        if not 0 <= log_B <= math.log(float.fromhex('0x1.fffffffffffffp+1023')):
-            raise ValueError('B_OVERFLOW')
         [operator] = macro['operators']
         # Keep the binary64 projection layout and scalar phase of the fixed
         # provider while computing only the normalized branch.
@@ -233,6 +238,8 @@ def _exploratory_raw_mean(ctx, candidate, structure, tail):
     return dict(status='EXPLORATORY_RAW_MEAN', recipe=EXPLORATORY_RAW_RECIPE,
                 input_source=deepcopy(ctx.source), signal=dict(raw=raw),
                 signal_closure=closure_observation(), macro_cache_hit=cache_hit,
+                signal_diagnostics=dict(maximum_head_unitarity=macro['maximum_head_unitarity'],
+                    head_unitarity_exceeds_tolerance=macro['maximum_head_unitarity'] > 1e-9),
                 scalar_once=True, raw_corrected_independent_propagation=False)
 
 

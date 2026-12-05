@@ -49,6 +49,15 @@ def prediction_weights(design, rhs):
     return [sum(a * b for a, b in zip(row, normal_weights, strict=True)) for row in design]
 
 
+def next_step(checks, matched_variance):
+    """Use the same two-axis decision with either provider's fixed cohorts."""
+    grades = {checks[axis]['grade'] for axis in AXES}
+    grade = 'FAIL' if 'FAIL' in grades else 'HOLD' if 'HOLD' in grades else 'PASS'
+    calibrate = any(checks[axis]['grade'] == 'HOLD'
+                    and matched_variance[axis] >= checks[axis]['validation_variance'] for axis in AXES)
+    return grade, calibrate
+
+
 def progress(provider, plan, run, design):
     """Request only the next independent look within the frozen path count.
 
@@ -125,11 +134,8 @@ def progress(provider, plan, run, design):
         n = min(len(indices), *(len(paths) for _, paths in calibration))
         checks = {axis: comparison(predictions[axis], variances[axis], samples[axis], minimum_samples=n)
                   for axis in AXES}
-        grades = {check['grade'] for check in checks.values()}
-        status = 'FAIL' if 'FAIL' in grades else 'HOLD' if 'HOLD' in grades else 'VALIDATED'
-        more_calibration = any(check['grade'] == 'HOLD'
-                               and matched_variance[axis] >= check['validation_variance']
-                               for axis, check in checks.items())
+        grade, more_calibration = next_step(checks, matched_variance)
+        status = 'VALIDATED' if grade == 'PASS' else grade
         path = directory/(label + '.decision.json')
         provider.retain(path, dict(status=status, checks=checks, validation_sources=sources, prediction=str(forecast),
                                    prediction_sha256=provider.sha(forecast)))

@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 
 from .rpe_hchain_mapper import _frac
-from .rpe_q3_evaluation import EXPLORATORY_PF_RECIPE, EXPLORATORY_RAW_RECIPE
+from .rpe_q3_evaluation import EXPLORATORY_PF_RECIPE, EXPLORATORY_RAW_RECIPE, scoped_horizon
 
 H4_B0I_SCALAR_SOURCE = '5e6f9fd214631f7ce92fad0e9c0d273dfb479533'
 REQUEST_INDEX = 'H4_SIGNAL_REQUESTS.json'
@@ -44,9 +44,9 @@ def exploratory_plan(plan, requests, *, prefix_inputs=None):
     contract = plan['provider_contract']
     methods = {case['method'] for case in plan['cases']}
     if (plan['binding']['system'] != 'H4' or plan['scope']['system'] != 'H4'
-            or contract['system'] != 'H4' or not 0 <= plan['scope']['M'] <= 12 or not methods
+            or contract['system'] != 'H4' or not scoped_horizon(plan['scope']['M'], contract) or not methods
             or methods - {'PR_DF', 'FULL_PF', 'TRUNCATED_PF'}):
-        raise ValueError('Select a fixed H4 PLAN for Full PF, B0I or PR-DF, with M at most 12')
+        raise ValueError('Select a fixed H4 PLAN for Full PF, B0I or PR-DF with matching horizon support')
     raw_ids = {cell['id'] for case in plan['cases'] if case['method'] == 'PR_DF' for cell in case['rounds']}
     index = dict(binding=plan['binding'], requests=requests)
     if prefix_inputs is not None:

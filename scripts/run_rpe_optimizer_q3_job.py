@@ -59,10 +59,7 @@ PASS = 'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD'
 FAIL = 'MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD'
 VALIDATOR = dict(commit='cbc471c913072de45c25a0ed22d51dff8a9b7034', path='scripts/run_p7_s2_local_shot_search.py',
                  function='validate_result')
-M13_RISK = dict(commit='89fcde14f6ac5f4b97be234f9b0822091e7d9ac7',
-                path='src/trottertracks/rpe_deterministic_risk.py',
-                sha256='153f131b76aed35a0043eb60825b89fb62b6fcc616254d56b7a817712a376df3')
-M12_RISK_SHA256 = 'af472d0fdcc0bf797a2815e7d9a6b789b15be9c0e9285a89105109565e160091'
+M13_RISK = EVALUATION.M13_RISK
 M13_ROUTES = {('FULL_PF', 'pf_b_pf6'), ('TRUNCATED_PF', 'pf_b_pf6'),
               ('PR_DF', 'prdf_d2_common_entry'), ('PR_DF', 'prdf_d2_split')}
 DROP = {'allocation', 'label', 'price_terms', 'conditional_cost', 'generation', 'rule', 'budget', 'budget_name', 'aliases',
@@ -161,19 +158,7 @@ def horizon_supported(request, M):
 def extended_risk_bound(implementation, route_views):
     """Read the published science SOURCE and retain the existing route's globals."""
     risk = implementation.binding.Q.D
-    if hashlib.sha256(Path(risk.__file__).read_bytes()).hexdigest() != M12_RISK_SHA256:
-        raise ValueError('M=13 requires the validated fixed baseline risk module')
-    view = Path(route_views[M13_RISK['commit']]).resolve()
-    if subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=view, text=True).strip() != M13_RISK['commit']:
-        raise ValueError('M=13 fixed risk SOURCE HEAD differs')
-    raw = (view / M13_RISK['path']).read_bytes()
-    if hashlib.sha256(raw).hexdigest() != M13_RISK['sha256']:
-        raise ValueError('M=13 fixed risk SOURCE bytes differ')
-    function, = [node for node in ast.parse(raw).body
-                 if isinstance(node, ast.FunctionDef) and node.name == '_bound']
-    scope = dict(risk._bound.__globals__)
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(view / M13_RISK['path']), 'exec'), scope)
-    return risk, scope['_bound']
+    return risk, EVALUATION.fixed_m13_bound(risk, route_views[M13_RISK['commit']])
 
 
 @contextmanager
@@ -867,8 +852,11 @@ def main():
         # Load the scoped evaluator in a fresh interpreter with only its
         # selected risk checkout on the scientific import path.
         scoped = Path(__file__).with_name('rpe_hchain_q3.py')
-        os.execv(sys.executable, [sys.executable, '-B', str(scoped), '--request', str(a.request),
-                                  '--mode', a.mode, '--output', str(out)])
+        command = [sys.executable, '-B', str(scoped), '--request', str(a.request),
+                   '--mode', a.mode, '--output', str(out)]
+        if a.route_views:
+            command.extend(['--route-views', str(a.route_views)])
+        os.execv(sys.executable, command)
     name = 'OUTCOME.json' if a.mode != 'dry-check' else 'DRY_CHECK.json'
     M = horizon_of(request)
     if kind == 'artificial':
