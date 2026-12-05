@@ -1,6 +1,9 @@
+import gzip
 import json
+import os
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,6 +12,32 @@ from trottertracks import rpe_q3_coordinator, rpe_q3_retention
 from trottertracks.rpe_pbs_offline import OfflineSearch
 from trottertracks.rpe_q3_coordinator import digest, staged_result_digest, verified_staged_result
 from trottertracks.rpe_q3_retention import archive_accepted_proof, retained_proofs, restore_proof
+
+
+def test_gzip_allocation_is_measured_after_releasing_reserved_blocks(tmp_path, monkeypatch):
+    original = tmp_path/'HCHAIN_RESULT.json'
+    original.write_bytes(b'{"proof":[' + b'0,'*100000 + b'0]}')
+    archive = tmp_path/'proof.gz'
+    reserved = original.stat().st_blocks + 8
+    stat = Path.stat
+    truncate = os.ftruncate
+    sizes = []
+
+    def measured_blocks(path, *args, **kwargs):
+        if path.name.startswith('.q3-') and len(sizes) < 2:
+            return SimpleNamespace(st_blocks=reserved)
+        return stat(path, *args, **kwargs)
+
+    def record_size(fd, size):
+        truncate(fd, size)
+        sizes.append(size)
+
+    monkeypatch.setattr(Path, 'stat', measured_blocks)
+    monkeypatch.setattr(os, 'ftruncate', record_size)
+    assert rpe_q3_retention._publish_compressed(original, archive) is not None
+    assert sizes == [archive.stat().st_size + 1, archive.stat().st_size]
+    assert archive.stat().st_blocks < original.stat().st_blocks
+    assert gzip.decompress(archive.read_bytes()) == original.read_bytes()
 
 
 @pytest.mark.parametrize('name', ['RESULT.json', 'HCHAIN_RESULT.json'])

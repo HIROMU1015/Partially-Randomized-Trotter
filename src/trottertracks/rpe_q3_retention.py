@@ -141,7 +141,19 @@ def _publish_compressed(source, blob):
             if _identity(_regular(source)) != _identity(before):
                 raise ValueError('Q3 proof changed during compression')
             if tmp.stat().st_blocks >= before.st_blocks:
-                return None
+                compressed_size = output.tell()
+                if compressed_size >= before.st_blocks * 512:
+                    return None
+                # Some shared filesystems retain speculative allocation past
+                # EOF. Force a size change on the closed gzip before measuring.
+                output.close()
+                with tmp.open('r+b') as staged:
+                    os.ftruncate(staged.fileno(), compressed_size + 1)
+                    os.fsync(staged.fileno())
+                    os.ftruncate(staged.fileno(), compressed_size)
+                    os.fsync(staged.fileno())
+                if tmp.stat().st_blocks >= before.st_blocks:
+                    return None
             os.replace(tmp, blob)
             _sync_directory(blob.parent)
         finally:
