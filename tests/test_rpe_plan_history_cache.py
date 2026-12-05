@@ -412,7 +412,9 @@ class SavedHistoryDeltas(unittest.TestCase):
                 expected, expected_refused, _ = self.cache.prior_records(executor, self.candidates, details=False)
             self.assertFalse(expected)
             self.assertEqual(len(expected_refused), 16)
-            self.assertEqual(receipt.call_count, 16)
+            # The ordinary rebinding path also rejects a different fixed
+            # route before accessing the per-job receipt hashes.
+            receipt.assert_not_called()
             receipt.reset_mock()
             known, refused, stats = self.cache.prior_records(executor, self.candidates, details=False)
             self.assertEqual((known, refused), (expected, expected_refused))

@@ -84,6 +84,55 @@ def records(path):
 
 
 class WidthOverlap(unittest.TestCase):
+    def test_independent_width_startup_warms_preparation_history_during_installation(self):
+        with tempfile.TemporaryDirectory(prefix='pr-width-warm-history-') as tmp:
+            args, Driver, _ = setup(tmp, True)
+            spec_path = Path(tmp)/'ROUND.json'
+            spec = json.loads(spec_path.read_text())
+            spec['search_overrides']['controller_parallel'] = True
+            F.write(spec_path, spec)
+            warming, installing, stopped = (threading.Event() for _ in range(3))
+
+            class WarmDriver(Driver):
+                def batch(self, prepare_during=False):
+                    comp = self.completion_api()
+                    if not hasattr(comp, 'prefetch_preparation_history'):
+                        original_install = comp.install
+                        comp.prefetch_install_inputs = lambda *_: None
+                        comp.installation_base = lambda *_: {}
+                        comp.restore_cycle_installation = lambda *_: None
+                        comp.capture_cycle_installation = lambda *_: {}
+
+                        def warm(*, stop_requested):
+                            if warming.is_set():
+                                return
+                            warming.set()
+                            self.assert_event(installing)
+                            deadline = time.monotonic() + 5
+                            while not stop_requested() and time.monotonic() < deadline:
+                                time.sleep(.01)
+                            if stop_requested():
+                                stopped.set()
+
+                        def install(*args):
+                            if not installing.is_set():
+                                self.assert_event(warming)
+                                installing.set()
+                            return original_install(*args)
+
+                        comp.prefetch_preparation_history = warm
+                        comp.install = install
+                    return super().batch(prepare_during=prepare_during)
+
+                @staticmethod
+                def assert_event(event):
+                    if not event.wait(5):
+                        raise AssertionError('Preparation-history warming and route installation did not overlap')
+
+            with patch.dict('os.environ', {'RPE_PBS_INDEPENDENT_PREPARATION': '1'}):
+                call(args, WarmDriver)
+            self.assertTrue(stopped.is_set())
+
     def test_rollover_after_ready_selector_skips_the_next_width_pass(self):
         from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_ENV, CONTROLLER_ROLLOVER_PROTOCOL
 

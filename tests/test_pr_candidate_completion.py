@@ -13,6 +13,9 @@ import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import pytest
+
 ROOT=Path(__file__).resolve().parents[1];sys.path[:0]=[str(ROOT/'src'),str(ROOT/'tests')]
 from trottertracks import pr_candidate_completion as C,rpe_method_optimizer as O,rpe_priority_search as P
 
@@ -470,18 +473,50 @@ def test_preparation_history_warms_round_keys_from_fixed_configuration_bytes(tmp
 
     def batch(reader, locators, *, timeout, fallback):
         assert reader.root == str(tmp_path)
-        assert list(locators) == [first, dict(commit=commit, path='protected.json')]
+        assert list(locators) == [dict(commit=commit, path='protected.json')]
         assert timeout == 5 and not fallback
-        return [first_config, {'configuration': second_config}]
+        return [{'configuration': second_config}]
 
     C._fixed_json_locator.cache_clear()
     try:
+        with patch.object(C.subprocess, 'check_output', return_value=json.dumps(first_config).encode()):
+            C._fixed_json_locator(str(tmp_path), commit, 'ready.json')
         with patch.object(C, 'ROOT', tmp_path), patch.object(O, '_read_price_registry_batch', side_effect=batch):
             comp.prefetch_preparation_history(stop_requested=lambda: False)
             with patch.object(C, '_fixed_json_locator', side_effect=AssertionError('config should be warm')):
                 assert C.fixed_physical_round_order(str(tmp_path), commit, 'ready.json', ()) == ((0, 2, 3),)
                 assert C.fixed_physical_round_order(str(tmp_path), commit, 'protected.json',
                                                     ('configuration',)) == ((0, 4, 5),)
+    finally:
+        C._fixed_json_locator.cache_clear()
+
+
+def test_install_prefetch_batches_fixed_blobs_and_preserves_missing_lookup(tmp_path):
+    subprocess.run(['git', 'init', '-q'], cwd=tmp_path, check=True)
+    git = subprocess.check_output
+    raw = b'{ "rows": [1, 2] }\n'
+    blob = git(['git', 'hash-object', '-w', '--stdin'], cwd=tmp_path, input=raw).strip()
+    names = [f'configuration {i:02}.json' for i in range(17)]
+    tree = git(['git', 'mktree'], cwd=tmp_path, input=b''.join(
+        b'100644 blob ' + blob + b'\t' + name.encode() + b'\n' for name in names)).strip().decode()
+    locators = [dict(commit=tree, path=name) for name in names]
+    missing = dict(commit=tree, path='configuration 01 absent.json')
+    record = dict(method='PR_DF', status='READY_FOR_SEARCH',
+                  configuration=locators[0], quote=missing, intake={'configuration': locators[0]})
+    candidates = [dict(method='PR_DF', configuration_source=loc) for loc in locators[1:]]
+    comp = C.Completion.__new__(C.Completion)
+    C._fixed_json_locator.cache_clear()
+    try:
+        with patch.object(C, 'ROOT', tmp_path), patch.object(C.subprocess, 'check_output', wraps=git) as calls:
+            comp.prefetch_install_inputs([record], 2, candidates)
+            for loc in locators:
+                assert C._fixed_json_locator(str(tmp_path), loc['commit'], loc['path']) == raw
+            assert C.value(dict(locators[-1], selector=['rows', 1])) == 2
+            assert calls.call_count == 2
+            assert all(call.args[0][1:] == ['cat-file', '--batch'] for call in calls.call_args_list)
+            with pytest.raises(subprocess.CalledProcessError):
+                C.value(missing)
+            assert calls.call_args.args[0][1] == 'show'
     finally:
         C._fixed_json_locator.cache_clear()
 

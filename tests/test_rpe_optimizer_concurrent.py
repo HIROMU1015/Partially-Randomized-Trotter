@@ -148,11 +148,16 @@ class SchedulerTests(unittest.TestCase):
                         self.assertTrue(history.prior_records(ex, candidates)[0])
                         self.assertEqual(history.prior_records(ex, candidates)[2]['cache_hits'], 1)
                         publish(dict(evidence, receipt_sha256=dict(evidence['receipt_sha256'], **{'OUTCOME.json': '0'*64})))
+                        self.assertFalse(ex.prior_same_route(job, cid))
                         self.assertFalse(history.prior_records(ex, candidates)[0])
                         publish(evidence)
                 new_entry['signal_packet'] = dict(new_locator, path='different.json')
                 reader = types.SimpleNamespace(read=lambda loc: {'signal': loc['commit']})
                 with patch.object(O, 'Reader', return_value=reader):
+                    with patch.object(ex, '_prior_completed_receipt', wraps=ex._prior_completed_receipt) as proof:
+                        self.assertFalse(ex.prior_same_route(job, cid))
+                        self.assertFalse(ex.prior_same_route(job, cid))
+                        proof.assert_not_called()
                     self.assertIsNone(ex.prior_job(proposal))
                     # A previously positive owner proof must not survive a
                     # changed export record, even if same-size and same tick.

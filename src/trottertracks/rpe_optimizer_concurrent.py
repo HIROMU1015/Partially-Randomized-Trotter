@@ -617,7 +617,8 @@ class ConcurrentExecutor(O.Executor):
                     or before.get('total_configuration_id') != expected['total_configuration_id']):
                 return False
             receipt = O.load_json(job/'PROCESS_RETURN.json')
-            if old['request_id'] != job.name or not self._prior_completed_receipt(job, receipt):
+            if (old['request_id'] != job.name or type(receipt.get('returncode')) is not int
+                    or receipt['returncode'] != 0 or receipt.get('signal') is not None):
                 return False
             older = self.prior_route_fields(old['route'], cid)
             newer = self.prior_route_fields(route, cid)
@@ -646,14 +647,15 @@ class ConcurrentExecutor(O.Executor):
             key = json.dumps([older, newer], sort_keys=True)
             inventory = self.prior_history_inventory
             with inventory.lock:
-                observed = inventory.route_equivalence.get(key)
-            if observed is not None:
-                return observed
-            same = self._same_fixed_data(older, newer, O.Reader(self.root), set(),
-                                         df_signal=route['kind'] == 'prdf_d2_common_entry')
-            with inventory.lock:
-                inventory.route_equivalence[key] = same
-            return same
+                same = inventory.route_equivalence.get(key)
+            if same is None:
+                same = self._same_fixed_data(older, newer, O.Reader(self.root), set(),
+                                             df_signal=route['kind'] == 'prdf_d2_common_entry')
+                with inventory.lock:
+                    inventory.route_equivalence[key] = same
+            # The cached route comparison only describes fixed inputs. A
+            # reusable result still needs the current receipt and owner proof.
+            return same and self._prior_completed_receipt(job, receipt)
         except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.CalledProcessError):
             return False
 

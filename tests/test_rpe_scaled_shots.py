@@ -722,6 +722,67 @@ class ScaleTests(unittest.TestCase):
     def test_active_series_runs_while_late_candidate_history_is_being_checked(self):
         self._check_active_series_during_history(initial=False)
 
+    def test_pbs_late_candidate_runs_while_earlier_arrival_history_is_open(self):
+        from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
+
+        method = 'FULL_PF'
+        problem, context, routes = fixture([method], configurations=3)
+        problem['rpe'] = {'M': 0}
+        problem['search'].update(rule=S.RULE, work_conserving_search=True, controller_parallel=True,
+                                 scaled_shots=dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1),
+                                                   compare_paper=False))
+        context['saved'].table.clear()
+        context['tau'] = TAU
+        first, slow, fast = context['candidates']
+        for candidate in context['candidates']:
+            candidate['prices'] = [F(1), F(1)]
+        context['candidates'] = [first]
+        routes[method][0]['artificial'].update(weights=[1], scale='1/1000000000', tau=str(TAU))
+        arrivals = [slow, fast]
+        slow_started, fast_finished = threading.Event(), threading.Event()
+
+        def take():
+            ready = list(arrivals)
+            arrivals.clear()
+            return ready, None
+
+        def prior(view, candidates):
+            cid, = (c['configuration_id'] for c in candidates)
+            if cid == fast['configuration_id']:
+                self.assertTrue(slow_started.wait(5))
+                return {}, []
+            if cid == slow['configuration_id']:
+                slow_started.set()
+                self.assertTrue(fast_finished.wait(5))
+            lo, up = self.bounds(True)
+            return {(cid, (11, 11)): dict(status=O.PASS, MSE_lower=lo, MSE_upper=up,
+                                          source='PRIOR_ROUND_JOB', allocation_rule=S.RULE)}, []
+
+        original_answer = ConcurrentExecutor.answer
+
+        def answer(view, proposal):
+            value = original_answer(view, proposal)
+            if proposal['configuration_id'] == fast['configuration_id'] and value['status'] == O.PASS:
+                fast_finished.set()
+            return value
+
+        ready_source = SimpleNamespace(subscribe=lambda *args: (lambda: bool(arrivals), take),
+                                       has_new=lambda _: bool(arrivals))
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            executor = ConcurrentExecutor(ROOT, run, routes, {}, problem, budgets={method: None},
+                                          science_approved=True, prior_run_dirs=[run])
+            executor.optimizer_history_directory = run/'history'
+            with (patch.object(ConcurrentExecutor, 'prior_records', prior),
+                  patch.object(ConcurrentExecutor, 'answer', answer),
+                  patch('trottertracks.rpe_q3_resources.controller_cpu_count', return_value=8),
+                  patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION': '1'})):
+                result = optimize(ROOT, problem, context=context, executor=executor, methods=[method],
+                                  max_new={method: 'UNLIMITED'}, ready_source=ready_source)
+            self.assertTrue(fast_finished.is_set())
+            self.assertEqual(result[method]['evaluated_count'], 3)
+            self.assertEqual(len(list(run.glob('jobs/*/*/LAUNCH.json'))), 1)
+
     def test_first_series_runs_while_other_initial_history_is_being_checked(self):
         self._check_active_series_during_history(initial=True)
 

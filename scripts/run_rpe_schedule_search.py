@@ -2819,9 +2819,10 @@ class WidthDriver:
 
             keys = accepted_keys()
             records = [dict(r) for r in comp.state['records'].values() if r.get('key') in keys]
+            candidates = [dict(c) for c in context['candidates']]
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-startup-inputs') as pool:
                 warmed = pool.submit(comp.prefetch_install_inputs, records,
-                                     controller_metadata_workers(concurrent_producers=3))
+                                     controller_metadata_workers(concurrent_producers=3), candidates)
                 refresh_selected_prices(startup=True)
                 warmed.result()
         else:
@@ -2836,7 +2837,27 @@ class WidthDriver:
             if restored is not None:
                 routes,persisted_installs=restored
                 self.log(event='CONTROLLER_CYCLE_READY_INSTALL_REUSED',records=len(persisted_installs))
-        routes=install_ready(routes)
+        if (independent and reuse_installation and prior_installation is None
+                and hasattr(comp, 'prefetch_preparation_history')):
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Event
+
+            installation_done = Event()
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-preparation-history') as pool:
+                def stop_warming():
+                    return installation_done.is_set() or (self.run/'STOP_REQUESTED.json').exists()
+
+                try:
+                    pool.submit(comp.prefetch_preparation_history, stop_requested=stop_warming)
+                except RuntimeError:
+                    # Warming is optional. Installation reads the fixed inputs itself.
+                    installation_done.set()
+                try:
+                    routes = install_ready(routes)
+                finally:
+                    installation_done.set()
+        else:
+            routes=install_ready(routes)
         if base is not None:
             keys=accepted_keys()
             records=[r for r in comp.state['records'].values() if r.get('key') in keys]

@@ -215,8 +215,16 @@ _fixed_locator_lock = threading.Lock()
 _FIXED_LOCATOR_BUDGET = 512*256*1024
 
 
-def _fixed_json_locator(root,commit,path):
+def _remember_fixed_locator(key, raw):
     global _fixed_locator_bytes
+    cost = len(raw) + sum(map(len, key)) + 128
+    with _fixed_locator_lock:
+        if key not in _fixed_locator_cache and _fixed_locator_bytes + cost <= _FIXED_LOCATOR_BUDGET:
+            _fixed_locator_cache[key] = raw
+            _fixed_locator_bytes += cost
+
+
+def _fixed_json_locator(root,commit,path):
     key_ = (root,commit,path)
     with _fixed_locator_lock:
         cached = _fixed_locator_cache.get(key_)
@@ -231,11 +239,7 @@ def _fixed_json_locator(root,commit,path):
     try:
         raw=subprocess.check_output(['git','show',commit+':'+path],cwd=root)
         if len(raw)>_FIXED_LOCATOR_BUDGET:raise _LargeFixedLocator(raw)
-        cost=len(raw)+sum(map(len,key_))+128
-        with _fixed_locator_lock:
-            if _fixed_locator_bytes+cost<=_FIXED_LOCATOR_BUDGET:
-                _fixed_locator_cache[key_]=raw
-                _fixed_locator_bytes+=cost
+        _remember_fixed_locator(key_, raw)
         pending.set_result(raw)
         return raw
     except BaseException as error:
@@ -3741,12 +3745,19 @@ class Completion:
         began, warmed = time.monotonic(), 0
         while not stop_requested() and (batch := list(islice(pending, 16))):
             try:
+                with _fixed_locator_lock:
+                    cached = {identity: _fixed_locator_cache.get(identity[:3]) for identity, _ in batch}
                 # Bound optional warming so STOP never joins a long Git scan.
-                documents = _read_price_registry_batch(reader, (
-                    dict(commit=locator['commit'], path=locator['path']) for _, locator in batch),
-                    timeout=5, fallback=False)
+                missing = [dict(commit=locator['commit'], path=locator['path'])
+                           for identity, locator in batch if cached[identity] is None]
+                documents = _read_price_registry_batch(reader, missing, timeout=5, fallback=False) if missing else []
+                if len(documents) != len(missing):
+                    continue
+                unread = iter(documents)
                 orders = {}
-                for (identity, _), document in zip(batch, documents, strict=True):
+                for identity, _ in batch:
+                    raw = cached[identity]
+                    document = next(unread) if raw is None else json.loads(raw)
                     for key in identity[-1]:
                         document = document[key]
                     orders[identity] = physical_round_order(document)
@@ -3760,37 +3771,50 @@ class Completion:
                 warmed += len(orders)
         self.log(event='CONFIGURATION_HISTORY_WARMED',entries=warmed,seconds=time.monotonic()-began)
 
-    def prefetch_install_inputs(self, records, workers):
-        """Read immutable input bytes in parallel before the serial route/alias checks."""
-        from concurrent.futures import ThreadPoolExecutor
+    def prefetch_install_inputs(self, records, workers, candidates=()):
+        """Warm immutable input bytes before the serial route and alias checks."""
+        from .rpe_method_optimizer import _read_git_blobs
 
         locators = set()
+        methods = set()
+
+        def add(locator):
+            if not isinstance(locator, dict):
+                return
+            commit, path = locator.get('commit'), locator.get('path')
+            if (isinstance(path, str) and not any(c in path for c in '\n\r\0')
+                    and isinstance(commit, str) and re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', commit)):
+                locators.add((commit, path))
+
         for record in records:
             if record['status'] != 'READY_FOR_SEARCH':
                 continue
+            methods.add(record.get('method'))
             intake = record.get('intake') or {}
             for locator in (record.get('configuration'), record.get('quote'), intake.get('configuration'),
                             (record.get('request', {}).get('horizon_parent') or {}).get('configuration')):
-                if not isinstance(locator, dict):
-                    continue
-                commit, path = locator.get('commit'), locator.get('path')
-                if (isinstance(path, str) and isinstance(commit, str) and len(commit) in (40, 64)
-                        and all(c in '0123456789abcdef' for c in commit)):
-                    locators.add((commit, path))
+                add(locator)
+        for candidate in candidates:
+            if (candidate['method'] in methods and candidate.get('schedule_keys') is None
+                    and not candidate.get('generated_configuration')):
+                add(candidate.get('configuration_source'))
         root = str(ROOT.resolve())
         with _fixed_locator_lock:
             missing = [item for item in sorted(locators) if (root, *item) not in _fixed_locator_cache]
         if len(missing) < 2:
             return
 
-        def preload(item):
+        def preload(batch):
             try:
-                _fixed_json_locator(root, *item)
-            except (OSError, subprocess.CalledProcessError, _LargeFixedLocator):
-                pass  # The usual installation supplies any candidate-specific diagnostic.
+                blobs = _read_git_blobs(root, batch, timeout=5)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return  # The installer still reads and validates the original locators.
+            for item, raw in blobs.items():
+                _remember_fixed_locator((root, *item), raw)
 
-        with ThreadPoolExecutor(max_workers=min(16, workers, len(missing))) as pool:
-            for _ in pool.map(preload, missing):
+        batches = [missing[i:i+16] for i in range(0, len(missing), 16)]
+        with ThreadPoolExecutor(max_workers=min(16, workers, len(batches))) as pool:
+            for _ in pool.map(preload, batches):
                 pass
 
     def install_snapshot(self,context,problem,keys):

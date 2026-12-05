@@ -1523,6 +1523,37 @@ def run_generator(root, g, items):
         return json.loads(out.read_text())
 
 
+def _read_git_blobs(root, keys, *, timeout=None):
+    """Read fixed blobs in one Git process, omitting unavailable objects."""
+    unique = list(dict.fromkeys(keys))
+    if not unique:
+        return {}
+    expressions = [commit + ':' + path for commit, path in unique]
+    if any(any(c in value for c in '\n\r\0') for value in expressions):
+        raise ValueError('Non-line Git blob locator')
+    raw = subprocess.check_output(['git', 'cat-file', '--batch'], cwd=root,
+        input=os.fsencode('\n'.join(expressions) + '\n'), timeout=timeout)
+    blobs, offset = {}, 0
+    for key in unique:
+        end = raw.index(b'\n', offset)
+        line = raw[offset:end]
+        offset = end + 1
+        if line.endswith(b' missing'):
+            continue
+        header = line.split()
+        if len(header) != 3 or header[1] != b'blob':
+            raise ValueError('Git batch did not return a blob')
+        size = int(header[2])
+        end = offset + size
+        if size < 0 or raw[end:end + 1] != b'\n':
+            raise ValueError('Git batch framing differs')
+        blobs[key] = raw[offset:end]
+        offset = end + 1
+    if offset != len(raw):
+        raise ValueError('Trailing Git batch data')
+    return blobs
+
+
 def _read_price_registry_batch(reader, locators, *, timeout=None, fallback=True):
     """Read small immutable metadata documents with one Git pack lookup.
 
@@ -1534,24 +1565,7 @@ def _read_price_registry_batch(reader, locators, *, timeout=None, fallback=True)
         return []
     try:
         keys = [(reader.commit(loc['commit']), loc['path']) for loc in locators]
-        unique = list(dict.fromkeys(keys))
-        expressions = [commit + ':' + path for commit,path in unique]
-        if any('\n' in value or '\r' in value for value in expressions):
-            raise ValueError('Non-line Git blob locator')
-        raw = subprocess.check_output(['git','cat-file','--batch'], cwd=reader.root,
-            input=('\n'.join(expressions)+'\n').encode(), timeout=timeout)
-        documents, offset = {}, 0
-        for key in unique:
-            end = raw.index(b'\n', offset)
-            header = raw[offset:end].split()
-            if len(header) != 3 or header[1] != b'blob':
-                raise ValueError('Git batch did not return a blob')
-            size = int(header[2]); start = end+1; offset = start+size+1
-            if size < 0 or raw[offset-1:offset] != b'\n':
-                raise ValueError('Git batch framing differs')
-            documents[key] = json.loads(raw[start:offset-1])
-        if offset != len(raw):
-            raise ValueError('Trailing Git batch data')
+        documents = {key: json.loads(raw) for key, raw in _read_git_blobs(reader.root, keys, timeout=timeout).items()}
         values = []
         for key, locator in zip(keys, locators, strict=True):
             value = documents[key]
@@ -2057,6 +2071,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 initial_batches.append(batch)
                 # Fit the first placements quickly and bound each later scan.
                 size = min(size * 2, 4 if history_io is not None else 8)
+            # Independent PBS already splits late arrivals by candidate. Allow
+            # a second candidate to pass its own history check while the first
+            # is still reading predecessors, using the same bounded pool.
+            late_lanes = [('late', i) for i in range(2 if history_io is not None and history_lanes > 1 else 1)]
             if ready_source is not None:
                 pending_ready, take_ready = ready_source.subscribe(name, context, base_candidates, ex)
 
@@ -2080,17 +2098,20 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     return added, saved, seconds
 
                 initial_lanes = [('initial', i) for i in range(history_lanes)]
-                late_lane = ('late', 0)
 
                 def initial_inflight():
-                    return len(ready_history) - int(late_lane in ready_history)
+                    return sum(kind == 'initial' for kind, _ in tuple(ready_history))
 
                 def initial_window():
                     return min(history_lanes, history_io.window) if history_io is not None else history_lanes
 
+                def late_inflight():
+                    return any(lane in ready_history for lane in late_lanes)
+
                 def ready_pending():
                     return (any(future.done() for future in tuple(ready_history.values()))
-                            or (late_lane not in ready_history and (bool(late_batches) or pending_ready()))
+                            or (any(lane not in ready_history for lane in late_lanes)
+                                and (bool(late_batches) or (not late_inflight() and pending_ready())))
                             or (bool(initial_batches) and initial_inflight() < initial_window()))
 
                 def wake_selector(_):
@@ -2122,11 +2143,11 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     if rollover_requested is not None and rollover_requested():
                         return [], {}
                     added, saved = [], {}
-                    for lane in (late_lane, *initial_lanes):
+                    for lane in (*late_lanes, *initial_lanes):
                         future = ready_history.get(lane)
                         if future is not None and future.done():
                             checked, known, seconds = future.result()
-                            if lane != late_lane and history_io is not None:
+                            if lane[0] == 'initial' and history_io is not None:
                                 change = history_io.observe(dict(status='PASS', readiness_seconds=seconds),
                                                             inflight=initial_inflight(), maximum=history_lanes)
                                 if change:
@@ -2134,7 +2155,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             del ready_history[lane]
                             added.extend(checked)
                             saved.update(known)
-                    if late_lane not in ready_history and not late_batches and pending_ready():
+                    # Taking READY updates the selector's route view. Keep one
+                    # such snapshot in flight, even when its independent
+                    # candidate histories are checked in parallel.
+                    if not late_batches and not late_inflight() and pending_ready():
                         arrived, saved_snapshot = take_ready()
                         if arrived and search.get('rule') == 'RPE_SCALED_SHOTS_V1':
                             arrived = scaled.horizon_candidates(arrived, problem, policy, ex, context.get('catalog'))
@@ -2154,8 +2178,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                 if history_io is None:
                                     size = min(size * 2, 8)
                     if history_pool is not None:
-                        if late_lane not in ready_history and late_batches:
-                            stage_history(late_lane, *late_batches.popleft())
+                        for lane in late_lanes:
+                            if lane not in ready_history and late_batches:
+                                stage_history(lane, *late_batches.popleft())
                         for lane in initial_lanes:
                             if initial_inflight() >= initial_window():
                                 break
@@ -2245,7 +2270,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     domain = method_scope['L_D_range']
                     upper = context['facts']['fragment_count'] + domain['max_offset_from_fragment_count']
                     method_scope = dict(method_scope, L_D_values=range(domain['min'], upper + 1))
-                with (ThreadPoolExecutor(max_workers=1 + history_lanes if stream_initial else 1, thread_name_prefix='rpe-ready-history')
+                with (ThreadPoolExecutor(max_workers=len(late_lanes) + history_lanes if stream_initial else 1,
+                                         thread_name_prefix='rpe-ready-history')
                       if parallel_history else nullcontext()) as history_pool:
                     from .rpe_q3_recovery import recovery_result_check
                     current_job = getattr(ex, 'has_current_job', None) if executor is not None else None
