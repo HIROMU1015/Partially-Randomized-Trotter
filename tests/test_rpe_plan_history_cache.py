@@ -1,6 +1,7 @@
 """Small synthetic saved-evidence delta checks; no scientific adapter runs."""
 from fractions import Fraction
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import json
 from pathlib import Path
 import sys
@@ -422,6 +423,13 @@ class SavedHistoryDeltas(unittest.TestCase):
         executor.retired_pbs_history_roots = {self.prior.resolve()}
         self.assertFalse(executor.prior_history_route_excluded(request, context, self.prior.resolve()))
         self.assertTrue(executor.same_route(jobs[-1], 'cfg', request=request))
+        self.rule['view_commit'] = 'current-source'
+        scalar_context = dict(executor.prior_route_fields(self.rule, 'cfg'), expected=context['expected'])
+        direct = deepcopy(request)
+        direct['route'].update(view=self.rule['view'], interpreter=self.rule['interpreter'], view_commit='old-source')
+        self.assertTrue(executor.prior_history_route_excluded(direct, scalar_context, self.prior.resolve()))
+        self.assertFalse(executor.prior_same_route(jobs[-1], 'cfg', request=direct))
+        del self.rule['view_commit']
 
         # Some exported job receipts have no original LAUNCH marker. A
         # relocated route or changed binding still needs the exact match,

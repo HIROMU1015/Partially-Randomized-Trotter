@@ -653,7 +653,7 @@ class ConcurrentExecutor(O.Executor):
             return False
 
     def prior_history_route_excluded(self, request, current_context, resolved_root):
-        """Reject a PR-DF path mismatch before invoking the ownership reader."""
+        """Reject decisive PR-DF route mismatches before reading ownership evidence."""
         # The ordinary validator still decides every positive match. Keep its
         # existing path-relocation exception for verified retired PBS roots.
         if (getattr(self.prior_same_route, '__func__', None) is not ConcurrentExecutor.prior_same_route
@@ -665,6 +665,17 @@ class ConcurrentExecutor(O.Executor):
         if previous_route.get('kind') != 'prdf_d2_common_entry' or current_route.get('kind') != 'prdf_d2_common_entry':
             return False
         host_paths = ('interpreter', 'view')
+        # Neither exact comparison nor exploratory rebinding can reconcile
+        # different scalar route settings or total-configuration identities.
+        # Git locators and other structured inputs still get the fixed reader.
+        scalar_types = (str, int, bool, float, type(None))
+        if any(type(previous_route.get(field)) in scalar_types and type(expected) in scalar_types
+               and previous_route.get(field) != expected
+               for field, expected in current_route.items() if field not in host_paths):
+            return True
+        current_total = current_context['expected'].get('total_configuration_id')
+        if current_total and (request.get('expected') or {}).get('total_configuration_id') != current_total:
+            return True
         if not any(isinstance(previous_route.get(field), str) and isinstance(current_route.get(field), str)
                    and previous_route[field] != current_route[field] for field in host_paths):
             return False

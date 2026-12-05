@@ -107,10 +107,20 @@ def equivalent_df_descriptor(config, base):
 def write_width_report(run, cli, spec, result, optimizer_source, *, owner=None):
     import fcntl
 
-    path = run/'ROUND_REPORT_BOUNDS_V1.json'
+    bounds_path = run/'ROUND_REPORT_BOUNDS_V1.json'
+    # Publishing another candidate advances the evidence checkout's HEAD.
+    # Directed rounding depends on the report encoder and exact input pair.
+    encoder = None
+    if entry := getattr(cli.slim, '__code__', None):
+        try:
+            encoder = hashlib.sha256(Path(entry.co_filename).read_bytes()).hexdigest()
+        except OSError:
+            pass
     try:
-        document = O.load_json(path) if path.is_file() else {}
-        cache = document.get('bounds', {}) if document.get('source') == optimizer_source else {}
+        document = O.load_json(bounds_path) if bounds_path.is_file() else {}
+        saved_encoder = document.get('encoder_sha256')
+        same_encoder = (saved_encoder == encoder if saved_encoder else document.get('source') == optimizer_source)
+        cache = document.get('bounds', {}) if same_encoder else {}
     except (OSError, ValueError, AttributeError):
         cache = {}
     if not isinstance(cache, dict):
@@ -129,8 +139,13 @@ def write_width_report(run, cli, spec, result, optimizer_source, *, owner=None):
         summary = json.dumps(O.jsonable(summary), ensure_ascii=False, separators=(',', ':'))
     with (run/'ROUND_REPORT.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if owner is not None and O.load_json(run/'NORMAL_DRIVER.json').get('pid') != owner:
-            return
+        if owner is not None:
+            owner_file, owner_pid = owner if isinstance(owner, tuple) else ('NORMAL_DRIVER.json', owner)
+            try:
+                if O.load_json(run/owner_file).get('pid') != owner_pid:
+                    return
+            except (OSError, ValueError):
+                return  # A retired background renderer cannot publish.
         with cli.round_phase(run, 'WIDTH_RESULT_WRITE'):
             partitioned = (run/'PBS_PARTITION_PLAN.json').is_file()
             path = run/('ROUND_RESULT_CENTRAL.json' if partitioned else 'ROUND_RESULT.json')
@@ -145,7 +160,7 @@ def write_width_report(run, cli, spec, result, optimizer_source, *, owner=None):
         del summary
         if cache:
             from trottertracks.rpe_q3_coordinator import atomic_json
-            atomic_json(run/'ROUND_REPORT_BOUNDS_V1.json', dict(source=optimizer_source, bounds=cache))
+            atomic_json(bounds_path, dict(source=optimizer_source, encoder_sha256=encoder, bounds=cache))
         with cli.round_phase(run, 'WIDTH_METHOD_TABLE'):
             path = run/('PER_METHOD_CENTRAL.csv' if partitioned else 'PER_METHOD.csv')
             staging = path.with_suffix('.csv.tmp')
@@ -3559,9 +3574,26 @@ class WidthDriver:
         # Publish changes synchronously before another executor can reserve work.
         same_holds = getattr(self, '_reported_holds', None) == holds
         self._reported_holds = deepcopy(holds)
-        if (not same_holds or not getattr(self, 'scaled_shots', False)
-                or str(self.run).startswith(str(ROOT/'docs/research'))
-                or not (self.run/'NORMAL_DRIVER.json').is_file()):
+        owner = os.getpid() if (self.run/'NORMAL_DRIVER.json').is_file() else None
+        from trottertracks.rpe_pbs_attempt_control import controller_rollover_part
+
+        if owner is None and controller_rollover_part() == self.run:
+            reasons = {method: row['stop_reason'] for method, row in result.items()}
+            previous = getattr(self, '_reported_pbs_reasons', None)
+            self._reported_pbs_reasons = reasons
+            if all(r in ('WORK_SLICE_YIELDED', 'WAITING_FOR_INPUTS', 'JOB_IN_PROGRESS') for r in reasons.values()):
+                endpoint = 'distributed/ENDPOINT.json'
+                try:
+                    if previous is None:
+                        saved = O.load_json(self.run/'ROUND_RESULT.json')['methods']
+                        previous = {method: row['stop_reason'] for method, row in saved.items()}
+                        same_holds = holds == {method: row.get('execution_holds', []) for method, row in saved.items()}
+                    if previous == reasons and O.load_json(self.run/endpoint).get('pid') == os.getpid():
+                        owner = (endpoint, os.getpid())
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass  # The first durable report is synchronous.
+        if (not same_holds or not getattr(self, 'scaled_shots', False) or owner is None
+                or str(self.run).startswith(str(ROOT/'docs/research'))):
             self.finish_report()
             write_width_report(self.run, self.report_cli(), self.spec, result, source)
             return
@@ -3594,7 +3626,7 @@ class WidthDriver:
             snapshot = None
             try:
                 snapshot = tempfile.TemporaryFile()
-                pickle.dump((str(self.run), self.spec, result, source, os.getpid()),
+                pickle.dump((str(self.run), self.spec, result, source, owner),
                             snapshot, protocol=pickle.HIGHEST_PROTOCOL)
                 snapshot.seek(0)
                 deferred = getattr(self, '_deferred_report', None)

@@ -520,6 +520,7 @@ class HistoryInventory:
         self.decoded = OrderedDict()
         self.decoded_bytes = 0
         self.route_equivalence = {}
+        self.initial_history_io = {}
         self.prior_finished = OrderedDict()
         self.prior_export_advice = OrderedDict()
         self.decode_pool = None

@@ -1981,6 +1981,15 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                           and search.get('work_conserving_search') is True
                           and (budget is None or search.get('controller_parallel') is True)
                           and bool(ex.prior_run_dirs))
+        history_io = None
+        inventory = getattr(ex, 'prior_history_inventory', None) if stream_initial else None
+        if inventory is not None and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
+            # A CPU-sized burst of history scans can saturate the shared
+            # filesystem while the next batch of work is waiting on it.
+            from .rpe_readiness_io import ReadinessIOLane
+
+            lanes = inventory.initial_history_io
+            history_io = lanes.setdefault(name, ReadinessIOLane(min(2, history_lanes)))
         initial_ready = []
         if stream_initial:
             # Each scaled allocation series has its own minimum. Its history
@@ -2044,7 +2053,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             while batch := list(islice(remaining, size)):
                 initial_batches.append(batch)
                 # Fit the first placements quickly and bound each later scan.
-                size = min(size * 2, 8)
+                size = min(size * 2, 4 if history_io is not None else 8)
             if ready_source is not None:
                 pending_ready, take_ready = ready_source.subscribe(name, context, base_candidates, ex)
 
@@ -2052,7 +2061,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     saved = ingest(initial_knowledge(saved_snapshot or context['saved'], added, start), added, extra_results)
                     began = time.perf_counter()
                     prior_saved, refused = view.prior_records(added)
-                    view.log(event='PRIOR_READY_INGEST_END', seconds=time.perf_counter()-began,
+                    seconds = time.perf_counter()-began
+                    view.log(event='PRIOR_READY_INGEST_END', seconds=seconds,
                              configurations=len(added), reused=len(prior_saved),
                              lane='initial' if initial_batch else 'late')
                     fresh = {key: value for key, value in prior_saved.items() if key not in saved}
@@ -2064,15 +2074,21 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             prior['refused'] += len(scoped)
                             prior['refused_reasons'] = sorted(set(prior['refused_reasons']) | {row['reason'] for row in scoped})
                     saved.update(fresh)
-                    return added, saved
+                    return added, saved, seconds
 
                 initial_lanes = [('initial', i) for i in range(history_lanes)]
                 late_lane = ('late', 0)
 
+                def initial_inflight():
+                    return len(ready_history) - int(late_lane in ready_history)
+
+                def initial_window():
+                    return min(history_lanes, history_io.window) if history_io is not None else history_lanes
+
                 def ready_pending():
-                    return (any(future.done() for future in ready_history.values())
+                    return (any(future.done() for future in tuple(ready_history.values()))
                             or (late_lane not in ready_history and (bool(late_batches) or pending_ready()))
-                            or (bool(initial_batches) and any(lane not in ready_history for lane in initial_lanes)))
+                            or (bool(initial_batches) and initial_inflight() < initial_window()))
 
                 def wake_selector(_):
                     with ex.state.cv:
@@ -2106,8 +2122,13 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     for lane in (late_lane, *initial_lanes):
                         future = ready_history.get(lane)
                         if future is not None and future.done():
+                            checked, known, seconds = future.result()
+                            if lane != late_lane and history_io is not None:
+                                change = history_io.observe(dict(status='PASS', readiness_seconds=seconds),
+                                                            inflight=initial_inflight(), maximum=history_lanes)
+                                if change:
+                                    ex.log(event='PRIOR_HISTORY_IO_WINDOW', old=change[0], new=change[1], seconds=seconds)
                             del ready_history[lane]
-                            checked, known = future.result()
                             added.extend(checked)
                             saved.update(known)
                     if late_lane not in ready_history and not late_batches and pending_ready():
@@ -2115,7 +2136,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         if arrived and search.get('rule') == 'RPE_SCALED_SHOTS_V1':
                             arrived = scaled.horizon_candidates(arrived, problem, policy, ex, context.get('catalog'))
                         if arrived and history_pool is None:
-                            checked, known = validate_ready(ex, arrived, saved_snapshot)
+                            checked, known, _ = validate_ready(ex, arrived, saved_snapshot)
                             added.extend(checked)
                             saved.update(known)
                         else:
@@ -2125,11 +2146,16 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             size = 1
                             while batch := list(islice(remaining, size)):
                                 late_batches.append((batch, saved_snapshot))
-                                size = min(size * 2, 8)
+                                # Publish each newly ready series as soon as
+                                # its own history has been checked on PBS.
+                                if history_io is None:
+                                    size = min(size * 2, 8)
                     if history_pool is not None:
                         if late_lane not in ready_history and late_batches:
                             stage_history(late_lane, *late_batches.popleft())
                         for lane in initial_lanes:
+                            if initial_inflight() >= initial_window():
+                                break
                             if lane not in ready_history and initial_batches:
                                 stage_history(lane, initial_batches.popleft())
                     ids = {c['configuration_id'] for c in added}
