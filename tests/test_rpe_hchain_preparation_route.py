@@ -731,3 +731,66 @@ def test_h4_pr_numerical_failure_holds_a_round_but_preserves_the_scope_stop():
     reason = 'Finite-normalizer scope exhausted'
     with pytest.raises(NumericalFailure, match=reason):
         hchain.validate_signal_leaf(evaluate, 'H4', {})
+
+
+def test_dead_pool_child_preserves_earlier_verified_signal(tmp_path):
+    from concurrent.futures.process import BrokenProcessPool
+    import multiprocessing
+    import os
+    import traceback
+    from trottertracks.rpe_hchain_preparation_validation import bind_plan
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+    from trottertracks.rpe_preparation_worker import failed_preparation_outputs
+
+    cells = [dict(id=name, method='FULL', R_outer=None) for name in ('saved', 'lost', 'next')]
+    plan = bind_plan(dict(cases=[dict(rounds=cells)], designs=[], scope=dict(system='H8', price_paths=1),
+                          owner='fixture', binding={'system':'H8'}, target=-1, compiler='fixed'))
+    state = SimpleNamespace(cases=plan['cases'], binding=plan['binding'], target=-1, compiler='fixed')
+    saved = multiprocessing.get_context('fork').Event()
+    parent_pid = os.getpid()
+
+    def evaluate(cell):
+        if cell['id'] == 'lost':
+            assert os.getpid() != parent_pid and saved.wait(timeout=10)
+            os._exit(29)
+        return dict(candidate=cell, signal={'raw':{'real':.5, 'imag':0}})
+
+    def write(path, value):
+        path.write_text(json.dumps(value))
+        saved.set()
+
+    worker = SimpleNamespace(startup=lambda *_:state, signal=evaluate, write=write)
+    targets = [[cell['id'], 0] for cell in cells]
+    attempt = tmp_path/'attempt'
+    with pytest.raises(BrokenProcessPool) as failure:
+        hchain.run(plan, 'signal', targets, tmp_path, attempt, worker, cpus=2)
+    summary = traceback.format_exception_only(failure.type, failure.value)[-1].strip()
+    cache = ArtifactCache(tmp_path/'cas')
+    fixed = tmp_path/'plan.json'
+    fixed.write_text(json.dumps(plan))
+    source = {'commit':'fixture', 'files':{}}
+    request = hchain.preparation_request(plan, cache.put_file(fixed), 'signal', targets, source=source, assets={})
+    captured = failed_preparation_outputs(attempt, request['preparation'])
+    assert captured == ['signals/saved.json']
+    result = dict(status='PREPARATION_FAILED', job=str(attempt), failure_summary=summary,
+                  failure_diagnostic=dict(phase='PROVIDER_RETURN', provider='HCHAIN_SCOPED',
+                                          scientific_body_started=True, returncode=1, signal=None),
+                  artifacts={name:cache.put_file(attempt/name) for name in captured})
+    adopted = []
+    executor = SimpleNamespace(store=SimpleNamespace(row=lambda _:dict(request=request)),
+        preparation_result=lambda *args, **kwargs: result, artifact_cache=cache, adopt_preparation=adopted.append)
+    receipt = attempt/'PREPARATION_RECEIPT.json'
+    destination = tmp_path/'adopted'
+    receipt.write_text(json.dumps(dict(source=source, returncode=1, signal=None, provider_session_drained=False)))
+    assert hchain.publish_preparation(executor, 'test', destination) == result
+    assert not adopted and not destination.exists()
+    receipt.write_text(json.dumps(dict(source=source, returncode=1, signal=None, provider_session_drained=True)))
+    result['failure_summary'] = 'ValueError: unexpected provider failure'
+    assert hchain.publish_preparation(executor, 'test', destination) == result
+    assert not adopted and not destination.exists()
+    result['failure_summary'] = summary
+    published = hchain.publish_preparation(executor, 'test', destination)
+    assert published['status'] == 'PREPARATION_SIGNAL_BATCH_INTERRUPTED'
+    assert published['held_signal_ids'] == ['lost','next']
+    assert list((destination/'signals').iterdir()) == [destination/'signals/saved.json']
+    assert result['status'] == 'PREPARATION_FAILED' and adopted == ['test']
