@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Archive or restore accepted Q3 proof files from one ended PBS part."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
+
+from trottertracks.rpe_pbs_delivery_retention import require_ended
+from trottertracks.rpe_q3_coordinator import digest
+from trottertracks.rpe_q3_retention import archive_accepted_proof, retained_proof, restore_proof
+
+
+def identity(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or path.resolve() != path:
+        raise ValueError('Unexpected saved Q3 path: '+str(path))
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def accepted(part):
+    queue = part/'distributed/QUEUE.sqlite3'
+    before = identity(queue)
+    for suffix in ('-wal', '-journal'):
+        journal = queue.with_name(queue.name+suffix)
+        if journal.is_symlink() or (journal.exists() and journal.stat().st_size):
+            raise ValueError('Uncheckpointed ended Q3 queue')
+    with closing(sqlite3.connect(queue.as_uri()+'?mode=ro&immutable=1', uri=True)) as connection:
+        rows = connection.execute("""SELECT method,job_id,attempt_id,completion_sha256,request_sha256
+             FROM jobs WHERE state='ACCEPTED' AND method NOT LIKE 'PREPARATION:%'
+             ORDER BY job_id""").fetchall()
+    if identity(queue) != before:
+        raise ValueError('Ended Q3 ledger changed')
+    return queue, before, rows
+
+
+def hold(stack, path):
+    identity(path)
+    owner = stack.enter_context(path.open('r+b'))
+    deadline = time.monotonic()+60
+    while True:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(2)
+
+
+def run(part, storage_lock, *, restore=False, limit=None, workers=4):
+    require_ended(part)
+    queue, generation, rows = accepted(part)
+
+    def process(row):
+        method, jid, attempt, completion, request_hash = row
+        if (Path(method).name != method or Path(jid).name != jid
+                or not attempt or Path(attempt).name != attempt or not completion):
+            return dict(job=jid, error='INVALID_ACCEPTED_OWNER')
+        job = part/'jobs'/method/jid
+        stage = part/'distributed/transfers'/jid/attempt
+        try:
+            archive = retained_proof(stage, job)
+            if restore and archive is None:
+                return {}
+            if not restore and archive is not None and not any(p.exists() for p in archive.paths):
+                return {}
+            request = job/'REQUEST.json'
+            identity(request)
+            if digest(json.loads(request.read_bytes())) != request_hash:
+                raise ValueError('Published Q3 request differs from accepted owner')
+            if restore:
+                from trottertracks.rpe_q3_coordinator import verified_staged_result
+                if not verified_staged_result(stage, job, completion, use_archive=True):
+                    raise ValueError('Retained Q3 result does not match the accepted transfer')
+                return dict(restored_paths=restore_proof(archive))
+            reclaimed = archive_accepted_proof(stage, job, completion)
+            if not reclaimed:
+                return {}
+            if archive is None:
+                archive = retained_proof(stage, job)
+            return dict(reclaimed_bytes=reclaimed,
+                        retained_bytes=(archive.marker.stat().st_blocks+archive.blob.stat().st_blocks)*512)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            return dict(job=jid, error=type(error).__name__, detail=str(error)[:200])
+
+    totals = dict(archived=0, reclaimed_bytes=0, retained_bytes=0, restored_paths=0, failures=0)
+    if limit is not None:
+        rows = rows[:limit]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for offset in range(0, len(rows), 32):
+            with ExitStack() as locks:
+                hold(locks, storage_lock)
+                hold(locks, part/'OWNER.lock')
+                require_ended(part)
+                if identity(queue) != generation:
+                    raise ValueError('Ended Q3 ledger changed before compaction')
+                batch = list(pool.map(process, rows[offset:offset+32]))
+            for row in batch:
+                if 'error' in row:
+                    totals['failures'] += 1
+                    print(json.dumps(dict(event='DEFERRED', **row)), flush=True)
+                    continue
+                if row.get('reclaimed_bytes'):
+                    totals['archived'] += 1
+                for key in ('reclaimed_bytes', 'retained_bytes', 'restored_paths'):
+                    totals[key] += row.get(key, 0)
+            print(json.dumps(dict(event='PROGRESS', scanned=min(offset+32,len(rows)), **totals)), flush=True)
+    return totals
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--part', type=Path, required=True)
+    parser.add_argument('--storage-lock', type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--apply', action='store_true', help='Use after archive-aware readers are in service')
+    mode.add_argument('--restore', action='store_true', help='Restore original names before using a legacy reader')
+    parser.add_argument('--limit', type=int)
+    args = parser.parse_args()
+    if not os.environ.get('PBS_JOBID') or not args.part.is_absolute() or not args.storage_lock.is_absolute():
+        parser.error('Use absolute paths inside an existing PBS compute allocation')
+    if args.storage_lock.name != 'STORAGE_COPY_RECLAIM.lock' or args.limit is not None and args.limit < 1:
+        parser.error('Use the molecule storage maintenance lock and a positive limit')
+    os.nice(10)
+    totals = run(args.part, args.storage_lock, restore=args.restore, limit=args.limit)
+    print(json.dumps(dict(event='FINISHED', part=str(args.part), **totals)), flush=True)
+    return bool(totals['failures'])
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

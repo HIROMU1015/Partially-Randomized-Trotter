@@ -248,11 +248,14 @@ def local_result_digest(files, manifest, *, identities=None):
     return staged_result_digest(files, manifest=manifest, identities=identities)
 
 
-def staged_result_digest(files, *, manifest=None, identities=None):
+def staged_result_digest(files, *, manifest=None, identities=None, retained=None):
     """Hash relative paths and bytes in the canonical transfer format, including nested files."""
     digest_state=hashlib.sha256();digest_state.update(b'{')
     for index,name in enumerate(sorted(files)):
         path=Path(files[name])
+        archived = retained is not None and name == retained.name and path == retained.blob
+        if archived and manifest is not None:
+            raise ValueError('Retained Q3 proof is only supported for accepted transfers')
         before=path.lstat()
         if not stat.S_ISREG(before.st_mode):
             raise ValueError('Expected an ordinary result file: '+name)
@@ -261,23 +264,26 @@ def staged_result_digest(files, *, manifest=None, identities=None):
             raise ValueError('Local result is not finalized: '+name)
         if index:digest_state.update(b',')
         digest_state.update((json.dumps(name)+':"').encode())
-        checksum = hashlib.sha256() if manifest is not None else None
-        with path.open('rb') as stream:
+        checksum = hashlib.sha256() if manifest is not None or archived else None
+        size = 0
+        with (retained.open() if archived else path.open('rb')) as stream:
             for block in iter(lambda:stream.read(3*256*1024), b''):
                 if checksum is not None:
                     checksum.update(block)
+                size += len(block)
                 digest_state.update(base64.b64encode(block))
         digest_state.update(b'"')
         after=path.lstat()
         if (_local_result_identity(before)!=_local_result_identity(after) or before.st_ctime_ns!=after.st_ctime_ns
-                or (checksum is not None and checksum.hexdigest()!=manifest[name].get('sha256'))):
+                or (manifest is not None and checksum.hexdigest()!=manifest[name].get('sha256'))
+                or (archived and (size != retained.raw_size or checksum.hexdigest() != retained.sha256))):
             raise ValueError('Local result content differs: '+name)
         if identities is not None:identities[name]=(*_local_result_identity(after),after.st_ctime_ns)
     digest_state.update(b'}')
     return digest_state.hexdigest()
 
 
-def verified_staged_result(stage, job, completion):
+def verified_staged_result(stage, job, completion, *, use_archive=False):
     """Verify the accepted transfer bytes, including legacy diagnostics moved to the job."""
     if stage.resolve() != stage:
         raise ValueError('Previous PBS Q3 transfer path differs')
@@ -287,14 +293,31 @@ def verified_staged_result(stage, job, completion):
             raise ValueError('Unexpected symlink in accepted Q3 transfer: '+str(path))
         if path.is_file() and path != stage/'REQUEST.json':
             files[path.relative_to(stage).as_posix()] = path
-    if staged_result_digest(files) != completion:
+    from .rpe_q3_retention import retained_proof
+
+    def checked(retained, *, force=False):
+        if retained is not None and (force or retained.name not in files):
+            files[retained.name] = retained.blob
+        return staged_result_digest(files, retained=retained)
+
+    retained = retained_proof(stage, job)
+    try:
+        actual = checked(retained, force=use_archive)
+    except (FileNotFoundError, ValueError):
+        # An ended transfer may have lost its raw name while we listed it.
+        # The archive must already be published and reproduce the same digest.
+        retained = retained_proof(stage, job)
+        if retained is None or files.get(retained.name) == retained.blob:
+            raise
+        actual = checked(retained, force=True)
+    if actual != completion:
         from .rpe_saved_layout import DIAGNOSTICS
         previous_count = len(files)
         for name in DIAGNOSTICS-files.keys():
             path = job/name
             if path.is_file() and not path.is_symlink():
                 files[name] = path
-        if len(files) == previous_count or staged_result_digest(files) != completion:
+        if len(files) == previous_count or checked(retained, force=use_archive) != completion:
             return False
     return True
 
