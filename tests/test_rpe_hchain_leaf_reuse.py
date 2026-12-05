@@ -20,7 +20,7 @@ from trottertracks.rpe_q3_coordinator import digest
 
 def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports=False, retired_diagnostic=False,
             extra_leaf=False, split_batches=False, mismatched_profile=False, leaf_override=None,
-            validation_upgrade=False):
+            validation_upgrade=False, h4_adapter=None):
     prior=tmp_path/'prior';run=tmp_path/'new';prior.mkdir();run.mkdir()
     for name in ('LAUNCH.json','EXIT.json'):
         (prior/name).write_text(json.dumps({'invocation_id':'ended'}))
@@ -30,6 +30,12 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
               scope={'system':'H8','price_paths':1},price_cohort='fixed-cohort',
               cases=[dict(rounds=[cell,another])],
               designs=[dict(anchors=[cell,another],holdout=None)])
+    if h4_adapter is not None:
+        from trottertracks.rpe_q3_evaluation import EXPLORATORY_PF_RECIPE
+        plan['binding'] = dict(system='H4', rank=10)
+        plan['scope']['system'] = 'H4'
+        plan['provider_contract'] = dict(system='H4', rank=10, pf_signal_recipe=EXPLORATORY_PF_RECIPE,
+                                         packages={'numpy':'1.26.4', 'qiskit':'1.3.0'})
     batch = [cell, another] if extra_leaf else [cell]
     packet=dict(plan,cases=[dict(rounds=batch)] if stage=='signal' else [],
                 designs=[] if stage=='signal' else [dict(anchors=batch,holdout=None)])
@@ -79,6 +85,10 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
                         source=settings['provider_source'],assets=settings['assets'],openblas_coretype='HASWELL')
             request['request_id'] = job
             prep=request['preparation']
+            if h4_adapter == 'changed_source':
+                prep['required_adapter_files']['src/trottertracks/r_price_phase1_science.py'] = '0'*64
+            if h4_adapter == 'changed_transport':
+                prep['required_adapter_files']['scripts/run_rpe_hchain_preparation.py'] = '0'*64
             if legacy_imports:prep['runtime_requirements']['imports']=['numpy']
             req_sha=digest(request)
             process={'returncode':0,'signal':None}
@@ -189,6 +199,16 @@ def test_validation_upgrade_restores_pbs_q3_under_its_original_owner(tmp_path, m
         settings['plan'] = fixed(tmp_path/'PLAN.json', different)
         with pytest.raises(ValueError, match='different scientific conditions'):
             list(history.predecessors(settings, different, None))
+
+
+@pytest.mark.parametrize('adapter,expected', [('same',1), ('changed_transport',1), ('changed_source',0)])
+def test_h4_signal_reuse_binds_numerical_adapter_sources(tmp_path, adapter, expected):
+    executor, plan, settings, run, _, name, manifest, old, _ = fixture(tmp_path, h4_adapter=adapter)
+    assert reuse_prior_leaves(executor, plan, settings, {'signal':1}, run) == expected
+    if expected:
+        assert (run/name).samefile(old.path(manifest[name]))
+    else:
+        assert not (run/name).exists()
 
 
 @pytest.mark.parametrize('link_error', [errno.EXDEV, errno.EROFS])

@@ -616,21 +616,21 @@ def test_archived_provider_uses_common_receipt_verification_only_for_new_scope(w
     assert archived.receipt_counts(dict(owner='old'),cell,None,0)=={'X':1,'Y':1}
 
 
-@pytest.mark.parametrize('cpus,error', [(1, False), (2, True)])
-def test_range_hold_publishes_valid_neighbors_and_keeps_original(tmp_path, cpus, error):
+@pytest.mark.parametrize('cpus,system,error', [(1, 'H6', None), (2, 'H6', ValueError), (2, 'H4', FloatingPointError)])
+def test_range_hold_publishes_valid_neighbors_and_keeps_original(tmp_path, cpus, system, error):
     from trottertracks.rpe_hchain_preparation_validation import SIGNAL_RANGE_HOLD, bind_plan
     from trottertracks.rpe_preparation_artifacts import ArtifactCache
     from trottertracks.rpe_preparation_worker import failed_preparation_outputs
 
     cells = [dict(id=name, method='FULL', R_outer=None) for name in ('first', 'bad', 'last')]
-    plan = bind_plan(dict(cases=[dict(rounds=cells)], designs=[], scope=dict(system='H6', price_paths=1),
-                          owner='fixture', binding={'system':'H6'}, target=-1, compiler='fixed'))
+    plan = bind_plan(dict(cases=[dict(rounds=cells)], designs=[], scope=dict(system=system, price_paths=1),
+                          owner='fixture', binding={'system':system}, target=-1, compiler='fixed'))
     state = SimpleNamespace(cases=plan['cases'], binding=plan['binding'], target=-1, compiler='fixed')
 
     def evaluate(cell):
         bad = cell['id'] == 'bad'
         if bad and error:
-            raise ValueError('Invalid normalized H6 raw measurement mean')
+            raise error('Invalid normalized H6 raw measurement mean')
         return dict(candidate=cell, signal={'raw': {'real': 1.00000000001 if bad else .5, 'imag': 0}})
 
     worker = SimpleNamespace(startup=lambda *_:state, signal=evaluate,

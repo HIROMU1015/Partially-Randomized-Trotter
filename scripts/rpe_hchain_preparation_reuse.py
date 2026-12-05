@@ -18,6 +18,7 @@ from trottertracks.rpe_preparation_artifacts import ArtifactCache
 from trottertracks.rpe_q3_coordinator import digest
 from trottertracks.rpe_completion_acceptance import preparation_result_manifest
 from trottertracks import rpe_hchain_preparation_validation as validation
+from trottertracks.rpe_hchain_mapper import H4_SIGNAL_ADAPTER_FILES
 from trottertracks.rpe_q3_evaluation import validate_prepared_signal
 
 PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort","pr_df_price_lowering",
@@ -811,6 +812,15 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 expected=preparation_request(packet,packet_sha,stage,batch,source=settings['provider_source'],
                     assets=settings['assets'],spectral_signals=bool(settings.get('spectral_signals')),
                     openblas_coretype=core)['preparation']
+                if prep.get('input_hashes', []) != expected.get('input_hashes', []):
+                    rejected['FIXED_GIT_INPUTS_DIFFER'] += 1
+                    continue
+                adapter_files = expected.get('required_adapter_files', {})
+                if stage == 'signal' and 'src/trottertracks/rpe_h4_raw_inputs.py' in adapter_files and any(
+                        prep.get('required_adapter_files', {}).get(name) != adapter_files[name]
+                        for name in H4_SIGNAL_ADAPTER_FILES):
+                    rejected['SIGNAL_ADAPTER_DIFFERS'] += 1
+                    continue
                 # These additional imports are metadata/readiness probes,
                 # not changes in the fixed provider or scientific command.
                 old_runtime=dict(prep['runtime_requirements']);new_runtime=dict(expected['runtime_requirements'])

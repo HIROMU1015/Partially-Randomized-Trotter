@@ -43,12 +43,9 @@ def compatible_fixed_plan(previous, current, *, current_plan=None):
         return True
     if not old.get('path') or not new.get('path'):
         return False
-    try:
-        if current_plan is None:
-            _, current_plan = fixed_plan(current)
-        return fixed_validation_upgrade(previous, current, current_plan)
-    except FileNotFoundError:
-        return False
+    if current_plan is None:
+        _, current_plan = fixed_plan(current)
+    return fixed_validation_upgrade(previous, current, current_plan)
 
 
 def price_counts(plan, cell, receipt, index):

@@ -127,8 +127,8 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     validate = ('preparation_validation' in plan
                 and transport_module('rpe_hchain_preparation_validation').enabled(plan))
     if mapper or price or h4_raw or lowering or validate:
-        request['preparation']['required_adapter_files'] = transport_module('rpe_hchain_mapper').adapter_capability_files(
-            Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering, validate=validate)
+        request['preparation']['required_adapter_files'] = dict(transport_module('rpe_hchain_mapper').adapter_capability_files(
+            Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering, validate=validate))
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
     # H8 startup also compares a reconstructed numerical identity. Its
@@ -383,6 +383,10 @@ def validate_signal_leaf(evaluate, system, cell):
         value = evaluate(cell)
         transport_module('rpe_q3_evaluation').validate_prepared_signal(value, cell)
         return value
+    except FloatingPointError:
+        if system == 'H4':
+            return None
+        raise
     except ValueError as error:
         if str(error) in ('RAW_OUTCOME_RANGE', f'Invalid normalized {system} raw measurement mean'):
             return None

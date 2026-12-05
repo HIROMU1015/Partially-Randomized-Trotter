@@ -67,4 +67,26 @@ class PreparationFingerprintContractTests(unittest.TestCase):
             P.validate_preparation_fingerprint(task,profile,fp)
         self.assertFalse(Path(profile['work_dir']).exists())
 
+    def test_scoped_signal_needs_the_worker_range_hold_capability(self):
+        task = self.task('signal', 'pass')
+        profile = self.profile('server1')
+        key = 'src/trottertracks/rpe_hchain_preparation_validation.py'
+        file = self.root/'source'/key
+        file.parent.mkdir(parents=True)
+        file.write_text('# synthetic adapter\n')
+        sha = hashlib.sha256(file.read_bytes()).hexdigest()
+        prep = task['request']['preparation']
+        prep.update(provider='HCHAIN_SCOPED', required_adapter_files={key:sha})
+        task['request_sha256'] = P.digest(task['request'])
+        profile['preparation_adapter_root'] = str(self.root/'source')
+        # Use the test's ordinary fixed view. Host readiness must come from
+        # the transport probe and cannot be inferred from the profile.
+        profile['preparation_adapter_manifest'] = {'commit':self.source['commit'], 'files':{key:sha}}
+        facts = P.current_preparation_fingerprint(task, profile)
+        self.assertTrue(facts['hchain_signal_range_hold'])
+        P.validate_preparation_fingerprint(task, profile, facts)
+        facts.pop('hchain_signal_range_hold')
+        with self.assertRaisesRegex(ValueError, 'does not preserve H-chain signal range holds'):
+            P.validate_preparation_fingerprint(task, profile, facts)
+
 if __name__=='__main__':unittest.main()

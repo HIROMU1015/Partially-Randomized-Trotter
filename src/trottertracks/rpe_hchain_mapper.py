@@ -6,6 +6,15 @@ import hashlib
 from pathlib import Path
 
 
+H4_SIGNAL_ADAPTER_FILES = tuple('src/trottertracks/'+name+'.py' for name in (
+    'rpe_h4_raw_inputs', 'rpe_hchain_mapper', 'rpe_q3_evaluation', 'pr_rpe_signal_provider',
+    'pr_rpe_signal_plan', 'pr_rpe_rmse', 'pr_df_descriptor_extension', 'pr_df_max_width', 'rpe_scope_map',
+    'baseline_signal_numerics', 'baseline_signal_pipeline', 'pf_pr_rpe_pipeline',
+    'r_price_phase1_science', 'r_price_phase1_runner', 'rpe_df_closure_screening', 'h4_pr_rmse_completion',
+    'h4_pr_m1_rmse', 'pr_rpe_power_mean', 'h4_df10_rpe_connection', 'h4_df10_rpe_batch_provider')
+) + ('src/trotterlib/rte.py',)
+
+
 @lru_cache(maxsize=8)
 def adapter_capability_files(root, *, mapper=False, price=False, h4_raw=False, lowering=False, validate=False):
     """The few new transport dependencies, for ordinary fixed adapter binding."""
@@ -17,10 +26,8 @@ def adapter_capability_files(root, *, mapper=False, price=False, h4_raw=False, l
         names.extend(('src/trottertracks/rpe_hchain_preparation_validation.py',
                       'src/trottertracks/rpe_q3_evaluation.py'))
     if h4_raw:
-        names.extend('src/trottertracks/'+name+'.py' for name in (
-            'rpe_h4_raw_inputs', 'rpe_q3_evaluation', 'pr_rpe_signal_provider',
-            'pr_df_descriptor_extension', 'baseline_signal_numerics', 'pf_pr_rpe_pipeline', 'pr_df_max_width'))
-    return {name:hashlib.sha256((Path(root)/name).read_bytes()).hexdigest() for name in names}
+        names.extend(H4_SIGNAL_ADAPTER_FILES)
+    return {name:hashlib.sha256((Path(root)/name).read_bytes()).hexdigest() for name in dict.fromkeys(names)}
 
 
 def _frac(value):

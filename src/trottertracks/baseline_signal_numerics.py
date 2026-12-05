@@ -10,7 +10,7 @@ from functools import lru_cache
 import hashlib
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PurePath
 import sys
 import types
 from types import SimpleNamespace
@@ -69,13 +69,16 @@ def load_shared_h4(root, binding, *, path_for=None):
         if not p.same(meta['binding'][key], binding[key]):raise ValueError('Shared input binding differs: ' + key)
     def require(value, reason):
         if not value:raise ValueError(reason)
-    scope = dict(Path=Path, c=SimpleNamespace(
-        sha=lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest(),
-        read=lambda path: json.loads(Path(path).read_bytes()), require=require))
+    def input_path(value):
+        return value if isinstance(value, PurePath) else path_for(value)
+
+    scope = dict(Path=path_for, c=SimpleNamespace(
+        sha=lambda path: hashlib.sha256(input_path(path).read_bytes()).hexdigest(),
+        read=lambda path: json.loads(input_path(path).read_bytes()), require=require))
     functions(root, SNAPSHOT, 'scripts/h46_m5_tol_saved_input.py', ('array_record', 'load'), scope)
     ham, sector, full, state, evidence = scope['load'](dict(mapping=dict(
-        tol_snapshot=str(path_for(inputs['H4_tol_snapshot.npz']['path'])),
-        tol_receipt=str(path_for(inputs['H4_tol_receipt.json']['path'])))))
+        tol_snapshot=inputs['H4_tol_snapshot.npz']['path'],
+        tol_receipt=inputs['H4_tol_receipt.json']['path'])))
     if ham.n_blocks != 10 or ham.n_qubits != 8 or len(state) != 36:
         raise ValueError('H4 DF10/sector saved layout required')
     saved = kernels(str(root)).make_context(ham, sector, state, {})
