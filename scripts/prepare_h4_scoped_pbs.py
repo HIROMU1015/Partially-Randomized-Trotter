@@ -61,7 +61,7 @@ def scoped_parameters(prior, price_paths, calibration_max_m):
 
 
 def source_files():
-    return sorted(set(SOURCE_FILES) - {SOURCE_FILES[0], SOURCE_FILES[1]} |
+    return sorted(set(SOURCE_FILES[1:]) |
                   set(adapter_capability_files(ROOT, mapper=True, price=True, h4_raw=True)) |
                   {'scripts/h2_df/h4_scope_worker.py', 'scripts/run_pr_df_candidate_prices.py'})
 
@@ -173,7 +173,8 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
     if sum(len(block['case_ids']) for block in parts) != len(inspected['candidates']):
         raise ValueError('PBS partition did not cover the entire fixed H4 scope')
     state = provider.source_inputs(copied, scope)
-    build_payload(output, ROOT, dict(worker_root=str(code), worker_source=commit), git_inputs=git_inputs(state))
+    build_payload(output, ROOT, dict(worker_root=str(code), worker_source=commit), git_inputs=git_inputs(state),
+                  extra_files=[name for name in source['files'] if name.startswith('artifacts/')])
     (output/'PROFILE.json').write_bytes(encode(
         {'hchain_profiles': {'H4': dict(entry='method', **config)}}))
     (output/'PREVIEW.json').write_bytes(encode(dict(status='PASS', source=commit, actions=['preview'],

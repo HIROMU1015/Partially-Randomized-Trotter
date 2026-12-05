@@ -86,6 +86,16 @@ def b0i_scalar(ham, prefix):
     return float(scalar)
 
 
+def use_archived_fingerprint():
+    # The fleet fingerprint writer still imports several modules distributed in
+    # the archived fixed provider. Resolve only missing modules from that copy.
+    import trottertracks.resource_applicability as resource_api
+    archived = ROOT / ARCHIVED_SRC
+    fallback = str(archived / "trottertracks/resource_applicability")
+    if fallback not in resource_api.__path__:
+        resource_api.__path__.append(fallback)
+
+
 def startup(assets, scope):
     from importlib.metadata import version
 
@@ -97,13 +107,7 @@ def startup(assets, scope):
     cases = scope_cases(scope)
     ham, sector, state, target, binding = load_inputs(assets, scope)
 
-    # The fleet fingerprint writer still imports several modules distributed in
-    # the archived fixed provider. Resolve only missing modules from that copy.
-    import trottertracks.resource_applicability as resource_api
-    archived = ROOT / ARCHIVED_SRC
-    fallback = str(archived / "trottertracks/resource_applicability")
-    if fallback not in resource_api.__path__:
-        resource_api.__path__.append(fallback)
+    use_archived_fingerprint()
     import numpy as np
     from h46_new2_core import occupation_one_body
     from h46_new2_native import prepare

@@ -146,9 +146,12 @@ def price(cell, index, cohort):
     from h46_long_time_native import sample_requests
     from h46_new2_native import prepare
     from trotterlib import h46_m5_plan as core
-    from h2_df import h2_df_circuits as circuits
+    from h2_scope_backend import use_archived_fingerprint
     from trottertracks import baseline_signal_numerics as pf
     from run_pr_df_candidate_prices import require_tail_lambda
+
+    use_archived_fingerprint()
+    from h2_df import h2_df_circuits as circuits
 
     state = STATE
     prefix, method = cell['prefix'], cell['method']

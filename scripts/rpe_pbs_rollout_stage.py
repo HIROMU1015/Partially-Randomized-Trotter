@@ -15,11 +15,18 @@ def file_sha(path):
         return hashlib.file_digest(stream,'sha256').hexdigest()
 
 
-def build_payload(directory, repository, update, launcher=None, *, git_inputs=()):
+def build_payload(directory, repository, update, launcher=None, *, git_inputs=(), extra_files=()):
     """Build the pack from Git objects, never from a dirty working copy."""
     directory, repository = Path(directory), Path(repository)
     source = update['worker_source']
     selected = {p.strip('/').encode() for p in PATTERNS}
+    extras = set()
+    for value in extra_files:
+        path = PurePosixPath(value)
+        if not path.parts or path.is_absolute() or '..' in path.parts or str(path) != value:
+            raise ValueError('Expected a fixed repository-relative runtime file')
+        extras.add(value.encode())
+    patterns = (*PATTERNS, *('/'+name.decode() for name in sorted(extras)))
 
     def git(*args):
         return subprocess.check_output(['git','-C',str(repository),*args],text=True).strip()
@@ -33,7 +40,7 @@ def build_payload(directory, repository, update, launcher=None, *, git_inputs=()
             continue
         meta,path = line.split(b'\t',1)
         _,kind,oid = meta.split()
-        if kind == b'tree' or path.split(b'/')[0] in selected:
+        if kind == b'tree' or path.split(b'/')[0] in selected or path in extras:
             objects.add(oid.decode())
     historical = {}
     for locator in git_inputs:
@@ -54,7 +61,7 @@ def build_payload(directory, repository, update, launcher=None, *, git_inputs=()
     with pack.open('xb') as stream:
         subprocess.run(['git','-C',str(repository),'pack-objects','--stdout'],
                        input=('\n'.join(sorted(objects))+'\n').encode(),stdout=stream,check=True)
-    manifest = dict(head=source,target=update['worker_root'],patterns=PATTERNS,
+    manifest = dict(head=source,target=update['worker_root'],patterns=patterns,
                     sha256=file_sha(pack))
     if historical:
         manifest['git_inputs'] = historical

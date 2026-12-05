@@ -244,8 +244,10 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
     folder = run / 'cases' / cid
     folder.mkdir(parents=True, exist_ok=True)
     config, packet = folder / 'CONFIGURATION.json', folder / 'SIGNALS.json'
+    width = Fraction(h) * exact_price(case['width_over_h'])
+    width = min(width, exact_price(plan['scope'].get('requested_step_cap', width)))
     evaluation = dict(binding=plan['binding'], M=horizon, formula=case['formula'], L_D=case['prefix'],
-                      h=enc(Fraction(h)), delta_pf=enc(Fraction(h) * exact_price(case['width_over_h'])))
+                      h=enc(Fraction(h)), delta_pf=enc(width))
     provider.retain(config, dict(id=cid, spec=evaluation, rounds=rounds))
     provider.retain(packet, dict(status='SIGNAL_PACKETS_READY', target=plan['target'], h=h, M=horizon,
                                  compiler=plan['compiler'], run_id=plan['owner'], scope_owner=plan['owner'],
