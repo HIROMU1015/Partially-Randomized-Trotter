@@ -2728,6 +2728,36 @@ def test_h4_large_shot_adapter_migrates_settled_round_at_normal_part_start(tmp_p
     assert after['executor']['distributed']['local_worker']['route_profiles'][0]['profile']['adapter_manifest']==O._H4_LARGE_SHOT_MANIFEST
 
 
+def test_q3_storage_preflight_restores_the_fixed_h4_adapter(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from trottertracks import rpe_host_profiles as hosts, rpe_pbs_offline as offline
+
+    old_root = tmp_path/'romutail-pbs-task-resources-f67a86291'
+    previous = offline._H4_LARGE_SHOT_MANIFEST
+    replacement = dict(previous, commit='a'*40)
+    update = dict(route_kind='pf_b_pf6', previous_commit=previous['commit'],
+                  adapter_root=str(tmp_path/'compressed'), adapter_manifest=replacement)
+    profile = dict(pbs={'q3_storage_adapter': update}, route_profiles=[
+        dict(route_kind='pf_b_pf6', view_commit=offline._H4_PF_VIEW,
+             profile=dict(adapter_root=str(old_root),
+                          adapter_manifest={'commit': offline._H4_OLD_COUNT_ADAPTER})),
+    ])
+    original = deepcopy(profile)
+    problem = {'problem': {'system': 'H4'}}
+    spec = dict(executor={'large_shot_bounds': True}, search_overrides={'scaled_shots': {'M': [12]}})
+    checked = []
+    monkeypatch.setattr(hosts, 'validate_adapter_profile', lambda target: checked.append(target))
+
+    offline.verify_q3_storage_adapter(profile, problem, spec)
+    assert checked == [
+        dict(adapter_root=str(tmp_path/'romutail-large-shots-bb0fd4cd97'), adapter_manifest=previous),
+        dict(adapter_root=update['adapter_root'], adapter_manifest=replacement),
+    ]
+    assert profile == original
+    with pytest.raises(ValueError, match='does not match the fixed route adapter'):
+        offline.verify_q3_storage_adapter(profile, problem, dict(spec, executor={}))
+
+
 @pytest.mark.parametrize('system, kind, helper', [
     ('H4', 'pf_b_pf6', 'src/trottertracks/rpe_q3_evidence.py'),
     ('H6', 'hchain_scoped_q3', 'scripts/rpe_hchain_q3.py'),
@@ -2782,12 +2812,12 @@ def test_q3_storage_release_only_rebinds_the_selected_adapter(tmp_path, monkeypa
     successor = assignment.updated_worker_spec(spec, 'e'*32, update)['profile']
     checks = []
     monkeypatch.setattr(hosts, 'validate_adapter_profile', lambda target: checks.append(target))
-    offline.verify_q3_storage_adapter(successor)
+    offline.verify_q3_storage_adapter(successor, plan['problem'], plan['round'])
     assert [checked['adapter_manifest'] for checked in checks] == [replacement['adapter_manifest']]
     wrong = deepcopy(successor)
     wrong['pbs']['q3_storage_adapter']['previous_commit'] = 'f'*40
     with pytest.raises(ValueError, match='does not match the fixed route adapter'):
-        offline.verify_q3_storage_adapter(wrong)
+        offline.verify_q3_storage_adapter(wrong, plan['problem'], plan['round'])
 
     search = object.__new__(OfflineSearch)
     search.plan, search.profile, search.independent = plan, successor, True

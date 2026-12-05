@@ -46,7 +46,7 @@ def main():
         if '--check-q3-storage-profile' in args:
             from trottertracks.rpe_pbs_offline import verify_q3_storage_adapter
 
-            verify_q3_storage_adapter(json.load(sys.stdin))
+            verify_q3_storage_adapter(**json.load(sys.stdin))
         print(json.dumps(dict(status='PASS', source=source, fixed_root=str(context.fixed_root),
                               entry=entry, imports=[m.__name__ for m in modules],
                               controller_rollover_protocol=rpe_pbs_attempt_control.CONTROLLER_ROLLOVER_PROTOCOL)))

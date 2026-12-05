@@ -2454,7 +2454,8 @@ def test_q3_storage_runtime_probe_rejects_stale_bundled_export_reader(tmp_path, 
     profile = {'pbs': {'offline_common_controller': True, 'worker_root': str(ROOT),
                        'worker_source': source, 'q3_storage_adapter': {'route_kind': 'pf_b_pf6'}}}
     spec = {'python': str(launcher), 'transport_root': str(ROOT), 'profile': profile}
-    plan = {'settings': {'code_root': str(ROOT), 'source': source, 'interpreter': sys.executable}, 'round': {}}
+    plan = {'settings': {'code_root': str(ROOT), 'source': source, 'interpreter': sys.executable},
+            'problem': {'problem': {'system': 'H4'}}, 'round': {}}
     with pytest.raises(ValueError, match='requires the matching worker launcher'):
         assignment.verify_assignment_runtime(spec, plan)
     with ZipFile(launcher, 'w') as bundle:
@@ -2472,7 +2473,7 @@ def test_q3_storage_runtime_probe_rejects_stale_bundled_export_reader(tmp_path, 
     assignment.verify_assignment_runtime(spec, plan)
     args, options = commands[0]
     assert args[-2:] == ['--check-imports', '--check-q3-storage-profile']
-    assert json.loads(options['input']) == profile
+    assert json.loads(options['input']) == dict(profile=profile, problem=plan['problem'], spec=plan['round'])
 
 
 @pytest.mark.parametrize('age,matching_job,expected',[(1,True,True),(120,True,False),(1,False,False)])

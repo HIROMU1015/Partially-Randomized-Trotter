@@ -1086,12 +1086,13 @@ def bind_q3_storage_adapter(profile, update):
     return targets
 
 
-def verify_q3_storage_adapter(profile):
+def verify_q3_storage_adapter(profile, problem, spec):
     """Check the proposed fixed adapter before draining the reservation."""
     from .rpe_host_profiles import validate_adapter_profile
 
     selected = deepcopy(profile)
     pbs = selected['pbs']
+    restore_h4_large_shot_pf_adapter(problem, spec, selected)
     if existing := (pbs.get('offline_controller_overlay') or {}).get('q3_adapter'):
         selected.update(existing)
     for target in bind_q3_storage_adapter(selected, pbs['q3_storage_adapter']):

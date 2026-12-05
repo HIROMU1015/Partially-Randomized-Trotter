@@ -244,7 +244,8 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
                                 and bundle.read(name) != (common_root/'src/trottertracks'/source).read_bytes()):
                             raise ValueError('Q3 storage update requires the matching worker launcher: '+name)
             options.append('--check-q3-storage-profile')
-            probe['input'] = json.dumps(spec['profile'])
+            probe['input'] = json.dumps(dict(profile=spec['profile'],
+                                             problem=plan['problem'], spec=plan['round']))
         result = subprocess.run([settings['interpreter'], '-B', str(common_root/'scripts/run_rpe_pbs_controller.py'),
                         str(code), spec['profile']['pbs']['worker_source'], entry, *options],
                        check=True, timeout=30, text=True,
