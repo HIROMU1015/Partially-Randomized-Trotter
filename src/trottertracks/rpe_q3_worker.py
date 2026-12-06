@@ -702,6 +702,16 @@ def supervise(attempt):
                   attempt_id=assignment['attempt_id'], pressure=pressure)
             return 2
         observed = validate_completed(profile, assignment, attempt)
+        if (owner is not None and assignment['request']['route']['kind'] in
+                ('prdf_d2_common_entry', 'prdf_d2_split') and observed['status'] != 'UNKNOWN'):
+            from .rpe_q3_retention import compress_collected_proof
+
+            try:
+                if compress_collected_proof(attempt/safe_id(assignment['job_id'])):
+                    timing_append(attempt/'TRANSPORT_TIMING.jsonl', 'Q3_PROOF_COMPRESSED')
+            except (OSError, ValueError):
+                # A storage problem must not discard the collected result.
+                pass
         timing_append(attempt/'TRANSPORT_TIMING.jsonl','RESULT_BUNDLE_READY')
         save_state(attempt, 'COMPLETED_PENDING_TRANSFER', outcome_status=observed['status'])
         event(profile, 'COMPLETE', job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],

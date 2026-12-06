@@ -1,4 +1,4 @@
-"""Lossless storage for proofs of accepted attempts in handed-off PBS runs."""
+"""Lossless storage for PBS Q3 proofs."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -123,7 +123,7 @@ def _digest(open_stream):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def _publish_compressed(source, blob):
+def _publish_compressed(source, blob, *, verify=False):
     from .rpe_q3_coordinator import _sync_directory
 
     before = _regular(source)
@@ -154,11 +154,43 @@ def _publish_compressed(source, blob):
                     os.fsync(staged.fileno())
                 if tmp.stat().st_blocks >= before.st_blocks:
                     return None
-            os.replace(tmp, blob)
+            if verify:
+                try:
+                    packed_sha = _digest(lambda: gzip.open(tmp, 'rb'))
+                except (EOFError, zlib.error) as error:
+                    raise ValueError('Cannot verify compressed Q3 proof') from error
+                if packed_sha != sha.hexdigest():
+                    raise ValueError('Compressed Q3 proof differs from the original')
+                os.link(tmp, blob)
+            else:
+                os.replace(tmp, blob)
             _sync_directory(blob.parent)
         finally:
             tmp.unlink(missing_ok=True)
     return sha.hexdigest(), before
+
+
+def compress_collected_proof(folder):
+    """Pack a private proof after collection, before computing its transfer digest."""
+    from .rpe_q3_coordinator import _sync_directory
+
+    raw = [folder/name for name in ('RESULT.json', 'FINITE_SUPPORT.json')
+           if (folder/name).is_file()]
+    if len(raw) != 1:
+        return False
+    source, = raw
+    blob = source.with_suffix(source.suffix + '.gz')
+    if _regular(source).st_nlink != 1 or blob.exists() or blob.is_symlink():
+        return False
+    packed = _publish_compressed(source, blob, verify=True)
+    if packed is None:
+        return False
+    current = _regular(source)
+    if current.st_nlink != 1 or _identity(current) != _identity(packed[1]):
+        raise ValueError('Collected Q3 proof changed before retirement')
+    source.unlink()
+    _sync_directory(folder)
+    return True
 
 
 def _retire_raw(proof, compressed_identity):

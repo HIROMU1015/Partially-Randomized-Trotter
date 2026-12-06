@@ -14,6 +14,25 @@ from trottertracks.rpe_q3_coordinator import digest, staged_result_digest, verif
 from trottertracks.rpe_q3_retention import archive_accepted_proof, retained_proofs, restore_proof
 
 
+@pytest.mark.parametrize('name', ['RESULT.json', 'FINITE_SUPPORT.json'])
+def test_pack_collected_proof_before_transfer(tmp_path, name):
+    from trottertracks.rpe_q3_evidence import ValidatorDirectory
+
+    proof = tmp_path/name
+    raw = b'{"samples":[' + b'0,'*100_000 + b'0]}\n'
+    proof.write_bytes(raw)
+    outside = tmp_path/'another-result'
+    os.link(proof, outside)
+    assert not rpe_q3_retention.compress_collected_proof(tmp_path)
+    assert proof.read_bytes() == raw
+    outside.unlink()
+
+    assert rpe_q3_retention.compress_collected_proof(tmp_path)
+    assert not proof.exists()
+    assert (ValidatorDirectory(tmp_path)/name).read_text().encode() == raw
+    assert not rpe_q3_retention.compress_collected_proof(tmp_path)
+
+
 def test_gzip_allocation_is_measured_after_releasing_reserved_blocks(tmp_path, monkeypatch):
     original = tmp_path/'HCHAIN_RESULT.json'
     original.write_bytes(b'{"proof":[' + b'0,'*100000 + b'0]}')
