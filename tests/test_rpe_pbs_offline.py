@@ -700,18 +700,23 @@ def test_fixed_successor_keeps_previous_runtime_stop_and_sees_saved_history(tmp_
     search.claim.close()
 
 
-def test_independent_storage_recovery_refreshes_blocked_offer(tmp_path):
+@pytest.mark.parametrize('rollover,exit_code,expected_refresh', [
+    (False, None, True), (True, 0, True), (True, None, False),
+])
+def test_independent_storage_recovery_refreshes_blocked_offer(tmp_path, rollover, exit_code, expected_refresh):
     from types import SimpleNamespace
     from trottertracks.rpe_pbs_offline import advance_independent
-    search=SimpleNamespace(directory=tmp_path/'run',process=None,pending=lambda:True,plan={'settings':{}},
+    process = SimpleNamespace(poll=lambda: exit_code) if rollover else None
+    search=SimpleNamespace(directory=tmp_path/'run',process=process,pending=lambda:True,plan={'settings':{}},
                            advance=lambda **kw: kw['runnable'])
     search.directory.mkdir(); worker_dir=tmp_path/'allocation';worker_dir.mkdir()
     worker=SimpleNamespace(offline_search=search,directory=worker_dir,records={},
          resource_report={'storage':{'accepting_new_jobs':False}},accepting=lambda:True,
          remaining=lambda:1000,drain_seconds=1,minimum_task_seconds=10,slots=4,
          _resource_offer=lambda:{'storage':{'accepting_new_jobs':True}})
-    assert advance_independent(worker,{}) is True
-    assert (worker_dir/'INDEPENDENT_ACTIVE').exists()
+    control = {'controller_release_update': {'worker_source': 'b'*40}} if rollover else {}
+    advance_independent(worker,control)
+    assert (worker_dir/'INDEPENDENT_ACTIVE').exists() is expected_refresh
 
 
 @pytest.mark.parametrize('reason,scan_age,early', [

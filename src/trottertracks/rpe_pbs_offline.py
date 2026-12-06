@@ -3222,7 +3222,10 @@ def advance_independent(worker, control):
     # Renew a blocked storage offer here, otherwise successful asynchronous
     # cleanup/sampling can never become visible to a waiting package.
     now = time.monotonic()
-    if (not stopping and search.process is None and not active and
+    controller_release = control.get('controller_release_update')
+    retired_for_rollover = (controller_release and search.process is not None
+                            and search.process.poll() is not None)
+    if (not stopping and (search.process is None or retired_for_rollover) and not active and
             (report is None or not storage.get('accepting_new_jobs', True)) and
             now >= getattr(search, 'next_resource_refresh', 0.)):
         search.next_resource_refresh = now + 3.
@@ -3237,8 +3240,8 @@ def advance_independent(worker, control):
                 arguments['startup_storage_sample'] = sample
         if control.get('stop') is True and 'transport_release_update' in control:
             arguments['release_update']=control['transport_release_update']
-        if 'controller_release_update' in control:
-            arguments['controller_release']=control['controller_release_update']
+        if controller_release:
+            arguments['controller_release'] = controller_release
         if search.plan['settings'].get('partition_start_requires_contact') is True:
             if search.plan['settings'].get('partition_contact_protocol',1)==2:
                 token=control.get('contact')
