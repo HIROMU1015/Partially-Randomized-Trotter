@@ -7,6 +7,40 @@ COMMON = 'HCHAIN_PREPARATION_VALIDATION_V1'
 SIGNAL_RANGE_HOLD = 'HCHAIN_SIGNAL_RANGE_HOLD.json'
 
 
+def legacy_signal_phase_cache_policy(plan):
+    if plan['scope']['system'] == 'H8':
+        return dict(phase_keys={'2nd': 1, '4th': 2, '4th(m5_best)': 6}, phase_key_limit=32)
+    return None
+
+
+def declared_saved_preparation_export(plan):
+    archive = plan.get('saved_preparation_export')
+    provider_archive = (plan.get('provider_contract') or {}).get('saved_preparation_export')
+    if archive is not None and provider_archive is not None and archive != provider_archive:
+        raise ValueError('Saved preparation export differs from the fixed provider')
+    return archive if archive is not None else provider_archive
+
+
+def legacy_saved_preparation_export():
+    return dict(path='inputs/h8_preparation_export.json', key_prefix='faithful:p', hash_field='preparation_hash')
+
+
+def saved_preparation_archive(plan):
+    archive = declared_saved_preparation_export(plan)
+    saved = plan.get('verified_saved_preparations') or {}
+    identities = saved and all(isinstance(v, dict) and 'saved' in v for v in saved.values())
+    if archive is None:
+        if not identities or plan['scope']['system'] != 'H8':
+            return None
+        archive = legacy_saved_preparation_export()
+    if not identities:
+        raise ValueError('Declared saved preparation export requires fixed hashes')
+    if (not isinstance(archive, dict) or set(archive) != {'path', 'key_prefix', 'hash_field'}
+            or any(not isinstance(value, str) or not value for value in archive.values())):
+        raise ValueError('Invalid saved preparation export declaration')
+    return dict(archive, hashes={str(prefix): value['saved'] for prefix, value in saved.items()})
+
+
 def enabled(plan):
     value = plan.get('preparation_validation')
     if value not in (None, COMMON):

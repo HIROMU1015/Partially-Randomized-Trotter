@@ -18,7 +18,9 @@ sys.path.insert(0, str(ROOT/'src'))
 from trottertracks import rpe_hchain_scope as scope
 from trottertracks.rpe_hchain_mapper import adapter_capability_files
 from trottertracks.rpe_hchain_price_lowering import exploratory_plan
-from trottertracks.rpe_hchain_preparation_validation import bind_plan
+from trottertracks.rpe_hchain_preparation_validation import (
+    bind_plan, declared_saved_preparation_export, legacy_signal_phase_cache_policy, saved_preparation_archive,
+)
 from trottertracks.rpe_hchain_search_parameters import configure, plan_choices
 from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
 
@@ -91,6 +93,12 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     if search_parameters is not None:
         plan = with_search_parameters(plan, search_parameters, fixed_schedule(original, system, provider))
     plan = bind_plan(exploratory_plan(plan))
+    if uses_fixed_h68_provider(original, system):
+        contract = plan.get('provider_contract') or {}
+        if 'signal_phase_cache_policy' not in contract:
+            plan.setdefault('signal_phase_cache_policy', legacy_signal_phase_cache_policy(plan))
+        if declared_saved_preparation_export(plan) is None and (archive := saved_preparation_archive(plan)):
+            plan['saved_preparation_export'] = {key: archive[key] for key in ('path','key_prefix','hash_field')}
     directory.mkdir(parents=True)
     plan_path.write_bytes(encode(plan))
     commit = subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()

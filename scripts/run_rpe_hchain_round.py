@@ -135,21 +135,46 @@ def preparation_order(kind, cell, base_priority):
 
 def signal_batch_policy(plan, worker):
     """Use a provider-declared phase-cache policy, retaining fixed H8 defaults."""
+    from trottertracks.rpe_hchain_preparation_validation import legacy_signal_phase_cache_policy
+
     policy=getattr(worker,'SIGNAL_BATCH_POLICY',None)
-    declared=(plan.get('provider_contract') or {}).get('signal_phase_cache_policy')
+    provider_policy=(plan.get('provider_contract') or {}).get('signal_phase_cache_policy')
+    declared=plan.get('signal_phase_cache_policy',provider_policy)
+    if provider_policy is not None and declared!=provider_policy:
+        raise ValueError('Provider signal batch policy differs from fixed PLAN')
     if declared is not None:
         if policy is not None and policy!=declared:raise ValueError('Provider signal batch policy differs from fixed PLAN')
         policy=declared
+    elif 'signal_phase_cache_policy' in plan and policy is not None:
+        raise ValueError('Provider signal batch policy differs from fixed PLAN')
+    elif policy is None and 'signal_phase_cache_policy' not in plan:
+        policy=legacy_signal_phase_cache_policy(plan)
     if policy is None:
-        if plan['scope']['system']=='H8':
-            policy={'phase_keys':{'2nd':1,'4th':2,'4th(m5_best)':6},'phase_key_limit':32}
-        else:
-            return {},None
+        return {},None
     weights=policy['phase_keys'];limit=policy['phase_key_limit']
     if (not isinstance(weights,dict) or not weights or type(limit) is not int or limit<1
             or any(type(value) is not int or not 0<value<=limit for value in weights.values())):
         raise ValueError('Invalid provider signal phase-cache batch policy')
     return weights,limit
+
+
+def split_preparation_batches(entries, sizes, phase_weights, phase_limit):
+    """Split an ordered wave at stage, leaf-count and phase-cache boundaries."""
+    pending, phase_keys = [], 0
+    for stage, cell, index in entries:
+        keys = 0
+        if stage == 'signal' and phase_limit is not None:
+            if cell['formula'] not in phase_weights:
+                raise ValueError('Provider has no signal phase-cache policy for formula: '+cell['formula'])
+            keys = phase_weights[cell['formula']]
+        if pending and (pending[0][0] != stage or len(pending) >= sizes.get(stage, 1)
+                        or (phase_limit is not None and phase_keys + keys > phase_limit)):
+            yield pending
+            pending, phase_keys = [], 0
+        pending.append((stage, cell, index))
+        phase_keys += keys
+    if pending:
+        yield pending
 
 
 def batches(plan, run, worker, sizes, budgets):
@@ -168,31 +193,15 @@ def batches(plan, run, worker, sizes, budgets):
                 rank = preparation_order(kind, cell, priority((kind, cell, index, name, plan["owner"])))
                 work.append((*rank, stage, cell, index))
     work.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]["id"], entry[4]))
-    pending = []
-    phase_keys = 0
-    # Each H8 signal uses the symmetric weights of its fixed PF formula.
     # Count an upper bound per target, even when times repeat across targets.
-    phase_weights,phase_limit=signal_batch_policy(plan,worker)
-    for _, _, stage, cell, index in work:
-        keys=0
-        if stage=='signal' and phase_limit is not None:
-            if cell['formula'] not in phase_weights:
-                raise ValueError('Provider has no signal phase-cache policy for formula: '+cell['formula'])
-            keys=phase_weights[cell['formula']]
-        if pending and (pending[0][0] != stage or len(pending) == sizes.get(stage, 1)
-                        or (phase_limit is not None and phase_keys + keys > phase_limit)):
-            yield pending
-            pending = []
-            phase_keys = 0
-        pending.append((stage, cell, index))
-        phase_keys += keys
-    if pending:
-        yield pending
+    entries = ((stage, cell, index) for _, _, stage, cell, index in work)
+    yield from split_preparation_batches(entries, sizes, *signal_batch_policy(plan, worker))
 
 
 def batch_definition(executor, plan, batch, settings, budgets):
     metadata = {k: plan[k] for k in (
-        "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations", "provider_contract",
+        "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations",
+        "saved_preparation_export", "provider_contract",
         "adaptive_price_calibration", "matched_pr_price", "pr_df_price_lowering",
         "preparation_validation", "price_input_sources", "startup_git_inputs") if k in plan}
     stage = batch[0][0]
@@ -421,15 +430,10 @@ def adaptive_signal_batches(plan, adaptive, worker, size):
         candidates = [case for case in wave if case['id'] not in adaptive.aliases]
         cells = {c['id']: c for case in candidates for c in case['rounds'] if c['id'] not in seen}
         seen.update(cells)
-        batch, keys = [], 0
         packet_plan = dict(plan, adaptive_case_definitions=candidates)
-        for cell in sorted(cells.values(), key=lambda c: (circuit_size(c), c['id'])):
-            weight = phase_weights[cell['formula']] if phase_limit is not None else 0
-            if batch and (len(batch) >= size or (phase_limit is not None and keys+weight > phase_limit)):
-                yield packet_plan, batch
-                batch, keys = [], 0
-            batch.append(('signal', cell, 0)); keys += weight
-        if batch:
+        ordered = sorted(cells.values(), key=lambda c: (circuit_size(c), c['id']))
+        entries = (('signal', cell, 0) for cell in ordered)
+        for batch in split_preparation_batches(entries, {'signal': size}, phase_weights, phase_limit):
             yield packet_plan, batch
 
 

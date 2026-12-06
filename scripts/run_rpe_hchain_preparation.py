@@ -132,16 +132,13 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
             Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering, validate=validate))
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
-    # H8 startup also compares a reconstructed numerical identity. Its
-    # archived side can be checked in readiness without invoking startup.
-    saved = plan.get('verified_saved_preparations') or {}
-    export=(plan.get('provider_contract') or {}).get('saved_preparation_export')
-    if export is not None:
-        if not saved or not all(isinstance(v,dict) and 'saved' in v for v in saved.values()):
-            raise ValueError('Declared saved preparation export requires fixed hashes')
-        request['preparation']['saved_preparation_export']=dict(export,hashes={str(k):v['saved'] for k,v in saved.items()})
-    elif plan['scope'].get('system') == 'H8' and saved and all(isinstance(v,dict) and 'saved' in v for v in saved.values()):
-        request['preparation']['h8_saved_preparation_hashes'] = {str(k):v['saved'] for k,v in saved.items()}
+    checks = transport_module('rpe_hchain_preparation_validation')
+    if archive := checks.saved_preparation_archive(plan):
+        if checks.declared_saved_preparation_export(plan) is None:
+            # Preserve request identity when replaying a frozen legacy H8 PLAN.
+            request['preparation']['h8_saved_preparation_hashes'] = archive['hashes']
+        else:
+            request['preparation']['saved_preparation_export'] = archive
     if stage == "signal" and spectral_signals:
         request["preparation"]["command"].append("--spectral-signals")
     return request
@@ -426,6 +423,60 @@ def signal_results(provider, cells, cpus, *, evaluate=None):
         _SIGNAL_EVALUATOR = previous
 
 
+def prepare_h6_spectral_signal(provider, state, cells, backend):
+    """Reuse the shared PR-DF tail spectrum with the fixed H6 head."""
+    from types import SimpleNamespace
+    from scipy.sparse import csr_matrix
+
+    eligible = [cell for cell in cells if cell['method'] == 'PR' and cell['R_outer'] is not None
+                and backend.spectral_work(cell, backend.signal_stages(state, cell)) >= backend.SPECTRAL_COLD_MIN_TOTAL]
+    if not eligible:
+        return provider.signal
+    tails = SimpleNamespace(helpers=state.helpers, tails={
+        prefix: csr_matrix(state.tail[prefix]) for prefix in {cell['prefix'] for cell in eligible}})
+    backend.prepare_tail_spectra(tails, eligible)
+    eligible_ids = {cell['id'] for cell in eligible}
+
+    def evaluate(cell):
+        if cell['id'] not in eligible_ids:
+            return provider.signal(cell)
+        import numpy as np
+        from trotterlib.rte import finite_rte_distribution, finite_taylor_operator
+
+        prefix, q = cell['prefix'], cell['q']
+        spectrum = tails.tail_spectra[prefix]
+        lam = state.lambdas[prefix]
+        stages = backend.signal_stages(state, cell)
+        normalized = np.eye(len(state.state), dtype=complex)
+        for weight, count in stages:
+            interval = cell['T'] * weight / q
+            forward, reverse = provider.head_blocks(prefix, interval)
+            part = forward
+            if count is not None:
+                delta = interval / count
+                scaled = lam * delta
+                norm = finite_rte_distribution(scaled, cell['K']).exact_finite_distribution
+                if count >= backend.SPECTRAL_MIN_REPETITIONS:
+                    values, basis = spectrum.get()
+                    powers = backend.taylor_power(values, delta, cell['K'] + 1, norm, count)
+                    if spectrum.real:
+                        part = backend.real_action(basis, powers[:, None] * backend.real_action(basis.T, forward))
+                    else:
+                        part = basis @ (powers[:, None] * (basis.conj().T @ forward))
+                else:
+                    step = finite_taylor_operator(state.tail[prefix] / lam, scaled, cell['K'])
+                    part = np.linalg.matrix_power(step / norm, count) @ forward
+            normalized = (reverse @ part) @ normalized
+        raw = complex(np.vdot(state.state, np.linalg.matrix_power(normalized, q) @ state.state)
+                      * np.exp(-1j * cell['T'] * provider.scalar(cell)))
+        if not np.isfinite(abs(raw)) or abs(raw) > 1 + 1e-9:
+            raise ValueError('Invalid normalized H6 raw measurement mean')
+        return dict(candidate=cell, signal={'raw': {'real': raw.real, 'imag': raw.imag}},
+                    signal_kernel='hchain_spectral_taylor_tail_v1')
+
+    return evaluate
+
+
 def declared_signal(provider, contract, inputs, cell):
     """Run the shared lightweight checks with the provider's fixed H4 inputs."""
     if cell['method'] == 'PR' and contract.get('pr_df_signal_recipe'):
@@ -549,8 +600,14 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         if prefixes is not None:
             requested = {str(prefix) for prefix in prefixes}
             expected = {key: value for key, value in expected.items() if key in requested}
-        mismatch('verified_saved_preparations', expected,
-                 {str(key): value for key, value in state.preparation_sources.items()})
+        sources = getattr(state, 'preparation_sources', None)
+        if sources is not None:
+            mismatch('verified_saved_preparations', expected, {str(key): value for key, value in sources.items()})
+        elif expected:
+            for key, value in expected.items():
+                prepared = state.preparations.get(int(key))
+                mismatch('verified_saved_preparations', value.get('scoped', value['saved']),
+                         getattr(prepared, 'preparation_hash', None))
     restored_plan = {"cases": state.cases}
     if check_full_startup:
         # The adopted plan may be a retained subset of the full scope. Check
@@ -629,8 +686,6 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             mismatch('schedule:'+cell['id'], cell, restored.get(cell['id']))
     if check_startup:
         return dict(status='HCHAIN_STARTUP_IDENTITY_PASS',leaf_calls=0, numerical_startup=True)
-    if prepare_spectra is not None:
-        prepare_spectra(state, (cell for cell, _, _ in selected))
     provider.STATE = state
     owner = plan["owner"]
     cohort = plan.get("price_cohort", "H6_SCOPE_" + owner)
@@ -638,6 +693,13 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         raise ValueError("H-chain preparation CPU reservation must be positive")
     if stage == "signal":
         evaluate = None
+        if prepare_spectra is not None:
+            cells = [cell for cell, _, _ in selected]
+            if plan['scope'].get('system') == 'H6':
+                import h8_scope_backend
+                evaluate = prepare_h6_spectral_signal(provider, state, cells, h8_scope_backend)
+            else:
+                prepare_spectra(state, iter(cells))
         contract = dict(plan.get('provider_contract') or {})
         if contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'):
             inputs = getattr(provider, 'h4_raw_signal_input', None)

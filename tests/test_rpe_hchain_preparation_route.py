@@ -527,11 +527,108 @@ def test_declared_prefix_startup_retains_exact_schedule_checks(tmp_path):
 
 
 def test_generic_saved_export_metadata(tmp_path):
-    from trottertracks.rpe_preparation_worker import verify_h8_saved_preparation_metadata
+    from trottertracks.rpe_preparation_worker import verify_saved_preparation_metadata
     import json
     p=tmp_path/'exports.json';p.write_text(json.dumps({'key:7':{'hash':'fixture'}}))
     spec={'saved_preparation_export':dict(path='exports.json',key_prefix='key:',hash_field='hash',hashes={'7':'fixture'})}
-    verify_h8_saved_preparation_metadata(spec,{'hchain_assets':{'path':str(tmp_path),'files':{'exports.json':'fixture'}}})
+    verify_saved_preparation_metadata(spec,{'hchain_assets':{'path':str(tmp_path),'files':{'exports.json':'fixture'}}})
+
+
+def test_h6_saved_preparation_checks_archive_and_reconstructed_identity(tmp_path):
+    from hashlib import sha256
+    from trottertracks.rpe_hchain_scope import verify_startup_contract
+    from trottertracks.rpe_preparation_worker import verify_saved_preparation_metadata
+
+    export = tmp_path/'exports.json'
+    export.write_text(json.dumps({'p:7': {'hash': 'saved-fixture'}}))
+    assets = {'controller_path': str(tmp_path), 'files': {'exports.json': sha256(export.read_bytes()).hexdigest()}}
+    cell = dict(id='signal', method='FULL', R_outer=None, prefix=7)
+    plan = dict(cases=[dict(rounds=[cell])], scope=dict(system='H6', price_paths=1), owner='owner',
+                binding={'system': 'H6'}, target=-1, compiler='fixed',
+                saved_preparation_export=dict(path='exports.json', key_prefix='p:', hash_field='hash'),
+                verified_saved_preparations={'7': {'saved': 'saved-fixture', 'scoped': 'scoped-fixture'}})
+    verify_startup_contract({'assets': assets}, plan, {})
+    task = hchain.preparation_request(plan, 'b'*64, 'signal', [['signal',0]],
+                                      source=dict(commit='a'*40, files={}), assets=assets)
+    spec = task['preparation']
+    assert spec['saved_preparation_export']['hashes'] == {'7': 'saved-fixture'}
+    assert 'h8_saved_preparation_hashes' not in spec
+    verify_saved_preparation_metadata(spec, {'hchain_assets': {'path': str(tmp_path), 'files': assets['files']}})
+    preparation = SimpleNamespace(preparation_hash='scoped-fixture')
+    state = SimpleNamespace(cases=plan['cases'], binding=plan['binding'], target=-1, compiler='fixed',
+                            preparations={7: preparation})
+    provider = SimpleNamespace(startup=lambda *_:state, signal=lambda *_:pytest.fail('unexpected leaf'))
+    assert hchain.run(plan, 'signal', [['signal',0]], tmp_path, tmp_path, provider, check_startup=True)['leaf_calls']==0
+    preparation.preparation_hash = 'changed'
+    with pytest.raises(hchain.StartupMismatch, match='verified_saved_preparations'):
+        hchain.run(plan, 'signal', [['signal',0]], tmp_path, tmp_path, provider, check_startup=True)
+
+
+@pytest.mark.parametrize('imaginary', [0., .04])
+def test_h6_spectral_tail_preserves_dense_head_and_low_count_fallback(tmp_path, monkeypatch, imaginary):
+    import math
+    import numpy as np
+    from scipy.linalg import expm
+    from trotterlib.rte import finite_rte_distribution, finite_taylor_operator
+
+    tail = np.array([[.15, .07+imaginary*1j], [.07-imaginary*1j, -.11]])
+    state = SimpleNamespace(state=np.array([1., 1j])/np.sqrt(2), tail={1:tail}, lambdas={1:.27}, helpers={})
+    stages = ((1.5, 8), (-.5, 2))
+    cell = dict(id='accelerated', method='PR', prefix=1, q=3, R_outer=10, T=.2, K=2)
+    small = dict(cell, id='small', R_outer=2)
+    full = dict(cell, id='full', method='FULL', R_outer=None)
+    fallbacks = []
+
+    def head_blocks(prefix, interval):
+        assert prefix == 1
+        first = expm(-.5j*interval*np.array([[0.,.1],[.1,0.]]))
+        second = expm(-.5j*interval*np.diag([.08,-.05]))
+        return second@first, first@second
+
+    def prepare_tail_spectra(context, cells):
+        assert cells == [cell]
+        assert np.array_equal(context.tails[1].toarray(), tail)
+        real = not imaginary
+        values, basis = np.linalg.eigh(tail.real if real else tail)
+        context.tail_spectra = {1:SimpleNamespace(real=real, get=lambda:(values, basis))}
+
+    def taylor_power(values, interval, degree, normalizer, count):
+        polynomial = sum((-1j*interval*values)**n/math.factorial(n) for n in range(degree+1))
+        return (polynomial/normalizer)**count
+
+    provider = SimpleNamespace(signal=lambda c:fallbacks.append(c['id']), head_blocks=head_blocks, scalar=lambda c:.08)
+    backend = SimpleNamespace(prepare_tail_spectra=prepare_tail_spectra,
+        spectral_work=lambda c, _:c['q']*c['R_outer'], signal_stages=lambda *_:stages,
+        SPECTRAL_MIN_REPETITIONS=4, SPECTRAL_COLD_MIN_TOTAL=10, taylor_power=taylor_power,
+        real_action=lambda basis, vector:basis@vector.real+1j*(basis@vector.imag))
+    evaluate = hchain.prepare_h6_spectral_signal(provider, state, [cell,small,full], backend)
+    actual = evaluate(cell)
+    dense = np.eye(2, dtype=complex)
+    for weight, count in stages:
+        time = cell['T']*weight/cell['q']
+        scaled = state.lambdas[1]*(time/count)
+        norm = finite_rte_distribution(scaled,cell['K']).exact_finite_distribution
+        step = finite_taylor_operator(tail/state.lambdas[1],scaled,cell['K'])
+        forward, reverse = head_blocks(1,time)
+        dense = (reverse @ (np.linalg.matrix_power(step/norm,count) @ forward)) @ dense
+    ref = np.vdot(state.state, np.linalg.matrix_power(dense,cell['q']) @ state.state)*np.exp(-1j*cell['T']*.08)
+    assert complex(**actual['signal']['raw']) == pytest.approx(ref, abs=2e-13)
+    assert actual['signal_kernel'] == 'hchain_spectral_taylor_tail_v1'
+    evaluate(small)
+    evaluate(full)
+    assert fallbacks == ['small','full']
+    monkeypatch.setitem(sys.modules, 'h8_scope_backend', backend)
+    plan = dict(cases=[dict(rounds=[cell])], scope=dict(system='H6', price_paths=1),
+                owner='fixture', binding={'system': 'H6'}, target=-1, compiler='fixture')
+    state.cases, state.binding, state.target, state.compiler = plan['cases'], plan['binding'], -1, 'fixture'
+    provider.startup = lambda *_:state
+    provider.write = lambda path, value:path.write_text(json.dumps(value))
+    hchain.run(plan, 'signal', [[cell['id'],0]], tmp_path, tmp_path, provider,
+               prepare_spectra=backend.prepare_tail_spectra)
+    saved = json.loads((tmp_path/'signals/accelerated.json').read_text())
+    assert saved == dict(actual, owner=plan['owner'])
+
+
 def test_startup_failure_is_consumed_not_prelaunch(tmp_path):
     from trottertracks.rpe_preparation_worker import hchain_startup_failure, put
     request = {'preparation': {'provider':'HCHAIN_SCOPED','stage':'signal','inputs':{'PLAN.json':'fixed'}}}

@@ -127,21 +127,13 @@ def verify_startup_contract(settings,plan,distributed):
     # The archived side of startup identity is fixed, so verify it once at
     # Start without invoking the numerical provider. Remote readiness still
     # checks the host's actual declared file bytes.
-    saved=plan.get('verified_saved_preparations') or {}
-    export=declaration.get('saved_preparation_export')
-    if saved and all(isinstance(v,dict) and 'saved' in v for v in saved.values()) and (export or plan['scope'].get('system')=='H8'):
-        from .rpe_preparation_worker import verify_h8_saved_preparation_metadata
-        export=export or dict(path='inputs/h8_preparation_export.json',key_prefix='faithful:p',hash_field='preparation_hash')
-        assets=settings['assets'];name=export['path']
-        if name not in assets.get('files',{}):raise ValueError('Saved preparation export not declared in assets')
-        root=Path(assets['controller_path']).resolve();relative=PurePosixPath(name)
-        if relative.is_absolute() or '..' in relative.parts:raise ValueError('Invalid saved preparation export path')
-        path=root/name
-        if not path.resolve().is_relative_to(root):raise ValueError('Saved preparation export escapes assets')
-        if hashlib.sha256(path.read_bytes()).hexdigest()!=assets['files'][name]:
-            raise ValueError('Controller saved preparation export hash differs')
-        verify_h8_saved_preparation_metadata({'saved_preparation_export':dict(export,hashes={str(k):v['saved'] for k,v in saved.items()})},
-            {'hchain_assets':dict(path=assets['controller_path'],files=assets['files'])})
+    from .rpe_hchain_preparation_validation import saved_preparation_archive
+    from .rpe_preparation_worker import verify_saved_preparation_metadata
+
+    if archive := saved_preparation_archive(plan):
+        assets = settings['assets']
+        verify_saved_preparation_metadata({'saved_preparation_export': archive},
+            {'hchain_assets': dict(path=assets['controller_path'], files=assets['files'])}, verify_file_hash=True)
 
 
 def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods, *, plan=None):

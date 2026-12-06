@@ -1624,6 +1624,20 @@ def test_signal_batch_policy_reuses_fixed_h8_and_accepts_explicit_provider_polic
         hchain.signal_batch_policy({'scope':{'system':'Hsynthetic'}},provider)
 
 
+def test_fixed_and_adaptive_signals_share_phase_and_count_limits(tmp_path):
+    plan = dict(owner='fixture', scope=dict(system='H6', price_paths=1), designs=[],
+                signal_phase_cache_policy=dict(phase_keys={'2nd': 1, '4th': 3}, phase_key_limit=4))
+    cells = [dict(id=f'c{index}', method='PR', formula=formula, q=1, prefix=1, R_outer=1)
+             for index, formula in enumerate(('4th', '4th', '2nd', '2nd', '2nd'))]
+    plan['cases'] = [dict(rounds=cells)]
+    provider = SimpleNamespace(h8_preparation_priority=lambda *_: lambda _: 0)
+    fixed = list(hchain.batches(plan, tmp_path, provider, {'signal': 2}, {'signal': 5}))
+    adaptive = SimpleNamespace(seed=[], aliases={}, waves=[[dict(id='adaptive', rounds=cells)]])
+    appended = [batch for _, batch in hchain.adaptive_signal_batches(plan, adaptive, provider, 2)]
+    assert fixed == appended
+    assert [[cell['id'] for _, cell, _ in batch] for batch in fixed] == [['c0'], ['c1','c2'], ['c3','c4']]
+
+
 def test_exhausted_inputs_are_operational_terminal_not_scientific_completion(tmp_path):
     from trottertracks.rpe_q3_worker import read
     import run_rpe_hchain_round as hchain

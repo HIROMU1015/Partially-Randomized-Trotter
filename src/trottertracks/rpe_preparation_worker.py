@@ -330,25 +330,35 @@ def _required_path_facts(profile, requirements):
     return facts
 
 
-def verify_h8_saved_preparation_metadata(spec, path_facts):
-    """Check the archived side of H8 startup identity without numerical startup."""
+def verify_saved_preparation_metadata(spec, path_facts, *, verify_file_hash=False):
+    """Check archived preparation identities for the selected fixed PLAN."""
     declaration=spec.get('saved_preparation_export')
     expected=spec.get('h8_saved_preparation_hashes')
     if declaration is None and not expected:return
     if declaration is None:
-        declaration=dict(path='inputs/h8_preparation_export.json',key_prefix='faithful:p',hash_field='preparation_hash',hashes=expected)
+        from .rpe_hchain_preparation_validation import legacy_saved_preparation_export
+        declaration=dict(legacy_saved_preparation_export(),hashes=expected)
     name=declaration['path'];expected=declaration['hashes']
     from pathlib import PurePosixPath
     if PurePosixPath(name).is_absolute() or '..' in PurePosixPath(name).parts:raise ValueError('Invalid saved preparation export path')
     facts = path_facts.get('hchain_assets') or {}
     if name not in facts.get('files', {}):
-        raise ValueError('H8 saved preparation export is not declared in fixed runtime inputs')
-    path = Path(facts['path'])/name
-    exported = read(path)
+        raise ValueError('Saved preparation export is not declared in fixed runtime inputs')
+    root = Path(facts['path']).resolve()
+    path = root/name
+    if not path.resolve().is_relative_to(root):
+        raise ValueError('Saved preparation export escapes assets')
+    raw = path.read_bytes()
+    if verify_file_hash and hashlib.sha256(raw).hexdigest()!=facts['files'][name]:
+        raise ValueError('Saved preparation export hash differs from the fixed assets')
+    exported = json.loads(raw)
     for prefix, saved in expected.items():
         observed = (exported.get(declaration['key_prefix']+prefix) or {}).get(declaration['hash_field'])
         if observed != saved:
-            raise ValueError('H8 saved preparation identity differs for prefix '+prefix+': expected '+str(saved)+', observed '+str(observed))
+            raise ValueError('Saved preparation identity differs for prefix '+prefix+': expected '+str(saved)+', observed '+str(observed))
+
+
+verify_h8_saved_preparation_metadata = verify_saved_preparation_metadata
 
 
 def pauli_calibration_runtime(profile):
@@ -696,7 +706,7 @@ def current_preparation_fingerprint(assignment, base_profile, *, check_workspace
         views['view:'+alias]=str(_source(profile,required['source']))
     path_facts=_required_path_facts(profile,spec.get('required_paths',{}))
     if spec.get('provider') == 'HCHAIN_SCOPED':
-        verify_h8_saved_preparation_metadata(spec,path_facts)
+        verify_saved_preparation_metadata(spec,path_facts)
     pauli_runtime=pauli_calibration_runtime(profile) if spec.get('publish_pauli_binding') is True else None
     input_root=_metadata_input_repository(profile,root,spec)
     try:
