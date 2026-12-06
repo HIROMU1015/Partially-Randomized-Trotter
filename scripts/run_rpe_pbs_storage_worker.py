@@ -34,10 +34,16 @@ def scan_timeout(seconds, *, failed=False):
 
 
 
-def full_storage_sweep_timeout(timeout, policy):
+def full_storage_sweep_timeout(timeout, policy, report=None):
     """Allow one full scan to finish without repeatedly discarding its work."""
     if policy.get('filesystem_only') is True:
         return timeout
+    # A short active-only scan still reports the duration of the last
+    # ended-run renewal. Keep that observation in the full sweep budget.
+    observed_renewal = (report or {}).get('historical_renewal_seconds')
+    if type(observed_renewal) in (int, float) and 0 <= observed_renewal < float('inf'):
+        renewal_budget = int(min(MAX_STORAGE_SWEEP_SECONDS, 2 * observed_renewal + 30))
+        timeout = max(timeout, renewal_budget)
     return max(FULL_STORAGE_SWEEP_MIN_TIMEOUT, timeout)
 
 
@@ -47,6 +53,9 @@ def storage_retry_delay(report):
     seconds = report.get('measurement_seconds')
     if type(seconds) not in (int, float) or not 0 <= seconds < float('inf'):
         return 60
+    if (report.get('measurement_error') in ('TimeoutExpired', 'TimeoutError')
+            and seconds <= MAX_COMPUTE_DU_TIMEOUT):
+        return 60  # Retry promptly after a short sweep that needs a longer budget.
     return max(60, min(900, seconds))
 
 
@@ -862,7 +871,7 @@ def main():
                                 rescan_due.clear()
                                 # Keep the existing adaptive admission lease
                                 # bound separate from the actual scan deadline.
-                                sweep_timeout = full_storage_sweep_timeout(timeout, policy)
+                                sweep_timeout = full_storage_sweep_timeout(timeout, policy, (record or {}).get('report'))
                                 active = dict(policy=observer.policy_fingerprint(policy),
                                               base_generation=observation.generation,
                                               scan_clock=stamp(), timeout_seconds=timeout,

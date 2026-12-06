@@ -2939,3 +2939,26 @@ def test_full_directory_measurement_starts_with_longer_deadline_not_longer_lease
     # automatically extended to the longer full measurement deadline.
     assert launcher.scan_timeout(10)==150
     assert launcher.scan_timeout(124)==278
+
+
+def test_full_directory_measurement_keeps_the_observed_historical_renewal_budget():
+    import run_rpe_pbs_storage_worker as launcher
+
+    policy = {'limit_bytes': 100 * 2**30, 'roots': ['/fixture']}
+    report = {'measurement_seconds': 26.1, 'historical_renewal_seconds': 470.5}
+    adaptive = launcher.scan_timeout(report['measurement_seconds'])
+    assert adaptive == 150
+    assert launcher.full_storage_sweep_timeout(adaptive, policy, report) == 971
+    assert launcher.full_storage_sweep_timeout(adaptive, policy, dict(report, historical_renewal_seconds=2000)) == 1800
+    assert launcher.full_storage_sweep_timeout(adaptive, policy, dict(report, historical_renewal_seconds=float('nan'))) == 360
+    assert launcher.full_storage_sweep_timeout(adaptive, dict(policy, filesystem_only=True), report) == adaptive
+
+
+def test_short_storage_sweep_timeout_can_retry_with_the_larger_budget():
+    import run_rpe_pbs_storage_worker as launcher
+
+    timeout = dict(reason='STORAGE_USAGE_UNAVAILABLE', measurement_seconds=360.1,
+                   measurement_error='TimeoutExpired')
+    assert launcher.storage_retry_delay(timeout) == 60
+    assert launcher.storage_retry_delay(dict(timeout, measurement_seconds=750.1)) == 750.1
+    assert launcher.storage_retry_delay(dict(timeout, measurement_error='OSError')) == 360.1
