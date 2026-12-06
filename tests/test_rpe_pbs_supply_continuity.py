@@ -85,7 +85,7 @@ def test_ended_subtotal_renews_inside_lead_but_reuses_before_it(tmp_path, monkey
     first, seen = measure()
     assert first is not None and not seen[str(old)]['reused']
     assert type(seen[str(molecule)]['historical_renewal_seconds']) is float
-    cache = sample.with_suffix('.ended-subtotals.json')
+    cache = sample.with_suffix('.ended-runs')/(old.name+'.json')
     assert 'renewal_seconds' in json.loads(cache.read_bytes())
     ended_scans = sum(1 for _, excluded in scans if not excluded)
     # Before the lead: reuse the still-valid subtotal (only the active scan).
@@ -448,3 +448,155 @@ def test_ended_prior_owner_is_verified_each_time_but_logged_once(tmp_path, monke
     # A STOP still retains the old owner immediately.
     (job/'STOP.json').write_text('{}')
     assert not ex._ended_incompatible_prior(job, proposal)
+
+
+@pytest.fixture
+def historical_runs(tmp_path, monkeypatch):
+    molecule = tmp_path/'molecules/H8'
+    runs = [molecule/(letter*20) for letter in 'abc']
+    for run in runs:
+        _ended(run)
+        (run/'payload').write_bytes(b'x'*4096)
+    active = molecule/('d'*20)
+    active.mkdir()
+    sample = tmp_path/'usage.json'
+    policy = dict(limit_bytes=100*GIB, roots=[str(molecule)], sample_path=str(sample),
+                  cleanup_on_completion=True)
+    identity = S.policy_identity(policy)
+    report = dict(used_bytes=0, accepting_new_jobs=True)
+    sample.write_text(json.dumps(dict(policy=identity, sampled_epoch=time.time(), report=report)))
+    scans = []
+    exact = S._parallel_used_bytes
+
+    def scan(roots, **kw):
+        scans.append((tuple(roots), tuple(kw['excluded_paths']), kw.get('independent_roots', False)))
+        return exact(roots, **kw)
+
+    monkeypatch.setattr(S, '_parallel_used_bytes', scan)
+    monkeypatch.setattr(S.shutil, 'disk_usage', lambda path: SimpleNamespace(free=200*GIB))
+    return molecule, runs, active, sample, policy, identity, report, scans
+
+
+def test_managed_change_renews_one_run_and_invalidates_its_previous_offer(historical_runs):
+    molecule, runs, active, sample, policy, identity, report, scans = historical_runs
+    seen = {}
+    initial, _ = S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
+    assert set(scans[0][0]) == set(map(str, runs)) and scans[0][2] is True
+    old = seen[str(molecule)]
+    old_report = dict(historical_subtotal_epoch=old['historical_subtotal_epoch'],
+                      historical_mutations=old['historical_mutations'])
+    S._observed_history_mutations.cache_clear()
+    assert S.historical_sample_fresh(old_report, 1)
+    scans.clear()
+    with S.historical_storage_mutation(runs[0]/'payload'):
+        (runs[0]/'payload').write_bytes(b'g'*(4*4096))
+        assert S._historical_storage_measure(policy, identity, sample, timeout=10, observations={}) is None
+        assert scans == []
+    # At the next normal metadata refresh, even a fresh-looking offer under
+    # the previous token is ineligible for reuse.
+    S._observed_history_mutations.cache_clear()
+    assert not S.historical_sample_fresh(old_report, 1)
+    result, _ = S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
+    assert result > initial
+    assert scans[0] == ((str(runs[0]),), (), False)
+    assert scans[1][0] == (str(molecule),)
+    assert all(seen[str(run)]['reused'] for run in runs[1:])
+
+
+def test_staggered_renewals_keep_the_oldest_unrenewed_age(historical_runs):
+    molecule, runs, active, sample, policy, identity, report, scans = historical_runs
+    seen = {}
+    S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
+    for number, run in enumerate(runs):
+        _age_cache(sample.with_suffix('.ended-runs')/(run.name+'.json'), 1100-60*number)
+    for number, run in enumerate(runs):
+        scans.clear()
+        S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
+        assert scans[0][0] == (str(run),)
+        if number < len(runs)-1:
+            assert time.time()-seen[str(molecule)]['historical_subtotal_epoch'] >= 1040-60*number
+
+
+def test_corrupt_and_foreign_expired_subtotals_are_renewed_independently(historical_runs):
+    molecule, runs, active, sample, policy, identity, report, scans = historical_runs
+    seen = {}
+    S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
+    expired, kept, corrupt = [sample.with_suffix('.ended-runs')/(run.name+'.json') for run in runs]
+    row = json.loads(expired.read_bytes())
+    row['clock']['clock_id'] = 'other-node'
+    expired.write_text(json.dumps(row))
+    past = time.time()-S.HISTORICAL_STORAGE_RECHECK-10
+    os.utime(expired, (past, past))
+    corrupt.write_text('{')
+    kept_before = kept.stat().st_mtime_ns
+    scans.clear()
+    S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
+    assert set(scans[0][0]) == {str(runs[0]), str(runs[2])}
+    assert seen[str(runs[1])]['reused'] and kept.stat().st_mtime_ns == kept_before
+
+
+def test_split_usage_deduplicates_at_the_hard_reserve_and_after_run_removal(historical_runs):
+    molecule, runs, active, sample, policy, identity, report, scans = historical_runs
+    source = runs[0]/'payload'
+    amount = source.stat().st_blocks*512
+    os.link(source, runs[0]/'local_link')
+    os.link(source, runs[1]/'cross_link')
+    os.link(source, active/'cross_link')
+    exact = lambda: S._parallel_used_bytes([molecule], timeout=10, excluded_paths=(), observations={})
+    seen = {}
+    result, _ = S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
+    assert result == exact()+2*amount
+
+    # Per-RUN entries must remain stand-alone when the inode's first RUN
+    # leaves the monitored namespace.
+    runs[0].rename(molecule.parents[1]/'removed-run')
+    result, _ = S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
+    actual = exact()
+    assert result == actual+amount
+
+    policy['limit_bytes'] = actual*12//10  # Still below the hard limit, inside the reserve.
+    identity = S.policy_identity(policy)
+    sample.write_text(json.dumps(dict(policy=identity, sampled_epoch=time.time(), report=report)))
+    scans.clear()
+    result, _ = S.measure_compute_storage(policy, identity, sample, timeout=10,
+                                          observations=seen, reclaim_start=0)
+    assert result == actual and scans[-1] == ((str(molecule),), (), False)
+
+
+def test_subtotal_expiring_during_active_walk_cannot_authorize_intake(historical_runs, monkeypatch):
+    molecule, runs, active, sample, policy, identity, report, scans = historical_runs
+    S._historical_storage_measure(policy, identity, sample, timeout=10, observations={})
+    _age_cache(sample.with_suffix('.ended-runs')/(runs[0].name+'.json'), 1150)
+    _age_cache(sample.with_suffix('.ended-runs')/(runs[1].name+'.json'), 1110)
+    previous_walker, previous_stamp = S._parallel_used_bytes, S.stamp
+    advance = 0
+    def stamp():
+        clock = previous_stamp()
+        clock['monotonic'] += advance
+        return clock
+    def scan(roots, **kw):
+        nonlocal advance
+        if kw['excluded_paths']:
+            advance = 100
+        return previous_walker(roots, **kw)
+    monkeypatch.setattr(S, 'stamp', stamp)
+    monkeypatch.setattr(S, '_parallel_used_bytes', scan)
+    assert S._historical_storage_measure(policy, identity, sample, timeout=10, observations={}) is None
+
+
+def test_restore_staging_invalidates_storage_even_when_other_files_shrink(historical_runs):
+    from trottertracks.rpe_preparation_retention import verified_bundle
+
+    molecule, runs, active, sample, policy, identity, report, scans = historical_runs
+    old_file = active/'previous'
+    old_file.write_bytes(b'old'*16384)
+    S._historical_storage_measure(policy, identity, sample, timeout=10, observations={})
+    scans.clear()
+    archive_cache = runs[0]/'distributed/artifacts'
+    with verified_bundle('0'*64, archive_cache) as (staged, target):
+        old_file.unlink()
+        staged.write_bytes(b'new'*16384)
+        os.link(staged, target)
+    result, _ = S._historical_storage_measure(policy, identity, sample, timeout=10, observations={})
+    assert scans[0] == ((str(runs[0]),), (), False)
+    assert result == S._parallel_used_bytes([molecule], timeout=10, excluded_paths=(), observations={})

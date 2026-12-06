@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from .rpe_worker_storage import restore_provider_source
+from .rpe_worker_storage import historical_storage_mutation, restore_provider_source
 
 DIAGNOSTICS = frozenset(('TRANSPORT_TIMING.jsonl','JOB_STAGES.jsonl','WORKER_COLLECT_RETURN.json'))
 
@@ -94,36 +94,37 @@ def restore_retained_diagnostics(run):
             raise ValueError('Retained diagnostic path differs: '+str(relative))
         found.add(relative)
     if found!=set(selected):raise ValueError('Retained diagnostic archive incomplete')
-    restored=0
-    for relative,digest,raw in diagnostic_rows(archive,run.name):
-        if relative not in selected:continue
-        path=run/relative
-        if path.exists():continue
-        if path.resolve()!=path:raise ValueError('Diagnostic restore escapes original path')
-        path.parent.mkdir(parents=True,exist_ok=True)
-        candidates=originals.get((relative.parts[2],relative.name,digest),[])
-        if len(candidates)==1:
-            original=candidates[0]
-            if original.resolve()==original and original.is_file() and file_sha(original)==digest:
+    with historical_storage_mutation(run):
+        restored=0
+        for relative,digest,raw in diagnostic_rows(archive,run.name):
+            if relative not in selected:continue
+            path=run/relative
+            if path.exists():continue
+            if path.resolve()!=path:raise ValueError('Diagnostic restore escapes original path')
+            path.parent.mkdir(parents=True,exist_ok=True)
+            candidates=originals.get((relative.parts[2],relative.name,digest),[])
+            if len(candidates)==1:
+                original=candidates[0]
+                if original.resolve()==original and original.is_file() and file_sha(original)==digest:
+                    try:
+                        os.link(original,path);restored+=1
+                        sync_directory(path.parent)
+                        continue
+                    except OSError:pass  # cross-device legacy layout retains byte-copy fallback
+            with tempfile.NamedTemporaryFile(dir=path.parent,prefix='.restore-',delete=False) as out:
+                temporary=Path(out.name)
                 try:
-                    os.link(original,path);restored+=1
-                    sync_directory(path.parent)
-                    continue
-                except OSError:pass  # cross-device legacy layout retains byte-copy fallback
-        with tempfile.NamedTemporaryFile(dir=path.parent,prefix='.restore-',delete=False) as out:
-            temporary=Path(out.name)
-            try:
-                out.write(raw);out.flush();os.fsync(out.fileno())
-                os.link(temporary,path);restored+=1
-            finally:temporary.unlink(missing_ok=True)
-        sync_directory(path.parent)
-    if any((run/path).resolve()!=run/path or file_sha(run/path)!=digest for path,digest in selected.items()):
-        raise ValueError('Restored diagnostic bytes differ')
-    for parent in { (run/path).parent for path in selected }:
-        sync_directory(parent)
-    marker.unlink()
-    sync_directory(run)
-    return restored
+                    out.write(raw);out.flush();os.fsync(out.fileno())
+                    os.link(temporary,path);restored+=1
+                finally:temporary.unlink(missing_ok=True)
+            sync_directory(path.parent)
+        if any((run/path).resolve()!=run/path or file_sha(run/path)!=digest for path,digest in selected.items()):
+            raise ValueError('Restored diagnostic bytes differ')
+        for parent in { (run/path).parent for path in selected }:
+            sync_directory(parent)
+        marker.unlink()
+        sync_directory(run)
+        return restored
 
 
 def restore_saved_layout(run):

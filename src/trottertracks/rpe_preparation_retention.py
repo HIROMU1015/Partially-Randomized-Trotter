@@ -1,5 +1,5 @@
 """Restore archived preparation inputs for a pinned run."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 import gzip
 import hashlib
@@ -25,11 +25,13 @@ def verified_bundle(sha, cache_directory):
     """Keep reconstructed bytes private until they match the frozen digest."""
     cache = ArtifactCache(cache_directory) if cache_directory is not None else None
     target = cache.path(sha) if cache is not None else None
-    if target is not None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.rpe-rebuild-', dir=target.parent if target else None) as temporary:
-        packed = Path(temporary) / 'input.bundle'
-        yield packed, target
+    from .rpe_worker_storage import historical_storage_mutation
+    with historical_storage_mutation(target) if target is not None else nullcontext():
+        if target is not None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.rpe-rebuild-', dir=target.parent if target else None) as temporary:
+            packed = Path(temporary) / 'input.bundle'
+            yield packed, target
 
 
 def publish_bundle(packed, target, sha):

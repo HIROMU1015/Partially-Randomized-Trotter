@@ -235,7 +235,7 @@ def test_ended_subtotal_reuse_has_generation_and_time_bounds(tmp_path, monkeypat
     assert second is not None and seen[str(old)]['reused']
     assert len(scans)==3 and scans[-1][1]==(str(old),)
     assert second[0]>=actual([str(molecule)],timeout=10,excluded_paths=(),observations={})
-    cache = sample.with_suffix('.ended-subtotals.json')
+    cache = sample.with_suffix('.ended-runs')/(old.name+'.json')
     record=json.loads(cache.read_bytes())
     record['epoch']-=S.HISTORICAL_STORAGE_RECHECK+1
     cache.write_text(json.dumps(record))
@@ -468,7 +468,7 @@ def test_soft_watermark_expiry_and_timeout_keep_split_measurement(tmp_path,monke
     def measure():
         return S._historical_storage_measure(policy,identity,sample,timeout=10,observations={})
     assert measure() is not None and len(scans)==2
-    cache=sample.with_suffix('.ended-subtotals.json')
+    cache=sample.with_suffix('.ended-runs')/(old.name+'.json')
     # Force expiry. Pressure at the *soft* watermark must not discard the
     # historical path in favor of a much longer joint walk.
     data=json.loads(cache.read_bytes());data['epoch']-=S.HISTORICAL_STORAGE_RECHECK+1

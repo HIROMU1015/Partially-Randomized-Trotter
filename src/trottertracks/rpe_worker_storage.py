@@ -1,5 +1,5 @@
 """Host-wide intake limits and reclamation of acknowledged worker copies."""
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
@@ -72,6 +72,7 @@ def independent_reserve_boundary(limit, observation):
 def historical_sample_fresh(observation, age, sampled_epoch=None):
     historical=observation.get('historical_subtotal_epoch')
     if historical is None:return True
+    if not _historical_mutations_current(observation):return False
     if type(historical) not in (int,float):return False
     if sampled_epoch is None:  # legacy local callers
         return 0<=time.time()-historical<HISTORICAL_STORAGE_RECHECK
@@ -644,8 +645,8 @@ def parallel_storage_scan(policy):
     return any(is_molecule_directory(Path(path)) for path in policy['roots'])
 
 
-def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
-    """Measure one namespace in parallel without charging shared inodes twice."""
+def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations, independent_roots=False):
+    """Count shared inodes once across the scan, or once per independent root."""
     started = time.monotonic()
     deadline = started + timeout
     stop = getattr(_storage_thread, 'stop', None)
@@ -669,6 +670,8 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations):
     shared_inodes = {}
 
     def record(root, inode, allocated):
+        if independent_roots:
+            inode = (root, inode)
         previous = shared_inodes.get(inode)
         if previous is None:
             shared_inodes[inode] = root, allocated
@@ -931,14 +934,95 @@ def historical_renewal_lead(report):
     return int(min(HISTORICAL_STORAGE_RECHECK//2, max(HISTORICAL_RENEWAL_MIN_LEAD, lead)))
 
 
-def _historical_storage_measure(policy, identity, sample, *, timeout, observations):
-    """Bounded reuse of ended namespaces, never a permanent read-only seal.
+def _historical_storage_marker(run):
+    return Path(run)/'STORAGE_HISTORY_MUTATION.lock'
 
-    Measure active RUNs plus shared caches/archives each time. Charge the
-    old namespaces separately (cross-scope hardlinks may be overcounted).
-    A changed session inventory, a lease expiry or inadequate hard-quota
-    reserve requires the original joint scan.
-    """
+
+@contextmanager
+def historical_storage_mutation(path):
+    """Invalidate a PBS RUN's subtotal around a managed write."""
+    path = Path(path).absolute()
+    run = next((p for p in (path, *path.parents) if run_molecule(p)), None)
+    if run is None:
+        yield
+        return
+    run = run.resolve()
+    if not run_molecule(run) or not run.is_dir():
+        yield
+        return
+    marker = _historical_storage_marker(run)
+    fd = os.open(marker, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        # Writers may already hold a part/attempt lock. Shared locking here
+        # makes overlapping writes visible without serializing those writers.
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        os.write(fd, b'!')
+        try:
+            yield
+        finally:
+            os.write(fd, b'!')
+    finally:
+        os.close(fd)
+
+
+def _historical_mutation_identity(run, *, check_writer=False):
+    marker = _historical_storage_marker(run)
+    try:
+        if check_writer:
+            with os.fdopen(os.open(marker, os.O_RDWR | os.O_NOFOLLOW), 'rb') as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                info = os.fstat(stream.fileno())
+        else:
+            info = marker.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('Invalid ended RUN storage marker: '+str(marker))
+    # Device numbers can differ for the same mount on another PBS node.
+    return [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+@lru_cache(maxsize=32)
+def _observed_history_mutations(runs, tick):
+    del tick  # Reuse metadata reads across checks in this sampling interval.
+    return {run: _historical_mutation_identity(run) for run in runs}
+
+
+def _historical_mutations_current(observation):
+    stored = observation.get('historical_mutations')
+    if stored is None:
+        return True  # Older operational receipts have only the bounded lease.
+    if not isinstance(stored, dict) or not all(isinstance(run, str) and run_molecule(Path(run)) for run in stored):
+        return False
+    try:
+        return stored == _observed_history_mutations(tuple(sorted(stored)), int(time.monotonic()//SAMPLE_SECONDS))
+    except (OSError, ValueError):
+        return False
+
+
+def _read_historical_run(path, identity, generation):
+    try:
+        if path.is_symlink():
+            return None
+        before = path.stat()
+        saved = json.loads(path.read_bytes())
+        if (not isinstance(saved, dict) or saved.get('policy') != identity
+                or saved.get('generation') != generation
+                or any(type(saved.get(key)) is not int or saved[key] < 0 for key in ('bytes', 'free_bytes'))
+                or type(saved.get('renewal_seconds')) not in (int, float)
+                or not 0 <= saved['renewal_seconds'] < float('inf')):
+            return None
+        age = fixed_sample_age(path, before, saved, max_age=HISTORICAL_STORAGE_RECHECK,
+                               clock_field='clock', epoch_field='epoch')
+        if age is not None:
+            return saved, age
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _historical_storage_measure(policy, identity, sample, *, timeout, observations):
+    """Use bounded per-RUN measurements with an exact joint scan near quota."""
     roots = policy['roots']
     if (not _cleanup_on_completion(policy) or len(roots) != 1
             or not parallel_storage_scan(policy) or identity.get('excluded_paths')
@@ -948,102 +1032,104 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
     if not is_molecule_directory(molecule):
         return None
     start = time.monotonic()
-    cache = sample.with_suffix('.ended-subtotals.json')
+    cache = sample.with_suffix('.ended-runs')
 
     def generation():
         result = {}
         for run in molecule.iterdir():
             if not run_molecule(run) or run.is_symlink() or not run.is_dir():
                 continue
-            # Terminal error/allocation receipts can establish a cold
-            # measurement scope, even where they do not authorize cleanup.
             ended = _ended_namespace_generation(run, measurement=True)
             if ended is not None:
                 info = run.stat()
-                result[str(run)] = [info.st_dev,info.st_ino,ended]
+                result[str(run)] = [info.st_ino, info.st_ctime_ns, ended,
+                                    _historical_mutation_identity(run, check_writer=True)]
         return result
+
+    def remaining():
+        seconds = timeout-(time.monotonic()-start)
+        if seconds <= 0:
+            raise subprocess.TimeoutExpired('historical storage measurement', timeout)
+        return seconds
 
     try:
         previous = json.loads(sample.read_bytes())
         report = previous['report']
         if previous['policy'] != identity:
             return None
+        boundary = independent_reserve_boundary(policy['limit_bytes'], report)
         retrying_timeout = (report.get('reason') == 'STORAGE_USAGE_UNAVAILABLE'
-                            and report.get('measurement_error') in ('TimeoutExpired','TimeoutError'))
+                            and report.get('measurement_error') in ('TimeoutExpired', 'TimeoutError'))
         if (not retrying_timeout and (report.get('accepting_new_jobs') is not True
-                or type(report.get('used_bytes')) is not int
-                or report['used_bytes'] >= independent_reserve_boundary(policy['limit_bytes'],report))):
+                or type(report.get('used_bytes')) is not int or report['used_bytes'] >= boundary)):
             return None
-        # A timeout is not evidence of quota pressure. Re-establish a fresh
-        # bounded measurement using the existing generation-checked split
-        # path; a hard quota/free-space hold still requires a joint walk.
-        # The failed receipt itself never authorizes an offer.
         binding = generation()
         if not binding:
             return None
-        free = shutil.disk_usage(molecule).free
-        try:
-            before=cache.stat()
-            saved = json.loads(cache.read_bytes())
-        except (OSError,ValueError):
-            saved = {}
-        if not isinstance(saved,dict):
-            saved = {}
-        age = (fixed_sample_age(cache,before,saved,max_age=HISTORICAL_STORAGE_RECHECK,
-                               clock_field='clock',epoch_field='epoch')
-               if saved.get('policy') == identity and saved.get('generation') == binding else None)
-        # Soft cleanup pressure alone is not hard-quota pressure. Renew
-        # the historical subtotal without throwing away the split path.
-        # Cross-scope hardlinks can overcount; the reserve check below
-        # still selects a joint walk if that conservative sum is too high.
-        # Renew inside the final lead of the lease, while readers can still
-        # use the previous subtotal; reuse never extends past the lease.
-        if age is not None and age < HISTORICAL_STORAGE_RECHECK-historical_renewal_lead(report):
-            historical_epoch=time.time()-age
-            subtotal = saved['bytes']
-            if type(subtotal) is not int or subtotal < 0:
-                return None
-            historical_loss = max(0,saved['free_bytes']-free)
-            reused = True
-        else:
-            # First measurement or expired lease. Renew in the two disjoint
-            # scans (conservative for cross-scope links) instead of a joint
-            # full walk now AND a second full walk on the next sample. The
-            # exact joint walk remains mandatory near the hard reserve.
-            old = {}
+
+        def read_subtotals():
+            return {run: _read_historical_run(cache/(Path(run).name+'.json'), identity, key)
+                    for run, key in binding.items()}
+
+        records = read_subtotals()
+        renew = [run for run, record in records.items() if record is None]
+        valid = sorted((run for run, record in records.items() if record is not None),
+                       key=lambda run: (-records[run][1], run))
+        if valid:
+            oldest = valid[0]
+            lease = HISTORICAL_STORAGE_RECHECK
+            elapsed = report.get('measurement_seconds')
+            active_budget = elapsed if type(elapsed) in (int, float) and 0 <= elapsed < float('inf') else 0
+            if not renew and records[oldest][1] >= lease-historical_renewal_lead(report):
+                renew.append(oldest)
+            if renew:
+                # Keep spreading ordinary renewals across samples. If other
+                # records would expire during this walk, include them now.
+                # Use the observed batch duration until its last member renews.
+                horizon = max(records[run][0]['renewal_seconds'] for run in valid)
+                horizon = min(lease//2, horizon+active_budget+2*SAMPLE_SECONDS)
+                renew.extend(run for run in valid if run not in renew and records[run][1] >= lease-horizon)
+        if renew:
+            historical = {}
+            free_before = shutil.disk_usage(molecule).free
             renewal_started = time.monotonic()
-            subtotal = _parallel_used_bytes(binding,timeout=timeout,excluded_paths=(),observations=old)
-            if generation() != binding:
+            options = {'independent_roots': True} if len(renew) > 1 else {}
+            _parallel_used_bytes(renew, timeout=remaining(), excluded_paths=(), observations=historical, **options)
+            if generation() != binding or set(historical) != set(renew):
                 return None
-            clock=stamp()
-            historical_epoch=clock['epoch']
-            saved = dict(policy=identity,generation=binding,epoch=historical_epoch,clock=clock,
-                         bytes=subtotal,free_bytes=shutil.disk_usage(molecule).free,subtotals=old,
-                         renewal_seconds=time.monotonic()-renewal_started)
-            atomic_json(cache,saved)
-            historical_loss = max(0,free-saved['free_bytes'])
-            reused = False
-        remaining = timeout-(time.monotonic()-start)
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired('historical storage measurement',timeout)
+            clock = stamp()
+            free_bytes = max(free_before, shutil.disk_usage(molecule).free)
+            renewal_seconds = time.monotonic()-renewal_started
+            cache.mkdir(exist_ok=True)
+            for run in renew:
+                atomic_json(cache/(Path(run).name+'.json'),
+                            dict(policy=identity, generation=binding[run], epoch=clock['epoch'], clock=clock,
+                                 bytes=historical[run]['bytes'], free_bytes=free_bytes, renewal_seconds=renewal_seconds))
+
         current = {}
-        active = _parallel_used_bytes(roots,timeout=remaining,excluded_paths=tuple(binding),observations=current)
-        if generation() != binding:
-            cache.unlink(missing_ok=True)
-            return None
-        loss = max(historical_loss,saved['free_bytes']-shutil.disk_usage(molecule).free,0)
-        used = active+subtotal+loss
-        if used >= independent_reserve_boundary(policy['limit_bytes'],report):
+        active = _parallel_used_bytes(roots, timeout=remaining(), excluded_paths=tuple(binding), observations=current)
+        records = read_subtotals()
+        if any(record is None for record in records.values()) or generation() != binding:
+            return None  # The active walk may outlast a lease or race maintenance.
+        oldest_age = max(age for saved, age in records.values())
+        free = shutil.disk_usage(molecule).free
+        loss = max(0, max(saved['free_bytes'] for saved, age in records.values())-free)
+        # The cached totals count each hardlink once per RUN. A shared inode
+        # can only add to this sum; ask for a joint accurate total near quota.
+        used = active+sum(saved['bytes'] for saved, age in records.values())+loss
+        if used >= boundary:
             return None
         observations.update(current)
-        observations.update({name:dict(row,reused=reused) for name,row in saved['subtotals'].items()})
-        observations[str(molecule)]['historical_subtotal_epoch'] = historical_epoch
-        observations[str(molecule)]['historical_free_loss_bytes'] = loss
-        renewal = saved.get('renewal_seconds')
-        if type(renewal) in (int,float) and 0 <= renewal < float('inf'):
-            observations[str(molecule)]['historical_renewal_seconds'] = renewal
-        return used,False  # Not an immutable or certified upper bound.
-    except (OSError,ValueError,KeyError,TypeError):
+        observations.update({run: dict(bytes=saved['bytes'], reused=run not in renew)
+                             for run, (saved, age) in records.items()})
+        observations[str(molecule)].update(
+            historical_subtotal_epoch=time.time()-oldest_age,
+            historical_free_loss_bytes=loss,
+            historical_mutations={run: key[-1] for run, key in binding.items()},
+            historical_renewal_seconds=max(saved['renewal_seconds'] for saved, age in records.values()),
+        )
+        return used, False
+    except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
@@ -1470,25 +1556,26 @@ def restore_provider_source(workspace):
     if not set(modes)<=set(names) or any(type(mode) is not int or not 0<=mode<=0o7777 for mode in modes.values()):
         raise ValueError('Invalid retained source mode')
     missing = [name for name in names if not (workspace/name).exists()]
-    if missing:
-        missing = _restore_shared_provider_files(workspace,record,missing)
-    if missing:
-        subprocess.run(['git', '--literal-pathspecs', 'restore', '--source='+record['source'],
-                        '--worktree', '--ignore-skip-worktree-bits', '--pathspec-from-file=-',
-                        '--pathspec-file-nul'], cwd=workspace,
-                       input=b'\0'.join(map(os.fsencode, missing))+b'\0', check=True,
-                       stderr=subprocess.PIPE)
-        for name in missing:
-            if name in modes:
-                (workspace/name).chmod(modes[name])
-    if names:
-        actual=subprocess.check_output(['git','hash-object','--no-filters','--stdin-paths'],cwd=workspace,
-            input=os.fsencode('\n'.join(names)+'\n'),stderr=subprocess.PIPE).splitlines()
-        if actual!=[bindings[name][0] for name in names]:
-            raise ValueError('Retained source bytes differ; preserve workspace and marker')
-        if any(stat.S_IMODE((workspace/name).stat().st_mode)!=mode for name,mode in modes.items()):
-            raise ValueError('Retained source mode differs; preserve workspace and marker')
-    layout.unlink()
+    with historical_storage_mutation(workspace):
+        if missing:
+            missing = _restore_shared_provider_files(workspace,record,missing)
+        if missing:
+            subprocess.run(['git', '--literal-pathspecs', 'restore', '--source='+record['source'],
+                            '--worktree', '--ignore-skip-worktree-bits', '--pathspec-from-file=-',
+                            '--pathspec-file-nul'], cwd=workspace,
+                           input=b'\0'.join(map(os.fsencode, missing))+b'\0', check=True,
+                           stderr=subprocess.PIPE)
+            for name in missing:
+                if name in modes:
+                    (workspace/name).chmod(modes[name])
+        if names:
+            actual=subprocess.check_output(['git','hash-object','--no-filters','--stdin-paths'],cwd=workspace,
+                input=os.fsencode('\n'.join(names)+'\n'),stderr=subprocess.PIPE).splitlines()
+            if actual!=[bindings[name][0] for name in names]:
+                raise ValueError('Retained source bytes differ; preserve workspace and marker')
+            if any(stat.S_IMODE((workspace/name).stat().st_mode)!=mode for name,mode in modes.items()):
+                raise ValueError('Retained source mode differs; preserve workspace and marker')
+        layout.unlink()
 
 
 def compact_failed_preparation_workspaces(attempt):
@@ -1612,8 +1699,9 @@ def restore_failed_workspace(attempt, relative='workspace'):
     workspace = attempt/relative
     if not workspace.resolve().is_relative_to(attempt) or workspace.resolve() != workspace:
         raise ValueError('Invalid retained workspace')
-    with (attempt/'WORKER_PROCESS.lock').open('r+b') as owner:
+    with (attempt/'WORKER_PROCESS.lock').open('r+b') as owner, ExitStack() as mutations:
         fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mutations.enter_context(historical_storage_mutation(workspace))
         record = json.loads((attempt/'FAILED_WORKSPACE_LAYOUT.json').read_bytes())[relative]
         if subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=workspace, text=True).strip() != record['head']:
             raise ValueError('Retained workspace HEAD changed')
@@ -2477,7 +2565,7 @@ def allocation_storage_report(policy, sample, *, max_age=30, fingerprint=None, s
             return unavailable
         if (0 <= age <= max_age+600 and type(used) is int and 0 <= used <= policy['limit_bytes']*95//100
                 and report.get('accepting_new_jobs') is True and type(measured) in (int,float)
-                and 0 <= measured <= 600):
+                and 0 <= measured <= 600 and historical_sample_fresh(report, age, epoch)):
             active = json.loads(sample.with_name('STORAGE_SAMPLE_IN_PROGRESS.json').read_bytes())
             started = active['started_epoch']
             timeout = active.get('timeout_seconds', 150)
@@ -2682,6 +2770,8 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                                   if 'historical_subtotal_epoch' in row]
                 if history_epochs:
                     measured.update(used_bytes_estimate=True,historical_subtotal_epoch=min(history_epochs))
+                    measured['historical_mutations'] = {run: key for row in observations.values()
+                                                      for run, key in row.get('historical_mutations', {}).items()}
                     renewals = [row['historical_renewal_seconds'] for row in observations.values()
                                 if type(row.get('historical_renewal_seconds')) in (int,float)]
                     if renewals:
@@ -3440,7 +3530,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
     # duplicate cleanup; do not take the admission-sample lock during I/O.
     lock = Path(policy.get('exclusion_file', policy['sample_path'])).with_name('STORAGE_COPY_RECLAIM.lock')
     lock.parent.mkdir(parents=True, exist_ok=True)
-    with lock.open('a+b') as owner:
+    with lock.open('a+b') as owner, ExitStack() as mutations:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -3573,6 +3663,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     history[name] = dict(remembered,generation=generation,epoch=now,
                                          maintenance_clock=clock,complete=False)
                     atomic_json(history_marker,history)
+                    mutations.enter_context(historical_storage_mutation(selected_ended))
                     old_delivery_progress = False
                     old_delivery_bytes = 0
                     extra['reclaimed_ended_controller_pack_bytes']=(

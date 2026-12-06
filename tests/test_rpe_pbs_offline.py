@@ -2950,7 +2950,7 @@ def test_full_directory_measurement_keeps_the_observed_historical_renewal_budget
     assert adaptive == 150
     assert launcher.full_storage_sweep_timeout(adaptive, policy, report) == 971
     assert launcher.full_storage_sweep_timeout(adaptive, policy, dict(report, historical_renewal_seconds=2000)) == 1800
-    assert launcher.full_storage_sweep_timeout(adaptive, policy, dict(report, historical_renewal_seconds=float('nan'))) == 360
+    assert launcher.full_storage_sweep_timeout(adaptive, policy, dict(report, historical_renewal_seconds=float('nan'))) == launcher.FULL_STORAGE_SWEEP_MIN_TIMEOUT
     assert launcher.full_storage_sweep_timeout(adaptive, dict(policy, filesystem_only=True), report) == adaptive
 
 

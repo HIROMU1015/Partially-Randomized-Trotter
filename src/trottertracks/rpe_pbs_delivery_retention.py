@@ -13,7 +13,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from functools import lru_cache
 
 from .rpe_delivery_archive import archive_cache_bundles, sync_path
@@ -403,7 +403,7 @@ def shared_repair_pending(part):
 def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, active=False,
             reconcile_shared=True, throttle_shared=False, completion_only=False):
     part = Path(part).absolute()
-    from .rpe_worker_storage import storage_stopping
+    from .rpe_worker_storage import historical_storage_mutation, storage_stopping
     if active:
         if part.resolve() != part or part.parent.name != 'parts' or part.parent.parent.name != 'independent-search':
             raise ValueError('Expected a PBS independent part')
@@ -413,10 +413,12 @@ def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, act
     owner = part/'OWNER.lock'
     if owner.is_symlink() or not owner.is_file():
         raise ValueError('Missing original ownership lock')
-    with (nullcontext() if active else owner.open('r+b')) as lock:
+    with (nullcontext() if active else owner.open('r+b')) as lock, ExitStack() as mutations:
         if not active:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             require_ended(part)
+            if apply:
+                mutations.enter_context(historical_storage_mutation(part))
         if apply and preserve_referenced and reconcile_shared:
             # The usual completion path already shares new copies. Check
             # legacy leftovers on pressure, but do not repeat a no-op scan

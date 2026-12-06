@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from compact_rpe_pbs_q3_results import hold
 from trottertracks.rpe_pbs_delivery_retention import require_ended
 from trottertracks.rpe_saved_report import ROUND_REPORTS, compact_report, restore_report
+from trottertracks.rpe_worker_storage import historical_storage_mutation
 
 
 def run(part, storage_lock, *, prepare=False, restore=False, check_compatible=None):
@@ -24,10 +25,11 @@ def run(part, storage_lock, *, prepare=False, restore=False, check_compatible=No
             if check_compatible is not None:
                 check_compatible()
             path = part / name
-            if restore:
-                data = dict(restored=True) if restore_report(path) else None
-            else:
-                data = compact_report(path, prepare=prepare, check_compatible=check_compatible)
+            with historical_storage_mutation(part):
+                if restore:
+                    data = dict(restored=True) if restore_report(path) else None
+                else:
+                    data = compact_report(path, prepare=prepare, check_compatible=check_compatible)
             if data is not None:
                 print(json.dumps(dict(report=str(path), **data)), flush=True)
 

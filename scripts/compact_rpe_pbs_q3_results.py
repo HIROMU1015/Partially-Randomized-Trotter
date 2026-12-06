@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
 from trottertracks.rpe_pbs_delivery_retention import require_ended
 from trottertracks.rpe_q3_coordinator import digest
 from trottertracks.rpe_q3_retention import archive_accepted_proof, retained_proofs, restore_proof
+from trottertracks.rpe_worker_storage import historical_storage_mutation
 
 
 def identity(path):
@@ -108,7 +109,8 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4):
                 require_ended(part)
                 if identity(queue) != generation:
                     raise ValueError('Ended Q3 ledger changed before compaction')
-                batch = list(pool.map(process, rows[offset:offset+32]))
+                with historical_storage_mutation(part):
+                    batch = list(pool.map(process, rows[offset:offset+32]))
             for row in batch:
                 if 'error' in row:
                     totals['failures'] += 1
