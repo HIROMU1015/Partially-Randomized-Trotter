@@ -513,6 +513,30 @@ def test_managed_change_renews_one_run_and_invalidates_its_previous_offer(histor
     assert all(seen[str(run)]['reused'] for run in runs[1:])
 
 
+def test_optional_ended_cleanup_waits_for_joint_admission_sample(historical_runs):
+    molecule, runs, active, sample, policy, identity, _, scans = historical_runs
+    observed = {}
+    S._historical_storage_measure(policy, identity, sample, timeout=10, observations=observed)
+    historical = observed[str(molecule)]
+    measured = dict(used_bytes=86*GIB, limit_bytes=100*GIB, reason=None,
+                    accepting_new_jobs=True, reclaim_pending=True, **{
+                        key: historical[key] for key in ('historical_mutations', 'historical_subtotal_epoch')})
+    options = dict(pbs_runs=str(molecule), active_namespace=active)
+    result = S.reclaim_from_measurement(policy, measured, **options)
+    assert result['ended_cleanup_needs_joint_sample'] is True
+    assert all(S._historical_mutation_identity(run) is None for run in runs)
+
+    scans.clear()
+    exact = S.report(policy, refresh=True, proactive=True, measurement_only=True, joint_history=True)
+    assert scans == [((str(molecule),), (), False)]
+    assert 'historical_mutations' not in exact
+    assert exact['accepting_new_jobs'] is True
+    # Keep pressure above the soft watermark with a synthetic byte count.
+    result = S.reclaim_from_measurement(policy, dict(exact, used_bytes=86*GIB), **options)
+    assert not result.get('ended_cleanup_needs_joint_sample')
+    assert sum(S._historical_mutation_identity(run) is not None for run in runs) == 1
+
+
 def test_staggered_renewals_keep_the_oldest_unrenewed_age(historical_runs):
     molecule, runs, active, sample, policy, identity, report, scans = historical_runs
     seen = {}

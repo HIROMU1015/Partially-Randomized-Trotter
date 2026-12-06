@@ -1202,7 +1202,7 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
         return None
 
 
-def measure_compute_storage(policy, identity, sample, *, timeout, observations, reclaim_start):
+def measure_compute_storage(policy, identity, sample, *, timeout, observations, reclaim_start, joint_history=False):
     """Reuse verified, immutable history for the low-water admission decision."""
     roots = policy['roots']
     exclusions = identity.get('excluded_paths', ())
@@ -1217,6 +1217,8 @@ def measure_compute_storage(policy, identity, sample, *, timeout, observations, 
         return policy_used_bytes(policy, roots, timeout=seconds, excluded_paths=exclusions,
                                  observations=observations), False
 
+    if joint_history:
+        return full(timeout)
     if not sealed:
         started = time.monotonic()
         historical = _historical_storage_measure(policy,identity,sample,timeout=timeout,observations=observations)
@@ -2662,7 +2664,8 @@ def parent_compute_storage_report(policy):
 
 
 def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directories=(),
-           refresh=False, compact_metadata=False, proactive=False, du_timeout=10, measurement_only=False, cache_only=False, nonblocking=False):
+           refresh=False, compact_metadata=False, proactive=False, du_timeout=10, measurement_only=False,
+           cache_only=False, nonblocking=False, joint_history=False):
     """Report intake state and reclaim copies independently of the hard limit."""
     if policy is None:
         return None
@@ -2755,7 +2758,7 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
             try:
                 if measurement_only:
                     used, upper_bound = measure_compute_storage(policy, identity, sample, timeout=du_timeout,
-                                                               observations=observations, reclaim_start=start)
+                        observations=observations, reclaim_start=start, joint_history=joint_history)
                 else:
                     used = policy_used_bytes(policy,roots,timeout=du_timeout,excluded_paths=excluded_paths)
                     upper_bound = False
@@ -3610,6 +3613,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
             if progress is not None:
                 progress(dict(status='CLEANUP_IN_PROGRESS',stage=stage,**extra,**counts))
         selected_ended = None
+        ended_cleanup_needs_joint_sample = False
         active_reconcile_checked = False
         if scoped:
             molecule = Path(pbs_runs).resolve()
@@ -3721,6 +3725,12 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                         # Largest previously unscanned namespace first, then
                         # rotate by last check so small RUNs cannot starve.
                         ended.append((checked,-size,name,generation))
+                if ended and measured.get('historical_mutations') and not actual_pressure:
+                    # A write to any of these RUNs invalidates the admission
+                    # subtotal for every pending job. Keep it usable while
+                    # the sampler obtains a joint measurement for cleanup.
+                    ended_cleanup_needs_joint_sample = True
+                    ended = []
                 if history_changed and not ended:
                     atomic_json(history_marker,history)
                 if ended:
@@ -3854,6 +3864,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                 atomic_json(history_marker,history)
         if scoped:
             result['active_reconcile_checked'] = active_reconcile_checked
+        if ended_cleanup_needs_joint_sample:
+            result['ended_cleanup_needs_joint_sample'] = True
         if storage_stopping():
             result['status'] = 'INTERRUPTED'
         return result

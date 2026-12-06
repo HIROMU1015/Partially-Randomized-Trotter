@@ -648,6 +648,7 @@ def main():
         # leaving no current capacity offer for minutes.
         maintenance_due = threading.Event()
         rescan_due = threading.Event()
+        joint_history_due = threading.Event()
         maintenance_policy = dict(policy, sample_path=str(directory/'STORAGE_USAGE_MAINTENANCE.json'))
 
         stop_maintenance = threading.Event()
@@ -705,6 +706,11 @@ def main():
                         if delay:
                             stop_maintenance.wait(delay)
                             continue
+                    if (joint_history_due.is_set() and measured.get('historical_mutations')
+                            and startup_maintenance_delay(measured, remaining=storage.SAMPLE_SECONDS,
+                                limit=policy['limit_bytes'], reserve_boundary=implementation.independent_reserve_boundary)):
+                        stop_maintenance.wait(storage.SAMPLE_SECONDS)
+                        continue
                     spools = [profile['work_dir']]
                     if cleanup_on_completion:
                         parts = sorted(p.parent for p in (directory.parents[1]/'independent-search/parts').glob('*/worker'))
@@ -728,6 +734,9 @@ def main():
                             reconcile(parts, maintenance_policy, budget.is_set)
                     if result is not None:
                         storage.atomic_json(Path(maintenance_policy['sample_path']), dict(epoch=time.time(), **result))
+                        if result.get('ended_cleanup_needs_joint_sample'):
+                            joint_history_due.set()
+                            continue
                         if (cleanup_on_completion and low_water_reclaim_progress(result)
                                 and (measured.get('accepting_new_jobs') is not True
                                      or measured.get('used_bytes',0) is not None and
@@ -787,7 +796,8 @@ def main():
             first_scan = True
             low_water_seconds = getattr(implementation, 'INDEPENDENT_LOW_WATER_SECONDS', 0) if cleanup_on_completion else 0
             renew_ended = getattr(implementation, 'renew_ended_storage_subtotals', None) if low_water_seconds else None
-            renewal_stop = SimpleNamespace(is_set=lambda: stop_sampling.is_set() or rescan_due.is_set())
+            renewal_stop = SimpleNamespace(is_set=lambda: stop_sampling.is_set()
+                                          or rescan_due.is_set() or joint_history_due.is_set())
 
             def local_receipt(record):
                 nonlocal last_good
@@ -822,6 +832,10 @@ def main():
                         timeout = suggested
                         if type(measured.get('used_bytes')) is int:
                             local_retry_at = 0
+                            if (joint_history_due.is_set() and not measured.get('used_bytes_estimate')
+                                    and not measured.get('used_bytes_upper_bound')):
+                                joint_history_due.clear()
+                                maintenance_due.set()
                     if measured.get('reclaim_pending'):
                         maintenance_due.set()
                 return record
@@ -842,6 +856,7 @@ def main():
                         local_retry_at = 0
                         next_ended_renewal = 0
                         last_good = None
+                        joint_history_due.clear()
                         marker.unlink(missing_ok=True)
                     shared_sample.parent.mkdir(parents=True, exist_ok=True)
                     publish()
@@ -873,7 +888,7 @@ def main():
                             active_generation = None
                             due = next_storage_scan_age(record,max_age=observer.max_age,
                                 sample_seconds=storage.SAMPLE_SECONDS,low_water_seconds=low_water_seconds)
-                            if rescan_due.is_set():
+                            if rescan_due.is_set() or joint_history_due.is_set():
                                 due = min(due,storage.SAMPLE_SECONDS)
                             if record and due > observer.max_age and record['report'].get('accepting_new_jobs') is True:
                                 age = time.time()-record['sampled_epoch']
@@ -904,8 +919,9 @@ def main():
                                 storage.atomic_json(marker, local_active)
                                 try:
                                     started = time.monotonic()
+                                    options = {'joint_history': True} if joint_history_due.is_set() else {}
                                     result = sample_report(shared_policy, refresh=True, proactive=True,
-                                                           measurement_only=True, du_timeout=sweep_timeout)
+                                                           measurement_only=True, du_timeout=sweep_timeout, **options)
                                     if stop_sampling.is_set():
                                         break
                                     if result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
