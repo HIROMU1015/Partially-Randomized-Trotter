@@ -1098,7 +1098,8 @@ class ScaleTests(unittest.TestCase):
         first = self.candidate('a', [1, 1])
         second = self.candidate('b', [4, 4])
         pending = {('a', (8, 8)): dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2,
-                                     source='accepted', calls=0)}
+                                     source='accepted', calls=0, same_run_adopted_history=True,
+                                     scaled_cycle_boundary_attempt='existing-attempt')}
 
         def completed(proposal_for):
             for key in tuple(pending):
@@ -1106,13 +1107,16 @@ class ScaleTests(unittest.TestCase):
                 yield key, pending.pop(key)
 
         asked = []
+        applied = []
 
         def answer(cid, vector):
             asked.append((cid, vector))
             return self.bounds(cid == 'b')
 
         result = S.run('PR_PAULI', [first, second], {}, O.FixtureBackend(answer, TAU),
-                       dict(scaled_shots=policy), TAU, None, read_completed=completed)
+                       dict(scaled_shots=policy), TAU, None, read_completed=completed,
+                       on_boundary_result=lambda key, answer: applied.append((key, answer['scaled_cycle_boundary_attempt'])))
+        self.assertEqual(applied, [(('a', (8, 8)), 'existing-attempt')])
         self.assertEqual(asked, [('a', (6, 6)), ('b', (6, 6))])
         self.assertEqual(result['by_configuration'][0]['best']['N_X'], [8])
         self.assertEqual(result['by_configuration'][0]['minimum_status'], 'GRID_MINIMUM_CONFIRMED')

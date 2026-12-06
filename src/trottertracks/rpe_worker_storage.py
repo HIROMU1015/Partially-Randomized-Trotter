@@ -1021,30 +1021,117 @@ def _read_historical_run(path, identity, generation):
     return None
 
 
-def _historical_storage_measure(policy, identity, sample, *, timeout, observations):
-    """Use bounded per-RUN measurements with an exact joint scan near quota."""
+def _historical_storage_root(policy, identity):
     roots = policy['roots']
     if (not _cleanup_on_completion(policy) or len(roots) != 1
             or not parallel_storage_scan(policy) or identity.get('excluded_paths')
             or identity.get('sealed_roots')):
         return None
     molecule = Path(roots[0]).resolve()
-    if not is_molecule_directory(molecule):
+    return molecule if is_molecule_directory(molecule) else None
+
+
+def _ended_storage_generation(molecule):
+    result = {}
+    for run in molecule.iterdir():
+        if not run_molecule(run) or run.is_symlink() or not run.is_dir():
+            continue
+        ended = _ended_namespace_generation(run, measurement=True)
+        if ended is not None:
+            info = run.stat()
+            result[str(run)] = [info.st_ino, info.st_ctime_ns, ended,
+                                _historical_mutation_identity(run, check_writer=True)]
+    return result
+
+
+def _read_ended_storage_subtotals(cache, identity, binding):
+    return {run: _read_historical_run(cache/(Path(run).name+'.json'), identity, key)
+            for run, key in binding.items()}
+
+
+def _refresh_ended_storage_subtotals(molecule, cache, identity, binding, runs, timeout):
+    historical = {}
+    free_before = shutil.disk_usage(molecule).free
+    started = time.monotonic()
+    options = {'independent_roots': True} if len(runs) > 1 else {}
+    _parallel_used_bytes(runs, timeout=timeout, excluded_paths=(), observations=historical, **options)
+    if storage_stopping() or _ended_storage_generation(molecule) != binding or set(historical) != set(runs):
+        return False
+    clock = stamp()
+    free_bytes = max(free_before, shutil.disk_usage(molecule).free)
+    seconds = time.monotonic()-started
+    cache.mkdir(exist_ok=True)
+    for run in runs:
+        atomic_json(cache/(Path(run).name+'.json'),
+                    dict(policy=identity, generation=binding[run], epoch=clock['epoch'], clock=clock,
+                         bytes=historical[run]['bytes'], free_bytes=free_bytes, renewal_seconds=seconds))
+    return True
+
+
+def ended_storage_renewal_budget(record, scan_due, *, low_water_seconds, max_age):
+    """Reserve the next capacity scan and the current receipt's admission margin."""
+    age = local_storage_sample_age(record)
+    if age is None:
+        return 0
+    admission_age = low_water_seconds
+    historical = record['report'].get('historical_subtotal_epoch')
+    if historical is not None:
+        admission_age = min(admission_age, HISTORICAL_STORAGE_RECHECK-(record['sampled_epoch']-historical))
+    return max(0, min(scan_due-SAMPLE_SECONDS, admission_age-max_age)-age)
+
+
+def renew_ended_storage_subtotals(policy, sample, *, timeout):
+    """Refresh due ended RUNs without measuring live trees or changing admission.
+
+    The sampler holds its existing shared-policy lock. A full measurement
+    populates the cache and still verifies it before publishing capacity.
+    Return the delay until the next renewal, or None for the ordinary cadence.
+    """
+    if timeout <= 0 or storage_stopping():
+        return None
+    deadline = time.monotonic()+timeout
+    try:
+        identity = policy_identity(policy)
+        molecule = _historical_storage_root(policy, identity)
+        cache = sample.with_suffix('.ended-runs')
+        if molecule is None or not cache.is_dir():
+            return None
+        previous = json.loads(sample.read_bytes())
+        report = previous['report']
+        used = report.get('used_bytes')
+        if (previous['policy'] != identity or report.get('accepting_new_jobs') is not True
+                or type(used) is not int or not 0 <= used < independent_reserve_boundary(policy['limit_bytes'], report)):
+            return None
+        binding = _ended_storage_generation(molecule)
+        records = _read_ended_storage_subtotals(cache, identity, binding)
+        observed = max((entry[0]['renewal_seconds'] for entry in records.values() if entry is not None), default=0)
+        reported = report.get('historical_renewal_seconds')
+        if type(reported) in (int, float) and 0 <= reported < float('inf'):
+            observed = max(observed, reported)
+        threshold = HISTORICAL_STORAGE_RECHECK-historical_renewal_lead(
+            dict(report, historical_renewal_seconds=observed))
+        due = [run for run, entry in records.items()
+               if (entry is not None and entry[1] >= threshold)
+               or (entry is None and (cache/(Path(run).name+'.json')).is_file())]
+        if due:
+            remaining = deadline-time.monotonic()
+            if remaining <= observed or not _refresh_ended_storage_subtotals(
+                    molecule, cache, identity, binding, due, remaining):
+                return None
+            records = _read_ended_storage_subtotals(cache, identity, binding)
+        ages = [entry[1] for entry in records.values() if entry is not None]
+        return max(SAMPLE_SECONDS, threshold-max(ages)) if ages else None
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def _historical_storage_measure(policy, identity, sample, *, timeout, observations):
+    """Use bounded per-RUN measurements with an exact joint scan near quota."""
+    molecule = _historical_storage_root(policy, identity)
+    if molecule is None:
         return None
     start = time.monotonic()
     cache = sample.with_suffix('.ended-runs')
-
-    def generation():
-        result = {}
-        for run in molecule.iterdir():
-            if not run_molecule(run) or run.is_symlink() or not run.is_dir():
-                continue
-            ended = _ended_namespace_generation(run, measurement=True)
-            if ended is not None:
-                info = run.stat()
-                result[str(run)] = [info.st_ino, info.st_ctime_ns, ended,
-                                    _historical_mutation_identity(run, check_writer=True)]
-        return result
 
     def remaining():
         seconds = timeout-(time.monotonic()-start)
@@ -1063,15 +1150,11 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
         if (not retrying_timeout and (report.get('accepting_new_jobs') is not True
                 or type(report.get('used_bytes')) is not int or report['used_bytes'] >= boundary)):
             return None
-        binding = generation()
+        binding = _ended_storage_generation(molecule)
         if not binding:
             return None
 
-        def read_subtotals():
-            return {run: _read_historical_run(cache/(Path(run).name+'.json'), identity, key)
-                    for run, key in binding.items()}
-
-        records = read_subtotals()
+        records = _read_ended_storage_subtotals(cache, identity, binding)
         renew = [run for run, record in records.items() if record is None]
         valid = sorted((run for run, record in records.items() if record is not None),
                        key=lambda run: (-records[run][1], run))
@@ -1089,27 +1172,13 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
                 horizon = max(records[run][0]['renewal_seconds'] for run in valid)
                 horizon = min(lease//2, horizon+active_budget+2*SAMPLE_SECONDS)
                 renew.extend(run for run in valid if run not in renew and records[run][1] >= lease-horizon)
-        if renew:
-            historical = {}
-            free_before = shutil.disk_usage(molecule).free
-            renewal_started = time.monotonic()
-            options = {'independent_roots': True} if len(renew) > 1 else {}
-            _parallel_used_bytes(renew, timeout=remaining(), excluded_paths=(), observations=historical, **options)
-            if generation() != binding or set(historical) != set(renew):
-                return None
-            clock = stamp()
-            free_bytes = max(free_before, shutil.disk_usage(molecule).free)
-            renewal_seconds = time.monotonic()-renewal_started
-            cache.mkdir(exist_ok=True)
-            for run in renew:
-                atomic_json(cache/(Path(run).name+'.json'),
-                            dict(policy=identity, generation=binding[run], epoch=clock['epoch'], clock=clock,
-                                 bytes=historical[run]['bytes'], free_bytes=free_bytes, renewal_seconds=renewal_seconds))
+        if renew and not _refresh_ended_storage_subtotals(molecule, cache, identity, binding, renew, remaining()):
+            return None
 
         current = {}
-        active = _parallel_used_bytes(roots, timeout=remaining(), excluded_paths=tuple(binding), observations=current)
-        records = read_subtotals()
-        if any(record is None for record in records.values()) or generation() != binding:
+        active = _parallel_used_bytes(policy['roots'], timeout=remaining(), excluded_paths=tuple(binding), observations=current)
+        records = _read_ended_storage_subtotals(cache, identity, binding)
+        if any(record is None for record in records.values()) or _ended_storage_generation(molecule) != binding:
             return None  # The active walk may outlast a lease or race maintenance.
         oldest_age = max(age for saved, age in records.values())
         free = shutil.disk_usage(molecule).free

@@ -68,8 +68,9 @@ class ReadySnapshotSource:
         self.retry_after = {}
         self.routes = {}
         self.expected = {}
+        self.installing = True
 
-    def publish(self, rows, routes, expected, excluded):
+    def publish(self, rows, routes, expected, excluded, *, partial=False):
         with self.lock:
             for cid, row in rows.items():
                 if (row['ready'] and cid not in self.sent and cid not in excluded
@@ -77,13 +78,28 @@ class ReadySnapshotSource:
                     self.retry_after.pop(cid,None)
                     self.pending.setdefault(row['method'], {})[cid] = copy_candidates([row])[0]
                     self.sent.add(cid)
-            self.routes = {method:list(rules) for method,rules in routes.items()}
-            self.expected = dict(expected)
+            if partial:
+                for method, rules in routes.items():
+                    self.routes[method] = list(rules) + self.routes.get(method, [])
+                self.expected.update(expected)
+            else:
+                self.routes = {method:list(rules) for method,rules in routes.items()}
+                self.expected = dict(expected)
         with self.executor.state.cv:
             self.executor.state.cv.notify_all()
 
     def retry_due(self):
         with self.lock:return any(time.monotonic()>=deadline for deadline in self.retry_after.values())
+
+    def registrations_pending(self):
+        with self.lock:
+            return self.installing
+
+    def finish_registration(self):
+        with self.lock:
+            self.installing = False
+        with self.executor.state.cv:
+            self.executor.state.cv.notify_all()
 
     def has_new(self, method):
         with self.lock:

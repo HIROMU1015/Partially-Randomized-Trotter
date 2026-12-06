@@ -164,6 +164,16 @@ def test_sampler_cadence_without_historical_subtotal_is_unchanged():
     assert interval(late) == 5
 
 
+def test_ended_renewal_leaves_time_for_the_next_capacity_scan(monkeypatch):
+    record = _gateway_record(sampled_epoch=1000., monotonic=2000., historical_age=700, clock_id='node')
+    monkeypatch.setattr(S, 'stamp', lambda: dict(clock_id='node', monotonic=2260., epoch=9999.))
+    budget = lambda due: S.ended_storage_renewal_budget(record, due, low_water_seconds=600, max_age=30)
+    # Use the allocation's elapsed time even after a wall-clock change.
+    assert budget(300) == 35
+    assert budget(800) == 210
+    assert budget(265) == 0
+
+
 # --------------------------------------------------------------------------
 # Readiness lane: per-kind latency and stragglers do not block other work.
 # --------------------------------------------------------------------------
@@ -515,6 +525,40 @@ def test_staggered_renewals_keep_the_oldest_unrenewed_age(historical_runs):
         assert scans[0][0] == (str(run),)
         if number < len(runs)-1:
             assert time.time()-seen[str(molecule)]['historical_subtotal_epoch'] >= 1040-60*number
+
+
+def test_ended_runs_can_renew_before_the_next_active_scan(historical_runs):
+    molecule, runs, active, sample, policy, identity, report, scans = historical_runs
+    S._historical_storage_measure(policy, identity, sample, timeout=10, observations={})
+    cache = sample.with_suffix('.ended-runs')
+    for run, age in zip(runs, (1164, 1040, 650)):
+        _age_cache(cache/(run.name+'.json'), age)
+    # A recent joint capacity scan can have no historical timestamp even
+    # when cached ended namespaces will expire before its next ordinary scan.
+    original = sample.read_bytes()
+    scans.clear()
+    recorded = cache/(runs[0].name+'.json')
+    data = json.loads(recorded.read_bytes())
+    data['renewal_seconds'] = 50
+    recorded.write_text(json.dumps(data))
+    assert S.renew_ended_storage_subtotals(policy, sample, timeout=10) is None
+    assert scans == []
+    data['renewal_seconds'] = 0
+    recorded.write_text(json.dumps(data))
+    delay = S.renew_ended_storage_subtotals(policy, sample, timeout=10)
+    assert 240 <= delay <= 250
+    assert len(scans) == 1 and set(scans[0][0]) == {str(run) for run in runs[:2]}
+    assert scans[0][1:] == ((), True)
+    assert sample.read_bytes() == original
+
+    scans.clear()
+    seen = {}
+    measured = S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
+    assert measured is not None
+    assert len(scans) == 1
+    scanned, excluded, split = scans[0]
+    assert scanned == (str(molecule),) and set(excluded) == set(map(str, runs)) and not split
+    assert all(seen[str(run)]['reused'] for run in runs)
 
 
 def test_corrupt_and_foreign_expired_subtotals_are_renewed_independently(historical_runs):

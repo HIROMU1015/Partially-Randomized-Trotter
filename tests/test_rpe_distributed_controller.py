@@ -2675,6 +2675,82 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual((timing['adopted'], timing['restored'], timing['offered']), (1, 0, 1))
         self.assertGreaterEqual(timing['seconds'], 0)
 
+    def test_width_boundary_adopts_arrival_and_replays_same_attempt_after_restart(self):
+        executor = self.executor()
+        executor.state.width_boundary_adoption = True
+        view = executor.for_method('PR_PAULI')
+        proposal = dict(self.proposal('boundary'), origin=dict(kind=S.RULE, M=1))
+        key = proposal['configuration_id'], proposal['vector']
+        task = view._enqueue(proposal, demand=True)
+        assignment, = self.poll(executor)['assignments']
+        adopted = threading.Event()
+        original_adopt = executor.store.adopt
+        publish = executor._finish_received_task
+
+        def signal_adoption(*args, **kwargs):
+            result = original_adopt(*args, **kwargs)
+            adopted.set()
+            return result
+
+        def publish_from_owning_view(*args):
+            publish(*args)
+            # A late horizon has a route only in the originating selector.
+            executor.routes = {}
+
+        with (patch.object(executor.store, 'adopt', side_effect=signal_adoption),
+              patch.object(executor, '_finish_received_task', side_effect=publish_from_owning_view),
+              patch.object(executor, 'routes', executor.routes)):
+            finish = executor.start_width_boundary_adoption(['PR_PAULI'])
+            try:
+                executor.rpc('/v1/complete', self.completion(assignment))
+                self.assertTrue(adopted.wait(5))
+            finally:
+                finish()
+        before = executor.store.row(task.job.name)
+        self.assertEqual(before['attempt_id'], assignment['attempt_id'])
+        self.assertIsNotNone(before['adopted_epoch'])
+        view.recover_scaled_completions()
+        self.assertEqual(view.width_boundary_candidates({'boundary'}), {'boundary'})
+        with patch.object(O.Executor, 'ingest', side_effect=AssertionError('unchanged raw result reread')):
+            (_, same_run), = view.read_scaled_completions({key: proposal}.get)
+        self.assertEqual(same_run['scaled_cycle_boundary_attempt'], before['attempt_id'])
+        view.recover_scaled_completions()
+        self.assertFalse(view.scaled_completion_pending())
+        self.close_one(executor)
+
+        successor = self.executor()
+        successor.state.width_boundary_adoption = True
+        view = successor.for_method('PR_PAULI')
+        view.recover_scaled_completions()
+        self.assertEqual(view.width_boundary_candidates({'boundary'}), {'boundary'})
+        (restored_key, answer), = view.read_scaled_completions({key: proposal}.get)
+        self.assertEqual(restored_key, key)
+        self.assertTrue(answer['same_run_adopted_history'])
+        self.assertEqual(answer['scaled_cycle_boundary_attempt'], before['attempt_id'])
+        self.assertEqual(answer['calls'], 0)
+        self.assertEqual(successor.store.row(task.job.name)['adopted_epoch'], before['adopted_epoch'])
+        self.assertEqual(successor.store.counts('PR_PAULI'), 1)
+
+    def test_width_boundary_leaves_unverified_results_to_the_selector(self):
+        executor = self.executor()
+        executor.state.width_boundary_adoption = True
+        view = executor.for_method('PR_PAULI')
+        proposal = dict(self.proposal('ordinary-check'), origin=dict(kind=S.RULE, M=1))
+        task = view._enqueue(proposal, demand=True)
+        assignment, = self.poll(executor)['assignments']
+        executor.rpc('/v1/complete', self.completion(assignment))
+        self.assertEqual(list(view.read_scaled_completions(
+            None, boundary_proposals={task.job: proposal}, stopped=lambda: True)), [])
+        self.assertIsNone(executor.store.row(task.job.name)['adopted_epoch'])
+        with patch.object(view, '_cached_transfer_answer', return_value=None):
+            self.assertEqual(list(view.read_scaled_completions(
+                None, boundary_proposals={task.job: proposal}, stopped=lambda: False)), [])
+        self.assertIsNone(executor.store.row(task.job.name)['adopted_epoch'])
+        self.assertTrue(view.scaled_completion_pending())
+        key = proposal['configuration_id'], proposal['vector']
+        self.assertEqual([k for k, _ in view.read_scaled_completions({key: proposal}.get)], [key])
+        self.assertIsNotNone(executor.store.row(task.job.name)['adopted_epoch'])
+
     def test_rollover_defers_unread_q3_completion_to_next_controller(self):
         executor = self.executor()
         proposal = self.proposal('accepted-before-rollover')

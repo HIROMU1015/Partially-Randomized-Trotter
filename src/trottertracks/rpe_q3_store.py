@@ -1001,17 +1001,22 @@ class JobStore:
                 "SELECT job_id FROM jobs WHERE method=? AND state='ACCEPTED' AND adopted_epoch IS NULL "
                 "ORDER BY completed_epoch,job_id", (method,))]
 
-    def adopted_scaled_results(self, method):
+    def adopted_scaled_results(self, method, *, cycle_boundary_only=False):
         """Already adopted same-RUN Q3; never recreate an owner or charge."""
+        boundary_filter = ("AND json_extract(detail,'$.scaled_cycle_boundary')=1"
+                           if cycle_boundary_only else '')
         with self._connection() as db:
-            return {row['job_id']:dict(row) for row in db.execute("""
-                SELECT job_id,request_sha256,completion_sha256,
-                       json_extract(detail,'$.outcome_status') AS outcome_status
+            return {row['job_id']:dict(row) for row in db.execute(f"""
+                SELECT job_id,attempt_id,request_sha256,completion_sha256,
+                       json_extract(detail,'$.outcome_status') AS outcome_status,
+                       json_extract(detail,'$.scaled_cycle_boundary') AS scaled_cycle_boundary,
+                       json_extract(request,'$.configuration_id') AS configuration_id
                 FROM jobs WHERE method=? AND state='ACCEPTED' AND adopted_epoch IS NOT NULL
                 AND attempt_id IS NOT NULL AND completion_sha256 IS NOT NULL
                 AND json_extract(request,'$.origin.kind')='RPE_SCALED_SHOTS_V1'
                 AND json_extract(detail,'$.outcome_status') IN (
                     'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD','INCONCLUSIVE')
+                {boundary_filter}
                 ORDER BY adopted_epoch,job_id""",(method,))}
 
     def unadopted_preparation_successes(self):
@@ -1535,7 +1540,7 @@ class JobStore:
             self._event(db,job_id,'REUSE_PARTITION_PREPARATION',origin)
             return True
 
-    def adopt(self, job_id, *, summary=None):
+    def adopt(self, job_id, *, summary=None, scaled_cycle_boundary=False):
         with self._connection(write=True) as db:
             old = db.execute('SELECT state,adopted_epoch,detail FROM jobs WHERE job_id=?', (job_id,)).fetchone()
             if old is None or old['state'] != 'ACCEPTED':
@@ -1544,6 +1549,10 @@ class JobStore:
                 raise ValueError('Preparation has a pending technical retry')
             if old['adopted_epoch'] is not None:
                 return False
-            db.execute('UPDATE jobs SET adopted_epoch=? WHERE job_id=?', (time.time(), job_id))
+            if scaled_cycle_boundary:
+                db.execute("UPDATE jobs SET adopted_epoch=?,detail=json_set(detail,'$.scaled_cycle_boundary',1) "
+                           "WHERE job_id=?", (time.time(), job_id))
+            else:
+                db.execute('UPDATE jobs SET adopted_epoch=? WHERE job_id=?', (time.time(), job_id))
             self._event(db, job_id, 'ADOPT', {'accepted_summary':summary} if summary is not None else None)
             return True

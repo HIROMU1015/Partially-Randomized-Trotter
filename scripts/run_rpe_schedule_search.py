@@ -23,6 +23,7 @@ Stops when the plan proposes nothing, nothing is pending and V2 has no non-small
 before any signal, calibration or Q3 (metadata only).
 """
 import argparse
+from collections import deque
 from contextlib import contextmanager
 from copy import deepcopy
 from fractions import Fraction
@@ -1146,6 +1147,43 @@ def run_selector_with_service(selector, service, on_error):
         return wait_for_width_selector(pool.submit(selector), service, on_error)
 
 
+def startup_ready_records(records, points, threshold, *, limit=8):
+    """Prefer unfinished series while preserving each method's route prefix."""
+    ready = [record for record in records if record['status'] == 'READY_FOR_SEARCH']
+    if len(ready) <= limit:
+        return ready
+    settled = {}
+    for point in points:
+        key = (point.get('method'), (point.get('completion') or {}).get('key'))
+        if key[1] is None:
+            continue
+        confirmed = (point['status'] == 'EVALUATED' and point.get('adaptive_grid_status') == 'FEASIBLE'
+                     and point.get('promising') == 0 and point.get('best') is not None)
+        if confirmed:
+            try:
+                confirmed = 0 <= O.frac(point['best_MSE_upper']) <= threshold
+            except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                confirmed = False
+        settled[key] = settled.get(key, True) and confirmed
+
+    # A route can establish the canonical ID for a later alias. Only take
+    # a prefix per method, even when the head is already settled.
+    by_method = {}
+    for index, record in enumerate(ready):
+        by_method.setdefault(record['method'], deque()).append((index, record))
+
+    def priority(rows):
+        unfinished = next((distance for distance, (_, record) in enumerate(rows)
+                           if not settled.get((record['method'], record['key']))), len(ready))
+        return unfinished, rows[0][0]
+
+    selected = []
+    for _ in range(limit):
+        rows = min((rows for rows in by_method.values() if rows), key=priority)
+        selected.append(rows.popleft())
+    return [record for _, record in sorted(selected)]
+
+
 def startup_q3_requests(run, *, warmup_limit=None):
     """Read the existing requests that can return a result during startup."""
     from contextlib import closing
@@ -1510,31 +1548,52 @@ class WidthDriver:
     def save(self):
         compact = (COMMON_CONTROLLER_SOURCE is not None
                    and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1')
+        started = time.monotonic()
+        timing = dict(encode_seconds=0.0, family_metadata_seconds=0.0, write_seconds=0.0)
 
         def write():
             from trottertracks.rpe_q3_coordinator import atomic_json
             def save_snapshot(snapshot):
+                began = time.monotonic()
                 if getattr(self,'compact_family_metadata',False):
                     snapshot=self.family_metadata_module.externalize_family_metadata(snapshot,self.run,new_schema=getattr(self,'compact_family_schema',False))
+                writing = time.monotonic()
+                timing['family_metadata_seconds'] = writing - began
                 if compact:
                     atomic_json(self.state_file,snapshot,compact=True)
                 else:
                     atomic_json(self.state_file,snapshot)
+                timing['write_seconds'] = time.monotonic() - writing
+
+            began = time.monotonic()
+            saved = O.jsonable(self.state)
+            timing['encode_seconds'] = time.monotonic() - began
             history = getattr(self, 'history_journal', None)
             if history is not None:
-                saved = O.jsonable(self.state)
                 history.checkpoint(saved,save_snapshot)
                 # Only compact after the durable snapshot is published.
                 self.state['history'] = saved['history']
                 if 'history_archive' in saved:
                     self.state['history_archive'] = saved['history_archive']
             else:
-                save_snapshot(O.jsonable(self.state))
+                save_snapshot(saved)
         journal = getattr(self, 'point_journal', None)
         if journal is not None:
             journal.checkpoint(self.state, write)
         else:
             write()
+        timing['seconds'] = time.monotonic() - started
+        timing['journal_and_lock_seconds'] = max(0.0, timing['seconds'] - sum(
+            timing[key] for key in ('encode_seconds', 'family_metadata_seconds', 'write_seconds')))
+        return timing
+
+    def save_cycle_checkpoint(self, stage):
+        if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') != '1':
+            self.save()
+            return
+        began = time.monotonic()
+        timing = self.save() or dict(seconds=time.monotonic()-began)
+        self.log(event='WIDTH_STATE_CHECKPOINT_TIMING', stage=stage, monotonic=time.monotonic(), **timing)
 
     def write_scope_map(self, results=None):
         """Materialize every declared logical coordinate, including rejected families."""
@@ -2800,7 +2859,9 @@ class WidthDriver:
             def has_startup_or_new(method):
                 return has_new(method) or (not stop_preparation.is_set() and initial.has_new(method))
 
-            return SimpleNamespace(subscribe=partial(subscriber, initial=initial), has_new=has_startup_or_new)
+            return SimpleNamespace(subscribe=partial(subscriber, initial=initial), has_new=has_startup_or_new,
+                                   registrations_pending=lambda: not stop_preparation.is_set()
+                                   and initial.registrations_pending())
 
         return announce, wait_for_preparation, SimpleNamespace(subscribe=subscriber, has_new=has_new,
                                                               announce_pf=announce_pf, with_initial=with_initial)
@@ -2827,6 +2888,7 @@ class WidthDriver:
 
     def cycle_executor(self, routes, expected, problem, active_spec, budgets):
         """Reuse the same run-owned queue and services across planning cycles."""
+        self.finish_boundary_adoption()
         persistent = (self.work_conserving_search and bool(active_spec['executor'].get('distributed')))
         existing = getattr(self, 'waiting_executor', None)
         if existing is not None and getattr(existing.state, 'failure', None):
@@ -2857,6 +2919,11 @@ class WidthDriver:
         if persistent and hasattr(executor, 'state'):
             with executor.state.cv:
                 executor.state.retain_between_cycles = True
+                executor.state.width_boundary_adoption = (
+                    os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+                    and active_spec.get('science_approved') is True
+                    and getattr(self, 'scaled_shots', False)
+                    and all(budgets.get(method) == 'UNLIMITED' for method in self.methods))
                 if (os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
                         and (active_spec['executor'].get('distributed') or {}).get('preparation')
                         and all(budgets.get(method) == 'UNLIMITED' for method in self.methods)):
@@ -2990,7 +3057,7 @@ class WidthDriver:
             if kwargs:
                 self.log(event='PBS_INITIAL_PRICE_REFRESH' if startup else 'PBS_BATCH_PRICE_REFRESH',
                          seconds=time.monotonic()-began,workers=kwargs['workers'])
-        def install_ready(current_routes, snapshot=False, *, first_keys=None):
+        def install_ready(current_routes, snapshot=False, *, first_keys=None, on_route=None):
             accepted=accepted_keys() if first_keys is None else first_keys
             if snapshot and hasattr(comp,'install_snapshot_delta'):
                 current_routes,records=comp.install_snapshot_delta(context,dict(problem,execution_routes=current_routes),
@@ -3001,6 +3068,8 @@ class WidthDriver:
                 records=[r for r in comp.state['records'].values()if r.get('key')in accepted]
                 if hasattr(comp,'install_persisted_delta'):
                     options = {'selected_routes_only': True} if first_keys is not None else {}
+                    if on_route is not None:
+                        options['on_route'] = on_route
                     current_routes=comp.install_persisted_delta(context,dict(problem,execution_routes=current_routes),
                                                                records,persisted_installs,**options)
                     installed_snapshots.update({key:value[0] for key,value in persisted_installs.items()})
@@ -3027,7 +3096,13 @@ class WidthDriver:
 
             keys = accepted_keys()
             records = [dict(r) for r in comp.state['records'].values() if r.get('key') in keys]
-            first_ready = [r for r in records if r['status'] == 'READY_FOR_SEARCH'][:8]
+            if (search.get('rule') == 'RPE_SCALED_SHOTS_V1' and self.work_conserving_search
+                    and getattr(self, 'waiting_executor', None) is None
+                    and all(self.spec.get('max_new_q3_per_method', {}).get(method) == 'UNLIMITED'
+                            for method in self.methods)):
+                first_ready = startup_ready_records(records, self.state['points'], context['tau'])
+            else:
+                first_ready = [r for r in records if r['status'] == 'READY_FOR_SEARCH'][:8]
             candidates = [dict(c) for c in context['candidates']]
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-startup-inputs') as pool:
                 warmed = pool.submit(comp.prefetch_install_inputs, first_ready,
@@ -3048,7 +3123,7 @@ class WidthDriver:
             if restored is not None:
                 routes,persisted_installs=restored
                 self.log(event='CONTROLLER_CYCLE_READY_INSTALL_REUSED',records=len(persisted_installs))
-        def finish_initial_installation(current_routes, began):
+        def finish_initial_installation(current_routes, began, *, on_route=None):
             if (independent and reuse_installation and prior_installation is None
                     and hasattr(comp, 'prefetch_preparation_history')):
                 from concurrent.futures import ThreadPoolExecutor
@@ -3065,11 +3140,11 @@ class WidthDriver:
                         # Warming is optional. Installation reads the fixed inputs itself.
                         installation_done.set()
                     try:
-                        current_routes = install_ready(current_routes)
+                        current_routes = install_ready(current_routes, on_route=on_route)
                     finally:
                         installation_done.set()
             else:
-                current_routes = install_ready(current_routes)
+                current_routes = install_ready(current_routes, on_route=on_route)
             if base is not None:
                 keys = accepted_keys()
                 records = [r for r in comp.state['records'].values() if r.get('key') in keys]
@@ -3080,7 +3155,7 @@ class WidthDriver:
             O.apply_published(context['candidates'], current_routes, exploratory=exploratory)
             if independent:
                 self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='ready_route_installation',
-                         seconds=time.monotonic()-began)
+                         monotonic=time.monotonic(), seconds=time.monotonic()-began)
             return current_routes
 
         # Streaming a partial set can change which candidate spends a finite
@@ -3335,11 +3410,11 @@ class WidthDriver:
                         executor, comp, problem, stop_preparation, continuous=continuous)
             if early_routes and not user_stopped():
                 from concurrent.futures import ThreadPoolExecutor
-                from trottertracks.rpe_preparation_round import ReadySnapshotSource, snapshot_context
+                from trottertracks.rpe_preparation_round import ReadySnapshotSource, copy_candidates, snapshot_context
 
                 # Keep one writer for Completion and its journal. The selector
-                # receives a private context and keeps its original route view
-                # until the remaining registrations have been validated.
+                # receives a private context and learns each validated route
+                # from the same source used for late READY notifications.
                 startup_context = snapshot_context(context)
                 with executor.state.cv:
                     executor.expected = dict(startup_context['expected'])
@@ -3357,16 +3432,33 @@ class WidthDriver:
                     executor=executor, science_approved=self.spec.get('science_approved') is True, ready_source=source,
                     **(dict(on_feasible=live_price.observe) if live_price else {}))
                 startup_pool.shutdown(wait=False)
-                routes = finish_initial_installation(routes, time.monotonic())
-                with executor.state.cv:
-                    executor.routes, executor.expected = routes, context['expected']
-                    executor.state.cv.notify_all()
-                if not startup.done() and not user_stopped():
-                    scoped = O.scope_absolute_kappa(snapshot_context(context), dict(problem, search=search),
-                                                    recovery_ids=targets)
-                    startup_ready.publish({candidate['configuration_id']: candidate
-                        for candidate in scoped['candidates'] if candidate.get('configuration_id')},
-                        routes, scoped['expected'], ())
+
+                def publish_startup_route(candidate, rule, expected):
+                    if startup.done() or user_stopped():
+                        return
+                    cid = candidate['configuration_id']
+                    scoped = O.scope_absolute_kappa(
+                        dict(context, candidates=copy_candidates([candidate]), scope_excluded=[]),
+                        problem, recovery_ids=targets)
+                    partial = {candidate['method']: [rule]}
+                    O.apply_published(scoped['candidates'], partial, exploratory=exploratory)
+                    if scoped['candidates'] and scoped['candidates'][0]['ready']:
+                        startup_ready.publish({cid: scoped['candidates'][0]}, partial, {cid: expected}, (), partial=True)
+
+                publish_route = publish_startup_route if 'on_route' in signature(install_delta).parameters else None
+                try:
+                    routes = finish_initial_installation(routes, time.monotonic(), on_route=publish_route)
+                    with executor.state.cv:
+                        executor.routes, executor.expected = routes, context['expected']
+                        executor.state.cv.notify_all()
+                    if not startup.done() and not user_stopped():
+                        scoped = O.scope_absolute_kappa(snapshot_context(context), dict(problem, search=search),
+                                                        recovery_ids=targets)
+                        startup_ready.publish({candidate['configuration_id']: candidate
+                            for candidate in scoped['candidates'] if candidate.get('configuration_id')},
+                            routes, scoped['expected'], ())
+                finally:
+                    startup_ready.finish_registration()
                 if startup.done():
                     interim = startup.result()
                     startup = None
@@ -3888,6 +3980,8 @@ class WidthDriver:
                 # The producer and selector have drained. A cycle-local
                 # cancellation must not fence the next plan or price refresh.
                 comp.stop_requested = comp.metadata_stop_requested = user_stopped
+        if keep_connected and (start_adoption := getattr(executor, 'start_width_boundary_adoption', None)):
+            self._finish_boundary_adoption = start_adoption(self.methods)
         if preparation_count is not None:
             self.queued_preparation = preparation_count()
         with K.CLI.round_phase(self.run, 'WIDTH_CONFIRM_COMPLETED'):
@@ -3914,7 +4008,7 @@ class WidthDriver:
             defer_report = rollover_requested() and self.can_defer_width_report(result)
             if defer_report:
                 self.state['stop'] = dict(reason='USER_REQUESTED_STOP',UTC=K.now())
-            self.save()
+            self.save_cycle_checkpoint('post_search')
         if defer_report or (rollover_requested() and self.can_defer_width_report(result)):
             self.save_deferred_width_report(result)
             return None
@@ -4258,7 +4352,7 @@ class WidthDriver:
             self.plan_timing=dict(base_context_overlapped=False)
             proposals,report=self.plan_with_base_context() if parallel_context else self.plan()
             self._width_plan_proposals = proposals
-            self.save()
+            self.save_cycle_checkpoint('post_plan')
             self.log(event='PLAN_END',wall_seconds=time.monotonic()-started,proposals=len(proposals),
                      **self.plan_timing)
             started=time.monotonic();self.log(event='INPUTS_START')
@@ -4439,11 +4533,19 @@ class WidthDriver:
         self.state['stop'] = local_stop
         self.save()
 
+    def finish_boundary_adoption(self):
+        if close := getattr(self, '_finish_boundary_adoption', None):
+            self._finish_boundary_adoption = None
+            close()
+
     def finish_waiting_executor(self):
         executor = getattr(self, 'waiting_executor', None)
         if executor is not None:
             self.waiting_executor = None
-            executor.finish()
+            try:
+                self.finish_boundary_adoption()
+            finally:
+                executor.finish()
 
     def recovery_revision(self, executor, *, owner_only=False):
         paths = (

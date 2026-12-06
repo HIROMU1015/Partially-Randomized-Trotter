@@ -78,6 +78,57 @@ def git(repo, *args, input=None):
         env=dict(os.environ,GIT_NO_LAZY_FETCH='1'),stderr=subprocess.PIPE,timeout=20)
 
 
+def read_git_objects(repo, locations):
+    locations = tuple(dict.fromkeys(locations))
+    if not locations:
+        return {}
+    if any(any(delimiter in location for delimiter in '\r\n\0') for location in locations):
+        raise ValueError('Non-line archived H4 Git locator')
+    result = git(repo, '--no-replace-objects', 'cat-file', '--batch',
+                 input=os.fsencode('\n'.join(locations)+'\n'))
+    objects = {}
+    offset = 0
+    for location in locations:
+        end = result.index(b'\n', offset)
+        line = result[offset:end]
+        offset = end + 1
+        if line == os.fsencode(location) + b' missing':
+            continue
+        header = line.split()
+        if len(header) != 3 or not header[2].isdigit():
+            raise ValueError('Invalid saved H4 Git batch header: '+location)
+        oid, kind, size = header
+        end = offset + int(size)
+        if result[end:end+1] != b'\n':
+            raise ValueError('Truncated saved H4 Git object: '+location)
+        objects[location] = (oid.decode('ascii'), kind.decode('ascii'), result[offset:end])
+        offset = end + 1
+    if offset != len(result):
+        raise ValueError('Trailing saved H4 Git batch data')
+    return objects
+
+
+def read_git_blobs(repo, locations):
+    locations = tuple(dict.fromkeys(locations))
+    objects = read_git_objects(repo, locations)
+    if len(objects) != len(locations) or any(kind != 'blob' for _, kind, _ in objects.values()):
+        raise ValueError('An archived H4 Git blob is unavailable')
+    return {location: raw for location, (_, _, raw) in objects.items()}
+
+
+def missing_objects(repo, objects):
+    """Verify supplied typed objects and compare them with the local Git bytes."""
+    for oid, (kind, raw) in objects.items():
+        header = f'{kind} {len(raw)}\0'.encode('ascii')
+        if hashlib.sha1(header + raw).hexdigest() != oid:
+            raise ValueError('Saved H4 delivery object differs: '+oid)
+    existing = read_git_objects(repo, objects)
+    for name, actual in existing.items():
+        if actual != (name, *objects[name]):
+            raise ValueError('Local saved H4 Git object differs: '+name)
+    return set(objects) - existing.keys()
+
+
 def applies(plan):
     return (plan.get('problem',{}).get('problem',{}).get('system')=='H4'
             and STATE in plan.get('round',{}).get('candidate_completion',{}).get('protected_stops_from',()))
@@ -127,22 +178,24 @@ def restore_inputs(repo, payload):
     verified={}
     for name,(kind,oid,sha) in OBJECTS.items():
         raw=base64.b64decode(payload['objects'][name],validate=True)
-        if (hashlib.sha256(raw).hexdigest()!=sha
-                or git(repo,'hash-object','-t',kind,'--stdin',input=raw).decode().strip()!=oid):
+        if hashlib.sha256(raw).hexdigest()!=sha:
             raise ValueError('Saved H4 delivery object differs: '+name)
-        verified[name]=raw
+        verified[oid] = (kind, raw)
+    missing = missing_objects(repo, verified)
+    locations = {f'{COMMIT}:{CANDIDATE}/{name}': oid for name, (_, oid, _) in OBJECTS.items()}
     # Parents precede their descendants. Anchor every object in the already
     # present immutable configuration commit, and never change its ref/HEAD.
-    for name,(kind,oid,_) in OBJECTS.items():
-        if git(repo,'rev-parse',COMMIT+':'+CANDIDATE+'/'+name).decode().strip()!=oid:
-            raise ValueError('Saved H4 tree binding differs: '+name)
-        try:
-            present=git(repo,'cat-file',kind,oid)==verified[name]
-        except subprocess.CalledProcessError:
-            present=False
-        if not present:
-            if git(repo,'hash-object','-w','-t',kind,'--stdin',input=verified[name]).decode().strip()!=oid:
-                raise ValueError('Restored H4 object differs: '+name)
+    if missing:
+        for location, oid in locations.items():
+            if git(repo, '--no-replace-objects', 'rev-parse', location).decode().strip() != oid:
+                raise ValueError('Saved H4 tree binding differs: '+location)
+            if oid in missing:
+                kind, raw = verified[oid]
+                if git(repo,'hash-object','-w','-t',kind,'--stdin',input=raw).decode().strip()!=oid:
+                    raise ValueError('Restored H4 object differs: '+location)
+                missing.remove(oid)
+    elif git(repo, '--no-replace-objects', 'rev-parse', *locations).decode().splitlines() != list(locations.values()):
+        raise ValueError('Saved H4 tree binding differs from the fixed receipt')
 
     for candidate, objects in payload.get('archived', {}).items():
         if candidate not in ARCHIVED_SIGNALS and candidate not in ARCHIVED_PLANS:
@@ -174,22 +227,27 @@ def archived_evidence(repo, candidate, outcome_bytes=None):
     """Recover accepted rounds together with the original fixed reuse inputs."""
     _, commit, request_commit, job, attempt, request_sha, blob, outcome_sha = ARCHIVED_SIGNALS[candidate]
     path = str(Path(CANDIDATE).parent/candidate)
-    outcome_bytes = outcome_bytes if outcome_bytes is not None else git(repo,'cat-file','blob',blob)
+    configuration_ref = dict(commit=commit,path=path+'/CONFIGURATION.json')
+    request_ref = dict(commit=request_commit,path=path+'/DF_SIGNAL_REQUEST.json')
+    result_ref = dict(commit=commit,path=path+'/df_signals/RESULT.json')
+
+    def locator(ref):
+        return ref['commit']+':'+ref['path']
+
+    first = [locator(ref) for ref in (configuration_ref, request_ref, result_ref)]
+    if outcome_bytes is None:
+        first.append(blob)
+    saved = read_git_blobs(repo, first)
+    if outcome_bytes is None:
+        outcome_bytes = saved[blob]
     if hashlib.sha256(outcome_bytes).hexdigest() != outcome_sha:
         raise ValueError('Archived H4 outcome differs')
     outcome = json.loads(outcome_bytes)
     if (outcome['request_id'], outcome['request_sha256'], outcome['status']) != (job, request_sha, 'PREPARATION_COMPLETE'):
         raise ValueError('Archived H4 outcome does not match its accepted request')
 
-    configuration_ref = dict(commit=commit,path=path+'/CONFIGURATION.json')
-    request_ref = dict(commit=request_commit,path=path+'/DF_SIGNAL_REQUEST.json')
-    result_ref = dict(commit=commit,path=path+'/df_signals/RESULT.json')
-
-    def read_ref(ref):
-        return git(repo,'show',ref['commit']+':'+ref['path'])
-
     def accepted(ref):
-        raw = read_ref(ref)
+        raw = saved[locator(ref)]
         if hashlib.sha256(raw).hexdigest() != outcome['artifacts']['workspace/'+ref['path']]:
             raise ValueError('Archived H4 accepted artifact differs: '+ref['path'])
         return json.loads(raw)
@@ -200,7 +258,11 @@ def archived_evidence(repo, candidate, outcome_bytes=None):
     plan = frozen['plan']
     needed = [row['m'] for row in plan['rounds'] if row['decision'] == 'REQUEST']
     reused = [row['saved'] for row in plan['rounds'] if row['decision'] == 'REUSE']
-    if (read_ref(configuration_ref) != read_ref(frozen['configuration'])
+    raw_refs = {str(m):dict(commit=commit,path=path+f'/df_signals/raw/m{m}.json') for m in needed}
+    bundles = list({(row['packet']['commit'],row['packet']['path']):row['packet'] for row in reused}.values())
+    locations = [locator(ref) for ref in (frozen['configuration'], *raw_refs.values(), *bundles)]
+    saved.update(read_git_blobs(repo, [location for location in locations if location not in saved]))
+    if (saved[locator(configuration_ref)] != saved[locator(frozen['configuration'])]
             or sorted([*needed, *(saved['m'] for saved in reused)]) != list(range(len(configuration['rounds'])))
             or plan['configuration_id'] != configuration['id'] or result['configuration_id'] != configuration['id']
             or result['status'] != 'REQUESTED_ROUNDS_COMPLETE' or result['requested_rounds'] != needed
@@ -208,7 +270,6 @@ def archived_evidence(repo, candidate, outcome_bytes=None):
             or result['new_provider_calls'] != len(needed)
             or [(row['m'],row['status']) for row in result['rows']] != [(m,'VALID') for m in needed]):
         raise ValueError('Archived H4 result is incomplete or differs from its fixed plan')
-    raw_refs = {str(m):dict(commit=commit,path=path+f'/df_signals/raw/m{m}.json') for m in needed}
     for row in result['rows']:
         ref = raw_refs[str(row['m'])]
         if row['raw_path'] != ref['path']:
@@ -218,15 +279,19 @@ def archived_evidence(repo, candidate, outcome_bytes=None):
     # The existing saved-packet validator still checks these against the
     # physical contract. Include dependencies even for unselected packet rounds
     # because that validator treats a packet as one immutable unit.
-    bundles = list({(saved['packet']['commit'],saved['packet']['path']):saved['packet'] for saved in reused}.values())
     refs = [configuration_ref, frozen['configuration'], frozen['tail_descriptor'], request_ref, result_ref, *raw_refs.values(),
-            *bundles, *(saved['source'] for saved in reused)]
+            *bundles, *(row['source'] for row in reused)]
     for bundle in bundles:
-        packet = json.loads(read_ref(bundle))
+        packet = json.loads(saved[locator(bundle)])
         refs.extend([packet['configuration_source'], *(mean['source'] for mean in packet['means'])])
     refs = list({(ref['commit'],ref['path']):ref for ref in refs}.values())
-    for ref in refs:
-        git(repo,'cat-file','-e',ref['commit']+':'+ref['path'])
+    locations = [locator(ref) for ref in refs if locator(ref) not in saved]
+    if any(any(delimiter in location for delimiter in '\r\n\0') for location in locations):
+        raise ValueError('Non-line archived H4 Git locator')
+    present = git(repo, '--no-replace-objects', 'cat-file', '--batch-check=%(objecttype)',
+                  input=os.fsencode('\n'.join(locations)+'\n')).splitlines() if locations else []
+    if present != [b'blob'] * len(locations):
+        raise ValueError('An archived H4 Git blob is unavailable')
     return dict(key=candidate,configuration=configuration,configuration_ref=configuration_ref,plan=plan,
                 result=result,obtained=raw_refs,obtained_request=request_ref,job_id=job,attempt_id=attempt,
                 request_sha256=request_sha,bundles=bundles,refs=refs)
@@ -238,7 +303,9 @@ def archived_plan_evidence(repo, candidate):
     path = str(Path(CANDIDATE).parent/candidate)
     names = ('CONFIGURATION.json','df-plan.INPUT.json','df-plan.STARTED.json','df-plan.json')
     refs = [dict(commit=commit,path=path+'/'+name) for name in names]
-    configuration, inputs, started, plan = (json.loads(git(repo,'show',commit+':'+ref['path'])) for ref in refs)
+    locations = [commit+':'+ref['path'] for ref in refs]
+    saved = read_git_blobs(repo, locations)
+    configuration, inputs, started, plan = (json.loads(saved[location]) for location in locations)
     if (started.get('science') is not False or inputs['configuration'] != configuration
             or plan['configuration_id'] != configuration['id'] or plan.get('new_signal_calls') != 0
             or plan.get('saved_signal_conflicts')
@@ -288,11 +355,10 @@ def restore_archived(repo, candidate, objects):
         if kind not in ('blob','tree','commit'):
             raise ValueError('Unsupported archived H4 Git object type')
         raw = zlib.decompress(base64.b64decode(encoded,validate=True))
-        if git(repo,'hash-object','-t',kind,'--stdin',input=raw).decode().strip() != oid:
-            raise ValueError('Archived H4 Git object differs: '+oid)
         verified[oid] = (kind,raw)
+    missing = missing_objects(repo, verified)
     for oid, (kind, raw) in verified.items():
-        if git(repo,'hash-object','-w','-t',kind,'--stdin',input=raw).decode().strip() != oid:
+        if oid in missing and git(repo,'hash-object','-w','-t',kind,'--stdin',input=raw).decode().strip() != oid:
             raise ValueError('Restored archived H4 Git object differs: '+oid)
     if candidate in ARCHIVED_PLANS:
         archived_plan_evidence(repo,candidate)

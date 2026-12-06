@@ -468,6 +468,8 @@ class ConcurrentExecutor(O.Executor):
         self.state.unmatched_scaled_completions = defaultdict(dict)
         self.state.scaled_recovered = set()
         self.state.scaled_adopted_history = defaultdict(dict)
+        self.state.scaled_boundary_history = defaultdict(dict)
+        self.state.scaled_boundary_ready = defaultdict(set)
         self.state.scaled_adopted_answers = {}
         self.state.reuse_lock = threading.Lock()
         self.state.progress_local = threading.local()
@@ -1380,20 +1382,27 @@ class ConcurrentExecutor(O.Executor):
                     del deferred[job]
                     self.state.scaled_completions[self.method][job] = None
 
-    def read_scaled_completions(self, proposal_for):
+    def read_scaled_completions(self, proposal_for, *, boundary_proposals=None, stopped=None):
         """Read published completions and validated same-RUN adopted history.
 
         Already adopted results must reveal their next grid heads BEFORE
         speculative allocation. Nothing here re-adopts or re-executes them.
         """
-        with self.state.cv:
-            jobs = tuple(self.state.scaled_completions[self.method])
-            self.state.scaled_completions[self.method].clear()
-            history = getattr(self.state,'scaled_adopted_history',{}).get(self.method,{})
+        between_cycles = boundary_proposals is not None
+        if between_cycles:
+            # Leave any unverified work in the ordinary selector's inbox.
+            jobs, history = tuple(boundary_proposals), {}
+        else:
+            with self.state.cv:
+                jobs = tuple(self.state.scaled_completions[self.method])
+                self.state.scaled_completions[self.method].clear()
+                history = self.state.scaled_adopted_history[self.method]
         restored=adopted=0
         began=time.monotonic()
         for index, job in enumerate(jobs):
-            if index % 16 == 0 and self._controller_rollover_requested():
+            if between_cycles and stopped():
+                break
+            if not between_cycles and index % 16 == 0 and self._controller_rollover_requested():
                 # Leave unread results in the ledger for the successor.
                 # Do not consume the remainder of a historical replay for
                 # an invocation that can no longer submit work.
@@ -1415,10 +1424,17 @@ class ConcurrentExecutor(O.Executor):
                 except (OSError,ValueError,TypeError):
                     continue
             else:
-                request = O.load_json(job/'REQUEST.json')
+                try:
+                    request = O.load_json(job/'REQUEST.json')
+                except (OSError, ValueError):
+                    if between_cycles:
+                        continue
+                    raise
             cid = request['configuration_id']
             key = cid, O.interleave(request['N_X'], request['N_Y'])
-            proposal = proposal_for(key)
+            proposal = boundary_proposals[job] if between_cycles else proposal_for(key)
+            if between_cycles and (proposal['configuration_id'], tuple(proposal['vector'])) != key:
+                continue
             if proposal is None:
                 with self.state.cv:
                     if replay is not None or job not in self.state.adopted_jobs:
@@ -1456,13 +1472,22 @@ class ConcurrentExecutor(O.Executor):
                     answer=self.accepted_summary(job,proposal,request=request)
                 if answer is None or answer['status']!=replay['outcome_status']:continue
                 answer=dict(answer,calls=0,allocation_rule='RPE_SCALED_SHOTS_V1',same_run_adopted_history=True)
+                if replay.get('scaled_cycle_boundary'):
+                    answer['scaled_cycle_boundary_attempt'] = replay['attempt_id']
             else:
-                receipt = O.load_json(job/'PROCESS_RETURN.json')
+                try:
+                    receipt = O.load_json(job/'PROCESS_RETURN.json')
+                except (OSError, ValueError):
+                    if between_cycles:
+                        continue
+                    raise
                 if receipt.get('returncode') != 0 or receipt.get('signal') is not None:
                     continue
                 cached = getattr(self, '_cached_transfer_answer', None)
                 answer = cached(job, proposal, 0) if cached is not None else None
                 if answer is None:
+                    if between_cycles:
+                        continue
                     answer = O.Executor.ingest(self, job, proposal, calls=0)
             if answer['status'] not in (O.PASS, O.FAIL, 'INCONCLUSIVE'):
                 continue
@@ -1470,16 +1495,33 @@ class ConcurrentExecutor(O.Executor):
             if lower is None or upper is None or not 0 <= lower <= upper:
                 continue
             if replay is None:
-                answer['calls'] = self.take_count(job)
-                self._adopt_answer(job, proposal, answer)
+                if between_cycles:
+                    if stopped():
+                        break
+                    from .rpe_q3_store import digest
+
+                    if not self._adopt_answer(job, proposal, answer, boundary_request_sha=digest(request)):
+                        continue
+                    self.take_count(job)
+                else:
+                    answer['calls'] = self.take_count(job)
+                    self._adopt_answer(job, proposal, answer)
                 adopted+=1
             else:
                 restored+=1
             yield key, answer
+            if answer.get('scaled_cycle_boundary_attempt'):
+                with self.state.cv:
+                    # The selector has seen this handoff. Later slices can use
+                    # their usual same-RUN history instead of replaying it anew.
+                    if self.state.scaled_boundary_history[self.method].pop(job, None) is not None:
+                        if history is self.state.scaled_boundary_history[self.method]:
+                            self.state.scaled_adopted_answers.pop(job, None)
         if restored or adopted:
             # seconds includes the selector's own work between yielded results.
             self.log(event='Q3_ADOPTED_HISTORY_RESTORED',restored=restored,adopted=adopted,
-                     offered=len(jobs),seconds=round(time.monotonic()-began,3))
+                     offered=len(jobs),seconds=round(time.monotonic()-began,3),
+                     **({'cycle_boundary': True} if between_cycles else {}))
 
 
     def _monitor(self):
@@ -8410,22 +8452,98 @@ class DistributedExecutor(ConcurrentExecutor):
         # Reoffer already adopted results at every selector boundary for
         # independent time-priority searches. The selector registers all
         # currently visible series before it reads these results in bulk.
-        # Single-M and legacy searches keep their existing unadopted-only mode.
+        # Other searches keep the unadopted inbox and consume explicit width
+        # boundary handoffs through the same identity-checked path.
         replay=bool(getattr(self,'q3_time_priority',False) and not getattr(self,'q3_priority_single_horizon',False))
-        adopted=self.store.adopted_scaled_results(self.method) if replay else {}
+        first = self.method not in self.state.scaled_recovered
+        boundary = getattr(self.state, 'width_boundary_adoption', False)
+        if replay:
+            adopted = self.store.adopted_scaled_results(self.method)
+        elif first and boundary:
+            adopted = self.store.adopted_scaled_results(self.method, cycle_boundary_only=True)
+        else:
+            adopted = {}
         with self.state.cv:
-            if self.method not in self.state.scaled_recovered:
+            if first:
                 for job_id in self.store.unadopted_results(self.method):
                     self.state.scaled_completions[self.method][self.run_dir/'jobs'/self.method/job_id] = None
                 self.state.scaled_recovered.add(self.method)
+            jobs={self.run_dir/'jobs'/self.method/job_id:row for job_id,row in adopted.items()}
+            if first and boundary:
+                self.state.scaled_boundary_ready[self.method].update(
+                    row['configuration_id'] for row in adopted.values() if row['scaled_cycle_boundary'])
             if replay:
-                jobs={self.run_dir/'jobs'/self.method/job_id:row for job_id,row in adopted.items()}
                 self.state.scaled_adopted_history[self.method]=jobs
-                self.state.scaled_completions[self.method].update(dict.fromkeys(jobs))
+            elif boundary:
+                history = self.state.scaled_boundary_history[self.method]
+                history.update(jobs)
+                self.state.scaled_adopted_history[self.method] = history
+                unmatched = self.state.unmatched_scaled_completions[self.method]
+                jobs = (job for job in history if job not in unmatched)
+            self.state.scaled_completions[self.method].update(dict.fromkeys(jobs))
 
+    def width_boundary_candidates(self, configuration_ids):
+        with self.state.cv:
+            pending = self.state.scaled_boundary_ready[self.method]
+            ready = pending.intersection(configuration_ids)
+            pending.difference_update(ready)
+            return ready
 
-    def _adopt_answer(self, job, proposal, answer):
+    def start_width_boundary_adoption(self, methods):
+        """Consume newly accepted Q3 while no width selector owns the inbox."""
+        if not getattr(self.state, 'width_boundary_adoption', False):
+            return None
+        state = self.state
+        stop = threading.Event()
+        marker = self.run_dir/'STOP_REQUESTED.json'
+
+        def stopped():
+            return stop.is_set() or state.closed or state.failure is not None or marker.exists()
+
+        def drain():
+            examined = set()
+            while not stopped():
+                with state.cv:
+                    revision = state.cv.revision
+                    pending = defaultdict(dict)
+                    for method in methods:
+                        for job in state.scaled_completions[method]:
+                            task = state.tasks.get(job)
+                            if (job not in examined and task is not None and task.status == 'DONE'
+                                    and getattr(task, 'validated_transfer', None) is not None):
+                                # Projected horizons can have a fixed route
+                                # in their owning selector view alone.
+                                pending[task.view][job] = task.proposal
+                for view, proposals in pending.items():
+                    examined.update(proposals)
+                    for _ in view.read_scaled_completions(
+                            None, boundary_proposals=proposals, stopped=stopped):
+                        pass
+                with state.cv:
+                    state.cv.wait_for(lambda: stop.is_set() or state.cv.revision != revision)
+
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-boundary-adoption')
+        future = pool.submit(drain)
+        pool.shutdown(wait=False)
+
+        def finish():
+            with state.cv:
+                stop.set()
+                state.cv.notify_all()
+            try:
+                future.result()
+            finally:
+                pool.shutdown()
+
+        return finish
+
+    def _adopt_answer(self, job, proposal, answer, *, boundary_request_sha=None):
         current = self.store.row(job.name)
+        scaled_cycle_boundary = boundary_request_sha is not None
+        if scaled_cycle_boundary and (not current or current['state'] != 'ACCEPTED'
+                or not current['attempt_id'] or not current['completion_sha256']
+                or current['request_sha256'] != boundary_request_sha):
+            return
         if current and current['state'] == 'ACCEPTED':
             summary=None
             if (answer.get('status') in (O.PASS,O.FAIL,'INCONCLUSIVE') and
@@ -8436,12 +8554,22 @@ class DistributedExecutor(ConcurrentExecutor):
                              MSE_upper=bound(answer['MSE_upper']))
             # The row was just read from the same queue. An already adopted
             # result needs no write transaction: adopt() would return False.
-            if current.get('adopted_epoch') is not None or not self.store.adopt(current['job_id'],summary=summary):
+            options = {'scaled_cycle_boundary': True} if scaled_cycle_boundary else {}
+            if current.get('adopted_epoch') is not None or not self.store.adopt(current['job_id'],summary=summary,**options):
                 with self.state.cv:
                     self.state.scaled_completions[self.method].pop(job, None)
                 return
         with self.state.cv:
             task = self.state.tasks.get(job)
+            if scaled_cycle_boundary:
+                request_sha, result_sha = current['request_sha256'], current['completion_sha256']
+                self.state.scaled_boundary_history[self.method][job] = dict(request_sha256=request_sha,
+                    completion_sha256=result_sha, outcome_status=answer['status'], scaled_cycle_boundary=True,
+                    attempt_id=current['attempt_id'])
+                self.state.scaled_boundary_ready[self.method].add(proposal['configuration_id'])
+                if cached := getattr(task, 'validated_transfer', None):
+                    marker, key, _ = cached
+                    self.state.scaled_adopted_answers[job] = ((marker, request_sha, result_sha, key), dict(answer))
             if task is not None:
                 task.validated_transfer = None
         super()._adopt_answer(job, proposal, answer)
@@ -8452,6 +8580,7 @@ class DistributedExecutor(ConcurrentExecutor):
             profile = self.distributed.get('local_worker') or {}
             spool = Path(profile.get('work_dir') or self.run_dir/'worker')
             reclaim_transferred_attempt(profile.get('storage_limit'), spool/job.name/current['attempt_id'])
+        return True
 
     def scope_unknown(self, job, proposal, answer):
         answer = super().scope_unknown(job, proposal, answer)

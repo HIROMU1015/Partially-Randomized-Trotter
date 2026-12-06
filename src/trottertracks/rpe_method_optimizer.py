@@ -2007,6 +2007,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
 
             lanes = inventory.initial_history_io
             history_io = lanes.setdefault(name, ReadinessIOLane(min(2, history_lanes)))
+        width_boundary_adoption = (search.get('rule') == 'RPE_SCALED_SHOTS_V1' and executor is not None
+                                   and getattr(getattr(ex, 'state', None), 'width_boundary_adoption', False))
+        if width_boundary_adoption:
+            ex.recover_scaled_completions()
         initial_ready = []
         if stream_initial:
             # Each scaled allocation series has its own minimum. Its history
@@ -2019,9 +2023,11 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             initial_ready = [c for c in cands if c['ready'] and c.get('configuration_id')
                              and c['configuration_id'] not in recoveries]
             first_ready = set(search.get('prior_history_first_ready', ()))
-            if first_ready:
-                initial_ready.sort(key=lambda c: c['configuration_id'] not in first_ready
-                                   and c.get('source_configuration_id') not in first_ready)
+            boundary_ready = (ex.width_boundary_candidates(c['configuration_id'] for c in initial_ready)
+                              if width_boundary_adoption else set())
+            if first_ready or boundary_ready:
+                initial_ready.sort(key=lambda c: (c['configuration_id'] not in boundary_ready,
+                    c['configuration_id'] not in first_ready and c.get('source_configuration_id') not in first_ready))
             streamed = {id(c) for c in initial_ready}
             cands = [c for c in cands if id(c) not in streamed]
         start = initial if isinstance(initial, str) else initial.get(name, [])
@@ -2077,6 +2083,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             late_lanes = [('late', i) for i in range(2 if history_io is not None and history_lanes > 1 else 1)]
             if ready_source is not None:
                 pending_ready, take_ready = ready_source.subscribe(name, context, base_candidates, ex)
+                registrations_pending = getattr(ready_source, 'registrations_pending', lambda: False)
                 overlap_late_cohorts = budget is None and len(late_lanes) > 1
                 ready_versions = Counter()
 
@@ -2153,7 +2160,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     with ex.state.cv:
                         while not ready_pending():
                             if ((price_work_pending is not None and price_work_pending())
-                                    or not ready_history or ex.state.closed or ex.state.failure is not None
+                                    or (not ready_history and not registrations_pending())
+                                    or ex.state.closed or ex.state.failure is not None
                                     or (ex.run_dir/'STOP_REQUESTED.json').exists()):
                                 return False
                             ex.state.cv.wait(.5)
@@ -2250,7 +2258,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         cached = context['saved'].answer(proposal)
                         return cached if cached is not None else ex.answer_now(proposal)
                 if executor is not None and hasattr(ex, 'read_scaled_completions'):
-                    if hasattr(ex, 'recover_scaled_completions'):
+                    if not width_boundary_adoption and hasattr(ex, 'recover_scaled_completions'):
                         ex.recover_scaled_completions()
                     ex.completion_pending = ex.scaled_completion_pending
                     read_completed = ex.read_scaled_completions
@@ -2289,6 +2297,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         standby(choice, proposals)
                     elif prefetch is not None:
                         prefetch(proposals[:max(0, search.get('lookahead', 1)-1)])
+
+                def log_boundary_result(key, answer):
+                    ex.log(event='SEARCH_ADOPT', configuration=key[0], job=Path(answer['job']).name,
+                           attempt_id=answer['scaled_cycle_boundary_attempt'], cycle_boundary=True)
                 from contextlib import nullcontext
                 from concurrent.futures import ThreadPoolExecutor
                 method_scope = problem['methods'][name]
@@ -2319,6 +2331,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         ready_wave_queued=getattr(ex, 'has_queued_q3', None) if executor is not None else None,
                                         external_incumbent=(context.get('method_cost_incumbents') or {}).get(name),
                                         read_completed=read_completed, refresh_completions=refresh_completions,
+                                        on_boundary_result=log_boundary_result if width_boundary_adoption else None,
                                         after_drain=after_drain if scaled_finalizers is not None else None,
                                         proposal_estimator=getattr(ex, 'q3_proposal_estimator', None) if executor is not None else None,
                                         leverage_evidence_sink=leverage_sink,

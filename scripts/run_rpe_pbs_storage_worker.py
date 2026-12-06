@@ -12,6 +12,7 @@ import sys
 import threading
 import tempfile
 import time
+from types import SimpleNamespace
 import zipfile
 
 
@@ -781,9 +782,12 @@ def main():
             published = None
             active_generation = None
             local_retry_at = 0
+            next_ended_renewal = 0
             last_good = None
             first_scan = True
             low_water_seconds = getattr(implementation, 'INDEPENDENT_LOW_WATER_SECONDS', 0) if cleanup_on_completion else 0
+            renew_ended = getattr(implementation, 'renew_ended_storage_subtotals', None) if low_water_seconds else None
+            renewal_stop = SimpleNamespace(is_set=lambda: stop_sampling.is_set() or rescan_due.is_set())
 
             def local_receipt(record):
                 nonlocal last_good
@@ -802,12 +806,13 @@ def main():
                 return record
 
             def publish():
-                nonlocal published, timeout, local_retry_at
+                nonlocal published, timeout, local_retry_at, next_ended_renewal
                 record = observation.observe(shared_sample)
                 if record is not None and observation.generation != published:
                     storage.atomic_json(sample, local_receipt(record))
                     published = observation.generation
                     measured = record['report']
+                    next_ended_renewal = min(next_ended_renewal, time.monotonic()+observer.max_age)
                     # Learn another node's actual sweep duration as well.
                     suggested = scan_timeout(measured.get('measurement_seconds'),
                                              failed=bool(storage_retry_delay(measured)))
@@ -835,6 +840,7 @@ def main():
                         observation = SharedStorageObservation(identity, stamp)
                         published, active_generation = None, None
                         local_retry_at = 0
+                        next_ended_renewal = 0
                         last_good = None
                         marker.unlink(missing_ok=True)
                     shared_sample.parent.mkdir(parents=True, exist_ok=True)
@@ -875,7 +881,8 @@ def main():
                                         policy,record['report'],age,max_age=low_water_seconds) is None:
                                     due = storage.SAMPLE_SECONDS
                             retry_at = max(local_retry_at, observation.retry_at)
-                            if (time.monotonic() >= retry_at
+                            now = time.monotonic()
+                            if (now >= retry_at
                                     and (record is None or not 0 <= time.time()-record['sampled_epoch'] < due
                                          or storage_retry_delay(record['report']))):
                                 rescan_due.clear()
@@ -919,6 +926,21 @@ def main():
                                 finally:
                                     shared_active.unlink(missing_ok=True)
                                     marker.unlink(missing_ok=True)
+                            elif (renew_ended is not None and record is not None
+                                    and now >= max(retry_at, next_ended_renewal)):
+                                # Renew the ended-run cache between capacity scans. Keep
+                                # the shared sampler lock and reserve time for admission;
+                                # an optional renewal never invalidates the last receipt.
+                                report = record['report']
+                                remaining = implementation.ended_storage_renewal_budget(
+                                    record, due, low_water_seconds=low_water_seconds, max_age=observer.max_age)
+                                bind_storage_stop(renewal_stop)
+                                try:
+                                    delay = renew_ended(shared_policy, shared_sample,
+                                        timeout=min(full_storage_sweep_timeout(timeout, policy, report), remaining))
+                                finally:
+                                    bind_storage_stop(stop_sampling)
+                                next_ended_renewal = time.monotonic()+(delay if delay is not None else observer.max_age)
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                     if stop_sampling.is_set():
                         break

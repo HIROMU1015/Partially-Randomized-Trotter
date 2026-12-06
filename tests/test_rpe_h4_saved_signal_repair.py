@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
+import zlib
 
 import pytest
 
@@ -60,6 +61,32 @@ def test_saved_repair_restores_only_exact_missing_git_objects(tmp_path,monkeypat
     assert R.evidence(repo)['configuration']==config
     assert R.git(repo,'rev-parse','HEAD').decode().strip()==R.COMMIT
     R.restore_inputs(repo,payload)  # repeat delivery is idempotent
+
+
+def test_archived_restore_writes_only_missing_objects_after_exact_verification(tmp_path, monkeypatch):
+    repo, _, _ = fixture(tmp_path, monkeypatch)
+    present = next(oid for kind, oid, _ in R.OBJECTS.values() if kind == 'blob')
+    raw = R.git(repo, 'cat-file', 'blob', present)
+    missing_data = b'another saved fixture'
+    missing = R.git(repo, 'hash-object', '--stdin', input=missing_data).decode().strip()
+    objects = {oid: ('blob', base64.b64encode(zlib.compress(data)).decode())
+               for oid, data in ((present, raw), (missing, missing_data))}
+    original_git = R.git
+    written = []
+    def record_git(repo, *args, input=None):
+        if args[:2] == ('hash-object', '-w'):
+            written.append(input)
+        return original_git(repo, *args, input=input)
+    monkeypatch.setattr(R, 'git', record_git)
+    monkeypatch.setattr(R, 'archived_plan_evidence', lambda *_: None)
+    candidate = next(iter(R.ARCHIVED_PLANS))
+    with pytest.raises(ValueError, match='object differs'):
+        R.restore_archived(repo, candidate, dict(objects, **{present: objects[missing]}))
+    assert written == []
+    R.restore_archived(repo, candidate, objects)
+    R.restore_archived(repo, candidate, objects)
+    assert written == [missing_data]
+    assert R.git(repo, 'cat-file', 'blob', missing) == missing_data
 
 
 def test_only_verified_matching_technical_hold_is_reopened(tmp_path,monkeypatch):

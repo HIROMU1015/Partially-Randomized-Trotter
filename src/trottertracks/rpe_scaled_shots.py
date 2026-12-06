@@ -506,7 +506,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         refresh_completions=None, answer_now=None, await_dispatch=None,
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
-        rollover_requested=None, reservation_free=None, ready_wave_queued=None):
+        rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -921,10 +921,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if read_completed is not None:
             for key, answer in read_completed(lambda key: registered[key][1] if key in registered else None):
                 c, row = registered[key]
-                if row['status'] in evaluated:
-                    continue
-                record(c, row, answer, selected=False)
-                changed = True
+                if row['status'] not in evaluated:
+                    record(c, row, answer, selected=False)
+                    changed = True
+                if (on_boundary_result is not None and answer.get('scaled_cycle_boundary_attempt')
+                        and row['status'] in evaluated and row.get('job') == answer.get('job')):
+                    on_boundary_result(key, answer)
         return changed
 
     leverage_evidence = {}

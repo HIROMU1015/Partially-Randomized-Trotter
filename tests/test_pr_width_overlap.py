@@ -167,12 +167,18 @@ class WidthOverlap(unittest.TestCase):
                                 q3_launched={'PR_DF': 3}, stop=dict(reason='USER_REQUESTED_STOP'))
             driver.save()
             ordinary = driver.state_file.read_bytes()
+            events = []
+            driver.log = lambda **event: events.append(event)
             with (patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION': '1'}),
                   patch.object(E, 'COMMON_CONTROLLER_SOURCE', 'controller-release')):
-                driver.save()
+                driver.save_cycle_checkpoint('post_plan')
             compact = driver.state_file.read_bytes()
             self.assertLess(len(compact), len(ordinary))
             self.assertEqual(json.loads(compact), json.loads(ordinary))
+            (event,) = events
+            self.assertEqual((event['event'], event['stage']), ('WIDTH_STATE_CHECKPOINT_TIMING', 'post_plan'))
+            self.assertAlmostEqual(event['seconds'], sum(event[k] for k in (
+                'encode_seconds', 'family_metadata_seconds', 'write_seconds', 'journal_and_lock_seconds')))
 
     def test_independent_width_startup_keeps_preparing_and_publishes_to_the_first_selector(self):
         from contextlib import closing
@@ -193,6 +199,7 @@ class WidthOverlap(unittest.TestCase):
             prepared = threading.Event()
             startup_launched = threading.Event()
             prepared_during_startup = threading.Event()
+            late_offered_while_installing = threading.Event()
             first_selector_arrivals = []
 
             class StartupDriver(Driver):
@@ -242,6 +249,9 @@ class WidthOverlap(unittest.TestCase):
                                 def observed_take():
                                     arrivals, saved = take()
                                     first_selector_arrivals.extend(row['configuration_id'] for row in arrivals)
+                                    if any(row['configuration_id'] == getattr(self, 'late_configuration_id', None)
+                                           for row in arrivals):
+                                        late_offered_while_installing.set()
                                     return arrivals, saved
 
                                 return pending, observed_take
@@ -270,7 +280,7 @@ class WidthOverlap(unittest.TestCase):
                     comp.capture_cycle_installation = lambda *_: {}
                     comp.install_saved_routes = lambda context, routes, **_: routes
 
-                    def install(context, problem, candidates, previous, *, selected_routes_only=False):
+                    def install(context, problem, candidates, previous, *, selected_routes_only=False, on_route=None):
                         if not selected_routes_only and not remaining_installed.is_set():
                             deadline = time.monotonic()+8
                             while not list(self.run.glob('jobs/PR_DF/*/LAUNCH.json')):
@@ -285,7 +295,15 @@ class WidthOverlap(unittest.TestCase):
                             late = comp.complete(request)
                             self.late_configuration_id = late['configuration_id']
                             candidates = [*candidates, late]
+                            routes = comp.install(context, problem, candidates)
+                            cid = self.late_configuration_id
+                            candidate = next(c for c in context['candidates'] if c['configuration_id'] == cid)
+                            route = next(rule for rule in routes['PR_DF'] if cid in rule['configuration_ids'])
+                            on_route(candidate, route, context['expected'][cid])
+                            if not late_offered_while_installing.wait(5):
+                                raise AssertionError('Validated route was held until the full installation returned')
                             remaining_installed.set()
+                            return routes
                         return comp.install(context, problem, candidates)
 
                     comp.install_persisted_delta = install
@@ -295,6 +313,7 @@ class WidthOverlap(unittest.TestCase):
                 driver = call(args, StartupDriver)
             self.assertTrue(remaining_installed.is_set())
             self.assertTrue(prepared_during_startup.is_set())
+            self.assertTrue(late_offered_while_installing.is_set())
             self.assertEqual(first_selector_arrivals.count(driver.late_configuration_id), 1)
             self.assertEqual(first_selector_arrivals.count(driver.ordinary_configuration_id), 1)
             requests = [json.loads(path.read_text())['configuration_id']
@@ -307,6 +326,22 @@ class WidthOverlap(unittest.TestCase):
             stages = [r['stage'] for r in phases if r['event'] == 'PBS_WIDTH_STARTUP_TIMING']
             self.assertLess(stages.index('ready_route_seed'), stages.index('executor'))
             self.assertLess(stages.index('executor'), stages.index('ready_route_installation'))
+
+    def test_startup_seed_prefers_unfinished_series_without_reordering_method_routes(self):
+        records = [dict(key=key, method=method, status='READY_FOR_SEARCH') for method, key in
+                   [('FULL_PF', 'done-1'), ('FULL_PF', 'done-2'), ('PR_DF', 'parent'),
+                    ('PR_DF', 'new'), ('TRUNCATED_PF', 'unknown')]]
+        points = [
+            dict(method=method, completion={'key': key}, status='EVALUATED',
+                 adaptive_grid_status='FEASIBLE', promising=0, best=10, best_MSE_upper='1/4')
+            for method, key in (('FULL_PF', 'done-1'), ('FULL_PF', 'done-2'), ('PR_DF', 'parent'))]
+        # The PR-DF predecessor must precede its possible physical alias. An
+        # unresolved or unverified series stays eligible for the early wave.
+        self.assertEqual([row['key'] for row in E.startup_ready_records(records, points, Fraction(1, 2), limit=3)],
+                         ['parent', 'new', 'unknown'])
+        self.assertEqual(E.startup_ready_records(records, [], Fraction(1, 2), limit=3), records[:3])
+        points.append(dict(points[0], best_MSE_upper='not a bound'))
+        self.assertEqual(E.startup_ready_records(records, points, Fraction(1, 2), limit=1), records[:1])
 
     def test_initial_routes_require_the_existing_attempts_result_bindings(self):
         method, cid = 'PR_DF', 'already-owned'

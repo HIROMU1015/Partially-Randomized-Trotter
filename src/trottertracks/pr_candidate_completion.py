@@ -4,7 +4,7 @@ Scientific leaves are the published method-specific providers/acquisition paths.
 The public API accepts the optimizer's input request/canonical configuration.
 """
 from concurrent.futures import Future, ThreadPoolExecutor
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from fractions import Fraction
@@ -3793,7 +3793,7 @@ class Completion:
             configurations={cid:dict(configuration=configuration,signal_packet=packet,
                 binding_id=binding['binding_id'],total_configuration_id=binding['total_configuration_id'])})
 
-    def install_saved_routes(self,context,routes, *, view_commits=None, only_configurations=None):
+    def install_saved_routes(self,context,routes, *, view_commits=None, only_configurations=None,on_route=None):
         """Reconnect catalog-only PR cases through their own source-bound metadata.
 
         Existing usable routes remain unchanged, preserving prior-job reuse.
@@ -3863,6 +3863,9 @@ class Completion:
                 c['execution_binding_source']=p['case_source'];c.pop('execution_binding_hold',None)
             except (KeyError,ValueError,TypeError,OSError,subprocess.CalledProcessError)as exc:
                 c['execution_binding_hold']=str(exc)
+            else:
+                if on_route is not None:
+                    on_route(c, rule, expected)
         return routes
 
     def prefetch_preparation_history(self, *, stop_requested):
@@ -3971,7 +3974,7 @@ class Completion:
         try:return self._cached_alias_owners(aliases)
         except (OSError,KeyError,ValueError,subprocess.CalledProcessError):return None
 
-    def install_persisted_delta(self,context,problem,records,previous,*,selected_routes_only=False):
+    def install_persisted_delta(self,context,problem,records,previous,*,selected_routes_only=False,on_route=None):
         """Skip unchanged real installations in this same context.
 
         Keep this cache separate from speculative snapshot installations:
@@ -3994,6 +3997,8 @@ class Completion:
                     continue
             changed.append(record)
         options = {'selected_routes_only': True} if selected_routes_only else {}
+        if on_route is not None:
+            options['on_route'] = on_route
         routes=self.install(context,problem,changed,**options)
         routed=self._installation_route_index(routes)
         ready={(c['method'],c.get('configuration_id')):c for c in context['candidates'] if c.get('ready')}
@@ -4119,7 +4124,7 @@ class Completion:
                 del previous[key]
         return routes,[previous[key][1] for key in ordered]
 
-    def install(self,context,problem,records,*,selected_routes_only=False):
+    def install(self,context,problem,records,*,selected_routes_only=False,on_route=None):
         from . import rpe_method_optimizer as O,rpe_candidate_preparation as R
         from .rpe_df_closure_screening import closure_observation, packet_screening, screening_locator
         routes=deepcopy(problem['execution_routes'])
@@ -4127,8 +4132,31 @@ class Completion:
              if rec.get('key') and getattr(self,'state',{}).get('records',{}).get(rec['key']) is rec}
         existing_q3_owners = None
         view_commits = {}
+        record_targets, pending, unresolved = {}, Counter(), set()
+        if on_route is not None:
+            for record in records:
+                if record['status'] != 'READY_FOR_SEARCH':
+                    continue
+                method = record['method']
+                declared = record.get('configuration_id')
+                if not declared:
+                    unresolved.add(method)
+                    continue
+                targets = {(method, declared)}
+                carrier = record['intake']['configuration']
+                if carrier != record['configuration']:
+                    try:
+                        targets.add((method, value(carrier)['id']))
+                    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError):
+                        # An unresolved carrier must go through the ordinary installation.
+                        unresolved.add(method)
+                record_targets[record['key']] = targets
+                pending.update(targets)
         for rec, read_value in _ready_installation_inputs(records):
             config=read_value(rec['configuration']);method=rec['method'];binding=rec['intake'];cid=config['id']
+            if on_route is not None:
+                targets = record_targets.get(rec['key'], ())
+                pending.subtract(targets)
             requested=(problem.get('methods',{}).get(method,{})or{}).get('requested_delta_pf_values')
             if requested is not None and dec(config['spec']['delta_pf'])not in{dec(v)for v in requested}:
                 continue
@@ -4279,11 +4307,20 @@ class Completion:
                 rule.update(horizon_parent=parent,horizon_risk_source=deepcopy(M13_RISK))
             routes[method]=[rule]+[old for old in routes.get(method,[]) if old!=rule and not (
                 not screening and old.get('closure_screening_rounds') and cid in old.get('configuration_ids',()))]
+            # Preserve the original alias resolution order. A later record
+            # targeting this same route may still change its binding or price.
+            if (on_route is not None and method not in unresolved and (method, cid) in targets
+                    and not pending[method, cid]):
+                if rec['key'] in own and own[rec['key']] != json.dumps(rec, sort_keys=True, default=str):
+                    self.save_record(rec)
+                    del own[rec['key']]
+                on_route(cand, rule, context['expected'][cid])
         targets = None
         if selected_routes_only:
             targets = {(rec['method'], cid) for rec in records
                        for cid in (rec.get('configuration_id'), rec.get('installed_configuration_id')) if cid}
-        routes=self.install_saved_routes(context,routes,view_commits=view_commits,only_configurations=targets)
+        options = {'on_route': on_route} if on_route is not None else {}
+        routes=self.install_saved_routes(context,routes,view_commits=view_commits,only_configurations=targets,**options)
         for rec in records:
             if rec.get('key') in own and own[rec['key']]!=json.dumps(rec,sort_keys=True,default=str):
                 self.save_record(rec)
