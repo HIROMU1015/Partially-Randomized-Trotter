@@ -631,6 +631,30 @@ def test_split_usage_deduplicates_at_the_hard_reserve_and_after_run_removal(hist
     assert result == actual and scans[-1] == ((str(molecule),), (), False)
 
 
+def test_estimated_growth_near_reserve_keeps_exact_sample_until_joint_scan(historical_runs, monkeypatch):
+    molecule, runs, active, sample, policy, identity, _, scans = historical_runs
+    assert S._historical_storage_measure(policy, identity, sample, timeout=10, observations={}) is not None
+    prior = dict(policy=identity, sampled_epoch=time.time()-300, independent_low_water_seconds=600,
+                 report=dict(used_bytes=84*GIB, accepting_new_jobs=True, reason=None,
+                             filesystem_free_bytes=200*GIB, independent_reserve_lease=True))
+    sample.write_text(json.dumps(prior))
+
+    scans = []
+    def scan(roots, *, excluded_paths, **_):
+        scans.append(tuple(excluded_paths))
+        if excluded_paths:
+            return 89*GIB
+        # The pending estimate must not replace the admissible receipt.
+        assert S.allocation_storage_report(policy, sample)['accepting_new_jobs'] is True
+        return 84*GIB
+
+    monkeypatch.setattr(S, '_parallel_used_bytes', scan)
+    result = S.report(policy, refresh=True, proactive=True, measurement_only=True)
+    assert [set(batch) for batch in scans] == [set(map(str, runs)), set()]
+    assert result['used_bytes'] == 84*GIB and result['recent_growth_bytes'] == 0
+    assert 'historical_mutations' not in result
+
+
 def test_subtotal_expiring_during_active_walk_cannot_authorize_intake(historical_runs, monkeypatch):
     molecule, runs, active, sample, policy, identity, report, scans = historical_runs
     S._historical_storage_measure(policy, identity, sample, timeout=10, observations={})

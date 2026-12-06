@@ -69,6 +69,17 @@ def independent_reserve_boundary(limit, observation):
     return limit-max(min(10*1024**3,limit//5),2*growth)
 
 
+def recent_storage_growth(previous, identity, used):
+    if previous.get('policy') != identity:
+        return 0
+    old = (previous.get('report') or {}).get('used_bytes')
+    epoch = previous.get('sampled_epoch')
+    if type(old) is not int or type(epoch) not in (int, float) or not 0 <= epoch < float('inf'):
+        return 0
+    elapsed = max(1, time.time()-epoch)
+    return int(max(0, used-old) * min(4, INDEPENDENT_LOW_WATER_SECONDS/elapsed))
+
+
 def historical_sample_fresh(observation, age, sampled_epoch=None):
     historical=observation.get('historical_subtotal_epoch')
     if historical is None:return True
@@ -1186,7 +1197,12 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
         # The cached totals count each hardlink once per RUN. A shared inode
         # can only add to this sum; ask for a joint accurate total near quota.
         used = active+sum(saved['bytes'] for saved, age in records.values())+loss
-        if used >= boundary:
+        # Publishing this estimate can itself tighten the reserve because
+        # cross-RUN hardlinks make the total look like growth. Keep the
+        # current receipt while obtaining the joint measurement in that case.
+        next_boundary = independent_reserve_boundary(policy['limit_bytes'],
+            dict(recent_growth_bytes=recent_storage_growth(previous, identity, used)))
+        if used >= min(boundary, next_boundary):
             return None
         observations.update(current)
         observations.update({run: dict(bytes=saved['bytes'], reused=run not in renew)
@@ -2853,13 +2869,8 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                     growth = 0
                     try:
                         previous = json.loads(sample.read_bytes())
-                        old = previous['report']['used_bytes']
-                        if previous['policy'] == identity and type(old) is int:
-                            elapsed = max(1,time.time()-previous['sampled_epoch'])
-                            # Scale positive observed growth to one lease.
-                            growth = int(max(0,measured['used_bytes']-old) *
-                                         min(4,INDEPENDENT_LOW_WATER_SECONDS/elapsed))
-                    except (OSError, ValueError, KeyError, TypeError):
+                        growth = recent_storage_growth(previous, identity, measured['used_bytes'])
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
                         pass
                     measured.update(independent_reserve_lease=True,recent_growth_bytes=growth)
             measured['measurement_seconds'] = time.monotonic()-started
