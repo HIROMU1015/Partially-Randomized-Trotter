@@ -604,6 +604,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if prior_pass or status == O.PASS:
             cutoff.invalidate()
         row.pop('method_cost_cutoff', None)
+        row.pop('minimum_terminal_shots', None)
         row.update(status=status, MSE_lower=answer.get('MSE_lower'), MSE_upper=answer.get('MSE_upper'),
                    evidence=answer.get('source'), job=answer.get('job'), reason=answer.get('reason'))
         if status in evaluated:
@@ -635,6 +636,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             row['origin']['balance_horizon_q3'] = True
         return row
 
+    def owns_allocation(row):
+        key = row['configuration_id'], row['vector']
+        return (key in known or key in held_keys
+                or (reservation_free is not None and reservation_free(row))
+                or (free is not None and free(row)))
+
     def register_allocation(group, vector, aliases):
         c = group['candidate']
         cid, ready = c['configuration_id'], group['ready']
@@ -647,17 +654,14 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         elif (cid, vector) in held_keys and not held_keys[cid, vector].get('technical_recovery'):
             row.update(status='TECHNICAL_HOLD', reason='INHERITED_Q3_HOLD')
         elif (ready and vector[-1] < c.get('terminal_shot_minimum', 1)
-              and (cid, vector) not in held_keys and (cid, vector) not in known
-              and not (free is not None and free(row))
-              and not (reservation_free is not None and reservation_free(row))):
+              and not owns_allocation(row)):
             row.update(status=TERMINAL_MSE_PRUNED, reason='TERMINAL_SHOT_FLOOR',
                        minimum_terminal_shots=c['terminal_shot_minimum'])
         if (hold := held_keys.get((cid, vector))) and hold.get('technical_recovery'):
             row['recovery_job_id'] = hold['job_id']
             group.setdefault('recovery_rows', []).append(row)
         group['rows'].append(row)
-        if (ready and row['status'] != TERMINAL_MSE_PRUNED
-                and ((cid, vector) not in held_keys or held_keys[cid, vector].get('technical_recovery') or saved is not None)):
+        if ready and ((cid, vector) not in held_keys or held_keys[cid, vector].get('technical_recovery') or saved is not None):
             registered[cid, vector] = (c, row)
         return row
 
@@ -786,6 +790,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 or len(prices) != 2 * (c['M'] + 1) or any(p < 0 for p in prices) or not any(prices)):
             return None
         scoped_provisional_price = exploratory and c.get('price_status') == 'SOURCE_BOUND_HCHAIN_PRICES'
+        same_horizon_only = cutoff.native_horizons or scoped_provisional_price
         divisor = policy['grid']['divisor']
         bases = base_shots(c['M'])
         while True:
@@ -796,10 +801,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             best = best_for(group, True)
             shared_limit = cutoff.limits.get(cutoff.shared_key) if cutoff.key(group) == cutoff.shared_key else None
             incumbent = shared_limit
-            if incumbent is None and not cutoff.retain_adaptive_frontier:
+            if incumbent is None and (not cutoff.retain_adaptive_frontier
+                    or cutoff.native_horizons and cutoff.external_incumbent['M'] != c['M']):
                 incumbent = min((r['cost'] for g in groups.values() if g is not group
                                  and not g['candidate'].get('closure_screening_rounds')
-                                 and (not scoped_provisional_price or g['candidate']['M'] == c['M'])
+                                 and (not same_horizon_only or g['candidate']['M'] == c['M'])
                                  if (r := best_for(g, True)) is not None), default=None)
             open_cheaper_tail = False
             if shared_limit is not None and sum(prices) < shared_limit:
@@ -815,23 +821,26 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             ks = [alias['k'] for alias in edge['aliases'] if alias['kind'] == 'GRID']
             k = (min(ks) if direction < 0 else max(ks)) + direction
             minimum = c.get('terminal_shot_minimum')
-            if minimum and direction > 0:
+            # Even below the floor, an exact saved or owned allocation
+            # reached by adaptive expansion must be collected as usual.
+            if (minimum and direction > 0 and not known and not held_keys
+                    and free is None and reservation_free is None):
                 k = first_k_with_terminal_shots(minimum, k, divisor)
             while True:
                 n = [dyadic_count(b, k, divisor) for b in bases]
-                if minimum and direction < 0 and n[-1] < minimum:
-                    return None
                 vector = O.interleave(n, n)
                 if vector != tuple(edge['vector']):
                     cost = O.cost(vector, prices)
                     if not open_cheaper_tail or cost < shared_limit:
-                        break
+                        proposal = dict(configuration_id=c['configuration_id'], vector=vector,
+                                        N_X=n, N_Y=n, M=c['M'], cost=cost,
+                                        origin=dict(kind=RULE, M=c['M']))
+                        owned = owns_allocation(proposal)
+                        if owned or minimum is None or n[-1] >= minimum:
+                            break
+                if direction < 0 and n[0] == 1:
+                    return None
                 k += direction
-            proposal = dict(configuration_id=c['configuration_id'], vector=vector,
-                            N_X=n, N_Y=n, M=c['M'], cost=cost,
-                            origin=dict(kind=RULE, M=c['M']))
-            owned = ((c['configuration_id'], vector) in known or (c['configuration_id'], vector) in held_keys
-                     or (free is not None and free(proposal)))
             if not owned:
                 if direction > 0:
                     if incumbent is None:
@@ -955,7 +964,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if read_completed is not None:
             for key, answer in read_completed(lambda key: registered[key][1] if key in registered else None):
                 c, row = registered[key]
-                if row['status'] not in evaluated:
+                if row['status'] not in evaluated or 'minimum_terminal_shots' in row:
                     record(c, row, answer, selected=False)
                     changed = True
                 if (on_boundary_result is not None and answer.get('scaled_cycle_boundary_attempt')

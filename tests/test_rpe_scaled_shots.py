@@ -1511,6 +1511,90 @@ def test_terminal_shot_floor_skips_only_unowned_impossible_allocations(adaptive,
         assert calls == ([11] if owned else [])
 
 
+@pytest.mark.parametrize('external', [None, dict(cost=400, M=7, retain_adaptive_frontier=True)])
+def test_native_adaptive_shots_uses_same_horizon_incumbent(external):
+    method = 'FULL_PF'
+    policy = dict(M=[7, 8], grid=dict(min_k=0, max_k=0, divisor=1),
+                  compare_paper=False, adaptive_bounds=True)
+    candidates = [dict(configuration_id=cid, method=method, name=cid, M=M, key={},
+                       ready=True, needs=[], prices=[F(price)] * (2 * (M + 1)),
+                       price_status='SOURCE_BOUND_HCHAIN_PRICES')
+                  for cid, M, price in [('short', 7, 1), ('long-incumbent', 8, 5), ('long', 8, 2)]]
+    calls = []
+
+    def answer(row):
+        cid, terminal = row['configuration_id'], row['vector'][-1]
+        calls.append((cid, terminal))
+        passed = terminal >= {'short': 11, 'long-incumbent': 11, 'long': 22}[cid]
+        mse = TAU / 2 if passed else 2 * TAU
+        return dict(status=O.PASS if passed else O.FAIL, MSE_lower=mse, MSE_upper=mse,
+                    source='ARTIFICIAL', calls=1)
+
+    result = S.run(method, candidates, {}, SimpleNamespace(answer=answer),
+                   dict(scaled_shots=policy, native_hchain_horizons=True), TAU, None,
+                   external_incumbent=external)
+
+    assert ('long', 22) in calls
+    rows = {row['configuration_id']: row for row in result['by_configuration']}
+    assert rows['long']['best']['cost'] < rows['long-incumbent']['best']['cost']
+
+
+@pytest.mark.parametrize('edge_k', [0, 2])
+def test_terminal_shot_floor_replays_saved_adaptive_allocations(edge_k):
+    method = 'FULL_PF'
+    M = 8
+    policy = dict(M=[M], grid=dict(min_k=edge_k, max_k=edge_k, divisor=1),
+                  compare_paper=False, adaptive_bounds=True)
+    candidate = dict(configuration_id='saved', method=method, name='saved', M=M, key={},
+                     ready=True, needs=[], prices=[F(1)] * (2 * (M + 1)),
+                     price_status='SOURCE_BOUND_HCHAIN_PRICES', terminal_shot_minimum=44)
+
+    def saved_vector(k):
+        counts = [S.dyadic_count(base, k, 1) for base in S.base_shots(M)]
+        return O.interleave(counts, counts)
+
+    def evidence(mse):
+        return dict(status=O.PASS if mse <= TAU else O.FAIL, MSE_lower=mse, MSE_upper=mse,
+                    source='SAVED_FIXTURE', calls=0, allocation_rule=S.RULE)
+
+    owned_k = 1
+    knowledge = {('saved', saved_vector(edge_k)): evidence(2 * TAU if edge_k == 0 else TAU / 2),
+                 ('saved', saved_vector(owned_k)): evidence(2 * TAU)}
+    result = S.run(method, [candidate], knowledge, SimpleNamespace(), dict(scaled_shots=policy),
+                   TAU, 0, external_incumbent=dict(cost=10000, M=M))
+
+    assert result['new_calls'] == 0
+    allocations = result['by_configuration'][0]['allocations']
+    assert any(row['smallest_grid_k'] == owned_k and row['status'] == O.FAIL for row in allocations)
+    assert knowledge['saved', saved_vector(owned_k)]['source'] == 'SAVED_FIXTURE'
+
+
+def test_terminal_shot_floor_collects_late_owned_result():
+    method = 'FULL_PF'
+    M = 8
+    policy = dict(M=[M], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False)
+    candidate = dict(configuration_id='late', method=method, name='late', M=M, key={},
+                     ready=True, needs=[], prices=[F(1)] * (2 * (M + 1)), terminal_shot_minimum=44)
+    counts = S.base_shots(M)
+    key = 'late', O.interleave(counts, counts)
+    delivered = False
+
+    def read_completed(lookup):
+        nonlocal delivered
+        if not delivered and lookup(key) is not None:
+            delivered = True
+            yield key, dict(status=O.FAIL, MSE_lower=2 * TAU, MSE_upper=2 * TAU,
+                            source='LATE_OWNED_FIXTURE', calls=0)
+
+    knowledge = {}
+    result = S.run(method, [candidate], knowledge, SimpleNamespace(), dict(scaled_shots=policy),
+                   TAU, 0, read_completed=read_completed)
+    assert result['new_calls'] == 0
+    assert knowledge[key]['source'] == 'LATE_OWNED_FIXTURE'
+    row = result['by_configuration'][0]['allocations'][0]
+    assert row['status'] == O.FAIL and 'minimum_terminal_shots' not in row
+
+
 def test_reprice_exact_saved_q3_during_exploratory_search():
     method = 'PR_DF'
     scope = small_policy((13,))
