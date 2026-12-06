@@ -64,15 +64,33 @@ def fixed_scope(tmp_path):
 
 
 @pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
-def test_scoped_coarse_order_does_not_depend_on_the_molecule(tmp_path, system):
+def test_scoped_coarse_order_does_not_depend_on_the_molecule(tmp_path, monkeypatch, system):
+    monkeypatch.setenv('RPE_HCHAIN_RESOURCE_ALLOCATION', str(tmp_path))
     plan, _ = fixed_scope(tmp_path)
     plan['scope']['system'] = system
     plan['cases'] = [dict(id=str(width), method='FULL_PF', prefix=1, width_over_h=width)
                      for width in (1, 2, 3, 4)]
-    ordered = hchain.prioritize_scoped_cases(plan)
+    ordered = hchain.prioritize_scoped_cases(plan, {}, unlimited=True)
     assert ordered['exploration_priority'] == {'1': 0, '2': 1, '3': 0, '4': 0}
     assert plan == {k:v for k,v in ordered.items() if k != 'exploration_priority'}
-    assert hchain.prioritize_scoped_cases(ordered) is ordered
+    assert hchain.prioritize_scoped_cases(ordered, {}, unlimited=False) is ordered
+    assert hchain.prioritize_scoped_cases(plan, {}, unlimited=False) is plan
+    monkeypatch.delenv('RPE_HCHAIN_RESOURCE_ALLOCATION')
+    assert hchain.prioritize_scoped_cases(plan, {}, unlimited=True) is plan
+
+
+@pytest.mark.parametrize('system', ['H6', 'H8'])
+def test_finite_scoped_round_retains_frozen_provider_order(tmp_path, monkeypatch, system):
+    from trottertracks.rpe_pbs_offline import FIXED_H68_PROVIDER
+
+    monkeypatch.delenv('RPE_HCHAIN_RESOURCE_ALLOCATION', raising=False)
+    plan, settings = fixed_scope(tmp_path)
+    plan['scope']['system'] = system
+    plan['cases'] = [dict(id=str(width), method='FULL_PF', prefix=1, width_over_h=width)
+                     for width in (1, 2, 3, 4)]
+    settings['provider_source']['commit'] = FIXED_H68_PROVIDER
+    ordered = hchain.prioritize_scoped_cases(plan, settings, unlimited=False)
+    assert ordered['exploration_priority'] == {'1': 0, '2': 1, '3': 0, '4': 0}
 
 
 def test_older_hchain_run_cannot_resume_over_later_unresolved_owner(tmp_path, monkeypatch):

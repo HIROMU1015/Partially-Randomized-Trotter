@@ -60,12 +60,18 @@ def candidate(plan, case):
     return row
 
 
-def prioritize_scoped_cases(plan):
+def prioritize_scoped_cases(plan, settings, *, unlimited):
     """Use a fixed order when supplied; otherwise derive it from the PLAN grid."""
     if 'exploration_priority' in plan:
         return plan
+    from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
     from trottertracks.rpe_schedule_search import scoped_coarse_priorities
 
+    # Retain the preparation order of the frozen provider, including its
+    # finite rounds. Apply the new default only inside an independent PBS job.
+    if not (unlimited and os.environ.get('RPE_HCHAIN_RESOURCE_ALLOCATION')
+            or uses_fixed_h68_provider(settings, plan['scope']['system'])):
+        return plan
     return dict(plan, exploration_priority=scoped_coarse_priorities(plan['cases']))
 
 
@@ -1437,8 +1443,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     search_methods = [method for method in spec['methods'] if method not in held_results]
     provider, worker = load_provider(scope.provider_root(settings), *( [plan["provider_contract"]] if plan.get("provider_contract") else []))
     q3_budgets = spec.get('max_new_q3_per_method', {})
-    if search_methods and all(q3_budgets.get(method) == 'UNLIMITED' for method in search_methods):
-        plan = prioritize_scoped_cases(plan)
+    unlimited = bool(search_methods) and all(q3_budgets.get(method) == 'UNLIMITED' for method in search_methods)
+    plan = prioritize_scoped_cases(plan, settings, unlimited=unlimited)
     full_plan = plan
     seed_cases = list(cases)
     adaptive = None
