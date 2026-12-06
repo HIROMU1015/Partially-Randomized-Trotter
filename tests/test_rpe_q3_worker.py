@@ -273,6 +273,10 @@ class WorkerTests(unittest.TestCase):
         assert not submitted['slow'].done()
         worker.eligibility_challenges[0]=dict(worker.eligibility_challenges[0],changed=True)
         assert not worker._poll_readiness({'slots':2},True)['host_fingerprints']
+        submitted['slow'].set_result(({'host_fingerprints':{'slow':{'verified':True}}},time.monotonic()-31))
+        with patch.object(W, 'event') as log:
+            assert not worker._poll_readiness({'slots':2},True)['host_fingerprints']
+        log.assert_called_once_with(worker.profile, 'READINESS_EXPIRED_BEFORE_DELIVERY', count=1)
 
     def test_independent_native_readiness_shares_one_runtime_probe_per_poll(self):
         from concurrent.futures import Future
@@ -425,6 +429,60 @@ class WorkerTests(unittest.TestCase):
                 assert worker._resource_offer()['occupied']==0
                 assert worker._cached_prefixes()==['artificial-prefix']
                 assert not worker.pending()
+
+    def test_live_pbs_poll_delivers_readiness_while_owned_pss_is_pending(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                'PBS_JOBID': 'fixture.pbs', 'RPE_PBS_Q3_ALLOCATION_DIR': '/synthetic-allocation',
+                'RPE_PBS_INDEPENDENT_PREPARATION': '1'}):
+            profile, assignment = fixture(directory)
+            gib = 1024**3
+            profile.update(host_id='local', parallel_hchain_readiness=True, pbs_live_headroom_scheduling=True,
+                           slot_policy=dict(mode='auto', initial_slots=2, pss_memory_accounting=True,
+                                            resource_limits=dict(cpu_count=8, memory_bytes=64*gib)))
+            worker = W.Worker(profile, 'http://127.0.0.1:1')
+            self.addCleanup(worker.close)
+            attempt = worker.work/assignment['job_id']/assignment['attempt_id']
+            attempt.mkdir(parents=True)
+            worker.records[attempt] = assignment
+            W.atomic(attempt/'WORKER_PROFILE.json', profile)
+            W.save_state(attempt, 'RUNNING')
+            worker._open_native_lanes()
+            worker._native_pss_sampling.shutdown()
+
+            pss = Future()
+            worker._native_pss_sampling = SimpleNamespace(submit=lambda *args: pss, shutdown=lambda **kwargs: None)
+            next_job = dict(job_id='next', request={'route': {'kind': 'artificial'}})
+            proof = {'verified': True}
+            checked = Future()
+            checked.set_result(({'host_fingerprints': {'next': proof}}, time.monotonic()))
+            worker.eligibility_challenges = [next_job]
+            worker._native_probes['next'] = (next_job, checked)
+            worker.resource_snapshot = lambda: dict(clock=W.stamp(), allocation_bounds_complete=True,
+                allowed_cpu_count=8, machine_cpu_count=8, allowed_memory_bytes=64*gib,
+                machine_mem_total_bytes=64*gib, machine_mem_available_bytes=32*gib)
+            rss = dict(rss_bytes=2*gib, cpu_seconds=1., cpu_sample_consistent=True)
+            with patch.object(W, 'launch_pids', return_value=[123]), \
+                 patch.object(W, 'process_alive', return_value=True), \
+                 patch.object(W.Resources, 'owned_tree_sample', return_value=rss) as sample, \
+                 patch.object(worker, '_post', return_value={'eligibility_challenges': [next_job]}) as poll:
+                worker._poll_assignments(True)
+                self.assertFalse(pss.done())
+                sample.assert_called_once_with(123)
+                self.assertEqual(poll.call_args.args[1]['host_fingerprints'], {'next': proof})
+
+                # A slow PSS result retains its actual sampling time. It may
+                # contribute a peak observation but cannot act as current RSS.
+                sampled_at = W.stamp()
+                sampled_at['monotonic'] -= 20
+                pss.set_result((sampled_at, dict(pss_bytes=gib)))
+                worker._resource_offer()
+                observation = W.read(attempt/'OWNED_RESOURCES.json')
+                self.assertEqual(observation['peak_pss_bytes'], gib)
+                self.assertIsNone(observation['current_pss_bytes'])
+                self.assertEqual(observation['pss_last_attempt']['monotonic'], sampled_at['monotonic'])
 
     def test_only_an_owned_released_external_exit_qualifies_for_a_new_mixed_trial(self):
         with tempfile.TemporaryDirectory() as directory:

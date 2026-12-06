@@ -1228,6 +1228,33 @@ class Worker:
         self._peer_resource_cache=(now,result)
         return result
 
+    @staticmethod
+    def _sample_owned_pss(attempt, pid):
+        observed = stamp()
+        if process_alive(pid, attempt):
+            try:
+                return observed, Resources.owned_tree_sample(pid, include_pss=True)
+            except (OSError, ValueError):
+                pass
+        return observed, {'pss_bytes': None}
+
+    def _collect_owned_pss(self, attempt, pid, previous, observed):
+        pending = self._native_pss_samples
+        if attempt in pending:
+            sampled_pid, future = pending[attempt]
+            if sampled_pid != pid:
+                del pending[attempt]
+                future.cancel()
+            elif not future.done():
+                return previous
+            else:
+                del pending[attempt]
+                sampled_at, sample = future.result()
+                previous = dict(previous, **Resources.owned_pss_observation(sample, previous, sampled_at))
+        if pid is not None and Resources.pss_sample_due(previous, observed):
+            pending[attempt] = (pid, self._native_pss_sampling.submit(self._sample_owned_pss, attempt, pid))
+        return previous
+
     def _resource_offer(self):
         if (self.profile.get('slot_policy') or {}).get('mode') != 'auto':
             jobs = []
@@ -1251,6 +1278,11 @@ class Worker:
         jobs = []
         preparation_observations = []
         unified = AuditPilot.unified_binding(self.profile) is not None
+        background_pss = unified and getattr(self, '_native_pss_sampling', None) is not None
+        if background_pss:
+            for attempt in list(self._native_pss_samples):
+                if attempt in self._terminal_resources or attempt not in self.records:
+                    self._native_pss_samples.pop(attempt)[1].cancel()
         for attempt, assignment in self.records.items():
             if attempt in self._terminal_resources:
                 continue
@@ -1267,18 +1299,20 @@ class Worker:
                 self._remember_terminal(attempt, assignment)
                 continue
             if state == 'SUPERSEDED':
+                if background_pss and attempt in self._native_pss_samples:
+                    self._native_pss_samples.pop(attempt)[1].cancel()
                 continue
             saved = read(attempt / 'WORKER_PROFILE.json')
             path = attempt / 'OWNED_RESOURCES.json'
             previous = read(path) if path.exists() else {}
             observed = stamp()
             use_pss = (self.profile.get('slot_policy') or {}).get('pss_memory_accounting') is True
-            measure = use_pss and Resources.pss_sample_due(previous, observed)
+            pss_due = use_pss and Resources.pss_sample_due(previous, observed)
+            measure = pss_due and not background_pss
             sample = dict(rss_bytes=0, cpu_seconds=0)
-            for pid in launch_pids(attempt):
-                if process_alive(pid, attempt):
-                    sample = Resources.owned_tree_sample(pid, include_pss=True) if measure else Resources.owned_tree_sample(pid)
-                    break
+            pid = next((pid for pid in launch_pids(attempt) if process_alive(pid, attempt)), None)
+            if pid is not None:
+                sample = Resources.owned_tree_sample(pid, include_pss=True) if measure else Resources.owned_tree_sample(pid)
             if measure and 'pss_bytes' not in sample:
                 sample['pss_bytes']=None
             peak = max(previous.get('peak_rss_bytes', 0), sample['rss_bytes'])
@@ -1297,13 +1331,19 @@ class Worker:
                        rss_high_water_sum_bytes=max(previous.get('rss_high_water_sum_bytes',0),sample.get('rss_high_water_sum_bytes',0)),
                        **cpu_observation)
             if use_pss:
-                job.update(Resources.owned_pss_observation(sample, previous, observed))
+                pss_previous = previous
+                if background_pss:
+                    # The live PBS offer uses node headroom. Per-process PSS
+                    # is still sampled, but an expensive smaps read cannot
+                    # hold up the next poll or age out its readiness proofs.
+                    pss_previous = self._collect_owned_pss(attempt, pid, previous, observed)
+                job.update(Resources.owned_pss_observation(sample, pss_previous, observed))
             if kind.startswith('preparation:compile:') and (self.profile.get('slot_policy') or {}).get(
                     'dynamic_cold_compile_backfill') is True:
                 start = previous.get('compile_start_clock') or {}
                 if start.get('clock_id') != observed['clock_id']:
                     start = {}
-                    if measure and resource == 'RUNNING':
+                    if pss_due and resource == 'RUNNING':
                         try:
                             stages = timing_read(attempt/'JOB_STAGES.jsonl', expand_queue=False)
                             start = next(({'clock_id': row['clock_id'], 'monotonic': row['monotonic']}
@@ -1750,13 +1790,17 @@ class Worker:
                 if expires <= now or (job in current and current[job] != item):
                     del cache[job]
             result = {'host_fingerprints': {}, 'readiness_errors': {}}
+            expired = 0
             for job, (item, future) in list(pending.items()):
                 if not future.done():
                     continue
                 del pending[job]
                 try:
                     observations, checked_at = future.result()
-                    if current.get(job, item) != item or checked_at+30. <= now:
+                    if current.get(job, item) != item:
+                        continue
+                    if checked_at+30. <= now:
+                        expired += 1
                         continue
                     fact = observations.get('host_fingerprints', {}).get(job)
                     if fact is not None:
@@ -1766,6 +1810,8 @@ class Worker:
                         result['readiness_errors'][job] = observations['readiness_errors'][job]
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                     event(self.profile, 'READINESS_OFFLINE', reason=str(error))
+            if expired:
+                event(self.profile, 'READINESS_EXPIRED_BEFORE_DELIVERY', count=expired)
             if not accepting:
                 # Do not send or request proofs while admission is closed.
                 # A capacity hold cannot invalidate the fixed request proof;
@@ -2173,6 +2219,10 @@ class Worker:
         self._native_readiness_workers = bound
         self._native_receipts, self._native_launches, self._native_retired = {}, {}, set()
         self._native_proofs, self._native_probes = {}, {}
+        if ((self.profile.get('slot_policy') or {}).get('pss_memory_accounting') is True
+                and AuditPilot.unified_binding(self.profile) is not None):
+            self._native_pss_sampling = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-pss')
+            self._native_pss_samples = {}
         if self.profile.get('parallel_hchain_readiness') is True:
             from .rpe_readiness_io import ReadinessObservationCache
 
@@ -2240,7 +2290,7 @@ class Worker:
         if background is not None:
             background.close()
             self._background_storage = None
-        for name in ('_native_readiness', '_native_launch', '_native_collection'):
+        for name in ('_native_pss_sampling', '_native_readiness', '_native_launch', '_native_collection'):
             pool = getattr(self, name, None)
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
