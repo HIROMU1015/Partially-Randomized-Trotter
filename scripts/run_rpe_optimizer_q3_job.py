@@ -1140,7 +1140,22 @@ def run_pinned_prdf_adapter(entry, args):
     return adapter_main()
 
 
+def run_fixed_adapter(commit, entry, args):
+    """Run the selected adapter in the same process with its original request."""
+    if commit in ('06c50ce3628d7ce8b98c0cd04a54eb0c749557c8',
+                  'f67a86291a8a0247f99bd952d7ea0b41ab1a14b9'):
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument('--request', type=Path, required=True)
+        options, _ = parser.parse_known_args(args)
+        kind = json.loads(options.request.read_bytes())['route']['kind']
+        if kind in ('prdf_d2_split', 'prdf_d2_common_entry'):
+            return run_pinned_prdf_adapter(entry, args)
+    os.execv(sys.executable, [sys.executable, '-B', entry, *args])
+
+
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--fixed-adapter']:
+        raise SystemExit(run_fixed_adapter(sys.argv[2], sys.argv[3], sys.argv[4:]))
     if sys.argv[1:2] == ['--pinned-prdf-intake']:
         raise SystemExit(run_pinned_prdf_adapter(sys.argv[2], sys.argv[3:]))
     raise SystemExit(main())

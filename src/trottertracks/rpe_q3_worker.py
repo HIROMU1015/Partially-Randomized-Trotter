@@ -429,25 +429,19 @@ def host_fingerprints(profile, challenges, *, q3_parallel=1, preparation_paralle
     return dict(host_fingerprints=fingerprints, readiness_errors=errors)
 
 
-def pinned_prdf_intake_command(command, attempt, mode, adapter):
-    """Add the same operational intake to the verified legacy PR-DF adapter."""
+def fixed_q3_command(command, mode, adapter):
+    """Dispatch a manifest-bound Q3 adapter through the PBS worker release."""
+    entry_name = 'scripts/run_rpe_optimizer_q3_job.py'
     if (mode not in ('dry-check', 'execute', 'collect') or not adapter
-            or adapter['commit'] not in ('06c50ce3628d7ce8b98c0cd04a54eb0c749557c8',
-                                          'f67a86291a8a0247f99bd952d7ea0b41ab1a14b9')
-            or 'scripts/run_rpe_optimizer_q3_job.py' not in adapter['files']
-            or not os.environ.get('PBS_JOBID')):
+            or entry_name not in adapter['files'] or not os.environ.get('PBS_JOBID')):
         return command
-    entry = Path(adapter['root'])/'scripts/run_rpe_optimizer_q3_job.py'
-    assignment_path = Path(attempt)/'ASSIGNMENT.json'
+    entry = Path(adapter['root'])/entry_name
     # The allocation's keeper retains its original transport root on a live
     # rollover. Use the release that runs this attempt's supervisor.
-    operational = Path(__file__).resolve().parents[2]/'scripts/run_rpe_optimizer_q3_job.py'
-    if (len(command) < 3 or command[2] != str(entry) or not operational.is_file()
-            or not assignment_path.is_file()):
+    operational = Path(__file__).resolve().parents[2]/entry_name
+    if entry == operational or len(command) < 3 or command[2] != str(entry) or not operational.is_file():
         return command
-    if read(assignment_path)['request']['route']['kind'] not in ('prdf_d2_split', 'prdf_d2_common_entry'):
-        return command
-    return [*command[:2], str(operational), '--pinned-prdf-intake', *command[2:]]
+    return [*command[:2], str(operational), '--fixed-adapter', adapter['commit'], *command[2:]]
 
 
 def _adapter_command(profile, attempt, mode, output):
@@ -487,7 +481,7 @@ def _adapter_command(profile, attempt, mode, output):
             raise ValueError('Assigned adapter manifest changed')
         if not record.exists():
             atomic(record, adapter)
-    return pinned_prdf_intake_command(command, attempt, mode, adapter)
+    return fixed_q3_command(command, mode, adapter)
 
 
 def _run_adapter(profile, attempt, mode, output):
@@ -518,7 +512,10 @@ def _run_adapter(profile, attempt, mode, output):
         env[AuditPilot.TAG] = pilot['attempt_id']
     save_stop_timing = None
     with (Path(attempt) / ('WORKER_' + mode.upper() + '.log')).open('a') as log:
-        process = subprocess.Popen(_adapter_command(profile, attempt, mode, output), cwd=profile.get('adapter_root', profile['root']),
+        command = _adapter_command(profile, attempt, mode, output)
+        if command[3:4] == ['--fixed-adapter']:
+            timing_append(attempt/'TRANSPORT_TIMING.jsonl', 'FIXED_Q3_DISPATCH', mode=mode)
+        process = subprocess.Popen(command, cwd=profile.get('adapter_root', profile['root']),
             env=env, stdout=log, stderr=subprocess.STDOUT,
             **({'process_group': 0} if owner or pilot else {}))
         launch_error = None

@@ -6,6 +6,7 @@ import io
 import json
 import multiprocessing
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -50,6 +51,8 @@ def test_prdf_intake_reuses_only_exact_canonical_binding():
 @pytest.mark.parametrize('explicit_binding', [True, False])
 def test_pinned_prdf_entry_preserves_its_main_and_validates_the_binding(tmp_path, explicit_binding):
     entry = tmp_path/'run_rpe_optimizer_q3_job.py'
+    request = tmp_path/'request.json'
+    request.write_text('{"route":{"kind":"prdf_d2_common_entry"}}\n')
     entry.write_text('''
 from pathlib import Path
 import sys
@@ -71,14 +74,36 @@ def route(view, kind):
     return SimpleNamespace(metadata=metadata BINDING_FIELD)
 
 def main():
-    assert sys.argv[1:] == ['--mode', 'dry-check']
+    assert sys.argv[1:] == ['--mode', 'dry-check', '--request', str(Path(__file__).with_name('request.json'))]
     checked = route(Path(__file__).parent, 'prdf_d2_common_entry')
     source = {'commit': 'a'*40, 'path': 'configuration.json'}
     assert checked.metadata({'configuration': source}) == {'config': {'value': 1}}
     return len(calls)
 '''.replace(' BINDING_FIELD', ', binding=T' if explicit_binding else ''))
-    with patch.object(sys, 'argv', []), patch.object(sys, 'path', sys.path.copy()):
-        assert A.run_pinned_prdf_adapter(entry, ['--mode','dry-check']) == 1
+    with patch.object(sys, 'argv', [A.__file__]), patch.object(sys, 'path', sys.path.copy()):
+        assert A.run_fixed_adapter('06c50ce3628d7ce8b98c0cd04a54eb0c749557c8', str(entry),
+                                   ['--mode','dry-check','--request',str(request)]) == 1
+
+
+@pytest.mark.parametrize('kind', ['pf_b_pf6', 'hchain_scoped_q3'])
+def test_pbs_dispatch_keeps_q3_request_and_fixed_adapter_return_code(tmp_path, kind):
+    entry = tmp_path/'run_rpe_optimizer_q3_job.py'
+    entry.write_text('''
+import sys
+from pathlib import Path
+
+mode, request = sys.argv[2], Path(sys.argv[4])
+sys.stdout.buffer.write(request.read_bytes())
+raise SystemExit({'dry-check': 0, 'execute': 2, 'collect': 3}[mode])
+''')
+    request = tmp_path/'REQUEST.json'
+    original = ('{ "job_id": "original", "route": {"kind": "' + kind + '"} }\n').encode()
+    request.write_bytes(original)
+    for mode, status in (('dry-check', 0), ('execute', 2), ('collect', 3)):
+        result = subprocess.run([sys.executable, '-B', A.__file__, '--fixed-adapter', 'a'*40, str(entry),
+                                 '--mode', mode, '--request', str(request)], capture_output=True)
+        assert (result.returncode, result.stdout, result.stderr) == (status, original, b'')
+    assert request.read_bytes() == original
 
 
 def test_prdf_binding_crosses_modes_only_with_the_same_fixed_request_and_binding(tmp_path):

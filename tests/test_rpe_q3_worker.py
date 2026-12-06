@@ -72,7 +72,7 @@ def finish(worker, timeout=8):
 
 
 class WorkerTests(unittest.TestCase):
-    def test_fixed_prdf_intake_preserves_command_arguments_and_other_routes(self):
+    def test_fixed_pbs_q3_dispatch_preserves_the_selected_adapter_and_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             name = 'scripts/run_rpe_optimizer_q3_job.py'
@@ -82,20 +82,21 @@ class WorkerTests(unittest.TestCase):
             original = str(root/'fixed'/name)
             command = [sys.executable,'-B',original,'--mode','execute','--route-views','views.json']
             adapter = dict(root=str(root/'fixed'), commit='06c50ce3628d7ce8b98c0cd04a54eb0c749557c8', files={name:'fixed'})
-            assignment = root/'ASSIGNMENT.json'
             worker_module = root/'transport/src/trottertracks/rpe_q3_worker.py'
             previous = root/'previous'/name
             previous.parent.mkdir(parents=True)
             previous.touch()
             with (patch.object(W, '__file__', str(worker_module)),
                   patch.dict(os.environ, PBS_JOBID='test.job', RPE_PBS_TRANSPORT_ROOT=str(root/'previous'))):
-                W.atomic(assignment, {'request':{'route':{'kind':'prdf_d2_common_entry'}}})
-                self.assertEqual(W.pinned_prdf_intake_command(command,root,'execute',adapter),
-                    [*command[:2],str(entry),'--pinned-prdf-intake',*command[2:]])
-                self.assertEqual(W.pinned_prdf_intake_command(command,root,'collect',adapter),
-                    [*command[:2],str(entry),'--pinned-prdf-intake',*command[2:]])
-                W.atomic(assignment, {'request':{'route':{'kind':'pf_b_pf6'}}})
-                self.assertEqual(W.pinned_prdf_intake_command(command,root,'execute',adapter),command)
+                for commit in (adapter['commit'], 'b'*40):
+                    selected = dict(adapter, commit=commit)
+                    for mode in ('dry-check', 'execute', 'collect'):
+                        command[4] = mode
+                        self.assertEqual(W.fixed_q3_command(command,mode,selected),
+                            [*command[:2],str(entry),'--fixed-adapter',commit,*command[2:]])
+                self.assertEqual(W.fixed_q3_command(command,'collect',None),command)
+                same = [*command[:2],str(entry),*command[3:]]
+                self.assertEqual(W.fixed_q3_command(same,'collect',dict(adapter,root=str(root/'transport'))),same)
 
     def test_phased_execute_requires_the_matching_attempt_owner(self):
         with tempfile.TemporaryDirectory() as tmp:
