@@ -19,7 +19,7 @@ COMPUTE_DU_TIMEOUT = 150
 PARALLEL_SCAN_INITIAL_TIMEOUT = 360
 # A complete directory measurement may legitimately need several minutes.
 # This is not a maintenance timeout or an admission-sample lease.
-FULL_STORAGE_SWEEP_MIN_TIMEOUT = 360
+FULL_STORAGE_SWEEP_MIN_TIMEOUT = 480
 MAX_COMPUTE_DU_TIMEOUT = 600
 MAX_STORAGE_SWEEP_SECONDS = 1800
 MAINTENANCE_PASS_SECONDS = 600

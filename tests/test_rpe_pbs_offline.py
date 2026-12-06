@@ -2930,8 +2930,8 @@ def test_full_directory_measurement_starts_with_longer_deadline_not_longer_lease
     policy={'limit_bytes':100*2**30,'roots':['/fixture']}
     # The previous 150/330 second timeouts would discard the first scan.
     # A long deadline allows completion immediately when du returns.
-    for estimated in (150,278,330):
-        assert launcher.full_storage_sweep_timeout(estimated,policy)==360
+    for estimated in (150,278,330,360):
+        assert launcher.full_storage_sweep_timeout(estimated,policy)==480
     assert launcher.full_storage_sweep_timeout(600,policy)==600
     assert launcher.full_storage_sweep_timeout(1800,policy)==1800
     assert launcher.full_storage_sweep_timeout(150,dict(policy,filesystem_only=True))==150
