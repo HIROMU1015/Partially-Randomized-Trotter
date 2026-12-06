@@ -435,11 +435,13 @@ def pinned_prdf_intake_command(command, attempt, mode, adapter):
             or adapter['commit'] not in ('06c50ce3628d7ce8b98c0cd04a54eb0c749557c8',
                                           'f67a86291a8a0247f99bd952d7ea0b41ab1a14b9')
             or 'scripts/run_rpe_optimizer_q3_job.py' not in adapter['files']
-            or not os.environ.get('PBS_JOBID') or not (transport := os.environ.get('RPE_PBS_TRANSPORT_ROOT'))):
+            or not os.environ.get('PBS_JOBID')):
         return command
     entry = Path(adapter['root'])/'scripts/run_rpe_optimizer_q3_job.py'
     assignment_path = Path(attempt)/'ASSIGNMENT.json'
-    operational = Path(transport)/'scripts/run_rpe_optimizer_q3_job.py'
+    # The allocation's keeper retains its original transport root on a live
+    # rollover. Use the release that runs this attempt's supervisor.
+    operational = Path(__file__).resolve().parents[2]/'scripts/run_rpe_optimizer_q3_job.py'
     if (len(command) < 3 or command[2] != str(entry) or not operational.is_file()
             or not assignment_path.is_file()):
         return command
