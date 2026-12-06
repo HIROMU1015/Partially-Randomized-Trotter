@@ -251,7 +251,7 @@ def q3_resource_state(attempt, state, assignment):
         if pid is None or process_alive(pid, attempt):
             return 'UNKNOWN'
     owner=PBSAttempt.read(attempt/PBSAttempt.OWNER)
-    if owner and PBSAttempt.detached_child_remains(owner):
+    if owner and PBSAttempt.detached_child_remains(owner, wait=False):
         return 'UNKNOWN'
     return 'EXITED'
 

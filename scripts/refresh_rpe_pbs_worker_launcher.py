@@ -28,6 +28,7 @@ OPTIONAL_MODULES = {
     'trottertracks/_pipeline_release_deployment.py': 'src/trottertracks/_pipeline_release_deployment.py',
     'trottertracks/rpe_dry_check_recovery.py': 'src/trottertracks/rpe_dry_check_recovery.py',
     'trottertracks/rpe_pbs_attempt_control.py': 'src/trottertracks/rpe_pbs_attempt_control.py',
+    'trottertracks/rpe_process_tags.py': 'src/trottertracks/rpe_process_tags.py',
     'trottertracks/rpe_pbs_release_interruption.py': 'src/trottertracks/rpe_pbs_release_interruption.py',
     'trottertracks/_pipeline_pbs_preparation_batch.py': 'src/trottertracks/rpe_pbs_preparation_batch.py',
 }
@@ -63,6 +64,7 @@ def refresh(base, output, root=ROOT):
                     compile(data,entry.filename,'exec')
                 new.writestr(entry, data)
             for name in ('trottertracks/rpe_pbs_offline.py','trottertracks/rpe_pbs_attempt_control.py',
+                         'trottertracks/rpe_process_tags.py',
                          'trottertracks/rpe_pbs_release_interruption.py',
                          'trottertracks/_pipeline_host_profiles.py',
                          'trottertracks/_pipeline_q3_resources.py','trottertracks/_pipeline_q3_coordinator.py'):

@@ -1116,3 +1116,20 @@ def test_live_preparation_adapter_signal_retry_requires_no_saved_evidence(tmp_pa
         assert store.row(job_id)['state']=='QUEUED' and store.technical_retry_charges(method)==1
         assert (worker/'PROCESS_RETURN.json').is_file()
         new,=store.claim('local',1,host_fingerprints={job_id:fp});assert new['attempt_id']!=attempt
+
+
+def test_unknown_ownership_scan_does_not_block_other_receipts(tmp_path, monkeypatch):
+    from trottertracks import rpe_q3_worker as worker
+
+    _, row, directory = assignment(tmp_path)
+    write(directory/'PBS_ATTEMPT_OWNER.json', dict(token='owner', attempt_id=row['attempt_id']))
+    seen = []
+
+    def child_remains(owner, *, wait):
+        seen.append((owner['attempt_id'], wait))
+        return True
+
+    monkeypatch.setattr(worker.PBSAttempt, 'detached_child_remains', child_remains)
+    assert worker.q3_resource_state(directory, 'UNKNOWN', row) == 'UNKNOWN'
+    assert worker.q3_resource_state(directory, 'COMPLETED_PENDING_TRANSFER', row) == 'COMPLETED_PENDING_TRANSFER'
+    assert seen == [(row['attempt_id'], False)]

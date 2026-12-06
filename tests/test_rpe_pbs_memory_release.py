@@ -137,3 +137,65 @@ def test_release_request_records_the_local_clock_without_extending_stop_authorit
     foreign.mkdir()
     assert publish_request(foreign, dict(owner, clock_id='peer:boot'), update)
     assert not (foreign/control.STOP_TIMING).exists()
+
+
+def test_uninterruptible_process_tag_probe_never_spawns_a_second_probe(monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks import rpe_process_tags as tags
+
+    now = [100.]
+    launched = []
+
+    class Probe:
+        status = None
+        signals = 0
+
+        def poll(self):
+            return self.status
+
+        def kill(self):
+            # A process in D state remains unreaped even after SIGKILL.
+            self.signals += 1
+
+        def wait(self, timeout):
+            raise subprocess.TimeoutExpired('proc-tag-inspection', timeout)
+
+    def start(*args, **options):
+        launched.append(Probe())
+        return launched[-1]
+
+    monkeypatch.setattr(tags, '_scan', None)
+    monkeypatch.setattr(tags, '_observed', {})
+    monkeypatch.setattr(tags, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(tags, 'subprocess', SimpleNamespace(Popen=start, DEVNULL=subprocess.DEVNULL,
+                                                          TimeoutExpired=subprocess.TimeoutExpired))
+
+    assert tags.remains('TEST_OWNER=one', wait=False)
+    now[0] += tags.SCAN_TIMEOUT
+    assert tags.remains('TEST_OWNER=two', wait=False)
+    assert tags.remains('TEST_OWNER=one')
+    assert len(launched) == 1 and launched[0].signals == 1
+    launched[0].status = -9
+    assert tags.remains('TEST_OWNER=two')
+    assert len(launched) == 2 and launched[1].signals == 1
+
+
+def test_asynchronous_tag_probe_releases_capacity_only_on_completed_absence(monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks import rpe_process_tags as tags
+
+    now = [100.]
+    probe = SimpleNamespace(status=None)
+    probe.poll = lambda: probe.status
+    monkeypatch.setattr(tags, '_scan', None)
+    monkeypatch.setattr(tags, '_observed', {})
+    monkeypatch.setattr(tags, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(tags, 'subprocess', SimpleNamespace(Popen=lambda *_a, **_k: probe,
+                                                          DEVNULL=subprocess.DEVNULL))
+    assert tags.remains('TEST_OWNER=one', wait=False)
+    probe.status = 1
+    assert not tags.remains('TEST_OWNER=one', wait=False)
+    assert not tags.remains('TEST_OWNER=one', wait=False)
+    assert tags.remains('TEST_OWNER=other', wait=False)
+    probe.status = 2
+    assert tags.remains('TEST_OWNER=other', wait=False)

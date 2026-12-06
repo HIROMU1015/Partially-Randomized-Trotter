@@ -600,14 +600,7 @@ def wait_pbs_adapter(process, attempt, profile, assignment, owner, cpu_before, w
 
 
 def tagged_child_remains(tag):
-    target = f'{TAG}={tag}'.encode()
-    for path in Path('/proc').glob('[0-9]*'):
-        try:
-            if path.stat().st_uid == os.getuid() and target in (path/'environ').read_bytes().split(b'\0'):
-                return True
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
-            continue
-    return False
+    return PBS.process_tag_remains(f'{TAG}={tag}')
 
 
 def pressure_exit(process, attempt, assignment, cpu_before, available, snapshot, *, grace):

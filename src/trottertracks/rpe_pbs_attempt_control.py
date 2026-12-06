@@ -6,6 +6,7 @@ import signal
 import subprocess
 import time
 
+from .rpe_process_tags import remains as process_tag_remains
 from .rpe_q3_timing import stamp
 
 
@@ -326,18 +327,9 @@ def group_has_live_members(group):
     return False
 
 
-def detached_child_remains(owner):
+def detached_child_remains(owner, *, wait=True):
     """A still-tagged descendant may have changed its process group or session."""
-    target = (ATTEMPT_ENV+'='+attempt_tag(owner)).encode()
-    for path in Path('/proc').glob('[0-9]*'):
-        try:
-            if path.stat().st_uid != os.getuid():
-                continue
-            if target in (path/'environ').read_bytes().split(b'\0'):
-                return True
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
-            continue
-    return False
+    return process_tag_remains(ATTEMPT_ENV+'='+attempt_tag(owner), wait=wait)
 
 
 def exit_evidence(attempt, assignment, profile, session_ended):
