@@ -1,6 +1,6 @@
 """Prepare a PBS-only RUN attachment on RomuTail; apply it inside a PBS allocation.
 
-The login node only receives files and, for an old keeper, a short qsub.
+The login node only receives files and runs short PBS management commands.
 The ordinary keeper's attach_managed() remains the ownership authority.
 """
 import argparse
@@ -855,6 +855,71 @@ def status_one(output, delivery, spec, root, *, include_allocation_end=False):
     if len(lines) != 2*len(paths) or lines[::2] != [path.name for path in paths]:
         raise ValueError('PBS status receipt framing differs')
     return dict(zip(lines[::2], (json.loads(value) for value in lines[1::2])))
+
+
+def scheduler_job_status(alias, job_id, pilot_token):
+    """Read the exact keeper job from PBS, independently of its worker and spool."""
+    if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', alias)
+            or not re.fullmatch(r'[0-9]+\.[A-Za-z0-9][A-Za-z0-9.-]*', job_id)
+            or not re.fullmatch(r'[0-9a-f]{32}', pilot_token)):
+        raise ValueError('Expected a configured SSH alias, qualified PBS job ID and physical keeper token')
+    ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', SSH_CONNECT_OPTION, alias]
+    qstat = shlex.join(['/opt/pbs/bin/qstat', '-x', '-f', '-F', 'json', job_id])
+    result = subprocess.run([*ssh, 'id -un && exec '+qstat], capture_output=True, text=True,
+                            timeout=SSH_CONNECT_TIMEOUT + 20)
+    login, _, payload = result.stdout.partition('\n')
+    errors = result.stderr.strip().splitlines()
+    if result.returncode and (not errors or not all(
+            'Unknown Job Id' in line or 'Job has finished' in line for line in errors)):
+        raise RuntimeError('qstat failed: '+result.stderr.strip())
+    job = json.loads(payload).get('Jobs', {}).get(job_id) if payload.strip() else None
+    if job is None:
+        return dict(status='PBS_JOB_UNCONFIRMED', job_id=job_id, job_state=None)
+    output = PurePosixPath(job.get('Output_Path', '').split(':', 1)[-1])
+    if (not login.strip() or job.get('Job_Owner', '').split('@')[0] != login.strip()
+            or job.get('Job_Name') != 'RPE'+pilot_token[:12]
+            or output.parts[-3:] != ('allocations', pilot_token, 'PBS.stdout')):
+        raise ValueError('PBS job does not match the selected keeper or SSH user')
+    state = job['job_state']
+    return dict(status='PBS_JOB_ENDED' if state in ('F', 'X') else 'PBS_JOB_OBSERVED',
+                job_id=job_id, job_state=state, exec_host=job.get('exec_host'))
+
+
+def cancel_pbs_job(alias, job_id, pilot_token, *, wait_seconds=60):
+    """Explicit operator cancellation; never part of normal STOP or rollover."""
+    observed = scheduler_job_status(alias, job_id, pilot_token)
+    if observed['status'] != 'PBS_JOB_OBSERVED':
+        return dict(observed, cancellation='NOT_SENT')
+    if observed['job_state'] == 'E':
+        cancellation = 'ALREADY_EXITING'
+    elif observed['job_state'] in ('R', 'Q', 'H', 'W', 'S', 'T', 'U'):
+        ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', SSH_CONNECT_OPTION, alias]
+        command = shlex.join(['/opt/pbs/bin/qdel', job_id])
+        try:
+            result = subprocess.run([*ssh, command], capture_output=True, text=True,
+                                    timeout=SSH_CONNECT_TIMEOUT + 20)
+        except (OSError, subprocess.SubprocessError) as error:
+            return dict(observed, status='PBS_CANCELLATION_UNCONFIRMED', cancellation='UNCONFIRMED',
+                        reason=str(error))
+        cancellation = 'ACCEPTED' if result.returncode == 0 else 'UNCONFIRMED'
+    else:
+        return dict(observed, cancellation='NOT_SENT')
+    if cancellation == 'UNCONFIRMED':
+        return dict(observed, status='PBS_CANCELLATION_UNCONFIRMED', cancellation=cancellation,
+                    reason=result.stderr.strip() or f'qdel exited {result.returncode}')
+    deadline = time.monotonic()+wait_seconds
+    while True:
+        try:
+            observed = scheduler_job_status(alias, job_id, pilot_token)
+        except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            return dict(observed, status='PBS_CANCELLATION_UNCONFIRMED', cancellation=cancellation,
+                        reason=str(error))
+        if observed['status'] != 'PBS_JOB_OBSERVED':
+            return dict(observed, cancellation=cancellation)
+        remaining = deadline-time.monotonic()
+        if remaining <= 0:
+            return dict(observed, status='PBS_EXIT_PENDING', cancellation=cancellation)
+        time.sleep(min(5, remaining))
 
 
 def adopted_cost_jobs(db, methods):
@@ -2061,6 +2126,10 @@ def main():
     mode.add_argument('--publish', type=Path, metavar='LOCAL_PACKET')
     mode.add_argument('--stop', type=Path, metavar='LOCAL_PACKET')
     mode.add_argument('--status', type=Path, metavar='LOCAL_PACKET')
+    mode.add_argument('--cancel-pbs-job', metavar='PBS_JOB_ID', help='Explicitly cancel one physical keeper job')
+    mode.add_argument('--pbs-job-status', metavar='PBS_JOB_ID', help='Check one physical keeper job through PBS')
+    parser.add_argument('--pbs-ssh-alias', help='Configured PBS login alias for scheduler-only operations')
+    parser.add_argument('--pbs-keeper-token', help='Physical keeper generation token from the selected reservation')
     mode.add_argument('--ended-inventory', type=Path, metavar='REMOTE_PLAN')
     mode.add_argument('--collect-reports', type=Path, metavar='LOCAL_PACKET')
     parser.add_argument('--output', type=Path)
@@ -2073,6 +2142,11 @@ def main():
     parser.add_argument('--inventory-file', type=Path)
     parser.add_argument('--legacy-submit', action='store_true')
     args = parser.parse_args()
+    scheduler_job = args.cancel_pbs_job or args.pbs_job_status
+    if scheduler_job and not (args.pbs_ssh_alias and args.pbs_keeper_token):
+        parser.error('PBS job operations need --pbs-ssh-alias and --pbs-keeper-token')
+    if not scheduler_job and (args.pbs_ssh_alias or args.pbs_keeper_token):
+        parser.error('PBS job identity options apply only to scheduler-only operations')
     if args.retry_stopped_preparation and not args.ended_inventory:
         parser.error('--retry-stopped-preparation applies to --ended-inventory')
     release_mode = args.prepare_release_update or args.prepare_stopped_resume or args.drain_for_release_update or args.drain_and_inventory_for_release_update
@@ -2136,6 +2210,9 @@ def main():
         print(json.dumps(request_stop(args.stop)))
     elif args.status:
         print(json.dumps(status(args.status)))
+    elif scheduler_job:
+        operation = cancel_pbs_job if args.cancel_pbs_job else scheduler_job_status
+        print(json.dumps(operation(args.pbs_ssh_alias, scheduler_job, args.pbs_keeper_token)))
     elif args.ended_inventory:
         if not args.session:
             parser.error('Final inventory requires every --session HOST=TOKEN')

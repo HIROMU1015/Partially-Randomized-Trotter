@@ -417,6 +417,9 @@ worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resu
   新規zipapp・必要runtime・入力は事前にファイル転送し、計算ノードで確認する。
 - `--status PACKET` は保存済みの割当・開始・終了receiptを一度だけ取得し、
   `--stop PACKET` はSTOPを共有ファイルに配送する。いずれもログインノードでPythonを実行しない。
+- 障害時に利用者が予約ごとの終了を明示した場合は、CodexがRomuTailから `--cancel-pbs-job PBS_JOB_ID --pbs-ssh-alias ALIAS --pbs-keeper-token TOKEN` を使う。対象の完全なPBSジョブIDと物理予約のtokenは、予約時の記録で照合する。
+  PBSが示す所有者・ジョブ名・出力先を確認し、通常の `qdel` を対象の1件に送る。受付後も `PBS_EXIT_PENDING` の間は終了待ちで、`PBS_JOB_ENDED` が終了の確認を表す。応答が途切れた場合は `--pbs-job-status PBS_JOB_ID` に同じSSH別名と物理予約tokenを指定して照会する。
+  予約を維持した停止には `--stop PACKET` を使う。PBSの終了確認後も、保存結果と未確定試行の照合は通常の回収・再開手順で行う。
 - 複数ノードの直接inboxは `--remote-packet HOST=/absolute/assignments` をhostごとに指定する。
   共通upload先への `--legacy-submit` も利用できる。集約packetを指定した `--publish`・`--status`・`--stop` は全sessionを対象とする。
 - 全sessionの終了後、割当済み計算ノード上で `--ended-inventory REMOTE_PLAN --session HOST=TOKEN ... --output INVENTORY` を実行し、RomuTailに明示的に転送したinventoryを用いて `--collect-reports PACKET --inventory-file INVENTORY` で保存済み集計を統合できる。

@@ -199,6 +199,68 @@ def test_publish_uses_only_file_transfer_and_short_shell_commands(tmp_path):
             assignment.publish(packet)
 
 
+def scheduler_reply(job_id, token, state, **overrides):
+    job = dict(Job_Name='RPE'+token[:12], Job_Owner='operator@prism', job_state=state,
+               Output_Path=f'prism:/runs/reserved-nodes/managed-nodes/slot/allocations/{token}/PBS.stdout',
+               exec_host='CPUcluster019/0*96')
+    job.update(overrides)
+    return SimpleNamespace(returncode=0, stderr='', stdout='operator\n'+json.dumps({'Jobs': {job_id: job}}))
+
+
+@pytest.mark.parametrize(('final_state', 'expected'), [('F', 'PBS_JOB_ENDED'), ('R', 'PBS_EXIT_PENDING')])
+def test_explicit_pbs_cancellation_checks_exact_scheduler_end(final_state, expected):
+    job, token = '123.prism', 'a'*32
+    with patch.object(assignment.subprocess, 'run', side_effect=[
+            scheduler_reply(job, token, 'R'), SimpleNamespace(returncode=0),
+            scheduler_reply(job, token, final_state)]) as execute:
+        result = assignment.cancel_pbs_job('prism', job, token, wait_seconds=0)
+    assert result['status'] == expected
+    assert result['cancellation'] == 'ACCEPTED'
+    assert result['job_state'] == final_state
+    commands = [call.args[0][-1] for call in execute.call_args_list]
+    assert commands == [f'id -un && exec /opt/pbs/bin/qstat -x -f -F json {job}',
+                        f'/opt/pbs/bin/qdel {job}',
+                        f'id -un && exec /opt/pbs/bin/qstat -x -f -F json {job}']
+
+
+@pytest.mark.parametrize('overrides', [dict(Job_Owner='other@prism'), dict(Job_Name='other'),
+                                      dict(Output_Path='prism:/runs/allocations/another/PBS.stdout')])
+def test_pbs_cancellation_refuses_mismatched_keeper(overrides):
+    job, token = '123.prism', 'a'*32
+    with patch.object(assignment.subprocess, 'run', return_value=scheduler_reply(job, token, 'R', **overrides)) as execute:
+        with pytest.raises(ValueError, match='selected keeper'):
+            assignment.cancel_pbs_job('prism', job, token)
+    execute.assert_called_once()
+
+
+@pytest.mark.parametrize(('state', 'expected', 'cancellation'), [
+    ('E', 'PBS_EXIT_PENDING', 'ALREADY_EXITING'), ('F', 'PBS_JOB_ENDED', 'NOT_SENT')])
+def test_pbs_cancellation_does_not_resend_to_exiting_or_ended_job(state, expected, cancellation):
+    job, token = '123.prism', 'a'*32
+    with patch.object(assignment.subprocess, 'run', return_value=scheduler_reply(job, token, state)) as execute:
+        result = assignment.cancel_pbs_job('prism', job, token, wait_seconds=0)
+    assert (result['status'], result['cancellation']) == (expected, cancellation)
+    assert all('/opt/pbs/bin/qstat' in call.args[0][-1] for call in execute.call_args_list)
+
+
+def test_qdel_reply_loss_leaves_status_unconfirmed_without_resending():
+    job, token = '123.prism', 'a'*32
+    with patch.object(assignment.subprocess, 'run', side_effect=[
+            scheduler_reply(job, token, 'R'), subprocess.TimeoutExpired('ssh', 80)]) as execute:
+        result = assignment.cancel_pbs_job('prism', job, token)
+    assert (result['status'], result['cancellation']) == ('PBS_CANCELLATION_UNCONFIRMED', 'UNCONFIRMED')
+    assert execute.call_count == 2
+
+
+def test_qdel_acceptance_does_not_substitute_for_pbs_job_history():
+    job, token = '123.prism', 'a'*32
+    absent = SimpleNamespace(returncode=153, stdout='operator\n', stderr='qstat: Unknown Job Id 123.prism')
+    with patch.object(assignment.subprocess, 'run', side_effect=[
+            scheduler_reply(job, token, 'R'), SimpleNamespace(returncode=0), absent]):
+        result = assignment.cancel_pbs_job('prism', job, token)
+    assert (result['status'], result['cancellation']) == ('PBS_JOB_UNCONFIRMED', 'ACCEPTED')
+
+
 @pytest.mark.parametrize('interruption', ['partial_copy', 'lost_rename_reply', 'offline_after_rename'])
 def test_publish_resumes_the_same_token_after_interruption(tmp_path, monkeypatch, interruption):
     _, _, generation, packet, spec, _, _ = fixture(tmp_path)
