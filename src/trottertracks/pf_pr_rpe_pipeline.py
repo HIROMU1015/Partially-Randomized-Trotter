@@ -75,11 +75,11 @@ def candidate_id(candidate):
     return scope['cid'](candidate)
 
 
-def structure(c):
+def structure(c, *, allow_pr_yoshida=False):
     """Declared saved recipe, not a compiled-price or action qualification."""
     if c['formula'] == '2nd':
         weights, formula_id = [1.], 'S2'
-    elif c['formula'] == '4th' and arm(c) == 'PF':
+    elif c['formula'] == '4th' and (arm(c) == 'PF' or allow_pr_yoshida):
         weights, formula_id = list(_schedule().weights(c['formula'])), 'Y4'
     elif c['formula'] == '4th(m5_best)':
         # Read the existing fixed binary64 schedule through its passive module.

@@ -315,7 +315,8 @@ def test_h4_raw_signal_uses_normal_scoped_q3_and_resume(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("source_kind", ["configuration", "prototype"])
-def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatch, source_kind):
+@pytest.mark.parametrize('formula,order', [('2nd', 2), ('4th', 4)])
+def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatch, source_kind, formula, order):
     from h2_df import h2_df_schedule as schedule
     from run_rpe_hchain_preparation import StartupMismatch, run as prepare
     from run_rpe_hchain_round import batch_definition
@@ -362,7 +363,7 @@ def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatc
     setup = dict(owner='fixture', binding=binding, target=context.target, compiler=context.compiler,
                  provider_contract=dict(system='H4', rank=2, packages=dict(numpy='test', qiskit='test')),
                  scope=dict(system='H4', M=1, h=1.0, maximum_kappa=64), adaptive_kappa_mapper={'1': schedule.enc(lam)})
-    family = dict(method='PR_DF', prefix=1, formula='2nd', K=2, width_over_h=1)
+    family = dict(method='PR_DF', prefix=1, formula=formula, K=order, width_over_h=1)
     setup['cases'] = [mapped_case(setup, family, k, provider, setup['adaptive_kappa_mapper']) for k in (1, 2, 4)]
     plan, index = exploratory_plan(setup, {}, prefix_inputs=prefix_inputs)
     context.cases = setup['cases']

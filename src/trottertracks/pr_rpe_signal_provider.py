@@ -260,7 +260,7 @@ def scoped_exploratory_signal(ctx, job, cell):
                 or candidate['id'] != cell['id']
                 or candidate['K'] not in (2, 4, 6) or candidate['prefix'] not in ctx.tails):
             raise ValueError('H4 scoped PR-DF request identity differs')
-        structure = common.structure(candidate)
+        structure = common.structure(candidate, allow_pr_yoshida=True)
         if context['structure'] != structure:
             raise ValueError('H4 scoped PR-DF request structure differs')
         tail = _validated_tail(ctx, context, candidate)

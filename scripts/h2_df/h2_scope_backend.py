@@ -208,18 +208,39 @@ def deployment_profile(plan_path, assets, round_path, pbs_settings_path):
     return {"hchain_profiles": {"H2": {"entry": "method", "round": str(round_path.resolve()), "hchain": hchain}}}
 
 
+def write_scope_plan(path, assets, scope):
+    if path.exists():
+        raise FileExistsError(path)
+    plan = fixed_plan(scope, startup(assets, scope))
+    from tempfile import NamedTemporaryFile
+
+    with NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(plan, stream, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.link(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--scope", type=Path)
     inputs.add_argument("--profile-for-plan", type=Path, help="Print H2 settings for an already fixed PLAN")
+    parser.add_argument("--search-parameters", type=Path, help="Shared M, shot grid, PR-DF K and formula choices (JSON)")
     parser.add_argument("--assets", type=Path, help="Directory containing the original H2 snapshot")
     parser.add_argument("--round", type=Path, help="H2 execution template for the selected hosts")
     parser.add_argument("--pbs-settings", type=Path, help="The release's independent pbs_offline_search settings as JSON")
-    parser.add_argument("--write-plan", type=Path, help="Numerical preparation of a new PLAN.json")
+    parser.add_argument("--write-plan", type=Path,
+                        help="Numerically prepare a new PLAN.json, or an output directory when M is a list")
     args = parser.parse_args()
     sys.path.insert(0, str(ROOT / "src"))
     if args.profile_for_plan:
+        if args.search_parameters:
+            parser.error("--search-parameters applies when creating a new --scope PLAN")
         if args.assets is None or args.round is None or args.pbs_settings is None or args.write_plan:
             parser.error("--profile-for-plan requires --assets, --round and --pbs-settings")
         print(json.dumps(deployment_profile(args.profile_for_plan, args.assets, args.round, args.pbs_settings), indent=2))
@@ -229,23 +250,28 @@ def main():
     if args.assets is not None and args.write_plan is None:
         parser.error("--assets is used with --write-plan or --profile-for-plan")
     scope = read(args.scope)
-    cases = scope_cases(scope)
+    scopes = [(None, scope)]
+    if args.search_parameters:
+        from trottertracks.rpe_hchain_search_parameters import configure, plan_choices
+
+        scopes = [(label, configure(scope, choices)) for label, choices in plan_choices(read(args.search_parameters))]
+    inspected = [(label, scope, scope_cases(scope)) for label, scope in scopes]
     if args.write_plan is None:
-        print(json.dumps(dict(system="H2", counts=Counter(c["method"] for c in cases), scientific_calls=0)))
+        if inspected[0][0] is None:
+            print(json.dumps(dict(system="H2", counts=Counter(c["method"] for c in inspected[0][2]),
+                                  scientific_calls=0)))
+        else:
+            print(json.dumps(dict(system="H2", horizons={scope["M"]: Counter(c["method"] for c in cases)
+                                                        for _, scope, cases in inspected}, scientific_calls=0)))
         return
     if args.assets is None or args.write_plan.exists():
         parser.error("--write-plan requires --assets and a new output file")
-    plan = fixed_plan(scope, startup(args.assets, scope))
-    from tempfile import NamedTemporaryFile
-    with NamedTemporaryFile("w", dir=args.write_plan.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            json.dump(plan, stream, allow_nan=False)
-            stream.write("\n")
-            stream.flush()
-            os.link(temporary, args.write_plan)
-        finally:
-            temporary.unlink(missing_ok=True)
+    for label, scope, _ in inspected:
+        path = args.write_plan
+        if label is not None:
+            path = path / label / "PLAN.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+        write_scope_plan(path, args.assets, scope)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,92 @@
+"""Check shared PLAN selection and regeneration without numerical startup."""
+from copy import deepcopy
+from pathlib import Path
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
+
+from h2_df import h2_df_schedule as schedule
+from prepare_hchain_exploratory_profile import with_search_parameters
+from trottertracks.rpe_hchain_search_parameters import configure, plan_choices
+from trottertracks.rpe_scaled_shots import scope_coverage
+
+
+def base_scope(system):
+    return dict(system=system, M=12, h='0.1', calibration_max_m=5, price_paths=8,
+                methods=dict(FULL_PF=dict(formulas=['2nd'], width_over_h=[1]),
+                             PR_DF=dict(formulas=['2nd'], prefixes=[1],
+                                        width_over_h=[1], kappas=[1, 2, 4], K=2)),
+                scaled_shots=dict(grid=dict(min_k=-12, max_k=16, divisor=4), adaptive_bounds=True))
+
+
+@pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
+def test_molecule_independent_search_choices(system):
+    original = base_scope(system)
+    parameters = dict(M=[8, 3], scaled_shots=dict(grid=dict(max_k=19)),
+                      methods=dict(PR_DF=dict(formulas=['2nd', '4th', '4th(m5_best)'], K=[2, 4, 6])))
+    variants = [(label, configure(original, choices)) for label, choices in plan_choices(parameters)]
+    assert [label for label, _ in variants] == ['M3', 'M8']
+    assert [scope['calibration_max_m'] for _, scope in variants] == [3, 5]
+    for _, scope in variants:
+        assert scope['scaled_shots'] == dict(grid=dict(min_k=-12, max_k=19, divisor=4), adaptive_bounds=False)
+        assert scope['methods']['FULL_PF'] == original['methods']['FULL_PF']
+        rows = list(schedule.case_rows(scope, 3))
+        assert {row['formula'] for row in rows if row['method'] == 'PR_DF'} == set(parameters['methods']['PR_DF']['formulas'])
+        assert {row['K'] for row in rows if row['method'] == 'PR_DF'} == {2, 4, 6}
+    assert original == base_scope(system)
+    assert configure(original, dict(scaled_shots=dict(grid={'max_k': 20}, adaptive_bounds=True)))['scaled_shots']['adaptive_bounds']
+
+
+@pytest.mark.parametrize(('system', 'choices', 'error'), [
+    ('H2', dict(M=0), 'Unsupported M'),
+    ('H8', dict(M=13), 'Unsupported M'),
+    ('H6', dict(M=[8, 8]), 'distinct'),
+    ('H6', dict(scaled_shots=dict(grid=dict(min_k=19))), 'min_k <= max_k'),
+    ('H4', dict(methods=dict(PR_DF=dict(K=[2, 8]))), 'supports K=2, 4, 6'),
+    ('H4', dict(methods=dict(PR_DF=dict(K=True))), 'nonnegative even integer'),
+    ('H6', dict(methods=dict(FULL_PF=dict(K=2))), 'Unsupported search parameters for FULL_PF'),
+    ('H8', dict(methods=dict(PR_DF=dict(formulas=['Yoshida']))), 'Choose distinct product formulas'),
+])
+def test_invalid_search_choices_fail_before_startup(system, choices, error):
+    with pytest.raises(ValueError, match=error):
+        for _, variant in plan_choices(choices):
+            configure(base_scope(system), variant)
+
+
+def test_coverage_distinguishes_selected_taylor_orders():
+    scope = configure(base_scope('H4'), {'methods': {'PR_DF': {'K': [2, 4]}}})
+    rows = [dict(M=12, configuration_id='seed', configuration=dict(formula='2nd', K=2))]
+    assert scope_coverage(scope['methods']['PR_DF'], [12], rows)['missing_sample'] == [
+        dict(M=12, formula='2nd', K=4)]
+
+
+@pytest.mark.parametrize('system,rank', [('H6', 19), ('H8', 28)])
+def test_fixed_h68_recreates_leaf_and_case_identities(system, rank):
+    binding = dict(system=system, rank=rank, hamiltonian='synthetic')
+    old = dict(scope=base_scope(system), binding=binding, owner='original', compiler='fixed',
+               adaptive_kappa_mapper={'1': schedule.enc('0.9')}, cases=[], designs=[],
+               continued_from={'owner': 'older'}, exploration_priority={'old': 0})
+    original = deepcopy(old)
+    choices = dict(M=6, methods=dict(FULL_PF=dict(formulas=['4th']),
+                                     PR_DF=dict(formulas=['4th', '4th(m5_best)'], K=[2, 6])))
+    result = with_search_parameters(old, choices, vars(schedule))
+    assert old == original
+    assert result['owner'] != old['owner'] and result['price_cohort'] == 'H6_SCOPE_original'
+    assert result['binding'] == binding and result['compiler'] == 'fixed'
+    assert 'continued_from' not in result and 'exploration_priority' not in result
+    assert len(result['cases']) == 13
+    for row in result['cases']:
+        assert [cell['m'] for cell in row['rounds']] == list(range(7))
+        assert row['id'] == schedule.digest(dict(binding=binding, case={k: v for k, v in row.items() if k != 'id'}))
+        if row['method'] == 'PR_DF':
+            assert min(cell['R_outer'] for cell in row['rounds']) >= schedule.FORMULAS[row['formula']]
+    assert result['designs'] == list(schedule.calibration_design(result['cases'], result['scope']).values())
+
+    shot_only = with_search_parameters(old, {'scaled_shots': {'grid': {'max_k': 20}}}, vars(schedule))
+    assert shot_only['cases'] == old['cases'] and shot_only['designs'] == old['designs']
+    assert shot_only['owner'] != old['owner']
+    with pytest.raises(ValueError, match='fixed exact PR-DF tail mapper'):
+        with_search_parameters(dict(old, adaptive_kappa_mapper={}), choices, vars(schedule))

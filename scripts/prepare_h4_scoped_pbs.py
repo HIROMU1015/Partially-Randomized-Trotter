@@ -19,6 +19,7 @@ from h2_scope_backend import SOURCE_FILES
 from trottertracks import baseline_signal_numerics as pf, rpe_hchain_scope, rpe_scaled_shots
 from trottertracks.rpe_h4_raw_inputs import REQUEST_INDEX
 from trottertracks.rpe_hchain_mapper import adapter_capability_files
+from trottertracks.rpe_hchain_search_parameters import configure, plan_choices
 from trottertracks.rpe_schedule_search import INITIAL_ABSOLUTE_KAPPA
 
 Q3 = ('scripts/rpe_hchain_q3.py', 'scripts/run_rpe_optimizer_q3_job.py',
@@ -129,12 +130,14 @@ def round_template(prior, source, code, inputs):
                 max_steps_per_method=old['max_steps_per_method'])
 
 
-def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibration_max_m):
+def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibration_max_m, search_parameters=None):
     if prior['settings']['mode'] != 'independent' or not code.is_absolute() or not remote_assets.is_absolute():
         raise ValueError('Require the independent template and absolute compute-side paths')
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, cwd=ROOT).strip()
     source = source_manifest(commit, source_files())
     scope = scoped_parameters(prior, price_paths, calibration_max_m)
+    if search_parameters is not None:
+        scope = configure(scope, search_parameters)
     plan, signals = provider.scoped_plan(assets, scope, source['files'])
     locations = list({(item['commit'], item['path']): dict(commit=item['commit'], path=item['path'])
                       for item in git_inputs(provider.source_inputs(assets, scope))}.values())
@@ -201,10 +204,15 @@ def main():
     parser.add_argument('--remote-assets', required=True, type=Path, help='Intended compute-node input directory')
     parser.add_argument('--price-paths', type=int, default=8)
     parser.add_argument('--calibration-max-m', type=int, default=5)
+    parser.add_argument('--search-parameters', type=Path, help='Shared M, shot grid, PR-DF K and formula choices (JSON)')
     args = parser.parse_args()
-    prepare(json.loads(args.prior_plan.read_bytes()), args.assets.resolve(), args.output.resolve(),
-            args.remote_code, args.remote_assets, price_paths=args.price_paths,
-            calibration_max_m=args.calibration_max_m)
+    prior = json.loads(args.prior_plan.read_bytes())
+    variants = plan_choices(json.loads(args.search_parameters.read_bytes())) if args.search_parameters else [(None, None)]
+    for label, choices in variants:
+        suffix = Path(label) if label else Path()
+        prepare(prior, args.assets.resolve(), args.output.resolve()/suffix, args.remote_code,
+                args.remote_assets/suffix, price_paths=args.price_paths, calibration_max_m=args.calibration_max_m,
+                search_parameters=choices)
 
 
 if __name__ == '__main__':

@@ -4,12 +4,13 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 
 from rpe_pbs_file_assignment import encode
 from rpe_pbs_rollout_stage import build_payload, file_sha
-from prepare_h4_scoped_pbs import PREPARATION, Q3, source_manifest
+from prepare_h4_scoped_pbs import PREPARATION, Q3, prepare as prepare_width_predecessor, source_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src'))
@@ -18,9 +19,60 @@ from trottertracks import rpe_hchain_scope as scope
 from trottertracks.rpe_hchain_mapper import adapter_capability_files
 from trottertracks.rpe_hchain_price_lowering import exploratory_plan
 from trottertracks.rpe_hchain_preparation_validation import bind_plan
+from trottertracks.rpe_hchain_search_parameters import configure, plan_choices
+from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
 
 
-def prepare(prior, directory, remote_plan, remote_transport):
+def with_search_parameters(plan, choices, schedules):
+    fixed = plan['scope']
+    parameters = configure(fixed, choices, contract=plan.get('provider_contract'))
+    if parameters == fixed:
+        return plan
+    owner = plan['owner']
+    system = fixed['system']
+    cohort_system = 'H6' if system in ('H6', 'H8') else system
+    revised = dict(plan, scope=parameters,
+                   owner=schedules['digest'](dict(base_plan_owner=owner, scope=parameters)),
+                   price_cohort=plan.get('price_cohort', f'{cohort_system}_SCOPE_{owner}'))
+    revised.pop('continued_from', None)
+    if parameters['M'] == fixed['M'] and parameters['methods'] == fixed['methods']:
+        return revised
+    contract = plan.get('provider_contract') or {}
+    if (contract.get('pr_df_signal_recipe') and not contract.get('h4_scoped_pr_df_requests')
+            and 'PR_DF' in parameters['methods']):
+        raise ValueError('Changing an H4 PR-DF schedule requires a scoped prefix input index')
+    mapping = plan.get('adaptive_kappa_mapper', {})
+    cases = list(schedules['case_rows'](parameters, plan['binding']['rank']))
+    for case in cases:
+        tail = None
+        if case['method'] == 'PR_DF':
+            prefix = str(case['prefix'])
+            if prefix not in mapping:
+                raise ValueError(f'A fixed exact PR-DF tail mapper is required for prefix {prefix}')
+            tail = schedules['exact'](mapping[prefix])
+        case['rounds'] = list(schedules['rounds'](parameters, case, tail))
+        case['id'] = schedules['digest'](dict(binding=plan['binding'], case=case))
+    revised.update(cases=cases, designs=list(schedules['calibration_design'](cases, parameters).values()))
+    revised.pop('exploration_priority', None)
+    return revised
+
+
+def fixed_schedule(settings, system, directory):
+    if uses_fixed_h68_provider(settings, system):
+        name = 'scripts/h6_fixed_run/h6_scope.py'
+    elif system in ('H2', 'H4') and settings.get('provider_directory') == 'scripts/h2_df':
+        name = 'scripts/h2_df/h2_df_schedule.py'
+    else:
+        raise ValueError('Search parameter selection needs a supported fixed scoped provider')
+    source = directory/Path(name).name
+    commit = settings['provider_source']['commit']
+    archived = subprocess.check_output(['git', 'show', f'{commit}:{name}'], cwd=directory)
+    if source.read_bytes() != archived:
+        raise ValueError('Schedule module differs from the fixed provider')
+    return runpy.run_path(str(source))
+
+
+def prepare(prior, directory, remote_plan, remote_transport, *, search_parameters=None):
     old = prior['round']
     original = old['hchain']
     _, plan = scope.fixed_plan(original)
@@ -29,10 +81,17 @@ def prepare(prior, directory, remote_plan, remote_transport):
         raise ValueError('Use a fixed independent PBS PLAN')
     if not remote_plan.is_absolute() or not remote_transport.is_absolute():
         raise ValueError('Use absolute compute-node paths')
-    scope.provider_root(original)
+    plan_path = directory/'PLAN.json'
+    if search_parameters is not None and plan_path.exists():
+        raise FileExistsError(plan_path)
+    provider_directory = (plan.get('provider_contract') or {}).get('provider_directory')
+    if provider_directory:
+        original = dict(original, provider_directory=provider_directory)
+    provider = scope.provider_root(original)
+    if search_parameters is not None:
+        plan = with_search_parameters(plan, search_parameters, fixed_schedule(original, system, provider))
     plan = bind_plan(exploratory_plan(plan))
     directory.mkdir(parents=True)
-    plan_path = directory/'PLAN.json'
     plan_path.write_bytes(encode(plan))
     commit = subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     contract = plan.get('provider_contract') or {}
@@ -87,17 +146,21 @@ def main():
     parser.add_argument('--remote-plan', type=Path, required=True)
     parser.add_argument('--remote-transport', type=Path, required=True)
     parser.add_argument('--assets', type=Path, help='Verified fixed assets for a legacy width-search PLAN')
+    parser.add_argument('--search-parameters', type=Path, help='Shared M, shot grid, PR-DF K and formula choices (JSON)')
     args=parser.parse_args()
     prior = json.loads(args.prior_plan.read_bytes())
-    if prior['round'].get('hchain'):
-        prepare(prior, args.output.resolve(), args.remote_plan, args.remote_transport)
-    else:
-        from prepare_h4_scoped_pbs import prepare as prepare_width_predecessor
-
-        if args.assets is None or args.remote_plan.name != 'PLAN.json':
-            parser.error('A legacy width-search PLAN needs --assets and a --remote-plan ending in PLAN.json')
-        prepare_width_predecessor(prior, args.assets.resolve(), args.output.resolve(), args.remote_transport,
-                                  args.remote_plan.parent, price_paths=8, calibration_max_m=5)
+    variants = plan_choices(json.loads(args.search_parameters.read_bytes())) if args.search_parameters else [(None, None)]
+    for label, choices in variants:
+        output, remote = args.output.resolve(), args.remote_plan
+        if label:
+            output, remote = output/label, remote.parent/label/remote.name
+        if prior['round'].get('hchain'):
+            prepare(prior, output, remote, args.remote_transport, search_parameters=choices)
+        else:
+            if args.assets is None or remote.name != 'PLAN.json':
+                parser.error('A legacy width-search PLAN needs --assets and a --remote-plan ending in PLAN.json')
+            prepare_width_predecessor(prior, args.assets.resolve(), output, args.remote_transport, remote.parent,
+                                      price_paths=8, calibration_max_m=5, search_parameters=choices)
 
 
 if __name__ == '__main__':

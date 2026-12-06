@@ -33,7 +33,7 @@ def scoped_prefixes(plan, sources):
     mapping = plan.get('adaptive_kappa_mapper')
     if not prefixes or prefixes != sources.keys() or not isinstance(mapping, dict) or not prefixes <= mapping.keys():
         raise ValueError('H4 scoped PR-DF requires fixed prefix inputs and exact PLAN mapper values')
-    if any(case['formula'] not in ('2nd', '4th(m5_best)') or case['K'] not in (2, 4, 6) for case in cases):
+    if any(case['formula'] not in ('2nd', '4th', '4th(m5_best)') or case['K'] not in (2, 4, 6) for case in cases):
         raise ValueError('Unsupported H4 scoped PR-DF formula or K')
     return {prefix: mapping[prefix] for prefix in sorted(prefixes)}
 
@@ -194,7 +194,7 @@ class FixedH4RawInputs:
         # and, for an adaptive case, the selected family's exact κ mapper.
         candidate = {key: cell[key] for key in ('id', 'system', 'method', 'formula', 'prefix', 'T',
                                                 'delta', 'q', 'R_outer', 'K')}
-        context = dict(physical_candidate=candidate, structure=provider.common.structure(candidate),
+        context = dict(physical_candidate=candidate, structure=provider.common.structure(candidate, allow_pr_yoshida=True),
                        binding=self.binding, split=spec['split'], law=spec['law'],
                        numerical_recipe=provider.numerical_recipe(spec['law']['source']))
         job = dict(kind=SCOPED_REQUEST, m=cell['m'], physical_context=context,

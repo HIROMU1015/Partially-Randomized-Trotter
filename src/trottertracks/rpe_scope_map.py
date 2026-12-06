@@ -51,6 +51,7 @@ def scope_axes(method_scope, horizons):
         for field, values in (
             ('p', scope.get('p_values')), ('L_D', scope.get('L_D_values')),
             ('formula', scope.get('formulas') or generation.get('formulas')),
+            ('K', scope['K'] if isinstance(scope.get('K'), list) else None),
             ('delta_pf', scope.get('requested_delta_pf_values')),
             ('delta_over_h', None if scope.get('requested_delta_pf_values') else
              scope.get('delta_over_h_values') or generation.get('delta_over_h_values')),
