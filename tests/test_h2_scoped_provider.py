@@ -224,7 +224,12 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch):
     assert canonical['q3_evaluation_policy'] == 'ADAPTIVE_BOUNDED_COUNT_SUPPORT_V2'
     assert canonical['pr_df_price_lowering'] == 'CONTROLLED_ZZ_CX_CRZ_CX_V1'
     shots = preview["applied"]["search"]["scaled_shots"]
-    assert shots["adaptive_bounds"] and len(allocation_menu(12, shots)) == 29
+    menu = allocation_menu(12, shots)
+    assert shots["adaptive_bounds"] and len(menu) == 29
+    common = tuple(11 + 4 * (12 - m) for m in range(13) for _ in ('X', 'Y'))
+    old_h2 = tuple(6 + 2 * (12 - m) for m in range(13) for _ in ('X', 'Y'))
+    assert [alias['k'] for alias in menu[common] if alias['kind'] == 'GRID'] == [0]
+    assert [alias['k'] for alias in menu[old_h2] if alias['kind'] == 'GRID'] == [-4]
     real_entry, real_worker = runner.load_provider(ROOT / backend.WORKER_DIR, plan["provider_contract"])
     assert (real_entry, real_worker) == (entry, worker)
     file = tmp_path / "adaptive.json"
