@@ -178,7 +178,9 @@ def balance_q3_horizons(items, proposal, *, estimate=None, leverage=None, on_lev
             available = grid_heads or list(lanes)
             quickest = min(scores[id(lanes[M][0])] for M in available)
             comparable = [M for M in available if scores[id(lanes[M][0])] <= 1.1 * quickest]
-            M = min(comparable, key=lambda M: (M is None, M, scores[id(lanes[M][0])]))
+            M = min(comparable, key=lambda M: (
+                q3_grid_level(proposal(lanes[M][0])) if grid_heads else 0,
+                scores[id(lanes[M][0])], M is None, M))
         yield lanes[M].popleft()
         if not lanes[M]:
             del lanes[M]

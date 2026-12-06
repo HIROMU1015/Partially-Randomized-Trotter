@@ -64,7 +64,7 @@ class TimingTests(unittest.TestCase):
                 self.assertTrue(finished.wait(3))
         self.assertIs(index.observations, updated)
 
-    def test_balanced_horizons_keep_k_order_and_prefer_smaller_M_for_close_times(self):
+    def test_balanced_horizons_keep_k_order_and_prefer_smaller_k_for_close_times(self):
         def candidate(M, k, shots, seconds):
             return dict(cost=shots, vector=(shots, shots) * (M + 1), seconds=seconds,
                         origin=dict(kind='RPE_SCALED_SHOTS_V1', balance_horizon_q3=True, M=M,
@@ -76,7 +76,7 @@ class TimingTests(unittest.TestCase):
         similar_smaller_M = candidate(7, 16, 21, 550)
         candidates = [heavy, short, shorter_k, similar_smaller_M]
         order = list(T.balance_q3_horizons(candidates, lambda row: row, estimate=lambda row: row['seconds']))
-        self.assertEqual(order, [similar_smaller_M, shorter_k, short, heavy])
+        self.assertEqual(order, [shorter_k, short, similar_smaller_M, heavy])
 
         unseen = candidate(6, 3, 10, None)
         order = list(T.balance_q3_horizons([heavy, unseen], lambda row: row,

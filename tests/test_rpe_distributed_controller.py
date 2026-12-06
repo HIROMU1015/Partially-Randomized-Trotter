@@ -630,6 +630,40 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(reply['eligibility_challenges'], [challenge])
         self.assertEqual(reply['assignments'], [])
 
+    def test_independent_readiness_and_dispatch_share_cross_horizon_timing(self):
+        ex = self.executor()
+        ex.local_pbs_horizon = {'deadline': time.monotonic() + 2400}
+        ex.q3_time_priority = True
+        ex.q3_priority_timings = SimpleNamespace(
+            refresh=lambda **_: None, estimate=lambda request, _profile: request['seconds'])
+        # The shot proxy prefers M=8, but the observed-time estimate favors
+        # M=9. The later k at M=9 cannot overtake its own head.
+        rows = {}
+        self.addCleanup(ex.state.tasks.clear)
+        for job, M, k, shots, seconds in (
+                ('heavy', 8, 19, 10, 100), ('later', 9, 15, 30, 20), ('light', 9, 12, 20, 50)):
+            request = dict(route={'kind': 'hchain_scoped_q3'}, seconds=seconds)
+            proposal = dict(vector=(shots, shots) * (M + 1), cost=shots,
+                            origin=dict(kind=S.RULE, M=M, balance_horizon_q3=True,
+                                        aliases=[dict(kind='GRID', k=k, divisor=4)]))
+            ex.state.tasks[job] = SimpleNamespace(
+                job=SimpleNamespace(name=job), status='QUEUED', rule=request['route'],
+                proposal=proposal, demand=True, owner=job, view=SimpleNamespace(method='PR_DF'),
+                enqueue=0, q3_timing_input=(request, None))
+            rows[job] = dict(job_id=job, state='QUEUED', method='PR_DF', request=request,
+                             request_sha256=job, eligibility={'eligible_host_ids': ['local']})
+
+        order = [task.job.name for task in ex._ready_queue(rows=rows)]
+        self.assertEqual(order, ['light', 'later', 'heavy'])
+        with patch.object(ex, '_fits_host_walltime', return_value=True), \
+             patch.object(ex, '_assignment', side_effect=lambda row, **_: dict(job_id=row['job_id'])), \
+             patch.object(ex.store, 'eligible', return_value=False), \
+             patch.object(ex.store, 'q3_readiness_rows', side_effect=lambda ids: {job: rows[job] for job in ids}), \
+             patch.object(ex.store, 'rows_for', side_effect=lambda ids: {job: rows[job] for job in ids}) as payloads:
+            checks = ex._independent_q3_challenge('local', {}, limit=1)
+        self.assertEqual(checks, [{'job_id': 'light'}])
+        payloads.assert_called_once_with(['light'])
+
     def test_preparation_skips_an_exact_inflight_check_and_refills_its_window(self):
         ex = object.__new__(DistributedExecutor)
         ex.distributed = {}

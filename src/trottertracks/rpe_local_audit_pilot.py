@@ -22,6 +22,7 @@ UNIFIED_ENV = 'RPE_PBS_LIVE_HEADROOM_SCHEDULING'
 LIVE_RETRY = 'pbs_live_memory_retry'
 LIVE_LAUNCH = 'pbs_live_memory_launch'
 PHASED_Q3 = 'pbs_phased_q3_launch'
+BALANCED_Q3_ORDER = 'balanced_q3_order'
 Q3_READY = 'Q3_READY_FOR_EXECUTE.json'
 Q3_PERMIT = 'Q3_EXECUTE_PERMIT.json'
 LIVE_BATCH_UNTIL = 'pbs_audit_live_batch_until'
@@ -313,6 +314,10 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
         preferred = sorted(demand, key=lambda row: (
             (row.get('seconds') or seconds_default)-row['age'],
             peaks.get(row['class'], {}).get('peak_rss_bytes', 0)))
+        # The controller already compares the next staged allocation of
+        # each M. Keep that order within Q3 while sharing slots with other work.
+        balanced = iter(row for row in demand if row.get(BALANCED_Q3_ORDER))
+        preferred = [next(balanced) if row.get(BALANCED_Q3_ORDER) else row for row in preferred]
         for row in preferred:
             if len(chosen) >= remaining_slots or not admission_budget:
                 break

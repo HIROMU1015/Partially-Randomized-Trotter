@@ -2885,22 +2885,29 @@ class DistributedExecutor(ConcurrentExecutor):
                                    and self.q3_priority_timings is not None) else []
             timed = balanced + single
             estimate = None
-            if timed and not probe_only and getattr(self, 'q3_time_priority', False):
+            if timed and getattr(self, 'q3_time_priority', False):
                 timing = self.q3_priority_timings
                 if timing is None:
                     estimate = lambda task: None
                 else:
                     timing.refresh(background=True)
-                    forecast_rows = (rows if rows is not None else
-                                     self.store.rows_for(queue[index].job.name for index in timed))
                     from .rpe_q3_timing import _q3_forecast_profile
+                    forecast_rows = rows
+                    if forecast_rows is None:
+                        forecast_rows = getattr(self, 'queue_snapshot_rows', {})
+                        if single:
+                            forecast_rows = {**forecast_rows, **self.store.rows_for(
+                                queue[index].job.name for index in single)}
 
                     def estimate(task):
                         row = forecast_rows.get(task.job.name)
-                        if row is None:
-                            return None
-                        profile = _q3_forecast_profile(row.get('eligibility') or {}, 'local')
-                        return timing.estimate(row['request'], profile)
+                        if row is not None:
+                            profile = _q3_forecast_profile(row.get('eligibility') or {}, 'local')
+                            return timing.estimate(row['request'], profile)
+                        # Readiness can rank new tasks before the next
+                        # dispatch snapshot without loading full queue rows.
+                        saved = getattr(task, 'q3_timing_input', None)
+                        return timing.estimate(*saved) if saved is not None else None
 
             evidence = getattr(self.state, 'q3_incumbent_leverage_evidence', {})
             diagnostics = {}
@@ -2911,7 +2918,7 @@ class DistributedExecutor(ConcurrentExecutor):
             for index, task in zip(balanced, balance_q3_horizons(
                     (queue[index] for index in balanced), lambda task: task.proposal, estimate=estimate,
                     leverage=candidate_evidence if evidence else None,
-                    on_leverage=diagnostics.update if evidence else None), strict=True):
+                    on_leverage=diagnostics.update if evidence and not probe_only else None), strict=True):
                 queue[index] = task
             if single:
                 for index, task in zip(single, balance_q3_horizons(
@@ -2919,7 +2926,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         leverage=candidate_evidence if evidence else None,
                         on_leverage=diagnostics.update if evidence else None), strict=True):
                     queue[index] = task
-            if evidence and timed:
+            if evidence and timed and not probe_only:
                 scored = [(index, queue[index], diagnostics[id(queue[index])])
                           for index in timed if id(queue[index]) in diagnostics]
                 if scored:
@@ -4487,6 +4494,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     if unified and fresh and type(cpus) is int and cpus > 0:
                         planned = dict(job=row['job_id'], **{'class': kind}, cpu=cpus,
                             age=max(0., now-task.enqueue), retry=(row.get('detail') or {}).get(AuditPilot.LIVE_RETRY))
+                        if getattr(self, 'q3_time_priority', False) and q3_horizon_lane(task.proposal) is not None:
+                            planned[AuditPilot.BALANCED_Q3_ORDER] = True
                         if (report.get(AuditPilot.PHASED_Q3) is True and not kind.startswith('preparation:')
                                 and self._may_interrupt_for_live_memory(row)):
                             planned[AuditPilot.PHASED_Q3] = True
@@ -6531,6 +6540,11 @@ class DistributedExecutor(ConcurrentExecutor):
             error=None, started=running, speculative=not demand, optional_price_validation=optional)
         decision = row.get('eligibility')
         task.supply_hosts = None if decision is None else frozenset(decision['eligible_host_ids'])
+        if getattr(self, 'q3_time_priority', False) and q3_horizon_lane(proposal) is not None:
+            from .rpe_q3_timing import _q3_forecast_profile
+            timing_request = {key: request[key] for key in (
+                'method', 'route', 'N_X', 'N_Y', 'optimizer_source', 'execution_profile') if key in request}
+            task.q3_timing_input = timing_request, _q3_forecast_profile(decision or {}, 'local')
         self.state.tasks[job] = task
         if running:
             self.state.active += 1

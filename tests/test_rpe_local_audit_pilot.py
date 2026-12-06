@@ -328,6 +328,14 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     assert tight['permits'] == ['prepared']
     assert tight['slots'] == 0
 
+    older = dict(candidates[0], age=600, **{Pilot.BALANCED_Q3_ORDER: True})
+    lighter = dict(job='light-q3', cpu=2, age=1, seconds=4, **{
+        'class': 'q3:PR_DF', Pilot.BALANCED_Q3_ORDER: True})
+    # The older Q3 would lead the worker's age-based order. The controller's
+    # cross-M order takes precedence, and an incompatible head can be skipped.
+    assert offer(120, demand=[lighter, older])['pbs_live_headroom']['jobs'] == ['light-q3', 'heavy']
+    assert offer(120, demand=[dict(lighter, cpu=30), older])['pbs_live_headroom']['jobs'] == ['heavy']
+
 
 @pytest.mark.parametrize('method', ['FULL_PF', 'PREPARATION:compile'])
 def test_live_memory_stop_requeues_same_request_multiple_times(tmp_path, monkeypatch, method):
