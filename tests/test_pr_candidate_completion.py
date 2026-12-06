@@ -471,22 +471,28 @@ def test_preparation_history_warms_round_keys_from_fixed_configuration_bytes(tmp
         'unrelated': dict(status='WAITING_INPUTS', configuration=dict(commit=commit, path='unrelated.json')),
     }}
 
-    def batch(reader, locators, *, timeout, fallback):
-        assert reader.root == str(tmp_path)
-        assert list(locators) == [dict(commit=commit, path='protected.json')]
-        assert timeout == 5 and not fallback
-        return [{'configuration': second_config}]
+    def batch(root, keys, *, timeout):
+        assert root == str(tmp_path) and timeout == 5
+        return {key: json.dumps({'configuration': second_config}).encode()
+                for key in keys if key == (commit, 'protected.json')}
 
     C._fixed_json_locator.cache_clear()
     try:
         with patch.object(C.subprocess, 'check_output', return_value=json.dumps(first_config).encode()):
             C._fixed_json_locator(str(tmp_path), commit, 'ready.json')
-        with patch.object(C, 'ROOT', tmp_path), patch.object(O, '_read_price_registry_batch', side_effect=batch):
+        with patch.object(C, 'ROOT', tmp_path), patch.object(O, '_read_git_blobs', side_effect=batch) as read_batch:
             comp.prefetch_preparation_history(stop_requested=lambda: False)
+            read_batch.assert_called_once_with(str(tmp_path), [(commit, 'protected.json')], timeout=5)
             with patch.object(C, '_fixed_json_locator', side_effect=AssertionError('config should be warm')):
                 assert C.fixed_physical_round_order(str(tmp_path), commit, 'ready.json', ()) == ((0, 2, 3),)
                 assert C.fixed_physical_round_order(str(tmp_path), commit, 'protected.json',
                                                     ('configuration',)) == ((0, 4, 5),)
+            missing = dict(configuration=dict(commit=commit, path='missing.json'))
+            possible = C.possible_physical_history(str(tmp_path), [*comp.state['records'].values(), missing],
+                                                    ((0, 4, 5),), lambda: None)
+            # Only a known mismatch can be excluded. An unreadable or legacy
+            # value must still go through the normal exact comparison.
+            assert list(possible) == [comp.state['records']['protected'], comp.state['records']['unrelated'], missing]
     finally:
         C._fixed_json_locator.cache_clear()
 
@@ -568,6 +574,30 @@ def test_saved_route_checks_can_be_limited_to_the_published_candidates(monkeypat
     checked.clear()
     assert comp.install_saved_routes(context, routes) == routes
     assert checked == ['existing', 'arriving']
+
+
+def test_df_route_reuses_checked_configuration_and_still_checks_mapper_source(tmp_path, monkeypatch):
+    comp = C.Completion.__new__(C.Completion)
+    comp.path = lambda _: tmp_path
+    comp.settings = {'df_max_width_source': 'fixed-mapper'}
+    configuration = dict(commit='a'*40, path='CONFIGURATION.json')
+    checked = dict(spec=dict(schedule_adapter='A_PR_DF_REQUESTED_MAX_WIDTH_V1', A_release='fixed-mapper'))
+    packet = dict(commit='a'*40, path='SIGNAL.json')
+    binding = dict(binding_id='binding', total_configuration_id='total')
+    view_commits = {tmp_path: 'view-head'}
+    monkeypatch.setattr(C, 'value', lambda _: checked)
+    expected = comp.common_route('PR_DF', 'fixed', configuration, packet, binding, view_commits=view_commits)
+
+    def unexpected_read(_):
+        pytest.fail('Route construction reopened the already checked fixed configuration')
+
+    monkeypatch.setattr(C, 'value', unexpected_read)
+    assert comp.common_route('PR_DF', 'fixed', configuration, packet, binding,
+                             view_commits=view_commits, checked_configuration=checked) == expected
+    comp.settings['df_max_width_source'] = 'different-mapper'
+    with pytest.raises(C.Held, match='MAX_WIDTH_SOURCE_NOT_SELECTED'):
+        comp.common_route('PR_DF', 'fixed', configuration, packet, binding,
+                          view_commits=view_commits, checked_configuration=checked)
 
 
 def test_df_metadata_prefers_completed_signals_over_new_plans():

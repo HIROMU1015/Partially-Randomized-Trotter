@@ -7978,6 +7978,7 @@ class DistributedExecutor(ConcurrentExecutor):
             if planned and not self._user_stop_requested():
                 claimed = self.store.claim(host,len(planned),value.get('cached_prefixes', []),list(planned),
                     host_fingerprints=fingerprints,assignment_details=details,expected=expected,timings=claim_timings)
+            last_poll, last_waits = getattr(s, 'dispatch_wait_observations', {}).get(host, (poll_started, {}))
             for row in claimed:
                 task, standby = planned[row['job_id']]
                 transition_task(s,task,'RUNNING'); task.started = True; task.speculative = not task.demand
@@ -7988,12 +7989,15 @@ class DistributedExecutor(ConcurrentExecutor):
                 s.by_method.setdefault(row['method'],Counter())['launched'] += 1
                 if task.speculative: s.metrics['speculative_launched'] += 1
                 standby_claimed += int(standby)
+                preceding_wait = last_waits.get(row['job_id'])
                 publications.append((row,task.view,dict(event='LAUNCH',job=row['job_id'],host_id=host,
                     attempt_id=row['attempt_id'],configuration=task.proposal['configuration_id'],
                     queue_wait_seconds=time.monotonic()-task.enqueue,active=s.active,demand=task.demand,
                     phase='ASSIGNED',pbs_standby=standby,
                     provider=(row['request'].get('preparation') or {}).get('provider'),
-                    eligible_hosts=(row['eligibility'] or {}).get('eligible_host_ids'))))
+                    eligible_hosts=(row['eligibility'] or {}).get('eligible_host_ids'),
+                    **({'previous_dispatch_wait': preceding_wait, 'previous_dispatch_wait_age_seconds':
+                        max(0., poll_started-last_poll)} if preceding_wait else {}))))
         if claim_status['busy']:
             for task in eligible:
                 if task.status == 'QUEUED':

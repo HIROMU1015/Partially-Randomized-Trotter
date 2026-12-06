@@ -21,11 +21,14 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), default=str).encode()).hexdigest()
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, compact=False):
     path = Path(path)
     temporary = path.with_name(path.name + '.tmp')
     with temporary.open('w') as output:
-        json.dump(value, output, indent=2, default=str)
+        if compact:
+            output.write(json.dumps(value, separators=(',', ':'), default=str))
+        else:
+            json.dump(value, output, indent=2, default=str)
         output.write('\n')
         output.flush()
         os.fsync(output.fileno())

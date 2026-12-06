@@ -453,6 +453,61 @@ def matching_physical_configuration(root, locator, rounds, contract):
     return physical_evaluation_contract(value(locator)) == contract
 
 
+def _history_locator_key(root, locator):
+    commit, path = locator.get('commit'), locator.get('path')
+    selector = locator.get('selector', ())
+    if (isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit)
+            and isinstance(path, str) and not any(c in path for c in '\r\n\x00')
+            and isinstance(selector, (tuple, list)) and all(type(key) in (str, int) for key in selector)):
+        return root, commit, path, tuple(selector)
+    return None
+
+
+def _warm_history_orders(root, keys):
+    from .rpe_method_optimizer import _read_git_blobs
+
+    with _fixed_locator_lock:
+        missing = {key: _fixed_locator_cache.get(key[:3]) for key in keys if key not in _prefetched_round_orders}
+    if not missing:
+        return 0
+    try:
+        blobs = _read_git_blobs(root, [key[1:3] for key, raw in missing.items() if raw is None], timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0  # The original exact lookup handles unavailable input on demand.
+    orders = {}
+    for identity, raw in missing.items():
+        if raw is None:
+            raw = blobs.get(identity[1:3])
+        if raw is None:
+            continue
+        try:
+            document = _select_locator_value(raw, {'selector': identity[-1]})
+            orders[identity] = physical_round_order(document)
+        except (ValueError, TypeError, KeyError, IndexError):
+            continue  # A bad entry cannot be used to rule out exact equality.
+    with _fixed_locator_lock:
+        _prefetched_round_orders.update(orders)
+        while len(_prefetched_round_orders) > 4096:
+            _prefetched_round_orders.pop(next(iter(_prefetched_round_orders)))
+    return len(orders)
+
+
+def possible_physical_history(root, records, rounds, check_stop):
+    """Reject only differing orders read from immutable blobs, retaining priority."""
+    from itertools import islice
+
+    pending = iter(records)
+    while batch := list(islice(pending, 16)):
+        check_stop()
+        keys = [_history_locator_key(root, record['configuration']) for record in batch]
+        _warm_history_orders(root, (key for key in keys if key is not None))
+        with _fixed_locator_lock:
+            orders = [_prefetched_round_orders.get(key) for key in keys]
+        for record, order in zip(batch, orders, strict=True):
+            if order is None or order == rounds:
+                yield record
+
+
 class Held(Exception):pass
 
 
@@ -2066,18 +2121,23 @@ class Completion:
             began = time.monotonic()
             next_stop_check = began
 
-            def matches_history(previous):
+            def check_history_stop():
                 nonlocal next_stop_check
                 now = time.monotonic()
                 if now >= next_stop_check:
                     if metadata_stopped():
                         raise PreparationYield('CONFIGURATION_HISTORY')
                     next_stop_check = now + 0.5
+
+            def matches_history(previous):
+                check_history_stop()
                 return matching_physical_configuration(fixed_root, previous['configuration'], rounds, physical)
 
-            twin=next((old for old in records
-                if old is not rec and old.get('method')==request['method']and old.get('status')=='READY_FOR_SEARCH'
-                and old.get('configuration') and matches_history(old)),None)
+            comparable = [old for old in records if old is not rec and old.get('method') == request['method']
+                          and old.get('configuration')]
+            ready_history = (old for old in comparable if old.get('status') == 'READY_FOR_SEARCH')
+            twin = next((old for old in possible_physical_history(fixed_root, ready_history, rounds, check_history_stop)
+                         if matches_history(old)), None)
             if twin is not None:
                 self.log(event='STAGE_TIMING', stage='configuration_history', method=request['method'],
                          key=rec['key'], seconds=time.monotonic()-began, reused=True)
@@ -2095,10 +2155,9 @@ class Completion:
                 return (original_record(twin,original_key) or
                         (twin.get('status')=='HELD_WITH_REASON' and not twin.get('scientific_failure')
                          and twin.get('reason')=='PRIOR_PHYSICAL_PREPARATION_FAILED_NO_AUTOMATIC_RETRY:'+original_key))
-            failed_twin=next((old for old in records
-                if old is not rec and old.get('method')==request['method']and preparation_retry_protected(old)
-                and not repaired_twin(old)
-                and old.get('configuration') and matches_history(old)),None)
+            protected_history = (old for old in comparable if preparation_retry_protected(old) and not repaired_twin(old))
+            failed_twin = next((old for old in possible_physical_history(fixed_root, protected_history, rounds, check_history_stop)
+                                if matches_history(old)), None)
             self.log(event='STAGE_TIMING', stage='configuration_history', method=request['method'],
                      key=rec['key'], seconds=time.monotonic()-began, reused=False)
             if failed_twin is not None:
@@ -3718,10 +3777,12 @@ class Completion:
             price_source=result['price_source'],holdout_source=dict(commit=commit,path=rel(check)),
             inputs_source=plan_source,calibration_compile_axes=[],probe_compile_axes_planned=new_probe_axes)
 
-    def common_route(self,method,cid,configuration,packet,binding, *, view_commits=None):
-        """The same fixed worker/contract for newly prepared and saved candidates."""
+    def common_route(self,method,cid,configuration,packet,binding, *, view_commits=None, checked_configuration=None):
+        """Bind the fixed worker, reusing the configuration decoded from its locator."""
         view=self.path('B_VIEW') if method=='PR_PAULI'else self.path('DF_Q3_VIEW')
-        maximum=self.max_width_source(configuration) if method=='PR_DF' else None
+        maximum = None
+        if method == 'PR_DF':
+            maximum = self.max_width_source(configuration if checked_configuration is None else checked_configuration)
         if view_commits is None:
             view_commits = {}
         if view not in view_commits:
@@ -3807,55 +3868,20 @@ class Completion:
     def prefetch_preparation_history(self, *, stop_requested):
         """Warm schedule comparisons from immutable configuration blobs in batches."""
         from itertools import islice
-        from types import SimpleNamespace
-        from .rpe_method_optimizer import _read_price_registry_batch
 
         root = str(ROOT.resolve())
         with self.lock:
             history = list(self.state['records'].values())
-        locators = {}
+        keys = {}
         for record in history:
             if record['status'] != 'READY_FOR_SEARCH' and not preparation_retry_protected(record):
                 continue
-            locator = record.get('configuration') or {}
-            commit, path = locator.get('commit'), locator.get('path')
-            selector = tuple(locator.get('selector') or ())
-            if (not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit)
-                    or not isinstance(path, str) or any(c in path for c in '\r\n\x00')
-                    or any(type(key) not in (str, int) for key in selector)):
-                continue
-            identity = (root, commit, path, selector)
-            if identity not in _prefetched_round_orders:
-                locators[identity] = locator
-        reader = SimpleNamespace(root=root, commit=lambda fixed: fixed, read=value)
-        pending = iter(locators.items())
+            if (identity := _history_locator_key(root, record.get('configuration') or {})) is not None:
+                keys[identity] = None
+        pending = iter(keys)
         began, warmed = time.monotonic(), 0
         while not stop_requested() and (batch := list(islice(pending, 16))):
-            try:
-                with _fixed_locator_lock:
-                    cached = {identity: _fixed_locator_cache.get(identity[:3]) for identity, _ in batch}
-                # Bound optional warming so STOP never joins a long Git scan.
-                missing = [dict(commit=locator['commit'], path=locator['path'])
-                           for identity, locator in batch if cached[identity] is None]
-                documents = _read_price_registry_batch(reader, missing, timeout=5, fallback=False) if missing else []
-                if len(documents) != len(missing):
-                    continue
-                unread = iter(documents)
-                orders = {}
-                for identity, _ in batch:
-                    raw = cached[identity]
-                    document = next(unread) if raw is None else json.loads(raw)
-                    for key in identity[-1]:
-                        document = document[key]
-                    orders[identity] = physical_round_order(document)
-            except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
-                continue  # Foreground exact lookup still enforces the same checks.
-            with _fixed_locator_lock:
-                for identity, order in orders.items():
-                    if len(_prefetched_round_orders) >= 4096:
-                        _prefetched_round_orders.pop(next(iter(_prefetched_round_orders)))
-                    _prefetched_round_orders[identity] = order
-                warmed += len(orders)
+            warmed += _warm_history_orders(root, batch)
         self.log(event='CONFIGURATION_HISTORY_WARMED',entries=warmed,seconds=time.monotonic()-began)
 
     def prefetch_install_inputs(self, records, workers, candidates=()):
@@ -4230,7 +4256,8 @@ class Completion:
             if rec['prices'] is None and prior_price.get('prices') is not None:
                 cand.update(prior_price)
             context['expected'][cid]=dict(configuration_id=cid,binding_id=binding['binding_id'],total_configuration_id=binding['total_configuration_id'])
-            rule=self.common_route(method,cid,configuration,packet,binding,view_commits=view_commits)
+            rule=self.common_route(method,cid,configuration,packet,binding,view_commits=view_commits,
+                                   checked_configuration=carrier)
             if screening:
                 cand['closure_screening_rounds']=screening
                 rule['closure_screening_rounds']=screening

@@ -42,6 +42,7 @@ if hasattr(sys, 'set_int_max_str_digits'):
 
 STATES = {'ASSIGNED', 'STARTING', 'RUNNING', 'UNKNOWN', 'COMPLETED_PENDING_TRANSFER', 'TRANSFERRED', 'SUPERSEDED'}
 TERMINAL_RESOURCE_VERSION = 3
+Q3_READINESS_CACHE_ENV = 'RPE_Q3_READINESS_CACHE_DIRECTORY'
 
 
 def pbs_backfill_tuning_path(work, job):
@@ -440,8 +441,14 @@ def _adapter_command(profile, attempt, mode, output):
             return [profile['interpreter'], '-B', str(root / 'scripts/run_rpe_preparation_job.py'),
                     '--assignment', str(saved_assignment), '--profile', str(Path(attempt)/'WORKER_PROFILE.json'),
                     '--task-root', str(attempt), '--output', str(output), '--mode', mode]
-    adapter = validate_adapter_profile(profile)
-    if profile.get('runtime_checks') and check_runtime_profile(profile)['status'] != 'PASS':
+    cache_options = {}
+    if directory := os.environ.get(Q3_READINESS_CACHE_ENV):
+        from .rpe_readiness_io import ReadinessObservationCache
+        cache_options['readiness_cache'] = ReadinessObservationCache(directory)
+    # Share stat-bound file observations with readiness and the other adapter
+    # modes. HEAD and interpreter/AST checks still run before each mode.
+    adapter = validate_adapter_profile(profile, **cache_options)
+    if profile.get('runtime_checks') and check_runtime_profile(profile, **cache_options)['status'] != 'PASS':
         raise ValueError('Fixed execution runtime AST guard did not pass')
     root = Path(adapter['root'] if adapter else profile['root'])
     command = [profile['interpreter'], '-B', str(root / 'scripts/run_rpe_optimizer_q3_job.py'),
@@ -485,6 +492,7 @@ def _run_adapter(profile, attempt, mode, output):
         except (OSError, ValueError, KeyError, TypeError):
             pass
     env = PBSAttempt.adapter_environment(owner, profile if profile.get('library_threads') is not None else None)
+    env.pop(Q3_READINESS_CACHE_ENV, None)
     if pilot:
         env[AuditPilot.TAG] = pilot['attempt_id']
     save_stop_timing = None
@@ -1534,8 +1542,12 @@ class Worker:
         # narrowly scoped launcher that deliberately rejects worker scripts.
         command = [sys.executable, '-B', str(Path(__file__).resolve().parents[2] / 'scripts/run_rpe_q3_worker.py'),
                    '--supervise-attempt', str(attempt)]
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+        env.pop(Q3_READINESS_CACHE_ENV, None)
+        if cache := getattr(self, '_native_readiness_cache', None):
+            env[Q3_READINESS_CACHE_ENV] = str(cache.directory)
         with (attempt / 'WORKER_SUPERVISOR.log').open('a') as log:
-            process = subprocess.Popen(command, cwd=profile['root'], env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
+            process = subprocess.Popen(command, cwd=profile['root'], env=env,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             self.processes[attempt] = process
         exclusive(attempt / 'SUPERVISOR_LAUNCH.json', dict(pid=process.pid, epoch=time.time()))

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the complete common optimizer against an existing fixed PBS checkout."""
 import json
+import os
 import runpy
 from pathlib import Path
 import subprocess
@@ -51,6 +52,12 @@ def main():
                               entry=entry, imports=[m.__name__ for m in modules],
                               controller_rollover_protocol=rpe_pbs_attempt_control.CONTROLLER_ROLLOVER_PROTOCOL)))
         return
+    if (entry == 'run_rpe_schedule_search.py'
+            and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+            and os.environ.get('RPE_PBS_Q3_ALLOCATION_DIR') and os.environ.get('PBS_JOBID')):
+        # Use the H-chain worker's shared admission in the fixed PBS width entry.
+        from trottertracks.rpe_local_audit_pilot import UNIFIED_ENV
+        os.environ.setdefault(UNIFIED_ENV, '1')
     from trottertracks import rpe_pbs_attempt_control as attempt_control
     from trottertracks.rpe_q3_store import QueueConnectionBusy
     try:

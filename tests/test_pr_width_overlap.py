@@ -85,11 +85,25 @@ def records(path):
 
 
 class WidthOverlap(unittest.TestCase):
-    def test_independent_width_startup_launches_q3_before_remaining_routes_finish(self):
+    def test_independent_pbs_width_checkpoint_preserves_exact_state(self):
+        with tempfile.TemporaryDirectory(prefix='pr-width-compact-state-') as tmp:
+            driver = E.WidthDriver.__new__(E.WidthDriver)
+            driver.state_file = Path(tmp)/'KAPPA_STATE.json'
+            driver.state = dict(points=[dict(kappa=Fraction(7, 13), status='EVALUATED')],
+                                q3_launched={'PR_DF': 3}, stop=dict(reason='USER_REQUESTED_STOP'))
+            driver.save()
+            ordinary = driver.state_file.read_bytes()
+            with (patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION': '1'}),
+                  patch.object(E, 'COMMON_CONTROLLER_SOURCE', 'controller-release')):
+                driver.save()
+            compact = driver.state_file.read_bytes()
+            self.assertLess(len(compact), len(ordinary))
+            self.assertEqual(json.loads(compact), json.loads(ordinary))
+
+    def test_independent_width_startup_keeps_preparing_and_publishes_to_the_first_selector(self):
         from contextlib import closing
         from copy import deepcopy
         import sqlite3
-        from trottertracks.rpe_preparation_round import ReadySnapshotSource
 
         with tempfile.TemporaryDirectory(prefix='pr-width-start-ready-') as tmp:
             args, Driver, _ = setup(tmp, True)
@@ -102,7 +116,10 @@ class WidthOverlap(unittest.TestCase):
             spec['max_new_q3_per_method'] = dict.fromkeys(spec['methods'], 'UNLIMITED')
             F.write(spec_path, spec)
             remaining_installed = threading.Event()
-            remaining_published = threading.Event()
+            prepared = threading.Event()
+            startup_launched = threading.Event()
+            prepared_during_startup = threading.Event()
+            first_selector_arrivals = []
 
             class StartupDriver(Driver):
                 def __init__(self, args):
@@ -129,23 +146,47 @@ class WidthOverlap(unittest.TestCase):
                     options = {k: v for k,v in active_spec['executor'].items() if k != 'distributed'}
                     executor, optimize = super().cycle_executor(
                         routes, expected, problem, dict(active_spec,executor=options), budgets)
+                    finish = executor._finished
+
+                    def finish_first_q3(task, code, started):
+                        if task.proposal['configuration_id'] == self.owned_request['configuration_id']:
+                            if prepared.wait(5):
+                                prepared_during_startup.set()
+                        finish(task, code, started)
+
+                    executor._finished = finish_first_q3
 
                     def observed(*args, **kwargs):
-                        result = optimize(*args, **kwargs)
-                        source = kwargs.get('ready_source')
-                        if isinstance(source, ReadySnapshotSource):
-                            deadline = time.monotonic()+5
-                            while True:
-                                with source.lock:
-                                    if getattr(self, 'late_configuration_id', None) in source.sent:
-                                        break
-                                if time.monotonic() >= deadline:
-                                    raise AssertionError('Remaining routes were not published to the startup selector')
-                                time.sleep(.01)
-                            remaining_published.set()
-                        return result
+                        if not startup_launched.is_set():
+                            startup_launched.set()
+                            source = kwargs['ready_source']
+                            subscribe = source.subscribe
+
+                            def track_arrivals(*args):
+                                pending, take = subscribe(*args)
+
+                                def observed_take():
+                                    arrivals, saved = take()
+                                    first_selector_arrivals.extend(row['configuration_id'] for row in arrivals)
+                                    return arrivals, saved
+
+                                return pending, observed_take
+
+                            source.subscribe = track_arrivals
+                        return optimize(*args, **kwargs)
 
                     return executor, observed
+
+                def complete_points(self, stop_requested=None, announce_ready=None, **options):
+                    def observe(method, record):
+                        if method == 'PR_PAULI':
+                            self.ordinary_configuration_id = record['configuration_id']
+                            announce_ready(method, record)
+                            prepared.set()
+                        else:
+                            announce_ready(method, record)
+
+                    return super().complete_points(stop_requested=stop_requested, announce_ready=observe, **options)
 
                 def batch(self, prepare_during=False):
                     comp = self.completion_api()
@@ -165,6 +206,7 @@ class WidthOverlap(unittest.TestCase):
                             request = deepcopy(next(record['request'] for record in candidates
                                                     if record['request']['method'] == 'PR_DF'))
                             request['design']['delta_pf'] = E.O.enc(F.KS._frac(.05))
+                            request['design']['kappa'] = '2'
                             comp.state['price_received'] = True
                             late = comp.complete(request)
                             self.late_configuration_id = late['configuration_id']
@@ -178,8 +220,15 @@ class WidthOverlap(unittest.TestCase):
             with patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION': '1'}):
                 driver = call(args, StartupDriver)
             self.assertTrue(remaining_installed.is_set())
-            self.assertTrue(remaining_published.is_set())
-            self.assertTrue(list(driver.run.glob('jobs/PR_DF/*/OUTCOME.json')))
+            self.assertTrue(prepared_during_startup.is_set())
+            self.assertEqual(first_selector_arrivals.count(driver.late_configuration_id), 1)
+            self.assertEqual(first_selector_arrivals.count(driver.ordinary_configuration_id), 1)
+            requests = [json.loads(path.read_text())['configuration_id']
+                        for path in driver.run.glob('jobs/*/*/REQUEST.json')]
+            self.assertEqual(requests.count(driver.late_configuration_id), 1)
+            self.assertEqual(requests.count(driver.ordinary_configuration_id), 1)
+            self.assertEqual(sum(row['event'] == 'EXECUTOR_START'
+                                 for row in records(driver.run/'PROGRESS.jsonl')), 1)
             phases = records(driver.run/'DRIVER_PROGRESS.jsonl')
             stages = [r['stage'] for r in phases if r['event'] == 'PBS_WIDTH_STARTUP_TIMING']
             self.assertLess(stages.index('ready_route_seed'), stages.index('executor'))
@@ -295,6 +344,17 @@ class WidthOverlap(unittest.TestCase):
             marker = run/'STOP_REQUESTED.json'
             pending = run/E.ROLLOVER_WIDTH_REPORT
             original = E.K.CLI.make_executor
+            checkpoints = []
+
+            class RolloverDriver(Driver):
+                def save(self):
+                    super().save()
+                    if 'q3_launched' in self.state:
+                        checkpoints.append(json.loads(self.state_file.read_bytes()))
+
+                def save_deferred_width_report(self, result):
+                    self.asserted_saved_stop = E.O.load_json(self.state_file)['stop']['reason']
+                    super().save_deferred_width_report(result)
 
             def make_executor(*args, **kwargs):
                 executor, optimize = original(*args, **kwargs)
@@ -312,7 +372,7 @@ class WidthOverlap(unittest.TestCase):
 
             with (patch.dict(os.environ, {CONTROLLER_ROLLOVER_ENV: str(run)}),
                   patch.object(E.K.CLI, 'make_executor', side_effect=make_executor)):
-                predecessor = call(args, Driver)
+                predecessor = call(args, RolloverDriver)
             self.assertTrue(pending.is_file())
             self.assertFalse((run/'ROUND_RESULT.json').exists())
             phases = records(run/'ROUND_STAGES.jsonl')
@@ -321,6 +381,8 @@ class WidthOverlap(unittest.TestCase):
             state = json.loads(predecessor.state_file.read_text())
             launched = state['q3_launched']['PR_DF']
             self.assertGreater(launched, 0)
+            self.assertEqual(predecessor.asserted_saved_stop, 'USER_REQUESTED_STOP')
+            self.assertEqual(checkpoints, [state])
             outcomes = {path: path.read_bytes() for path in run.glob('jobs/*/*/OUTCOME.json')}
             self.assertTrue(outcomes)
 
@@ -345,16 +407,25 @@ class WidthOverlap(unittest.TestCase):
             args,Driver,observations=setup(tmp,True)
             checkpoints = []
             original_log = Driver.log
+            original_save = Driver.save
+            completed_batch_saves = []
+
+            def save(driver):
+                if 'q3_launched' in driver.state and 'stop' not in driver.state:
+                    completed_batch_saves.append(driver.state['cycle'])
+                return original_save(driver)
+
             def observe(driver, **row):
                 if row['event'] in ('INPUTS_START', 'INPUTS_END'):
                     info = driver.state_file.stat()
                     checkpoints.append((row['event'], info.st_ino, info.st_mtime_ns))
                 return original_log(driver, **row)
-            with patch.object(Driver, 'log', observe):
+            with patch.object(Driver, 'log', observe), patch.object(Driver, 'save', save):
                 d=call(args,Driver)
             self.assertTrue(checkpoints)
             self.assertEqual(checkpoints[1::2], [('INPUTS_END', inode, mtime)
                 for _, inode, mtime in checkpoints[::2]])
+            self.assertEqual(completed_batch_saves, [1])
             self.assertCountEqual(observations['waited'],['PR_PAULI','PR_DF'])
             self.assertTrue(any(t!=threading.get_ident()for t in observations['threads']))
             queue=records(d.run/'PROGRESS.jsonl')

@@ -325,8 +325,14 @@ def plan_adaptive_kappa(families, points, policy):
                             waiting=unresolved)
     limit = settings(policy)['per_decision']
     from itertools import zip_longest
-    choices = [proposal for wave in zip_longest(*scheduled)
-               for proposal in wave if proposal is not None][:limit]
+    ordered = [proposal for wave in zip_longest(*scheduled)
+               for proposal in wave if proposal is not None]
+    choices = ordered[:limit]
+    if policy.get('stream_initial_candidates') is True:
+        # These seeds are determined without any Q3 result. Preserve the
+        # ordinary decision prefix and leave adaptive refinements within it.
+        choices.extend(p for p in ordered[limit:] if p['reason'] == 'INITIAL_ABSOLUTE_KAPPA'
+                       and kappa_allowed(policy, p['kappa']))
     stop = None if choices else 'WAIT_FOR_PENDING' if any(r['waiting'] for r in reports.values()) else 'RULE_EXHAUSTED'
     return choices, [dict(p, decision=p['reason']) for p in choices], dict(
         families=reports, global_best=min(costs, default=None), stop=stop)

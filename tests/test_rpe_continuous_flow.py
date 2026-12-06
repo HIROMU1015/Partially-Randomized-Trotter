@@ -291,6 +291,41 @@ def test_late_width_plan_uses_remaining_allowance_and_saves_before_publication()
     driver.save.assert_called_once()
 
 
+def test_independent_adaptive_plan_streams_initial_points_without_expanding_refinement(monkeypatch):
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+    driver = make_width_fixture([], object())
+    driver.rule_stop = driver.live_ready_refill = True
+    driver.wide = dict(adaptive_absolute_kappa=True, per_decision=2)
+    driver.spec.update(executor=dict(distributed=dict(preparation={'enabled': True})),
+                       max_new_q3_per_method={'PR_DF': 'UNLIMITED'})
+    driver.state.update(history=[], families={
+        name: dict(method='PR_DF', L_D=ld, formula='2nd', K=2, requested_delta_pf='1',
+                   status='READY_METADATA') for name, ld in [('a', 1), ('b', 2), ('c', 3)]})
+    driver.state['points'] = [
+        dict(method='PR_DF', family='b', kappa='2', status='HELD', reason='FIXED_HOLD'),
+        *(dict(method='PR_DF', family='c', kappa=str(k), status='EVALUATED',
+               adaptive_grid_status='FEASIBLE', best=10-k) for k in (1, 2, 4)),
+    ]
+    original = deepcopy(driver.state)
+
+    driver.spec['max_new_q3_per_method']['PR_DF'] = 3
+    bounded, _ = driver.plan()
+    assert [(p['family'], p['kappa']) for p in bounded] == [('a', 1), ('b', 1)]
+
+    driver.state = original
+    driver.spec['max_new_q3_per_method']['PR_DF'] = 'UNLIMITED'
+    proposals, _ = driver.plan()
+    assert proposals[:2] == bounded
+    assert [(p['family'], p['kappa']) for p in proposals] == [
+        ('a', 1), ('b', 1), ('a', 2), ('b', 4), ('a', 4),
+    ]
+    assert {p['reason'] for p in proposals} == {'INITIAL_ABSOLUTE_KAPPA'}
+    assert driver.state['points'][0]['reason'] == 'FIXED_HOLD'
+    assert driver.wide['per_decision'] == 2
+    resumed, _ = driver.plan()
+    assert not any(p['reason'] == 'INITIAL_ABSOLUTE_KAPPA' for p in resumed)
+
+
 def test_accepted_return_reenters_same_wave_while_peer_is_still_running():
     from contextlib import nullcontext
     peer=threading.Event()

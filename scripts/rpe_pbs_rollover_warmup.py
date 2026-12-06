@@ -45,6 +45,24 @@ def history_files(part, settings):
         yield previous/'distributed/QUEUE.sqlite3'
 
 
+def warm_width_route_inputs(root, part):
+    from run_rpe_schedule_search import startup_q3_requests
+    from trottertracks.rpe_q3_coordinator import input_hashes
+
+    # Check the same small cohort size as the width controller's startup
+    # installer. The Git pages are shared with the successor, which still
+    # checks its current queue and validates its routes.
+    cache = {}
+    warmed = 0
+    for request in startup_q3_requests(part, warmup_limit=8) or ():
+        try:
+            checked = input_hashes(root, request, cache=cache)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            continue
+        warmed += bool(checked)
+    return warmed
+
+
 def warmup(allocation, job, host, source):
     assignment.on_compute_node()
     root = allocation.parent.parent
@@ -111,7 +129,11 @@ def warmup(allocation, job, host, source):
     # This is the ordinary catalog cache, with its own content key and atomic
     # publication. A controller seeing a miss still rebuilds normally.
     load_catalog_cached(fixed, problem, part/'preparation/saved-catalog')
-    return dict(status='WARMED', part=part.name, catalog=True)
+    report = dict(status='WARMED', part=part.name, catalog=True)
+    if (part/'distributed/QUEUE.sqlite3').is_file():
+        os.environ['GIT_NO_LAZY_FETCH'] = '1'
+        report['route_inputs_warmed'] = warm_width_route_inputs(fixed, part)
+    return report
 
 
 if __name__ == '__main__':

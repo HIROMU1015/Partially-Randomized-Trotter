@@ -72,6 +72,30 @@ def finish(worker, timeout=8):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_adapter_modes_reuse_fixed_file_observations_and_detect_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root/'readiness'
+            cache.mkdir()
+            adapter = root/'adapter.py'
+            adapter.write_bytes(b'fixed input')
+            commit = 'a'*40
+            profile = dict(root=str(root), interpreter=sys.executable, adapter_root=str(root), route_views={},
+                           adapter_manifest=dict(commit=commit,
+                                                 files={adapter.name: hashlib.sha256(b'fixed input').hexdigest()}))
+            with (patch.dict(os.environ, {W.Q3_READINESS_CACHE_ENV: str(cache)}),
+                  patch('trottertracks.rpe_readiness_io.time.time_ns',
+                        return_value=adapter.stat().st_ctime_ns + 2_000_000_000),
+                  patch.object(W.subprocess, 'check_output', return_value=commit+'\n')):
+                W._adapter_command(profile, root, 'dry-check', root/'dry')
+                observations = {path: path.stat().st_mtime_ns for path in cache.glob('*.json')}
+                self.assertTrue(observations)
+                W._adapter_command(profile, root, 'execute', root)
+                self.assertEqual(observations, {path: path.stat().st_mtime_ns for path in observations})
+                adapter.write_bytes(b'changed fixed input')
+                with self.assertRaisesRegex(ValueError, 'Adapter SOURCE hash differs'):
+                    W._adapter_command(profile, root, 'execute', root)
+
     def test_exclusive_launch_marker_publishes_only_complete_json(self):
         from trottertracks import _pipeline_pbs_q3_worker as packaged
 

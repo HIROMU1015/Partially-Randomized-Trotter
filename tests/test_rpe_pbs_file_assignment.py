@@ -2056,6 +2056,37 @@ def test_rollover_history_warmup_reads_only_ended_sealed_paths(tmp_path, monkeyp
     assert sealed.read_bytes() == b'test' * 16
 
 
+@pytest.mark.parametrize(('entry', 'independent', 'allocation', 'requested', 'expected'), [
+    ('run_rpe_schedule_search.py', '1', 'allocation', None, '1'),
+    ('run_rpe_schedule_search.py', '1', 'allocation', '0', '0'),
+    ('run_rpe_schedule_search.py', '1', None, None, None),
+    ('run_rpe_schedule_search.py', '0', 'allocation', None, None),
+    ('run_rpe_method_optimizer.py', '1', 'allocation', None, None),
+])
+def test_shared_headroom_default_is_limited_to_allocated_independent_width_search(
+        tmp_path, monkeypatch, entry, independent, allocation, requested, expected):
+    import os
+    import run_rpe_pbs_controller as controller
+    from trottertracks import rpe_controller_context
+    from trottertracks.rpe_local_audit_pilot import UNIFIED_ENV
+
+    monkeypatch.setenv('PBS_JOBID', 'original')
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', independent)
+    for name, value in (('RPE_PBS_Q3_ALLOCATION_DIR', allocation), (UNIFIED_ENV, requested)):
+        monkeypatch.setenv(name, value if value is not None else '')
+        if value is None:
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(controller.sys, 'argv', [str(controller.ROOT), str(tmp_path), 'a'*40, entry])
+    monkeypatch.setattr(controller.sys, 'path', list(sys.path))
+    monkeypatch.setattr(rpe_controller_context, 'bind', lambda *_: None)
+    monkeypatch.setattr(controller.subprocess, 'check_output', lambda *a, **k: 'a'*40+'\n')
+    targets = []
+    monkeypatch.setattr(controller.runpy, 'run_path', lambda path, **_: targets.append(Path(path).name))
+    controller.main()
+    assert targets == [entry]
+    assert os.environ.get(UNIFIED_ENV) == expected
+
+
 def test_rollover_warmup_requires_the_original_live_allocation(tmp_path, monkeypatch):
     import rpe_pbs_rollover_warmup as warmup
 
@@ -2100,6 +2131,34 @@ def test_rollover_warmup_uses_original_h4_catalog_cache(tmp_path, monkeypatch):
             status='WARMED', part='package', catalog=True)
         load.assert_called_once_with(search, problem, part/'preparation/saved-catalog')
     assert sorted(p.name for p in part.iterdir()) == ['BLOCK_STATUS.json', 'PROBLEM.json', 'ROUND.json']
+
+
+def test_width_rollover_warms_owned_routes_and_a_bounded_queue(tmp_path, monkeypatch):
+    import rpe_pbs_rollover_warmup as warmup
+    from trottertracks import rpe_q3_coordinator
+
+    part = tmp_path/'part'
+    queue = part/'distributed'/'QUEUE.sqlite3'
+    queue.parent.mkdir(parents=True)
+    with sqlite3.connect(queue) as db:
+        db.execute('CREATE TABLE jobs(method, request, state, detail, attempt_id, enqueued_epoch, job_id)')
+        db.executemany('INSERT INTO jobs VALUES(?,?,?,?,?,?,?)', [
+            ('PR_DF', json.dumps(dict(method='PR_DF', request_id=f'queued{i}')), 'QUEUED', '{}', None, i, f'queued{i}')
+            for i in range(10)] + [('PR_DF', json.dumps(dict(method='PR_DF', request_id='owned')),
+                                   'RUNNING', '{}', 'attempt', 10, 'owned')])
+    seen = []
+    caches = []
+
+    def input_hashes(root, request, cache):
+        assert root == tmp_path
+        seen.append(request['request_id'])
+        caches.append(cache)
+        return [{'sha256': 'fixed'}]
+
+    monkeypatch.setattr(rpe_q3_coordinator, 'input_hashes', input_hashes)
+    assert warmup.warm_width_route_inputs(tmp_path, part) == 8
+    assert seen == ['owned', *(f'queued{i}' for i in range(7))]
+    assert all(cache is caches[0] for cache in caches)
 
 
 @pytest.mark.parametrize('hosts',[('pbs-a',),('pbs-a','pbs-b')])
