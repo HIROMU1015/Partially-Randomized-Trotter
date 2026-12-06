@@ -1215,6 +1215,69 @@ def test_replaced_accepted_attempt_and_incomplete_coverage(tmp_path, monkeypatch
     assert saved['termination'] is None and saved['export_hold']=='QUEUE_UNAVAILABLE'
 
 
+@pytest.mark.parametrize('case', ['ended','wrong-job','result','stop','locked'])
+def test_user_stopped_q3_recovers_only_the_matching_scheduler_ended_attempt(tmp_path,monkeypatch,case):
+    import fcntl
+    import rpe_pbs_release_interruption as recovery
+    from test_rpe_q3_technical_recovery import assignment as make_attempt
+
+    run, packet, _ = prepare(tmp_path,monkeypatch,hosts=HOSTS[:1])
+    plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _, _, [(_,_,_,spec,root)] = assignment.selected_packets(packet)
+    host = spec['profile']['host_id']
+    token = spec['token']
+    physical = 'f'*32
+    previous = {host:token}
+    old = root/'allocations'/token
+    job_id = '7.fixture'
+    put(old/'SPEC.json',spec)
+    put(old/'PILOT.json',dict(managed_host=host,token=physical))
+    put(old/'SESSION_START.json',dict(job_id=job_id))
+    put(old/'ALLOCATION.json',dict(job_id=job_id))
+    put(old/'CONTROL.json',dict(stop=True))
+    put(old/'ALLOCATION_END.json',dict(token=token,physical_token=physical,job_id=job_id,
+        job_state='F',job_name='RPE'+physical[:12]))
+    fixed = Path(spec['profile']['pbs']['offline_plan']['path'])
+    put(fixed,plan)
+    part = root/'independent-search/parts'/plan['packages'][0]['id']
+    store, row, job = make_attempt(part)
+    (part/'OWNER.lock').touch()
+    put(part/'ROUND.json',plan['round'])
+    put(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF'))
+    attempt = part/'worker'/row['job_id']/row['attempt_id']
+    ids = {key:row[key] for key in ('job_id','attempt_id','request_sha256')}
+    put(attempt/'ASSIGNMENT.json',dict(ids,request=row['request']))
+    put(attempt/'PBS_ATTEMPT_OWNER.json',dict(ids, allocation_dir=str(old),token=token,supervisor_pid=7,
+                                              pbs_job_id='8.fixture' if case=='wrong-job' else job_id))
+    put(attempt/'SUPERVISOR_STARTED.json',dict(pid=7))
+    put(attempt/'WORKER_STATE.json',dict(state='RUNNING',detail={}))
+    (attempt/'WORKER_PROCESS.lock').touch()
+    if case=='result':
+        put(attempt/'adapter/HCHAIN_RESULT.json.gz',dict(saved=True))
+    if case=='stop':
+        (attempt/'STOP').touch()
+    monkeypatch.setattr(assignment,'on_compute_node',lambda:None)
+    monkeypatch.setattr(recovery,'on_compute_node',lambda:None)
+    before = assignment.ended_inventory(fixed,previous,ownership_only=True)
+    assert before['status']=='HOLD'
+    with (attempt/'WORKER_PROCESS.lock').open('rb') as owner_lock:
+        if case=='locked':
+            fcntl.flock(owner_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        restored = recovery.reconcile_stopped_attempts(fixed,previous,before)
+    assert bool(restored)==(case=='ended')
+    saved = store.row(row['job_id'])
+    assert saved['attempt_id']==row['attempt_id']
+    if case=='ended':
+        assert saved['state']=='UNKNOWN' and saved['detail']['resource_released']
+        assert saved['detail']['technical_q3_exit']['reason']=='PBS_PHYSICAL_ALLOCATION_ENDED'
+        assert saved['detail']['technical_q3_exit']['scientific_execution_started']
+        assert assignment.ended_inventory(fixed,previous,ownership_only=True)['status']=='PASS'
+        assert not recovery.reconcile_stopped_attempts(fixed,previous,before)
+    else:
+        assert saved['state']=='RUNNING'
+    assert not (old/'SESSION_END.json').exists()
+
+
 @pytest.mark.parametrize('hosts', [('pbs-a',), HOSTS])
 def test_resume_interrupted_reopens_same_packages_after_every_physical_exit(tmp_path, monkeypatch, hosts):
     run, old, _ = prepare(tmp_path, monkeypatch, hosts=hosts)
@@ -2825,7 +2888,8 @@ def test_combined_apply_probe_checks_reservation_before_apply(tmp_path):
 
 @pytest.mark.parametrize('hosts', [HOSTS[:1],HOSTS])
 @pytest.mark.parametrize('cancelled',[False,True])
-def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_path,monkeypatch,hosts,cancelled):
+@pytest.mark.parametrize('scheduler_end',[False,True])
+def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_path,monkeypatch,hosts,cancelled,scheduler_end):
     run,old,_=prepare(tmp_path,monkeypatch,hosts=hosts)
     original=assignment.read(run/'LAUNCH.json')
     plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
@@ -2840,13 +2904,16 @@ def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_p
         old_pool=pilot.reserved_node_pool(root,spec['managed_reservation']['slot'])
         old_token=str(i)*32
         put(old_pool/'CURRENT.json',dict(token=old_token))
-        put(old_pool/'allocations'/old_token/'RELEASE.json',dict(epoch=3))
+        if not scheduler_end:
+            put(old_pool/'allocations'/old_token/'RELEASE.json',dict(epoch=3))
         put(old_pool/'OWNER.json',dict(namespace=root.name,session=token,reservation=old_pool.name,logical_host=h))
         pilot.record_managed_origin(pilot.managed_pool(root,h),old_pool)
         put(directory/'PILOT.json',pilot.managed_binding(root,h,old_pool,old_token))
         put(directory/'SESSION_START.json',dict(job_id=str(i)+'.old',epoch=1))
-        physical[old_token]=dict(status='F',job_id=str(i)+'.old',scheduler=dict(Job_Name='RPE'+old_token[:12]))
-        put(directory/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0,epoch=2))
+        physical[old_token]=dict(status='F',job_id=str(i)+'.old',
+                                 scheduler=dict(Job_Name='RPE'+old_token[:12],job_state='F'))
+        if not scheduler_end:
+            put(directory/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0,epoch=2))
         put(directory/'CONTROL.json',dict(stop=True,release_when_idle=True))
         pool=pilot.reserved_node_pool(root,slots[h])
         generation=pool/'allocations'/(str(i+5)*32)
@@ -2913,11 +2980,28 @@ def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_p
             continue
         old_token=assignment.read(root/'allocations'/previous[h]/'PILOT.json')['token']
         old_row=physical[old_token]
-        physical[old_token]=dict(old_row,status='R')
+        if scheduler_end:
+            # Have the ownership check obtain the positive terminal record.
+            # A later live response with the original identity still blocks
+            # changing keepers until the scheduler result has settled.
+            original=pilot.physical
+            end_record=root/'allocations'/previous[h]/'ALLOCATION_END.json'
+            def old_scheduler(pool, token, **kwargs):
+                if token==old_token:
+                    return dict(old_row,status='R') if end_record.exists() else old_row
+                return original(pool,token,**kwargs)
+            monkeypatch.setattr(pilot,'physical',old_scheduler)
+        else:
+            physical[old_token]=dict(old_row,status='R')
         retries={}
         assignment.process_inbox(generation,retries)
         assert inbox in retries and not (inbox/'HOLD.json').exists()
         assert pilot.current_managed_pool(root,h)==old_pool
+        if scheduler_end:
+            monkeypatch.setattr(pilot,'physical',original)
+            old_session=root/'allocations'/previous[h]
+            assert not (old_session/'SESSION_END.json').exists()
+            assert assignment.read(old_session/'ALLOCATION_END.json')['job_state']=='F'
         physical[old_token]=old_row
         retries[inbox]=(0,retries[inbox][1])  # elapsed synthetic backoff
         assignment.process_inbox(generation,retries)

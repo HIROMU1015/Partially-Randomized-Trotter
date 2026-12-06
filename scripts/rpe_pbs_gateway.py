@@ -347,6 +347,13 @@ def snapshot(root, finished=None, directories=None, *, scheduler=None, force=Fal
     return result
 
 
+def matches_scheduler_end(proof, session, physical, job_id):
+    """A terminal receipt belongs to one exact worker and physical PBS job."""
+    return bool(physical and job_id and proof and proof.get('token') == session
+                and proof.get('physical_token') == physical and proof.get('job_id') == job_id
+                and proof.get('job_state') in ('F', 'X') and proof.get('job_name') == 'RPE'+physical[:12])
+
+
 def record_scheduler_end(directory, job_id, scheduler, *, physical_token=None):
     """Durably record positive PBS F/X evidence, never history absence."""
     token = physical_token or directory.name

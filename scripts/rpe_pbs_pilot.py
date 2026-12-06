@@ -634,19 +634,23 @@ def bind_reserved_node(root, local_pool, pool, spec, *, stopped_previous=None, e
         stop=read(predecessor/'CONTROL.json',{})
         ended=read(predecessor/'SESSION_END.json',{})
         started=read(predecessor/'SESSION_START.json',{})
+        scheduler_ended = not ended and gateway.matches_scheduler_end(
+            read(predecessor/'ALLOCATION_END.json',{}), stopped_previous,
+            old_binding.get('token'), started.get('job_id'))
         if (not named_reservation_pool(old_pool) or origin not in (old_pool,pool)
                 or old_binding.get('managed_host')!=local_pool.name
                 or stop.get('stop') is not True or 'transport_release_update' in stop
-                or ended.get('reason')!='WORKER_EXIT' or ended.get('returncode')!=0):
+                or not (scheduler_ended or (ended.get('reason')=='WORKER_EXIT' and ended.get('returncode')==0))):
             raise ValueError('Original named reservation session is not a stopped predecessor')
         old_generation=old_pool/'allocations'/safe_id(old_binding['token'])
-        if not (old_generation/'RELEASE.json').exists():
+        if not scheduler_ended and not (old_generation/'RELEASE.json').exists():
             raise ValueError('Original named reservation has not been released')
-        terminal=physical(old_pool,old_binding['token'],force=True,commit_loss=True)
+        terminal=physical(old_pool,old_binding['token'],force=True,commit_loss=not scheduler_ended)
         ended_scheduler=(terminal.get('status') in ('F','X')
                 and (terminal.get('scheduler') or {}).get('Job_Name')=='RPE'+old_binding['token'][:12])
         expired=(terminal.get('status')=='HISTORY_ABSENT_NODE_LOCK_FREE'
                  and read(old_generation/'HISTORY_ABSENT.json',{}).get('job_id')==started.get('job_id'))
+        previously_observed = scheduler_ended and terminal.get('status')=='HISTORY_MISSING_RECONCILE_SPOOL'
         if (terminal.get('job_id')==started.get('job_id')
                 and (terminal.get('scheduler') or {}).get('Job_Name')=='RPE'+old_binding['token'][:12]
                 and terminal.get('status') in ('R','E')):
@@ -654,7 +658,7 @@ def bind_reserved_node(root, local_pool, pool, spec, *, stopped_previous=None, e
             # release request, but PBS has not finished releasing it yet.
             # Let the existing keeper inbox retry (no qdel/new submission).
             raise BlockingIOError('Original named reservation is still releasing')
-        if terminal.get('job_id')!=started.get('job_id') or not (ended_scheduler or expired):
+        if terminal.get('job_id')!=started.get('job_id') or not (ended_scheduler or expired or previously_observed):
             raise ValueError('Original named reservation has no scheduler end evidence')
     current = read(pool/'CURRENT.json', {}).get('token')
     if expected_generation is not None and current!=expected_generation:

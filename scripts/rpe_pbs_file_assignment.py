@@ -1056,11 +1056,9 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
                 if observed.get('job_id') == start.get('job_id'):
                     proof = pilot.gateway.record_scheduler_end(directory,observed['job_id'],
                         observed.get('scheduler') or {},physical_token=physical)
-            if (proof and proof.get('token')==token and proof.get('physical_token')==physical
-                    and proof.get('job_id')==start.get('job_id') and proof.get('job_state') in ('F','X')
-                    and proof.get('job_name')=='RPE'+physical[:12]):
+            if pilot.gateway.matches_scheduler_end(proof, token, physical, start.get('job_id')):
                 records[host]=dict(session=token,session_start=start,session_end=None,pilot=binding,
-                                   allocation_end=proof)
+                                   allocation_end=proof,control=pilot.read(directory/'CONTROL.json', {}))
                 continue
         if end is None:
             raise FileNotFoundError(end_path)
@@ -1907,6 +1905,7 @@ def prepare_stopped_resume(prior, output, reservations, remote_packet, remote_sc
 def verify_stopped_attachment(root,spec,plan,resume,generation):
     """One compute-side ownership reconciliation for the whole resumed fleet."""
     import fcntl
+    from rpe_pbs_gateway import matches_scheduler_end
     previous,selected=resume['previous'],resume['selected']
     hosts=set(plan_hosts(plan))
     host=spec['profile']['host_id'];update=resume['release_update']
@@ -1976,10 +1975,13 @@ def verify_stopped_attachment(root,spec,plan,resume,generation):
             for h,row in inventory['sessions'].items():
                 control=row.get('control',{})
                 end=row.get('session_end') or {}
-                if (row.get('session')!=previous[h] or end.get('reason')!='WORKER_EXIT'
-                        or end.get('returncode')!=0 or control.get('stop') is not True
-                        or 'transport_release_update' in control):
-                    raise ValueError('Stopped resume requires normally ended user-stopped sessions')
+                allocation_ended = not end and matches_scheduler_end(
+                    row.get('allocation_end'), previous[h], (row.get('pilot') or {}).get('token'),
+                    (row.get('session_start') or {}).get('job_id'))
+                if (row.get('session')!=previous[h] or control.get('stop') is not True
+                        or 'transport_release_update' in control
+                        or not (allocation_ended or (end.get('reason')=='WORKER_EXIT' and end.get('returncode')==0))):
+                    raise ValueError('Stopped resume requires user-stopped sessions with exact end evidence')
             # No older or unrelated session may still own this RUN.
             for directory in (root/'allocations').iterdir():
                 if directory.name in previous.values() or not (directory/'SESSION_START.json').exists():
@@ -2007,9 +2009,7 @@ def verify_stopped_attachment(root,spec,plan,resume,generation):
                     value=read(proof)
                     started=read(directory/'SESSION_START.json')
                     binding=read(directory/'PILOT.json')
-                    if (value.get('token')==directory.name and value.get('physical_token')==binding.get('token')
-                            and value.get('job_id')==started.get('job_id') and value.get('job_state') in ('F','X')
-                            and value.get('job_name')=='RPE'+binding['token'][:12]):
+                    if matches_scheduler_end(value,directory.name,binding.get('token'),started.get('job_id')):
                         continue
                 raise ValueError('Another RUN session has no end evidence')
             if reconciliation_needed(inventory):

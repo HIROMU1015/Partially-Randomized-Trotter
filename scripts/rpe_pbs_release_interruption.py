@@ -21,9 +21,10 @@ if '__file__' in globals():
 from rpe_pbs_file_assignment import (read, encode, exact_file, on_compute_node,
     plan_hosts, request_release_drain, ended_inventory, drain_and_inventory,
     validate_release_update)
+from rpe_pbs_gateway import matches_scheduler_end, scheduler_attempt_exit
 from trottertracks import rpe_pbs_attempt_control as attempt_control
 from trottertracks.rpe_q3_recovery import (potential_scientific_evidence, interrupted_signal,
-    retry_blocked_by_detail, retry_blocked_by_saved_evidence, ended_preparation_holds)
+    retry_blocked_by_detail, retry_blocked_by_saved_evidence, ended_preparation_holds, worker_exit)
 from trottertracks.rpe_q3_store import JobStore
 from trottertracks.rpe_pbs_release_interruption import (
     RELEASE_RETRY, locations, owned_attempt, release_q3_grace, request_part_interruptions,
@@ -233,14 +234,65 @@ def reconciliation_needed(inventory):
         package.get('technical_preparation_holds') for package in inventory.get('packages',{}).values())
 
 
+def reconcile_scheduler_q3(store, part, row, root, sessions, ended_sessions):
+    """Record an exact old allocation exit in the existing queue for retry on Resume."""
+    from trottertracks.rpe_q3_worker import save_state
+
+    if (row['state'] not in ('STARTING','RUNNING','UNKNOWN') or row.get('completion_sha256')
+            or row['method'].startswith('PREPARATION:') or row['detail'].get('collection_retry_pending')
+            or row['detail'].get('prior_partition_reuse') or retry_blocked_by_detail(row['detail'])):
+        return False
+    worker, job, transfer, owner = owned_attempt(part,row,root,sessions)
+    if owner['token'] not in ended_sessions:
+        return False
+    with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        state = read(worker/'WORKER_STATE.json')
+        if (state['state'] not in ('STARTING','RUNNING','UNKNOWN')
+                or retry_blocked_by_detail(state.get('detail'))
+                or (state.get('detail') or {}).get('collection_retry_pending')
+                or any(potential_scientific_evidence(path)
+                       or any((path/name).exists() for name in ('OUTCOME.json','API_RETURN.json'))
+                       for path in (worker,job,transfer))):
+            return False
+        assignment = read(worker/'ASSIGNMENT.json')
+        proof = scheduler_attempt_exit(root/'allocations'/owner['token'], worker, assignment)
+        if not proof or proof['scheduler_allocation_end'] != ended_sessions[owner['token']]:
+            return False
+        retry = worker_exit(worker,assignment,ended=True,pbs_proof=proof)
+        if not retry or retry['reason'] != 'PBS_PHYSICAL_ALLOCATION_ENDED':
+            return False
+        # The queue's RUNNING state independently proves the adapter started.
+        if row['state']=='RUNNING' or state['state']=='RUNNING':
+            retry['scientific_execution_started'] = True
+        detail = dict(reason=retry['reason'], automatic_retry=False, resource_released=True,
+                      pbs_attempt_exit=proof, technical_q3_exit=retry)
+        save_state(worker,'UNKNOWN',**dict(state['detail'],**detail))
+        store.update(row['host_id'],row['job_id'],row['attempt_id'],'UNKNOWN',dict(row['detail'],**detail))
+        return True
+
+
 def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_resume=False):
     if (inventory.get('namespace')!=root.name or set(inventory['sessions'])!=set(sessions)
             or inventory.get('plan_sha256')!=hashlib.sha256(encode(plan)).hexdigest()
-            or set(inventory['packages'])!={p['id'] for p in plan['packages']}
-            or any(r.get('session')!=sessions[h] or (r.get('session_end') or {}).get('reason')!='WORKER_EXIT'
-                   or r['session_end'].get('returncode')!=0
-                   or optional(root/'allocations'/sessions[h]/'SESSION_END.json')!=r['session_end']
-                   for h,r in inventory['sessions'].items())):
+            or set(inventory['packages'])!={p['id'] for p in plan['packages']}):
+        raise ValueError('Release interruption still has a live session')
+    ended_sessions = {}
+    for host, row in inventory['sessions'].items():
+        token = sessions[host]
+        directory = root/'allocations'/token
+        end = optional(directory/'SESSION_END.json')
+        if row.get('session')==token and end==row.get('session_end'):
+            if end and end.get('reason')=='WORKER_EXIT' and end.get('returncode')==0:
+                continue
+            if user_resume and end is None:
+                proof = optional(directory/'ALLOCATION_END.json')
+                start = read(directory/'SESSION_START.json')
+                binding = read(directory/'PILOT.json')
+                if (proof==row.get('allocation_end') and binding.get('managed_host')==host
+                        and matches_scheduler_end(proof,token,binding.get('token'),start.get('job_id'))):
+                    ended_sessions[token] = proof
+                    continue
         raise ValueError('Release interruption still has a live session')
     restored=[]
     for package in plan['packages']:
@@ -266,6 +318,9 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                 if row is None or any(row[k]!=entry[k] for k in ('method','state',*attempt_control.IDENTITY)):
                     continue
                 try:
+                    if ended_sessions and reconcile_scheduler_q3(store,part,row,root,sessions,ended_sessions):
+                        restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
+                        continue
                     if row['method'].startswith('PREPARATION:'):
                         if (row['detail'].get('pbs_attempt_exit') or {}).get('operator_stop') is False:
                             if retry_interrupted_preparation(store,part,row,inventory,round_spec):

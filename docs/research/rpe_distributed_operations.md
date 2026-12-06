@@ -1678,7 +1678,8 @@ H-chainの適応価格処理では、現在の非除外かつ未準備の候補�
 
 ### 停止・物理予約解放後の同一RUN再開
 
-- 利用者が明示的に停止済みRUNの再開を指示した場合、新しい継続RUNを作って全履歴を再輸送・再集計する代わりに、通常のファイル割当入口の `--prepare-stopped-resume` を使用できる。対象は選択中のPBS独立RUNで、ユーザーSTOPと旧sessionの正常終了、旧物理予約の終了・解放が一致し、まだ別RUNへの最終引継ぎ（EXIT/recovery）が確定していないもの。科学上のSTOP、終了済みpackage、予算、原試行は変更しない。
+- 利用者が明示的に停止済みRUNの再開を指示した場合、通常のファイル割当入口の `--prepare-stopped-resume` で元のPBS独立RUNを再開できる。ユーザーSTOP、旧物理予約の終了、および元の試行所有を照合する。ワーカーの正常終了記録がない場合は、同じ旧session・物理予約・PBSジョブに対応する肯定的なPBSの終了記録（F/X）を使う。元予約の履歴が見つからないだけでは再開しない。
+- PBSの終了記録で停止済みQ3を照合した場合、所有とロックを確認し、未回収結果や試行固有のSTOPがあるものは保留する。結果なしで中断されたと確認できる試行は、元の台帳に終了理由を記録し、再開後の通常の再試行経路に渡す。科学上のSTOP、終了済みpackage、予算、原試行は保全する。
 - この入口は `--reservation HOST=SLOT` と `--remote-packet HOST=INBOX` で、指定された新しい管理型keeperの実際の `allocations/<physical-token>/assignments` を選択する。`--release-file` は固定共通transport、`--output` は別のローカル割当packet、`--remote-script` は固定compute entryを指定する。`--publish-after-prepare` を併用すると、準備と直接inbox配送を一つの操作で行う。対応する最新版keeperが必要で、旧keeper・直接applyによる暗黙の起動フォールバックはしない。
 - 旧STOPを元invocationとcompute側のrecovery記録に保全し、新規sessionだけを選択する。最初のkeeperが一度だけ旧session・package OWNER・台帳内の未確定試行を照合する。旧RUNの正本・採用済み結果・固定PLAN・残予算をそのまま使用するので、別RUNへの引継ぎ向けの全Q3 charge inventoryや価格履歴の再インポートを行わない。終了が証明されたユーザー中断Q3・HCHAIN_SCOPED compileだけを、既存の試行履歴保全・課金付きrequeue経路で処理し、結果・科学STOP・未確定所有や予算不足があれば保留する。
 - 容量測定は同じ分子・同じ会計範囲の実測receiptを新しいノードでも利用できる。共有ディレクトリの時刻で実年齢を評価し、元の鮮度期限を延長せず、現在の空き容量・余裕条件を確認する。古い/不一致/推定だけのreceiptや容量超過では通常計測を待つ。既存の履歴差分キャッシュも同じRUNで継続使用する。短時間の通常再開（最適化器起動1–3分）を目標とし、共有FS障害・容量再計測・未確定所有がある場合はそれを無理に回避しない。
