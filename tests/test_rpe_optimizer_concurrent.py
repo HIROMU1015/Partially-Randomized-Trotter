@@ -616,10 +616,9 @@ class SchedulerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'no new launches'):ex.answer(props[1])
 
     def test_fixed_selection_except_explicit_execution_readiness_guard(self):
-        # The historical 5b48aabbc predates the approved generalization to
-        # variable round counts. Freeze the selection AST at the reviewed
-        # common base, after that generalization, including its guards.
-        old=ast.parse(subprocess.check_output(['git','show','512978edcbb2ff884a5d69fa1ca7ad00bceb7048:src/trottertracks/rpe_method_optimizer.py'],cwd=ROOT))
+        # Include variable round counts and the approved guard that keeps
+        # screening-only closure results out of the incumbent.
+        old=ast.parse(subprocess.check_output(['git','show','ae15999277be3e9c4b6055e240f2ec374a2ee7cf:src/trottertracks/rpe_method_optimizer.py'],cwd=ROOT))
         new=ast.parse((ROOT/'src/trottertracks/rpe_method_optimizer.py').read_bytes())
         for name in ('proposals','method_state','run_method','run_by_configuration'):
             a=next(n for n in old.body if isinstance(n,ast.FunctionDef) and n.name==name)
