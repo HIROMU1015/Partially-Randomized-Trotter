@@ -2919,12 +2919,16 @@ class WidthDriver:
         # Same V2/Executor and risk contract as the old ordinary round entry.
         # Completion selects no new designs here: the width planner already did.
         # Returning a result means the candidate state has been checkpointed.
+        from trottertracks.pr_candidate_completion import PreparationYield
         from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run, defer_rollover_reports
 
         def rollover_requested():
             return controller_rollover_for_run(self.run)
 
-        if rollover_requested():
+        def user_stopped():
+            return (self.run/'STOP_REQUESTED.json').exists()
+
+        if user_stopped():
             return None
         problem=self.batch_problem()
         search=dict(problem['search'],**self.spec.get('search_overrides',{}))
@@ -2933,6 +2937,9 @@ class WidthDriver:
         self._prepared_base_context=None
         context=prepared[1] if prepared is not None and prepared[0]==problem else self.context(problem)
         comp=self.completion_api()
+        # Completion survives cycles. Only the RUN stop applies until this
+        # cycle installs its own preparation callbacks.
+        comp.stop_requested = comp.metadata_stop_requested = user_stopped
         routes=K.CLI.merged_routes(problem,self.spec)
         pf_settings=self.spec.get('pf_completion') or self.problem.get('pf_completion') or {}
         distributed_prep = (self.spec.get('executor', {}).get('distributed') or {}).get('preparation')
@@ -2962,16 +2969,20 @@ class WidthDriver:
                     and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'):
                 from trottertracks.rpe_q3_resources import controller_metadata_workers
                 kwargs = dict(workers=controller_metadata_workers(concurrent_producers=3),
-                              stop_requested=lambda:(self.run/'STOP_REQUESTED.json').exists())
+                              stop_requested=user_stopped)
             began = time.monotonic()
-            if any(self.wide_for(method).get('adaptive_absolute_kappa') is True for method in self.widths):
-                ids = {cid for c in context['candidates'] if c['method'] in self.widths
-                       for cid in (c.get('configuration_id'), c.get('source_configuration_id')) if cid}
-                ids.update(cid for p in self.state['points'] for cid in
-                           (p.get('configuration_id'), p.get('evaluation_configuration_id')) if cid)
-                comp.refresh_exploratory_prices(selected_keys=accepted_keys() - {None}, configuration_ids=ids, **kwargs)
-            else:
-                comp.refresh_exploratory_prices(**kwargs)
+            try:
+                if any(self.wide_for(method).get('adaptive_absolute_kappa') is True for method in self.widths):
+                    ids = {cid for c in context['candidates'] if c['method'] in self.widths
+                           for cid in (c.get('configuration_id'), c.get('source_configuration_id')) if cid}
+                    ids.update(cid for p in self.state['points'] for cid in
+                               (p.get('configuration_id'), p.get('evaluation_configuration_id')) if cid)
+                    comp.refresh_exploratory_prices(selected_keys=accepted_keys() - {None}, configuration_ids=ids, **kwargs)
+                else:
+                    comp.refresh_exploratory_prices(**kwargs)
+            except PreparationYield:
+                if not user_stopped():
+                    raise
             if kwargs:
                 self.log(event='PBS_INITIAL_PRICE_REFRESH' if startup else 'PBS_BATCH_PRICE_REFRESH',
                          seconds=time.monotonic()-began,workers=kwargs['workers'])
@@ -3021,6 +3032,8 @@ class WidthDriver:
                 warmed.result()
         else:
             refresh_selected_prices(startup=True)
+        if user_stopped():
+            return None
         base = None
         install_began = time.monotonic()
         if reuse_installation:
@@ -3244,9 +3257,6 @@ class WidthDriver:
             if independent:
                 self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='preparation_recovery',
                          seconds=time.monotonic()-runtime_began)
-            def user_stopped():
-                return (self.run/'STOP_REQUESTED.json').exists()
-
             from threading import RLock
             df_price_lock = RLock()
 
@@ -3852,6 +3862,10 @@ class WidthDriver:
                 try:self.save()  # the preparation producer has now drained
                 except BaseException as error:O.record_runtime_error(self.run,error,'FAILED_STATE_SAVE')
             if original_error is None and cleanup_error is not None:raise cleanup_error
+            if original_error is None:
+                # The producer and selector have drained. A cycle-local
+                # cancellation must not fence the next plan or price refresh.
+                comp.stop_requested = comp.metadata_stop_requested = user_stopped
         if preparation_count is not None:
             self.queued_preparation = preparation_count()
         with K.CLI.round_phase(self.run, 'WIDTH_CONFIRM_COMPLETED'):

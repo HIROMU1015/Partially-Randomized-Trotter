@@ -85,6 +85,46 @@ def records(path):
 
 
 class WidthOverlap(unittest.TestCase):
+    def test_width_price_refresh_releases_the_previous_wave_stop(self):
+        from trottertracks.pr_candidate_completion import PreparationYield
+
+        for request_stop in (False, True):
+            with (self.subTest(request_stop=request_stop),
+                  tempfile.TemporaryDirectory(prefix='pr-width-price-stop-') as tmp):
+                args, Driver, _ = setup(tmp, True)
+                spec_path = Path(tmp)/'ROUND.json'
+                spec = json.loads(spec_path.read_bytes())
+                spec['search_overrides']['exploratory_cost'] = True
+                F.write(spec_path, spec)
+                observed = []
+
+                class PriceDriver(Driver):
+                    def batch(self, prepare_during=False):
+                        comp = self.completion_api()
+                        retired_wave = threading.Event()
+                        retired_wave.set()
+                        comp.stop_requested = comp.metadata_stop_requested = retired_wave.is_set
+                        marker = self.run/'STOP_REQUESTED.json'
+
+                        def refresh(**_):
+                            if request_stop:
+                                F.write(marker, dict(reason='USER_REQUESTED_STOP'))
+                            observed.append((comp.stop_requested(), comp.metadata_stop_requested()))
+                            if comp.stop_requested():
+                                raise PreparationYield('AVAILABLE_EVIDENCE_QUOTE')
+                            # Stop after the first successful quote, before any
+                            # candidate can be sent to the artificial executor.
+                            F.write(marker, dict(reason='USER_REQUESTED_STOP'))
+
+                        comp.refresh_exploratory_prices = refresh
+                        return super().batch(prepare_during)
+
+                driver = call(args, PriceDriver)
+                self.assertEqual(observed, [(request_stop, request_stop)])
+                self.assertEqual(driver.state['stop']['reason'], 'USER_REQUESTED_STOP')
+                self.assertFalse((driver.run/'RUNTIME_ERRORS.jsonl').exists())
+                self.assertFalse(list(driver.run.glob('jobs/*/*/LAUNCH.json')))
+
     def test_independent_pbs_width_checkpoint_preserves_exact_state(self):
         with tempfile.TemporaryDirectory(prefix='pr-width-compact-state-') as tmp:
             driver = E.WidthDriver.__new__(E.WidthDriver)
