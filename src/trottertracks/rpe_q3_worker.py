@@ -679,9 +679,11 @@ def supervise(attempt):
         _run_adapter(profile, attempt, 'execute', attempt)
         if (AuditPilot.authorized(profile, assignment, owner=PBSAttempt.local_supervisor(attempt))
                 and (pressure := read(attempt/'PROCESS_RETURN.json').get(AuditPilot.ENDED))):
-            save_state(attempt, 'UNKNOWN', reason='LOCAL_AUDIT_MEMORY_PRESSURE', automatic_retry=False,
+            stalled = pressure.get('reason') == AuditPilot.STALLED
+            reason = AuditPilot.STALLED if stalled else 'LOCAL_AUDIT_MEMORY_PRESSURE'
+            save_state(attempt, 'UNKNOWN', reason=reason, automatic_retry=False,
                        resource_released=pressure['drained'], **{AuditPilot.ENDED: pressure})
-            event(profile, 'LOCAL_AUDIT_PRESSURE_STOP', job_id=assignment['job_id'],
+            event(profile, AuditPilot.STALLED if stalled else 'LOCAL_AUDIT_PRESSURE_STOP', job_id=assignment['job_id'],
                   attempt_id=assignment['attempt_id'], pressure=pressure)
             return 2
         observed = validate_completed(profile, assignment, attempt)
@@ -738,7 +740,7 @@ def result_bundle_paths(attempt):
     assignment=read(assignment_path) if assignment_path.exists() else {}
     if assignment and Preparation.is_preparation(assignment):
         names = ('OUTCOME.json', 'PROCESS_RETURN.json', 'ARTIFACT_MANIFEST.json', 'PREPARATION_RECEIPT.json',
-                 'JOB_STAGES.jsonl', 'TRANSPORT_TIMING.jsonl', 'WORKER_COLLECT_RETURN.json')
+                 'JOB_STAGES.jsonl', 'TRANSPORT_TIMING.jsonl', 'WORKER_COLLECT_RETURN.json', AuditPilot.PRICE_PROGRESS)
         files = {name:attempt/name for name in names if (attempt/name).is_file()}
     else:
         files = {}

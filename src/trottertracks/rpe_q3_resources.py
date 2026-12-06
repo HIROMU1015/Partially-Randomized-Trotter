@@ -340,7 +340,7 @@ def pbs_utilization(resources, jobs, observed, previous_cpu, cpu):
                 owned_pss_observed_jobs=len(pss), owned_jobs=len(owners), running_by_stage=dict(running))
 
 
-def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False):
+def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False, all_threads=False):
     """Sample only explicitly owned supervisor/child PIDs, without process scans."""
     proc = Path(proc_root); todo = [pid]; seen = set(); rss = 0; hwm = 0; cpu = 0.
     ticks = os.sysconf('SC_CLK_TCK')
@@ -348,7 +348,7 @@ def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False):
     pss=0; swap_pss=0; pss_complete=bool(include_pss)
     child_sets={}
     def children(directory):
-        if not include_pss:
+        if not (include_pss or all_threads):
             return set(map(int, (_read(directory/'task'/directory.name/'children') or '').split()))
         # Any thread may create a subprocess. An unreadable thread makes
         # this physical-memory sample incomplete rather than artificially low.
@@ -400,7 +400,8 @@ def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False):
         try:
             owned_children=children(directory)
             todo.extend(owned_children)
-            if include_pss:child_sets[current]=owned_children
+            if include_pss or all_threads:
+                child_sets[current] = owned_children
         except (OSError,ValueError):
             consistent=False;pss_complete=False
     # Reaping a child during traversal can move its CPU into the parent's
@@ -411,10 +412,13 @@ def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False):
             values=text.rsplit(')',1)[1].split()
             if (values[1],values[13],values[14],values[19])!=identity:consistent=False
         except (AttributeError,IndexError):consistent=False
-        if include_pss:
+        if include_pss or all_threads:
             try:
-                if children(proc/str(current))!=child_sets.get(current):pss_complete=False
-            except (OSError,ValueError):pss_complete=False
+                unchanged = children(proc/str(current)) == child_sets.get(current)
+            except (OSError, ValueError):
+                unchanged = False
+            pss_complete = pss_complete and unchanged
+            consistent = consistent and (unchanged or not all_threads)
     return dict(rss_bytes=rss,rss_high_water_sum_bytes=hwm,cpu_seconds=cpu,
                 sampled_pids=len(seen),cpu_sample_consistent=consistent and bool(cpu_identity),
                 **({'pss_bytes':pss if pss_complete and consistent and pss>0 and bool(cpu_identity) else None,

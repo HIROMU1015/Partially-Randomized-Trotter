@@ -30,6 +30,9 @@ READINESS_PREFETCH = 'pbs_audit_readiness_prefetch'
 ASSIGNED = 'local_audit_memory_pilot'
 NORMAL_RETRY = 'local_audit_normal_retry'
 ENDED = 'local_audit_pressure_exit'
+STALLED = 'PBS_PRICE_AUDIT_STALLED'
+PRICE_PROGRESS = 'HCHAIN_PRICE_PROGRESS.jsonl'
+PRICE_PROGRESS_ENV = 'RPE_HCHAIN_PRICE_PROGRESS'
 MEMORY_FAILURE_STOP = 'PBS_AUDIT_MEMORY_FAILURE_STOP.json'
 BODY_LOG = 'PREPARATION_BODY.log'
 REQUEUE = 'LOCAL_AUDIT_PILOT_REQUEUED'
@@ -38,6 +41,10 @@ AUDIT = 'PREPARATION:audit'
 GIB = 2**30
 PBS_MEMORY_FLOOR = 8 * GIB
 MONITOR_INTERVAL = .5
+PRESSURE_TARGET_SECONDS = 3
+PRICE_AUDIT_SAMPLE_INTERVAL = 10
+PRICE_AUDIT_IDLE_SECONDS = 15 * 60
+PRICE_AUDIT_IDLE_CPU_CORES = .01
 
 
 def revocable_audit(row):
@@ -105,7 +112,7 @@ def pbs_binding(profile):
     return None
 
 
-def pbs_headroom(binding, resources):
+def pbs_headroom(binding, resources, *, include_deficit=False):
     """Use the physical free space, net of memory outside the PBS grant."""
     total = resources.get('machine_mem_total_bytes')
     free = resources.get('machine_mem_available_bytes')
@@ -113,7 +120,9 @@ def pbs_headroom(binding, resources):
         return None
     group = resources.get('remaining_group_memory_bytes')
     available = free - max(0, total - binding['memory_bytes'])
-    return max(0, min(available, group)) if type(group) is int else max(0, available)
+    if type(group) is int:
+        available = min(available, group)
+    return available if include_deficit else max(0, available)
 
 
 def needed_headroom(points):
@@ -536,16 +545,32 @@ def completed_logged_pbs_memory_failure(attempt, assignment, profile, owner, rec
 
 
 def stop_candidate(path, required):
-    """Select a useful release, then prefer the newest experimental audit."""
+    """Select a useful release using collected PSS or a cheap live tree sample."""
     candidates = []
+    clock = PBS.stamp()
     for entry in path.glob('*.json'):
         try:
             running = json.loads(entry.read_bytes())
+            job = running.get('job_id')
+            if not isinstance(job, str) or Path(job).name != job or job in ('.', '..'):
+                continue  # A legacy supervisor still makes its own pressure decisions.
+            attempt = path.parent/job/entry.stem
+            if (any((attempt/name).exists() for name in ('PREPARATION_RECEIPT.json', 'OUTCOME.json'))
+                    or (attempt/PBS.REQUEST).exists()):
+                continue
             pid = running['pid']
             if os.getsid(pid) != running['supervisor'] or os.getpgid(pid) != pid:
                 continue
-            usage = Resources.owned_tree_sample(pid, include_pss=True)
-            memory = usage.get('pss_bytes') or usage['rss_bytes']
+            usage = PBS.read(attempt/'OWNED_RESOURCES.json') or {}
+            pss_stamp = usage.get('pss_last_attempt') or {}
+            memory = usage.get('current_pss_bytes')
+            if (type(memory) is not int or memory <= 0 or usage.get('attempt_id') != entry.stem
+                    or pss_stamp.get('clock_id') != clock['clock_id']
+                    or not 0 <= clock['monotonic'] - pss_stamp.get('monotonic', -math.inf) <= Resources.PSS_SAMPLE_MAX_AGE):
+                # Reading smaps for every candidate can block behind memory
+                # reclaim. Use RSS only to rank a candidate without fresh PSS.
+                usage = Resources.owned_tree_sample(pid)
+                memory = usage['rss_bytes']
         except (OSError, ValueError, KeyError, TypeError):
             continue
         loss = (usage.get('cpu_seconds', math.inf) if running.get('live_headroom') is True
@@ -555,16 +580,100 @@ def stop_candidate(path, required):
     return min(candidates)[-1] if candidates else None
 
 
+def pressure_target(path):
+    """Read the shared, short-lived decision before competing for the stop lock."""
+    try:
+        value = PBS.read(path) or {}
+        name = value.get('attempt')
+        if (isinstance(name, str) and Path(name).name == name and name.endswith('.json')
+                and type(value.get('threshold_bytes')) is int
+                and type(value.get('selection_seconds')) in (int, float)
+                and 0 <= time.monotonic() - value['selected_at'] < PRESSURE_TARGET_SECONDS
+                and path.with_name(name).is_file()):
+            return value
+    except (OSError, TypeError, KeyError, AttributeError):
+        pass
+    return None
+
+
+class PriceAuditProgress:
+    """Observe CPU of the adapter's complete process tree during one audit phase."""
+
+    def __init__(self, attempt):
+        self.attempt = attempt
+        self.next_sample = 0
+        self.previous = None
+        self.idle_since = 0
+
+    def latest_phase(self):
+        try:
+            with (self.attempt/PRICE_PROGRESS).open('rb') as log:
+                size = os.fstat(log.fileno()).st_size
+                log.seek(max(0, size - 4096))
+                lines = log.read(4096).splitlines()
+                return json.loads(lines[-1]) if lines else {}
+        except FileNotFoundError:
+            return {}  # Older fixed adapters still have the outer body timing.
+
+    def stalled(self, pid, now):
+        if now < self.next_sample:
+            return None
+        self.next_sample = now + PRICE_AUDIT_SAMPLE_INTERVAL
+        try:
+            stages = (self.attempt/'JOB_STAGES.jsonl').stat()
+            progress = self.latest_phase()
+            phase = (stages.st_mtime_ns, progress.get('stage'), progress.get('monotonic'))
+            sample = Resources.owned_tree_sample(pid, all_threads=True)
+        except (OSError, ValueError):
+            self.previous = None
+            return None
+        if not sample['cpu_sample_consistent']:
+            self.previous = None
+            return None
+        cpu = sample['cpu_seconds']
+        previous = self.previous
+        self.previous = now, cpu, phase
+        if previous is None:
+            self.idle_since = now
+            return None
+        last, last_cpu, last_phase = previous
+        elapsed = now - last
+        if (phase != last_phase or not 0 < elapsed <= 3 * PRICE_AUDIT_SAMPLE_INTERVAL
+                or not 0 <= cpu - last_cpu <= PRICE_AUDIT_IDLE_CPU_CORES * elapsed):
+            self.idle_since = now
+        idle_seconds = now - self.idle_since
+        if idle_seconds >= PRICE_AUDIT_IDLE_SECONDS:
+            return dict(reason=STALLED, stalled_seconds=idle_seconds,
+                        price_progress=progress, observed_cpu_seconds=cpu,
+                        observed_processes=sample['sampled_pids'])
+        return None
+
+
 def wait_pbs_adapter(process, attempt, profile, assignment, owner, cpu_before, write_once):
     binding = unified_binding(profile) or pbs_binding(profile)
     directory = attempt.parents[1]/'PBS_AUDIT_PRESSURE'
     directory.mkdir(exist_ok=True)
     item = directory/(assignment['attempt_id']+'.json')
     write_once(item, dict(pid=process.pid, supervisor=owner['supervisor_pid'], started=time.monotonic(),
-                          live_headroom=assignment.get(UNIFIED) is True))
+                          live_headroom=assignment.get(UNIFIED) is True, job_id=assignment['job_id']))
+    selection = directory/'STOP_TARGET'
     history = deque(maxlen=31)
+    request = assignment['request']
+    prep = request.get('preparation') or {}
+    progress = None
+    if (assignment['method'] == AUDIT and prep.get('provider') == 'HCHAIN_SCOPED'
+            and not prep.get('supersedes_preparation') and request_allows_pressure_stop(request)):
+        from .rpe_q3_recovery import preparation_output_paths
+
+        try:
+            outputs = preparation_output_paths(assignment, attempt)
+        except (KeyError, TypeError, ValueError):
+            pass
+        else:
+            progress = PriceAuditProgress(attempt)
     def free_now():
-        return pbs_headroom(binding, Resources.resource_snapshot(profile))
+        return pbs_headroom(binding, Resources.resource_snapshot(profile), include_deficit=True)
+
     try:
         while True:
             if PBS.stop_requested(attempt, owner):
@@ -575,27 +684,72 @@ def wait_pbs_adapter(process, attempt, profile, assignment, owner, cpu_before, w
             except subprocess.TimeoutExpired:
                 pass
             available = free_now()
-            if available is None:
-                continue
-            history.append((time.monotonic(), available))
+            now = time.monotonic()
+            if available is not None:
+                history.append((now, available))
             threshold = needed_headroom(list(history))
-            if available > threshold:
+            stall = progress.stalled(process.pid, now) if progress is not None else None
+            target = pressure_target(selection)
+            if target:
+                if target['attempt'] != item.name:
+                    continue
+                threshold = max(threshold, target['threshold_bytes'])
+            if not stall and (available is None or available > threshold):
                 continue
             with (directory/'STOP.lock').open('a') as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
-                available = free_now()
-                if (available is None or available > threshold
-                        or stop_candidate(directory, threshold-available) != item):
+                if PBS.stop_requested(attempt, owner):
                     continue
+                available = free_now()
+                target = pressure_target(selection)
+                if target and target['attempt'] != item.name:
+                    continue
+                if target:
+                    threshold = max(threshold, target['threshold_bytes'])
+                if stall and (memory_failure_stop_blocked(attempt) or any(p.exists() for p in outputs)
+                              or (PBS.read(Path(binding['allocation_dir'])/'CONTROL.json') or {}).get('stop') is True):
+                    progress = None
+                    stall = None
+                if not stall:
+                    if available is None or available > threshold:
+                        continue
+                    if not target:
+                        started = time.monotonic()
+                        candidate = stop_candidate(directory, threshold-available)
+                        if candidate is None:
+                            continue
+                        selected = time.monotonic()
+                        target = dict(attempt=candidate.name, selected_at=selected, threshold_bytes=threshold,
+                                      selection_seconds=selected-started)
+                        pending = selection.with_suffix('.tmp')
+                        pending.write_text(json.dumps(target))
+                        pending.replace(selection)
+                        if candidate != item:
+                            continue
+                def release_stop_turn():
+                    if lock.closed:
+                        return
+                    if target:
+                        selection.unlink(missing_ok=True)
+                    lock.close()
+
+                picked_up_at = time.monotonic()
                 exit = pressure_exit(process, attempt, assignment, cpu_before,
-                                     available, free_now, grace=PBS.STOP_GRACE_SECONDS)
+                                     available, free_now, grace=PBS.STOP_GRACE_SECONDS,
+                                     release_stop_turn=release_stop_turn)
+                release_stop_turn()
                 if exit is not None:
                     code, evidence = exit
                     if evidence:
                         evidence.update(pbs_job_id=binding['job_id'], pressure_threshold_bytes=threshold)
+                        if target:
+                            evidence.update(pressure_selection_seconds=target['selection_seconds'],
+                                            pressure_pickup_seconds=picked_up_at-target['selected_at'])
+                        if stall:
+                            evidence.update(stall)
                         if assignment.get(UNIFIED) is True:
                             evidence.update(live_headroom=True,
                                             interruptible_at_stop=sum(1 for _ in directory.glob('*.json')))
@@ -608,10 +762,14 @@ def tagged_child_remains(tag):
     return PBS.process_tag_remains(f'{TAG}={tag}')
 
 
-def pressure_exit(process, attempt, assignment, cpu_before, available, snapshot, *, grace):
+def pressure_exit(process, attempt, assignment, cpu_before, available, snapshot, *, grace,
+                  release_stop_turn=None):
     """Stop one private process group and confirm that its processes left."""
     if (attempt/'PREPARATION_RECEIPT.json').exists() or (attempt/'OUTCOME.json').exists():
-        return process.wait(), None
+        if not release_stop_turn:
+            return process.wait(), None
+        release_stop_turn()
+        return None
     group = process.pid
     try:
         if os.getpgid(group) != group or os.getsid(group) != os.getpid():
@@ -631,6 +789,10 @@ def pressure_exit(process, attempt, assignment, cpu_before, available, snapshot,
             os.killpg(group, signal.SIGKILL)
         except ProcessLookupError:
             pass
+    if release_stop_turn:
+        # A group in kernel I/O can remain alive after SIGKILL. The owner
+        # still waits for its exit, while the other groups can react to pressure.
+        release_stop_turn()
     code = process.wait()
     if code == 0:
         return code, None

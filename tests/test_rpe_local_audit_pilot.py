@@ -337,8 +337,35 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     assert offer(120, demand=[dict(lighter, cpu=30), older])['pbs_live_headroom']['jobs'] == ['heavy']
 
 
-@pytest.mark.parametrize('method', ['FULL_PF', 'PREPARATION:compile'])
-def test_live_memory_stop_requeues_same_request_multiple_times(tmp_path, monkeypatch, method):
+def test_audit_stall_observation_requires_continuous_inactive_cpu_and_phase(tmp_path, monkeypatch):
+    (tmp_path/'JOB_STAGES.jsonl').touch()
+    progress_file = tmp_path/Pilot.PRICE_PROGRESS
+    progress_file.write_text(json.dumps(dict(stage='PRICE_MEASUREMENT', monotonic=0)))
+    sample = dict(cpu_sample_consistent=True, sampled_pids=3, cpu_seconds=20.)
+    monkeypatch.setattr(Pilot.Resources, 'owned_tree_sample', lambda pid, *, all_threads: sample)
+    monkeypatch.setattr(Pilot, 'PRICE_AUDIT_IDLE_SECONDS', 30)
+    progress = Pilot.PriceAuditProgress(tmp_path)
+    assert progress.stalled(123, 0) is None
+    assert progress.stalled(123, 10) is None
+    sample['cpu_seconds'] += 2
+    assert progress.stalled(123, 20) is None
+    assert progress.stalled(123, 30) is None
+    progress_file.write_text(json.dumps(dict(stage='PRICE_VALIDATION', monotonic=40)))
+    assert progress.stalled(123, 40) is None
+    sample['cpu_sample_consistent'] = False
+    assert progress.stalled(123, 50) is None
+    sample['cpu_sample_consistent'] = True
+    for now in (60, 70, 80):
+        assert progress.stalled(123, now) is None
+    proof = progress.stalled(123, 90)
+    assert proof['reason'] == Pilot.STALLED
+    assert proof['stalled_seconds'] == 30 and proof['observed_processes'] == 3
+
+
+@pytest.mark.parametrize(('method', 'saved_output'), [
+    ('FULL_PF', False), ('PREPARATION:compile', False), (Pilot.AUDIT, False), (Pilot.AUDIT, True),
+])
+def test_live_stop_requeues_same_request_unless_output_exists(tmp_path, monkeypatch, method, saved_output):
     monkeypatch.setenv('PBS_JOBID', '123.pbs')
     allocation = tmp_path/'allocations'/'a'
     monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', str(allocation))
@@ -347,7 +374,8 @@ def test_live_memory_stop_requeues_same_request_multiple_times(tmp_path, monkeyp
     preparation = method.startswith('PREPARATION:')
     request = dict(route=dict(kind='preparation' if preparation else 'artificial'))
     if preparation:
-        request['preparation'] = dict(artificial=True, provider='HCHAIN_SCOPED', stage='compile')
+        request['preparation'] = dict(artificial=True, provider='HCHAIN_SCOPED',
+                                      stage=method.split(':')[1], outputs=['prices/saved.json'])
     job = run/'jobs'/method/'same-job'
     job.mkdir(parents=True)
     assert store.reserve(method, job.name, request, 'UNLIMITED', True)
@@ -376,6 +404,8 @@ def test_live_memory_stop_requeues_same_request_multiple_times(tmp_path, monkeyp
         attempt = identity['attempt_id']
         store.update('local',job.name,attempt,'RUNNING')
         proof = dict(identity, drained=True, live_headroom=True, interruptible_at_stop=5, pbs_job_id='123.pbs')
+        if method == Pilot.AUDIT:
+            proof['reason'] = Pilot.STALLED
         detail = dict(resource_released=True, automatic_retry=False, **{Pilot.ENDED:proof})
         worker = run/'worker'/job.name/attempt
         worker.mkdir(parents=True)
@@ -392,6 +422,16 @@ def test_live_memory_stop_requeues_same_request_multiple_times(tmp_path, monkeyp
         (worker/'WORKER_PROCESS.lock').touch()
         (job/'LAUNCH.json').write_text(attempt)
         message = dict(identity, host_id='local',state='UNKNOWN',detail=detail)
+        if saved_output:
+            saved = worker/'prices/saved.json'
+            saved.parent.mkdir()
+            saved.write_text('existing receipt')
+            reported = store.report_worker_state('local', message)
+            with state.cv:
+                assert ex._recover_local_pressure_audit(reported, job, None) is None
+            assert not restored and store.row(job.name)['state'] == 'UNKNOWN'
+            assert saved.read_text() == 'existing receipt'
+            return
         recovery = DistributedExecutor.rpc(ex,'/v1/state',message)
         assert recovery['retired_attempt']['event']==expected_event
         assert DistributedExecutor.rpc(ex,'/v1/state',message)==recovery
@@ -399,40 +439,97 @@ def test_live_memory_stop_requeues_same_request_multiple_times(tmp_path, monkeyp
         assert restored[-1]['detail']=={Pilot.LIVE_RETRY:dict(launch, occupied=4)}
         assert (job/'attempt-history'/attempt/'LAUNCH.json').read_text()==attempt
         assert store.technical_retry_charges(method)==number
+    if method == Pilot.AUDIT:
+        assert store.preparation_retry_count(job.name) == 2
     assert not Pilot.request_allows_pressure_stop(dict(original_contract=dict(automatic_retry=False)))
 
 
-def test_live_q3_supervisor_stops_a_real_synthetic_child(tmp_path):
+@pytest.mark.parametrize('trigger', ['pressure', 'handoff', 'stall'])
+def test_live_supervisor_stops_a_real_synthetic_child(tmp_path, trigger):
     code = """
 from pathlib import Path
-import json, os, signal, subprocess, sys
+import json, os, signal, subprocess, sys, time
 from trottertracks import rpe_local_audit_pilot as P
 attempt = Path(sys.argv[1])
 attempt.mkdir(parents=True)
+stalled = sys.argv[2] == 'stall'
+handed_off = sys.argv[2] == 'handoff'
 allocation = '/pbs/fixture'
 os.environ.update(PBS_JOBID='synthetic.pbs', RPE_PBS_Q3_ALLOCATION_DIR=allocation)
 profile = dict(host_id='local', **{P.UNIFIED: True, P.PBS_POLICY:
     dict(allocation_dir=allocation, job_id='synthetic.pbs', memory_bytes=64*P.GIB)})
 assignment = dict(job_id='synthetic-q3', attempt_id='attempt', request_sha256='fixture',
                   method='FULL_PF', request={}, **{P.ASSIGNED:True,P.UNIFIED:True})
+if stalled:
+    assignment.update(method=P.AUDIT, request=dict(preparation=dict(
+        provider='HCHAIN_SCOPED', stage='audit', outputs=['prices/result.json'])))
+    (attempt/'JOB_STAGES.jsonl').touch()
+    P.MONITOR_INTERVAL = .025
+    P.PRICE_AUDIT_SAMPLE_INTERVAL = .05
+    P.PRICE_AUDIT_IDLE_SECONDS = .2
+if handed_off:
+    directory = attempt.parents[1]/'PBS_AUDIT_PRESSURE'
+    directory.mkdir()
+    (directory/'STOP_TARGET').write_text(json.dumps(dict(attempt='attempt.json',
+        selected_at=time.monotonic(), threshold_bytes=36*P.GIB, selection_seconds=.01)))
+    # The chosen supervisor acts on the shared threshold, without measuring
+    # every candidate again or reverting to its lower private threshold.
+    def unexpected_selection(*_):
+        raise AssertionError('shared target was selected again')
+    P.stop_candidate = unexpected_selection
 owner = dict({k: assignment[k] for k in P.IDENTITY}, supervisor_pid=os.getpid(),
              pbs_job_id='synthetic.pbs', allocation_dir=allocation)
 assert P.authorized(profile, assignment, owner=owner)
 P.Resources.resource_snapshot = lambda _: dict(allocation_bounds_complete=True,
-    machine_mem_total_bytes=64*P.GIB, machine_mem_available_bytes=4*P.GIB)
+    machine_mem_total_bytes=64*P.GIB, machine_mem_available_bytes=(32 if stalled or handed_off else 4)*P.GIB)
 child = subprocess.Popen([sys.executable,'-c','import time;time.sleep(20)'],process_group=0)
 try:
     code, stopped, proof = P.wait_pbs_adapter(child, attempt, profile, assignment, owner, 0,
                                              lambda path, value: path.write_text(json.dumps(value)))
     assert code == -signal.SIGTERM and not stopped
     assert proof['live_headroom'] and proof['drained'] and proof['interruptible_at_stop'] == 1
+    assert (proof.get('reason') == P.STALLED) == stalled
+    if handed_off:
+        assert proof['pressure_threshold_bytes'] == 36*P.GIB
+        assert proof['available_before_bytes'] == 32*P.GIB
+        assert 0 <= proof['pressure_pickup_seconds'] < P.PRESSURE_TARGET_SECONDS
 finally:
     if child.poll() is None:
         child.kill()
         child.wait()
 """
-    subprocess.run([sys.executable,'-B','-c',code,str(tmp_path/'worker'/'job'/'attempt')],
+    subprocess.run([sys.executable,'-B','-c',code,str(tmp_path/'worker'/'job'/'attempt'),
+                    trigger],
                    start_new_session=True,check=True,timeout=7)
+
+
+def test_pressure_ranking_reuses_pss_and_accounts_for_the_allocation_deficit(tmp_path, monkeypatch):
+    directory = tmp_path/'PBS_AUDIT_PRESSURE'
+    directory.mkdir()
+    now = stamp()
+    for job, pid, memory in (('recent', 21, 9), ('larger', 22, 31)):
+        attempt = tmp_path/job/job
+        attempt.mkdir(parents=True)
+        (directory/(job+'.json')).write_text(json.dumps(dict(job_id=job, pid=pid,
+            supervisor=pid+100, started=now['monotonic']+pid, live_headroom=False)))
+        (attempt/'OWNED_RESOURCES.json').write_text(json.dumps(dict(attempt_id=job,
+            current_pss_bytes=memory*Pilot.GIB, pss_last_attempt=now)))
+    monkeypatch.setattr(Pilot.os, 'getsid', lambda pid: pid+100)
+    monkeypatch.setattr(Pilot.os, 'getpgid', lambda pid: pid)
+
+    def unexpected_sample(*args, **kwargs):
+        pytest.fail('a fresh PSS sample should be reused for stop ranking')
+
+    monkeypatch.setattr(Pilot.Resources, 'owned_tree_sample', unexpected_sample)
+    binding = dict(memory_bytes=48*Pilot.GIB)
+    resources = dict(allocation_bounds_complete=True, machine_mem_total_bytes=64*Pilot.GIB,
+                     machine_mem_available_bytes=6*Pilot.GIB)
+    assert Pilot.pbs_headroom(binding, resources) == 0
+    headroom = Pilot.pbs_headroom(binding, resources, include_deficit=True)
+    assert headroom == -10*Pilot.GIB
+    assert Pilot.stop_candidate(directory, Pilot.PBS_MEMORY_FLOOR-headroom).stem == 'larger'
+    (tmp_path/'larger'/'larger'/'PREPARATION_RECEIPT.json').touch()
+    assert Pilot.stop_candidate(directory, Pilot.PBS_MEMORY_FLOOR).stem == 'recent'
 def test_width_worker_uses_live_policy_without_rewriting_its_profile(monkeypatch):
     profile = dict(host_id='local', slot_policy=dict(mode='auto',
                    resource_limits=dict(cpu_count=94, memory_bytes=350*Pilot.GIB)))

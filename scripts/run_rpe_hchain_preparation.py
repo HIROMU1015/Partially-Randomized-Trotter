@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 
 @lru_cache(maxsize=8)
@@ -499,6 +500,18 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     if check_full_startup and (stage is not None or targets is not None or not check_startup):
         raise ValueError('Full startup check is identity-only and has no individual targets')
     selected = [] if check_full_startup else list(leaves(plan, stage, targets))
+    progress_file = os.environ.get('RPE_HCHAIN_PRICE_PROGRESS') if stage == 'audit' else None
+
+    def price_progress(phase, target=None):
+        if not progress_file:
+            return
+        try:
+            with Path(progress_file).open('a', encoding='utf-8') as log:
+                log.write(json.dumps(dict(stage=phase, target=target, monotonic=time.monotonic()))+'\n')
+        except OSError:
+            pass  # Progress telemetry cannot change a scientific outcome.
+
+    price_progress('PROVIDER_STARTUP')
     validation = None
     if 'preparation_validation' in plan:
         checks = transport_module('rpe_hchain_preparation_validation')
@@ -667,11 +680,13 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         for cell, index, name in selected:
             path = output / name
             path.parent.mkdir(parents=True, exist_ok=True)
+            price_progress('PRICE_MEASUREMENT', name)
             context = nullcontext()
             if plan.get('pr_df_price_lowering'):
                 context = transport_module('rpe_hchain_price_lowering').price_context(plan, provider, state, cell)
             with price_axis_slot(provider, cpus), context as lowering:
                 value = provider.price(cell, index, cohort)
+            price_progress('PRICE_VALIDATION', name)
             if lowering is not None:
                 value['pr_df_price_lowering'] = lowering
             receipt = dict(value, owner=owner)
@@ -680,7 +695,9 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                 if receipt.get('preparation_hash') != prepared.preparation_hash:
                     raise ValueError('Scoped price receipt differs from the worker preparation')
                 validation.price_counts(plan, cell, receipt, index)
+            price_progress('PRICE_WRITE', name)
             provider.write_price(path, receipt)
+            price_progress('PRICE_SAVED', name)
 
 
 def write_startup_failure(output, plan_bytes, stage, field, *, numerical_startup):

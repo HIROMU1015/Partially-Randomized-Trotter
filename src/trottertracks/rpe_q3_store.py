@@ -347,12 +347,12 @@ class JobStore:
                 AND (event IN ('Q3_TECHNICAL_REQUEUED','REDISPATCH_AFTER_DRY_CHECK',
                                'PBS_READY_BUFFER_REQUEUED','LOCAL_AUDIT_PILOT_REQUEUED')
                      OR (event='PREPARATION_RELEASE_REQUEUED'
-                         AND json_extract(detail,'$.reason')='PBS_LIVE_MEMORY_PRESSURE'))
+                         AND json_extract(detail,'$.reason') IN ('PBS_LIVE_MEMORY_PRESSURE',?)))
                 AND coalesce(json_extract(detail,'$.original.host_id'),json_extract(detail,'$.host_id'))=?
                 AND coalesce(json_extract(detail,'$.original.attempt_id'),json_extract(detail,'$.attempt_id'))=?
                 AND coalesce(json_extract(detail,'$.original.request_sha256'),json_extract(detail,'$.request_sha256'),
                              json_extract(detail,'$.detail.pbs_admission_exit.request_sha256'))=? LIMIT 1""",
-                (job, host, attempt, request_sha)).fetchone()
+                (job, AuditPilot.STALLED, host, attempt, request_sha)).fetchone()
         if row:
             return dict(job_id=job, host_id=host, attempt_id=attempt,
                         request_sha256=request_sha, event=row[0])
@@ -899,7 +899,8 @@ class JobStore:
                 or detail.get(AuditPilot.ENDED) != proof or proof.get('drained') is not True
                 or not all(proof.get(k) == row[k] for k in AuditPilot.IDENTITY)):
             return False
-        reason = dict(proof, reason='LOCAL_AUDIT_MEMORY_PRESSURE', scientific_execution_started=True)
+        cause = AuditPilot.STALLED if proof.get('reason') == AuditPilot.STALLED else 'LOCAL_AUDIT_MEMORY_PRESSURE'
+        reason = dict(proof, reason=cause, scientific_execution_started=True)
         return self._commit_attempt_retry((row, reason, 0, versions), budget, directory, event=AuditPilot.REQUEUE)
 
     def requeue_live_memory_task(self, row, proof, versions, budget, directory, *, event):
@@ -916,7 +917,8 @@ class JobStore:
                 or not all(proof.get(k) == row[k] for k in AuditPilot.IDENTITY)
                 or type(launch.get('free_bytes')) is not int or type(launch.get('occupied')) is not int):
             return False
-        reason = dict(proof, reason='PBS_LIVE_MEMORY_PRESSURE', scientific_execution_started=True)
+        cause = AuditPilot.STALLED if proof.get('reason') == AuditPilot.STALLED else 'PBS_LIVE_MEMORY_PRESSURE'
+        reason = dict(proof, reason=cause, scientific_execution_started=True)
         return self._commit_attempt_retry((row, reason, 0, versions), budget, directory, event=event)
 
     def hold_preparation_failure_retry(self, job_id, attempt_id, reason):
@@ -976,13 +978,14 @@ class JobStore:
                                 clock_id=clock['clock_id'],monotonic=clock['monotonic'],epoch=clock.get('epoch'))
             except (ValueError,TypeError,AttributeError):
                 pass  # Older events may lack diagnostic clock data; no new recovery condition.
-            if proof['reason'] == 'PBS_LIVE_MEMORY_PRESSURE':
+            if proof['reason'] == 'PBS_LIVE_MEMORY_PRESSURE' or (
+                    proof['reason'] == AuditPilot.STALLED and row['detail'].get(AuditPilot.UNIFIED) is True):
                 launch = row['detail'][AuditPilot.LIVE_LAUNCH]
                 at_stop = proof.get('interruptible_at_stop')
                 competing = max(0, at_stop-1) if type(at_stop) is int else 0
                 detail = {AuditPilot.LIVE_RETRY: dict(launch, occupied=max(launch['occupied'], competing))}
                 previous_count = db.execute("""SELECT count(*) FROM events WHERE job_id=? AND event=?
-                    AND json_extract(detail,'$.reason')='PBS_LIVE_MEMORY_PRESSURE'""", (job_id,event)).fetchone()[0]
+                    AND json_extract(detail,'$.reason')=?""", (job_id,event,proof['reason'])).fetchone()[0]
             else:
                 detail_key = {AuditPilot.REQUEUE: AuditPilot.NORMAL_RETRY,
                               'Q3_TECHNICAL_REQUEUED': 'technical_q3_recovery'}.get(event, 'release_compile_recovery')

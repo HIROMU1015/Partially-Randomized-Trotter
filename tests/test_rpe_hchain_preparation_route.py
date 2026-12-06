@@ -12,7 +12,7 @@ import run_rpe_hchain_preparation as hchain
 from trottertracks.rpe_preparation_queue import normalize_preparation_request
 
 
-def test_fixed_batches_reuse_signal_price_and_audit_provider(tmp_path):
+def test_fixed_batches_reuse_signal_price_and_audit_provider(tmp_path, monkeypatch):
     signal = dict(id="physical-signal", method="PR", R_outer=2)
     anchor = dict(id="physical-anchor", method="PR", R_outer=5, m=None)
     holdout = dict(id="physical-holdout", method="PR", R_outer=8, m=None)
@@ -41,8 +41,12 @@ def test_fixed_batches_reuse_signal_price_and_audit_provider(tmp_path):
                               signal=lambda cell: {"candidate": cell["id"]}, price=price,
                               write=lambda path, data: path.write_text(str(data)),
                               write_price=lambda path, data: path.write_text(str(data)))
+    progress = tmp_path/'HCHAIN_PRICE_PROGRESS.jsonl'
+    monkeypatch.setenv('RPE_HCHAIN_PRICE_PROGRESS', str(progress))
     for stage, targets in batches:
         hchain.run(plan, stage, targets, tmp_path, tmp_path, provider)
+    assert [json.loads(line)['stage'] for line in progress.read_text().splitlines()] == [
+        'PROVIDER_STARTUP', 'PRICE_MEASUREMENT', 'PRICE_VALIDATION', 'PRICE_WRITE', 'PRICE_SAVED']
     assert calls == [(holdout, 1, "retained-cohort"), (anchor, 0, "retained-cohort"),
                      (anchor, 1, "retained-cohort")]
     assert (tmp_path / "signals/physical-signal.json").is_file()

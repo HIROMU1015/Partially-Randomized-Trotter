@@ -5743,7 +5743,7 @@ class DistributedExecutor(ConcurrentExecutor):
         worker = Path(profile['work_dir'])/row['job_id']/row['attempt_id']
         lock = worker/'WORKER_PROCESS.lock'
         from .rpe_q3_worker import read, supervisor_session_ended
-        from .rpe_q3_recovery import evidence_version
+        from .rpe_q3_recovery import evidence_version, preparation_output_paths
 
         def requeue():
             if (worker.resolve() != worker or lock.is_symlink() or not lock.is_file()
@@ -5755,6 +5755,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 receipt = worker/'PROCESS_RETURN.json'
                 evidence = (assignment, receipt, worker/'WORKER_STATE.json', worker/'OUTCOME.json',
                             worker/'PREPARATION_RECEIPT.json', job/'OUTCOME.json')
+                if proof.get('reason') == AuditPilot.STALLED:
+                    outputs = preparation_output_paths(row, worker)
+                    evidence += tuple(outputs)
+                else:
+                    outputs = ()
                 if 'provider_memory_failure' in proof:
                     evidence += (worker/AuditPilot.MEMORY_FAILURE_STOP, worker/AuditPilot.BODY_LOG,
                                  worker/AuditPilot.PBS.REQUEST, worker/AuditPilot.PBS.INTERRUPTED)
@@ -5773,6 +5778,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         or any(assigned[key] != row[key] for key in AuditPilot.IDENTITY)
                         or status['state'] != 'UNKNOWN' or status['detail'].get(AuditPilot.ENDED) != proof
                         or exit_proof != proof or process.get('signal') not in (15, 9)
+                        or any(path.exists() for path in outputs)
                         or (unified and proof.get('pbs_job_id') != owner.get('pbs_job_id'))
                         or (job/'OUTCOME.json').exists()
                         or ((worker/'OUTCOME.json').is_file() and (unified

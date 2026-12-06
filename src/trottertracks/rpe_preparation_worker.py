@@ -1155,6 +1155,10 @@ def execute(assignment, base_profile, directory):
         if type(cpus) is not int or cpus < 1:
             raise ValueError('H-chain preparation requires a positive CPU reservation')
         env['RPE_HCHAIN_PREPARATION_CPUS'] = str(cpus)
+        if spec['stage'] == 'audit':
+            from .rpe_local_audit_pilot import PRICE_PROGRESS, PRICE_PROGRESS_ENV
+
+            env[PRICE_PROGRESS_ENV] = str(directory/PRICE_PROGRESS)
     if spec.get('provider') in ('PF_COMPILE', 'PF_HOLDOUT_COMPILE'):
         reservation = assignment.get('pbs_launch_resources') or {}
         cpus = reservation.get('cpu', profile.get('task_cpu_count') or profile.get('dp_workers') or 1)
