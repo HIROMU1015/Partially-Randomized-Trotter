@@ -940,16 +940,17 @@ class Executor:
                     old.get('expected')!=json.loads(json.dumps(self.expected_for(cid,now),default=str))):
                 return False
             before_fields, now_fields = self.prior_route_fields(before,cid), self.prior_route_fields(now,cid)
-            if (before_fields != now_fields and Path(job).parents[2].resolve() in
-                    getattr(self,'retired_pbs_history_roots',()) and
-                    before.get('kind') == now.get('kind') == 'prdf_d2_common_entry' and
-                    before.get('view_commit') and before['view_commit'] == now.get('view_commit')):
+            if (before_fields != now_fields and before.get('kind') == now.get('kind') == 'prdf_d2_common_entry'
+                    and before.get('view_commit') and before['view_commit'] == now.get('view_commit')
+                    and (retired := getattr(self, 'retired_pbs_history_roots', ()))):
                 # The ended PBS result came from the exact fixed view. Match
                 # every scientific locator and binding; host paths alone
                 # are not a different numerical route.
                 for fields in (before_fields,now_fields):
                     fields['route'].pop('interpreter',None)
                     fields['route'].pop('view',None)
+                if before_fields != now_fields or Path(job).parents[2].resolve() not in retired:
+                    return False
             return (before_fields == now_fields
                     and (now.get('kind') != 'pf_b_pf6'
                          or self.pf_template_source(before, cid) == self.pf_template_source(now, cid)))

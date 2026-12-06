@@ -154,10 +154,10 @@ class SchedulerTests(unittest.TestCase):
                 new_entry['signal_packet'] = dict(new_locator, path='different.json')
                 reader = types.SimpleNamespace(read=lambda loc: {'signal': loc['commit']})
                 with patch.object(O, 'Reader', return_value=reader):
-                    with patch.object(ex, '_prior_completed_receipt', wraps=ex._prior_completed_receipt) as proof:
+                    with patch.object(O, 'load_json', wraps=O.load_json) as read:
                         self.assertFalse(ex.prior_same_route(job, cid))
                         self.assertFalse(ex.prior_same_route(job, cid))
-                        proof.assert_not_called()
+                        self.assertNotIn(job/'PROCESS_RETURN.json', [call.args[0] for call in read.call_args_list])
                     self.assertIsNone(ex.prior_job(proposal))
                     # A previously positive owner proof must not survive a
                     # changed export record, even if same-size and same tick.

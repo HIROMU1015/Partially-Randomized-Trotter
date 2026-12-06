@@ -617,11 +617,8 @@ class ConcurrentExecutor(O.Executor):
                     or route.get('kind') not in ('prdf_d2_common_entry', 'pauli_b_common_entry', 'pf_b_pf6')
                     or not before.get('binding_id') or not expected.get('binding_id')
                     or not expected.get('total_configuration_id')
-                    or before.get('total_configuration_id') != expected['total_configuration_id']):
-                return False
-            receipt = O.load_json(job/'PROCESS_RETURN.json')
-            if (old['request_id'] != job.name or type(receipt.get('returncode')) is not int
-                    or receipt['returncode'] != 0 or receipt.get('signal') is not None):
+                    or before.get('total_configuration_id') != expected['total_configuration_id']
+                    or old['request_id'] != job.name):
                 return False
             older = self.prior_route_fields(old['route'], cid)
             newer = self.prior_route_fields(route, cid)
@@ -660,7 +657,7 @@ class ConcurrentExecutor(O.Executor):
                     inventory.route_equivalence[key] = same
             # The cached route comparison only describes fixed inputs. A
             # reusable result still needs the current receipt and owner proof.
-            return same and self._prior_completed_receipt(job, receipt)
+            return same and self._prior_completed_receipt(job, O.load_json(job/'PROCESS_RETURN.json'))
         except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.CalledProcessError):
             return False
 
