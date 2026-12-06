@@ -595,6 +595,33 @@ def test_exact_checkpoint_encoding_reuses_the_previous_snapshot(monkeypatch):
     assert set(cache) == {(other.numerator, other.denominator)}
 
 
+def test_replayable_scope_wait_does_not_block_width_planning(tmp_path, monkeypatch):
+    import os
+    from trottertracks import rpe_pbs_attempt_control
+
+    driver = S.WidthDriver.__new__(S.WidthDriver)
+    driver.run, driver.spec, driver.scaled_shots = tmp_path, {}, True
+    driver.start_report = Mock(side_effect=lambda snapshot: snapshot.close())
+    driver.finish_report = Mock()
+    driver.report_cli = Mock()
+    (tmp_path/'distributed').mkdir()
+    (tmp_path/'distributed/ENDPOINT.json').write_text(json.dumps(dict(pid=os.getpid())))
+    monkeypatch.setattr(rpe_pbs_attempt_control, 'controller_rollover_part', lambda: tmp_path)
+    monkeypatch.setattr(S.K.CLI, 'head', lambda: 'synthetic')
+    writer = Mock()
+    monkeypatch.setattr(S, 'write_width_report', writer)
+    methods = {'A': dict(stop_reason='UNRESOLVED_SCALED_SCOPE', new_calls=0, execution_holds=[],
+                         scaled_shots=dict(scope_wait_is_replayable=True))}
+    (tmp_path/'ROUND_RESULT.json').write_text(json.dumps(dict(methods=methods)))
+    driver.report(methods)
+    driver.start_report.assert_called_once()
+    writer.assert_not_called()
+
+    methods['A']['scaled_shots']['technical_recovery'] = ['held attempt']
+    driver.report(methods)
+    writer.assert_called_once()
+
+
 def test_history_journal_compacts_snapshot_and_preserves_interrupted_branch(tmp_path):
     import pytest
     from trottertracks.rpe_width_checkpoint import HistoryJournal

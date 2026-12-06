@@ -3095,6 +3095,14 @@ class WidthDriver:
         reuse_installation = (prepare_during and search.get('controller_parallel') is True
                               and hasattr(comp, 'restore_cycle_installation'))
         prior_installation = getattr(self, '_cycle_installation_cache', None)
+        waiting = getattr(self, 'waiting_executor', None)
+        stream_routes = (independent and reuse_installation and self.work_conserving_search
+                         and self.spec.get('executor', {}).get('distributed')
+                         and all(self.spec.get('max_new_q3_per_method', {}).get(method) == 'UNLIMITED'
+                                 for method in self.methods)
+                         and (waiting is None or search.get('rule') == 'RPE_SCALED_SHOTS_V1')
+                         and not getattr(waiting, 'prior_q3_holds', ())
+                         and not self.known_recovery_owner(waiting))
         first_ready = []
         if independent and reuse_installation and prior_installation is None:
             from concurrent.futures import ThreadPoolExecutor
@@ -3102,10 +3110,7 @@ class WidthDriver:
 
             keys = accepted_keys()
             records = [dict(r) for r in comp.state['records'].values() if r.get('key') in keys]
-            if (search.get('rule') == 'RPE_SCALED_SHOTS_V1' and self.work_conserving_search
-                    and getattr(self, 'waiting_executor', None) is None
-                    and all(self.spec.get('max_new_q3_per_method', {}).get(method) == 'UNLIMITED'
-                            for method in self.methods)):
+            if stream_routes and search.get('rule') == 'RPE_SCALED_SHOTS_V1':
                 first_ready = startup_ready_records(records, self.state['points'], context['tau'])
             else:
                 first_ready = [r for r in records if r['status'] == 'READY_FOR_SEARCH'][:8]
@@ -3119,7 +3124,7 @@ class WidthDriver:
             refresh_selected_prices(startup=True)
         if user_stopped():
             return None
-        base = None
+        base = restored = None
         install_began = time.monotonic()
         if reuse_installation:
             base=comp.installation_base(context,problem,routes)
@@ -3129,6 +3134,11 @@ class WidthDriver:
             if restored is not None:
                 routes,persisted_installs=restored
                 self.log(event='CONTROLLER_CYCLE_READY_INSTALL_REUSED',records=len(persisted_installs))
+            elif stream_routes and prior_installation is not None:
+                # A new base can invalidate the old installation cache. Give
+                # its first verified cohort to the existing idle executor
+                # while the ordinary installer processes the rest.
+                first_ready = startup_ready_records(records, self.state['points'], context['tau'])
         def finish_initial_installation(current_routes, began, *, on_route=None):
             if (independent and reuse_installation and prior_installation is None
                     and hasattr(comp, 'prefetch_preparation_history')):
@@ -3168,12 +3178,8 @@ class WidthDriver:
         # Q3 allowance. Keep the complete initial ordering for those runs.
         from inspect import signature
         install_delta = getattr(comp, 'install_persisted_delta', None)
-        early_routes = (bool(first_ready) and self.work_conserving_search
-                        and self.spec.get('executor', {}).get('distributed')
-                        and getattr(self, 'waiting_executor', None) is None
-                        and install_delta is not None and 'selected_routes_only' in signature(install_delta).parameters
-                        and all(self.spec.get('max_new_q3_per_method', {}).get(method) == 'UNLIMITED'
-                                for method in self.methods))
+        early_routes = (bool(first_ready) and stream_routes and restored is None
+                        and install_delta is not None and 'selected_routes_only' in signature(install_delta).parameters)
         if early_routes:
             requests = startup_q3_requests(self.run)
             if requests is not None:
@@ -4142,13 +4148,16 @@ class WidthDriver:
         same_holds = getattr(self, '_reported_holds', None) == holds
         self._reported_holds = deepcopy(holds)
         owner = os.getpid() if (self.run/'NORMAL_DRIVER.json').is_file() else None
-        from trottertracks.rpe_pbs_attempt_control import controller_rollover_part
+        from trottertracks.rpe_pbs_attempt_control import controller_rollover_part, defer_rollover_reports
 
         if owner is None and controller_rollover_part() == self.run:
             reasons = {method: row['stop_reason'] for method, row in result.items()}
             previous = getattr(self, '_reported_pbs_reasons', None)
             self._reported_pbs_reasons = reasons
-            if all(r in ('WORK_SLICE_YIELDED', 'WAITING_FOR_INPUTS', 'JOB_IN_PROGRESS') for r in reasons.values()):
+            if all(reason in ('WORK_SLICE_YIELDED', 'WAITING_FOR_INPUTS', 'JOB_IN_PROGRESS')
+                   or (reason == 'UNRESOLVED_SCALED_SCOPE'
+                       and defer_rollover_reports({method: result[method]}, progress_saved=True))
+                   for method, reason in reasons.items()):
                 endpoint = 'distributed/ENDPOINT.json'
                 try:
                     if previous is None:
