@@ -2,7 +2,6 @@
 import base64
 from collections import Counter
 from copy import deepcopy
-from threading import RLock
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib
@@ -23,6 +22,7 @@ from trottertracks import rpe_hchain_scope as scope
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks import rpe_scaled_shots as scaled
 from trottertracks.rpe_local0_search import write
+from trottertracks.rpe_preparation_round import ReadySnapshotSource as HChainReadySource
 from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run, defer_rollover_reports
 from trottertracks.rpe_search_view import publish_search_view
 
@@ -1303,58 +1303,6 @@ def stream_ready_in_wave(screen, settings, spec, executor):
     return (settings.get('screened_ready_streaming') is True
             and all(spec['max_new_q3_per_method'].get(method)=='UNLIMITED'
                     for method in spec['methods']))
-
-
-class HChainReadySource:
-    """Publish immutable late READY candidates through the shared selector API."""
-    def __init__(self, executor, rows):
-        self.executor = executor
-        self.lock = RLock()
-        self.sent = {cid for cid, row in rows.items() if row['ready']}
-        self.pending = {}
-        self.retry_after = {}
-        self.routes = {}
-        self.expected = {}
-
-    def publish(self, rows, routes, expected, excluded):
-        with self.lock:
-            for cid, row in rows.items():
-                if (row['ready'] and cid not in self.sent and cid not in excluded
-                        and time.monotonic()>=self.retry_after.get(cid,0)):
-                    self.retry_after.pop(cid,None)
-                    self.pending.setdefault(row['method'], {})[cid] = deepcopy(row)
-                    self.sent.add(cid)
-            self.routes = {method:list(rules) for method,rules in routes.items()}
-            self.expected = dict(expected)
-        with self.executor.state.cv:
-            self.executor.state.cv.notify_all()
-
-    def retry_due(self):
-        with self.lock:return any(time.monotonic()>=deadline for deadline in self.retry_after.values())
-
-    def has_new(self, method):
-        with self.lock:
-            return bool(self.pending.get(method))
-
-    def subscribe(self, method, context, candidates, view):
-        def pending():
-            return self.has_new(method)
-        def take():
-            from trottertracks.rpe_preparation_round import install_ready_candidates
-
-            with self.lock:
-                rows = list(self.pending.pop(method, {}).values())
-                routes = self.routes.copy()
-                expected = self.expected.copy()
-            added, deferred = install_ready_candidates(view, method, rows, routes, expected)
-            if deferred:
-                # A later publication can resolve a missing route or hold.
-                with self.lock:
-                    for cid in deferred:
-                        self.sent.discard(cid)
-                        self.retry_after[cid] = time.monotonic() + 1
-            return added, None
-        return pending, take
 
 
 class PredecessorQ3Recovery:

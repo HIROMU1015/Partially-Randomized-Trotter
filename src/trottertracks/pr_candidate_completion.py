@@ -3945,7 +3945,7 @@ class Completion:
         try:return self._cached_alias_owners(aliases)
         except (OSError,KeyError,ValueError,subprocess.CalledProcessError):return None
 
-    def install_persisted_delta(self,context,problem,records,previous):
+    def install_persisted_delta(self,context,problem,records,previous,*,selected_routes_only=False):
         """Skip unchanged real installations in this same context.
 
         Keep this cache separate from speculative snapshot installations:
@@ -3967,7 +3967,8 @@ class Completion:
                         and inputs(ready[record['method'],cid])==candidate):
                     continue
             changed.append(record)
-        routes=self.install(context,problem,changed)
+        options = {'selected_routes_only': True} if selected_routes_only else {}
+        routes=self.install(context,problem,changed,**options)
         routed=self._installation_route_index(routes)
         ready={(c['method'],c.get('configuration_id')):c for c in context['candidates'] if c.get('ready')}
         for record in changed:

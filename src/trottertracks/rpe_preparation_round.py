@@ -9,7 +9,8 @@ from copy import copy,deepcopy
 import json
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Event
+from threading import Event, RLock
+import time
 
 PF_METHODS=frozenset(('FULL_PF','TRUNCATED_PF'))
 PR_METHODS=frozenset(('PR_PAULI','PR_DF'))
@@ -55,6 +56,56 @@ def install_ready_candidates(view, method, candidates, routes, expected):
         view.routes = dict(view.routes, **{method: additions + view.routes.get(method, [])})
         view.expected = bindings
     return installed, deferred
+
+
+class ReadySnapshotSource:
+    """Publish immutable late READY candidates through the shared selector API."""
+    def __init__(self, executor, rows):
+        self.executor = executor
+        self.lock = RLock()
+        self.sent = {cid for cid, row in rows.items() if row['ready']}
+        self.pending = {}
+        self.retry_after = {}
+        self.routes = {}
+        self.expected = {}
+
+    def publish(self, rows, routes, expected, excluded):
+        with self.lock:
+            for cid, row in rows.items():
+                if (row['ready'] and cid not in self.sent and cid not in excluded
+                        and time.monotonic()>=self.retry_after.get(cid,0)):
+                    self.retry_after.pop(cid,None)
+                    self.pending.setdefault(row['method'], {})[cid] = copy_candidates([row])[0]
+                    self.sent.add(cid)
+            self.routes = {method:list(rules) for method,rules in routes.items()}
+            self.expected = dict(expected)
+        with self.executor.state.cv:
+            self.executor.state.cv.notify_all()
+
+    def retry_due(self):
+        with self.lock:return any(time.monotonic()>=deadline for deadline in self.retry_after.values())
+
+    def has_new(self, method):
+        with self.lock:
+            return bool(self.pending.get(method))
+
+    def subscribe(self, method, context, candidates, view):
+        def pending():
+            return self.has_new(method)
+        def take():
+            with self.lock:
+                rows = list(self.pending.pop(method, {}).values())
+                routes = self.routes.copy()
+                expected = self.expected.copy()
+            added, deferred = install_ready_candidates(view, method, rows, routes, expected)
+            if deferred:
+                # A later publication can resolve a missing route or hold.
+                with self.lock:
+                    for cid in deferred:
+                        self.sent.discard(cid)
+                        self.retry_after[cid] = time.monotonic() + 1
+            return added, None
+        return pending, take
 
 
 def _completion(root,problem,spec,run,runtime):

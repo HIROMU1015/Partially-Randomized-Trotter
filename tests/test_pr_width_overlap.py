@@ -85,6 +85,119 @@ def records(path):
 
 
 class WidthOverlap(unittest.TestCase):
+    def test_independent_width_startup_launches_q3_before_remaining_routes_finish(self):
+        from contextlib import closing
+        from copy import deepcopy
+        import sqlite3
+        from trottertracks.rpe_preparation_round import ReadySnapshotSource
+
+        with tempfile.TemporaryDirectory(prefix='pr-width-start-ready-') as tmp:
+            args, Driver, _ = setup(tmp, True)
+            args[args.index('--max-cycles')+1] = '1'
+            spec_path = Path(tmp)/'ROUND.json'
+            spec = json.loads(spec_path.read_text())
+            spec['search_overrides'].update(controller_parallel=True, work_conserving_search=True)
+            spec['live_ready_refill'] = True
+            spec['executor']['distributed'] = {'ready_queue_waves': 2}
+            spec['max_new_q3_per_method'] = dict.fromkeys(spec['methods'], 'UNLIMITED')
+            F.write(spec_path, spec)
+            remaining_installed = threading.Event()
+            remaining_published = threading.Event()
+
+            class StartupDriver(Driver):
+                def __init__(self, args):
+                    super().__init__(args)
+                    owned = next(record for record in self.completion_api().state['records'].values()
+                                 if record['request']['method'] == 'PR_DF')
+                    cid = owned['configuration_id']
+                    self.owned_request = dict(method='PR_DF', configuration_id=cid, route={},
+                        expected=dict(binding_id='ARTIFICIAL_BINDING', total_configuration_id='ARTIFICIAL_TOTAL_'+cid))
+                    queue = self.run/'distributed'/'QUEUE.sqlite3'
+                    queue.parent.mkdir()
+                    with closing(sqlite3.connect(queue)) as db, db:
+                        db.execute('CREATE TABLE jobs (method TEXT, request TEXT, state TEXT, detail TEXT)')
+                        db.executemany('INSERT INTO jobs VALUES (?,?,?,?)', [
+                            ('PR_DF', json.dumps(self.owned_request), 'RUNNING', '{}'),
+                            ('PR_DF', '{}', 'ACCEPTED', '{}'),
+                            ('PREPARATION:signal', '{}', 'RUNNING', '{}'),
+                        ])
+
+                def cycle_executor(self, routes, expected, problem, active_spec, budgets):
+                    if not E.startup_q3_routes_bound({'expected': expected}, routes, [self.owned_request]):
+                        raise AssertionError('The inherited attempt could not be checked when opening the executor')
+                    # Use the actual selector and an artificial local Q3 leaf.
+                    options = {k: v for k,v in active_spec['executor'].items() if k != 'distributed'}
+                    executor, optimize = super().cycle_executor(
+                        routes, expected, problem, dict(active_spec,executor=options), budgets)
+
+                    def observed(*args, **kwargs):
+                        result = optimize(*args, **kwargs)
+                        source = kwargs.get('ready_source')
+                        if isinstance(source, ReadySnapshotSource):
+                            deadline = time.monotonic()+5
+                            while True:
+                                with source.lock:
+                                    if getattr(self, 'late_configuration_id', None) in source.sent:
+                                        break
+                                if time.monotonic() >= deadline:
+                                    raise AssertionError('Remaining routes were not published to the startup selector')
+                                time.sleep(.01)
+                            remaining_published.set()
+                        return result
+
+                    return executor, observed
+
+                def batch(self, prepare_during=False):
+                    comp = self.completion_api()
+                    comp.prefetch_install_inputs = lambda *_: None
+                    comp.installation_base = lambda *_: {}
+                    comp.restore_cycle_installation = lambda *_: None
+                    comp.capture_cycle_installation = lambda *_: {}
+                    comp.install_saved_routes = lambda context, routes, **_: routes
+
+                    def install(context, problem, candidates, previous, *, selected_routes_only=False):
+                        if not selected_routes_only and not remaining_installed.is_set():
+                            deadline = time.monotonic()+8
+                            while not list(self.run.glob('jobs/PR_DF/*/LAUNCH.json')):
+                                if time.monotonic() >= deadline:
+                                    raise AssertionError('Initial Q3 was blocked by remaining route installation')
+                                time.sleep(.01)
+                            request = deepcopy(next(record['request'] for record in candidates
+                                                    if record['request']['method'] == 'PR_DF'))
+                            request['design']['delta_pf'] = E.O.enc(F.KS._frac(.05))
+                            comp.state['price_received'] = True
+                            late = comp.complete(request)
+                            self.late_configuration_id = late['configuration_id']
+                            candidates = [*candidates, late]
+                            remaining_installed.set()
+                        return comp.install(context, problem, candidates)
+
+                    comp.install_persisted_delta = install
+                    return super().batch(prepare_during)
+
+            with patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION': '1'}):
+                driver = call(args, StartupDriver)
+            self.assertTrue(remaining_installed.is_set())
+            self.assertTrue(remaining_published.is_set())
+            self.assertTrue(list(driver.run.glob('jobs/PR_DF/*/OUTCOME.json')))
+            phases = records(driver.run/'DRIVER_PROGRESS.jsonl')
+            stages = [r['stage'] for r in phases if r['event'] == 'PBS_WIDTH_STARTUP_TIMING']
+            self.assertLess(stages.index('ready_route_seed'), stages.index('executor'))
+            self.assertLess(stages.index('executor'), stages.index('ready_route_installation'))
+
+    def test_initial_routes_require_the_existing_attempts_result_bindings(self):
+        method, cid = 'PR_DF', 'already-owned'
+        binding = dict(binding_id='saved-binding', total_configuration_id='saved-total', M=13)
+        risk = {'commit': 'saved-risk-source'}
+        request = dict(method=method, configuration_id=cid, expected=binding,
+                       route={'horizon_risk_source': risk})
+        context = {'expected': {cid: binding}}
+        rule = dict(kind='artificial', configuration_ids=[cid], horizon_risk_source=risk)
+        self.assertFalse(E.startup_q3_routes_bound(context, {}, [request]))
+        self.assertFalse(E.startup_q3_routes_bound({'expected': {}}, {method: [rule]}, [request]))
+        self.assertFalse(E.startup_q3_routes_bound(context, {method: [dict(rule, horizon_risk_source=None)]}, [request]))
+        self.assertTrue(E.startup_q3_routes_bound(context, {method: [rule]}, [request]))
+
     def test_independent_width_startup_warms_preparation_history_during_installation(self):
         with tempfile.TemporaryDirectory(prefix='pr-width-warm-history-') as tmp:
             args, Driver, _ = setup(tmp, True)

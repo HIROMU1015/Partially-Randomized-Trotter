@@ -1142,6 +1142,61 @@ def run_selector_with_service(selector, service, on_error):
             raise
 
 
+def startup_q3_requests(run):
+    """Read the existing requests that can return a result during startup."""
+    from contextlib import closing
+    import sqlite3
+
+    queue = run/'distributed/QUEUE.sqlite3'
+    try:
+        queue.stat()
+        with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=.1)) as db:
+            rows = db.execute("""
+                SELECT method,request FROM jobs WHERE method NOT LIKE 'PREPARATION:%'
+                AND (state IN ('QUEUED','ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER','UNKNOWN')
+                     OR (state='CANCELLED' AND json_extract(detail,'$.cancellation.reason')='USER_STOP_REQUESTED'))
+                """)
+            requests = []
+            for method, raw in rows:
+                request = json.loads(raw)
+                if not isinstance(request, dict) or request.get('method') != method:
+                    return None
+                requests.append(request)
+            return requests
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, sqlite3.Error):
+        return None  # Retain the complete installation when the ledger is unavailable.
+
+
+def startup_q3_routes_bound(context, routes, requests):
+    """Keep the exact result-binding checks for outstanding work at the new endpoint."""
+    checked = {}
+    reader = context.get('reader')
+    try:
+        for request in requests:
+            method, cid = request['method'], request['configuration_id']
+            if not isinstance(request['expected'], dict) or not isinstance(request['route'], dict):
+                return False
+            if (method, cid) not in checked:
+                if reader is None:
+                    reader = O.Reader(ROOT)
+                checked[method, cid] = next((rule for rule in routes.get(method, ())
+                    if O.route_supports_configuration(rule, cid, reader)), None)
+            rule = checked[method, cid]
+            if rule is None:
+                return False
+            binding = context['expected'].get(cid) or (rule.get('configurations') or {}).get(cid, {})
+            if any(request['expected'].get(key) != binding.get(key)
+                   for key in ('total_configuration_id', 'binding_id', 'M')):
+                return False
+            if request['route'].get('horizon_risk_source') != rule.get('horizon_risk_source'):
+                return False
+    except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError):
+        return False
+    return True
+
+
 def restore_recovery_configurations(completion, context, problem, routes, targets, installed):
     """Reinstall only a declared, in-scope READY configuration from the saved producer."""
     from trottertracks.rpe_preparation_round import snapshot_context
@@ -2877,8 +2932,8 @@ class WidthDriver:
             if kwargs:
                 self.log(event='PBS_INITIAL_PRICE_REFRESH' if startup else 'PBS_BATCH_PRICE_REFRESH',
                          seconds=time.monotonic()-began,workers=kwargs['workers'])
-        def install_ready(current_routes, snapshot=False):
-            accepted=accepted_keys()
+        def install_ready(current_routes, snapshot=False, *, first_keys=None):
+            accepted=accepted_keys() if first_keys is None else first_keys
             if snapshot and hasattr(comp,'install_snapshot_delta'):
                 current_routes,records=comp.install_snapshot_delta(context,dict(problem,execution_routes=current_routes),
                                                                     accepted,installed_snapshots)
@@ -2887,8 +2942,9 @@ class WidthDriver:
             else:
                 records=[r for r in comp.state['records'].values()if r.get('key')in accepted]
                 if hasattr(comp,'install_persisted_delta'):
+                    options = {'selected_routes_only': True} if first_keys is not None else {}
                     current_routes=comp.install_persisted_delta(context,dict(problem,execution_routes=current_routes),
-                                                               records,persisted_installs)
+                                                               records,persisted_installs,**options)
                     installed_snapshots.update({key:value[0] for key,value in persisted_installs.items()})
                 else:
                     current_routes=comp.install(context,dict(problem,execution_routes=current_routes),records)
@@ -2906,6 +2962,7 @@ class WidthDriver:
         reuse_installation = (prepare_during and search.get('controller_parallel') is True
                               and hasattr(comp, 'restore_cycle_installation'))
         prior_installation = getattr(self, '_cycle_installation_cache', None)
+        first_ready = []
         if independent and reuse_installation and prior_installation is None:
             from concurrent.futures import ThreadPoolExecutor
             from trottertracks.rpe_q3_resources import controller_metadata_workers
@@ -2921,8 +2978,8 @@ class WidthDriver:
                 warmed.result()
         else:
             refresh_selected_prices(startup=True)
-        install_began = time.monotonic()
         base = None
+        install_began = time.monotonic()
         if reuse_installation:
             base=comp.installation_base(context,problem,routes)
             keys=accepted_keys()
@@ -2931,36 +2988,84 @@ class WidthDriver:
             if restored is not None:
                 routes,persisted_installs=restored
                 self.log(event='CONTROLLER_CYCLE_READY_INSTALL_REUSED',records=len(persisted_installs))
-        if (independent and reuse_installation and prior_installation is None
-                and hasattr(comp, 'prefetch_preparation_history')):
-            from concurrent.futures import ThreadPoolExecutor
-            from threading import Event
+        def finish_initial_installation(current_routes, began):
+            if (independent and reuse_installation and prior_installation is None
+                    and hasattr(comp, 'prefetch_preparation_history')):
+                from concurrent.futures import ThreadPoolExecutor
+                from threading import Event
 
-            installation_done = Event()
-            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-preparation-history') as pool:
-                def stop_warming():
-                    return installation_done.is_set() or (self.run/'STOP_REQUESTED.json').exists()
+                installation_done = Event()
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-preparation-history') as pool:
+                    def stop_warming():
+                        return installation_done.is_set() or (self.run/'STOP_REQUESTED.json').exists()
 
-                try:
-                    pool.submit(comp.prefetch_preparation_history, stop_requested=stop_warming)
-                except RuntimeError:
-                    # Warming is optional. Installation reads the fixed inputs itself.
-                    installation_done.set()
-                try:
-                    routes = install_ready(routes)
-                finally:
-                    installation_done.set()
-        else:
-            routes=install_ready(routes)
-        if base is not None:
-            keys=accepted_keys()
-            records=[r for r in comp.state['records'].values() if r.get('key') in keys]
-            self._cycle_installation_cache=comp.capture_cycle_installation(base,context,routes,persisted_installs,records)
-        else:self._cycle_installation_cache=None
-        O.apply_published(context['candidates'],routes, exploratory=exploratory)
-        if independent:
-            self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='ready_route_installation',
-                     seconds=time.monotonic()-install_began)
+                    try:
+                        pool.submit(comp.prefetch_preparation_history, stop_requested=stop_warming)
+                    except RuntimeError:
+                        # Warming is optional. Installation reads the fixed inputs itself.
+                        installation_done.set()
+                    try:
+                        current_routes = install_ready(current_routes)
+                    finally:
+                        installation_done.set()
+            else:
+                current_routes = install_ready(current_routes)
+            if base is not None:
+                keys = accepted_keys()
+                records = [r for r in comp.state['records'].values() if r.get('key') in keys]
+                self._cycle_installation_cache = comp.capture_cycle_installation(
+                    base, context, current_routes, persisted_installs, records)
+            else:
+                self._cycle_installation_cache = None
+            O.apply_published(context['candidates'], current_routes, exploratory=exploratory)
+            if independent:
+                self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='ready_route_installation',
+                         seconds=time.monotonic()-began)
+            return current_routes
+
+        # Streaming a partial set can change which candidate spends a finite
+        # Q3 allowance. Keep the complete initial ordering for those runs.
+        from inspect import signature
+        install_delta = getattr(comp, 'install_persisted_delta', None)
+        early_routes = (bool(first_ready) and self.work_conserving_search
+                        and self.spec.get('executor', {}).get('distributed')
+                        and getattr(self, 'waiting_executor', None) is None
+                        and install_delta is not None and 'selected_routes_only' in signature(install_delta).parameters
+                        and all(self.spec.get('max_new_q3_per_method', {}).get(method) == 'UNLIMITED'
+                                for method in self.methods))
+        if early_routes:
+            requests = startup_q3_requests(self.run)
+            if requests is not None:
+                owners = {(request.get('method'), request.get('configuration_id')) for request in requests}
+                first_keys = {record['key'] for record in first_ready}
+                if owners:
+                    accepted = accepted_keys()
+                    records = [record for record in comp.state['records'].values()
+                               if record['key'] in accepted and record['status'] == 'READY_FOR_SEARCH']
+                    last_owned = {}
+                    for index, record in enumerate(records):
+                        method = record.get('method')
+                        if any((method, record.get(field)) in owners for field in (
+                                'configuration_id', 'installed_configuration_id', 'signal_carrier_configuration_id')):
+                            last_owned[method] = index
+                    # Keep each method's original order when choosing the
+                    # canonical candidate for physically identical records.
+                    first_keys.update(record['key'] for index, record in enumerate(records)
+                                      if index <= last_owned.get(record.get('method'), -1))
+                routes = install_ready(routes, first_keys=first_keys)
+                if owners:
+                    routes = comp.install_saved_routes(context, routes, only_configurations=owners)
+                O.apply_published(context['candidates'], routes, exploratory=exploratory)
+                early_routes = startup_q3_routes_bound(context, routes, requests)
+            else:
+                early_routes = False
+            if early_routes:
+                self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='ready_route_seed',
+                         seconds=time.monotonic()-install_began)
+            else:
+                self.log(event='PBS_WIDTH_STARTUP_ROUTE_FALLBACK', reason='OUTSTANDING_Q3_BINDINGS_UNVERIFIED')
+        if not early_routes:
+            routes = finish_initial_installation(routes, install_began)
         options=self.spec.get('executor',{})
         budgets = {}
         for method in self.methods:
@@ -3130,7 +3235,45 @@ class WidthDriver:
             if any(hold.get('replay_exact') is True for hold in getattr(executor, 'prior_q3_holds', ())):
                 executor.replay_prior_q3(wait=False)
             interim=None
-            if prepare_during:
+            if early_routes and not user_stopped():
+                from concurrent.futures import ThreadPoolExecutor
+                from trottertracks.rpe_preparation_round import ReadySnapshotSource, snapshot_context
+
+                # Keep one writer for Completion and its journal. The selector
+                # receives a private context and keeps its original route view
+                # until the remaining registrations have been validated.
+                startup_context = snapshot_context(context)
+                with executor.state.cv:
+                    executor.expected = dict(startup_context['expected'])
+                named_routes = {(method, cid) for method, rules in routes.items() for rule in rules
+                                for cid in (rule.get('configuration_ids') or ())}
+                startup_ready = ReadySnapshotSource(executor, {candidate['configuration_id']: candidate
+                    for candidate in startup_context['candidates']
+                    if (candidate['method'], candidate.get('configuration_id')) in named_routes})
+                startup_search = dict(search, prior_history_first_ready=tuple(
+                    record['configuration_id'] for record in first_ready if record.get('configuration_id')))
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-startup-selector') as pool:
+                    startup = pool.submit(optimize, ROOT, dict(problem, search=startup_search), context=startup_context,
+                        methods=self.methods, initial=self.spec.get('initial','all'), max_new=budgets,
+                        executor=executor, science_approved=self.spec.get('science_approved') is True, ready_source=startup_ready,
+                        **(dict(on_feasible=live_price.observe) if live_price else {}))
+                    try:
+                        routes = finish_initial_installation(routes, time.monotonic())
+                        with executor.state.cv:
+                            executor.routes, executor.expected = routes, context['expected']
+                            executor.state.cv.notify_all()
+                        if not startup.done() and not user_stopped():
+                            scoped = O.scope_absolute_kappa(snapshot_context(context), dict(problem, search=search),
+                                                            recovery_ids=targets)
+                            startup_ready.publish({candidate['configuration_id']: candidate
+                                for candidate in scoped['candidates'] if candidate.get('configuration_id')},
+                                routes, scoped['expected'], ())
+                    except BaseException as error:
+                        if hasattr(executor, '_stop_after_failure'):
+                            executor._stop_after_failure(error)
+                        raise
+                    interim = startup.result()
+            if prepare_during and not (interim and O.shared_stop(interim)):
                 # Snapshot/install happens before starting preparation. While
                 # it owns Completion state, Q3 only reads this frozen context.
                 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
