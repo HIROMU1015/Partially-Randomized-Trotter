@@ -79,6 +79,9 @@ def pbs_profiles(distributed, node_count):
 def verify_startup_contract(settings,plan,distributed):
     """Static declaration/placement check; no provider startup or leaf execution."""
     declaration=plan.get('provider_contract') or {}
+    if 'signal_backend' in plan:
+        from .rpe_hchain_signal import declared_signal_backend
+        declared_signal_backend(plan, settings['provider_source'])
     from .rpe_q3_evaluation import EXPLORATORY_SIGNAL_RECIPES, scoped_horizon
     if 'M' in plan['scope'] and not scoped_horizon(plan['scope']['M'], declaration):
         raise ValueError('Scoped H-chain PLAN requires matching fixed evaluator support for its horizon')
@@ -158,8 +161,10 @@ def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods, *,
     h4_raw = bool(('PR_DF' in methods and contract.get('pr_df_signal_recipe'))
                   or ({'FULL_PF', 'TRUNCATED_PF'}.intersection(methods) and contract.get('pf_signal_recipe')))
     validate = shared_validation(plan or {})
-    if budgets.get('signal') and (mapper or h4_raw or validate):
-        required['signal'] = adapter_capability_files(root, mapper=mapper, h4_raw=h4_raw, validate=validate)
+    shared_signal = 'signal_backend' in (plan or {})
+    if budgets.get('signal') and (mapper or h4_raw or validate or shared_signal):
+        required['signal'] = adapter_capability_files(root, mapper=mapper, h4_raw=h4_raw, validate=validate,
+                                                      signal_backend=shared_signal)
     lowering = 'PR_DF' in methods and price_lowering(plan or {}) is not None
     price = settings.get('adaptive_price_calibration') is True
     if price or lowering or validate:

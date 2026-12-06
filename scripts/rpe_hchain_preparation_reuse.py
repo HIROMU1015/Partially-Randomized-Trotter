@@ -20,10 +20,11 @@ from trottertracks.rpe_completion_acceptance import preparation_result_manifest
 from trottertracks import rpe_hchain_preparation_validation as validation
 from trottertracks.rpe_hchain_mapper import H4_SIGNAL_ADAPTER_FILES
 from trottertracks.rpe_q3_evaluation import validate_prepared_signal
+from trottertracks.rpe_hchain_signal import SIGNAL_ENGINE_FILE
 
 PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort","pr_df_price_lowering",
              "verified_saved_preparations","saved_preparation_export","provider_contract","price_input_sources",
-             "preparation_validation","startup_git_inputs")
+             "preparation_validation","startup_git_inputs","signal_backend")
 
 
 def _read(path):
@@ -773,7 +774,9 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 if not needed:
                     skipped_unneeded_batches += 1
                     continue
-                if ('--spectral-signals' in command)!=(stage=='signal' and bool(settings.get('spectral_signals'))):
+                legacy_spectral = (stage == 'signal' and 'signal_backend' not in plan
+                                   and bool(settings.get('spectral_signals')))
+                if ('--spectral-signals' in command) != legacy_spectral:
                     rejected['SPECTRAL_SIGNALS_DIFFERS']+=1;continue
                 fixed_sha = json.loads(row['contract'])['evaluation'].get('fixed_plan_sha256')
                 upgrade = compatible_sha is not None and fixed_sha == compatible_sha
@@ -814,6 +817,10 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                     rejected['FIXED_GIT_INPUTS_DIFFER'] += 1
                     continue
                 adapter_files = expected.get('required_adapter_files', {})
+                if SIGNAL_ENGINE_FILE in adapter_files and prep.get('required_adapter_files', {}).get(
+                        SIGNAL_ENGINE_FILE) != adapter_files[SIGNAL_ENGINE_FILE]:
+                    rejected['SIGNAL_ADAPTER_DIFFERS'] += 1
+                    continue
                 if stage == 'signal' and 'src/trottertracks/rpe_h4_raw_inputs.py' in adapter_files and any(
                         prep.get('required_adapter_files', {}).get(name) != adapter_files[name]
                         for name in H4_SIGNAL_ADAPTER_FILES):

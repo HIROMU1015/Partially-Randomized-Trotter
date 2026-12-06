@@ -188,6 +188,7 @@ def test_validation_upgrade_reuses_only_compatible_verified_leaves(tmp_path, sta
     ('H6','signal',None), ('H6','signal','phase'), ('H8','signal',None), ('H8','compile',None),
     ('H8','signal','phase'), ('H8','signal','phase_type'), ('H8','compile','archive'),
     ('H8','compile','archive_hash'), ('H8','compile','owner'), ('H8','signal','different_kernel'),
+    ('H6','signal','signal_backend'),
 ])
 def test_existing_preparation_defaults_preserve_accepted_leaves(tmp_path, system, stage, change):
     executor, original, settings, run, _, name, manifest, old, _ = fixture(
@@ -204,6 +205,8 @@ def test_existing_preparation_defaults_preserve_accepted_leaves(tmp_path, system
         plan['owner'] = 'changed-owner'
     if change == 'different_kernel':
         settings['spectral_signals'] = True
+    if change == 'signal_backend':
+        plan['signal_backend'] = dict(mode='state_vector', spectral_tail=False)
     fixed = run/'PLAN.json'
     fixed.write_text(json.dumps(plan))
     settings['plan'] = dict(path=str(fixed), sha256=hashlib.sha256(fixed.read_bytes()).hexdigest())

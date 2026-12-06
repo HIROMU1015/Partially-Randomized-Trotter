@@ -1,0 +1,141 @@
+"""Select a scoped signal implementation from the fixed inputs and PLAN."""
+from functools import partial
+from types import SimpleNamespace
+
+
+SIGNAL_MODES = ('auto', 'dense', 'state_vector')
+SIGNAL_ENGINE_FILE = 'src/trottertracks/rpe_hchain_signal.py'
+
+
+def declared_signal_backend(plan, source=None):
+    if 'signal_backend' not in plan:
+        return None
+    policy = plan['signal_backend']
+    if (not isinstance(policy, dict) or set(policy) != {'mode', 'spectral_tail'}
+            or policy['mode'] not in SIGNAL_MODES or type(policy['spectral_tail']) is not bool):
+        raise ValueError('Invalid fixed H-chain signal backend')
+    contract = plan.get('provider_contract') or {}
+    if contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'):
+        raise ValueError('Fixed raw signal recipe cannot use a different signal backend')
+    directory = contract.get('provider_directory', 'scripts/h6_fixed_run')
+    if source is not None and directory+'/h8_scope_backend.py' not in source.get('files', {}):
+        raise ValueError('Fixed provider SOURCE does not include the shared signal primitives')
+    return policy
+
+
+def dense_spectral_signal(provider, state, cells, backend):
+    from scipy.sparse import csr_matrix
+
+    eligible = [cell for cell in cells if cell['method'] == 'PR' and cell['R_outer'] is not None
+                and backend.spectral_work(cell, backend.signal_stages(state, cell)) >= backend.SPECTRAL_COLD_MIN_TOTAL]
+    if not eligible:
+        return provider.signal
+    tails = SimpleNamespace(helpers=state.helpers, tails={
+        prefix: csr_matrix(state.tail[prefix]) for prefix in {cell['prefix'] for cell in eligible}})
+    backend.prepare_tail_spectra(tails, eligible)
+    eligible_ids = {cell['id'] for cell in eligible}
+
+    def evaluate(cell):
+        if cell['id'] not in eligible_ids:
+            return provider.signal(cell)
+        import numpy as np
+        from trotterlib.rte import finite_rte_distribution, finite_taylor_operator
+
+        prefix, q = cell['prefix'], cell['q']
+        spectrum = tails.tail_spectra[prefix]
+        lam = state.lambdas[prefix]
+        normalized = np.eye(len(state.state), dtype=complex)
+        for weight, count in backend.signal_stages(state, cell):
+            interval = cell['T'] * weight / q
+            forward, reverse = provider.head_blocks(prefix, interval)
+            part = forward
+            if count is not None:
+                delta = interval / count
+                scaled = lam * delta
+                norm = finite_rte_distribution(scaled, cell['K']).exact_finite_distribution
+                if count >= backend.SPECTRAL_MIN_REPETITIONS:
+                    values, basis = spectrum.get()
+                    powers = backend.taylor_power(values, delta, cell['K'] + 1, norm, count)
+                    if spectrum.real:
+                        part = backend.real_action(basis, powers[:, None] * backend.real_action(basis.T, forward))
+                    else:
+                        part = basis @ (powers[:, None] * (basis.conj().T @ forward))
+                else:
+                    step = finite_taylor_operator(state.tail[prefix] / lam, scaled, cell['K'])
+                    part = np.linalg.matrix_power(step / norm, count) @ forward
+            normalized = (reverse @ part) @ normalized
+        raw = complex(np.vdot(state.state, np.linalg.matrix_power(normalized, q) @ state.state)
+                      * np.exp(-1j * cell['T'] * provider.scalar(cell)))
+        if not np.isfinite(abs(raw)) or abs(raw) > 1 + 1e-9:
+            raise ValueError('RAW_OUTCOME_RANGE')
+        return dict(candidate=cell, signal={'raw': {'real': raw.real, 'imag': raw.imag}},
+                    signal_kernel='hchain_spectral_taylor_tail_v1')
+
+    return evaluate
+
+
+def sparse_action(matrix):
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.linalg import expm_multiply
+
+    generator = -1j * csr_matrix(matrix)
+    trace = generator.diagonal().sum()
+
+    def apply(vector, time):
+        return expm_multiply(time * generator, vector, traceA=time * trace)
+
+    return apply
+
+
+def state_vector_signal(provider, state, cells, backend, *, spectral):
+    from scipy.sparse import csr_matrix
+
+    actions = getattr(state, 'actions', None)
+    if actions is None:
+        limit = max(cell['prefix'] for cell in cells) + 1
+        actions = tuple(sparse_action(matrix) for matrix in state.matrices[:limit])
+        tails = {prefix: csr_matrix(state.tail[prefix]) for prefix in
+                 {cell['prefix'] for cell in cells if cell['R_outer'] is not None}}
+    else:
+        tails = state.tails
+    direct = SimpleNamespace(actions=actions, tails=tails, state=state.state,
+                             lambdas=state.lambdas, helpers=state.helpers)
+    # Decide before forking so a finished spectrum never changes another cell's route.
+    accelerated = [cell for cell in cells if spectral and cell['R_outer'] is not None
+                   and backend.spectral_work(cell, backend.signal_stages(direct, cell)) >= backend.SPECTRAL_COLD_MIN_TOTAL]
+    use_spectra = {cell['id'] for cell in accelerated}
+    with_spectra = SimpleNamespace(**vars(direct))
+    if accelerated:
+        backend.prepare_tail_spectra(with_spectra, accelerated)
+
+    def evaluate(cell):
+        use_spectrum = cell['id'] in use_spectra
+        context = with_spectra if use_spectrum else direct
+        return dict(backend.signal(context, cell, provider.scalar(cell)),
+                    signal_kernel='hchain_state_vector_spectral_v1' if use_spectrum else 'hchain_state_vector_v1')
+
+    return evaluate
+
+
+def select_signal_mode(provider, state, policy):
+    native_vector = getattr(state, 'actions', None) is not None
+    dense = getattr(state, 'matrices', None) is not None and callable(getattr(provider, 'head_blocks', None))
+    mode = policy['mode']
+    if mode == 'auto':
+        mode = 'state_vector' if native_vector else 'dense'
+    if (mode == 'state_vector' and (native_vector or dense)) or (mode == 'dense' and dense):
+        return mode
+    raise ValueError(f'Fixed provider inputs do not support the {mode} signal backend')
+
+
+def evaluate_batch(provider, state, cells, backend, mode, *, spectral):
+    if mode == 'state_vector':
+        return state_vector_signal(provider, state, cells, backend, spectral=spectral)
+    primary = dense_spectral_signal(provider, state, cells, backend) if spectral else provider.signal
+    return partial(_record_dense_kernel, primary)
+
+
+def _record_dense_kernel(primary, cell):
+    result = primary(cell)
+    result.setdefault('signal_kernel', 'hchain_dense_v1')
+    return result

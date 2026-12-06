@@ -1268,7 +1268,8 @@ def execute(assignment, base_profile, directory):
             # Only a plan-wide binding mismatch blocks other batches. A single
             # schedule mismatch does not prove that other cells are invalid.
             hold = hchain_startup_hold(profile, request, fingerprint)
-            if hold is not None and field in ('binding', 'target', 'compiler', 'verified_saved_preparations', 'startup_exception'):
+            if hold is not None and field in ('binding', 'target', 'compiler', 'verified_saved_preparations',
+                                              'signal_backend', 'startup_exception'):
                 put(hold, dict(job_id=request['request_id'], request_sha256=assignment['request_sha256'],
                                field=field, automatic_retry=False))
     outcome.update(status='PREPARATION_COMPLETE'if process.returncode==0 else'PREPARATION_FAILED',

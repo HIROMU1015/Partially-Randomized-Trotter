@@ -127,9 +127,14 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
                 and any(cell['method'] == 'PR' for cell, _, _ in selected))
     validate = ('preparation_validation' in plan
                 and transport_module('rpe_hchain_preparation_validation').enabled(plan))
-    if mapper or price or h4_raw or lowering or validate:
+    shared_signal = stage == 'signal' and 'signal_backend' in plan
+    if shared_signal:
+        transport_module('rpe_hchain_signal').declared_signal_backend(plan, source)
+        runtime.setdefault('imports', []).append('scipy.sparse.linalg')
+    if mapper or price or h4_raw or lowering or validate or shared_signal:
         request['preparation']['required_adapter_files'] = dict(transport_module('rpe_hchain_mapper').adapter_capability_files(
-            Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering, validate=validate))
+            Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering,
+            validate=validate, signal_backend=shared_signal))
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
     checks = transport_module('rpe_hchain_preparation_validation')
@@ -139,7 +144,7 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
             request['preparation']['h8_saved_preparation_hashes'] = archive['hashes']
         else:
             request['preparation']['saved_preparation_export'] = archive
-    if stage == "signal" and spectral_signals:
+    if stage == "signal" and spectral_signals and not shared_signal:
         request["preparation"]["command"].append("--spectral-signals")
     return request
 
@@ -423,60 +428,6 @@ def signal_results(provider, cells, cpus, *, evaluate=None):
         _SIGNAL_EVALUATOR = previous
 
 
-def prepare_h6_spectral_signal(provider, state, cells, backend):
-    """Reuse the shared PR-DF tail spectrum with the fixed H6 head."""
-    from types import SimpleNamespace
-    from scipy.sparse import csr_matrix
-
-    eligible = [cell for cell in cells if cell['method'] == 'PR' and cell['R_outer'] is not None
-                and backend.spectral_work(cell, backend.signal_stages(state, cell)) >= backend.SPECTRAL_COLD_MIN_TOTAL]
-    if not eligible:
-        return provider.signal
-    tails = SimpleNamespace(helpers=state.helpers, tails={
-        prefix: csr_matrix(state.tail[prefix]) for prefix in {cell['prefix'] for cell in eligible}})
-    backend.prepare_tail_spectra(tails, eligible)
-    eligible_ids = {cell['id'] for cell in eligible}
-
-    def evaluate(cell):
-        if cell['id'] not in eligible_ids:
-            return provider.signal(cell)
-        import numpy as np
-        from trotterlib.rte import finite_rte_distribution, finite_taylor_operator
-
-        prefix, q = cell['prefix'], cell['q']
-        spectrum = tails.tail_spectra[prefix]
-        lam = state.lambdas[prefix]
-        stages = backend.signal_stages(state, cell)
-        normalized = np.eye(len(state.state), dtype=complex)
-        for weight, count in stages:
-            interval = cell['T'] * weight / q
-            forward, reverse = provider.head_blocks(prefix, interval)
-            part = forward
-            if count is not None:
-                delta = interval / count
-                scaled = lam * delta
-                norm = finite_rte_distribution(scaled, cell['K']).exact_finite_distribution
-                if count >= backend.SPECTRAL_MIN_REPETITIONS:
-                    values, basis = spectrum.get()
-                    powers = backend.taylor_power(values, delta, cell['K'] + 1, norm, count)
-                    if spectrum.real:
-                        part = backend.real_action(basis, powers[:, None] * backend.real_action(basis.T, forward))
-                    else:
-                        part = basis @ (powers[:, None] * (basis.conj().T @ forward))
-                else:
-                    step = finite_taylor_operator(state.tail[prefix] / lam, scaled, cell['K'])
-                    part = np.linalg.matrix_power(step / norm, count) @ forward
-            normalized = (reverse @ part) @ normalized
-        raw = complex(np.vdot(state.state, np.linalg.matrix_power(normalized, q) @ state.state)
-                      * np.exp(-1j * cell['T'] * provider.scalar(cell)))
-        if not np.isfinite(abs(raw)) or abs(raw) > 1 + 1e-9:
-            raise ValueError('Invalid normalized H6 raw measurement mean')
-        return dict(candidate=cell, signal={'raw': {'real': raw.real, 'imag': raw.imag}},
-                    signal_kernel='hchain_spectral_taylor_tail_v1')
-
-    return evaluate
-
-
 def declared_signal(provider, contract, inputs, cell):
     """Run the shared lightweight checks with the provider's fixed H4 inputs."""
     if cell['method'] == 'PR' and contract.get('pr_df_signal_recipe'):
@@ -503,7 +454,8 @@ def validate_signal_leaf(evaluate, system, cell):
         raise
     except ValueError as error:
         reason = str(error)
-        if reason in ('RAW_OUTCOME_RANGE', f'Invalid normalized {system} raw measurement mean'):
+        if reason in ('RAW_OUTCOME_RANGE', 'Invalid normalized H8 raw measurement mean',
+                      f'Invalid normalized {system} raw measurement mean'):
             return None
         if system == 'H4' and reason in ('Invalid raw signal normalizer', 'Nonfinite raw signal head diagnostic'):
             return None
@@ -547,7 +499,8 @@ class StartupMismatch(ValueError):
         super().__init__('HCHAIN_STARTUP_MISMATCH: '+field)
 
 
-def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None, cpus=1, check_startup=False, check_full_startup=False, export_adaptive_plan=False):
+def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None, signal_primitives=None, cpus=1,
+        check_startup=False, check_full_startup=False, export_adaptive_plan=False):
     if check_full_startup and (stage is not None or targets is not None or not check_startup):
         raise ValueError('Full startup check is identity-only and has no individual targets')
     selected = [] if check_full_startup else list(leaves(plan, stage, targets))
@@ -595,6 +548,14 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             raise StartupMismatch(field, expected, observed)
     for field in ('binding', 'target', 'compiler'):
         mismatch(field, plan[field], getattr(state, field))
+    signal_mode = None
+    if (stage == 'signal' or check_full_startup) and 'signal_backend' in plan:
+        engine = transport_module('rpe_hchain_signal')
+        policy = engine.declared_signal_backend(plan)
+        try:
+            signal_mode = engine.select_signal_mode(provider, state, policy)
+        except ValueError as error:
+            mismatch('signal_backend', policy['mode'], str(error))
     if 'verified_saved_preparations' in plan:
         expected = plan['verified_saved_preparations']
         if prefixes is not None:
@@ -697,11 +658,16 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         raise ValueError("H-chain preparation CPU reservation must be positive")
     if stage == "signal":
         evaluate = None
-        if prepare_spectra is not None:
+        if signal_mode is not None:
             cells = [cell for cell, _, _ in selected]
-            if plan['scope'].get('system') == 'H6':
+            if cells:
+                evaluate = engine.evaluate_batch(provider, state, cells, signal_primitives, signal_mode,
+                                                 spectral=policy['spectral_tail'])
+        elif prepare_spectra is not None:
+            cells = [cell for cell, _, _ in selected]
+            if getattr(state, 'tail', None) is not None and getattr(state, 'actions', None) is None:
                 import h8_scope_backend
-                evaluate = prepare_h6_spectral_signal(provider, state, cells, h8_scope_backend)
+                evaluate = transport_module('rpe_hchain_signal').dense_spectral_signal(provider, state, cells, h8_scope_backend)
             else:
                 prepare_spectra(state, iter(cells))
         contract = dict(plan.get('provider_contract') or {})
@@ -811,12 +777,19 @@ def main():
     import importlib
     plan_bytes=args.plan.read_bytes()
     plan=json.loads(plan_bytes)
+    if args.spectral_signals and 'signal_backend' in plan:
+        parser.error('The fixed signal backend already specifies the spectral tail setting')
     prepare_spectra = None
+    signal_primitives = None
     try:
         h6_scope_worker = importlib.import_module((plan.get('provider_contract') or {}).get('worker_module','h6_scope_worker'))
         if Path(h6_scope_worker.__file__).resolve().parent != args.provider.resolve():
             raise ValueError("H-chain preparation worker is outside the fixed provider view")
-        if args.spectral_signals:
+        if args.stage == 'signal' and 'signal_backend' in plan:
+            import h8_scope_backend as signal_primitives
+            if Path(signal_primitives.__file__).resolve().parent != args.provider.resolve():
+                raise ValueError('H-chain signal primitives are outside the fixed provider view')
+        elif args.spectral_signals:
             from h8_scope_backend import prepare_tail_spectra as prepare_spectra
     except ImportError:
         if not args.check_startup:
@@ -825,7 +798,8 @@ def main():
 
     try:
         result = run(plan, args.stage, args.targets, args.assets, args.output, h6_scope_worker,
-            prepare_spectra=prepare_spectra, cpus=preparation_cpus(), check_startup=args.check_startup,check_full_startup=args.check_full_startup,
+            prepare_spectra=prepare_spectra, signal_primitives=signal_primitives, cpus=preparation_cpus(),
+            check_startup=args.check_startup,check_full_startup=args.check_full_startup,
             export_adaptive_plan=args.export_adaptive_plan)
     except StartupMismatch as error:
         write_startup_failure(args.output, plan_bytes, args.stage, error.field, numerical_startup=True)

@@ -569,6 +569,7 @@ def test_h6_spectral_tail_preserves_dense_head_and_low_count_fallback(tmp_path, 
     import math
     import numpy as np
     from scipy.linalg import expm
+    from trottertracks.rpe_hchain_signal import dense_spectral_signal
     from trotterlib.rte import finite_rte_distribution, finite_taylor_operator
 
     tail = np.array([[.15, .07+imaginary*1j], [.07-imaginary*1j, -.11]])
@@ -601,7 +602,7 @@ def test_h6_spectral_tail_preserves_dense_head_and_low_count_fallback(tmp_path, 
         spectral_work=lambda c, _:c['q']*c['R_outer'], signal_stages=lambda *_:stages,
         SPECTRAL_MIN_REPETITIONS=4, SPECTRAL_COLD_MIN_TOTAL=10, taylor_power=taylor_power,
         real_action=lambda basis, vector:basis@vector.real+1j*(basis@vector.imag))
-    evaluate = hchain.prepare_h6_spectral_signal(provider, state, [cell,small,full], backend)
+    evaluate = dense_spectral_signal(provider, state, [cell,small,full], backend)
     actual = evaluate(cell)
     dense = np.eye(2, dtype=complex)
     for weight, count in stages:
@@ -627,6 +628,67 @@ def test_h6_spectral_tail_preserves_dense_head_and_low_count_fallback(tmp_path, 
                prepare_spectra=backend.prepare_tail_spectra)
     saved = json.loads((tmp_path/'signals/accelerated.json').read_text())
     assert saved == dict(actual, owner=plan['owner'])
+
+
+@pytest.mark.parametrize('system', ['first-fixture', 'second-fixture'])
+@pytest.mark.parametrize('native_actions,mode,expected', [
+    (False, 'auto', 'hchain_dense_v1'), (False, 'dense', 'hchain_dense_v1'),
+    (False, 'state_vector', 'hchain_state_vector_v1'), (True, 'auto', 'hchain_state_vector_v1'),
+])
+def test_signal_backend_uses_available_representation_not_molecule(tmp_path, system, native_actions, mode, expected):
+    import numpy as np
+    from scipy.linalg import expm
+
+    matrix = np.array([[.17, .04+.08j], [.04-.08j, -.11]])
+    initial = np.array([1., 1j])/np.sqrt(2)
+    cell = dict(id='signal', method='FULL', prefix=0, q=3, T=.2, K=None, R_outer=None)
+    cases = [dict(rounds=[cell])]
+    plan = dict(cases=cases, scope=dict(system=system, price_paths=1), owner='fixture',
+                binding={'system': system}, target=-1, compiler='fixture',
+                signal_backend=dict(mode=mode, spectral_tail=False))
+    state = SimpleNamespace(cases=cases, binding=plan['binding'], target=-1, compiler='fixture',
+                            state=initial, helpers={}, lambdas={})
+    if native_actions:
+        state.actions = (lambda vector, dt: expm(-1j*dt*matrix) @ vector,)
+        state.tails = {}
+    else:
+        state.matrices, state.tail = [matrix], {}
+
+    def raw(target, vector):
+        value = np.vdot(initial, vector)
+        return dict(candidate=target, signal={'raw': {'real': value.real, 'imag': value.imag}})
+
+    def apply(context, target, phase):
+        assert phase == 0
+        vector = context.state
+        for _ in range(target['q']):
+            vector = context.actions[0](vector, target['T']/target['q'])
+        return raw(target, vector)
+
+    reference = expm(-1j*cell['T']*matrix) @ initial
+    provider = SimpleNamespace(startup=lambda *_:state, signal=lambda target:raw(target, reference),
+                               scalar=lambda _:0, head_blocks=lambda *_:None,
+                               write=lambda path, value:path.write_text(json.dumps(value)))
+    hchain.run(plan, 'signal', [['signal',0]], tmp_path, tmp_path, provider,
+               signal_primitives=SimpleNamespace(signal=apply))
+    receipt = json.loads((tmp_path/'signals/signal.json').read_text())
+    assert receipt['signal_kernel'] == expected
+    assert complex(**receipt['signal']['raw']) == pytest.approx(np.vdot(initial, reference), abs=2e-13)
+
+
+def test_common_signal_request_binds_numeric_adapter_and_fixed_primitives():
+    from trottertracks.rpe_hchain_signal import SIGNAL_ENGINE_FILE
+
+    cell = dict(id='signal', method='FULL', prefix=0, R_outer=None)
+    plan = dict(cases=[dict(rounds=[cell])], scope=dict(system='H6', price_paths=1),
+                binding={'system':'H6'}, owner='fixture', signal_backend=dict(mode='auto', spectral_tail=True))
+    source = dict(commit='a'*40, files={'scripts/h6_fixed_run/h8_scope_backend.py':'b'*64})
+    spec = hchain.preparation_request(plan, 'c'*64, 'signal', [['signal',0]], source=source,
+                                      assets={}, spectral_signals=True)['preparation']
+    assert SIGNAL_ENGINE_FILE in spec['required_adapter_files']
+    assert '--spectral-signals' not in spec['command']
+    with pytest.raises(ValueError, match='SOURCE does not include'):
+        hchain.preparation_request(plan, 'c'*64, 'signal', [['signal',0]], source=dict(source, files={}), assets={})
 
 
 def test_startup_failure_is_consumed_not_prelaunch(tmp_path):

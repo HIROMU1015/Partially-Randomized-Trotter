@@ -20,6 +20,7 @@ from trottertracks.rpe_hchain_mapper import adapter_capability_files, horizon_ca
 from trottertracks.rpe_hchain_price_lowering import exploratory_plan
 from trottertracks.rpe_hchain_preparation_validation import bind_plan, legacy_preparation_declarations
 from trottertracks.rpe_hchain_search_parameters import configure
+from trottertracks.rpe_hchain_signal import SIGNAL_MODES, declared_signal_backend
 from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
 
 
@@ -73,7 +74,8 @@ def fixed_schedule(settings, system, directory):
     return runpy.run_path(str(source))
 
 
-def prepare(prior, directory, remote_plan, remote_transport, *, search_parameters=None):
+def prepare(prior, directory, remote_plan, remote_transport, *, search_parameters=None,
+            signal_mode=None, spectral_tail=None):
     old = prior['round']
     original = old['hchain']
     _, plan = scope.fixed_plan(original)
@@ -95,13 +97,20 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     plan.update(terminal_shot_floor=True, refine_price_uncertainty=True)
     if uses_fixed_h68_provider(original, system):
         plan = dict(plan, **legacy_preparation_declarations(plan))
+    if signal_mode is not None or spectral_tail is not None:
+        previous = plan.get('signal_backend') or {}
+        plan['signal_backend'] = dict(mode=signal_mode or previous.get('mode', 'auto'),
+            spectral_tail=previous.get('spectral_tail', original.get('spectral_signals', False))
+            if spectral_tail is None else spectral_tail)
+    signal_backend = declared_signal_backend(plan, original['provider_source']) is not None
     directory.mkdir(parents=True)
     plan_path.write_bytes(encode(plan))
     commit = subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     contract = plan.get('provider_contract') or {}
     raw_signals = bool(contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'))
     adapter = source_manifest(commit, (*PREPARATION, *adapter_capability_files(
-        ROOT, mapper=True, price=True, h4_raw=raw_signals, lowering=True, validate=True)))
+        ROOT, mapper=True, price=True, h4_raw=raw_signals, lowering=True, validate=True,
+        signal_backend=signal_backend)))
     q3 = source_manifest(commit,Q3)
     distributed = deepcopy(old['executor']['distributed'])
     distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
@@ -151,12 +160,18 @@ def main():
     parser.add_argument('--remote-transport', type=Path, required=True)
     parser.add_argument('--assets', type=Path, help='Verified fixed assets for a legacy width-search PLAN')
     parser.add_argument('--search-parameters', type=Path, help='Shared M, shot grid, PR-DF K and formula choices (JSON)')
+    parser.add_argument('--signal-backend', choices=SIGNAL_MODES, help='Fix a common signal backend in the new PLAN')
+    parser.add_argument('--spectral-tail', action=argparse.BooleanOptionalAction,
+                        help='Set the common PR-DF spectrum option in the new PLAN')
     args=parser.parse_args()
     prior = json.loads(args.prior_plan.read_bytes())
     choices = json.loads(args.search_parameters.read_bytes()) if args.search_parameters else None
     if prior['round'].get('hchain'):
-        prepare(prior, args.output.resolve(), args.remote_plan, args.remote_transport, search_parameters=choices)
+        prepare(prior, args.output.resolve(), args.remote_plan, args.remote_transport, search_parameters=choices,
+                signal_mode=args.signal_backend, spectral_tail=args.spectral_tail)
     else:
+        if args.signal_backend is not None or args.spectral_tail is not None:
+            parser.error('Signal backend selection requires a fixed H-chain provider')
         if args.assets is None or args.remote_plan.name != 'PLAN.json':
             parser.error('A legacy width-search PLAN needs --assets and a --remote-plan ending in PLAN.json')
         prepare_width_predecessor(prior, args.assets.resolve(), args.output.resolve(), args.remote_transport,
