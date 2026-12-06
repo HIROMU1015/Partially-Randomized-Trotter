@@ -8,6 +8,8 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
 from trottertracks import rpe_optimizer_concurrent as C
@@ -486,7 +488,11 @@ def test_resume_reuses_current_durable_live_eligibility_but_not_changed_policy()
     ex._eligibility_for.assert_called_once()
 
 
-def test_resume_cache_relocation_keeps_reservation_and_refreshes_without_slots(tmp_path):
+@pytest.mark.parametrize('kind,method,profile_key',[
+    ('hchain_scoped_q3','PR_DF','prefix_cache_directory'),
+    ('pf_b_pf6','TRUNCATED_PF','adapter_root'),
+])
+def test_resume_profile_change_keeps_reservation_and_refreshes_without_slots(tmp_path,kind,method,profile_key):
     from threading import Condition
     from types import SimpleNamespace
     from unittest.mock import patch, Mock
@@ -496,15 +502,18 @@ def test_resume_cache_relocation_keeps_reservation_and_refreshes_without_slots(t
     ex=object.__new__(DistributedExecutor);ex.source_manifest={'commit':'fixed'}
     ex.store=JobStore(tmp_path/'QUEUE.sqlite3');ex.run_dir=tmp_path
     ex.resume_q3_rechecks={};ex.eligibility_holds={}
-    request={'request_id':'q','method':'PR_DF','route':{'kind':'hchain_scoped_q3'}}
-    old_profile={'host_id':'local','prefix_cache_directory':'/old'}
-    new_profile={'host_id':'local','prefix_cache_directory':'/new'}
+    request={'request_id':'q','method':method,'route':{'kind':kind}}
+    old_profile={'host_id':'local',profile_key:'/old'}
+    new_profile={'host_id':'local',profile_key:'/new'}
     old_facts={'old':True};new_facts={'new':True}
     prior={'request_sha256':digest(request),'source_manifest_sha256':digest(ex.source_manifest),
         'input_hashes':[],'eligible_host_ids':['local'],'host_fingerprints':{'local':digest(old_facts)},
         'execution_profiles':{'local':old_profile},'decision_sha256':'prior'}
-    assert ex.store.reserve('PR_DF','q',request,1,True,eligibility=prior)
+    assert ex.store.reserve(method,'q',request,1,True,eligibility=prior)
     policy={'schema':'RPE_Q3_HOST_ELIGIBILITY_V1','jobs':{}}
+    if kind == 'pf_b_pf6':
+        # A stale request-specific policy must not replace the empty proof.
+        policy['jobs']['q']={'decision_sha256':'prior'}
     ex.distributed={'host_eligibility':policy,'local_worker':new_profile,'live_q3_readiness':True,
                     'independent_local_search':True,'execution_hosts':['local']}
     def not_yet_checked(request,job,result,**kwargs):
@@ -514,10 +523,10 @@ def test_resume_cache_relocation_keeps_reservation_and_refreshes_without_slots(t
          patch.object(ex,'_live_eligibility',side_effect=not_yet_checked):
         row=ex._restore_queued_row(ex.store.row('q'),policy)
     assert row['state']=='QUEUED' and row['attempt_id'] is None
-    assert ex.store.counts('PR_DF')==1 and list(ex.resume_q3_rechecks)==['q']
+    assert ex.store.counts(method)==1 and list(ex.resume_q3_rechecks)==['q']
     assert not ex.store.claim('local',1,host_fingerprints={'q':old_facts})
     task=SimpleNamespace(status='QUEUED',supply_hosts=frozenset())
-    ex.state=SimpleNamespace(cv=Condition(),closed=False,tasks={tmp_path/'jobs/PR_DF/q':task})
+    ex.state=SimpleNamespace(cv=Condition(),closed=False,tasks={tmp_path/'jobs'/method/'q':task})
     ex._user_stop_requested=Mock(return_value=False)
     ex._host_readiness_limit=Mock(return_value=1)
     ex._live_readiness_has_room=Mock(return_value=True)

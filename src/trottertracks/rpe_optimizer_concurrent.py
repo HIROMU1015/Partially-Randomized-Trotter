@@ -4513,9 +4513,16 @@ class DistributedExecutor(ConcurrentExecutor):
     def _restore_queued_eligibility(self,row,policy):
         """Reuse the fixed durable request's proof, not any stale worker offer."""
         from .rpe_q3_coordinator import digest
-        saved=row['eligibility']; request=row['request']; job=row['job_id']
-        if row['detail'].get('prelaunch_recovery') is True:return saved
+        previous=row['eligibility']; request=row['request']; job=row['job_id']
+        if row['detail'].get('prelaunch_recovery') is True:return previous
         saved = self._resume_eligibility(row)
+        if (saved is None and previous is not None and request['route']['kind']=='pf_b_pf6'):
+            # A storage adapter replacement requires a fresh host proof.
+            # The old policy can still list the previous PASS for this request.
+            return dict(request_sha256=row['request_sha256'],
+                        source_manifest_sha256=digest(self.source_manifest),
+                        eligible_host_ids=[], host_fingerprints={},
+                        reasons=['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'])
         if self._preparation_request(request) is None and isinstance(saved,dict):
             if isinstance(policy,dict) and policy.get('schema')=='RPE_Q3_HOST_ELIGIBILITY_V1':
                 record=(policy.get('jobs') or {}).get(job)
@@ -4597,7 +4604,7 @@ class DistributedExecutor(ConcurrentExecutor):
         decision=self._restore_queued_eligibility(row,policy)
         recheck=(self._independent_local_host('local') and row.get('attempt_id') is None
                  and not row['detail'].get('prelaunch_recovery')
-                 and row['request']['route']['kind']=='hchain_scoped_q3'
+                 and row['request']['route']['kind'] in ('hchain_scoped_q3', 'pf_b_pf6')
                  and self.distributed.get('live_q3_readiness') is True and resume_readiness_pending(decision))
         pending=getattr(self,'preparation_pending',{}).get(row['job_id'])
         preparation_recheck=(self._independent_local_host('local') and row.get('attempt_id') is None
@@ -4667,11 +4674,15 @@ class DistributedExecutor(ConcurrentExecutor):
         return pbs_transport_paths(profile,paths)!=profile
 
     def _resume_eligibility(self, row):
-        """Recheck queued H-chain Q3 requests when their local or PBS binding changes."""
+        """Recheck queued Q3 when its saved host or storage adapter binding changes."""
         previous = row['eligibility']
         request = row['request']
-        if (not previous or request['route']['kind'] != 'hchain_scoped_q3'
+        kind = request['route']['kind']
+        if (not previous or kind not in ('hchain_scoped_q3', 'pf_b_pf6')
                 or self.distributed.get('live_q3_readiness') is not True):
+            return previous
+        if kind == 'pf_b_pf6' and (not self._independent_local_host('local')
+                or row.get('state') != 'QUEUED' or row.get('attempt_id') is not None):
             return previous
         from .rpe_host_profiles import profile_core, select_host_profile
         profiles = previous.get('execution_profiles') or {}
@@ -4681,10 +4692,16 @@ class DistributedExecutor(ConcurrentExecutor):
         if local:
             configured.setdefault(local['host_id'], local)
         for host, profile in configured.items():
-            if host in profiles:
-                live = select_host_profile(profile, {'request': request})
-                if profile_core(live) != profiles[host]:
+            if host not in profiles:
+                continue
+            if kind == 'pf_b_pf6' and host != 'local':
+                continue
+            live = profile_core(select_host_profile(profile, {'request': request}))
+            if kind == 'pf_b_pf6':
+                if any(live.get(key) != profiles[host].get(key) for key in ('adapter_root', 'adapter_manifest')):
                     return None
+            elif live != profiles[host]:
+                return None
         return previous
 
     def _eligibility_for(self, request, job_id, *, blocking=True, previous=None, host=None,
