@@ -1254,9 +1254,8 @@ def part_documents(plan, part, profile, path):
                 worker_script = Path(overlay['worker_script'])
     distributed.update(placement)
     if independent_plan(plan) and common_controller_root(plan,profile) is not None:
-        if problem.get('problem', {}).get('system') in ('H4','H6','H8'):
-            distributed.setdefault('preparation_time_priority', True)
-            distributed.setdefault('live_readiness_max_workers', 8)
+        distributed.setdefault('preparation_time_priority', True)
+        distributed.setdefault('live_readiness_max_workers', 8)
         # The readiness pool is provider-independent despite its historic
         # flag name. H4 PF signals also need multiple independent checks.
         selected['parallel_hchain_readiness'] = True
@@ -1273,26 +1272,26 @@ def part_documents(plan, part, profile, path):
             distributed.setdefault('live_ready_refill', True)
             distributed.setdefault('ready_queue_waves', 2)
             distributed.setdefault('live_readiness_max_workers', 8)
-            if common_root is not None and problem.get('problem', {}).get('system') in ('H6','H8'):
+            if common_root is not None:
                 # Old independent rounds froze the two-lane limit before the
                 # common metadata memory bound was available. Only an execution
                 # profile override below may retain that legacy limit.
                 if distributed['live_readiness_max_workers'] == 2:
                     distributed['live_readiness_max_workers'] = 8
-                # Unlimited independent searches may rank identical candidates
-                # from saved operational evidence without changing their requests.
                 if all(v == 'UNLIMITED' for v in spec['max_new_q3_per_method'].values()):
                     distributed.setdefault('saved_price_ordering', True)
                     distributed.setdefault('fixed_pf_receipt_pruning', True)
-                    distributed.setdefault('q3_time_priority', True)
-                    distributed.setdefault('q3_incumbent_leverage_methods',
-                                           [m for m in spec['methods'] if m in ('PR_DF','FULL_PF','TRUNCATED_PF')])
         if selected.get('storage_limit'):
             # Host-specific sampler names cannot freeze a block to one node.
             # Keep the same quota roots and limit; only the cache path follows
             # the durable block as it changes allocation owner.
             selected['storage_limit']['sample_path'] = str(path/'STORAGE_SAMPLE.json')
     if independent_plan(plan):
+        if common_root is not None and all(v == 'UNLIMITED' for v in spec['max_new_q3_per_method'].values()):
+            # These flags rank already eligible Q3 work and apply to either
+            # fixed execution path. Finite budgets retain their fixed order.
+            distributed.setdefault('q3_time_priority', True)
+            distributed.setdefault('q3_incumbent_leverage_methods', list(spec['methods']))
         supply = (profile.get('pbs') or {}).get('offline_controller_supply', {})
         if supply:
             flags = {'controller_parallel','controller_queue_first','live_ready_refill'}

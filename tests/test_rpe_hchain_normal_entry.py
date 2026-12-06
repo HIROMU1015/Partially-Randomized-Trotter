@@ -63,19 +63,16 @@ def fixed_scope(tmp_path):
                       provider_source=dict(commit="fixture", files={}), assets={"controller_path": "fixture"})
 
 
-@pytest.mark.parametrize('system', ['H6', 'H8'])
-def test_fixed_h68_reuses_coarse_order_without_changing_the_plan(tmp_path, system):
-    from trottertracks.rpe_pbs_offline import FIXED_H68_PROVIDER
-    plan, settings = fixed_scope(tmp_path)
+@pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
+def test_scoped_coarse_order_does_not_depend_on_the_molecule(tmp_path, system):
+    plan, _ = fixed_scope(tmp_path)
     plan['scope']['system'] = system
-    settings['provider_source']['commit'] = FIXED_H68_PROVIDER
-    priority = {case['id']: index for index, case in enumerate(plan['cases'])}
-    worker = SimpleNamespace(coarse_priorities=Mock(return_value=priority))
-    ordered = hchain.prioritize_fixed_h68(plan, settings, worker)
-    assert ordered['exploration_priority'] == priority
+    plan['cases'] = [dict(id=str(width), method='FULL_PF', prefix=1, width_over_h=width)
+                     for width in (1, 2, 3, 4)]
+    ordered = hchain.prioritize_scoped_cases(plan)
+    assert ordered['exploration_priority'] == {'1': 0, '2': 1, '3': 0, '4': 0}
     assert plan == {k:v for k,v in ordered.items() if k != 'exploration_priority'}
-    assert hchain.prioritize_fixed_h68(ordered, settings, worker) is ordered
-    worker.coarse_priorities.assert_called_once_with(dict(plan['scope'], methods=['FULL_PF']), plan['cases'])
+    assert hchain.prioritize_scoped_cases(ordered) is ordered
 
 
 def test_older_hchain_run_cannot_resume_over_later_unresolved_owner(tmp_path, monkeypatch):

@@ -477,6 +477,7 @@ class ArtifactCache:
 
 
 HCHAIN_CAS_INPUTS = 'HCHAIN_Q3_CAS_V1'
+Q3_ROUTE_REFERENCE = 'q3_route_sha256'
 H6_INLINE_STORAGE_ADAPTER = '7b06585b200edcc064917385d693ea992796d73c'
 HCHAIN_Q3_NAMES = ('configuration', 'signal_packet', 'registered_prices')
 
@@ -546,6 +547,20 @@ def inline_hchain_q3(request):
     route = dict(request['route'], configurations={request['configuration_id']: bundle})
     route.pop('input_storage')
     return dict(request, route=route)
+
+
+def reference_q3_assignment_route(assignment, cache):
+    """Send the route by hash on a shared cache; keep the original request SHA."""
+    request = assignment['request']
+    route = request['route']
+    if route['kind'] in ('artificial', 'preparation'):
+        return assignment
+    raw = json.dumps(route, separators=(',', ':'), allow_nan=False).encode()
+    sha = hashlib.sha256(raw).hexdigest()
+    if cache.missing([sha]):
+        cache.put({sha: base64.b64encode(raw).decode('ascii')})
+    return dict(assignment, request={key: value for key, value in request.items() if key != 'route'},
+                **{Q3_ROUTE_REFERENCE: sha})
 
 
 def input_manifest(request):

@@ -2061,7 +2061,7 @@ class DistributedExecutor(ConcurrentExecutor):
         self.q3_time_priority = (self.distributed.get('q3_time_priority', h2_mk) is True
                                  and self._independent_local_host('local'))
         self.q3_priority_single_horizon = (self.q3_time_priority and not h2_mk
-            and len(problem.get('search', {}).get('scaled_shots', {}).get('M', ())) == 1)
+            and len(problem.get('search', {}).get('scaled_shots', {}).get('M', ())) <= 1)
         self.q3_priority_timings = None
         if (self.q3_time_priority
                 and (history := os.environ.get('RPE_NODE_Q3_CPU_DB'))):
@@ -7309,6 +7309,15 @@ class DistributedExecutor(ConcurrentExecutor):
             raise ValueError('Unknown artifact RPC endpoint')
         if path == '/v1/poll':
             response = self._poll(host, value)
+            if (value.get('shared_q3_route_cache') is True and self._independent_local_host(host)
+                    and response.get('assignments')):
+                from .rpe_preparation_artifacts import reference_q3_assignment_route
+
+                try:
+                    response['assignments'] = [reference_q3_assignment_route(job, self.artifact_cache)
+                                               for job in response['assignments']]
+                except (OSError, ValueError):
+                    pass  # The exact inline assignment and its owner can still be delivered.
             ack = self._preparation_observation_ack(host, value.get('resource_report'))
             if ack: response['preparation_observation_ack'] = ack
             revision=value.get('artifact_inventory_revision')

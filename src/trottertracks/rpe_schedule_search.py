@@ -72,6 +72,21 @@ def coarse_priority(axes, method, coordinates):
                    for name, values in axes.get(method, {}).items()))
 
 
+def scoped_coarse_priorities(candidates):
+    """Rank fixed PLAN candidates with the same coarse axes as width search."""
+    coordinates = {}
+    scope = {}
+    for case in candidates:
+        method = case['method']
+        names = ('prefix', 'width_over_h', 'kappa') if method == 'PR_DF' else ('prefix', 'width_over_h')
+        point = {name: KS._frac(case[name]) for name in names}
+        coordinates[case['id']] = method, point
+        for name, value in point.items():
+            scope.setdefault(method, {}).setdefault(name, set()).add(value)
+    axes = coarse_axes(scope)
+    return {cid: coarse_priority(axes, method, point) for cid, (method, point) in coordinates.items()}
+
+
 def requested_widths(problem, spec):
     """Absolute requested PF widths, preserving exact JSON numbers.
 

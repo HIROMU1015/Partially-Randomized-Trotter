@@ -930,7 +930,7 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
         search._start_part(path,unit,1)
 
 
-@pytest.mark.parametrize('system', ['H6','H8'])
+@pytest.mark.parametrize('system', ['H2','H4','H6','H8'])
 def test_common_independent_priority_defaults_upgrade_old_round_only(tmp_path, monkeypatch, system):
     from copy import deepcopy
     from trottertracks import rpe_pbs_offline as offline
@@ -941,16 +941,20 @@ def test_common_independent_priority_defaults_upgrade_old_round_only(tmp_path, m
     plan['settings']['node_q3_cpu_learning'] = True
     unit = offline.pbs_units(plan)[0]
     fixed = offline.restrict_round(plan, offline.unit_members(plan, unit))
-    fixed['hchain'] = {'case_ids':['fixed-case'], 'saved_price_screen':False,
-                       'provider_source': {'commit': FIXED_H68_PROVIDER}}
+    scoped = system != 'H4'
+    if scoped:
+        fixed['hchain'] = {'case_ids':['fixed-case'], 'saved_price_screen':False,
+                           'provider_source': {'commit': FIXED_H68_PROVIDER if system in ('H6','H8') else 'c'*40}}
     fixed['methods']=['PR_DF','FULL_PF']
     fixed['max_new_q3_per_method']={'PR_DF':'UNLIMITED','FULL_PF':'UNLIMITED'}
-    fixed['executor']['distributed'].update(live_readiness_max_workers=2,
-                                             hchain_cas_inputs=system == 'H8')
+    if scoped:
+        fixed['executor']['distributed'].update(live_readiness_max_workers=2,
+                                                 hchain_cas_inputs=system in ('H2','H8'))
     if system == 'H6':
         fixed['executor']['wait_for_running_jobs'] = True
     monkeypatch.setattr(offline,'restrict_round',lambda *_:deepcopy(fixed))
-    plan['round']['hchain']=deepcopy(fixed['hchain'])
+    if scoped:
+        plan['round']['hchain']=deepcopy(fixed['hchain'])
     path=tmp_path/'part';path.mkdir()
     profile=dict(host_id='pbs0',slots=12,dp_workers=7,root='/fixed',pbs={},
                  slot_policy={'initial_slots':12,'max_slots':12,'mode':'auto'})
@@ -967,14 +971,18 @@ def test_common_independent_priority_defaults_upgrade_old_round_only(tmp_path, m
             adapter_root='/fixed/h6-gzip',previous_commit='c'*40)
     _, new=offline.part_documents(plan,unit,profile,path)
     flags=new['executor']['distributed']
-    assert flags['live_readiness_max_workers']==8
+    if scoped:
+        assert flags['live_readiness_max_workers']==8
+        assert flags['saved_price_ordering'] is True
+        assert flags['fixed_pf_receipt_pruning'] is True
+        assert flags['hchain_cas_inputs'] is True
+    else:
+        assert 'fixed_pf_receipt_pruning' not in flags
+        assert 'hchain_cas_inputs' not in flags
     assert flags['q3_time_priority'] is True
-    assert flags['saved_price_ordering'] is True
-    assert flags['fixed_pf_receipt_pruning'] is True
     assert flags['preparation_time_priority'] is True
     assert flags['q3_incumbent_leverage_methods']==['PR_DF','FULL_PF']
-    assert flags['hchain_cas_inputs'] is True
-    assert new['executor']['wait_for_running_jobs'] is False
+    assert new['executor'].get('wait_for_running_jobs',False) is False
     assert flags['local_worker']['q3_cpu_policy']['independent_auto'] is True
     assert 'classes' not in flags['local_worker']['q3_cpu_policy']
     if system == 'H6':
@@ -982,10 +990,11 @@ def test_common_independent_priority_defaults_upgrade_old_round_only(tmp_path, m
         assert old['executor']['wait_for_running_jobs'] is True
         assert flags['local_worker']['adapter_manifest']['commit'] == H6_INLINE_STORAGE_ADAPTER
         assert flags['hchain_compressed_proof'] is True
-    assert new['hchain']==old['hchain']
+    assert new.get('hchain')==old.get('hchain')
     assert new['max_new_q3_per_method']==old['max_new_q3_per_method']
     search=object.__new__(offline.OfflineSearch)
     search.plan=plan;search.profile=profile;search.independent=True;search.claim=None
+    search.slots=12
     search.directory=path.parent
     search._entry=lambda:tmp_path/'entry.py';search._recover_fixed_input_failure=lambda *_:None
     search._controller_command=lambda _:['artificial'];search.environment={}
@@ -2100,7 +2109,7 @@ def test_common_controller_imports_whole_release_with_separate_fixed_root(tmp_pa
         search._controller_command(fixed/'scripts/run_rpe_schedule_search.py')
 
 
-def test_common_controller_handoff_changes_only_operational_worker_script(tmp_path):
+def test_common_controller_handoff_changes_only_operational_settings(tmp_path):
     from trottertracks import rpe_pbs_offline as offline
     plan=independent_fixture(tmp_path/'run')
     unit=offline.pbs_units(plan)[0]
@@ -2120,6 +2129,7 @@ def test_common_controller_handoff_changes_only_operational_worker_script(tmp_pa
     after_problem,after=offline.part_documents(plan,unit,profile,path)
     expected=deepcopy(before)
     expected['executor']['distributed']['worker_script']=str(ROOT/'scripts/run_rpe_q3_worker.py')
+    expected['executor']['distributed'].update(preparation_time_priority=True, live_readiness_max_workers=8)
     for profile_ in (expected['executor']['distributed']['local_worker'],
                      expected['executor']['distributed']['preparation_profiles']['local']):
         profile_['parallel_hchain_readiness']=True

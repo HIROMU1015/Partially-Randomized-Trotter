@@ -13,7 +13,8 @@ from . import rpe_q3_resources as Resources
 from . import rpe_worker_storage as Storage
 from .rpe_host_profiles import select_host_profile as _select_q3_profile, validate_adapter_profile, check_runtime_profile, fixed_q3_command
 from . import rpe_preparation_worker as Preparation
-from .rpe_preparation_artifacts import worker_cache, input_manifest, hchain_q3_hashes, resolve_hchain_q3
+from .rpe_preparation_artifacts import (Q3_ROUTE_REFERENCE, worker_cache, input_manifest,
+                                        hchain_q3_hashes, resolve_hchain_q3)
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -1594,8 +1595,20 @@ class Worker:
     def _acquire(self, assignment):
         assignment = deepcopy(assignment)
         safe_id(assignment['job_id']); safe_id(assignment['attempt_id'])
-        if digest(assignment['request']) != assignment['request_sha256']:
-            raise ValueError('Assignment request SHA256 differs')
+        referenced = Q3_ROUTE_REFERENCE in assignment
+        try:
+            if referenced:
+                sha = assignment.pop(Q3_ROUTE_REFERENCE)
+                if 'route' in assignment['request'] or not self.profile.get('central_artifact_cache_directory'):
+                    raise ValueError('Route reference requires the shared cache')
+                assignment['request']['route'] = json.loads(worker_cache(self.profile).read_verified_bytes(sha))
+            if digest(assignment['request']) != assignment['request_sha256']:
+                raise ValueError('Assignment request SHA256 differs')
+        except (OSError, ValueError):
+            if referenced:
+                # The next poll replays the same owner with its inline route.
+                self._shared_q3_route_cache_failed = True
+            raise
         incoming = assignment.pop('artifact_blobs', {})
         if Preparation.is_preparation(assignment):
             cache = worker_cache(self.profile)
@@ -2135,6 +2148,9 @@ class Worker:
                                durable_assignments=[[a['job_id'],a['attempt_id'],a['request_sha256']]
                                    for path,a in self.records.items() if path not in self._terminal_resources],
                                **self._poll_readiness(report, storage_accepting))
+                if (self.profile.get('central_artifact_cache_directory')
+                        and not getattr(self, '_shared_q3_route_cache_failed', False)):
+                    payload['shared_q3_route_cache'] = True
                 if storage_accepting and self.profile.get('parallel_hchain_readiness') is True:
                     # Planning hints only. In-flight checks never count as proof.
                     payload['readiness_inflight'] = {

@@ -120,7 +120,8 @@ def round_template(prior, source, code, inputs):
     prior_preparation = {k: preparation[k] for k in ('automatic_technical_preparation_recovery', 'budgets') if k in preparation}
     distributed.update(computation_root=str(code), computation_source=commit,
                        preparation_profiles={host: deepcopy(profile)}, preparation_provider_hosts={'HCHAIN_SCOPED': [host]},
-                       preparation=prior_preparation, worker_script=str(code/'scripts/run_rpe_q3_worker.py'))
+                       preparation=prior_preparation, worker_script=str(code/'scripts/run_rpe_q3_worker.py'),
+                       hchain_cas_inputs=True, hchain_compressed_proof=True)
     for field in ('live_q3_input_base', 'pbs_offline_search'):
         distributed.pop(field, None)
     return dict(round_id='H4_DF10_SHARED', executor=dict(scheduler='concurrent', distributed=distributed),
@@ -157,6 +158,7 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
     plan_path.write_bytes(encode(plan))
     offline = deepcopy(prior['settings'])
     offline.update(code_root=str(code), source=commit, input_repositories=[str(code)],
+                   common_controller=True, node_q3_cpu_learning=True,
                    path_map={str(ROOT): str(code), str(copied): str(remote_assets)})
     template = round_template(prior, source, code, remote_assets)
     template_path = output/'ROUND.json'
@@ -185,6 +187,7 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
     (output/'PREVIEW.json').write_bytes(encode(dict(status='PASS', source=commit, actions=['preview'],
         scope=canonical, cases=len(inspected['candidates']), parts=len(parts),
         assets=files, plan_sha256=file_sha(plan_path), remote_assets=str(remote_assets),
+        predecessor=dict(run_id=prior['run_id'], plan_sha256=hashlib.sha256(encode(prior)).hexdigest()),
         remote_plan=str(remote_assets/'PLAN.json'), scientific_calls=0)))
     return plan
 

@@ -1,6 +1,7 @@
-"""Prepare the shared exploration profile from a fixed H6/H8 PBS PLAN locally."""
+"""Prepare a shared exploration profile from a fixed independent PBS PLAN locally."""
 import argparse
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -17,7 +18,6 @@ from trottertracks import rpe_hchain_scope as scope
 from trottertracks.rpe_hchain_mapper import adapter_capability_files
 from trottertracks.rpe_hchain_price_lowering import exploratory_plan
 from trottertracks.rpe_hchain_preparation_validation import bind_plan
-from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
 
 
 def prepare(prior, directory, remote_plan, remote_transport):
@@ -25,9 +25,8 @@ def prepare(prior, directory, remote_plan, remote_transport):
     original = old['hchain']
     _, plan = scope.fixed_plan(original)
     system = plan['scope']['system']
-    if (not uses_fixed_h68_provider(original, system)
-            or prior['settings']['mode'] != 'independent'):
-        raise ValueError('Use the supported fixed independent H6 or H8 provider')
+    if prior['settings']['mode'] != 'independent':
+        raise ValueError('Use a fixed independent PBS PLAN')
     if not remote_plan.is_absolute() or not remote_transport.is_absolute():
         raise ValueError('Use absolute compute-node paths')
     scope.provider_root(original)
@@ -36,8 +35,10 @@ def prepare(prior, directory, remote_plan, remote_transport):
     plan_path = directory/'PLAN.json'
     plan_path.write_bytes(encode(plan))
     commit = subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
-    adapter = source_manifest(commit, (*PREPARATION,
-        *adapter_capability_files(ROOT, mapper=True, price=True, lowering=True, validate=True)))
+    contract = plan.get('provider_contract') or {}
+    raw_signals = bool(contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'))
+    adapter = source_manifest(commit, (*PREPARATION, *adapter_capability_files(
+        ROOT, mapper=True, price=True, h4_raw=raw_signals, lowering=True, validate=True)))
     q3 = source_manifest(commit,Q3)
     distributed = deepcopy(old['executor']['distributed'])
     distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
@@ -61,7 +62,7 @@ def prepare(prior, directory, remote_plan, remote_transport):
                     executor=dict(scheduler='concurrent', distributed=distributed),
                     max_new_q3_per_method=old['max_new_q3_per_method'],
                     max_steps_per_method=old['max_steps_per_method'])
-    settings = {name: original[name] for name in ('provider_root','provider_source','assets','pbs_nodes','batch_sizes',
+    settings = {name: original[name] for name in ('provider_root','provider_directory','provider_source','assets','pbs_nodes','batch_sizes',
         'adaptive_kappa','adaptive_kappa_planning','openblas_coretype','spectral_signals') if name in original}
     settings.update(plan=dict(path=str(plan_path),sha256=file_sha(plan_path)),
                     pbs_offline_search=offline)
@@ -73,8 +74,10 @@ def prepare(prior, directory, remote_plan, remote_transport):
     inspected = preflight_context(problem,spec)
     (directory/'PROFILE.json').write_bytes(encode({'hchain_profiles': {system:config}}))
     (directory/'PREVIEW.json').write_bytes(encode(dict(scope=canonical, source=commit,
+        predecessor=dict(run_id=prior['run_id'], plan_sha256=hashlib.sha256(encode(prior)).hexdigest()),
         plan_sha256=file_sha(plan_path), cases=len(inspected['candidates']), scientific_calls=0)))
-    build_payload(directory, ROOT, dict(worker_root=str(remote_transport), worker_source=commit))
+    build_payload(directory, ROOT, dict(worker_root=str(remote_transport), worker_source=commit),
+                  git_inputs=plan.get('startup_git_inputs', ()))
 
 
 def main():
@@ -83,8 +86,18 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--remote-plan', type=Path, required=True)
     parser.add_argument('--remote-transport', type=Path, required=True)
+    parser.add_argument('--assets', type=Path, help='Verified fixed assets for a legacy width-search PLAN')
     args=parser.parse_args()
-    prepare(json.loads(args.prior_plan.read_bytes()), args.output.resolve(), args.remote_plan, args.remote_transport)
+    prior = json.loads(args.prior_plan.read_bytes())
+    if prior['round'].get('hchain'):
+        prepare(prior, args.output.resolve(), args.remote_plan, args.remote_transport)
+    else:
+        from prepare_h4_scoped_pbs import prepare as prepare_width_predecessor
+
+        if args.assets is None or args.remote_plan.name != 'PLAN.json':
+            parser.error('A legacy width-search PLAN needs --assets and a --remote-plan ending in PLAN.json')
+        prepare_width_predecessor(prior, args.assets.resolve(), args.output.resolve(), args.remote_transport,
+                                  args.remote_plan.parent, price_paths=8, calibration_max_m=5)
 
 
 if __name__ == '__main__':

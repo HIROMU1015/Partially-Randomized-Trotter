@@ -72,6 +72,39 @@ def finish(worker, timeout=8):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_shared_q3_route_restores_the_same_fixed_request_and_owner(self):
+        from trottertracks.rpe_preparation_artifacts import ArtifactCache, reference_q3_assignment_route
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profile, original = fixture(tmp)
+            cache = ArtifactCache(Path(tmp)/'shared')
+            profile['central_artifact_cache_directory'] = str(cache.root)
+            for kind in ('pf_b_pf6', 'prdf_d2_common_entry', 'hchain_scoped_q3'):
+                assignment = deepcopy(original)
+                assignment['attempt_id'] = kind
+                assignment['request']['route'] = dict(kind=kind, view_commit='a'*40)
+                assignment['request_sha256'] = W.digest(assignment['request'])
+                referenced = reference_q3_assignment_route(assignment, cache)
+                self.assertNotIn('route', referenced['request'])
+                self.assertEqual(referenced['request_sha256'], assignment['request_sha256'])
+                worker = W.Worker(profile, 'http://controller')
+                with patch.object(W, 'select_host_profile', return_value=profile):
+                    try:
+                        wrong = dict(referenced, request_sha256='a'*64)
+                        with self.assertRaisesRegex(ValueError, 'Assignment request SHA256 differs'):
+                            worker._acquire(wrong)
+                        self.assertFalse(worker.records)
+                        self.assertTrue(worker._shared_q3_route_cache_failed)
+                        worker._acquire(referenced)
+                        acquired = worker.work/assignment['job_id']/kind
+                        self.assertEqual(W.read(acquired/'ASSIGNMENT.json'), assignment)
+                        self.assertEqual(W.read(acquired/'ORIGINAL_REQUEST.json'), assignment['request'])
+                        worker._acquire(assignment)
+                    finally:
+                        worker.close()
+                # The next route case starts with an empty worker spool.
+                profile['work_dir'] = str(Path(tmp)/kind)
+
     def test_fixed_pbs_q3_dispatch_preserves_the_selected_adapter_and_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
