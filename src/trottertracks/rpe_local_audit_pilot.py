@@ -21,6 +21,9 @@ UNIFIED = 'pbs_live_headroom_scheduling'
 UNIFIED_ENV = 'RPE_PBS_LIVE_HEADROOM_SCHEDULING'
 LIVE_RETRY = 'pbs_live_memory_retry'
 LIVE_LAUNCH = 'pbs_live_memory_launch'
+PHASED_Q3 = 'pbs_phased_q3_launch'
+Q3_READY = 'Q3_READY_FOR_EXECUTE.json'
+Q3_PERMIT = 'Q3_EXECUTE_PERMIT.json'
 LIVE_BATCH_UNTIL = 'pbs_audit_live_batch_until'
 READINESS_PREFETCH = 'pbs_audit_readiness_prefetch'
 ASSIGNED = 'local_audit_memory_pilot'
@@ -240,9 +243,13 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
     guard = needed_headroom(list(history))
     cpus = resources.get('allowed_cpu_count') or 0
     measured_cpu = resources.get('observed_live_cpu_cores')
-    starting = [job for job in occupied if job['state'] in ('ASSIGNED', 'STARTING')
+    preflight = [job for job in occupied if job.get(PHASED_Q3) in ('checking', 'ready')]
+    starting = [job for job in occupied
+                if (job.get(PHASED_Q3) not in ('checking', 'ready')
+                    and job['state'] in ('ASSIGNED', 'STARTING'))
                 or (job['state'] == 'RUNNING' and job.get('launch_observed') is False)]
-    account = starting if measured_cpu is not None else occupied
+    account = starting if measured_cpu is not None else (
+        job for job in occupied if job.get(PHASED_Q3) not in ('checking', 'ready'))
     used_cpu = measured_cpu or 0
     for job in account:
         expected = Resources._class_cpu_charge(peaks.get(job.get('resource_class')) or job, cpus)
@@ -250,6 +257,8 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
         # current node observation has not already seen.
         observed = (job.get('observed_cpu_cores') or 0) if measured_cpu is not None else 0
         used_cpu += max(0, expected-observed)
+    if measured_cpu is None:
+        used_cpu += sum(job[PHASED_Q3] == 'checking' for job in preflight)
     remaining_cpu = cpus-used_cpu
     demand = report['feedback'].get('live_headroom_ready', ())
     memory_window = max(1, (free-guard)//guard) if free is not None and free > guard else 0
@@ -261,46 +270,76 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
     launch_window = min(memory_window, math.isqrt(memory_window)+observed_wave)
     budget = max(0, launch_window-len(starting))
     maximum = report['limits'].get('explicit_max_slots')
-    remaining_slots = max(0, maximum-count) if type(maximum) is int else budget
+    remaining_slots = max(0, maximum-count) if type(maximum) is int else len(demand)
+    # New work in both phases shares this outer memory bound. A permit for
+    # an existing dry-check converts one owner and does not add to the total.
+    admission_budget = max(0, memory_window-len(starting)-len(preflight))
+    preflight_budget = max(0, report.get('readiness_headroom_limit', cpus)-len(preflight))
+    permits = []
     reason = 'LIVE_HEADROOM_READY'
     if len(history) < 2 or not memory_window:
         reason = 'LIVE_MEMORY_HEADROOM_WAIT'
     elif not report.get('storage', {}).get('accepting_new_jobs', True):
         reason = 'STORAGE_RESERVATION_WAIT'
-    elif not demand:
-        reason = 'NO_READY_DEMAND'
-    elif not budget:
-        reason = 'LIVE_STARTUP_OBSERVATION_WAIT'
-    elif not remaining_slots:
-        reason = 'EXECUTOR_SLOT_LIMIT'
-    elif remaining_cpu < 1:
-        reason = 'CPU_CAPACITY_WAIT'
-    elif not any(retry_fits(row.get('retry'), free, count, guard) for row in demand):
-        reason = 'LIVE_RETRY_HEADROOM_WAIT'
     quota = Counter()
     chosen = []
+    if reason == 'LIVE_HEADROOM_READY':
+        # Owners which finished their dry-check go first. Reserving a permit
+        # counts as a scientific start until the ordinary RSS observation.
+        for job in preflight:
+            if not budget:
+                break
+            if job[PHASED_Q3] != 'ready':
+                continue
+            cpu = Resources._class_cpu_charge(peaks.get(job['resource_class']) or job, cpus)
+            if cpu > remaining_cpu:
+                continue
+            permits.append(job['attempt_id'])
+            budget -= 1
+            remaining_cpu -= cpu
+        if not demand:
+            reason = 'NO_READY_DEMAND'
+        elif not admission_budget or (
+                not budget and not (preflight_budget and any(row.get(PHASED_Q3) for row in demand))):
+            reason = 'LIVE_STARTUP_OBSERVATION_WAIT'
+        elif not remaining_slots:
+            reason = 'EXECUTOR_SLOT_LIMIT'
+        elif remaining_cpu < 1:
+            reason = 'CPU_CAPACITY_WAIT'
+        elif not any(retry_fits(row.get('retry'), free, count, guard) for row in demand):
+            reason = 'LIVE_RETRY_HEADROOM_WAIT'
     if reason == 'LIVE_HEADROOM_READY':
         seconds_default = max((row.get('seconds') or 0 for row in demand), default=0)
         preferred = sorted(demand, key=lambda row: (
             (row.get('seconds') or seconds_default)-row['age'],
             peaks.get(row['class'], {}).get('peak_rss_bytes', 0)))
         for row in preferred:
-            if len(chosen) >= min(budget, remaining_slots):
+            if len(chosen) >= remaining_slots or not admission_budget:
                 break
+            phased = row.get(PHASED_Q3)
+            if not (preflight_budget if phased else budget):
+                continue
             sample = peaks.get(row['class'])
-            cpu = Resources._class_cpu_charge(sample, cpus) if sample else row['cpu']
+            cpu = 1 if phased else (Resources._class_cpu_charge(sample, cpus) if sample else row['cpu'])
             if cpu > remaining_cpu or not retry_fits(row.get('retry'), free, count, guard):
                 continue
             quota[row['class']] += 1
             chosen.append(row['job'])
             remaining_cpu -= cpu
+            admission_budget -= 1
+            if phased:
+                preflight_budget -= 1
+            else:
+                budget -= 1
         if not chosen:
-            reason = 'CPU_CAPACITY_WAIT'
+            reason = ('LIVE_STARTUP_OBSERVATION_WAIT' if not budget and not preflight_budget
+                      else 'CPU_CAPACITY_WAIT')
     report.update(capacity=count+len(chosen), occupied=count, slots=len(chosen),
                   admitted_task_classes=list(quota), admitted_task_class_slots=dict(quota),
                   stage='PBS_LIVE_HEADROOM', reasons=[reason],
                   pbs_live_headroom=dict(jobs=chosen, free_bytes=free, guard_bytes=guard, occupied=count,
                                          launch_window=launch_window, pending_launches=len(starting),
+                                         preflight_pending=len(preflight), execute_permits=len(permits),
                                          observed_cpu_cores=measured_cpu, available_cpu=remaining_cpu,
                                          wait=None if chosen else reason))
     report['memory_estimate_scope'] = 'OBSERVED_PBS_HEADROOM'
@@ -308,6 +347,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
     report['limits'].pop('memory_sample_headroom_factor', None)
     for key in ('isolated_resource_class', 'pbs_overlap_pilot', 'growth_bounded_backfill'):
         report.pop(key, None)
+    return permits
 
 
 def offer_pbs(profile, report, peaks, jobs, resources, *, until, now):

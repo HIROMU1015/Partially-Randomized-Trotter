@@ -558,8 +558,37 @@ def extend_prdf_intake(module):
     module.U.metadata = scope['metadata']
 
 
+def prdf_binding_cache(request_path, output=None):
+    """An optional handoff within the same worker attempt."""
+    if request_path is None or request_path.name != 'RESOLVED_REQUEST.json':
+        return None
+    try:
+        request_sha = hashlib.sha256(request_path.read_bytes()).hexdigest()
+        assignment = json.loads((request_path.parent/'ASSIGNMENT.json').read_text())
+        manifest = json.loads((request_path.parent/'ADAPTER_SOURCE.json').read_text())
+        scope = dict(resolved_request=request_sha, attempt=assignment['attempt_id'],
+                     request=assignment['request_sha256'], job=assignment['job_id'],
+                     adapter=manifest['commit'])
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    return request_path.parent/EVIDENCE.PRDF_BINDING_CACHE, scope, output
+
+
+def prdf_binding_matches(bridge, binding, case, original, source):
+    """The requested canonical IDs also bind the cached JSON content."""
+    try:
+        data = dict(binding)
+        binding_id = data.pop('id')
+        return (binding_id == case['binding_id'] == bridge.B._id(data)
+                and data['total_configuration']['id'] == case['total_configuration_id']
+                and data['original_source'] == source
+                and bridge.p.same(data['original_configuration'], original))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 @contextmanager
-def reuse_prdf_binding(bridge, source):
+def reuse_prdf_binding(bridge, source, *, case=None, handoff=None):
     """Reuse one canonical binding during the original fixed intake checks."""
     commit = source.get('commit') if isinstance(source, dict) else None
     if (not isinstance(commit, str) or len(commit) != 40
@@ -584,7 +613,33 @@ def reuse_prdf_binding(bridge, source):
             return create(root, original, original_source=original_source)
         key = (Path(root).resolve(), document)
         if key != cached_key:
-            binding = create(root, original, original_source=original_source)
+            binding = None
+            if handoff is not None:
+                path, scope, output = handoff
+                identity = dict(scope, root=str(key[0]), source=source)
+                try:
+                    record = json.loads(path.read_text())
+                    cached = record['binding']
+                    if (record['identity'] == identity
+                            and prdf_binding_matches(bridge, cached, case, original, source)
+                            and bridge.p.same(bridge._selected(root, source), original)):
+                        binding = cached
+                except (AttributeError, OSError, KeyError, TypeError, ValueError):
+                    pass
+                if binding is not None and output is not None:
+                    try:
+                        stage(output, 'PRDF_BINDING_CACHE_HIT')
+                    except OSError:
+                        pass
+            if binding is None:
+                binding = create(root, original, original_source=original_source)
+                if handoff is not None and prdf_binding_matches(bridge, binding, case, original, source):
+                    # One owner runs the adapter modes in sequence. Incomplete
+                    # or unavailable acceleration data falls back to create.
+                    try:
+                        write(path, dict(identity=identity, binding=binding))
+                    except (OSError, TypeError, ValueError):
+                        pass
             cached_binding, cached_key = deepcopy(binding), key
             return binding
         return deepcopy(cached_binding)
@@ -595,13 +650,13 @@ def reuse_prdf_binding(bridge, source):
         yield
 
 
-def prdf_metadata(metadata, bridge, case):
-    with reuse_prdf_binding(bridge, case['configuration']):
+def prdf_metadata(metadata, bridge, case, handoff=None):
+    with reuse_prdf_binding(bridge, case['configuration'], case=case, handoff=handoff):
         return metadata(case)
 
 
 def route(view, kind, route_views=None, *, extended_horizon=False, max_width_source=None,
-          adaptive_evaluation=False):
+          adaptive_evaluation=False, prdf_handoff=None):
     """(metadata, installed-context, supervise, validate, bounds) of an existing route, loaded unchanged."""
     if kind == 'pf_b_pf6':
         F = load(view, '_rpe_opt_pf6', 'scripts/run_pf6_cost_budget_q3_fixed.py');F.check_source()
@@ -652,7 +707,7 @@ def route(view, kind, route_views=None, *, extended_horizon=False, max_width_sou
             maximum.install_q3(W,(view,))
         if extended_horizon:
             extend_prdf_intake(W)
-        return NS(metadata=lambda case: prdf_metadata(W.U.metadata, W.U.T, case),
+        return NS(metadata=lambda case: prdf_metadata(W.U.metadata, W.U.T, case, prdf_handoff),
                   installed=lambda out: nullcontext(), supervise=W.supervise,
                   evidence_writer=W.U.R if kind=='prdf_d2_common_entry' else None, validate=pinned_validator(view, W.U.H, W.U.T.Q.a.exact_scalar), bounds=lambda s: W.Q.bounds(dict(allocation=dict(shots=s))),
                   runtime=W.runtime_check, source_resolution=resolution, binding=W.U.T, binding_root=W.U.ROOT)
@@ -927,6 +982,8 @@ def main():
         route_options = dict(extended_horizon=df_extension, max_width_source=maximum_source)
         if adaptive_evaluation:
             route_options['adaptive_evaluation'] = True
+        if kind in ('prdf_d2_split','prdf_d2_common_entry') and (cache := prdf_binding_cache(a.request, out)):
+            route_options['prdf_handoff'] = cache
         r = route(view, kind, route_views, **route_options)
         extension = None
         if M == 13:
@@ -1061,6 +1118,11 @@ def run_pinned_prdf_adapter(entry, args):
     sys.argv = [str(entry), *args]
     adapter_main = runpy.run_path(str(entry))['main']
     route_factory = adapter_main.__globals__['route']
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--request', type=Path)
+    parser.add_argument('--output', type=Path)
+    options, _ = parser.parse_known_args(args)
+    handoff = prdf_binding_cache(options.request, options.output)
 
     def cached_route(view, kind, *args, **kwargs):
         selected = route_factory(view, kind, *args, **kwargs)
@@ -1071,7 +1133,7 @@ def run_pinned_prdf_adapter(entry, args):
                 # f67a86291a keeps the bridge as T in the fixed metadata module.
                 bridge = getattr(metadata, '__globals__', {}).get('T')
             if callable(getattr(bridge, 'create', None)):
-                selected.metadata = lambda case: prdf_metadata(metadata, bridge, case)
+                selected.metadata = lambda case: prdf_metadata(metadata, bridge, case, handoff)
         return selected
 
     adapter_main.__globals__['route'] = cached_route

@@ -277,12 +277,12 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     active = [dict(state='RUNNING', dp_workers=2, launch_observed=True, recent_live_launch=True)]*3
     peaks = {r['class']:dict(peak_rss_bytes=300*Pilot.GIB, dp_workers=r['cpu']) for r in candidates}
     def offer(free, *, jobs=active, used=6, raw_slots=0, observed_free=None, samples=peaks,
-              accepting=True):
+              accepting=True, demand=candidates):
         report = dict(capacity=len(jobs), occupied=len(jobs), slots=raw_slots,
                       limits=dict(memory_slots=len(jobs)), storage=dict(accepting_new_jobs=accepting),
-                      feedback=dict(live_headroom_ready=candidates))
+                      feedback=dict(live_headroom_ready=demand))
         previous = free if observed_free is None else observed_free
-        Pilot.unified_offer(profile, report, jobs, dict(allocation_bounds_complete=True, allowed_cpu_count=20,
+        report['permits'] = Pilot.unified_offer(profile, report, jobs, dict(allocation_bounds_complete=True, allowed_cpu_count=20,
             observed_live_cpu_cores=used, machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=free*Pilot.GIB,
             clock=dict(monotonic=20, epoch=200)), deque([(19,previous*Pilot.GIB)]), samples)
         return report
@@ -308,6 +308,25 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     assert offer(120, jobs=[starting], accepting=False)['pbs_live_headroom']['wait'] == 'STORAGE_RESERVATION_WAIT'
     assert Pilot.retry_fits(dict(free_bytes=100, occupied=3), 94, 2, 10)
     assert not Pilot.retry_fits(dict(free_bytes=100, occupied=3), 101, 3, 10)
+
+    next_q3 = dict(candidates[0], **{Pilot.PHASED_Q3: True})
+    prepared = dict(starting, attempt_id='prepared', resource_class=next_q3['class'],
+                    **{Pilot.PHASED_Q3: 'ready'})
+    full = offer(120, jobs=[starting]*3+[prepared], demand=[next_q3,candidates[1]])
+    assert full['permits'] == []
+    assert full['pbs_live_headroom']['jobs'] == ['heavy']
+    assert full['pbs_live_headroom']['pending_launches'] == 3
+    admit = offer(120, jobs=[starting]*2+[prepared], demand=[next_q3,candidates[1]])
+    assert admit['permits'] == ['prepared']
+    assert admit['pbs_live_headroom']['jobs'] == ['heavy']
+    granted = dict(prepared, **{Pilot.PHASED_Q3: 'permitted'})
+    assert offer(120, jobs=[starting]*2+[granted], demand=())['permits'] == []
+    assert offer(120, jobs=[prepared], accepting=False, demand=())['permits'] == []
+    assert offer(7, jobs=[prepared], demand=())['permits'] == []
+    assert offer(120, jobs=[prepared], used=20, demand=())['permits'] == []
+    tight = offer(15, jobs=[prepared], demand=[next_q3])
+    assert tight['permits'] == ['prepared']
+    assert tight['slots'] == 0
 
 
 @pytest.mark.parametrize('method', ['FULL_PF', 'PREPARATION:compile'])

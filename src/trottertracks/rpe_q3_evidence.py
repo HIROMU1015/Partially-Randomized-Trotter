@@ -10,6 +10,7 @@ from unittest.mock import patch
 import zlib
 
 CHECKPOINTS = 'Q3_CHECKPOINTS.sqlite3'
+PRDF_BINDING_CACHE = 'PRDF_INTAKE_BINDING.json'
 WITNESS = 'Q3_COMPACT_EVIDENCE.json'
 SCHEMA = 'RPE_Q3_COMPACT_EVIDENCE_V1'
 SIDECARS = frozenset(('API_RETURN.json', 'PARTIAL_COARSE.json',

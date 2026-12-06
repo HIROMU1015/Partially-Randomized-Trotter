@@ -4485,8 +4485,12 @@ class DistributedExecutor(ConcurrentExecutor):
                         (class_order if fresh else pending_class_order).append(kind)
                     cpus = declare(row, kind)
                     if unified and fresh and type(cpus) is int and cpus > 0:
-                        live_ready.append(dict(job=row['job_id'], **{'class': kind}, cpu=cpus,
-                            age=max(0., now-task.enqueue), retry=(row.get('detail') or {}).get(AuditPilot.LIVE_RETRY)))
+                        planned = dict(job=row['job_id'], **{'class': kind}, cpu=cpus,
+                            age=max(0., now-task.enqueue), retry=(row.get('detail') or {}).get(AuditPilot.LIVE_RETRY))
+                        if (report.get(AuditPilot.PHASED_Q3) is True and not kind.startswith('preparation:')
+                                and self._may_interrupt_for_live_memory(row)):
+                            planned[AuditPilot.PHASED_Q3] = True
+                        live_ready.append(planned)
         for item in live_ready:
             item['seconds'] = class_seconds.get(item['class'])
         # Live proof determines dispatchability. Preserve grid priority

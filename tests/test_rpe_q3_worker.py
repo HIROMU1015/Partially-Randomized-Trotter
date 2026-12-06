@@ -87,9 +87,40 @@ class WorkerTests(unittest.TestCase):
                 W.atomic(assignment, {'request':{'route':{'kind':'prdf_d2_common_entry'}}})
                 self.assertEqual(W.pinned_prdf_intake_command(command,root,'execute',adapter),
                     [*command[:2],str(entry),'--pinned-prdf-intake',*command[2:]])
-                self.assertEqual(W.pinned_prdf_intake_command(command,root,'collect',adapter),command)
+                self.assertEqual(W.pinned_prdf_intake_command(command,root,'collect',adapter),
+                    [*command[:2],str(entry),'--pinned-prdf-intake',*command[2:]])
                 W.atomic(assignment, {'request':{'route':{'kind':'pf_b_pf6'}}})
                 self.assertEqual(W.pinned_prdf_intake_command(command,root,'execute',adapter),command)
+
+    def test_phased_execute_requires_the_matching_attempt_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            attempt = Path(tmp)
+            allocation = attempt/'allocation'
+            identity = dict(job_id='job', attempt_id='attempt', request_sha256='request')
+            owner = dict(identity, allocation_dir=str(allocation), pbs_job_id='test.job',
+                         supervisor_pid=77, clock_id=W.stamp()['clock_id'])
+            worker = object.__new__(W.Worker)
+            worker.profile = {}
+            W.exclusive(attempt/W.PBSAttempt.OWNER, owner)
+            W.exclusive(attempt/W.AuditPilot.Q3_READY, owner)
+            with (patch.object(W.AuditPilot,'unified_binding',return_value=dict(
+                    job_id='test.job', allocation_dir=str(allocation))),
+                  patch.object(W,'process_alive',return_value=True)):
+                worker._permit_q3_execute(attempt,dict(identity,request_sha256='different'))
+                self.assertFalse((attempt/W.AuditPilot.Q3_PERMIT).exists())
+                worker.outside_current_run = {attempt: 0}
+                worker._permit_q3_execute(attempt,identity)
+                self.assertFalse((attempt/W.AuditPilot.Q3_PERMIT).exists())
+                worker.outside_current_run.clear()
+                worker._permit_q3_execute(attempt,identity)
+            self.assertEqual(W.read(attempt/W.AuditPilot.Q3_PERMIT),owner)
+            (attempt/W.AuditPilot.Q3_READY).unlink()
+            with patch.object(W.time,'sleep',side_effect=AssertionError('valid permit did not wake supervisor')):
+                W.wait_for_q3_execute(attempt,owner,lambda: None)
+            (attempt/W.AuditPilot.Q3_READY).unlink()
+            W.exclusive(attempt/W.PBSAttempt.REQUEST,owner)
+            with self.assertRaises(W.PBSAttempt.AttemptStopped):
+                W.wait_for_q3_execute(attempt,owner,lambda: None)
 
     def test_adapter_modes_reuse_fixed_file_observations_and_detect_changes(self):
         with tempfile.TemporaryDirectory() as directory:

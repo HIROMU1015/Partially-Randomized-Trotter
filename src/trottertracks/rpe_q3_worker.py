@@ -431,7 +431,7 @@ def host_fingerprints(profile, challenges, *, q3_parallel=1, preparation_paralle
 
 def pinned_prdf_intake_command(command, attempt, mode, adapter):
     """Add the same operational intake to the verified legacy PR-DF adapter."""
-    if (mode not in ('dry-check', 'execute') or not adapter
+    if (mode not in ('dry-check', 'execute', 'collect') or not adapter
             or adapter['commit'] not in ('06c50ce3628d7ce8b98c0cd04a54eb0c749557c8',
                                           'f67a86291a8a0247f99bd952d7ea0b41ab1a14b9')
             or 'scripts/run_rpe_optimizer_q3_job.py' not in adapter['files']
@@ -621,7 +621,25 @@ def validate_completed(profile, assignment, attempt):
     # Identity and numerical contract are checked again by the controller's ingest.
     if observed.get('status') not in ('MODEL_BOUND_MEETS_ADOPTED_THRESHOLD', 'MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD', 'INCONCLUSIVE', 'UNKNOWN'):
         raise ValueError('Unsupported outcome status')
+    from .rpe_q3_evidence import PRDF_BINDING_CACHE
+
+    try:
+        (attempt/PRDF_BINDING_CACHE).unlink(missing_ok=True)
+    except OSError:
+        pass
     return observed
+
+
+def wait_for_q3_execute(attempt, owner, check_horizon):
+    if owner is None:
+        raise ValueError('Phased Q3 launch requires the local attempt owner')
+    exclusive(attempt/AuditPilot.Q3_READY, owner)
+    while True:
+        PBSAttempt.before_launch(attempt, owner, exclusive)
+        check_horizon()
+        if PBSAttempt.read(attempt/AuditPilot.Q3_PERMIT) == owner:
+            return
+        time.sleep(AuditPilot.MONITOR_INTERVAL)
 
 
 def supervise(attempt):
@@ -657,14 +675,21 @@ def supervise(attempt):
         evaluation_policy = (resolved.get('execution_profile') or {}).get('q3_evaluation_policy')
         if evaluation_policy and checked.get('q3_evaluation_policy') != evaluation_policy:
             raise ValueError('Worker adapter did not recognize the selected Q3 evaluation policy')
+        owner = PBSAttempt.local_supervisor(attempt)
+        limit = os.environ.get('RPE_PBS_LOCAL_HORIZON')
+
+        def check_horizon():
+            if limit:
+                from .rpe_pbs import fits_local_pbs_request
+                if not fits_local_pbs_request(assignment['request'], json.loads(limit)):
+                    raise ValueError('PBS allocation has insufficient remaining time before execution')
+
+        if profile.get(AuditPilot.PHASED_Q3) is True:
+            wait_for_q3_execute(attempt, owner, check_horizon)
         # Recheck the supplied fixed bytes immediately before the scientific launch.
         validate_assignment(profile, assignment, **({'runtime_cache':runtime_cache} if runtime_cache is not None else {}))
-        PBSAttempt.before_launch(attempt, PBSAttempt.local_supervisor(attempt), exclusive)
-        if local_horizon := os.environ.get('RPE_PBS_LOCAL_HORIZON'):
-            # A queued assignment or a slow dry-check may have consumed the remaining margin.
-            from .rpe_pbs import fits_local_pbs_request
-            if not fits_local_pbs_request(assignment['request'], json.loads(local_horizon)):
-                raise ValueError('PBS allocation has insufficient remaining time before execution')
+        PBSAttempt.before_launch(attempt, owner, exclusive)
+        check_horizon()
         exclusive(attempt / 'SCIENTIFIC_STARTING.json', dict(epoch=time.time(), automatic_retry=False))
         _run_adapter(profile, attempt, 'execute', attempt)
         if (AuditPilot.authorized(profile, assignment, owner=PBSAttempt.local_supervisor(attempt))
@@ -1028,6 +1053,8 @@ class Worker:
                   overlap_offered_slots=(report.get('pbs_overlap_pilot') or {}).get('slots', 0),
                   **({'live_launch_window': headroom['launch_window'],
                       'live_launches_pending': headroom['pending_launches'],
+                      'live_preflight_pending': headroom.get('preflight_pending', 0),
+                      'live_execute_permits': headroom.get('execute_permits', 0),
                       'live_offered_slots': report['slots']} if headroom else {}),
                   **({'audit_prefetch_ready': feedback['audit_prefetch_ready'],
                       'audit_prefetch_target': len(feedback['audit_prefetch_jobs'])}
@@ -1297,6 +1324,8 @@ class Worker:
         jobs = []
         preparation_observations = []
         unified = AuditPilot.unified_binding(self.profile) is not None
+        phased_q3 = unified and getattr(self, '_native_launch', None) is not None
+        ready_to_execute = {}
         background_pss = unified and getattr(self, '_native_pss_sampling', None) is not None
         if background_pss:
             for attempt in list(self._native_pss_samples):
@@ -1374,6 +1403,14 @@ class Worker:
                 if start:
                     job['compile_start_clock'] = start
             job['attempt_id'] = assignment['attempt_id']
+            if saved.get(AuditPilot.PHASED_Q3) is True and resource in ('ASSIGNED', 'STARTING'):
+                if (attempt/AuditPilot.Q3_PERMIT).is_file():
+                    job[AuditPilot.PHASED_Q3] = 'permitted'
+                elif (attempt/AuditPilot.Q3_READY).is_file():
+                    job[AuditPilot.PHASED_Q3] = 'ready'
+                    ready_to_execute[job['attempt_id']] = (attempt, assignment)
+                else:
+                    job[AuditPilot.PHASED_Q3] = 'checking'
             if assignment.get(AuditPilot.ASSIGNED) is True:
                 job['pressure_audit'] = True
             if resource == 'EXITED' and state == 'UNKNOWN' and not Preparation.is_preparation(assignment):
@@ -1457,8 +1494,12 @@ class Worker:
             if cpu_percent is not None:
                 machine_cpus = resources.get('machine_cpu_count') or resources.get('allowed_cpu_count') or 0
                 resources['observed_live_cpu_cores'] = cpu_percent/100*machine_cpus
-            AuditPilot.unified_offer(self.profile, report, jobs, resources, self._live_headroom_history,
-                                     state.get('task_resource_peaks', {}))
+            permits = AuditPilot.unified_offer(self.profile, report, jobs, resources, self._live_headroom_history,
+                                              state.get('task_resource_peaks', {}))
+            for attempt_id in permits:
+                self._permit_q3_execute(*ready_to_execute[attempt_id])
+            if phased_q3:
+                report[AuditPilot.PHASED_Q3] = True
             state.update(target_slots=report['capacity'], stage=report['stage'])
             self.slots = report['capacity']
         elif self.profile.get(AuditPilot.LIVE_HEADROOM) or self.profile.get(AuditPilot.POLICY):
@@ -1492,6 +1533,28 @@ class Worker:
                 except (OSError,ValueError):old_offer=None
                 if report!=old_offer:diagnostic_atomic(offer_path,report)
         return report
+
+    def _permit_q3_execute(self, attempt, assignment):
+        if (attempt in getattr(self, 'unowned_attempts', ())
+                or attempt in getattr(self, 'outside_current_run', ())):
+            return
+        binding = AuditPilot.unified_binding(self.profile)
+        owner = PBSAttempt.read(attempt/PBSAttempt.OWNER)
+        if (not binding or not owner or PBSAttempt.read(attempt/AuditPilot.Q3_READY) != owner
+                or any(owner.get(key) != assignment.get(key) for key in PBSAttempt.IDENTITY)
+                or owner.get('pbs_job_id') != binding['job_id']
+                or owner.get('allocation_dir') != str(Path(binding['allocation_dir']).resolve())
+                or owner.get('clock_id') != stamp()['clock_id']
+                or PBSAttempt.stop_requested(attempt, owner)
+                or not process_alive(owner.get('supervisor_pid'), attempt)):
+            return
+        try:
+            exclusive(attempt/AuditPilot.Q3_PERMIT, owner)
+        except FileExistsError:
+            pass
+        except OSError as error:
+            if error.errno not in (errno.ENOSPC, errno.EDQUOT):
+                raise
 
     def _update_readiness_headroom(self, report):
         workers = getattr(self, '_native_readiness_workers', None)
@@ -1582,6 +1645,10 @@ class Worker:
             if not binding:
                 raise ValueError('Live memory scheduling assignment is outside its local PBS allocation')
             selected_profile.update({AuditPilot.UNIFIED: True, AuditPilot.PBS_POLICY: binding})
+            if (getattr(self, '_native_launch', None) is not None
+                    and (self.profile.get('slot_policy') or {}).get('mode') == 'auto'
+                    and not Preparation.is_preparation(assignment)):
+                selected_profile[AuditPilot.PHASED_Q3] = True
         elif assignment.get(AuditPilot.ASSIGNED) is True and AuditPilot.PBS_POLICY in self.profile:
             selected_profile[AuditPilot.PBS_POLICY] = self.profile[AuditPilot.PBS_POLICY]
         atomic(attempt / 'ORIGINAL_REQUEST.json', assignment['request'])

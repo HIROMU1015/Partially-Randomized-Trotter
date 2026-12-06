@@ -81,6 +81,54 @@ def main():
         assert A.run_pinned_prdf_adapter(entry, ['--mode','dry-check']) == 1
 
 
+def test_prdf_binding_crosses_modes_only_with_the_same_fixed_request_and_binding(tmp_path):
+    import hashlib
+    from copy import deepcopy
+
+    def identify(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+    config = {'value': -0.0}
+    source = {'commit': 'a'*40, 'path': 'configuration.json'}
+    stored = dict(original_source=source, original_configuration=config,
+                  total_configuration={'id':'total','value':1})
+    stored['id'] = identify(stored)
+    case = dict(configuration=source, binding_id=stored['id'], total_configuration_id='total')
+    builds = []
+
+    def create(root, original, *, original_source):
+        builds.append(original_source)
+        return deepcopy(stored)
+
+    bridge = SimpleNamespace(create=create, _selected=lambda *_: config,
+        B=SimpleNamespace(_id=identify), p=SimpleNamespace(same=lambda a,b: identify(a)==identify(b)))
+
+    def metadata(case):
+        return bridge.create(tmp_path, config, original_source=case['configuration'])
+
+    request = tmp_path/'RESOLVED_REQUEST.json'
+    request.write_text('{}')
+    (tmp_path/'ASSIGNMENT.json').write_text(json.dumps(dict(
+        attempt_id='attempt',job_id='job',request_sha256='fixed')))
+    (tmp_path/'ADAPTER_SOURCE.json').write_text(json.dumps(dict(commit='b'*40)))
+    for _ in ('dry-check', 'execute', 'collect'):
+        assert A.prdf_metadata(metadata,bridge,case,A.prdf_binding_cache(request,tmp_path)) == stored
+    assert builds == [source]
+    assert [json.loads(line)['stage'] for line in (tmp_path/'JOB_STAGES.jsonl').read_text().splitlines()] == [
+        'PRDF_BINDING_CACHE_HIT', 'PRDF_BINDING_CACHE_HIT']
+
+    cache = tmp_path/E.PRDF_BINDING_CACHE
+    corrupt=json.loads(cache.read_text()); corrupt['binding']['total_configuration']['value']=2
+    cache.write_text(json.dumps(corrupt))
+    assert A.prdf_metadata(metadata,bridge,case,A.prdf_binding_cache(request)) == stored
+    assert len(builds)==2
+    cache.unlink()
+    A.prdf_metadata(metadata,bridge,case,A.prdf_binding_cache(request))
+    request.write_text('{"different":true}')
+    A.prdf_metadata(metadata,bridge,case,A.prdf_binding_cache(request))
+    assert len(builds)==4
+
+
 def fixture(case, inputs, source):
     closure = dict(status='VERIFIED_FINITE_BINARY64_SUPPORT', checked_pairs=1)
     coarse = dict(decoder_certificate=closure, first_unsafe=[dict(exact=0)], all_good=dict(exact=1),
