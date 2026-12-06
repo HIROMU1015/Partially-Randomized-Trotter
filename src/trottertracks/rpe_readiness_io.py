@@ -57,11 +57,15 @@ class ReadinessIOLane:
         measured = type(elapsed) in (int,float) and 0 <= elapsed < float('inf')
         saturated = inflight >= min(self.window,maximum)
         reference = self.reference(kind)
+        learned_kind = kind is not None and reference is not None
         # Ahead of the 90 s dry-check timeout. A kind whose normal latency is
         # already close to 60 s is slow only well beyond its own reference.
-        slow = measured and elapsed >= (60 if kind is None or reference is None else max(60, 1.5*reference))
+        # Learn a new kind from completed checks even if its first pass takes
+        # longer than 60 s. The timeout still backs off immediately.
+        slow = measured and (elapsed >= 60 if kind is None else
+                             learned_kind and elapsed >= max(60, 1.5*reference))
         if (measured and reference is not None and saturated
-                and elapsed >= max(10., 3*reference)):
+                and (learned_kind and slow or elapsed >= max(10., 3*reference))):
             self.slow_completions[kind] = self.slow_completions.get(kind, 0)+1
         else:
             self.slow_completions[kind] = 0
@@ -79,13 +83,13 @@ class ReadinessIOLane:
         if self.outstanding_after_backoff:
             self.outstanding_after_backoff -= 1
             return None
-        if timeout or slow or self.slow_completions[kind]>=2:
+        if timeout or (kind is None and slow) or self.slow_completions[kind] >= 2:
             self.window = max(1, (self.window+1)//2)
             self.successes = 0
             self.slow_completions.clear()
             # Do not contract repeatedly for failures from the same old wave.
             self.outstanding_after_backoff = max(0, inflight-1)
-        elif result.get('status') == 'PASS' and type(elapsed) in (int,float) and 0 <= elapsed < 60:
+        elif result.get('status') == 'PASS' and measured and not slow and (elapsed < 60 or learned_kind):
             if saturated:
                 self.successes += 1
             if self.successes >= min(self.window, maximum):

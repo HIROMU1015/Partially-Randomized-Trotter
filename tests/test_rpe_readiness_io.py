@@ -45,6 +45,24 @@ def test_readiness_slow_saturation_reacts_before_timeout():
     assert lane.window==4
 
 
+def test_readiness_learns_slow_routes_and_ignores_isolated_latency_spikes():
+    def passed(seconds):
+        return dict(status='PASS', readiness_seconds=seconds)
+
+    lane = ReadinessIOLane(4)
+    for _ in range(4):
+        assert lane.observe(passed(63), inflight=4, maximum=8, kind='PR_DF') is None
+    assert lane.reference('PR_DF') == pytest.approx(63)
+    assert lane.observe(passed(62), inflight=4, maximum=8, kind='PR_DF') == (4, 5)
+
+    lane = ReadinessIOLane(6)
+    lane.observe(passed(41), inflight=6, maximum=8, kind='PR_DF')
+    assert lane.observe(passed(65), inflight=6, maximum=8, kind='PR_DF') is None
+    lane.observe(passed(43), inflight=6, maximum=8, kind='PR_DF')
+    assert lane.observe(passed(66), inflight=6, maximum=8, kind='PR_DF') is None
+    assert lane.observe(passed(67), inflight=6, maximum=8, kind='PR_DF') == (6, 3)
+
+
 def row(name,sha='a'*64):
     return dict(commit='b'*40,path=name,sha256=sha)
 
