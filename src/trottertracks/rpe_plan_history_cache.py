@@ -936,11 +936,22 @@ class HistoryCache:
         if inventory is not None and executor.method == 'PR_DF':
             early_route_rejection = getattr(executor, 'prior_history_route_excluded', None)
         if run_stopped is not None or cancelled is not None:
-            def stopped():
+            next_stop_probe = 0.
+            def stopped(*, force=False):
+                nonlocal next_stop_probe
                 began = time.monotonic()
                 try:
-                    return ((cancelled is not None and cancelled())
-                            or (run_stopped is not None and run_stopped()))
+                    if cancelled is not None and cancelled():
+                        return True
+                    if run_stopped is None:
+                        return False
+                    if inventory is not None and not force and began < next_stop_probe:
+                        return False
+                    # A shared-FS marker check is enough for a short stretch
+                    # of cached metadata. Local cancellation remains per job.
+                    result = run_stopped()
+                    next_stop_probe = time.monotonic() + .25
+                    return result
                 finally:
                     timings['stop_seconds'] += time.monotonic() - began
 
@@ -1061,10 +1072,6 @@ class HistoryCache:
             pending = {}
             if details or inventory is None:
                 return pending, {}
-            # The canonical loop below checks the stop marker before every
-            # job. This speculative window needs only one shared-FS check.
-            if stopped is not None and stopped():
-                return pending, {}
             began = time.monotonic()
             export_jobs = []
             configuration_by_context = {}
@@ -1150,6 +1157,9 @@ class HistoryCache:
             for offset, (job, observed_request) in enumerate(jobs):
                 if offset % 16 == 0:
                     publish_verified()
+                    if inventory is not None and stopped is not None and stopped(force=True):
+                        stats['interrupted'] = True
+                        break
                     for _, future in pending.values():
                         future.cancel()
                     resolved_paths.clear()
@@ -1363,7 +1373,7 @@ class HistoryCache:
                             continue
                         cached = dict(cached, record=record, outcome_status=record['status'],
                                       exported_owner=exported_owner)
-                    if signature != current_signature(job):
+                    if inventory is None and signature != current_signature(job):
                         refused.append(dict(job=str(job), reason='HISTORY_CHANGED_DURING_VALIDATION'))
                         continue
                     updated = not hit or saved[1] != context

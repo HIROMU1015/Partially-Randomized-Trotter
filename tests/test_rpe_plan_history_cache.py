@@ -338,6 +338,35 @@ class SavedHistoryDeltas(unittest.TestCase):
         known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
         self.assertEqual(known['cfg',(1,1)]['status'], O.FAIL)
 
+    def test_warm_window_checks_each_signature_twice_and_honors_stop_between_batches(self):
+        from trottertracks import rpe_plan_history_cache as history
+
+        for i in range(1, 20):
+            self.evidence(i)
+        inventory = self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(inventory.close)
+        self.cache.prior_records(self.executor, self.candidates, details=False)
+        with patch.object(history, '_signature', wraps=history._signature) as observe:
+            known, _, _ = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual(len(known), 19)
+        self.assertEqual(observe.call_count, 2 * len(known))
+
+        marker = self.root / 'STOP_REQUESTED.json'
+        observe_jobs = inventory.observe_jobs
+
+        def stop_after_verifying_first_batch(jobs):
+            result = observe_jobs(jobs)
+            if checked.call_count == 2:
+                marker.touch()
+            return result
+
+        with patch.object(self.executor, '_user_stop_requested', create=True, side_effect=marker.exists):
+            with patch.object(inventory, 'observe_jobs', side_effect=stop_after_verifying_first_batch) as checked:
+                known, _, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertTrue(stats['interrupted'])
+        self.assertEqual(len(known), 16)
+        self.assertEqual(checked.call_count, 2)
+
     def test_warm_pbs_exports_share_one_owner_read_and_detect_changed_owner(self):
         from trottertracks import rpe_pbs_offline as offline
 
