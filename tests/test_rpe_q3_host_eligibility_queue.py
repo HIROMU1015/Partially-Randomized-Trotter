@@ -255,6 +255,32 @@ class EligibilityQueue(unittest.TestCase):
             assigned, = poll('short')
         self.assertEqual(assigned['job_id'], short_job)
 
+    def test_unified_pbs_offer_claims_only_the_exact_selected_q3(self):
+        import os
+        from trottertracks import rpe_local_audit_pilot as pilot
+
+        local = dict(host_id='local', **{pilot.UNIFIED:True, pilot.PBS_POLICY:
+                     dict(job_id='job.pbs', allocation_dir='/pbs/a', memory_bytes=350*pilot.GIB)})
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], local_worker=local)
+        ex.state.budgets['METHOD'] = 'UNLIMITED'
+        view = ex.for_method('METHOD')
+        other, selected = self.proposal('other'), self.proposal('selected')
+        facts = self.policy(ex, [(other, ['local']), (selected, ['local'])])
+        view._enqueue(other, demand=True)
+        view._enqueue(selected, demand=True)
+        chosen = view.job_dir(selected).name
+        report = dict(admitted_task_classes=['q3:class'], admitted_task_class_slots={'q3:class':1},
+                      pbs_live_headroom=dict(jobs=[chosen], free_bytes=100*pilot.GIB,
+                                             guard_bytes=8*pilot.GIB, occupied=0))
+        poll = dict(host_id='local', slots=1, capacity=1, source_sha=ex.optimizer_source,
+                    host_fingerprints={job: proof['local'] for job, proof in facts.items()},
+                    resource_report=report)
+        with patch.dict(os.environ, PBS_JOBID='job.pbs', RPE_PBS_Q3_ALLOCATION_DIR='/pbs/a'), patch.object(
+                ex, '_task_resource_class', return_value='q3:class'):
+            assignment, = ex.rpc('/v1/poll', poll)['assignments']
+        assert assignment['job_id'] == chosen and assignment[pilot.UNIFIED] is True
+        assert ex.store.row(view.job_dir(other).name)['state'] == 'QUEUED'
+
     def test_q3_waits_for_host_admission_and_claims_original_request_once(self):
         ex = self.executor(controller_parallel=True, live_q3_readiness=True,
                            local_worker=dict(host_id='local', slots=0))

@@ -318,6 +318,52 @@ class WorkerTests(unittest.TestCase):
         worker._submit_native_readiness(challenges, {'slots':2})
         self.assertEqual(list(worker._native_probes), ['q1','q2','compile1'])
 
+    def test_independent_pbs_readiness_uses_live_cpu_and_memory_instead_of_execution_slots(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        worker = object.__new__(W.Worker)
+        worker.host_id = 'local'
+        worker.profile = {'parallel_hchain_readiness': True}
+        worker._native_readiness_workers = 94
+        worker._native_proofs, worker._native_probes = {}, {}
+        worker._native_readiness = SimpleNamespace(submit=lambda *_: Future())
+        challenges = [dict(job_id=f'q{i}', request=dict(route=dict(kind='hchain_scoped_q3')))
+                      for i in range(30)]
+        challenges += [dict(job_id='audit', request=dict(route=dict(kind='preparation')))]
+        gib = 1024**3
+        report = dict(slots=0, occupied_cpu_cores=106.37, resources=dict(
+            machine_cpu_count=96, allowed_cpu_count=94, allocation_bounds_complete=True,
+            machine_mem_available_bytes=74*gib))
+        with patch.dict(os.environ, {'PBS_JOBID':'fixture', 'RPE_PBS_INDEPENDENT_PREPARATION':'1'}), \
+             patch.object(W.Resources, 'node_cpu_ticks', side_effect=[(0, 0), (747, 1000), (1494, 2000), (2241, 3000)]):
+            worker._update_readiness_headroom(report)
+            assert report['readiness_headroom_limit'] == 1  # First tick has no CPU delta.
+            worker._update_readiness_headroom(report)
+            assert report['readiness_headroom_limit'] == 22
+            worker._submit_native_readiness(challenges, report)
+            assert len(worker._native_probes) == 22
+
+            report['slots'] = 50
+            report['resources']['remaining_group_memory_bytes'] = 2*gib
+            worker._update_readiness_headroom(report)
+            assert report['readiness_headroom_limit'] == 1
+            worker._submit_native_readiness(challenges, report)
+            assert len(worker._native_probes) == 22  # Existing checks drain with no additions.
+            worker._native_probes.clear()
+            worker._submit_native_readiness(challenges, report)
+            assert list(worker._native_probes) == ['audit']
+
+            # When live admission is selected, physical free memory outside
+            # the PBS grant is unavailable to readiness checks too.
+            worker.profile.update(host_id='local', pbs_live_headroom_scheduling=True,
+                                  slot_policy=dict(resource_limits=dict(memory_bytes=300*gib)))
+            report['resources'].pop('remaining_group_memory_bytes')
+            report['resources']['machine_mem_total_bytes'] = 372*gib
+            with patch.dict(os.environ, {'RPE_PBS_Q3_ALLOCATION_DIR':'/synthetic-allocation'}):
+                worker._update_readiness_headroom(report)
+            assert report['readiness_headroom_limit'] == 1
+
     def test_independent_pbs_utilization_records_periodic_counts_with_stable_capacity(self):
         worker = object.__new__(W.Worker)
         worker._resource_host = 'fixture-node'

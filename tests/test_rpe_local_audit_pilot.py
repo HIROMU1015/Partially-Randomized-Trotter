@@ -1,0 +1,428 @@
+"""Local pressure admission and retirement with artificial requests only."""
+from collections import deque
+from concurrent.futures import Future
+import json
+import os
+import subprocess
+import sys
+import time
+from threading import Condition, Lock
+from types import MethodType, SimpleNamespace
+
+import pytest
+
+from trottertracks import rpe_local_audit_pilot as Pilot
+from trottertracks import rpe_q3_store as Store
+from trottertracks.rpe_q3_timing import stamp
+from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+from trottertracks.rpe_q3_worker import Worker
+
+
+def test_measured_audit_prefetch_keeps_an_ordinary_check_and_respects_exact_proofs():
+    sha = 'measured-request'
+    ordinary, measured = 'ordinary', 'measured'
+    example = dict(request={}, decision=dict(request_sha256=sha, eligible_host_ids=['local']),
+                   reports=dict(local='checked'))
+    executor = SimpleNamespace(
+        preparation_pending={ordinary: example, measured: example}, preparation_probe_offsets={},
+        state=SimpleNamespace(queue_feedback=dict(local=dict(audit_prefetch_jobs=[measured]))),
+        distributed={}, store=SimpleNamespace(preparation_states=lambda jobs: {job:(None,'QUEUED') for job in jobs}),
+        _preparation_probe_targets=lambda: {'local'}, _host_supports_stage=lambda *_: True,
+        _pending_preparation_assignment=lambda row, host: row)
+    executor.preparation_pending[ordinary] = dict(example, request={'fixture':'ordinary'})
+    executor.preparation_pending[measured] = dict(example, request={'fixture':'measured'})
+    challenges = DistributedExecutor._pending_preparation_challenges
+
+    def order(**kwargs):
+        executor.preparation_probe_offsets.clear()
+        return [row['request']['fixture'] for row in challenges(executor, 'local', 2, **kwargs)]
+
+    assert order() == [measured, ordinary]
+    assert order(fingerprints={measured:'checked'}) == [ordinary]
+    assert order(fingerprints={measured:'checked'}, refresh_due={measured:'changed'}) == [ordinary]
+    assert order(fingerprints={measured:'checked'}, refresh_due={measured:sha}) == [measured, ordinary]
+    assert order(fingerprints={measured:'checked'}, refresh_due={measured:sha}, inflight={measured:sha}) == [ordinary]
+
+
+def test_worker_refreshes_a_selected_audit_before_the_same_exact_proof_expires():
+    worker = object.__new__(Worker)
+    worker.profile = {Pilot.READINESS_PREFETCH: True}
+    audit = dict(job_id='audit', request_sha256='fixed', request=dict(route=dict(kind='preparation')))
+    ordinary = dict(audit, job_id='ordinary')
+    now = time.monotonic()
+    worker._native_proofs = {item['job_id']: (item, {'old':True}, now+10) for item in (audit, ordinary)}
+    worker._native_probes = {}
+    worker._native_readiness = SimpleNamespace(submit=lambda *args: Future())
+    worker.eligibility_challenges = [audit, ordinary]
+    report = dict(slots=2, feedback=dict(audit_prefetch_jobs=['audit']))
+
+    assert worker._audit_readiness_refresh(report) == {'audit':'fixed'}
+    result = worker._poll_readiness(report, True)
+    assert result['host_fingerprints'] == {'audit':{'old':True}, 'ordinary':{'old':True}}
+    assert list(worker._native_probes) == ['audit']
+    worker._native_probes['audit'][1].set_result((dict(host_fingerprints={'audit':{'new':True}}), now))
+    assert worker._poll_readiness(report, True)['host_fingerprints']['audit'] == {'new':True}
+
+
+def test_live_pbs_headroom_offers_short_audit_without_memory_reservations(monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', 'fixture')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/fixture')
+    short, long, q3 = ('preparation:audit:HCHAIN_SCOPED:short',
+                       'preparation:audit:HCHAIN_SCOPED:long', 'q3:fixture')
+    profile = dict(host_id='local', **{Pilot.PBS_POLICY: dict(
+        job_id='fixture', allocation_dir='/fixture', memory_bytes=350*Pilot.GIB), Pilot.LIVE_HEADROOM:True})
+    feedback = dict(ready_jobs_now=3, ready_task_class_order=[long, q3, short],
+                    ready_task_class_seconds_upper={long:300, short:50})
+    base = dict(occupied=2, capacity=2, slots=0, feedback=feedback)
+    jobs = [dict(state='RUNNING', dp_workers=8, current_pss_bytes=25*Pilot.GIB,
+                 declared_memory_bytes=252*Pilot.GIB)] * 2
+    resources = dict(allocation_bounds_complete=True, machine_mem_total_bytes=350*Pilot.GIB,
+                     machine_mem_available_bytes=10*Pilot.GIB, allowed_cpu_count=96)
+
+    report = dict(base)
+    history = deque([(10, 10*Pilot.GIB)])
+    Pilot.live_headroom_offer(profile, report, jobs, dict(resources, clock={'monotonic':20}), history)
+    assert report[Pilot.ASSIGNED] is True and report['slots'] == 1
+    assert list(report['admitted_task_class_slots']) == [short, long]
+    assert report['pbs_audit_pressure']['guard_bytes'] == 8*Pilot.GIB
+
+    for snapshot, owned, previous in (
+        (dict(resources, clock={'monotonic':20}), jobs, deque([(19, 20*Pilot.GIB)])),
+        (dict(resources, clock={'monotonic':20}), jobs, deque()),
+        (dict(resources, clock={'monotonic':20}), [*jobs, dict(state='STARTING', pressure_audit=True)],
+         deque([(10, 10*Pilot.GIB)])),
+    ):
+        report = dict(base)
+        Pilot.live_headroom_offer(profile, report, owned, snapshot, previous)
+        assert report == base
+
+
+def test_pilot_adds_only_measured_audit_when_the_normal_offer_is_full(monkeypatch):
+    monkeypatch.delenv('PBS_JOBID', raising=False)
+    audit = 'preparation:audit:HCHAIN_SCOPED:fixture'
+    q3 = 'q3:count_dp:FULL_PF:fixture'
+    resources = dict(allowed_memory_bytes=64*Pilot.GIB, machine_mem_available_bytes=20*Pilot.GIB,
+                     allowed_cpu_count=30, allocation_bounds_complete=True)
+    sample = dict(peak_pss_charge_bytes=Pilot.GIB, max_wall_seconds=40, dp_workers=2)
+    feedback = dict(ready_task_class_order=[q3, audit],ready_task_class_seconds_upper={audit: 61})
+    base = dict(capacity=4, occupied=4, slots=0, stage='MEASURED_TASK_HEADROOM', feedback=feedback)
+    profile = dict(host_id='local', **{Pilot.POLICY: 10})
+
+    enabled = dict(base)
+    Pilot.offer(profile, enabled, {audit:sample, q3:sample}, [], resources, now=9)
+    assert enabled['capacity'] == 5 and enabled['admitted_task_class_slots'] == {audit:1}
+    assert enabled[Pilot.ASSIGNED] == 10
+    for original, policy, available, now in (
+        (base, profile, dict(resources,machine_mem_available_bytes=6*Pilot.GIB), 9),
+        (dict(base,slots=1), profile, resources, 9),
+        (dict(base,stage='ISOLATED_RESOURCE_CLASS_TRIAL'), profile, resources, 9),
+        (base, dict(profile,pbs={'job':'fixture'}), resources, 9),
+        (base, profile, resources, 10),
+    ):
+        report = dict(original)
+        Pilot.offer(policy, report, {audit:sample, q3:sample}, [], available, now=now)
+        assert report == original
+
+
+def test_pbs_live_batch_uses_fresh_measured_audits_and_expires(monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', 'fixture')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/fixture')
+    short = 'preparation:audit:HCHAIN_SCOPED:short'
+    long = 'preparation:audit:HCHAIN_SCOPED:long'
+    cold = 'preparation:audit:HCHAIN_SCOPED:cold'
+    pending = 'preparation:audit:HCHAIN_SCOPED:pending'
+    profile = dict(host_id='local', **{Pilot.PBS_POLICY: dict(
+        job_id='fixture', allocation_dir='/fixture', memory_bytes=350*Pilot.GIB),
+        Pilot.LIVE_HEADROOM: True, Pilot.LIVE_BATCH_UNTIL: 100})
+    peaks = {kind:{'terminal_samples': 2} for kind in (short, long, pending)}
+    feedback = dict(ready_jobs_now=6, ready_task_class_order=[long, cold, short, short, long, cold, pending],
+                    ready_task_class_seconds_upper={short:40, long:80, cold:20, pending:10})
+    base = dict(occupied=0, capacity=0, slots=0, feedback=feedback)
+
+    def offer(free, *, epoch=90, cpu=96, feedback=feedback):
+        report = dict(base, feedback=feedback)
+        Pilot.live_headroom_offer(profile, report, [], dict(allocation_bounds_complete=True, allowed_cpu_count=cpu,
+            machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=free*Pilot.GIB,
+            clock=dict(monotonic=20, epoch=epoch)), deque([(10, free*Pilot.GIB)]), peaks=peaks)
+        return report
+
+    broad = offer(80)
+    assert broad['slots'] == 4 and broad['admitted_task_class_slots'] == {short:2, long:2}
+    assert broad['admitted_task_classes'] == [short, long]
+    assert offer(20)['slots'] == 2
+    assert offer(12)['slots'] == 1
+    assert offer(80, cpu=3)['slots'] == 1
+    assert offer(80, epoch=100)['slots'] == 1
+    cold_only = offer(80, feedback=dict(ready_jobs_now=2, ready_task_class_order=[cold, cold, pending]))
+    assert cold_only['slots'] == 1 and cold_only['admitted_task_class_slots'] == {cold:1}
+    normal_only = offer(80, feedback=dict(feedback, audit_revocable_ready_classes=[]))
+    assert normal_only['slots'] == 0
+    mixed = offer(80, feedback=dict(feedback, audit_revocable_ready_classes=[short, long]))
+    assert mixed['slots'] == 2 and mixed['admitted_task_class_slots'] == {short:1,long:1}
+
+
+def test_pressure_signals_only_the_private_synthetic_adapter_group(tmp_path):
+    code = """
+from pathlib import Path
+import subprocess, sys
+from trottertracks import rpe_local_audit_pilot as P
+p=Path(sys.argv[1]); p.mkdir(parents=True)
+P.Resources.resource_snapshot=lambda _:dict(allowed_memory_bytes=64*P.GIB,
+    machine_mem_available_bytes=4*P.GIB, allocation_bounds_complete=True)
+child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(20)'],process_group=0)
+status, proof=P.wait_adapter(child,p,{},dict(job_id='job',attempt_id='attempt',request_sha256='fixture'),0)
+assert status==-15 and proof['drained'] and proof['attempt_id']=='attempt'
+"""
+    subprocess.run([sys.executable,'-B','-c',code,str(tmp_path/'work'/'job'/'attempt')],
+                   check=True,start_new_session=True,timeout=5)
+
+
+@pytest.mark.parametrize('logged_failure', [False, True])
+def test_exact_pressure_exit_requeues_once_through_controller(tmp_path, monkeypatch, logged_failure):
+    monkeypatch.delenv('PBS_JOBID', raising=False)
+    run = tmp_path/'independent-search'/'parts'/'run'
+    store = Store.JobStore(run/'distributed'/'QUEUE.sqlite3')
+    req = dict(route={'kind':'preparation'}, preparation=dict(artificial=True,stage='audit',provider='HCHAIN_SCOPED'))
+    job = run/'jobs'/Pilot.AUDIT/'prep-fixture'
+    job.mkdir(parents=True)
+    assert store.reserve(Pilot.AUDIT,job.name,req,'UNLIMITED',True)
+    first, = store.claim('local',1,assignment_detail={Pilot.ASSIGNED:True})
+    attempt = first['attempt_id']
+    store.update('local',job.name,attempt,'RUNNING')
+    proof = dict({key:first[key] for key in Pilot.IDENTITY},drained=True)
+    detail = dict(resource_released=True, **{Pilot.ENDED:proof})
+    worker = run/'worker'/job.name/attempt
+    worker.mkdir(parents=True)
+    marker = dict(pid=2**30,session_id=2**30)
+    profile = dict(work_dir=str(worker.parents[1]), host_id='local')
+    owner = None
+    if logged_failure:
+        alloc = tmp_path/'allocations'/'pbs-session'
+        monkeypatch.setenv('PBS_JOBID', '12345.pbs')
+        monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', str(alloc))
+        profile[Pilot.PBS_POLICY] = dict(allocation_dir=str(alloc), job_id='12345.pbs', memory_bytes=64*Pilot.GIB)
+        owner = dict({key:first[key] for key in Pilot.IDENTITY}, allocation_dir=str(alloc), token=alloc.name,
+                     pbs_job_id='12345.pbs', clock_id=stamp()['clock_id'], supervisor_pid=marker['pid'])
+        failure = 'memory allocation of 1024 bytes failed'
+        body = worker/Pilot.BODY_LOG
+        body.write_text(failure+'\n')
+        old = time.time()-10
+        os.utime(body, (old, old))
+        proof.update(pbs_job_id='12345.pbs', provider_memory_failure=failure)
+    for name, value in {
+        'ASSIGNMENT.json':dict({key:first[key] for key in Pilot.IDENTITY},method=Pilot.AUDIT,request=req,
+                               **{Pilot.ASSIGNED:True}),
+        'WORKER_STATE.json':dict(state='UNKNOWN',detail=detail),
+        'PROCESS_RETURN.json':(dict(signal=15, automatic_retry=False) if logged_failure
+                               else dict(signal=15, **{Pilot.ENDED:proof})),
+        'SUPERVISOR_STARTED.json':marker,'SUPERVISOR_LAUNCH.json':marker,
+        'TRANSPORT_TIMING.jsonl':stamp(),
+    }.items():
+        (worker/name).write_text(json.dumps(value)+'\n')
+    (worker/'WORKER_PROCESS.lock').touch()
+    if logged_failure:
+        (worker/Pilot.PBS.OWNER).write_text(json.dumps(owner))
+        (worker/'PROCESS_RETURN.json').unlink()  # the old supervisor is still running
+        assigned = json.loads((worker/'ASSIGNMENT.json').read_text())
+        request = worker/Pilot.PBS.REQUEST
+        request.write_text(json.dumps(owner))
+        Pilot.interrupt_logged_pbs_memory_failure(worker, assigned, profile,
+                                                   lambda p, v: p.write_text(json.dumps(v)))
+        assert not (worker/Pilot.MEMORY_FAILURE_STOP).exists()
+        request.unlink()
+        Pilot.interrupt_logged_pbs_memory_failure(worker, assigned, profile,
+                                                   lambda p, v: p.write_text(json.dumps(v)))
+        assert request.samefile(worker/Pilot.MEMORY_FAILURE_STOP)
+        receipt = dict(signal=15, automatic_retry=False)
+        assert Pilot.completed_logged_pbs_memory_failure(worker, assigned, profile, owner, receipt) is None
+        (worker/Pilot.PBS.INTERRUPTED).write_text(json.dumps(dict(owner, action='SIGNAL_ADAPTER_GROUP')))
+        (worker/'PROCESS_RETURN.json').write_text(json.dumps(receipt))
+        assert Pilot.completed_logged_pbs_memory_failure(worker, assigned, profile, owner, receipt) == proof
+    (job/'LAUNCH.json').write_text(attempt)
+    state = SimpleNamespace(cv=Condition(), approved=True, failure=None, closed=False, tasks={})
+    restored = []
+    ex = SimpleNamespace(state=state, store=store, run_dir=run, worker_contact={}, worker_contact_lock=Lock(),
+        distributed=dict(execution_hosts=['local'],local_worker=profile,
+                         preparation={'budgets': {'audit':'UNLIMITED'}}), preparation_holds={}, uncounted=set(),
+        _rpc_queue_lock=lambda *args:state.cv, _user_stop_requested=lambda:False,
+        _restore_task=lambda row,**kwargs: restored.append(row), log=lambda **kwargs:None)
+    ex._recover_local_pressure_audit = MethodType(DistributedExecutor._recover_local_pressure_audit,ex)
+    message = dict({key:first[key] for key in Pilot.IDENTITY},host_id='local',state='UNKNOWN',detail=detail)
+    recovered = DistributedExecutor.rpc(ex,'/v1/state',message)
+    assert recovered['retired_attempt']['event'] == Pilot.REQUEUE
+    assert len(restored)==1 and restored[0]['detail']=={Pilot.NORMAL_RETRY:True}
+    assert (job/'attempt-history'/attempt/'LAUNCH.json').read_text()==attempt
+    assert (worker/'PROCESS_RETURN.json').is_file()
+    assert store.preparation_reservations()['audit']==2
+    second, = store.claim('local',1)
+    assert second['request_sha256']==first['request_sha256'] and second['attempt_id']!=attempt
+    assert second['detail']=={Pilot.NORMAL_RETRY:True}
+    assert DistributedExecutor.rpc(ex,'/v1/state',message)==recovered
+    assert len(restored)==1
+
+
+def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_peaks(monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', 'job.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')
+    profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY:
+        dict(job_id='job.pbs', allocation_dir='/pbs/session', memory_bytes=350*Pilot.GIB)})
+    candidates = [
+        dict(job='heavy', cpu=8, age=80, seconds=120, **{'class':'q3:FULL'}),
+        dict(job='short', cpu=2, age=5, seconds=20, **{'class':'preparation:compile'}),
+        dict(job='retry', cpu=2, age=4, seconds=25, retry=dict(free_bytes=100*Pilot.GIB, occupied=2),
+             **{'class':'preparation:audit'}),
+    ]
+    # Three owners are enough to ramp to a multi-job wave. Their predictive
+    # peaks exceed the available budget individually and collectively.
+    active = [dict(state='RUNNING', dp_workers=2, launch_observed=True, recent_live_launch=True)]*3
+    peaks = {r['class']:dict(peak_rss_bytes=300*Pilot.GIB, dp_workers=r['cpu']) for r in candidates}
+    def offer(free, *, jobs=active, used=6, raw_slots=0, observed_free=None, samples=peaks,
+              accepting=True):
+        report = dict(capacity=len(jobs), occupied=len(jobs), slots=raw_slots,
+                      limits=dict(memory_slots=len(jobs)), storage=dict(accepting_new_jobs=accepting),
+                      feedback=dict(live_headroom_ready=candidates))
+        previous = free if observed_free is None else observed_free
+        Pilot.unified_offer(profile, report, jobs, dict(allocation_bounds_complete=True, allowed_cpu_count=20,
+            observed_live_cpu_cores=used, machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=free*Pilot.GIB,
+            clock=dict(monotonic=20, epoch=200)), deque([(19,previous*Pilot.GIB)]), samples)
+        return report
+    report = offer(120)
+    assert report['pbs_live_headroom']['jobs'] == ['short', 'retry', 'heavy']
+    assert report['slots'] == 3
+    assert report['limits']['memory_slots'] is None
+    assert offer(100)['pbs_live_headroom']['jobs'] == ['short', 'heavy']
+    assert offer(100, jobs=[], samples={})['pbs_live_headroom']['jobs'] == ['short', 'retry', 'heavy']
+    assert offer(7, raw_slots=50)['pbs_live_headroom']['wait'] == 'LIVE_MEMORY_HEADROOM_WAIT'
+    assert offer(120, used=20)['pbs_live_headroom']['wait'] == 'CPU_CAPACITY_WAIT'
+    wide = [dict(job, dp_workers=10) for job in active]
+    assert offer(120, jobs=wide)['pbs_live_headroom']['jobs'] == ['short', 'retry', 'heavy']
+    assert offer(120, jobs=wide, used=None)['pbs_live_headroom']['wait'] == 'CPU_CAPACITY_WAIT'
+    starting = dict(state='STARTING', dp_workers=2)
+    alongside = offer(120, jobs=[starting], samples={})['pbs_live_headroom']
+    assert alongside['launch_window'] == 3 and alongside['pending_launches'] == 1
+    assert alongside['jobs'] == ['short', 'retry']
+    assert offer(120, jobs=[starting]*3)['pbs_live_headroom']['wait'] == 'LIVE_STARTUP_OBSERVATION_WAIT'
+    assert offer(120, jobs=[starting], used=18)['pbs_live_headroom']['wait'] == 'CPU_CAPACITY_WAIT'
+    assert offer(120, jobs=[dict(starting, observed_cpu_cores=2)], used=18)['slots'] == 1
+    assert offer(120, jobs=[starting], observed_free=140)['pbs_live_headroom']['wait'] == 'LIVE_MEMORY_HEADROOM_WAIT'
+    assert offer(120, jobs=[starting], accepting=False)['pbs_live_headroom']['wait'] == 'STORAGE_RESERVATION_WAIT'
+    assert Pilot.retry_fits(dict(free_bytes=100, occupied=3), 94, 2, 10)
+    assert not Pilot.retry_fits(dict(free_bytes=100, occupied=3), 101, 3, 10)
+
+
+@pytest.mark.parametrize('method', ['FULL_PF', 'PREPARATION:compile'])
+def test_live_memory_stop_requeues_same_request_multiple_times(tmp_path, monkeypatch, method):
+    monkeypatch.setenv('PBS_JOBID', '123.pbs')
+    allocation = tmp_path/'allocations'/'a'
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', str(allocation))
+    run = tmp_path/'independent-search'/'parts'/'same-run'
+    store = Store.JobStore(run/'distributed'/'QUEUE.sqlite3')
+    preparation = method.startswith('PREPARATION:')
+    request = dict(route=dict(kind='preparation' if preparation else 'artificial'))
+    if preparation:
+        request['preparation'] = dict(artificial=True, provider='HCHAIN_SCOPED', stage='compile')
+    job = run/'jobs'/method/'same-job'
+    job.mkdir(parents=True)
+    assert store.reserve(method, job.name, request, 'UNLIMITED', True)
+    expected_event = 'PREPARATION_RELEASE_REQUEUED' if preparation else 'Q3_TECHNICAL_REQUEUED'
+    profile = dict(work_dir=str(run/'worker'), host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY:
+        dict(allocation_dir=str(allocation), job_id='123.pbs', memory_bytes=64*Pilot.GIB)})
+    state = SimpleNamespace(cv=Condition(), approved=True, failure=None, closed=False, tasks={}, budgets={method:'UNLIMITED'})
+    restored = []
+    ex = SimpleNamespace(state=state, store=store, run_dir=run, worker_contact={}, worker_contact_lock=Lock(),
+        distributed=dict(execution_hosts=['local'],local_worker=profile), preparation_holds={}, uncounted=set(),
+        pbs_held_methods=(), _preparation_failure_retry_budget=lambda _: 'UNLIMITED',
+        _rpc_queue_lock=lambda *args:state.cv, _user_stop_requested=lambda:False,
+        _restore_task=lambda row,**kwargs: restored.append(row), log=lambda **kwargs:None)
+    for name in ('_recover_local_pressure_audit','_live_pressure_budget','_may_interrupt_for_live_memory'):
+        setattr(ex, name, MethodType(getattr(DistributedExecutor,name), ex))
+    before = None
+    for number in (1, 2):
+        launch = dict(free_bytes=(number+2)*Pilot.GIB, occupied=number)
+        row, = store.claim('local',1,assignment_detail={
+            Pilot.ASSIGNED:True,Pilot.UNIFIED:True,Pilot.LIVE_LAUNCH:launch})
+        identity = {key:row[key] for key in Pilot.IDENTITY}
+        if before:
+            assert identity['request_sha256']==before['request_sha256']
+            assert identity['attempt_id']!=before['attempt_id']
+        before = identity
+        attempt = identity['attempt_id']
+        store.update('local',job.name,attempt,'RUNNING')
+        proof = dict(identity, drained=True, live_headroom=True, interruptible_at_stop=5, pbs_job_id='123.pbs')
+        detail = dict(resource_released=True, automatic_retry=False, **{Pilot.ENDED:proof})
+        worker = run/'worker'/job.name/attempt
+        worker.mkdir(parents=True)
+        marker = dict(pid=2**30, session_id=2**30)
+        owner = dict(identity, supervisor_pid=marker['pid'], pbs_job_id='123.pbs', allocation_dir=str(allocation))
+        for name, value in {
+            'ASSIGNMENT.json':dict(identity, method=method, request=request, **{Pilot.ASSIGNED:True,Pilot.UNIFIED:True}),
+            'WORKER_STATE.json':dict(state='UNKNOWN',detail=detail),
+            'PROCESS_RETURN.json':dict(signal=15,**{Pilot.ENDED:proof}),
+            'PBS_ATTEMPT_OWNER.json':owner, 'SUPERVISOR_STARTED.json':marker, 'SUPERVISOR_LAUNCH.json':marker,
+            'TRANSPORT_TIMING.jsonl':stamp(),
+        }.items():
+            (worker/name).write_text(json.dumps(value)+'\n')
+        (worker/'WORKER_PROCESS.lock').touch()
+        (job/'LAUNCH.json').write_text(attempt)
+        message = dict(identity, host_id='local',state='UNKNOWN',detail=detail)
+        recovery = DistributedExecutor.rpc(ex,'/v1/state',message)
+        assert recovery['retired_attempt']['event']==expected_event
+        assert DistributedExecutor.rpc(ex,'/v1/state',message)==recovery
+        assert len(restored)==number
+        assert restored[-1]['detail']=={Pilot.LIVE_RETRY:dict(launch, occupied=4)}
+        assert (job/'attempt-history'/attempt/'LAUNCH.json').read_text()==attempt
+        assert store.technical_retry_charges(method)==number
+    assert not Pilot.request_allows_pressure_stop(dict(original_contract=dict(automatic_retry=False)))
+
+
+def test_live_q3_supervisor_stops_a_real_synthetic_child(tmp_path):
+    code = """
+from pathlib import Path
+import json, os, signal, subprocess, sys
+from trottertracks import rpe_local_audit_pilot as P
+attempt = Path(sys.argv[1])
+attempt.mkdir(parents=True)
+allocation = '/pbs/fixture'
+os.environ.update(PBS_JOBID='synthetic.pbs', RPE_PBS_Q3_ALLOCATION_DIR=allocation)
+profile = dict(host_id='local', **{P.UNIFIED: True, P.PBS_POLICY:
+    dict(allocation_dir=allocation, job_id='synthetic.pbs', memory_bytes=64*P.GIB)})
+assignment = dict(job_id='synthetic-q3', attempt_id='attempt', request_sha256='fixture',
+                  method='FULL_PF', request={}, **{P.ASSIGNED:True,P.UNIFIED:True})
+owner = dict({k: assignment[k] for k in P.IDENTITY}, supervisor_pid=os.getpid(),
+             pbs_job_id='synthetic.pbs', allocation_dir=allocation)
+assert P.authorized(profile, assignment, owner=owner)
+P.Resources.resource_snapshot = lambda _: dict(allocation_bounds_complete=True,
+    machine_mem_total_bytes=64*P.GIB, machine_mem_available_bytes=4*P.GIB)
+child = subprocess.Popen([sys.executable,'-c','import time;time.sleep(20)'],process_group=0)
+try:
+    code, stopped, proof = P.wait_pbs_adapter(child, attempt, profile, assignment, owner, 0,
+                                             lambda path, value: path.write_text(json.dumps(value)))
+    assert code == -signal.SIGTERM and not stopped
+    assert proof['live_headroom'] and proof['drained'] and proof['interruptible_at_stop'] == 1
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+"""
+    subprocess.run([sys.executable,'-B','-c',code,str(tmp_path/'worker'/'job'/'attempt')],
+                   start_new_session=True,check=True,timeout=7)
+def test_width_worker_uses_live_policy_without_rewriting_its_profile(monkeypatch):
+    profile = dict(host_id='local', slot_policy=dict(mode='auto',
+                   resource_limits=dict(cpu_count=94, memory_bytes=350*Pilot.GIB)))
+    monkeypatch.setenv(Pilot.UNIFIED_ENV, '1')
+    monkeypatch.setenv('PBS_JOBID', '123.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/allocation')
+    monkeypatch.delenv('RPE_PBS_INDEPENDENT_PREPARATION', raising=False)
+    assert Pilot.unified_binding(profile) is None
+    assert not Pilot.audit_prefetch_enabled(profile)
+
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+    assert Pilot.unified_binding(profile) == dict(job_id='123.pbs', allocation_dir='/allocation',
+                                                  memory_bytes=350*Pilot.GIB)
+    assert Pilot.audit_prefetch_enabled(profile)
+    assert Pilot.unified_binding(dict(profile, host_id='relay')) is None
+
+    monkeypatch.delenv(Pilot.UNIFIED_ENV)
+    assert Pilot.unified_binding(profile) is None
+    assert Pilot.unified_binding(dict(profile, **{Pilot.UNIFIED: True})) == dict(
+        job_id='123.pbs', allocation_dir='/allocation', memory_bytes=350*Pilot.GIB)

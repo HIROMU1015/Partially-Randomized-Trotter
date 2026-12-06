@@ -83,6 +83,8 @@ def preparation_readiness_limit(profile, report):
     allocation, free memory and the existing worker pool; retain one lookahead
     at saturation, or the startup window if no resource sample is available.
     """
+    if 'readiness_headroom_limit' in report:
+        return report['readiness_headroom_limit']
     policy = profile.get('slot_policy') or {}
     initial = policy.get('initial_slots', 1)
     bound = policy.get('max_slots', initial)
@@ -284,14 +286,35 @@ def node_cpu_ticks(proc_root='/proc'):
     return total - sum(ticks[3:5]), total
 
 
-def pbs_utilization(resources, jobs, observed, previous_cpu, cpu):
-    """Summarize observed node use and the owned attempts' fresh PSS."""
-    cpu_percent = None
+def node_cpu_percent(previous_cpu, cpu):
     if cpu is not None and previous_cpu is not None:
         busy = cpu[0] - previous_cpu[0]
         total = cpu[1] - previous_cpu[1]
         if 0 <= busy <= total and total > 0:
-            cpu_percent = round(100 * busy / total, 1)
+            return 100 * busy / total
+    return None
+
+
+def pbs_readiness_headroom(resources, cpu_percent):
+    """Size the next metadata wave using observed CPU and available RAM."""
+    machine_cpus = _positive(resources.get('machine_cpu_count'))
+    allowed_cpus = _positive(resources.get('allowed_cpu_count'))
+    if (cpu_percent is None or machine_cpus is None or allowed_cpus is None
+            or resources.get('allocation_bounds_complete') is not True):
+        return 1
+    if not any(type(resources.get(key)) is int and resources[key] >= 0
+               for key in ('machine_mem_available_bytes', 'remaining_group_memory_bytes')):
+        return 1
+    busy_cores = machine_cpus * cpu_percent / 100
+    spare = max(1, int(min(machine_cpus, allowed_cpus) - busy_cores))
+    return min(spare, controller_metadata_workers(snapshot=resources))
+
+
+def pbs_utilization(resources, jobs, observed, previous_cpu, cpu):
+    """Summarize observed node use and the owned attempts' fresh PSS."""
+    cpu_percent = node_cpu_percent(previous_cpu, cpu)
+    if cpu_percent is not None:
+        cpu_percent = round(cpu_percent, 1)
     total_memory = _positive(resources.get('machine_mem_total_bytes'))
     free_memory = resources.get('machine_mem_available_bytes')
     memory_percent = (round(100 * (total_memory-free_memory) / total_memory, 1)

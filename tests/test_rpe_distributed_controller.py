@@ -615,6 +615,21 @@ class ControllerFailures(unittest.TestCase):
         preparation.assert_called_once_with('local', 3, fingerprints={}, inflight={'compiling':'exact'})
         self.assertEqual(reply['assignments'], [])
 
+    def test_independent_readiness_headroom_drives_the_next_wave_during_active_q3(self):
+        ex = self.executor()
+        ex.local_pbs_horizon = {'deadline':1}
+        challenge = {'job_id':'next','request':{'route':{'kind':'hchain_scoped_q3'}}}
+        with patch.object(ex, '_independent_q3_challenge', return_value=[challenge]) as q3, \
+             patch.object(ex, '_host_has_executing_q3', return_value=True), \
+             patch.object(ex, '_host_readiness_limit', return_value=1), \
+             patch.object(ex, '_pending_preparation_challenges', return_value=[]), \
+             patch.object(ex, '_recover_technical_q3'), patch.object(ex, '_timing_queue'):
+            reply = ex.rpc('/v1/poll', dict(host_id='local', source_sha=self.source, slots=1,
+                capacity=2, resource_report={'readiness_headroom_limit':8}, observe_only=True))
+        q3.assert_called_once_with('local', {}, limit=8)
+        self.assertEqual(reply['eligibility_challenges'], [challenge])
+        self.assertEqual(reply['assignments'], [])
+
     def test_preparation_skips_an_exact_inflight_check_and_refills_its_window(self):
         ex = object.__new__(DistributedExecutor)
         ex.distributed = {}

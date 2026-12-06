@@ -24,6 +24,7 @@ import time
 from types import SimpleNamespace
 import subprocess
 import sys
+from . import rpe_local_audit_pilot as AuditPilot
 import signal
 import sqlite3
 import stat
@@ -1517,8 +1518,10 @@ class ConcurrentExecutor(O.Executor):
         part = getattr(self, '_controller_rollover_part', None)
         if part is None:
             return False
-        from .rpe_pbs_attempt_control import controller_rollover_requested
+        from .rpe_pbs_attempt_control import controller_rollover_requested, local_controller_rollover_requested
 
+        if getattr(self, '_local_controller_rollover', False):
+            return local_controller_rollover_requested(part)
         return controller_rollover_requested(part)
 
     def _wait_for_task(self, task):
@@ -2005,12 +2008,16 @@ class DistributedExecutor(ConcurrentExecutor):
         self.pbs_manager = None
         self.rpc_server = None
         super().__init__(*args, **kwargs)
-        if (self.local_pbs_horizon and os.environ.get('RPE_PBS_CONTROLLER_ROLLOVER_PART')
-                and (distributed.get('local_worker') or {}).get('host_id') == 'local'):
-            from .rpe_pbs_attempt_control import controller_rollover_part
+        from .rpe_pbs_attempt_control import controller_rollover_part, local_controller_rollover_run
 
-            if controller_rollover_part() == self.run_dir:
+        if (distributed.get('local_worker') or {}).get('host_id') == 'local':
+            if self.local_pbs_horizon and controller_rollover_part() == self.run_dir:
                 self._controller_rollover_part = self.run_dir
+            elif (distributed.get('execution_hosts') == ['local']
+                  and not self.local_pbs_horizon and not distributed.get('pbs')
+                  and not distributed.get('relay') and local_controller_rollover_run() == self.run_dir):
+                self._controller_rollover_part = self.run_dir
+                self._local_controller_rollover = True
         h2_mk = problem.get('search', {}).get('scaled_shots', {}).get('h2_mk_expansion') is True
         self.q3_time_priority = (self.distributed.get('q3_time_priority', h2_mk) is True
                                  and self._independent_local_host('local'))
@@ -2182,7 +2189,8 @@ class DistributedExecutor(ConcurrentExecutor):
             self._worker_services_ready = True
             self.log(event='DISTRIBUTED_START', url=self.controller_url, controller_source=self.controller_source,
                 computation_source=self.computation_source, computation_root=str(self.computation_root),
-                allocation_settings=settings)
+                allocation_settings=settings,
+                q3_incumbent_leverage_methods=self.distributed.get('q3_incumbent_leverage_methods', []))
         except BaseException:
             with self.state.cv:
                 self.state.closed = True
@@ -3113,7 +3121,8 @@ class DistributedExecutor(ConcurrentExecutor):
         peak = report.get('peak_job_memory_bytes', report.get('peak_job_rss_bytes'))
         # The offer's memory_slots can itself be limited by today's empty
         # queue. Use measured RSS against the authorized memory instead.
-        if type(memory) is int and memory > 0 and type(peak) in (int, float) and peak > 0:
+        if (not AuditPilot.unified_binding(profile) and type(memory) is int and memory > 0
+                and type(peak) in (int, float) and peak > 0):
             lanes = min(lanes, max(1, int(memory // (1.5 * peak))))
         return lanes
 
@@ -3896,6 +3905,22 @@ class DistributedExecutor(ConcurrentExecutor):
         if floor is not None:
             forecast = dict(forecast or {}, memory_bytes=max(floor, (forecast or {}).get('memory_bytes', 0)))
         if not forecast:return True
+        profile = self.distributed.get('local_worker') or {}
+        if host == 'local' and AuditPilot.unified_binding(profile) and floor is None:
+            if live:
+                return self._fits_preparation_storage(report, forecast)
+            limit = (report.get('storage') or {}).get('limit_bytes')
+            return type(limit) is not int or forecast.get('storage_bytes', 0) <= limit
+        if (host == 'local' and row['method'] == AuditPilot.AUDIT
+                and profile.get(AuditPilot.LIVE_HEADROOM) is True and AuditPilot.pbs_binding(profile)
+                and (row['request'].get('preparation') or {}).get('provider') == 'HCHAIN_SCOPED'
+                and not row.get('detail', {}).get(AuditPilot.NORMAL_RETRY)):
+            # The revocable admission uses the worker's observed headroom.
+            # Storage and the ordinary claim's resource check still apply.
+            if live:
+                return self._fits_preparation_storage(report, forecast)
+            limit = (report.get('storage') or {}).get('limit_bytes')
+            return type(limit) is not int or forecast.get('storage_bytes', 0) <= limit
         resources = report.get('resources') or {}
         pool = (report.get('pbs') or {}).get('resource_pool') or {}
         if floor is not None and live and not pool and not any(type(resources.get(key)) is int
@@ -4221,17 +4246,22 @@ class DistributedExecutor(ConcurrentExecutor):
         capacity_ready = 0
         wait_counts = Counter()
         ready_classes = set()
+        audit_prefetch = host == 'local' and AuditPilot.audit_prefetch_enabled(local)
+        measured_audits = set(report.get('local_measured_audit_classes', ())) if audit_prefetch else set()
+        revocable_audits, ordinary_audits, revocable_ready = [], [], []
         declared_classes = {}
         q3_trial_cpus = {}
         q3_trial_policy = (local.get('slot_policy') or {}) if host == local.get('host_id') else {}
         q3_trial_memory = q3_trial_policy.get('q3_trial_memory_bytes')
         q3_trial_enabled = (type(q3_trial_memory) is int and q3_trial_memory > 0
                             or q3_trial_policy.get('adjacent_q3_trial_memory') is True)
-        growth_backfill = (q3_trial_policy.get('dynamic_cold_q3_backfill',
+        unified = host == 'local' and AuditPilot.unified_binding(local) is not None
+        growth_backfill = (unified or q3_trial_policy.get('dynamic_cold_q3_backfill',
             report.get('memory_accounting') == 'PSS_WHEN_COMPLETE_ELSE_RSS') is True
             or q3_trial_policy.get('dynamic_cold_compile_backfill') is True)
         class_seconds = {}
         unknown_seconds = set()
+        live_ready = []
         class_order = []
         pending_class_order = []
         upper_class_order = []
@@ -4287,6 +4317,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     # observation from an actual request-bound reservation.
                     declaration['explicit_memory_bytes']=max(explicit_memory,old.get('explicit_memory_bytes',0))
                 declared_classes[kind]=declaration
+            return cpus
 
         if class_admission:
             queue=self._ready_queue(rows=queue_rows,readiness=ready_preparations) if queue_rows is not None else self._ready_queue()
@@ -4355,6 +4386,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 wait_counts['RESOURCE_FORECAST_WAIT'] += 1
             if classify:
                 kind = self._task_resource_class(row, host)
+                if audit_prefetch and kind.startswith('preparation:audit:'):
+                    revocable = not unified and AuditPilot.revocable_audit(row)
+                    if revocable and fresh and live_fit:
+                        revocable_ready.append(kind)
+                    if kind in measured_audits:
+                        choices = revocable_audits if revocable else ordinary_audits
+                        if len(choices) < 4:
+                            choices.append((row['job_id'], fresh))
                 admitted = report.get('admitted_task_classes')
                 if fresh and live_fit and admitted is not None and kind not in admitted:
                     wait_counts['RESOURCE_CLASS_WAIT'] += 1
@@ -4370,7 +4409,12 @@ class DistributedExecutor(ConcurrentExecutor):
                         (upper_class_order if fresh else pending_upper_class_order).append(kind)
                     else:
                         (class_order if fresh else pending_class_order).append(kind)
-                    declare(row, kind)
+                    cpus = declare(row, kind)
+                    if unified and fresh and type(cpus) is int and cpus > 0:
+                        live_ready.append(dict(job=row['job_id'], **{'class': kind}, cpu=cpus,
+                            age=max(0., now-task.enqueue), retry=(row.get('detail') or {}).get(AuditPilot.LIVE_RETRY)))
+        for item in live_ready:
+            item['seconds'] = class_seconds.get(item['class'])
         # Live proof determines dispatchability. Preserve grid priority
         # among tasks with proof, then advertise pending proof demand to
         # keep metadata and spare capacity moving. A pending low-band
@@ -4385,7 +4429,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 owned = self._owned_attempts()
             active = [row['job_id'] for row in owned
                       if row['host_id'] == host and row['method'].startswith('PREPARATION:')]
-            headroom_class=self._preparation_q3_headroom(host,live_order,pending_order,owned,now)
+            if not unified:
+                headroom_class = self._preparation_q3_headroom(host, live_order, pending_order, owned, now)
             for row in self.store.rows_for(active).values():
                 declare(row, self._task_resource_class(row, host))
         ready_now = ready
@@ -4405,6 +4450,7 @@ class DistributedExecutor(ConcurrentExecutor):
         # proof is being refreshed. Never confuse it with permission to claim.
         order = (live_order + pending_order if self._independent_local_host(host)
                  else class_order or pending_class_order)
+        preferred_audits = (revocable_audits+ordinary_audits)[:4]
         return dict(controller_invocation=self.invocation, measurement_seconds=now-self.state.allocation_start,
             controller_clock_id=stamp()['clock_id'],
             usable_results=usable, adopted_results=adopted,
@@ -4413,6 +4459,10 @@ class DistributedExecutor(ConcurrentExecutor):
             ready_jobs=ready, ready_jobs_now=ready_now, capacity_ready_jobs=capacity_ready,
             storage_reservation_wait_jobs=storage_wait, wait_counts=dict(wait_counts),
             ready_task_classes=sorted(ready_classes), capacity=self.capacity,
+            **({'live_headroom_ready': live_ready} if unified else {}),
+            **({'audit_prefetch_jobs': [job for job, _ in preferred_audits],
+                'audit_prefetch_ready': sum(fresh for _, fresh in preferred_audits),
+                'audit_revocable_ready_classes': revocable_ready} if audit_prefetch else {}),
             **({'ready_task_class_order': order, 'mixed_task_class_quotas': True,
                 **({'q3_headroom_class': headroom_class} if headroom_class else {}),
                 'declared_task_class_resources': declared_classes,
@@ -5198,7 +5248,7 @@ class DistributedExecutor(ConcurrentExecutor):
             reason='ALL_PARTICIPATING_PREPARATION_HOSTS_FAIL_OR_UNCHECKED'if targets else'NO_PARTICIPATING_PREPARATION_HOST',
             host_reasons=reasons,probe_host_ids=sorted(targets))
 
-    def _pending_preparation_challenges(self, host, free_slots, *, fingerprints=None, inflight=None):
+    def _pending_preparation_challenges(self, host, free_slots, *, fingerprints=None, inflight=None, refresh_due=None):
         if host not in self._preparation_probe_targets():return []
         pending = self.preparation_pending.copy()
         ids = list(pending)
@@ -5215,13 +5265,20 @@ class DistributedExecutor(ConcurrentExecutor):
             offer = self.hosts.get(host, {}).get('resource_report') or {}
             target = preparation_readiness_limit(profile, offer)
         challenges, changed, examined = [], set(), 0
-        rotated = ids[start:]+ids[:start]
+        feedback = getattr(getattr(self, 'state', None), 'queue_feedback', {}).get(host, {})
+        preferred = [job for job in feedback.get('audit_prefetch_jobs', ()) if job in pending][:max(0, target-1)]
+        rotated = [(job, True) for job in preferred] + [(job, False) for job in ids[start:]+ids[:start]]
+        prefetched = set()
         batch = max(32, target)
         checked_at = time.time()
         for offset in range(0, len(rotated), batch):
-            states = self.store.preparation_states(rotated[offset:offset+batch])
-            for job_id in rotated[offset:offset+batch]:
-                examined += 1
+            group = rotated[offset:offset+batch]
+            states = self.store.preparation_states([job for job, _ in group])
+            for job_id, priority in group:
+                if not priority:
+                    examined += 1
+                    if job_id in prefetched:
+                        continue
                 record = pending[job_id]
                 # An identical request under an active worker check should
                 # leave room for the next candidate to be prepared.
@@ -5241,10 +5298,13 @@ class DistributedExecutor(ConcurrentExecutor):
                 # next preparation metadata window again.
                 if (state == 'QUEUED' and fingerprints and job_id in fingerprints
                         and host in (record.get('decision') or {}).get('eligible_host_ids', ())
-                        and record.get('reports', {}).get(host) == fingerprints[job_id]):
+                        and record.get('reports', {}).get(host) == fingerprints[job_id]
+                        and not (priority and request_sha and (refresh_due or {}).get(job_id) == request_sha)):
                     continue
                 try:
                     challenges.append(self._pending_preparation_assignment(record, host))
+                    if priority:
+                        prefetched.add(job_id)
                 except (OSError,KeyError,ValueError,TypeError) as exc:
                     with self.state.cv:
                         if self.preparation_pending.get(job_id) is not record:
@@ -5546,7 +5606,109 @@ class DistributedExecutor(ConcurrentExecutor):
     def _preparation_retry_pending(self, row):
         from .rpe_q3_recovery import interrupted_preparation_candidate
         return bool(row and (row['state']=='ACCEPTED' and row['detail'].get('preparation_retry_reason') is not None
+                    or row['state']=='UNKNOWN' and row['detail'].get(AuditPilot.ASSIGNED) is True
+                    and row['detail'].get('resource_released') is True and row['detail'].get(AuditPilot.ENDED)
+                    and not row['detail'].get('preparation_retry_hold')
                     or interrupted_preparation_candidate(row) and self._preparation_failure_retry_budget(row)=='UNLIMITED'))
+
+    def _live_pressure_budget(self, row):
+        if row['method'].startswith('PREPARATION:'):
+            return self._preparation_failure_retry_budget(row)
+        return self.state.budgets.get(row['method'])
+
+    def _may_interrupt_for_live_memory(self, row):
+        if not AuditPilot.request_allows_pressure_stop(row['request'], row.get('contract')):
+            return False
+        budget = self._live_pressure_budget(dict(row, host_id='local'))
+        if row['method'].startswith('PREPARATION:'):
+            return budget == 'UNLIMITED'
+        return budget in (None, 'UNLIMITED')
+
+    def _recover_local_pressure_audit(self, summary, job, task):
+        """Return the exact drained task to the shared queue."""
+        state = self.state
+        profile = self.distributed.get('local_worker') or {}
+        if (summary.get('host_id') != 'local' or self.distributed.get('execution_hosts') != ['local']
+                or self.distributed.get('pbs') or not state.approved or state.failure or state.closed
+                or self._user_stop_requested()):
+            return None
+        row = self.store.row(summary['job_id'])
+        proof = row['detail'][AuditPilot.ENDED]
+        unified = row['detail'].get(AuditPilot.UNIFIED) is True
+        if unified and (not AuditPilot.unified_binding(profile) or not self._may_interrupt_for_live_memory(row)):
+            return None
+        retry_event = (('PREPARATION_RELEASE_REQUEUED' if row['method'].startswith('PREPARATION:')
+                        else 'Q3_TECHNICAL_REQUEUED') if unified else AuditPilot.REQUEUE)
+        worker = Path(profile['work_dir'])/row['job_id']/row['attempt_id']
+        lock = worker/'WORKER_PROCESS.lock'
+        from .rpe_q3_worker import read, supervisor_session_ended
+        from .rpe_q3_recovery import evidence_version
+
+        def requeue():
+            if (worker.resolve() != worker or lock.is_symlink() or not lock.is_file()
+                    or not supervisor_session_ended(worker)):
+                return False
+            with lock.open('rb') as process_lock:
+                fcntl.flock(process_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assignment = worker/'ASSIGNMENT.json'
+                receipt = worker/'PROCESS_RETURN.json'
+                evidence = (assignment, receipt, worker/'WORKER_STATE.json', worker/'OUTCOME.json',
+                            worker/'PREPARATION_RECEIPT.json', job/'OUTCOME.json')
+                if 'provider_memory_failure' in proof:
+                    evidence += (worker/AuditPilot.MEMORY_FAILURE_STOP, worker/AuditPilot.BODY_LOG,
+                                 worker/AuditPilot.PBS.REQUEST, worker/AuditPilot.PBS.INTERRUPTED)
+                if any(path.is_symlink() for path in evidence):
+                    return False
+                versions = {path: evidence_version(path) for path in evidence}
+                assigned = read(assignment)
+                status = read(worker/'WORKER_STATE.json')
+                process = read(receipt)
+                owner = read(worker/'PBS_ATTEMPT_OWNER.json') if (worker/'PBS_ATTEMPT_OWNER.json').is_file() else None
+                exit_proof = process.get(AuditPilot.ENDED)
+                if 'provider_memory_failure' in proof:
+                    exit_proof = AuditPilot.completed_logged_pbs_memory_failure(worker, assigned, profile, owner, process)
+                if (not AuditPilot.authorized(profile, assigned, owner=owner)
+                        or assigned['request'] != row['request']
+                        or any(assigned[key] != row[key] for key in AuditPilot.IDENTITY)
+                        or status['state'] != 'UNKNOWN' or status['detail'].get(AuditPilot.ENDED) != proof
+                        or exit_proof != proof or process.get('signal') not in (15, 9)
+                        or (unified and proof.get('pbs_job_id') != owner.get('pbs_job_id'))
+                        or (job/'OUTCOME.json').exists()
+                        or ((worker/'OUTCOME.json').is_file() and (unified
+                            or read(worker/'OUTCOME.json').get('status') == 'PREPARATION_COMPLETE'))
+                        or ((worker/'PREPARATION_RECEIPT.json').is_file() and read(worker/'PREPARATION_RECEIPT.json').get('returncode') == 0)
+                        or self._user_stop_requested()):
+                    return False
+                if unified:
+                    return self.store.requeue_live_memory_task(row, proof, versions,
+                        self._live_pressure_budget(row), job, event=retry_event)
+                budget = self.distributed['preparation']['budgets']['audit']
+                return self.store.requeue_local_pressure_audit(row, proof, versions, budget, job)
+
+        try:
+            requeued = requeue()
+        except BlockingIOError:
+            raise  # the worker sends this report again after the owner drains
+        except (OSError, KeyError, ValueError) as error:
+            self.log(event='LOCAL_AUDIT_PRESSURE_EVIDENCE_HELD',job=row['job_id'],reason=str(error))
+            requeued = False
+        if not requeued:
+            self.store.hold_preparation_failure_retry(row['job_id'],row['attempt_id'],'LOCAL_AUDIT_PRESSURE_EVIDENCE_HELD')
+            state.cv.notify_all()
+            return None
+        if task is not None and task.status == 'RUNNING':
+            transition_task(state,task,'QUEUED')
+            task.started,task.error=False,None
+            state.active -= 1
+        else:
+            state.tasks.pop(job,None)
+            self._restore_task(self.store.row(row['job_id']),demand=True)
+        self.uncounted.discard(job)
+        self.preparation_holds.pop(row['job_id'],None)
+        state.cv.notify_all()
+        self.log(event=retry_event,job=row['job_id'],attempt_id=row['attempt_id'],pressure=proof)
+        return dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN',
+                    retired_attempt=dict({key:row[key] for key in AuditPilot.IDENTITY},host_id='local',event=retry_event))
 
     def _recover_preparation_failures(self):
         """Requeue only drained, acknowledged, typed provider failures."""
@@ -6532,11 +6694,17 @@ class DistributedExecutor(ConcurrentExecutor):
             # without destructively interpreting it as a permanent user STOP.
             return os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION')=='1' and marker.exists()
 
+    def _queue_handoff_reason(self):
+        if getattr(self, '_local_controller_rollover', False) and self._controller_rollover_requested():
+            return 'LOCAL_HANDOFF_QUEUE_RETAINED'
+        if self._pbs_handoff_requested():
+            return 'PBS_HANDOFF_QUEUE_RETAINED'
+        return None
+
     def _user_stop_requested(self):
-        # A PBS package handoff stops this invocation, not the search. Keep
-        # unclaimed reservations for the ordinary Resume instead of making
-        # the optimizer rediscover every eligible candidate from scratch.
-        if not self._pbs_handoff_requested():
+        # A controller handoff keeps the durable reservations for Resume.
+        retained = self._queue_handoff_reason()
+        if retained is None:
             return super()._user_stop_requested()
         with self.state.cv:
             if self._controller_rollover_requested():
@@ -6547,7 +6715,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     continue
                 row = self.store.row(task.job.name)
                 if row and row['state'] == 'QUEUED' and row.get('attempt_id') is None:
-                    ConcurrentExecutor._cancel(self, task, retained='PBS_HANDOFF_QUEUE_RETAINED')
+                    ConcurrentExecutor._cancel(self, task, retained=retained)
                 else:
                     self._cancel(task)
             self.state.cv.notify_all()
@@ -6573,11 +6741,11 @@ class DistributedExecutor(ConcurrentExecutor):
         row = self.store.row(task.job.name)
         if (row and row['state']=='QUEUED' and row.get('attempt_id') is None
                 and (cancellation or {}).get('reason') in ('EXECUTOR_CLOSE','USER_STOP_REQUESTED')
-                and self._pbs_handoff_requested()):
+                and (retained := self._queue_handoff_reason())):
             # finish() may run before the next stop poll, for example when
             # the preparation producer has already set its stop event.
             # Closing that invocation must not cancel durable reservations.
-            ConcurrentExecutor._cancel(self,task,retained='PBS_HANDOFF_QUEUE_RETAINED')
+            ConcurrentExecutor._cancel(self,task,retained=retained)
             return
         if row and row['state'] == 'QUEUED' and row['detail'].get('prelaunch_recovery') is True:
             super()._cancel(task, retained='PRELAUNCH_QUEUE_RETAINED')  # preserve the original reservation for the next Resume
@@ -6651,6 +6819,10 @@ class DistributedExecutor(ConcurrentExecutor):
             else: value['host_execution_profile'] = profile_core(profile)
             value['host_execution_profile_sha256'] = digest(value['host_execution_profile'])
         detail = row.get('detail') or {}
+        if detail.get(AuditPilot.ASSIGNED) is True and (preparation or detail.get(AuditPilot.UNIFIED) is True):
+            value[AuditPilot.ASSIGNED] = True
+            if detail.get(AuditPilot.UNIFIED) is True:
+                value[AuditPilot.UNIFIED] = True
         if preparation and detail.get('preparation_workload') is not None:
             value['preparation_workload'] = detail['preparation_workload']
         launch_fit = detail.get('pbs_launch_resources')
@@ -6762,6 +6934,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 reason = 'NO_READY_DEMAND'
             elif transfer[host] and executing < (info.get('capacity') or 0):
                 reason = 'RESULT_TRANSFER_WAIT'
+            elif (live_wait := (report.get('pbs_live_headroom') or {}).get('wait')):
+                reason = live_wait
             elif report.get('stage') in ('ISOLATED_RESOURCE_CLASS_TRIAL','COLD_START_UNMEASURED'):
                 reason = 'RESOURCE_TRIAL_WAIT'
             elif ram is not None and cpu is not None and ram < cpu and executing >= ram:
@@ -7040,12 +7214,21 @@ class DistributedExecutor(ConcurrentExecutor):
                 if row is None:
                     # Shared spools can contain an earlier attempt of the
                     # same job. Acknowledge the notification without adopting it.
-                    return dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
+                    reply = dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
+                    if host == 'local' and (value.get('detail') or {}).get(AuditPilot.ENDED):
+                        proof = self.store.retired_attempt(value['job_id'], host, value['attempt_id'], value.get('request_sha256'))
+                        if proof: reply['retired_attempt'] = proof
+                    return reply
                 if row['state'] == 'ACCEPTED' and 'request_sha256' in value:
                     return dict(ok=True, disposition='STATE_ALREADY_ACCEPTED', completion_sha256=row['completion_sha256'])
                 if row['state'] == 'UNKNOWN':
                     job = self.run_dir/'jobs'/row['method']/row['job_id']
                     task = s.tasks.get(job)
+                    detail = row['detail']
+                    if (detail.get(AuditPilot.ASSIGNED) is True and detail.get(AuditPilot.ENDED)
+                            and detail.get('resource_released') is True and not detail.get('preparation_retry_hold')):
+                        recovered = self._recover_local_pressure_audit(row,job,task)
+                        if recovered: return recovered
                     if (not s.closed and not s.failure and not self._user_stop_requested()
                             and self._restore_pbs_unstarted(row)):
                         if task and task.status == 'RUNNING':
@@ -7083,7 +7266,8 @@ class DistributedExecutor(ConcurrentExecutor):
 
                 try:
                     self._controller_poll_ready = diagnostic_atomic(self.run_dir/'distributed'/'ENDPOINT.json',
-                        dict(url=self.controller_url, pid=os.getpid(), source=self.optimizer_source, local_poll_ready=True))
+                        dict(url=self.controller_url, pid=os.getpid(), source=self.optimizer_source,
+                             controller_source=self.controller_source, local_poll_ready=True))
                 except OSError:
                     pass  # The next poll can confirm readiness again.
             return response
@@ -7166,17 +7350,20 @@ class DistributedExecutor(ConcurrentExecutor):
             self._refresh_resume_q3_rechecks(host)
         mark("resume_q3_rechecks")
         if may_probe and self._independent_local_host(host):
+            refresh_due = value.get('audit_readiness_refresh') or {}
             pending_challenges = self._pending_preparation_challenges(host, probe_slots, fingerprints=fingerprints,
-                                                                     inflight=inflight)
+                inflight=inflight, **({'refresh_due':refresh_due} if isinstance(refresh_due,dict) and refresh_due else {}))
         else:
             pending_challenges = self._pending_preparation_challenges(host, probe_slots) if may_probe else []
+        readiness_headroom = (value.get('resource_report') or {}).get('readiness_headroom_limit')
         if (may_probe and self._independent_local_host(host)
                 and not getattr(self, 'hchain_priority_pending', False)
-                and (not new_slots or self._independent_hchain_host(host)
-                     and not self._host_has_executing_q3(host, owned))):
-            # At saturation keep the next bounded metadata wave available;
-            # the worker limits actual concurrent checks by its CPU/RAM.
-            lookahead = max(1, min(self._host_readiness_limit(host), max(new_slots, host_capacity or 1)))
+                and (readiness_headroom is not None or not new_slots
+                     or self._independent_hchain_host(host) and not self._host_has_executing_q3(host, owned))):
+            # Keep the next metadata wave available even while Q3 runs.
+            lookahead = readiness_headroom
+            if lookahead is None:
+                lookahead = max(1, min(self._host_readiness_limit(host), max(new_slots, host_capacity or 1)))
             pending_challenges = self._independent_q3_challenge(
                 host, fingerprints, limit=lookahead, **({'inflight': inflight} if inflight else {})
             ) + pending_challenges
@@ -7625,8 +7812,34 @@ class DistributedExecutor(ConcurrentExecutor):
             # creating an owner; a stale proposal can only leave a slot idle.
             claim_rows = rows
             class_quotas = (value.get('resource_report') or {}).get('admitted_task_class_slots')
+            pilot = (value.get('resource_report') or {}).get(AuditPilot.ASSIGNED)
+            pilot_profile = self.distributed.get('local_worker') or {}
+            pilot_end = pilot_profile.get(AuditPilot.POLICY)
+            unified = host == 'local' and AuditPilot.unified_binding(pilot_profile) is not None
+            live_offer = (value.get('resource_report') or {}).get('pbs_live_headroom') or {}
+            live_positions = {}
+            if unified:
+                offered = live_offer.get('jobs') or ()
+                if (resource_pool is not None or type(live_offer.get('free_bytes')) is not int
+                        or type(live_offer.get('guard_bytes')) is not int
+                        or live_offer['free_bytes'] <= live_offer['guard_bytes']):
+                    offered = ()
+                live_positions = {job: i for i, job in enumerate(offered)}
+                remaining = min(remaining, len(live_positions))
+                extra = 0
+                eligible.sort(key=lambda task: live_positions.get(task.job.name, len(live_positions)))
+            live_headroom = (pilot is True and pilot_profile.get(AuditPilot.LIVE_HEADROOM) is True
+                             and AuditPilot.pbs_binding(pilot_profile) is not None)
+            if pilot is not None:
+                timed_pilot = type(pilot) is int and type(pilot_end) is int and pilot == pilot_end > time.time()
+                if host != 'local' or resource_pool is not None or not (live_headroom or timed_pilot):
+                    remaining = 0
+            if live_headroom and class_quotas:
+                order = {kind: i for i, kind in enumerate(class_quotas)}
+                eligible.sort(key=lambda task: order.get(self._task_resource_class(rows[task.job.name], host), len(order))
+                              if rows[task.job.name]['method'] == AuditPilot.AUDIT else len(order))
             class_claimed = Counter()
-            cold_predecessors = ({} if stale or stopping
+            cold_predecessors = ({} if stale or stopping or unified
                                  else self._cold_q3_predecessors(host, queue, rows, upper_grid, deferred_grid, value))
             for task in (() if stale or stopping else eligible):
                 if remaining <= 0 and (not extra or not spare_delivery):
@@ -7642,6 +7855,12 @@ class DistributedExecutor(ConcurrentExecutor):
                     continue
                 row = claim_rows.get(task.job.name)
                 if task.status != 'QUEUED' or row is None or row['state']!='QUEUED':continue
+                if unified and (row['job_id'] not in live_positions or not AuditPilot.retry_fits(
+                        (row.get('detail') or {}).get(AuditPilot.LIVE_RETRY), live_offer['free_bytes'], len(owned_now),
+                        live_offer['guard_bytes'])):
+                    continue
+                if pilot is not None and not AuditPilot.revocable_audit(row):
+                    continue
                 if task.rule['kind']=='preparation' and not self._task_ready(task,row,verify=False):
                     wait(task, 'PREPARATION_DEPENDENCY_OR_ARTIFACT_WAIT')
                     continue
@@ -7666,12 +7885,12 @@ class DistributedExecutor(ConcurrentExecutor):
                 if not self._fits_preparation_storage(report, forecast, reserved_storage):
                     wait(task, 'STORAGE_RESERVATION_WAIT')
                     continue
-                if resource_pool is None and forecast.get('memory_bytes'):
+                if resource_pool is None and forecast.get('memory_bytes') and not (live_headroom or unified):
                     resources = report.get('resources') or {}
                     allowed = resources.get('allowed_memory_bytes')
                     available = [resources[k] for k in ('remaining_group_memory_bytes', 'machine_mem_available_bytes')
                                  if type(resources.get(k)) is int]
-                    if ((type(allowed) is int and reserved_memory + forecast['memory_bytes'] > allowed)
+                    if ((pilot is None and type(allowed) is int and reserved_memory + forecast['memory_bytes'] > allowed)
                             or (available and new_memory + forecast['memory_bytes'] > min(available))):
                         wait(task, 'MEMORY_RESERVATION_WAIT')
                         continue
@@ -7713,6 +7932,12 @@ class DistributedExecutor(ConcurrentExecutor):
                 elif not remaining:
                     break
                 detail = {'pbs_launch_resources': launch_fit} if launch_fit else {}
+                if unified and self._may_interrupt_for_live_memory(row):
+                    detail.update({AuditPilot.UNIFIED: True, AuditPilot.ASSIGNED: True,
+                                   AuditPilot.LIVE_LAUNCH: dict(free_bytes=live_offer['free_bytes'],
+                                                               occupied=len(owned_now))})
+                elif pilot is not None:
+                    detail[AuditPilot.ASSIGNED] = True
                 if pbs_offer.get('rollover_guard') is not None:
                     detail['pbs_rollover_guard']=deepcopy(pbs_offer['rollover_guard'])
                 if forecast.get('storage_bytes'):
@@ -7779,6 +8004,8 @@ class DistributedExecutor(ConcurrentExecutor):
         for row, view, event in publications:
             self._publish_launch_marker(row)
             view.log(**event)
+            if row['detail'].get(AuditPilot.ASSIGNED) is True:
+                self.log(event='LOCAL_AUDIT_PILOT_ASSIGNED',job=row['job_id'],attempt_id=row['attempt_id'])
         if standby_claimed:
             self.log(event='PBS_READY_BUFFER_ASSIGNED', host_id=host, jobs=standby_claimed,
                      standby_cpu=standby_cpu, standby_memory_bytes=standby_memory)
@@ -8607,12 +8834,15 @@ class DistributedExecutor(ConcurrentExecutor):
         from . import rpe_q3_coordinator as Q
 
         profile_path = self.run_dir/'distributed'/'LOCAL_WORKER.json'
+        handoff = self._controller_rollover_requested()
         if self.local_worker is None:
+            if handoff and getattr(self, '_local_controller_rollover', False):
+                return  # The keeper checks the spool lock before replacing the controller.
             if self._local_daemon_alive(self.local_worker_pid, profile_path):
                 os.kill(self.local_worker_pid, signal.SIGTERM)
             return
         worker = self.local_worker
-        if self._controller_rollover_requested():
+        if handoff:
             # Leave the RPC open while the old poller finishes in-flight
             # spool writes and relinquishes WORKER.lock. Nobody signals its
             # attempt supervisors.
@@ -8620,6 +8850,8 @@ class DistributedExecutor(ConcurrentExecutor):
             Q.atomic_json(self.run_dir/'distributed'/'LOCAL_WORKER_EXIT.json',
                           dict(pid=worker.pid, controller_pid=os.getpid(),
                                returncode=worker.returncode, reason='CONTROLLER_ROLLOVER'))
+            if getattr(self, '_local_controller_rollover', False) and worker.returncode:
+                raise RuntimeError('Local polling worker failed during controller handoff')
             return
         worker.terminate()
         if self._local_attempts_settled(profile_path):

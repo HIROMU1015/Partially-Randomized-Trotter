@@ -8,6 +8,7 @@ from copy import deepcopy
 from .rpe_dry_check_recovery import dry_check_rejection, failed_dry_check_released
 from .rpe_q3_timing import stamp, append as timing_append, read_lines as timing_read
 from . import rpe_pbs_attempt_control as PBSAttempt
+from . import rpe_local_audit_pilot as AuditPilot
 from . import rpe_q3_resources as Resources
 from . import rpe_worker_storage as Storage
 from .rpe_host_profiles import select_host_profile as _select_q3_profile, validate_adapter_profile, check_runtime_profile
@@ -470,9 +471,12 @@ def _run_adapter(profile, attempt, mode, output):
     measurement_assignment = None
     preparation_cpu_before = None
     cpu_before = None
+    pilot = pressure_exit = None
     if mode == 'execute':
         try:
             candidate = read(attempt/'ASSIGNMENT.json')
+            if AuditPilot.authorized(profile, candidate, owner=owner):
+                pilot = candidate
             if Preparation.is_preparation(candidate):
                 preparation_cpu_before = Resources.child_cpu_seconds()
             elif candidate['request']['route']['kind'] != 'artificial':
@@ -480,12 +484,14 @@ def _run_adapter(profile, attempt, mode, output):
                 cpu_before = Resources.child_cpu_seconds()
         except (OSError, ValueError, KeyError, TypeError):
             pass
+    env = PBSAttempt.adapter_environment(owner, profile if profile.get('library_threads') is not None else None)
+    if pilot:
+        env[AuditPilot.TAG] = pilot['attempt_id']
     save_stop_timing = None
     with (Path(attempt) / ('WORKER_' + mode.upper() + '.log')).open('a') as log:
         process = subprocess.Popen(_adapter_command(profile, attempt, mode, output), cwd=profile.get('adapter_root', profile['root']),
-            env=(PBSAttempt.adapter_environment(owner,profile) if profile.get('library_threads') is not None
-                 else PBSAttempt.adapter_environment(owner)), stdout=log, stderr=subprocess.STDOUT,
-            **({'process_group': 0} if owner else {}))
+            env=env, stdout=log, stderr=subprocess.STDOUT,
+            **({'process_group': 0} if owner or pilot else {}))
         launch_error = None
         if mode == 'execute':
             try:
@@ -502,11 +508,21 @@ def _run_adapter(profile, attempt, mode, output):
                     attempt, owner, lambda: Resources.resource_snapshot(profile), timing_append)
             with Resources.sample_q3_execution(process.pid, measurement_assignment is not None,
                     measure_pss=(profile.get('slot_policy') or {}).get('pss_memory_accounting') is True) as sample:
-                code, stopped = PBSAttempt.wait_adapter(process, attempt, owner, exclusive, observe_stop=observe_stop)
+                if pilot and owner is not None:
+                    code, stopped, pressure_exit = AuditPilot.wait_pbs_adapter(
+                        process, attempt, profile, pilot, owner,
+                        preparation_cpu_before if preparation_cpu_before is not None else cpu_before, exclusive)
+                elif pilot:
+                    code, pressure_exit = AuditPilot.wait_adapter(process, attempt, profile, pilot, preparation_cpu_before)
+                    stopped = False
+                else:
+                    code, stopped = PBSAttempt.wait_adapter(process, attempt, owner, exclusive, observe_stop=observe_stop)
         finally:
             process.wait()  # Retain ownership even if monitoring or marker publication fails.
     receipt = dict(returncode=code if code >= 0 else None, signal=-code if code < 0 else None,
                    wall_seconds=time.monotonic() - started, automatic_retry=False)
+    if pressure_exit is not None:
+        receipt[AuditPilot.ENDED] = pressure_exit
     if preparation_cpu_before is not None and code == 0 and not stopped:
         cpu_after = Resources.child_cpu_seconds()
         if cpu_after is not None and cpu_after > preparation_cpu_before:
@@ -624,6 +640,13 @@ def supervise(attempt):
                 raise ValueError('PBS allocation has insufficient remaining time before execution')
         exclusive(attempt / 'SCIENTIFIC_STARTING.json', dict(epoch=time.time(), automatic_retry=False))
         _run_adapter(profile, attempt, 'execute', attempt)
+        if (AuditPilot.authorized(profile, assignment, owner=PBSAttempt.local_supervisor(attempt))
+                and (pressure := read(attempt/'PROCESS_RETURN.json').get(AuditPilot.ENDED))):
+            save_state(attempt, 'UNKNOWN', reason='LOCAL_AUDIT_MEMORY_PRESSURE', automatic_retry=False,
+                       resource_released=pressure['drained'], **{AuditPilot.ENDED: pressure})
+            event(profile, 'LOCAL_AUDIT_PRESSURE_STOP', job_id=assignment['job_id'],
+                  attempt_id=assignment['attempt_id'], pressure=pressure)
+            return 2
         observed = validate_completed(profile, assignment, attempt)
         timing_append(attempt/'TRANSPORT_TIMING.jsonl','RESULT_BUNDLE_READY')
         save_state(attempt, 'COMPLETED_PENDING_TRANSFER', outcome_status=observed['status'])
@@ -658,7 +681,8 @@ def supervise(attempt):
 _TRANSFER_OMIT = {'ASSIGNMENT.json', 'WORKER_PROFILE.json', 'WORKER_STATE.json', 'WORKER_PROCESS.lock',
     'SUPERVISOR_STARTED.json', 'SCIENTIFIC_STARTING.json', 'WORKER_LAUNCH.json', 'WORKER_SUPERVISOR.log',
     'SUPERVISOR_LAUNCH.json', 'STARTING.json', 'LAUNCH.json', 'REQUEST.json'}
-_TRANSFER_OMIT.update((PBSAttempt.OWNER, PBSAttempt.REQUEST, PBSAttempt.INTERRUPTED, PBSAttempt.STOP_TIMING))
+_TRANSFER_OMIT.update((PBSAttempt.OWNER, PBSAttempt.REQUEST, PBSAttempt.INTERRUPTED, PBSAttempt.STOP_TIMING,
+                       AuditPilot.MEMORY_FAILURE_STOP))
 
 
 def result_bundle_paths(attempt):
@@ -965,13 +989,22 @@ class Worker:
         resources = report.get('resources') or self.resource_snapshot()
         usage = Resources.pbs_utilization(resources, jobs, stamp(), previous_cpu, cpu)
         feedback = report.get('feedback') or {}
+        headroom = report.get('pbs_live_headroom')
         try:
             event(self.profile, 'PBS_RESOURCE_USAGE', pbs_job_id=job_id,
                   interval_seconds=None if previous_at is None else round(now-previous_at, 1),
                   ready_jobs=feedback.get('ready_jobs_now'), wait_counts=feedback.get('wait_counts', {}),
                   readiness_inflight=len(getattr(self, '_native_probes', ())),
+                  **({'readiness_headroom_limit': report['readiness_headroom_limit']}
+                     if 'readiness_headroom_limit' in report else {}),
                   memory_overlap_enabled=overlap_enabled,
                   overlap_offered_slots=(report.get('pbs_overlap_pilot') or {}).get('slots', 0),
+                  **({'live_launch_window': headroom['launch_window'],
+                      'live_launches_pending': headroom['pending_launches'],
+                      'live_offered_slots': report['slots']} if headroom else {}),
+                  **({'audit_prefetch_ready': feedback['audit_prefetch_ready'],
+                      'audit_prefetch_target': len(feedback['audit_prefetch_jobs'])}
+                     if 'audit_prefetch_ready' in feedback else {}),
                   stage=report.get('stage'), **usage)
         except OSError:
             pass  # An unavailable advisory log does not interrupt the worker.
@@ -1209,11 +1242,19 @@ class Worker:
             return report
         jobs = []
         preparation_observations = []
+        unified = AuditPilot.unified_binding(self.profile) is not None
         for attempt, assignment in self.records.items():
             if attempt in self._terminal_resources:
                 continue
             persisted = read(attempt / 'WORKER_STATE.json')
             state = persisted['state']
+            if (state == 'RUNNING' and assignment.get(AuditPilot.ASSIGNED) is True
+                    and (unified or self.profile.get(AuditPilot.PBS_POLICY))):
+                try:
+                    AuditPilot.interrupt_logged_pbs_memory_failure(attempt, assignment, self.profile, exclusive)
+                except (OSError, TypeError, ValueError, KeyError) as error:
+                    event(self.profile, 'PBS_AUDIT_MEMORY_FAILURE_HELD', job_id=assignment['job_id'],
+                          reason=str(error))
             if state == 'TRANSFERRED':
                 self._remember_terminal(attempt, assignment)
                 continue
@@ -1266,6 +1307,8 @@ class Worker:
                 if start:
                     job['compile_start_clock'] = start
             job['attempt_id'] = assignment['attempt_id']
+            if assignment.get(AuditPilot.ASSIGNED) is True:
+                job['pressure_audit'] = True
             if resource == 'EXITED' and state == 'UNKNOWN' and not Preparation.is_preparation(assignment):
                 detail = persisted['detail']
                 technical = detail.get('technical_q3_exit') or {}
@@ -1292,6 +1335,12 @@ class Worker:
                 diagnostic_atomic(path,dict(observed,**job))
             if type(saved.get('task_memory_bytes')) is int and saved['task_memory_bytes']>0:
                 job['declared_memory_bytes']=saved['task_memory_bytes']
+            if resource == 'RUNNING' and unified:
+                launch = PBSAttempt.read(attempt/'WORKER_LAUNCH.json') or {}
+                epoch = launch.get('epoch')
+                age = time.time()-epoch if type(epoch) in (int, float) else 0
+                job['launch_observed'] = bool(sample['rss_bytes'] and age >= PBSAttempt.STOP_GRACE_SECONDS)
+                job['recent_live_launch'] = 0 <= age < 3*PBSAttempt.STOP_GRACE_SECONDS
             jobs.append(job)
             observation = Resources.owned_preparation_observation(attempt, assignment, saved, peak, memory_sample=job)
             if observation is not None:
@@ -1323,13 +1372,46 @@ class Worker:
                     if 'pbs_overlap_pilot' in report else {}))
         else:
             state.pop('pbs_backfill_tuning', None)
+        self._update_readiness_headroom(report)
         if preparation_observations:report['preparation_observations'] = preparation_observations
         report['preparation_class_version'] = 3
+        if AuditPilot.audit_prefetch_enabled(self.profile):
+            peaks = state.get('task_resource_peaks') or {}
+            report['local_measured_audit_classes'] = [kind for kind, sample in peaks.items()
+                if kind.startswith('preparation:audit:') and sample.get('terminal_samples', 0) >= 2]
         self.slots = report['capacity']
         self._storage_offer(report)
+        if unified:
+            if not hasattr(self, '_live_headroom_history'):
+                self._live_headroom_history = deque()
+            previous_cpu = getattr(self, '_live_admission_cpu', None)
+            self._live_admission_cpu = current_cpu = Resources.node_cpu_ticks()
+            cpu_percent = Resources.pbs_utilization(resources, (), stamp(), previous_cpu, current_cpu)['node_cpu_percent']
+            if cpu_percent is not None:
+                machine_cpus = resources.get('machine_cpu_count') or resources.get('allowed_cpu_count') or 0
+                resources['observed_live_cpu_cores'] = cpu_percent/100*machine_cpus
+            AuditPilot.unified_offer(self.profile, report, jobs, resources, self._live_headroom_history,
+                                     state.get('task_resource_peaks', {}))
+            state.update(target_slots=report['capacity'], stage=report['stage'])
+            self.slots = report['capacity']
+        elif self.profile.get(AuditPilot.LIVE_HEADROOM) or self.profile.get(AuditPilot.POLICY):
+            if self.profile.get(AuditPilot.LIVE_HEADROOM):
+                if not hasattr(self, '_audit_headroom_history'):
+                    self._audit_headroom_history = deque()
+                AuditPilot.live_headroom_offer(self.profile, report, jobs, resources, self._audit_headroom_history,
+                                               peaks=state.get('task_resource_peaks', {}))
+            else:
+                AuditPilot.offer(self.profile, report, state.get('task_resource_peaks', {}), jobs, resources, now=time.time())
+            self.slots = report['capacity']
+            if AuditPilot.PBS_POLICY in self.profile and report.get(AuditPilot.ASSIGNED):
+                pilot_shape = (tuple(report.get('admitted_task_classes', ())), report['occupied'], report['slots'])
+                if pilot_shape != getattr(self, '_pressure_offer_shape', None):
+                    self._pressure_offer_shape = pilot_shape
+                    event(self.profile, 'PBS_AUDIT_PRESSURE_OFFER', occupied=report['occupied'],
+                          **report.get('pbs_audit_pressure', {}))
         self._record_pbs_utilization(report, jobs, overlap_enabled=tuning.get('pbs_overlap_pilot') is True)
         if report['mode'] == 'AUTO':
-            if previous.get('target_slots') != report['capacity'] or previous.get('stage') != report['stage']:
+            if previous.get('target_slots') != state.get('target_slots') or previous.get('stage') != report['stage']:
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
                       reasons=report['reasons'], limits=report['limits'],
                       occupied_cpu_cores=report.get('occupied_cpu_cores'),
@@ -1343,6 +1425,22 @@ class Worker:
                 except (OSError,ValueError):old_offer=None
                 if report!=old_offer:diagnostic_atomic(offer_path,report)
         return report
+
+    def _update_readiness_headroom(self, report):
+        workers = getattr(self, '_native_readiness_workers', None)
+        if (workers is None or self.profile.get('parallel_hchain_readiness') is not True
+                or self.host_id != 'local' or not os.environ.get('PBS_JOBID')
+                or os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') != '1'):
+            return
+        previous_cpu = getattr(self, '_previous_readiness_cpu', None)
+        self._previous_readiness_cpu = cpu = Resources.node_cpu_ticks()
+        resources = report.get('resources') or {}
+        if binding := AuditPilot.unified_binding(self.profile):
+            # Keep metadata headroom inside the same PBS grant as execution,
+            # even if the node reports more physical memory as available.
+            resources = dict(resources, remaining_group_memory_bytes=AuditPilot.pbs_headroom(binding, resources) or 0)
+        report['readiness_headroom_limit'] = min(workers, Resources.pbs_readiness_headroom(
+            resources, Resources.node_cpu_percent(previous_cpu, cpu)))
 
     def _http(self, endpoint, payload):
         data = json.dumps(payload, allow_nan=False).encode()
@@ -1412,6 +1510,13 @@ class Worker:
             selected_profile['host_prefix_cache_directories']=list(Storage.prefix_caches(self.profile))
         if 'pbs' in self.profile:
             selected_profile['pbs'] = deepcopy(self.profile['pbs'])
+        if assignment.get(AuditPilot.UNIFIED) is True:
+            binding = AuditPilot.unified_binding(self.profile)
+            if not binding:
+                raise ValueError('Live memory scheduling assignment is outside its local PBS allocation')
+            selected_profile.update({AuditPilot.UNIFIED: True, AuditPilot.PBS_POLICY: binding})
+        elif assignment.get(AuditPilot.ASSIGNED) is True and AuditPilot.PBS_POLICY in self.profile:
+            selected_profile[AuditPilot.PBS_POLICY] = self.profile[AuditPilot.PBS_POLICY]
         atomic(attempt / 'ORIGINAL_REQUEST.json', assignment['request'])
         atomic(attempt / 'WORKER_PROFILE.json', selected_profile)
         save_state(attempt, 'ASSIGNED')
@@ -1453,6 +1558,20 @@ class Worker:
         if process is not None and self._poll_supervisor(attempt, process) is None:
             return read(attempt / 'WORKER_STATE.json')
         state = read(attempt / 'WORKER_STATE.json')
+        if state['detail'].get(AuditPilot.ENDED):
+            return state
+        if (state['state'] in ('RUNNING', 'UNKNOWN')
+                and (attempt/AuditPilot.MEMORY_FAILURE_STOP).is_file()
+                and supervisor_session_ended(attempt)):
+            try:
+                evidence = AuditPilot.completed_logged_pbs_memory_failure(
+                    attempt, assignment, self.profile, read(attempt/PBSAttempt.OWNER),
+                    PBSAttempt.read(attempt/'PROCESS_RETURN.json') or {})
+            except (OSError, TypeError, ValueError, KeyError):
+                evidence = None
+            if evidence:
+                return save_state(attempt, 'UNKNOWN', reason='LOCAL_AUDIT_MEMORY_PRESSURE', automatic_retry=False,
+                                  resource_released=True, **{AuditPilot.ENDED: evidence})
         proof = state.get('detail', {}).get('pbs_attempt_exit')
         if state['state'] in ('STARTING', 'RUNNING', 'UNKNOWN') and (attempt / PBSAttempt.OWNER).is_file():
             if not proof:
@@ -1598,6 +1717,17 @@ class Worker:
                   if runtime_cache is not None else self._check_readiness_batch([item], report))
         return result, time.monotonic()
 
+    def _audit_readiness_refresh(self, report):
+        preferred = (report.get('feedback') or {}).get('audit_prefetch_jobs', ())
+        if not preferred or not AuditPilot.audit_prefetch_enabled(self.profile):
+            return {}
+        # A poll normally takes about ten seconds. Keep the existing proof
+        # usable until its normal expiry while refreshing its exact request.
+        now = time.monotonic()
+        cache = getattr(self, '_native_proofs', {})
+        return {job: cache[job][0]['request_sha256'] for job in preferred
+                if job in cache and 0 < cache[job][2]-now <= 15}
+
     def _poll_readiness(self, report, accepting):
         challenges = self.eligibility_challenges if accepting else []
         if getattr(self, '_native_readiness', None) is not None:
@@ -1620,6 +1750,7 @@ class Worker:
                     if fact is not None:
                         cache[job] = (item, fact, checked_at+30.)
                     if accepting and job in observations.get('readiness_errors', {}):
+                        cache.pop(job, None)
                         result['readiness_errors'][job] = observations['readiness_errors'][job]
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                     event(self.profile, 'READINESS_OFFLINE', reason=str(error))
@@ -1635,6 +1766,7 @@ class Worker:
 
     def _submit_native_readiness(self, challenges, report, *, failed=()):
         cache, pending = self._native_proofs, self._native_probes
+        refresh = self._audit_readiness_refresh(report)
         # One metadata check per free slot; keep a replacement check in
         # flight when all slots are occupied. Do not wait for a slow peer.
         limit = max(1, int(report.get('slots') or 0))
@@ -1642,27 +1774,34 @@ class Worker:
         if self.profile.get('parallel_hchain_readiness') is True:
             preparation_limit = Resources.preparation_readiness_limit(self.profile, report)
             limit = max(limit, preparation_limit)
+        live_limit = report.get('readiness_headroom_limit')
+        if live_limit is not None:
+            limit = live_limit
         preparation_pending = sum(Preparation.is_preparation(item) for item,_ in pending.values())
         mixed_readiness = self.profile.get('parallel_hchain_readiness') is True
         q3_pending = len(pending) - preparation_pending
         runtime_cache = None
         if mixed_readiness:
-            # Give the first Q3 check priority, while keeping a check for
-            # the other kind moving during a burst of work.
             challenges = list(challenges)
-            index = next((i for i,item in enumerate(challenges) if not Preparation.is_preparation(item)), None)
+            # At a narrow live limit, give the other kind a turn so even
+            # one lane can refill both Q3 and preparation.
+            prefer_preparation = (live_limit is not None and not preparation_pending
+                                  and (q3_pending > 0 or not getattr(self, '_last_readiness_preparation', True)))
+            index = next((i for i,item in enumerate(challenges)
+                          if Preparation.is_preparation(item) == prefer_preparation), None)
             if index is not None:
                 challenges.insert(0, challenges.pop(index))
         for item in challenges:
             job = item['job_id']
             preparation = Preparation.is_preparation(item)
             if len(pending) >= limit:
-                if not mixed_readiness:
+                if live_limit is not None or not mixed_readiness:
                     break
                 pending_of_kind = preparation_pending if preparation else q3_pending
                 if pending_of_kind:
                     continue
-            if job in cache or job in pending or job in failed:
+            refresh_selected = job in refresh and refresh[job] == item.get('request_sha256')
+            if job in pending or job in failed or (job in cache and not refresh_selected):
                 continue
             if preparation and preparation_pending >= preparation_limit:
                 continue
@@ -1680,6 +1819,8 @@ class Worker:
                     runtime_cache = RuntimeProbeBatch()
             args = (item, report, runtime_cache) if runtime_cache is not None else (item, report)
             pending[job] = (item, self._native_readiness.submit(self._timed_readiness, *args))
+            if live_limit is not None:
+                self._last_readiness_preparation = preparation
             preparation_pending += int(preparation)
             q3_pending += int(not preparation)
 
@@ -1697,7 +1838,14 @@ class Worker:
         if (response or {}).get('disposition') != 'STATE_OUTSIDE_CURRENT_RUN':
             return False
         proof = response.get('retired_attempt') or {}
-        if (state == 'COMPLETED_PENDING_TRANSFER' and response.get('ok') is True
+        if (state == 'UNKNOWN' and (proof.get('event') == AuditPilot.REQUEUE
+                or (assignment.get(AuditPilot.UNIFIED) is True and proof.get('event') in
+                    ('PREPARATION_RELEASE_REQUEUED', 'Q3_TECHNICAL_REQUEUED')))
+                and assignment.get(AuditPilot.ASSIGNED) is True and proof.get('host_id') == self.host_id
+                and all(proof.get(k) == assignment[k] for k in PBSAttempt.IDENTITY)):
+            save_state(attempt, 'SUPERSEDED', retired_attempt=proof)
+            self.outside_current_run.pop(attempt, None)
+        elif (state == 'COMPLETED_PENDING_TRANSFER' and response.get('ok') is True
                 and proof.get('event') in ('Q3_TECHNICAL_REQUEUED','REDISPATCH_AFTER_DRY_CHECK','PBS_READY_BUFFER_REQUEUED')
                 and proof.get('host_id') == self.host_id
                 and all(proof.get(k) == assignment[k] for k in PBSAttempt.IDENTITY)):
@@ -1737,6 +1885,9 @@ class Worker:
         state = self._reconcile(attempt, assignment)
         if state['state'] == 'SUPERSEDED':
             return
+        if state['detail'].get(AuditPilot.ENDED) and state['detail'].get('resource_released'):
+            if not supervisor_session_ended(attempt):
+                return  # wait for the exact owner's supervisor to release its lock
         if state['state'] == 'ASSIGNED':
             self._launch(attempt); state = read(attempt / 'WORKER_STATE.json')
         payload = dict(job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
@@ -1850,10 +2001,17 @@ class Worker:
                         for job, (item, future) in getattr(self, '_native_probes', {}).items()
                         if not future.done() and isinstance(item.get('request_sha256'), str)
                     }
+                    if refresh := self._audit_readiness_refresh(report):
+                        payload['audit_readiness_refresh'] = refresh
                 checked_at = time.monotonic()
-                if report['slots'] and report.get('pbs_overlap_pilot') and checked_at-offered_at > Resources.PSS_SAMPLE_MAX_AGE:
+                short_offer = bool(report.get('pbs_overlap_pilot') or report.get('pbs_audit_pressure')
+                                   or report.get('pbs_live_headroom'))
+                if report['slots'] and short_offer and checked_at-offered_at > Resources.PSS_SAMPLE_MAX_AGE:
                     report.update(slots=0, capacity=active, admitted_task_classes=[], admitted_task_class_slots={})
-                    report.pop('pbs_overlap_pilot')
+                    for key in ('pbs_overlap_pilot', 'pbs_audit_pressure', AuditPilot.ASSIGNED):
+                        report.pop(key, None)
+                    if 'pbs_live_headroom' in report:
+                        report['pbs_live_headroom'].update(jobs=[], wait='LIVE_SAMPLE_EXPIRED')
                     payload.update(slots=0, capacity=active)
                     self.slots = active
                 response = self._post('/v1/poll', payload)
@@ -1863,8 +2021,7 @@ class Worker:
                 if not self.inline_readiness_retry:
                     self._readiness_delivered(response)
                 elif (storage_accepting and not response.get('assignments') and self.eligibility_challenges
-                      and (not report.get('pbs_overlap_pilot')
-                           or time.monotonic()-offered_at <= Resources.PSS_SAMPLE_MAX_AGE)):
+                      and (not short_offer or time.monotonic()-offered_at <= Resources.PSS_SAMPLE_MAX_AGE)):
                     payload.update(self._poll_readiness(report, storage_accepting))
                     response = self._post('/v1/poll', payload)
                     self._capacity_feedback(response)
@@ -1883,7 +2040,11 @@ class Worker:
                 if response.get('stop'):
                     self.stop.set()
                 elif storage_accepting and not self.inline_readiness_retry:
-                    self._prefetch_delivered_readiness(response, report, failed=payload.get('readiness_errors', ()))
+                    prefetch_offer = report
+                    if ('readiness_headroom_limit' in report
+                            and time.monotonic()-offered_at > Resources.PSS_SAMPLE_MAX_AGE):
+                        prefetch_offer = dict(report, readiness_headroom_limit=1)
+                    self._prefetch_delivered_readiness(response, prefetch_offer, failed=payload.get('readiness_errors', ()))
                 elapsed = time.monotonic()-started
                 if elapsed >= 2:
                     event(self.profile, 'NATIVE_POLL_TIMING', seconds=elapsed,
@@ -1997,6 +2158,7 @@ class Worker:
                                                      thread_name_prefix='rpe-local-receipt')
         self._native_launch = ThreadPoolExecutor(max_workers=bound, thread_name_prefix='rpe-local-launch')
         self._native_readiness = ThreadPoolExecutor(max_workers=bound, thread_name_prefix='rpe-local-readiness')
+        self._native_readiness_workers = bound
         self._native_receipts, self._native_launches, self._native_retired = {}, {}, set()
         self._native_proofs, self._native_probes = {}, {}
         if self.profile.get('parallel_hchain_readiness') is True:
@@ -2034,12 +2196,15 @@ class Worker:
         first_tick = True
         rollover_part = (PBSAttempt.controller_rollover_part()
                          if hasattr(PBSAttempt, 'controller_rollover_part') else None)
+        local_run = (PBSAttempt.local_controller_rollover_run()
+                     if hasattr(PBSAttempt, 'local_controller_rollover_run') else None)
         try:
             if type(self) is Worker and not once and not drain:
                 self._open_native_lanes()
             # Attempt supervisors survive a controller exit and keep the spool.
             while controller_owner_pid is None or os.getppid() == controller_owner_pid:
-                if rollover_part is not None and PBSAttempt.controller_rollover_requested(rollover_part):
+                if ((rollover_part is not None and PBSAttempt.controller_rollover_requested(rollover_part))
+                        or (local_run is not None and PBSAttempt.local_controller_rollover_requested(local_run))):
                     break
                 acquire = not drain and not self.stop.is_set() and not (once and polled)
                 started = time.monotonic()

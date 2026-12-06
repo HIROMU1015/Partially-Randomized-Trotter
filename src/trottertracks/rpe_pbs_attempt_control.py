@@ -17,6 +17,8 @@ MEMORY_RELEASE = 'PBS_ATTEMPT_MEMORY_RELEASE'
 IDENTITY = ('job_id', 'attempt_id', 'request_sha256')
 CONTROLLER_ROLLOVER_PROTOCOL = 1
 CONTROLLER_ROLLOVER_ENV = 'RPE_PBS_CONTROLLER_ROLLOVER_PART'
+LOCAL_CONTROLLER_ROLLOVER_ENV = 'RPE_LOCAL_CONTROLLER_ROLLOVER_RUN'
+LOCAL_CONTROLLER_HANDOFF = 'LOCAL_CONTROLLER_HANDOFF'
 CONTROLLER_QUEUE_BUSY_EXIT = 75
 STOP_GRACE_SECONDS = 10
 ATTEMPT_ENV = 'RPE_PBS_ATTEMPT_OWNER'
@@ -39,12 +41,26 @@ def controller_rollover_part():
     return Path(directory) if directory else None
 
 
+def local_controller_rollover_run():
+    directory = os.environ.get(LOCAL_CONTROLLER_ROLLOVER_ENV)
+    return Path(directory) if directory else None
+
+
+def local_controller_rollover_requested(run):
+    return (run is not None and local_controller_rollover_run() == run
+            and _controller_handoff(run, LOCAL_CONTROLLER_HANDOFF))
+
+
 def controller_rollover_requested(part):
+    return _controller_handoff(part, 'PBS_BLOCK_HANDOFF')
+
+
+def _controller_handoff(part, reason):
     if part is None:
         return False
     marker = read(part/'STOP_REQUESTED.json')
     release = marker.get('controller_rollover') if isinstance(marker, dict) else None
-    return (isinstance(release, dict) and marker.get('reason') == 'PBS_BLOCK_HANDOFF'
+    return (isinstance(release, dict) and marker.get('reason') == reason
             and release.get('protocol') == CONTROLLER_ROLLOVER_PROTOCOL)
 
 

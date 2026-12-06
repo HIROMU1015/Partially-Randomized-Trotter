@@ -16,6 +16,7 @@ import time
 import uuid
 import zlib
 from .rpe_q3_timing import stamp
+from . import rpe_local_audit_pilot as AuditPilot
 
 
 def canonical(value):
@@ -343,7 +344,10 @@ class JobStore:
         """Only an explicit redispatch transaction retires an old owner."""
         with self._connection() as db:
             row = db.execute("""SELECT event FROM events WHERE job_id=?
-                AND (event='Q3_TECHNICAL_REQUEUED' OR event='REDISPATCH_AFTER_DRY_CHECK' OR event='PBS_READY_BUFFER_REQUEUED')
+                AND (event IN ('Q3_TECHNICAL_REQUEUED','REDISPATCH_AFTER_DRY_CHECK',
+                               'PBS_READY_BUFFER_REQUEUED','LOCAL_AUDIT_PILOT_REQUEUED')
+                     OR (event='PREPARATION_RELEASE_REQUEUED'
+                         AND json_extract(detail,'$.reason')='PBS_LIVE_MEMORY_PRESSURE'))
                 AND coalesce(json_extract(detail,'$.original.host_id'),json_extract(detail,'$.host_id'))=?
                 AND coalesce(json_extract(detail,'$.original.attempt_id'),json_extract(detail,'$.attempt_id'))=?
                 AND coalesce(json_extract(detail,'$.original.request_sha256'),json_extract(detail,'$.request_sha256'),
@@ -888,6 +892,33 @@ class JobStore:
             return False
         return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
 
+    def requeue_local_pressure_audit(self, row, proof, versions, budget, directory):
+        detail = row['detail']
+        if (row['state'] != 'UNKNOWN' or row['method'] != AuditPilot.AUDIT or row['host_id'] != 'local'
+                or detail.get(AuditPilot.ASSIGNED) is not True or detail.get(AuditPilot.NORMAL_RETRY)
+                or detail.get(AuditPilot.ENDED) != proof or proof.get('drained') is not True
+                or not all(proof.get(k) == row[k] for k in AuditPilot.IDENTITY)):
+            return False
+        reason = dict(proof, reason='LOCAL_AUDIT_MEMORY_PRESSURE', scientific_execution_started=True)
+        return self._commit_attempt_retry((row, reason, 0, versions), budget, directory, event=AuditPilot.REQUEUE)
+
+    def requeue_live_memory_task(self, row, proof, versions, budget, directory, *, event):
+        detail = row['detail']
+        launch = detail.get(AuditPilot.LIVE_LAUNCH) or {}
+        expected_event = ('PREPARATION_RELEASE_REQUEUED' if row['method'].startswith('PREPARATION:')
+                          else 'Q3_TECHNICAL_REQUEUED')
+        if (row['state'] != 'UNKNOWN' or row['host_id'] != 'local' or event != expected_event
+                or detail.get(AuditPilot.ASSIGNED) is not True or detail.get(AuditPilot.UNIFIED) is not True
+                or not AuditPilot.request_allows_pressure_stop(row['request'], row.get('contract'))
+                or detail.get(AuditPilot.ENDED) != proof or proof.get('drained') is not True
+                or proof.get('live_headroom') is not True or detail.get('resource_released') is not True
+                or any(row.get(k) is not None for k in ('completion_sha256','adopted_epoch'))
+                or not all(proof.get(k) == row[k] for k in AuditPilot.IDENTITY)
+                or type(launch.get('free_bytes')) is not int or type(launch.get('occupied')) is not int):
+            return False
+        reason = dict(proof, reason='PBS_LIVE_MEMORY_PRESSURE', scientific_execution_started=True)
+        return self._commit_attempt_retry((row, reason, 0, versions), budget, directory, event=event)
+
     def hold_preparation_failure_retry(self, job_id, attempt_id, reason):
         """Expose the original failure if an exact retry proof cannot be made."""
         with self._connection(write=True) as db:
@@ -917,6 +948,8 @@ class JobStore:
                       'adopted_epoch', 'completion_sha256', 'detail')
             if not row or any(row[key] != observed[key] for key in fields):
                 return False
+            if event == AuditPilot.REQUEUE and self._audit_pressure_requeued(db, job_id):
+                return False
             archive = directory/'attempt-history'/attempt_id
             charge = int(proof.get('scientific_execution_started') is not False)
             if type(budget) is int and self._counts(db, row['method']) + charge > budget:
@@ -943,13 +976,23 @@ class JobStore:
                                 clock_id=clock['clock_id'],monotonic=clock['monotonic'],epoch=clock.get('epoch'))
             except (ValueError,TypeError,AttributeError):
                 pass  # Older events may lack diagnostic clock data; no new recovery condition.
+            if proof['reason'] == 'PBS_LIVE_MEMORY_PRESSURE':
+                launch = row['detail'][AuditPilot.LIVE_LAUNCH]
+                at_stop = proof.get('interruptible_at_stop')
+                competing = max(0, at_stop-1) if type(at_stop) is int else 0
+                detail = {AuditPilot.LIVE_RETRY: dict(launch, occupied=max(launch['occupied'], competing))}
+                previous_count = db.execute("""SELECT count(*) FROM events WHERE job_id=? AND event=?
+                    AND json_extract(detail,'$.reason')='PBS_LIVE_MEMORY_PRESSURE'""", (job_id,event)).fetchone()[0]
+            else:
+                detail_key = {AuditPilot.REQUEUE: AuditPilot.NORMAL_RETRY,
+                              'Q3_TECHNICAL_REQUEUED': 'technical_q3_recovery'}.get(event, 'release_compile_recovery')
+                detail = {detail_key: True}
             self._event(db, job_id, event, dict(original=previous_attempt,
                         reason=proof['reason'], retry=proof, charged=charge, retry_number=previous_count+1))
             db.execute("""UPDATE jobs SET state='QUEUED',host_id=NULL,attempt_id=NULL,assigned_epoch=NULL,
                        started_epoch=NULL,completed_epoch=NULL,adopted_epoch=NULL,completion_sha256=NULL,
                        updated_epoch=?,detail=? WHERE job_id=?""",
-                       (time.time(),canonical(dict(technical_q3_recovery=True) if event=='Q3_TECHNICAL_REQUEUED'
-                                                else dict(release_compile_recovery=True)),job_id))
+                       (time.time(),canonical(detail),job_id))
             return True
 
     def unadopted_results(self, method):
@@ -986,7 +1029,8 @@ class JobStore:
         uri = self.path.absolute().as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
             row=db.execute("SELECT sequence FROM events WHERE event IN ('ACCEPT','ADOPT','PREPARATION_RELEASE_REQUEUED',"
-                           "'PREPARATION_RETRY_HELD') AND job_id LIKE 'prep-%' ORDER BY sequence DESC LIMIT 1").fetchone()
+                           "'PREPARATION_RETRY_HELD','LOCAL_AUDIT_PILOT_REQUEUED') AND job_id LIKE 'prep-%'"
+                           " ORDER BY sequence DESC LIMIT 1").fetchone()
             return row[0] if row else 0
 
     def has_preparation_successor(self, job_id, provider):
@@ -1003,6 +1047,18 @@ class JobStore:
                   )
                 LIMIT 1
             """, (provider, job_id)).fetchone() is not None
+
+    def completed_preparation_retry(self, job_id, attempt_id):
+        with self._connection() as db:
+            row = db.execute("""
+                SELECT job_id FROM jobs
+                WHERE method LIKE 'PREPARATION:%' AND state='ACCEPTED' AND adopted_epoch IS NOT NULL
+                  AND json_extract(detail, '$.outcome_status')='PREPARATION_COMPLETE'
+                  AND json_extract(request, '$.preparation.supersedes_preparation.job_id')=?
+                  AND json_extract(request, '$.preparation.supersedes_preparation.attempt_id')=?
+                LIMIT 1
+            """, (job_id, attempt_id)).fetchone()
+        return row[0] if row is not None else None
 
     def preparation_retry_successor(self, job_id, attempt_id):
         with self._connection() as db:
@@ -1047,9 +1103,18 @@ class JobStore:
     def _retry_charges(db, method):
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone() is None:
             return 0  # legacy receipts without a retry event ledger
-        event = 'PREPARATION_RELEASE_REQUEUED' if method.startswith('PREPARATION:') else 'Q3_TECHNICAL_REQUEUED'
+        if method.startswith('PREPARATION:'):
+            events = ('PREPARATION_RELEASE_REQUEUED', AuditPilot.REQUEUE)
+        else:
+            events = ('Q3_TECHNICAL_REQUEUED',)
+        placeholders = ','.join('?' for _ in events)
         return db.execute(f"""SELECT COALESCE(sum(json_extract(events.detail,'$.charged')),0)
-            FROM events JOIN jobs USING(job_id) WHERE method=? AND event='{event}'""", (method,)).fetchone()[0]
+            FROM events JOIN jobs USING(job_id) WHERE method=? AND event IN ({placeholders})""", (method,*events)).fetchone()[0]
+
+    @staticmethod
+    def _audit_pressure_requeued(db, job_id):
+        return db.execute('SELECT 1 FROM events WHERE job_id=? AND event=? LIMIT 1',
+                          (job_id, AuditPilot.REQUEUE)).fetchone() is not None
 
     @staticmethod
     def _counts(db, method, condition=" AND state!='CANCELLED'"):
@@ -1100,7 +1165,7 @@ class JobStore:
             reservations = dict(db.execute("""SELECT substr(method,13),count(*) FROM jobs
                 WHERE method LIKE 'PREPARATION:%' AND state!='CANCELLED' AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1 GROUP BY method"""))
             for stage,charged in db.execute("""SELECT substr(method,13),COALESCE(sum(json_extract(events.detail,'$.charged')),0)
-                    FROM events JOIN jobs USING(job_id) WHERE event='PREPARATION_RELEASE_REQUEUED'
+                    FROM events JOIN jobs USING(job_id) WHERE event IN ('PREPARATION_RELEASE_REQUEUED','LOCAL_AUDIT_PILOT_REQUEUED')
                     GROUP BY method"""):
                 reservations[stage]=reservations.get(stage,0)+charged
             return reservations
@@ -1290,6 +1355,15 @@ class JobStore:
                 detail.pop('pbs_rollover_guard',None)
                 if assignment_detail is not None: detail.update(assignment_detail)
                 if assignment_details is not None: detail.update(assignment_details.get(job_id, {}))
+                if detail.get(AuditPilot.UNIFIED) is True:
+                    launch = detail.get(AuditPilot.LIVE_LAUNCH) or {}
+                    if (host_id != 'local' or detail.get(AuditPilot.ASSIGNED) is not True
+                            or not AuditPilot.request_allows_pressure_stop(row['request'], contract)
+                            or type(launch.get('free_bytes')) is not int or type(launch.get('occupied')) is not int):
+                        continue
+                elif detail.get(AuditPilot.ASSIGNED) is True and (row['method'] != AuditPilot.AUDIT
+                        or detail.get(AuditPilot.NORMAL_RETRY) or self._audit_pressure_requeued(db, job_id)):
+                    continue
                 serialized_detail = canonical(detail)
                 db.execute("UPDATE jobs SET state='ASSIGNED',host_id=?,attempt_id=?,assigned_epoch=?,updated_epoch=?,detail=? WHERE job_id=?",
                            (host_id, attempt, now, now, serialized_detail, job_id))
@@ -1366,20 +1440,27 @@ class JobStore:
                             and all(exit_proof.get(key) == old[key] for key in ('job_id','attempt_id','request_sha256')))
                 detail = dict(previous, resource_released=True, pbs_attempt_exit=exit_proof) if released else previous
             elif not (q3 and retry_blocked_by_detail(detail)):
-                for field in ('prelaunch_rejection', 'pbs_admission_exit', 'pbs_attempt_exit', 'technical_q3_exit'):
+                for field in ('prelaunch_rejection', 'pbs_admission_exit', 'pbs_attempt_exit', 'technical_q3_exit', AuditPilot.ENDED):
                     if previous.get(field) and not (detail or {}).get(field):
                         detail = previous  # an older poll cannot discard a verified exit
                         break
         # Preserve the exact operational envelope while replay is still
         # possible. A worker's status detail is not a new assignment.
         detail = dict(detail or {})
+        for pilot_field in (AuditPilot.ASSIGNED, AuditPilot.NORMAL_RETRY, AuditPilot.UNIFIED,
+                            AuditPilot.LIVE_LAUNCH, AuditPilot.LIVE_RETRY):
+            detail.pop(pilot_field,None)
+        if previous.get(AuditPilot.ASSIGNED) is not True:
+            detail.pop(AuditPilot.ENDED,None)
         if state==old['state']=='UNKNOWN' and 'preparation_retry_hold' in previous:
             detail['preparation_retry_hold']=previous['preparation_retry_hold']
         if 'preparation_workload' in previous:
             # The controller and worker must account for the same immutable
             # workload class for the entire owned attempt, not only replay.
             detail['preparation_workload'] = previous['preparation_workload']
-        for field in ('pbs_launch_resources', 'pbs_allocation_token', 'storage_reservation_bytes'):
+        for field in ('pbs_launch_resources', 'pbs_allocation_token', 'storage_reservation_bytes',
+                      AuditPilot.ASSIGNED, AuditPilot.NORMAL_RETRY, AuditPilot.UNIFIED,
+                      AuditPilot.LIVE_LAUNCH, AuditPilot.LIVE_RETRY):
             if field in previous:
                 detail[field] = previous[field]
         value = canonical(detail)
