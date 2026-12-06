@@ -686,6 +686,50 @@ def test_pbs_df_metadata_uses_released_service_with_the_original_input_root(tmp_
         assert cmd[4:7] == [str(fixed), str(service), mode]
 
 
+@pytest.mark.parametrize('separate_view', [False, True])
+def test_prdf_candidate_service_reuses_binding_in_fixed_intake(tmp_path, monkeypatch, separate_view):
+    script = ROOT/'scripts/pr_candidate_services.py'
+    spec = importlib.util.spec_from_file_location('_candidate_intake_fixture', script)
+    service = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(service)
+    view = tmp_path/'outer'
+    inner = tmp_path/'inner' if separate_view else view
+    configuration = dict(commit='a'*40, path='CONFIGURATION.json')
+    packet = dict(commit='b'*40, path='SIGNAL.json')
+    config = {'id':'configuration'}
+    request, result = tmp_path/'request.json', tmp_path/'outcome.json'
+    request.write_text(json.dumps(dict(method='PR_DF', view=str(view), configuration=configuration, packet=packet)))
+    calls, checked = [], []
+
+    def create(root, original, *, original_source):
+        calls.append(root)
+        assert original == config and original_source == configuration
+        return dict(id='binding', total_configuration={'id':'total'})
+
+    bridge = SimpleNamespace(create=create)
+
+    def metadata(case):
+        assert case['signal_packet'] == packet and case['binding_id'] == 'binding'
+        for _ in range(2):
+            assert bridge.create(inner, config, original_source=case['configuration'])['id'] == 'binding'
+
+    pinned = SimpleNamespace(load_prdf_route=lambda *args:(SimpleNamespace(U=SimpleNamespace(
+        ROOT=inner, T=bridge, metadata=metadata)), None))
+    monkeypatch.setattr(sys, 'argv', [str(script),'intake','--input',str(request),'--output',str(result)])
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    monkeypatch.setenv('RPE_PREPARATION_PATH_MAP', '{}')
+    monkeypatch.setattr(service, 'module', lambda *args:pinned)
+    monkeypatch.setattr(service, 'max_width_api', lambda:SimpleNamespace(selected=lambda _:False))
+    monkeypatch.setattr(service, 'read', lambda _:config)
+    monkeypatch.setattr(service, 'expose_intake_objects', lambda:None)
+    monkeypatch.setattr(service, 'check_intake_inputs', lambda root, inputs:checked.append((root,inputs)))
+    service.main()
+    roots = [view,inner] if separate_view else [view]
+    assert calls == roots
+    assert checked == [(root,(configuration,packet)) for root in roots]
+    assert json.loads(result.read_bytes())['binding_id'] == 'binding'
+
+
 def test_held_quote_does_not_hold_global_lock_and_is_candidate_local(tmp_path):
     c=object.__new__(C.Completion);c.lock=threading.RLock()
     a={'key':'a','status':'HELD_WITH_REASON'}; b={'key':'b','status':'HELD_WITH_REASON'}

@@ -1,6 +1,7 @@
 """Normal width entry can dispatch a prepared candidate while Q3 is waiting."""
 from fractions import Fraction
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from pathlib import Path
 import os
 import sys
@@ -8,6 +9,7 @@ import tempfile
 import subprocess
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -19,6 +21,71 @@ from trottertracks.rpe_q3_timing import summarize
 
 
 class LiveReadyRefillTests(unittest.TestCase):
+    def test_new_history_cohort_uses_free_lane_and_discards_superseded_result(self):
+        from trottertracks import rpe_scaled_shots as scaled
+
+        optimizer = overlap.E.O
+        for next_id, budget in (('second', 'UNLIMITED'), ('first', 'UNLIMITED'), ('second', 8)):
+            with self.subTest(next_id=next_id, budget=budget), tempfile.TemporaryDirectory() as tmp:
+                slow_started, finish_slow = threading.Event(), threading.Event()
+                waiting = [dict(configuration_id='first', version=1)]
+                state = SimpleNamespace(cv=threading.Condition(), closed=False, failure=None)
+
+                def prior_records(candidates):
+                    candidate, = candidates
+                    if candidate['version'] == 1:
+                        slow_started.set()
+                        assert finish_slow.wait(5)
+                    return {(candidate['configuration_id'], (1, 1)):candidate['version']}, []
+
+                executor = SimpleNamespace(state=state, run_dir=Path(tmp), log=lambda **kw:None,
+                    optimizer_history_directory=Path(tmp), prior_run_dirs=[Path(tmp)], expected={}, routes={},
+                    supports_nonblocking_prefetch=True, prior_history_inventory=SimpleNamespace(initial_history_io={}),
+                    execution_holds={}, launched=lambda _:0, has_job=lambda _:False,
+                    prefetch_standby=lambda *args, **kwargs:None, prior_records=prior_records)
+                executor.for_method = lambda _: copy(executor)
+                def subscribe(method, context, candidates, selector):
+                    state.selector = selector
+                    return lambda:bool(waiting), lambda:([waiting.pop(0)], None)
+
+                source = SimpleNamespace(subscribe=subscribe)
+
+                def run(*args, refresh_ready, await_ready, **kwargs):
+                    try:
+                        assert refresh_ready() == ([], {}) and slow_started.wait(3)
+                        waiting.append(dict(configuration_id=next_id, version=2))
+                        old = ([dict(configuration_id='first', version=1)], {('first',(1,1)):1})
+                        if budget == 'UNLIMITED':
+                            assert state.selector.ready_pending()
+                            assert refresh_ready() == ([], {})
+                        else:
+                            assert not state.selector.ready_pending()
+                            finish_slow.set()
+                            assert await_ready() and refresh_ready() == old
+                        assert await_ready()
+                        next_candidate = dict(configuration_id=next_id, version=2)
+                        assert refresh_ready() == ([next_candidate], {(next_id,(1,1)):2})
+                    finally:
+                        finish_slow.set()
+                    if budget == 'UNLIMITED':
+                        assert await_ready()
+                        assert refresh_ready() == (old if next_id != 'first' else ([], {}))
+                    return dict(stop_reason='FIXTURE_COMPLETE', new_calls=0)
+
+                context = dict(candidates=[], tau=Fraction(1), saved=SimpleNamespace(table={}))
+                problem = dict(search=dict(rule=scaled.RULE, work_conserving_search=True, controller_parallel=True,
+                                           scaled_shots={}, max_new_q3_per_method={'PR_DF':budget}),
+                               methods={'PR_DF': {}})
+                with (patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION':'1'}),
+                      patch('trottertracks.rpe_q3_resources.controller_cpu_count',return_value=2),
+                      patch.object(scaled,'settings',return_value={}),
+                      patch.object(scaled,'horizon_candidates',side_effect=lambda incoming,*args:incoming),
+                      patch.object(scaled,'run',side_effect=run),
+                      patch.object(optimizer,'summarize_method',return_value={}),
+                      patch.object(optimizer,'parameter_assessment',return_value={})):
+                    optimizer.optimize(Path(tmp),problem,context=context,executor=executor,
+                                       ready_source=source,close_executor=False)
+
     def run_fixture(self, directory, enabled, idle_method=None):
         directory = Path(directory)
         args, _, _ = overlap.setup(directory, True)

@@ -989,7 +989,13 @@ def main():
             if Path(W.U.ROOT).resolve() != view.resolve():
                 check_intake_inputs(W.U.ROOT, inputs)
             if maximum.selected(config):maximum.install_q3(W,(view,))
-            with reuse_intake_selection(W.U.T, inputs):
+            reuse_binding = getattr(adapter, 'reuse_prdf_binding', None)
+            if reuse_binding is None:
+                import runpy
+
+                operational = Path(__file__).with_name('run_rpe_optimizer_q3_job.py')
+                reuse_binding = runpy.run_path(str(operational))['reuse_prdf_binding']
+            with reuse_intake_selection(W.U.T, inputs), reuse_binding(W.U.T, r['configuration']):
                 binding = W.U.T.create(view,config,original_source=r['configuration'])
                 if r.get('M') == 13:
                     if config['spec']['M'] != 13:

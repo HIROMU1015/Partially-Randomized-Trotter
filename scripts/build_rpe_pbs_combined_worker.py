@@ -12,6 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 PBS_TRANSPORT = 'trottertracks/_collection_pbs_worker.py'
 Q3_TRANSPORT = 'trottertracks/_collection_q3_worker.py'
 PREPARATION = 'trottertracks/_pipeline_pbs_preparation_batch.py'
+COMMON_MODULES = {
+    'trottertracks/rpe_pbs_offline.py': 'rpe_pbs_offline.py',
+    'trottertracks/_pbs_storage_report.py': 'rpe_worker_storage.py',
+}
 
 
 def build(base, base_sha256, output_directory, python):
@@ -33,7 +37,9 @@ def build(base, base_sha256, output_directory, python):
                 or b'pbs_evidence_status_batch' not in source.read(Q3_TRANSPORT)):
             raise ValueError('Expected the PBS worker with batched Q3 result collection')
         for item in sorted(source.namelist()):
-            if item not in ('__main__.py', PREPARATION):
+            if item in COMMON_MODULES:
+                write(target, item, (ROOT/'src/trottertracks'/COMMON_MODULES[item]).read_bytes())
+            elif item not in ('__main__.py', PREPARATION):
                 write(target, item, source.read(item))
         write(target, '__main__.py', (ROOT/'scripts/run_rpe_pbs_storage_worker.py').read_bytes())
         write(target, PREPARATION, (ROOT/'src/trottertracks/rpe_pbs_preparation_batch.py').read_bytes())

@@ -429,6 +429,25 @@ def host_fingerprints(profile, challenges, *, q3_parallel=1, preparation_paralle
     return dict(host_fingerprints=fingerprints, readiness_errors=errors)
 
 
+def pinned_prdf_intake_command(command, attempt, mode, adapter):
+    """Add the same operational intake to the verified legacy PR-DF adapter."""
+    if (mode not in ('dry-check', 'execute') or not adapter
+            or adapter['commit'] not in ('06c50ce3628d7ce8b98c0cd04a54eb0c749557c8',
+                                          'f67a86291a8a0247f99bd952d7ea0b41ab1a14b9')
+            or 'scripts/run_rpe_optimizer_q3_job.py' not in adapter['files']
+            or not os.environ.get('PBS_JOBID') or not (transport := os.environ.get('RPE_PBS_TRANSPORT_ROOT'))):
+        return command
+    entry = Path(adapter['root'])/'scripts/run_rpe_optimizer_q3_job.py'
+    assignment_path = Path(attempt)/'ASSIGNMENT.json'
+    operational = Path(transport)/'scripts/run_rpe_optimizer_q3_job.py'
+    if (len(command) < 3 or command[2] != str(entry) or not operational.is_file()
+            or not assignment_path.is_file()):
+        return command
+    if read(assignment_path)['request']['route']['kind'] not in ('prdf_d2_split', 'prdf_d2_common_entry'):
+        return command
+    return [*command[:2], str(operational), '--pinned-prdf-intake', *command[2:]]
+
+
 def _adapter_command(profile, attempt, mode, output):
     saved_assignment = Path(attempt) / 'ASSIGNMENT.json'
     if saved_assignment.is_file():
@@ -466,7 +485,7 @@ def _adapter_command(profile, attempt, mode, output):
             raise ValueError('Assigned adapter manifest changed')
         if not record.exists():
             atomic(record, adapter)
-    return command
+    return pinned_prdf_intake_command(command, attempt, mode, adapter)
 
 
 def _run_adapter(profile, attempt, mode, output):

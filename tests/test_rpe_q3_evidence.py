@@ -12,11 +12,73 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('_synthetic_compact_q3_adapter', ROOT/'scripts/run_rpe_optimizer_q3_job.py')
 A = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(A)
 E = A.EVIDENCE
+
+
+def test_prdf_intake_reuses_only_exact_canonical_binding():
+    from copy import deepcopy
+
+    calls = []
+    source = dict(commit='a'*40, path='configuration.json')
+
+    def create(root, config, *, original_source):
+        calls.append((root,json.dumps(config),original_source))
+        return dict(original=deepcopy(config), mapping=[1])
+
+    bridge = SimpleNamespace(create=create)
+
+    def metadata(case):
+        config = dict(coefficient=-0.0)
+        original = bridge.create(ROOT, config, original_source=case['configuration'])
+        original['mapping'].append(2)
+        assert bridge.create(ROOT, deepcopy(config), original_source=source)['mapping'] == [1]
+        assert bridge.create(ROOT, dict(coefficient=0.0), original_source=source)['mapping'] == [1]
+        bridge.create(ROOT, config, original_source=dict(source, path='different.json'))
+        return original
+
+    assert A.prdf_metadata(metadata,bridge,{'configuration':source})['mapping'] == [1,2]
+    assert len(calls) == 3
+    assert bridge.create is create
+
+
+@pytest.mark.parametrize('explicit_binding', [True, False])
+def test_pinned_prdf_entry_preserves_its_main_and_validates_the_binding(tmp_path, explicit_binding):
+    entry = tmp_path/'run_rpe_optimizer_q3_job.py'
+    entry.write_text('''
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+calls = []
+def create(root, config, *, original_source):
+    calls.append(original_source)
+    return {'config': config}
+
+T = SimpleNamespace(create=create)
+
+def route(view, kind):
+    def metadata(case):
+        initial = T.create(view, {'value': 1}, original_source=case['configuration'])
+        verified = T.create(view, {'value': 1}, original_source=case['configuration'])
+        assert initial == verified and initial is not verified
+        return verified
+    return SimpleNamespace(metadata=metadata BINDING_FIELD)
+
+def main():
+    assert sys.argv[1:] == ['--mode', 'dry-check']
+    checked = route(Path(__file__).parent, 'prdf_d2_common_entry')
+    source = {'commit': 'a'*40, 'path': 'configuration.json'}
+    assert checked.metadata({'configuration': source}) == {'config': {'value': 1}}
+    return len(calls)
+'''.replace(' BINDING_FIELD', ', binding=T' if explicit_binding else ''))
+    with patch.object(sys, 'argv', []), patch.object(sys, 'path', sys.path.copy()):
+        assert A.run_pinned_prdf_adapter(entry, ['--mode','dry-check']) == 1
 
 
 def fixture(case, inputs, source):

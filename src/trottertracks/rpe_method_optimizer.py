@@ -37,7 +37,7 @@ No signal, price, compile or Q3 is computed here.  Costs are each candidate's ow
 saved unit prices times the integer shots, validated against C's saved totals.
 """
 import ast
-from collections import deque
+from collections import Counter, deque
 from copy import deepcopy
 from fractions import Fraction
 from functools import lru_cache
@@ -2077,6 +2077,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             late_lanes = [('late', i) for i in range(2 if history_io is not None and history_lanes > 1 else 1)]
             if ready_source is not None:
                 pending_ready, take_ready = ready_source.subscribe(name, context, base_candidates, ex)
+                overlap_late_cohorts = budget is None and len(late_lanes) > 1
+                ready_versions = Counter()
 
                 def validate_ready(view, added, saved_snapshot, initial_batch=False):
                     saved = ingest(initial_knowledge(saved_snapshot or context['saved'], added, start), added, extra_results)
@@ -2105,13 +2107,19 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 def initial_window():
                     return min(history_lanes, history_io.window) if history_io is not None else history_lanes
 
-                def late_inflight():
-                    return any(lane in ready_history for lane in late_lanes)
+                def late_slot_available():
+                    return any(lane not in ready_history for lane in late_lanes)
+
+                def can_take_ready():
+                    # A finite method keeps its original cohort order because
+                    # READY order can decide which candidate spends the budget.
+                    return (not late_batches and late_slot_available()
+                            and (overlap_late_cohorts or not any(lane in ready_history for lane in late_lanes)))
 
                 def ready_pending():
                     return (any(future.done() for future in tuple(ready_history.values()))
-                            or (any(lane not in ready_history for lane in late_lanes)
-                                and (bool(late_batches) or (not late_inflight() and pending_ready())))
+                            or (late_slot_available() and bool(late_batches))
+                            or (can_take_ready() and pending_ready())
                             or (bool(initial_batches) and initial_inflight() < initial_window()))
 
                 def wake_selector(_):
@@ -2119,15 +2127,25 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         ex.state.cv.notify_all()
 
                 def stage_history(lane, added, saved_snapshot=None):
+                    initial = lane[0] == 'initial'
+                    if initial:
+                        added = [c for c in added if not ready_versions[c['configuration_id']]]
+                        if not added:
+                            return
                     view = ex.for_method(name)
                     view.routes, view.expected = dict(ex.routes), dict(ex.expected)
                     view.prior_ready_history_cancelled = abandon_history.is_set
+                    versions = {candidate['configuration_id']:ready_versions[candidate['configuration_id']]
+                                for candidate in added}
                     if history_io is not None:
                         # Routes in this cohort often refer to the same fixed
                         # configuration, signal and template across assignments.
                         view.prior_route_reader = Reader(getattr(view, 'root', root))
                     view.log(event='PRIOR_READY_INGEST_START', configurations=len(added), lane=lane[0])
-                    future = history_pool.submit(validate_ready, view, added, saved_snapshot, lane[0] == 'initial')
+                    def validate_snapshot():
+                        return (*validate_ready(view, added, saved_snapshot, initial), versions)
+
+                    future = history_pool.submit(validate_snapshot)
                     ready_history[lane] = future
                     future.add_done_callback(wake_selector)
 
@@ -2146,30 +2164,30 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 def refresh_ready():
                     if rollover_requested is not None and rollover_requested():
                         return [], {}
-                    added, saved = [], {}
+                    completed = []
                     for lane in (*late_lanes, *initial_lanes):
                         future = ready_history.get(lane)
                         if future is not None and future.done():
-                            checked, known, seconds = future.result()
+                            checked, known, seconds, versions = future.result()
                             if lane[0] == 'initial' and history_io is not None:
                                 change = history_io.observe(dict(status='PASS', readiness_seconds=seconds),
                                                             inflight=initial_inflight(), maximum=history_lanes)
                                 if change:
                                     ex.log(event='PRIOR_HISTORY_IO_WINDOW', old=change[0], new=change[1], seconds=seconds)
                             del ready_history[lane]
-                            added.extend(checked)
-                            saved.update(known)
-                    # Taking READY updates the selector's route view. Keep one
-                    # such snapshot in flight, even when its independent
-                    # candidate histories are checked in parallel.
-                    if not late_batches and not late_inflight() and pending_ready():
+                            completed.append((checked, known, versions))
+                    # Only the selector installs new routes. A free lane can
+                    # check its own snapshot while another finishes an older one.
+                    if can_take_ready() and pending_ready():
                         arrived, saved_snapshot = take_ready()
                         if arrived and search.get('rule') == 'RPE_SCALED_SHOTS_V1':
                             arrived = scaled.horizon_candidates(arrived, problem, policy, ex, context.get('catalog'))
+                        ids = {candidate['configuration_id'] for candidate in arrived}
+                        if overlap_late_cohorts:
+                            ready_versions.update(ids)
                         if arrived and history_pool is None:
                             checked, known, _ = validate_ready(ex, arrived, saved_snapshot)
-                            added.extend(checked)
-                            saved.update(known)
+                            completed.append((checked, known, {cid:ready_versions[cid] for cid in ids}))
                         else:
                             # Keep subsequent cohorts bounded, with one validation in
                             # flight per lane. Older cohorts cannot occupy the late lane.
@@ -2190,6 +2208,11 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                 break
                             if lane not in ready_history and initial_batches:
                                 stage_history(lane, initial_batches.popleft())
+                    added, saved = [], {}
+                    for checked, known, versions in completed:
+                        ids = {cid for cid, version in versions.items() if ready_versions[cid] == version}
+                        added.extend(c for c in checked if c['configuration_id'] in ids)
+                        saved.update({key:record for key, record in known.items() if key[0] in ids})
                     ids = {c['configuration_id'] for c in added}
                     cands[:] = [c for c in cands if c['configuration_id'] not in ids] + added
                     return added, saved

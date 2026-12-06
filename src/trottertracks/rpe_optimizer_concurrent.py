@@ -17,7 +17,7 @@ import math
 import os
 import shutil
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import threading
 import tempfile
 import time
@@ -2791,6 +2791,38 @@ class DistributedExecutor(ConcurrentExecutor):
                     by_lane[lane].append((index, value, task))
             for measured in by_lane.values():
                 for (index, _, _), (_, _, task) in zip(measured, sorted(measured, key=lambda item:(item[1],item[0]))):
+                    queue[index] = task
+        if rows is not None and getattr(self.state, 'width_preparation_progress_priority', False):
+            # Like the H2 preparation order, advance candidates with the
+            # smallest remaining workload. Width tasks carry candidate
+            # identity in their declared output workspace; shared or
+            # unclassified work keeps the existing queue position.
+            candidates, remaining = {}, Counter()
+            for job, row in rows.items():
+                stage = row['request'].get('preparation') or {}
+                if (row['state'] != 'QUEUED' or not stage or stage.get('optional_price_validation')
+                        or row['method'] in self.pbs_held_methods):
+                    continue
+                scopes = set()
+                for output in stage.get('outputs', ()):
+                    path = PurePosixPath(output).parts
+                    if not path or path[0] != 'workspace':
+                        continue
+                    for i in range(1, len(path) - 2):
+                        if path[i] in ('completion', 'pf_auto') and path[i+1] == 'candidates':
+                            scopes.add(path[:i+3])
+                            break
+                if len(scopes) == 1:
+                    candidate, = scopes
+                    candidates[job] = candidate
+                    remaining[candidate] += 1
+
+            lanes = defaultdict(list)
+            for index, task in enumerate(queue):
+                if task.rule['kind'] == 'preparation' and (candidate := candidates.get(task.job.name)):
+                    lanes[priority(task)[:3]].append((index, remaining[candidate], task))
+            for lane in lanes.values():
+                for (index, _, _), (_, _, task) in zip(lane, sorted(lane, key=lambda entry:entry[1])):
                     queue[index] = task
         if self._independent_local_host('local'):
             from .rpe_q3_timing import (balance_q3_horizons, q3_grid_level,

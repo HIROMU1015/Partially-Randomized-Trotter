@@ -542,7 +542,17 @@ def main():
         import trottertracks
         trottertracks.__path__.append(str(launcher)+'/trottertracks')
         configure_artifact_transport(launcher)
-        from trottertracks import _collection_q3_worker
+        from trottertracks import _collection_q3_worker, rpe_q3_worker
+        original_command = _collection_q3_worker._adapter_command
+
+        def adapter_command(profile, attempt, mode, output):
+            command = original_command(profile, attempt, mode, output)
+            manifest = Path(attempt)/'ADAPTER_SOURCE.json'
+            if mode in ('dry-check', 'execute') and manifest.is_file():
+                return rpe_q3_worker.pinned_prdf_intake_command(command, attempt, mode, rpe_q3_worker.read(manifest))
+            return command
+
+        _collection_q3_worker._adapter_command = adapter_command
         with zipfile.ZipFile(launcher) as package:
             if 'trottertracks/_pipeline_q3_resources.py' in package.namelist():
                 from trottertracks import _pipeline_q3_resources

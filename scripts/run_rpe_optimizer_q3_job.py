@@ -558,6 +558,48 @@ def extend_prdf_intake(module):
     module.U.metadata = scope['metadata']
 
 
+@contextmanager
+def reuse_prdf_binding(bridge, source):
+    """Reuse one canonical binding during the original fixed intake checks."""
+    commit = source.get('commit') if isinstance(source, dict) else None
+    if (not isinstance(commit, str) or len(commit) != 40
+            or any(c not in '0123456789abcdef' for c in commit)):
+        yield
+        return
+
+    from unittest.mock import patch
+
+    create = bridge.create
+    cached_key, cached_binding = None, None
+
+    def create_binding(root, original, *, original_source):
+        nonlocal cached_key, cached_binding
+        if original_source != source:
+            return create(root, original, original_source=original_source)
+        # Compare exact values, including signed zero and the locator's
+        # selector. The first call still regenerates the canonical binding.
+        try:
+            document = json.dumps(original, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError):
+            return create(root, original, original_source=original_source)
+        key = (Path(root).resolve(), document)
+        if key != cached_key:
+            binding = create(root, original, original_source=original_source)
+            cached_binding, cached_key = deepcopy(binding), key
+            return binding
+        return deepcopy(cached_binding)
+
+    # bind_signal/validate calls create again to compare the entire binding.
+    # Leave its comparisons and all saved signal/input checks in place.
+    with patch.object(bridge, 'create', create_binding):
+        yield
+
+
+def prdf_metadata(metadata, bridge, case):
+    with reuse_prdf_binding(bridge, case['configuration']):
+        return metadata(case)
+
+
 def route(view, kind, route_views=None, *, extended_horizon=False, max_width_source=None,
           adaptive_evaluation=False):
     """(metadata, installed-context, supervise, validate, bounds) of an existing route, loaded unchanged."""
@@ -610,7 +652,8 @@ def route(view, kind, route_views=None, *, extended_horizon=False, max_width_sou
             maximum.install_q3(W,(view,))
         if extended_horizon:
             extend_prdf_intake(W)
-        return NS(metadata=W.U.metadata, installed=lambda out: nullcontext(), supervise=W.supervise,
+        return NS(metadata=lambda case: prdf_metadata(W.U.metadata, W.U.T, case),
+                  installed=lambda out: nullcontext(), supervise=W.supervise,
                   evidence_writer=W.U.R if kind=='prdf_d2_common_entry' else None, validate=pinned_validator(view, W.U.H, W.U.T.Q.a.exact_scalar), bounds=lambda s: W.Q.bounds(dict(allocation=dict(shots=s))),
                   runtime=W.runtime_check, source_resolution=resolution, binding=W.U.T, binding_root=W.U.ROOT)
     raise ValueError('Unknown route kind: ' + kind)
@@ -1009,5 +1052,33 @@ def main():
     return 0 if outcome['status'] != 'UNKNOWN' else 2
 
 
+def run_pinned_prdf_adapter(entry, args):
+    """Use the same intake cache with a manifest-verified historical adapter."""
+    import runpy
+
+    entry = Path(entry).resolve(strict=True)
+    sys.path[0] = str(entry.parent)
+    sys.argv = [str(entry), *args]
+    adapter_main = runpy.run_path(str(entry))['main']
+    route_factory = adapter_main.__globals__['route']
+
+    def cached_route(view, kind, *args, **kwargs):
+        selected = route_factory(view, kind, *args, **kwargs)
+        if kind in ('prdf_d2_split', 'prdf_d2_common_entry'):
+            metadata = selected.metadata
+            bridge = getattr(selected, 'binding', None)
+            if bridge is None:
+                # f67a86291a keeps the bridge as T in the fixed metadata module.
+                bridge = getattr(metadata, '__globals__', {}).get('T')
+            if callable(getattr(bridge, 'create', None)):
+                selected.metadata = lambda case: prdf_metadata(metadata, bridge, case)
+        return selected
+
+    adapter_main.__globals__['route'] = cached_route
+    return adapter_main()
+
+
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--pinned-prdf-intake']:
+        raise SystemExit(run_pinned_prdf_adapter(sys.argv[2], sys.argv[3:]))
     raise SystemExit(main())

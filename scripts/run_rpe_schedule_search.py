@@ -2857,6 +2857,10 @@ class WidthDriver:
         if persistent and hasattr(executor, 'state'):
             with executor.state.cv:
                 executor.state.retain_between_cycles = True
+                if (os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+                        and (active_spec['executor'].get('distributed') or {}).get('preparation')
+                        and all(budgets.get(method) == 'UNLIMITED' for method in self.methods)):
+                    executor.state.width_preparation_progress_priority = True
                 executor.state.cycle_metric_baseline = {m:dict(counts) for m,counts in getattr(executor.state, 'by_method', {}).items()}
         return executor,optimize
 
@@ -3123,6 +3127,24 @@ class WidthDriver:
         if not early_routes:
             routes = finish_initial_installation(routes, install_began)
         options=self.spec.get('executor',{})
+        if sample := getattr(self.a, 'pbs_width_startup_storage_sample', None):
+            from trottertracks.rpe_worker_storage import parent_compute_storage_report
+
+            policy = options['distributed']['local_worker']['storage_limit']
+            if policy.get('parent_compute_sample') != str(sample):
+                raise ValueError('PBS startup storage sample is not the local worker sample')
+            began = time.monotonic()
+            # Planning, saved evidence, and route checks above are metadata.
+            # Starting the executor or a preparation producer remains fenced.
+            while not parent_compute_storage_report(policy)['accepting_new_jobs']:
+                if user_stopped():
+                    return None
+                time.sleep(0.5)
+            if user_stopped():
+                return None
+            self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='storage_admission_wait',
+                     seconds=time.monotonic()-began)
+            self.a.pbs_width_startup_storage_sample = None
         budgets = {}
         for method in self.methods:
             maximum=self.spec.get('max_new_q3_per_method',{}).get(method)
@@ -4541,6 +4563,7 @@ def main(argv=None, *, driver_factory=None):
     ap.add_argument('--prepare-readiness', action='store_true', help='plan-only: delta saved history, chosen requests, server2 dry-check and immutable remote delivery')
     ap.add_argument('--preparation-cache', type=Path, help='local disposable cache for --prepare-readiness')
     ap.add_argument('--host-readiness', type=Path, help='saved host READINESS descriptors to join during --prepare-readiness')
+    ap.add_argument('--pbs-width-startup-storage-sample', type=Path, help=argparse.SUPPRESS)
     a = ap.parse_args(argv);a.problem = a.problem.resolve()
     if a.prepare_readiness:
         from trottertracks.rpe_plan_prepare import prepare
@@ -4555,6 +4578,9 @@ def main(argv=None, *, driver_factory=None):
         return
     if a.max_cycles is None and not spec.get('search_to_rule_stop'):a.max_cycles=200
     declared=W.requested_widths(problem,spec)
+    if a.pbs_width_startup_storage_sample and (a.plan_only or not spec.get('search_to_rule_stop')
+            or os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') != '1'):
+        ap.error('PBS startup storage sampling requires the independent width controller')
     if driver_factory is None and declared is None and not spec.get('search_to_rule_stop') and any(m in('FULL_PF','TRUNCATED_PF')for m in spec.get('methods',[])):
         # PF selection and shot/Q3 remain owned by the existing method CLI.
         # This is the same public entry, not another PF driver/optimizer.

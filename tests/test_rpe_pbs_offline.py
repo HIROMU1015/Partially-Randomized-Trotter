@@ -713,6 +713,36 @@ def test_independent_storage_recovery_refreshes_blocked_offer(tmp_path):
     assert advance_independent(worker,{}) is True
     assert (worker_dir/'INDEPENDENT_ACTIVE').exists()
 
+
+@pytest.mark.parametrize('reason,scan_age,early', [
+    ('STORAGE_USAGE_UNAVAILABLE', 30, True),
+    ('STORAGE_USAGE_UNAVAILABLE', 480, False),
+    ('STORAGE_LIMIT_REACHED', 30, False),
+])
+def test_width_startup_only_overlaps_an_active_capacity_measurement(tmp_path, monkeypatch, reason, scan_age, early):
+    from trottertracks import rpe_pbs_offline as offline
+
+    sample = tmp_path/'STORAGE_USAGE_GATEWAY.json'
+    atomic(sample.with_name('STORAGE_SAMPLE_IN_PROGRESS.json'),
+           dict(started_epoch=1000-scan_age, sweep_timeout_seconds=480))
+    monkeypatch.setattr(offline.time, 'time', lambda: 1000)
+    plan = dict(schema='RPE_PBS_OFFLINE_PLAN_V2', settings={}, round={'search_to_rule_stop':True})
+    pbs = dict(independent_storage_sample=str(sample), offline_common_controller=True,
+               worker_source='a'*40, worker_root=str(tmp_path))
+    requests = []
+    search = SimpleNamespace(directory=tmp_path, process=None, pending=lambda:True, plan=plan,
+                             profile={'pbs':pbs}, advance=lambda **kw: requests.append(kw) or False)
+    storage = {'storage': {'reason':reason, 'accepting_new_jobs':False}}
+    worker = SimpleNamespace(offline_search=search, directory=tmp_path, records={}, resource_report=storage,
+        accepting=lambda:True, remaining=lambda:1000, drain_seconds=1, minimum_task_seconds=10, slots=4,
+        _resource_offer=lambda:storage)
+
+    assert offline.advance_independent(worker,{})
+    assert requests[-1]['runnable'] is False
+    assert requests[-1].get('startup_storage_sample') == (sample if early else None)
+    offline.advance_independent(worker, {'stop':True})
+    assert requests[-1]['stop'] is True and 'startup_storage_sample' not in requests[-1]
+
 def test_controller_overlay_preserves_fixed_entry_and_checks_identity(tmp_path):
     import hashlib
     import json

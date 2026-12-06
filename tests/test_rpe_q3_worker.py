@@ -72,6 +72,25 @@ def finish(worker, timeout=8):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_fixed_prdf_intake_preserves_command_arguments_and_other_routes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = 'scripts/run_rpe_optimizer_q3_job.py'
+            entry = root/'transport'/name
+            entry.parent.mkdir(parents=True)
+            entry.touch()
+            original = str(root/'fixed'/name)
+            command = [sys.executable,'-B',original,'--mode','execute','--route-views','views.json']
+            adapter = dict(root=str(root/'fixed'), commit='06c50ce3628d7ce8b98c0cd04a54eb0c749557c8', files={name:'fixed'})
+            assignment = root/'ASSIGNMENT.json'
+            with patch.dict(os.environ, {'PBS_JOBID':'test.job', 'RPE_PBS_TRANSPORT_ROOT':str(root/'transport')}):
+                W.atomic(assignment, {'request':{'route':{'kind':'prdf_d2_common_entry'}}})
+                self.assertEqual(W.pinned_prdf_intake_command(command,root,'execute',adapter),
+                    [*command[:2],str(entry),'--pinned-prdf-intake',*command[2:]])
+                self.assertEqual(W.pinned_prdf_intake_command(command,root,'collect',adapter),command)
+                W.atomic(assignment, {'request':{'route':{'kind':'pf_b_pf6'}}})
+                self.assertEqual(W.pinned_prdf_intake_command(command,root,'execute',adapter),command)
+
     def test_adapter_modes_reuse_fixed_file_observations_and_detect_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

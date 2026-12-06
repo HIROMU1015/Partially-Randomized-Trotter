@@ -1157,6 +1157,31 @@ class ControllerFailures(unittest.TestCase):
                                   origin=dict(kind='CHAIN_LOOKAHEAD_IF_PREVIOUS_PASSES')))
         self.assertEqual([t.job.name for t in executor._ready_queue()], [prepare_id, evaluation.job.name, ahead.job.name])
 
+    def test_width_preparation_prioritizes_nearly_ready_candidate_without_displacing_q3(self):
+        from trottertracks.rpe_preparation_queue import normalize_preparation_request
+
+        executor = self.executor(controller_queue_first=True, live_ready_refill=True)
+
+        def preparation(candidate, stage):
+            request = normalize_preparation_request(dict(route={'kind':'preparation'}, method='ARTIFICIAL',
+                preparation=dict(stage=stage, provider='ARTIFICIAL_'+stage, artificial=True,
+                    source=executor.source_manifest, identity=candidate,
+                    outputs=[f'workspace/run/pf_auto/candidates/{candidate}/{stage}'],
+                    command=['@PYTHON@','@SOURCE@/scripts/artificial_preparation_leaf.py'])))
+            return executor.submit_preparation(request, approved=True)
+
+        slower = [preparation('long','signal'), preparation('long','compile')]
+        q3 = self.enqueue(executor,'demand').job.name
+        near = preparation('near','audit')
+        baseline, _ = executor._ready_queue_snapshot()
+        executor.state.width_preparation_progress_priority = True
+        preferred, _ = executor._ready_queue_snapshot()
+        baseline = [t.job.name for t in baseline]
+        preferred = [t.job.name for t in preferred]
+        self.assertEqual(preferred.index(q3),baseline.index(q3))
+        self.assertEqual(set(preferred),set(baseline))
+        self.assertEqual([job for job in preferred if job != q3],[near,*slower])
+
     def test_independent_pbs_prefers_short_q3_but_backfills_when_it_does_not_fit(self):
         executor = self.executor(controller_queue_first=True)
         executor.local_pbs_horizon = dict(deadline=time.monotonic() + 2400, host='pbs-0',

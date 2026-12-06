@@ -85,6 +85,40 @@ def records(path):
 
 
 class WidthOverlap(unittest.TestCase):
+    def test_storage_gate_allows_metadata_before_executor(self):
+        with tempfile.TemporaryDirectory(prefix='pr-width-storage-start-') as tmp:
+            args, Driver, _ = setup(tmp, True)
+            args[args.index('--max-cycles')+1] = '1'
+            spec_path = Path(tmp)/'ROUND.json'
+            spec = json.loads(spec_path.read_bytes())
+            sample = Path(tmp)/'STORAGE_USAGE_GATEWAY.json'
+            spec['search_to_rule_stop'] = True
+            spec['executor']['distributed'] = {'local_worker': {'storage_limit':{'parent_compute_sample':str(sample)}}}
+            F.write(spec_path, spec)
+            operations = []
+
+            class StorageDriver(Driver):
+                def context(self, *args, **kwargs):
+                    operations.append('context')
+                    return super().context(*args, **kwargs)
+
+                def cycle_executor(self, routes, expected, problem, active_spec, budgets):
+                    assert operations.index('context') < operations.index('wait') < operations.index('accepted')
+                    operations.append('executor')
+                    executor_spec = dict(active_spec, executor={k:v for k,v in active_spec['executor'].items()
+                                                               if k != 'distributed'})
+                    return super().cycle_executor(routes, expected, problem, executor_spec, budgets)
+
+            def storage(policy):
+                self.assertEqual(policy['parent_compute_sample'], str(sample))
+                operations.append('accepted' if 'wait' in operations else 'wait')
+                return {'accepting_new_jobs': operations[-1] == 'accepted'}
+
+            with (patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION':'1'}),
+                  patch('trottertracks.rpe_worker_storage.parent_compute_storage_report', side_effect=storage)):
+                call([*args,'--pbs-width-startup-storage-sample',str(sample)], StorageDriver)
+            self.assertEqual(operations.count('executor'), 1)
+
     def test_width_price_refresh_releases_the_previous_wave_stop(self):
         from trottertracks.pr_candidate_completion import PreparationYield
 

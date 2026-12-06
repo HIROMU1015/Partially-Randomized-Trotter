@@ -2076,7 +2076,7 @@ class OfflineSearch:
         self.input_holds[part.name] = revision
 
     def advance(self, *, disconnected, runnable, batch, stop=False, contact=None, release_update=None,
-                controller_release=None):
+                controller_release=None, startup_storage_sample=None):
         shared_stop = self.independent and self.plan['settings'].get('file_assignment_shared_stop') is True
         stop = stop or (shared_stop and (self.directory/'STOP_REQUESTED.json').exists())
         if controller_release and not stop and getattr(self, 'controller_rollover_path', None):
@@ -2142,7 +2142,8 @@ class OfflineSearch:
                 self.retry_after[self.part.name] = time.monotonic()+30
             self.process, self.part = None, None
         if (stop or (self.independent and not partition_contact_valid(self.plan,contact))
-                or (not self.independent and not disconnected) or not runnable or self.parts_dir is None or not self.storage_ready
+                or (not self.independent and not disconnected) or not (runnable or startup_storage_sample)
+                or self.parts_dir is None or not self.storage_ready
                 or self.slots < 1
                 or time.monotonic() < self.recheck_at):
             return False
@@ -2184,7 +2185,8 @@ class OfflineSearch:
                 if handed_off:
                     claim.close();self.claim=None;continue
             try:
-                if self._start_part(path, part, batch):
+                startup = {'startup_storage_sample': startup_storage_sample} if not runnable else {}
+                if self._start_part(path, part, batch, **startup):
                     return True
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                 if self.independent:
@@ -2339,7 +2341,7 @@ class OfflineSearch:
             'runpy.run_path(entry,run_name="__main__")')
         return command+['-c',bootstrap,str(entry),str(entry.parents[1]),json.dumps(modules)]
 
-    def _start_part(self, path, part, batch, *, rollover_marker=None):
+    def _start_part(self, path, part, batch, *, rollover_marker=None, startup_storage_sample=None):
         stop_marker = path/'STOP_REQUESTED.json'
         if rollover_marker is not None and (not stop_marker.is_file() or read(stop_marker) != rollover_marker):
             return False
@@ -2386,6 +2388,12 @@ class OfflineSearch:
                 return False
         self._recover_fixed_input_failure(path, entry)
         problem, spec = part_documents(self.plan, part, self.profile, path)
+        if startup_storage_sample is not None:
+            local = spec['executor']['distributed']['local_worker']
+            policy = local.get('storage_limit') or {}
+            if (not self.independent or spec.get('hchain') or not spec.get('search_to_rule_stop')
+                    or policy.get('parent_compute_sample') != str(startup_storage_sample)):
+                raise ValueError('PBS width startup needs the allocation storage sampler')
         for name, data in (('PROBLEM.json', problem), ('ROUND.json', spec)):
             file = path/name
             if file.exists() and read(file) != data:
@@ -2533,6 +2541,8 @@ class OfflineSearch:
         command = self._controller_command(entry)+[
                    '--problem', str(path/'PROBLEM.json'), '--round', str(path/'ROUND.json'),
                    '--run-dir', str(path)]
+        if startup_storage_sample is not None:
+            command += ['--pbs-width-startup-storage-sample', str(startup_storage_sample)]
         for method in held_methods:
             command += ['--pbs-held-method', method]
         if not spec.get('hchain'):
@@ -3152,6 +3162,28 @@ class OfflineSearch:
             self.revision += 1
 
 
+def width_startup_storage_sample(search, storage):
+    """Start only the width controller's metadata phase during a real scan."""
+    if storage.get('reason') not in ('STORAGE_USAGE_UNAVAILABLE', 'STORAGE_MEASUREMENT_PENDING'):
+        return None
+    profile = getattr(search, 'profile', {})
+    pbs = profile.get('pbs', {})
+    round_spec = search.plan.get('round', {})
+    if (round_spec.get('hchain') or not round_spec.get('search_to_rule_stop')
+            or not pbs.get('independent_storage_sample')
+            or common_controller_root(search.plan, profile) is None):
+        return None
+    sample = Path(pbs['independent_storage_sample'])
+    try:
+        active = read(sample.with_name('STORAGE_SAMPLE_IN_PROGRESS.json'))
+        age = time.time() - active['started_epoch']
+        if 0 <= age < active['sweep_timeout_seconds'] <= 1800:
+            return sample
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
 def advance_independent(worker, control):
     """The node-local search is primary, not a fallback for a broken SSH."""
     search = worker.offline_search
@@ -3199,6 +3231,10 @@ def advance_independent(worker, control):
     try:
         arguments=dict(disconnected=False,runnable=not active and storage.get('accepting_new_jobs',True),
                        batch=max(1,worker.slots),stop=stopping)
+        if not stopping and not active and search.process is None and not arguments['runnable']:
+            sample = width_startup_storage_sample(search, storage)
+            if sample is not None:
+                arguments['startup_storage_sample'] = sample
         if control.get('stop') is True and 'transport_release_update' in control:
             arguments['release_update']=control['transport_release_update']
         if 'controller_release_update' in control:
