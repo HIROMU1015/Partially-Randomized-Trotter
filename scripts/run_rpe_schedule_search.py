@@ -1566,7 +1566,13 @@ class WidthDriver:
                 timing['write_seconds'] = time.monotonic() - writing
 
             began = time.monotonic()
-            saved = O.jsonable(self.state)
+            if compact:
+                cache = getattr(self, '_checkpoint_fractions', None)
+                if cache is None:
+                    self._checkpoint_fractions = cache = {}
+                saved = O.jsonable(self.state, fraction_cache=cache)
+            else:
+                saved = O.jsonable(self.state)
             timing['encode_seconds'] = time.monotonic() - began
             history = getattr(self, 'history_journal', None)
             if history is not None:

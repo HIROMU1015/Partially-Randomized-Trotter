@@ -300,12 +300,17 @@ class SavedHistoryDeltas(unittest.TestCase):
         self.executor.prior_history_inventory = HistoryInventory()
         self.addCleanup(self.executor.prior_history_inventory.close)
         self.cache.prior_records(self.executor,self.candidates,details=False)
+        inventory = self.executor.prior_history_inventory
+        inventory.decoded.clear()
+        inventory.decoded_bytes = 0
         statements = []
         self.cache.db.set_trace_callback(statements.append)
         known, _, stats = self.cache.prior_records(self.executor,self.candidates,details=False)
         self.assertEqual(stats['cache_hits'],19)
         self.assertEqual(len(known),19)
         self.assertEqual(sum('SELECT job, signature, context, rowid' in sql for sql in statements),2)
+        self.assertEqual(sum('SELECT rowid, job, signature, context, payload' in sql for sql in statements),2)
+        self.assertFalse(any('SELECT payload FROM evidence WHERE rowid=' in sql for sql in statements))
         self.write_outcome(jobs[3],3,O.FAIL)
         known, _, stats = self.cache.prior_records(self.executor,self.candidates,details=False)
         self.assertEqual(stats['validated_jobs'],1)

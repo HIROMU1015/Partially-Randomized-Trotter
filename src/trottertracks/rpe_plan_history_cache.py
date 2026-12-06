@@ -639,6 +639,17 @@ class HistoryInventory:
             return any(index is not None and job_name in index.names
                        for index in (self.directories.get(path) for path in directories))
 
+    def candidate_history_sizes(self, directories):
+        """Advisory ordering of history batches from already indexed jobs."""
+        with self.lock:
+            indexes = [self.directories.get(path) for path in directories]
+        sizes = {}
+        for index in indexes:
+            if index is not None:
+                for cid, names in index.configurations.items():
+                    sizes[cid] = sizes.get(cid, 0) + len(names)
+        return sizes
+
     def load_payload(self, key, read_payload):
         with self.lock:
             previous = self.decoded.get(key)
@@ -959,11 +970,41 @@ class HistoryCache:
             began = time.monotonic()
             keys = [str(resolved_job(job)) for job, _ in batch]
             rows = self._read_optional(lambda: self.db.execute(
-                'SELECT job, signature, context, rowid FROM evidence WHERE job IN (SELECT value FROM json_each(?))',
+                'SELECT job, signature, context, rowid, length(payload) FROM evidence '
+                'WHERE job IN (SELECT value FROM json_each(?))',
                 (json.dumps(keys),)).fetchall(), ())
-            headers = {key: (signature, context, row_id) for key, signature, context, row_id in rows}
+            headers = {key: (signature, context, row_id, size) for key, signature, context, row_id, size in rows}
             timings['header_seconds'] += time.monotonic() - began
             return headers
+
+        def read_payload_batch(batch, headers, signatures):
+            # Keep the same persistent row identity as the individual read.
+            # Already decoded entries and unusually large payloads do not
+            # need a second copy in the batch.
+            began = time.monotonic()
+            remaining = DECODED_CACHE_BYTES // 16
+            pending = {}
+            with inventory.lock:
+                for job, _ in batch:
+                    key = str(resolved_job(job))
+                    header = headers.get(key)
+                    if header is None:
+                        continue
+                    signature, context, row_id, size = header
+                    if (size <= remaining and signature == _json(signatures[job])
+                            and (self.path, key, row_id, signature, context) not in inventory.decoded):
+                        pending[row_id] = (key, signature, context)
+                        remaining -= size
+            payloads = {}
+            if len(pending) > 1:
+                rows = self._read_optional(lambda: self.db.execute(
+                    'SELECT rowid, job, signature, context, payload FROM evidence '
+                    'WHERE rowid IN (SELECT value FROM json_each(?))',
+                    (json.dumps(list(pending)),)).fetchall(), ())
+                payloads = {row_id: payload for row_id, key, signature, context, payload in rows
+                            if pending[row_id] == (key, signature, context)}
+            timings['payload_seconds'] += time.monotonic() - began
+            return payloads
 
         def observe_batch(batch):
             began = time.monotonic()
@@ -975,6 +1016,31 @@ class HistoryCache:
                 signatures[job] = signature
             timings['marker_seconds'] += time.monotonic() - began
             return signatures
+
+        # Recheck the evidence after validation, as in the serial path. For
+        # live selection, re-stat the bounded batch in parallel before exposing
+        # any of its results. The observations used for lookahead cannot serve
+        # as this final check.
+        verified = []
+
+        def publish_record(job, key, signature, context, payload, updated, hit, allocation, answer):
+            if hit and record_reuse is not None:
+                record_reuse(job)
+            if updated:
+                save(key, signature, context, payload)
+            known[allocation] = answer
+
+        def publish_verified():
+            if not verified:
+                return
+            signatures = observe_batch([(row[0], None) for row in verified])
+            for row in verified:
+                job, _, signature, *_ = row
+                if signature == signatures[job]:
+                    publish_record(*row)
+                else:
+                    refused.append(dict(job=str(job), reason='HISTORY_CHANGED_DURING_VALIDATION'))
+            verified.clear()
 
         def cache_context(cid):
             data = _context(executor, cid)
@@ -1074,20 +1140,23 @@ class HistoryCache:
                     resolved_directory = directory.resolve()
                     matching.update(job.name for job in held if job.parent == resolved_directory)
                 stats['indexed_out_of_scope'] += len(index.names) - len(matching & index.names.keys())
-                jobs = [(directory/name, None) for name in sorted(matching)
-                        if (directory/name/'OUTCOME.json').is_file() or (directory/name/'LAUNCH.json').is_file()]
+                # The first batch signature already reads all markers. Avoid
+                # probing the same paths separately before scheduling it.
+                jobs = [(directory/name, None) for name in sorted(matching)]
                 timings['candidate_metadata_seconds'] += time.monotonic() - began
             else:
                 jobs = [(job,None) for job in sorted({p.parent for marker in ('*/OUTCOME.json','*/LAUNCH.json') for p in directory.glob(marker)})]
             pending = {}
             for offset, (job, observed_request) in enumerate(jobs):
                 if offset % 16 == 0:
+                    publish_verified()
                     for _, future in pending.values():
                         future.cancel()
                     resolved_paths.clear()
                     batch = jobs[offset:offset+16]
                     signatures = observe_batch(batch) if inventory is not None else {}
                     headers = read_headers(batch) if inventory is not None else {}
+                    payloads = read_payload_batch(batch, headers, signatures) if inventory is not None else {}
                     pending, export_owners = prefetch(batch, headers, signatures)
                 if stopped is not None and stopped():
                     stats['interrupted'] = True
@@ -1109,11 +1178,16 @@ class HistoryCache:
                         refused.append(dict(job=str(job), reason=unavailable_reason(previous[1])))
                         continue
                 signature = signatures.get(job)
+                if inventory is not None and not any(
+                        value is not None for name, value in signature if name in ('OUTCOME.json', 'LAUNCH.json')):
+                    continue
                 # An unfinished/absent job is not a reusable outcome. Read
                 # its current markers at the normal processing point.
                 if signature is None or dict(signature)['OUTCOME.json'] is None:
                     signature = current_signature(job)
                 present = {name for name, value in signature if value is not None}
+                if inventory is not None and not present.intersection(('OUTCOME.json', 'LAUNCH.json')):
+                    continue
                 if not present.intersection(('REQUEST.json', 'LAUNCH.json', 'OUTCOME.json')):
                     continue
                 stats['scanned_jobs'] += 1
@@ -1155,6 +1229,8 @@ class HistoryCache:
                             cached = _unpack(saved[2])
                         else:
                             def read_payload():
+                                if row_id in payloads:
+                                    return payloads.pop(row_id)
                                 row = self._read_optional(lambda: self.db.execute(
                                     'SELECT payload FROM evidence WHERE rowid=? AND job=? AND signature=? AND context=?',
                                     (row_id, key, saved[0], saved[1])).fetchone())
@@ -1179,7 +1255,7 @@ class HistoryCache:
                         refused.append(dict(job=str(job), reason='NO_REQUEST'))
                         continue
                     cached = dict(request=request, record=None)
-                    if signature != current_signature(job):
+                    if inventory is None and signature != current_signature(job):
                         refused.append(dict(job=str(job), reason='HISTORY_CHANGED_DURING_VALIDATION'))
                         continue
                     save(key, signature, '', cached)
@@ -1299,17 +1375,20 @@ class HistoryCache:
                                 continue
                             updated = True
                         stats['evidence'].append(cached['provenance'])
-                    if hit and record_reuse is not None:
-                        record_reuse(job)
-                    if updated:
-                        save(key, signature, context, cached)
                     job_path = str(job.relative_to(executor.root)) if job.is_relative_to(executor.root) else str(job)
                     began = time.monotonic()
                     cost = None if candidate['prices'] is None else O.cost(proposal['vector'], candidate['prices'])
                     timings['cost_seconds'] += time.monotonic() - began
-                    known[(cid, proposal['vector'])] = dict(record, job=job_path, source='PRIOR_ROUND_JOB', cost=cost)
+                    publication = (job, key, signature, context, cached, updated, hit,
+                                   (cid, proposal['vector']),
+                                   dict(record, job=job_path, source='PRIOR_ROUND_JOB', cost=cost))
+                    if inventory is not None:
+                        verified.append(publication)
+                    else:
+                        publish_record(*publication)
                 except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
                     refused.append(dict(job=str(job), reason='HISTORY_METADATA_ERROR:' + str(exc)))
+            publish_verified()
             if stats['interrupted']:
                 for _, future in pending.values():
                     future.cancel()

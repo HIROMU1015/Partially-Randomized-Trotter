@@ -1822,16 +1822,37 @@ def own_price_comparison(candidates, vectors):
     return rows
 
 
-def jsonable(value):
-    if isinstance(value, Fraction):
-        portable = max(len(str(abs(value.numerator))), len(str(value.denominator))) > 1000
-        to = str if portable else int  # very long exact bounds stay readable by default JSON parsers (as in C)
-        return dict(numerator=to(value.numerator), denominator=to(value.denominator), display=display(enc(value)))
-    if isinstance(value, dict):
-        return {str(k): jsonable(v) for k, v in value.items() if k != 'generated_configuration' and (k not in ('prices', 'candidate') or not isinstance(v, (list, dict)))}
-    if isinstance(value, (list, tuple)):
-        return [jsonable(v) for v in value]
-    return value
+def jsonable(value, *, fraction_cache=None):
+    previous = {} if fraction_cache is None else fraction_cache
+    current = {}
+
+    def convert(item):
+        if isinstance(item, Fraction):
+            n, d = item.numerator, item.denominator
+            bits = max(n.bit_length(), d.bit_length())
+            # 10**1000 has 3322 bits. Only its boundary needs an exact test.
+            portable = bits > 3322 or (bits == 3322 and max(abs(n), d) >= 10**1000)
+            if not portable:
+                return dict(numerator=n, denominator=d, display=display(item))
+            key = n, d
+            encoded = current.get(key) or previous.get(key)
+            if encoded is None:
+                encoded = str(n), str(d), display(item)
+            current[key] = encoded
+            return dict(numerator=encoded[0], denominator=encoded[1], display=encoded[2])
+        if isinstance(item, dict):
+            return {str(k): convert(v) for k, v in item.items() if k != 'generated_configuration'
+                    and (k not in ('prices', 'candidate') or not isinstance(v, (list, dict)))}
+        if isinstance(item, (list, tuple)):
+            return [convert(v) for v in item]
+        return item
+
+    converted = convert(value)
+    if fraction_cache is not None:
+        # Retain the last checkpoint's working set without growing over runs.
+        fraction_cache.clear()
+        fraction_cache.update(current)
+    return converted
 
 
 def scope_absolute_kappa(context, problem, *, recovery_ids=()):
@@ -2025,9 +2046,18 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             first_ready = set(search.get('prior_history_first_ready', ()))
             boundary_ready = (ex.width_boundary_candidates(c['configuration_id'] for c in initial_ready)
                               if width_boundary_adoption else set())
-            if first_ready or boundary_ready:
+            sizes = {}
+            if history_io is not None and budget is None:
+                # Set up one small cohort at a time. Prefer series with a
+                # shorter receipt history within the same priority tier, so
+                # a large replay does not use the first I/O lanes of a new
+                # slice. The inventory only orders work; prior_records still
+                # validates the full history for every selected series.
+                sizes = inventory.candidate_history_sizes(Path(base)/'jobs'/name for base in ex.prior_run_dirs)
+            if first_ready or boundary_ready or sizes:
                 initial_ready.sort(key=lambda c: (c['configuration_id'] not in boundary_ready,
-                    c['configuration_id'] not in first_ready and c.get('source_configuration_id') not in first_ready))
+                    c['configuration_id'] not in first_ready and c.get('source_configuration_id') not in first_ready,
+                    sizes.get(c['configuration_id'], 0)))
             streamed = {id(c) for c in initial_ready}
             cands = [c for c in cands if id(c) not in streamed]
         start = initial if isinstance(initial, str) else initial.get(name, [])

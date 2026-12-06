@@ -572,6 +572,29 @@ def test_resume_publication_skips_only_intact_hardlinks(tmp_path, monkeypatch):
     assert (job/'raw.json').samefile(stage/'raw.json')
 
 
+def test_exact_checkpoint_encoding_reuses_the_previous_snapshot(monkeypatch):
+    from fractions import Fraction
+    from trottertracks import rpe_method_optimizer as optimizer
+
+    ordinary = Fraction(10**1000 - 1)
+    long = Fraction(-1, 10**1000)
+    other = Fraction(1, 10**1000 + 1)
+    cache = {}
+    display = Mock(wraps=optimizer.display)
+    monkeypatch.setattr(optimizer, 'display', display)
+    first = optimizer.jsonable([ordinary, long, long], fraction_cache=cache)
+    assert first[0]['numerator'] == ordinary.numerator
+    assert first[1] == first[2] == dict(numerator='-1', denominator=str(long.denominator), display='-0.00')
+    assert display.call_count == 2
+
+    first[1]['display'] = 'changed by caller'
+    second = optimizer.jsonable([long, other], fraction_cache=cache)
+    assert second[0]['display'] == '-0.00'
+    assert display.call_count == 3
+    optimizer.jsonable([other], fraction_cache=cache)
+    assert set(cache) == {(other.numerator, other.denominator)}
+
+
 def test_history_journal_compacts_snapshot_and_preserves_interrupted_branch(tmp_path):
     import pytest
     from trottertracks.rpe_width_checkpoint import HistoryJournal

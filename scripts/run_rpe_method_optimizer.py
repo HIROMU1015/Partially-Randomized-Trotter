@@ -551,7 +551,7 @@ def slim(value, *, bound_cache=None):
     used_bounds = set()
 
     @lru_cache(maxsize=4096)
-    def encoded(numerator, denominator):
+    def encoded(numerator, denominator, *, normalized=False):
         # Normalize the saved form exactly once per distinct rational.
         token = None
         if bound_cache is not None:
@@ -571,7 +571,10 @@ def slim(value, *, bound_cache=None):
                 used_bounds.add(token)
                 if token in bound_cache:
                     return bound_cache[token]
-        result = rational(Fraction(int(numerator), int(denominator)))
+        if normalized:
+            result = long_interval(numerator, denominator)
+        else:
+            result = rational(Fraction(int(numerator), int(denominator)))
         if token is not None and isinstance(result, dict):
             bound_cache[token] = result
         return result
@@ -581,15 +584,18 @@ def slim(value, *, bound_cache=None):
         args = (numerator < 0, *_decimal_parts(abs(numerator), denominator, 30))
         return _decimal_text(*args, False), _decimal_text(*args, True)
 
+    def long_interval(numerator, denominator):
+        lo, hi = long_bounds(numerator, denominator)
+        return dict(lower_30=lo, upper_30=hi, exact='OMITTED_SEE_JOB_OUTCOME_JSON')
+
     def rational(x):
         if abs(x.numerator) < limit and x.denominator < limit:
             return x
-        lo, hi = long_bounds(x.numerator, x.denominator)
-        return dict(lower_30=lo, upper_30=hi, exact='OMITTED_SEE_JOB_OUTCOME_JSON')
+        return long_interval(x.numerator, x.denominator)
 
     def convert(item):
         if isinstance(item, Fraction):
-            return (encoded(item.numerator, item.denominator) if bound_cache is not None
+            return (encoded(item.numerator, item.denominator, normalized=True) if bound_cache is not None
                     and (abs(item.numerator) >= limit or item.denominator >= limit) else rational(item))
         if isinstance(item, dict):
             if ('numerator' in item and 'denominator' in item
