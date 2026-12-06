@@ -22,8 +22,8 @@ from trottertracks.rpe_hchain_mapper import H4_SIGNAL_ADAPTER_FILES
 from trottertracks.rpe_q3_evaluation import validate_prepared_signal
 
 PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort","pr_df_price_lowering",
-             "verified_saved_preparations","provider_contract","price_input_sources","preparation_validation",
-             "startup_git_inputs")
+             "verified_saved_preparations","saved_preparation_export","provider_contract","price_input_sources",
+             "preparation_validation","startup_git_inputs")
 
 
 def _read(path):
@@ -39,10 +39,8 @@ def _positive_end(run):
         return False
 
 
-def _matching_packet(packet, plan, *, validation_upgrade=False):
-    fields = PLAN_FIELDS
-    if validation_upgrade and 'preparation_validation' not in packet:
-        fields = tuple(key for key in fields if key != 'preparation_validation')
+def _matching_packet(packet, plan, *, preparation_additions):
+    fields = [key for key in PLAN_FIELDS if key in packet or key not in preparation_additions]
     return {k: packet[k] for k in fields if k in packet} == {k: plan[k] for k in fields if k in plan}
 
 
@@ -690,22 +688,21 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
     stopped = getattr(executor, '_user_stop_requested', lambda: False)
     current_fixed = None
 
-    def predecessor_validation_sha(prior):
+    def predecessor_upgrade(prior):
         nonlocal current_fixed
-        if not validation.enabled(plan):
-            return None
         try:
             previous = _read(prior/'ROUND.json')['hchain']
             if previous['plan']['sha256'] == settings['plan']['sha256']:
-                return None
+                return None, {}
             if current_fixed is None:
                 from trottertracks.rpe_hchain_scope import fixed_plan
                 _, current_fixed = fixed_plan(settings)
-            if validation.fixed_validation_upgrade(previous, settings, current_fixed):
-                return previous['plan']['sha256']
+            additions = validation.fixed_preparation_additions(previous, settings, current_fixed)
+            if additions:
+                return previous['plan']['sha256'], additions
         except (OSError, ValueError, KeyError, TypeError):
             pass
-        return None
+        return None, {}
 
     def publish_staged(source_cache):
         nonlocal reused
@@ -755,7 +752,7 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
         if not terminal_pbs and wal.is_file() and wal.stat().st_size:
             rejected['LIVE_WAL']+=1;continue  # immutable SQLite must not ignore committed WAL rows
         old=ArtifactCache(root)
-        validation_sha = predecessor_validation_sha(prior)
+        compatible_sha, additions = predecessor_upgrade(prior)
         last_packet_sha = None
         packet = None
         for record in _accepted_rows(db, stages, terminal_pbs=terminal_pbs):
@@ -779,7 +776,7 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 if ('--spectral-signals' in command)!=(stage=='signal' and bool(settings.get('spectral_signals'))):
                     rejected['SPECTRAL_SIGNALS_DIFFERS']+=1;continue
                 fixed_sha = json.loads(row['contract'])['evaluation'].get('fixed_plan_sha256')
-                upgrade = validation_sha is not None and fixed_sha == validation_sha
+                upgrade = compatible_sha is not None and fixed_sha == compatible_sha
                 if (digest(request)!=row['request_sha256'] or
                         (fixed_sha != settings['plan']['sha256'] and not upgrade) or
                         prep['source']!=settings['provider_source'] or
@@ -799,7 +796,7 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                         rejected['PACKET_MISSING'] += 1
                         continue
                     last_packet_sha = packet_sha
-                if not _matching_packet(packet, plan, validation_upgrade=upgrade):
+                if not _matching_packet(packet, plan, preparation_additions=additions if upgrade else {}):
                     rejected['PACKET_DIFFERS'] += 1
                     continue
                 matching=[];present=False

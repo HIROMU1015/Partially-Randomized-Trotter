@@ -14,14 +14,14 @@ import pytest
 from rpe_hchain_preparation_reuse import reuse_prior_leaves
 from rpe_hchain_reporting import intermediate_report
 from run_rpe_hchain_preparation import preparation_request
-from trottertracks.rpe_hchain_preparation_validation import SIGNAL_RANGE_HOLD, bind_plan
+from trottertracks.rpe_hchain_preparation_validation import SIGNAL_RANGE_HOLD, bind_plan, legacy_preparation_declarations
 from trottertracks.rpe_preparation_artifacts import ArtifactCache
 from trottertracks.rpe_q3_coordinator import digest
 
 
 def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports=False, retired_diagnostic=False,
             extra_leaf=False, split_batches=False, mismatched_profile=False, leaf_override=None,
-            validation_upgrade=False, h4_adapter=None, partial_signal=None):
+            validation_upgrade=False, legacy_h68=None, h4_adapter=None, partial_signal=None):
     prior=tmp_path/'prior';run=tmp_path/'new';prior.mkdir();run.mkdir()
     for name in ('LAUNCH.json','EXIT.json'):
         (prior/name).write_text(json.dumps({'invocation_id':'ended'}))
@@ -39,6 +39,11 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
                                          packages={'numpy':'1.26.4', 'qiskit':'1.3.0'})
     if partial_signal:
         plan = bind_plan(plan)
+    if legacy_h68:
+        plan = bind_plan(plan)
+        plan['binding']['system'] = plan['scope']['system'] = legacy_h68
+        if legacy_h68 == 'H8':
+            plan['verified_saved_preparations'] = {'1': {'saved': 'f'*64, 'scoped': 'e'*64}}
     batch = [cell, another] if extra_leaf else [cell]
     packet=dict(plan,cases=[dict(rounds=batch)] if stage=='signal' else [],
                 designs=[] if stage=='signal' else [dict(anchors=batch,holdout=None)])
@@ -179,7 +184,39 @@ def test_validation_upgrade_reuses_only_compatible_verified_leaves(tmp_path, sta
         assert not (run/name).exists()
 
 
-def test_validation_upgrade_restores_pbs_q3_under_its_original_owner(tmp_path, monkeypatch):
+@pytest.mark.parametrize('system,stage,change', [
+    ('H6','signal',None), ('H6','signal','phase'), ('H8','signal',None), ('H8','compile',None),
+    ('H8','signal','phase'), ('H8','signal','phase_type'), ('H8','compile','archive'),
+    ('H8','compile','archive_hash'), ('H8','compile','owner'), ('H8','signal','different_kernel'),
+])
+def test_existing_preparation_defaults_preserve_accepted_leaves(tmp_path, system, stage, change):
+    executor, original, settings, run, _, name, manifest, old, _ = fixture(
+        tmp_path, stage=stage, validation_upgrade=True, legacy_h68=system)
+    plan = dict(original, **legacy_preparation_declarations(original))
+    if change in ('phase', 'phase_type'):
+        plan['signal_phase_cache_policy'] = dict(phase_keys={'2nd': 1, '4th': 2, '4th(m5_best)': 6},
+                                                 phase_key_limit=32.0 if change == 'phase_type' else 31)
+    if change == 'archive':
+        plan['saved_preparation_export']['path'] = 'other.json'
+    if change == 'archive_hash':
+        plan['verified_saved_preparations'] = {'1': {'saved': '0'*64, 'scoped': 'e'*64}}
+    if change == 'owner':
+        plan['owner'] = 'changed-owner'
+    if change == 'different_kernel':
+        settings['spectral_signals'] = True
+    fixed = run/'PLAN.json'
+    fixed.write_text(json.dumps(plan))
+    settings['plan'] = dict(path=str(fixed), sha256=hashlib.sha256(fixed.read_bytes()).hexdigest())
+    assert reuse_prior_leaves(executor, plan, settings, {stage: 1}, run) == int(change is None)
+    if change is None:
+        assert (run/name).samefile(old.path(manifest[name]))
+        assert not (run/'distributed/QUEUE.sqlite3').exists()
+    else:
+        assert not (run/name).exists()
+
+
+@pytest.mark.parametrize('upgrade', ['validation', 'defaults', 'legacy_defaults', 'both'])
+def test_preparation_upgrade_restores_pbs_q3_under_its_original_owner(tmp_path, monkeypatch, upgrade):
     import rpe_hchain_pbs_history as history
     from trottertracks.rpe_hchain_preparation_validation import bind_plan
 
@@ -187,6 +224,10 @@ def test_validation_upgrade_restores_pbs_q3_under_its_original_owner(tmp_path, m
     predecessor.mkdir()
     original = dict(owner='fixed-owner', target=-1, binding={'system':'H8'}, scope={'system':'H8'},
                     cases=[{'method':'PR_DF','id':'recorded'}])
+    if upgrade == 'defaults':
+        original = bind_plan(original)
+    if upgrade != 'validation':
+        original['verified_saved_preparations'] = {'7': {'saved': 'a'*64, 'scoped': 'b'*64}}
 
     def fixed(path, plan):
         path.write_text(json.dumps(plan))
@@ -199,7 +240,9 @@ def test_validation_upgrade_restores_pbs_q3_under_its_original_owner(tmp_path, m
     read_checkpoints = []
     monkeypatch.setattr(history, 'AdaptiveCases', lambda plan, seeds, worker, path, sha, **kw:
                         read_checkpoints.append(sha))
-    plan = bind_plan(original)
+    plan = original if upgrade == 'legacy_defaults' else bind_plan(original)
+    if upgrade != 'validation':
+        plan = dict(plan, **legacy_preparation_declarations(plan))
     settings = dict(old, plan=fixed(tmp_path/'PLAN.json', plan), pbs_q3_predecessors=[{}])
     sources = list(history.predecessors(settings, plan, None))
     assert len(sources) == 1 and read_checkpoints == [old['plan']['sha256']]

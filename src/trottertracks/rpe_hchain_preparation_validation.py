@@ -1,5 +1,6 @@
 """Common receipt validation for newly prepared H-chain scopes."""
 from functools import wraps
+import json
 import re
 
 
@@ -41,6 +42,20 @@ def saved_preparation_archive(plan):
     return dict(archive, hashes={str(prefix): value['saved'] for prefix, value in saved.items()})
 
 
+def legacy_preparation_declarations(plan):
+    """Fields a fixed H6/H8 PLAN can add without changing its effective settings."""
+    if plan['scope']['system'] not in ('H6', 'H8'):
+        return {}
+    declarations = {}
+    contract = plan.get('provider_contract') or {}
+    if 'signal_phase_cache_policy' not in plan and 'signal_phase_cache_policy' not in contract:
+        declarations['signal_phase_cache_policy'] = legacy_signal_phase_cache_policy(plan)
+    if 'saved_preparation_export' not in plan and declared_saved_preparation_export(plan) is None:
+        if archive := saved_preparation_archive(plan):
+            declarations['saved_preparation_export'] = {key: value for key, value in archive.items() if key != 'hashes'}
+    return declarations
+
+
 def enabled(plan):
     value = plan.get('preparation_validation')
     if value not in (None, COMMON):
@@ -55,14 +70,22 @@ def bind_plan(plan):
     return dict(plan, preparation_validation=COMMON)
 
 
-def fixed_validation_upgrade(previous, current, current_plan):
-    """Allow an ended predecessor only when the verified PLAN adds this check."""
+def fixed_preparation_additions(previous, current, current_plan):
+    """Identify a verified upgrade limited to validation and existing defaults."""
     from .rpe_hchain_scope import fixed_plan
 
-    if not enabled(current_plan) or previous['plan']['sha256'] == current['plan']['sha256']:
-        return False
+    if previous['plan']['sha256'] == current['plan']['sha256']:
+        return {}
+    common_validation = enabled(current_plan)
     _, original = fixed_plan(previous)
-    return 'preparation_validation' not in original and bind_plan(original) == current_plan
+    additions = {key: value for key, value in legacy_preparation_declarations(original).items() if key in current_plan}
+    # Compare these JSON values strictly, including the types of phase limits and weights.
+    if any(json.dumps(current_plan[key], sort_keys=True) != json.dumps(value, sort_keys=True)
+           for key, value in additions.items()):
+        return {}
+    if common_validation and 'preparation_validation' not in original:
+        additions['preparation_validation'] = COMMON
+    return additions if dict(original, **additions) == current_plan else {}
 
 
 def compatible_fixed_plan(previous, current, *, current_plan=None):
@@ -79,7 +102,7 @@ def compatible_fixed_plan(previous, current, *, current_plan=None):
         return False
     if current_plan is None:
         _, current_plan = fixed_plan(current)
-    return fixed_validation_upgrade(previous, current, current_plan)
+    return bool(fixed_preparation_additions(previous, current, current_plan))
 
 
 def price_counts(plan, cell, receipt, index):

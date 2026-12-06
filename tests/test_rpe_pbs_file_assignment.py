@@ -1426,13 +1426,16 @@ def test_single_allocation_resume_with_different_cpu_and_ram(tmp_path, monkeypat
     assert (second.part/'technical-stop-history').is_dir()
 
 
-@pytest.mark.parametrize('upgrade', [False, True])
+@pytest.mark.parametrize('upgrade', ['none', 'validation', 'defaults'])
 def test_successor_checks_started_siblings_and_ancestor_packages(tmp_path, upgrade):
     import sqlite3
     from rpe_hchain_pbs_history import check_predecessor_coverage
-    from trottertracks.rpe_hchain_preparation_validation import bind_plan
+    from trottertracks.rpe_hchain_preparation_validation import bind_plan, legacy_preparation_declarations
 
     original = dict(binding={'system':'H8'}, scope={'system':'H8'}, cases=[{'id':'seed'}])
+    if upgrade == 'defaults':
+        original = bind_plan(original)
+        original['verified_saved_preparations'] = {'7': {'saved': 'a'*64, 'scoped': 'b'*64}}
     fixed_source = tmp_path/'fixed.json'
     put(fixed_source, original)
     settings = dict(plan=dict(path=str(fixed_source), sha256=hashlib.sha256(fixed_source.read_bytes()).hexdigest()),
@@ -1460,9 +1463,12 @@ def test_successor_checks_started_siblings_and_ancestor_packages(tmp_path, upgra
     previous = make_parent('second',[older])
     successor = dict(settings,pbs_continuation_parent=previous,pbs_q3_predecessors=[previous],
         pbs_preparation_predecessors=[dict(previous,package='b'),dict(older,package='b')])
-    if upgrade:
+    if upgrade != 'none':
         fixed_target = tmp_path/'updated.json'
-        put(fixed_target, bind_plan(original))
+        updated = bind_plan(original)
+        if upgrade == 'defaults':
+            updated = dict(updated, **legacy_preparation_declarations(updated))
+        put(fixed_target, updated)
         successor['plan'] = dict(path=str(fixed_target), sha256=hashlib.sha256(fixed_target.read_bytes()).hexdigest())
     with pytest.raises(ValueError,match='Missing ancestor'):
         check_predecessor_coverage(successor)
@@ -1473,10 +1479,10 @@ def test_successor_checks_started_siblings_and_ancestor_packages(tmp_path, upgra
         check_predecessor_coverage(successor)
 
 @pytest.mark.parametrize('fleet', [False, True])
-@pytest.mark.parametrize('upgrade', [False, True])
+@pytest.mark.parametrize('upgrade', ['none', 'validation', 'defaults'])
 def test_new_plan_binds_known_parent_with_empty_predecessor_lists(tmp_path, monkeypatch, fleet, upgrade):
     from trottertracks.rpe_pbs_offline import prepare_plan, restrict_round, digest
-    from trottertracks.rpe_hchain_preparation_validation import bind_plan
+    from trottertracks.rpe_hchain_preparation_validation import bind_plan, legacy_preparation_declarations
     from rpe_hchain_pbs_history import check_predecessor_coverage
     read_fixed_plan = rpe_hchain_scope.fixed_plan
     run, _, _ = prepared(tmp_path, monkeypatch)
@@ -1484,14 +1490,20 @@ def test_new_plan_binds_known_parent_with_empty_predecessor_lists(tmp_path, monk
     settings = spec['hchain']['pbs_offline_search']
     _, original = rpe_hchain_scope.fixed_plan(spec['hchain'])
     original['scope']['system'] = original['binding']['system']
+    if upgrade == 'defaults':
+        original = bind_plan(original)
+        original['verified_saved_preparations'] = {'7': {'saved': 'a'*64, 'scoped': 'b'*64}}
     monkeypatch.setattr(rpe_hchain_scope, 'fixed_plan', read_fixed_plan)
     fixed_source = tmp_path/'fixed.json'
     put(fixed_source, original)
     source = dict(path=str(fixed_source), sha256=hashlib.sha256(fixed_source.read_bytes()).hexdigest())
     spec['hchain']['plan'] = source
-    if upgrade:
+    if upgrade != 'none':
         fixed_target = tmp_path/'updated.json'
-        put(fixed_target, bind_plan(original))
+        updated = bind_plan(original)
+        if upgrade == 'defaults':
+            updated = dict(updated, **legacy_preparation_declarations(updated))
+        put(fixed_target, updated)
         spec['hchain']['plan'] = dict(path=str(fixed_target), sha256=hashlib.sha256(fixed_target.read_bytes()).hexdigest())
     pbs = spec['executor']['distributed']['pbs']
     parent = tmp_path/'previous'
