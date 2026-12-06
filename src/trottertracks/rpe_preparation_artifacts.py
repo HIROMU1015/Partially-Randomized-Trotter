@@ -477,6 +477,7 @@ class ArtifactCache:
 
 
 HCHAIN_CAS_INPUTS = 'HCHAIN_Q3_CAS_V1'
+H6_INLINE_STORAGE_ADAPTER = '7b06585b200edcc064917385d693ea992796d73c'
 HCHAIN_Q3_NAMES = ('configuration', 'signal_packet', 'registered_prices')
 
 
@@ -528,6 +529,23 @@ def resolve_hchain_q3(request, profile):
             raise ValueError('H-chain Q3 input artifacts not available')
         request['hchain_input_cache'] = str(cache.root)
     return request
+
+
+def inline_hchain_q3(request):
+    """Give a fixed inline reader the verified CAS bytes without writing a copy."""
+    hashes = hchain_q3_hashes(request)
+    if not hashes:
+        return request
+    cache = Path(request['hchain_input_cache'])
+    bundle = {}
+    for name, sha in hashes.items():
+        raw = (cache/sha[:2]/sha).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != sha:
+            raise ValueError('Cached H-chain Q3 input SHA differs: '+name)
+        bundle[name] = dict(sha256=sha, json=raw.decode('utf-8'))
+    route = dict(request['route'], configurations={request['configuration_id']: bundle})
+    route.pop('input_storage')
+    return dict(request, route=route)
 
 
 def input_manifest(request):

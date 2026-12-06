@@ -63,6 +63,21 @@ def fixed_scope(tmp_path):
                       provider_source=dict(commit="fixture", files={}), assets={"controller_path": "fixture"})
 
 
+@pytest.mark.parametrize('system', ['H6', 'H8'])
+def test_fixed_h68_reuses_coarse_order_without_changing_the_plan(tmp_path, system):
+    from trottertracks.rpe_pbs_offline import FIXED_H68_PROVIDER
+    plan, settings = fixed_scope(tmp_path)
+    plan['scope']['system'] = system
+    settings['provider_source']['commit'] = FIXED_H68_PROVIDER
+    priority = {case['id']: index for index, case in enumerate(plan['cases'])}
+    worker = SimpleNamespace(coarse_priorities=Mock(return_value=priority))
+    ordered = hchain.prioritize_fixed_h68(plan, settings, worker)
+    assert ordered['exploration_priority'] == priority
+    assert plan == {k:v for k,v in ordered.items() if k != 'exploration_priority'}
+    assert hchain.prioritize_fixed_h68(ordered, settings, worker) is ordered
+    worker.coarse_priorities.assert_called_once_with(dict(plan['scope'], methods=['FULL_PF']), plan['cases'])
+
+
 def test_older_hchain_run_cannot_resume_over_later_unresolved_owner(tmp_path, monkeypatch):
     _, options = fixed_scope(tmp_path)
     options['pbs_nodes']=0

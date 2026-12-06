@@ -1117,19 +1117,23 @@ def verify_q3_storage_adapter(profile, problem, spec):
 
 # This pinned H8 provider already implements a two-axis fork using the
 # reserved CPU slot; no change to compiler, path seeds or fixed provider.
-_H8_PARALLEL_PRICE_SOURCE = '9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
+FIXED_H68_PROVIDER = '9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
+_H8_PARALLEL_PRICE_SOURCE = FIXED_H68_PROVIDER
+
+
+def uses_fixed_h68_provider(settings, system):
+    return (system in ('H6', 'H8')
+            and (settings.get('provider_source') or {}).get('commit') == FIXED_H68_PROVIDER)
 
 
 def h8_parallel_compile_profile(problem, spec, selected):
-    binding=(spec.get('hchain') or {}).get('provider_source')
-    if (problem.get('problem',{}).get('system') not in ('H6','H8') or not isinstance(binding,dict)
-            or binding.get('commit')!=_H8_PARALLEL_PRICE_SOURCE):
+    if not uses_fixed_h68_provider(spec.get('hchain') or {}, problem.get('problem', {}).get('system')):
         return
     if (selected.get('slot_policy') or {}).get('resource_limits',{}).get('cpu_count',0)<2:
         return
     for rule in selected.get('preparation_profiles',()):
         if (rule.get('provider')=='HCHAIN_SCOPED' and rule.get('stage')=='compile'
-                and rule.get('source_commit')==_H8_PARALLEL_PRICE_SOURCE
+                and rule.get('source_commit')==FIXED_H68_PROVIDER
                 and rule.get('profile',{}).get('task_cpu_count')==1):
             rule['profile']['task_cpu_count']=2
 
@@ -1139,11 +1143,22 @@ def migrate_h8_parallel_compile_profile(old, new):
     for a,b in zip(old.get('preparation_profiles',()),new.get('preparation_profiles',())):
         if (a.get('provider')==b.get('provider')=='HCHAIN_SCOPED'
                 and a.get('stage')==b.get('stage')=='compile'
-                and a.get('source_commit')==b.get('source_commit')==_H8_PARALLEL_PRICE_SOURCE
+                and a.get('source_commit')==b.get('source_commit')==FIXED_H68_PROVIDER
                 and a.get('profile',{}).get('task_cpu_count')==1
                 and b.get('profile',{}).get('task_cpu_count')==2
                 and dict(a['profile'],task_cpu_count=2)==b['profile']):
             a['profile']['task_cpu_count']=2
+
+
+def fixed_h68_storage_bridge(update):
+    if update['route_kind'] != 'hchain_scoped_q3':
+        return False
+    try:
+        from ._pipeline_preparation_artifacts import H6_INLINE_STORAGE_ADAPTER
+    except ImportError:
+        from .rpe_preparation_artifacts import H6_INLINE_STORAGE_ADAPTER
+    return (update['adapter_manifest']['commit'] == H6_INLINE_STORAGE_ADAPTER
+            and 'scripts/rpe_hchain_q3.py' in update['adapter_manifest']['files'])
 
 
 def part_documents(plan, part, profile, path):
@@ -1210,6 +1225,14 @@ def part_documents(plan, part, profile, path):
             restore_h4_large_shot_pf_adapter(problem,spec,selected)
             if (profile.get('pbs') or {}).get('library_threads',1)==1:
                 h8_parallel_compile_profile(problem,spec,selected)
+            if uses_fixed_h68_provider(spec.get('hchain') or {}, problem.get('problem', {}).get('system')):
+                # The executor drains its own tasks. A previous owner is
+                # reconciled by the keeper and the fixed queue on resume.
+                spec['executor']['wait_for_running_jobs'] = False
+                cpu = selected.get('q3_cpu_policy') or {}
+                if cpu.get('independent_auto') is True:
+                    cpu.pop('classes', None)
+                    cpu.pop('from_dp_workers', None)
         if adapter := overlay.get('q3_adapter'):
             # A separately pinned historical adapter may only accept inline JSON.
             distributed.pop('hchain_cas_inputs', None)
@@ -1223,6 +1246,8 @@ def part_documents(plan, part, profile, path):
             if common_root is None:
                 raise ValueError('Q3 storage update requires the common controller')
             bind_q3_storage_adapter(selected, storage_adapter)
+            if fixed_h68_storage_bridge(storage_adapter):
+                distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
         if selected.get('storage_limit') and nested.get('independent_storage_sample'):
             selected['storage_limit']['parent_compute_sample'] = nested['independent_storage_sample']
             if overlay.get('worker_script'):
@@ -2411,6 +2436,10 @@ class OfflineSearch:
                     if 'host_eligibility' not in settings:
                         settings['host_eligibility'] = {'schema':'RPE_Q3_HOST_ELIGIBILITY_V1','jobs':{}}
                     current = data['executor']['distributed']
+                    if (data['executor'].get('wait_for_running_jobs') is False
+                            and uses_fixed_h68_provider(spec.get('hchain') or {}, problem.get('problem', {}).get('system'))
+                            and common_controller_root(self.plan, self.profile) is not None):
+                        migrated['executor']['wait_for_running_jobs'] = False
                     # Same-node queue supply only changes how existing
                     # eligible work is fed to workers, not its science.
                     for key in ('controller_parallel', 'controller_queue_first', 'live_ready_refill',
@@ -2510,6 +2539,9 @@ class OfflineSearch:
                     if storage_adapter:
                         bind_q3_storage_adapter(settings['local_worker'], storage_adapter)
                         bind_q3_storage_adapter(settings['preparation_profiles']['local'], storage_adapter)
+                        if fixed_h68_storage_bridge(storage_adapter):
+                            for key in ('hchain_cas_inputs', 'hchain_compressed_proof'):
+                                settings[key] = current[key]
                     if migrated == data:
                         archive = path/'technical-stop-history'/('ROUND.before-transport-'+digest(previous)[:12]+'.json')
                         archive.parent.mkdir(exist_ok=True)

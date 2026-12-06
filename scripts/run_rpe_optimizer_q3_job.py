@@ -1142,15 +1142,45 @@ def run_pinned_prdf_adapter(entry, args):
 
 def run_fixed_adapter(commit, entry, args):
     """Run the selected adapter in the same process with its original request."""
-    if commit in ('06c50ce3628d7ce8b98c0cd04a54eb0c749557c8',
-                  'f67a86291a8a0247f99bd952d7ea0b41ab1a14b9'):
+    import runpy
+
+    artifacts = Path(__file__).resolve().parents[1]/'src/trottertracks/rpe_preparation_artifacts.py'
+    # Loading transport helpers under a separate name leaves the fixed
+    # adapter free to import its scientific package from the risk checkout.
+    transport = runpy.run_path(str(artifacts))
+    prdf = commit in ('06c50ce3628d7ce8b98c0cd04a54eb0c749557c8',
+                      'f67a86291a8a0247f99bd952d7ea0b41ab1a14b9')
+    inline_h6 = commit == transport['H6_INLINE_STORAGE_ADAPTER']
+    if prdf or inline_h6:
         parser = argparse.ArgumentParser(add_help=False)
         parser.add_argument('--request', type=Path, required=True)
         options, _ = parser.parse_known_args(args)
-        kind = json.loads(options.request.read_bytes())['route']['kind']
-        if kind in ('prdf_d2_split', 'prdf_d2_common_entry'):
+        request = json.loads(options.request.read_bytes())
+        route = request['route']
+        if prdf and route['kind'] in ('prdf_d2_split', 'prdf_d2_common_entry'):
             return run_pinned_prdf_adapter(entry, args)
+        if (inline_h6 and route['kind'] == 'hchain_scoped_q3'
+                and route.get('input_storage') == transport['HCHAIN_CAS_INPUTS']):
+            if EVALUATION.request_policy(request) is not None or route.get('price_independent'):
+                raise ValueError('The fixed H6 adapter requires its original evaluation and price contract')
+            return run_pinned_hchain_cas(entry, args, transport['inline_hchain_q3'](request))
     os.execv(sys.executable, [sys.executable, '-B', entry, *args])
+
+
+def run_pinned_hchain_cas(entry, args, request):
+    """Decode transport only; let the original H6 adapter evaluate and write proofs."""
+    import runpy
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--mode', choices=('execute', 'dry-check', 'collect'), required=True)
+    options, _ = parser.parse_known_args(args)
+    scoped = Path(entry).resolve(strict=True).with_name('rpe_hchain_q3.py')
+    sys.path[0] = str(scoped.parent)
+    output = options.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    stage(output, 'JOB_START', mode=options.mode, kind='hchain_scoped_q3', pid=os.getpid())
+    return runpy.run_path(str(scoped))['run'](request, output, options.mode)
 
 
 if __name__ == '__main__':

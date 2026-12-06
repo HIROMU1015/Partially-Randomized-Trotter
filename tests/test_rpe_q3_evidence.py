@@ -1,6 +1,7 @@
 """Artificial Q3 artifacts through the ordinary worker adapter and pinned validator."""
 from contextlib import nullcontext, redirect_stdout
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
@@ -104,6 +105,48 @@ raise SystemExit({'dry-check': 0, 'execute': 2, 'collect': 3}[mode])
                                  '--mode', mode, '--request', str(request)], capture_output=True)
         assert (result.returncode, result.stdout, result.stderr) == (status, original, b'')
     assert request.read_bytes() == original
+
+
+@pytest.mark.parametrize('mode', ['dry-check', 'execute', 'collect'])
+def test_h6_fixed_adapter_reads_cas_without_rewriting_the_request(tmp_path, mode):
+    import runpy
+
+    entry = tmp_path/'run_rpe_optimizer_q3_job.py'
+    entry.touch()
+    (tmp_path/'rpe_hchain_q3.py').write_text('''
+import json
+def run(request, output, mode):
+    assert 'input_storage' not in request['route']
+    (output/'SEEN.json').write_text(json.dumps([request['route']['configurations']['case'], mode]))
+    return 0
+''')
+    cache = tmp_path/'objects'
+    bundle, inline = {}, {}
+    for name in ('configuration', 'signal_packet', 'registered_prices'):
+        raw = f'{{ "kind": "{name}" }}\n'.encode()
+        sha = hashlib.sha256(raw).hexdigest()
+        cached = cache/sha[:2]/sha
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(raw)
+        bundle[name] = dict(sha256=sha)
+        inline[name] = dict(sha256=sha, json=raw.decode())
+    request = tmp_path/'RESOLVED_REQUEST.json'
+    value = dict(configuration_id='case', hchain_input_cache=str(cache), route=dict(
+        kind='hchain_scoped_q3', input_storage='HCHAIN_Q3_CAS_V1', configurations={'case':bundle}))
+    original = json.dumps(value).encode()
+    request.write_bytes(original)
+    out = tmp_path/'out'
+    args = ['--mode', mode, '--request', str(request), '--output', str(out)]
+    artifacts = runpy.run_path(str(ROOT/'src/trottertracks/rpe_preparation_artifacts.py'))
+    command = [sys.executable, '-B', A.__file__, '--fixed-adapter', artifacts['H6_INLINE_STORAGE_ADAPTER'],
+               str(entry), *args]
+    subprocess.run(command, capture_output=True, check=True)
+    assert request.read_bytes() == original
+    assert json.loads((out/'SEEN.json').read_text()) == [inline, mode]
+    if mode == 'collect':
+        cached.write_bytes(b'tampered')
+        result = subprocess.run(command, capture_output=True)
+        assert result.returncode != 0 and b'Cached H-chain Q3 input SHA differs' in result.stderr
 
 
 def test_prdf_binding_crosses_modes_only_with_the_same_fixed_request_and_binding(tmp_path):

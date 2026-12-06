@@ -15,6 +15,7 @@ PREPARATION = 'trottertracks/_pipeline_pbs_preparation_batch.py'
 COMMON_MODULES = {
     'trottertracks/rpe_pbs_offline.py': 'rpe_pbs_offline.py',
     'trottertracks/_pbs_storage_report.py': 'rpe_worker_storage.py',
+    'trottertracks/_pipeline_preparation_artifacts.py': 'rpe_preparation_artifacts.py',
 }
 
 

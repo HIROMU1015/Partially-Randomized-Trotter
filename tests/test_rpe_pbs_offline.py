@@ -934,23 +934,37 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
 def test_common_independent_priority_defaults_upgrade_old_round_only(tmp_path, monkeypatch, system):
     from copy import deepcopy
     from trottertracks import rpe_pbs_offline as offline
+    from trottertracks.rpe_pbs_offline import FIXED_H68_PROVIDER
+    from trottertracks.rpe_preparation_artifacts import H6_INLINE_STORAGE_ADAPTER
     plan = independent_fixture(tmp_path/'run')
     plan['problem']['problem']={'system':system}
+    plan['settings']['node_q3_cpu_learning'] = True
     unit = offline.pbs_units(plan)[0]
     fixed = offline.restrict_round(plan, offline.unit_members(plan, unit))
-    fixed['hchain'] = {'case_ids':['fixed-case'], 'saved_price_screen':False}
+    fixed['hchain'] = {'case_ids':['fixed-case'], 'saved_price_screen':False,
+                       'provider_source': {'commit': FIXED_H68_PROVIDER}}
     fixed['methods']=['PR_DF','FULL_PF']
     fixed['max_new_q3_per_method']={'PR_DF':'UNLIMITED','FULL_PF':'UNLIMITED'}
     fixed['executor']['distributed'].update(live_readiness_max_workers=2,
-                                             hchain_cas_inputs=False)
+                                             hchain_cas_inputs=system == 'H8')
+    if system == 'H6':
+        fixed['executor']['wait_for_running_jobs'] = True
     monkeypatch.setattr(offline,'restrict_round',lambda *_:deepcopy(fixed))
     plan['round']['hchain']=deepcopy(fixed['hchain'])
     path=tmp_path/'part';path.mkdir()
     profile=dict(host_id='pbs0',slots=12,dp_workers=7,root='/fixed',pbs={},
                  slot_policy={'initial_slots':12,'max_slots':12,'mode':'auto'})
+    if system == 'H6':
+        files = {'scripts/rpe_hchain_q3.py': 'd'*64}
+        profile.update(adapter_root='/fixed/h6', adapter_manifest=dict(commit='c'*40,files=files),
+                       q3_cpu_policy=dict(classes={'FULL_PF:4':4}, from_dp_workers=7, measurements={}))
     problem, old=offline.part_documents(plan,unit,profile,path)
     atomic(path/'PROBLEM.json',problem);atomic(path/'ROUND.json',old)
     profile['pbs'].update(offline_common_controller=True,worker_source='b'*40,worker_root='/common')
+    if system == 'H6':
+        profile['pbs']['q3_storage_adapter'] = dict(route_kind='hchain_scoped_q3',
+            adapter_manifest=dict(commit=H6_INLINE_STORAGE_ADAPTER, files=files),
+            adapter_root='/fixed/h6-gzip',previous_commit='c'*40)
     _, new=offline.part_documents(plan,unit,profile,path)
     flags=new['executor']['distributed']
     assert flags['live_readiness_max_workers']==8
@@ -959,11 +973,20 @@ def test_common_independent_priority_defaults_upgrade_old_round_only(tmp_path, m
     assert flags['fixed_pf_receipt_pruning'] is True
     assert flags['preparation_time_priority'] is True
     assert flags['q3_incumbent_leverage_methods']==['PR_DF','FULL_PF']
-    assert flags['hchain_cas_inputs'] is False  # keep separately pinned inline transport
+    assert flags['hchain_cas_inputs'] is True
+    assert new['executor']['wait_for_running_jobs'] is False
+    assert flags['local_worker']['q3_cpu_policy']['independent_auto'] is True
+    assert 'classes' not in flags['local_worker']['q3_cpu_policy']
+    if system == 'H6':
+        assert old['executor']['distributed']['hchain_cas_inputs'] is False
+        assert old['executor']['wait_for_running_jobs'] is True
+        assert flags['local_worker']['adapter_manifest']['commit'] == H6_INLINE_STORAGE_ADAPTER
+        assert flags['hchain_compressed_proof'] is True
     assert new['hchain']==old['hchain']
     assert new['max_new_q3_per_method']==old['max_new_q3_per_method']
     search=object.__new__(offline.OfflineSearch)
     search.plan=plan;search.profile=profile;search.independent=True;search.claim=None
+    search.directory=path.parent
     search._entry=lambda:tmp_path/'entry.py';search._recover_fixed_input_failure=lambda *_:None
     search._controller_command=lambda _:['artificial'];search.environment={}
     search.popen=lambda *a,**k:SimpleNamespace()

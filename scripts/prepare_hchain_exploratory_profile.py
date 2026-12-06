@@ -17,9 +17,7 @@ from trottertracks import rpe_hchain_scope as scope
 from trottertracks.rpe_hchain_mapper import adapter_capability_files
 from trottertracks.rpe_hchain_price_lowering import exploratory_plan
 from trottertracks.rpe_hchain_preparation_validation import bind_plan
-
-
-FIXED_PROVIDER = '9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
+from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
 
 
 def prepare(prior, directory, remote_plan, remote_transport):
@@ -27,7 +25,7 @@ def prepare(prior, directory, remote_plan, remote_transport):
     original = old['hchain']
     _, plan = scope.fixed_plan(original)
     system = plan['scope']['system']
-    if (system not in ('H6', 'H8') or original['provider_source']['commit'] != FIXED_PROVIDER
+    if (not uses_fixed_h68_provider(original, system)
             or prior['settings']['mode'] != 'independent'):
         raise ValueError('Use the supported fixed independent H6 or H8 provider')
     if not remote_plan.is_absolute() or not remote_transport.is_absolute():
@@ -42,11 +40,13 @@ def prepare(prior, directory, remote_plan, remote_transport):
         *adapter_capability_files(ROOT, mapper=True, price=True, lowering=True, validate=True)))
     q3 = source_manifest(commit,Q3)
     distributed = deepcopy(old['executor']['distributed'])
+    distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
     pbs = distributed['pbs']
     pbs.update(transport_root=str(remote_transport), transport_source=commit)
     distributed.pop('pbs_offline_search', None)
     offline = deepcopy(prior['settings'])
     offline['common_controller'] = True
+    offline['node_q3_cpu_learning'] = True
     offline['path_map'][str(plan_path)] = str(remote_plan)
     distributed['worker_script'] = str(remote_transport/'scripts/run_rpe_q3_worker.py')
     for worker in pbs['workers']:

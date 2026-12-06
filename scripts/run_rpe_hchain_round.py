@@ -60,6 +60,17 @@ def candidate(plan, case):
     return row
 
 
+def prioritize_fixed_h68(plan, settings, worker):
+    """Apply the fixed provider's coarse-first order without changing PLAN identity."""
+    from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
+    if ('exploration_priority' in plan
+            or not uses_fixed_h68_provider(settings, plan['scope']['system'])):
+        return plan
+    methods = list(dict.fromkeys(case['method'] for case in plan['cases']))
+    priority = worker.coarse_priorities(dict(plan['scope'], methods=methods), plan['cases'])
+    return dict(plan, exploration_priority=priority)
+
+
 def preflight_context(problem, spec, *, run=None):
     scope.provider_root(spec["hchain"])
     plan, cases = selected_plan(spec["hchain"], problem, spec["methods"])
@@ -1427,6 +1438,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             held_results[method] = previous[method]
     search_methods = [method for method in spec['methods'] if method not in held_results]
     provider, worker = load_provider(scope.provider_root(settings), *( [plan["provider_contract"]] if plan.get("provider_contract") else []))
+    plan = prioritize_fixed_h68(plan, settings, worker)
     full_plan = plan
     seed_cases = list(cases)
     adaptive = None
