@@ -8,31 +8,25 @@ from .rpe_q3_evaluation import scoped_horizon
 FORMULAS = ('2nd', '4th', '4th(m5_best)')
 
 
-def plan_choices(choices):
-    """Split a requested range into fixed single-horizon PLAN inputs."""
-    if not isinstance(choices, dict):
-        raise ValueError('Search parameters must be a JSON object')
-    horizons = choices.get('M')
-    if not isinstance(horizons, list):
-        return [(None, choices)]
-    if (not horizons or any(type(m) is not int or m < 0 for m in horizons)
-            or len(set(horizons)) != len(horizons)):
-        raise ValueError('M must list distinct nonnegative integer horizons')
-    return [(f'M{m}', dict(choices, M=m)) for m in sorted(horizons)]
-
-
 def configure(scope, choices, *, contract=None):
     if not isinstance(choices, dict) or set(choices) - {'M', 'methods', 'scaled_shots'}:
         raise ValueError('Search parameters accept M, methods and scaled_shots')
     result = deepcopy(scope)
     if 'M' in choices:
-        horizon = choices['M']
-        if not scoped_horizon(horizon, contract or {}) or (scope['system'] == 'H2' and horizon == 0):
-            raise ValueError(f'Unsupported M={horizon!r} for this fixed {scope["system"]} evaluator')
-        result['M'] = horizon
-        result['calibration_max_m'] = min(horizon, result['calibration_max_m'])
+        requested = choices['M']
+        horizons = requested if isinstance(requested, list) else [requested]
+        if not horizons or any(not scoped_horizon(M, contract or {})
+                               or (scope['system'] == 'H2' and M == 0) for M in horizons):
+            raise ValueError(f'Unsupported M={requested!r} for this fixed {scope["system"]} evaluator')
+        if len(set(horizons)) != len(horizons):
+            raise ValueError('M must list distinct horizons')
+        result['M'] = max(horizons)
+        result['calibration_max_m'] = min(result['M'], result['calibration_max_m'])
+        result.pop('horizons', None)
+        if len(horizons) > 1:
+            result['horizons'] = sorted(horizons)
         if 'M' in result['scaled_shots']:
-            result['scaled_shots']['M'] = [horizon]
+            result['scaled_shots']['M'] = sorted(horizons)
 
     methods = choices.get('methods', {})
     if not isinstance(methods, dict) or set(methods) - result['methods'].keys():
@@ -73,5 +67,5 @@ def configure(scope, choices, *, contract=None):
         if 'adaptive_bounds' in shot_choices:
             shots.pop('adaptive_boundaries', None)
         shots.update({name: value for name, value in shot_choices.items() if name != 'grid'})
-    scaled.settings(dict(result['scaled_shots'], M=[result['M']]))
+    scaled.settings(dict(result['scaled_shots'], M=result.get('horizons', [result['M']])))
     return result

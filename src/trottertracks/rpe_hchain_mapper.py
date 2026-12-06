@@ -38,7 +38,22 @@ def _frac(value):
 
 
 def family_key(case):
-    return case['formula'], case['prefix'], _frac(case['width_over_h']), case.get('K')
+    return case['formula'], case['prefix'], _frac(case['width_over_h']), case.get('K'), case.get('M')
+
+
+def shorter_case(case, M, binding, digest):
+    """Give the prefix its own Q3 identity while keeping every physical leaf."""
+    row = dict(case, M=M, rounds=case['rounds'][:M + 1])
+    row.pop('id', None)
+    return dict(row, id=digest(dict(binding=binding, case=row)))
+
+
+def horizon_cases(scope, cases, binding, digest):
+    """Expand the fixed maximum schedules into their requested shorter cases."""
+    if 'horizons' not in scope:
+        return cases
+    shorter = [M for M in scope['horizons'] if M < scope['M']]
+    return [*cases, *(shorter_case(case, M, binding, digest) for case in cases for M in shorter)]
 
 
 def physical_schedule(case):
@@ -60,7 +75,12 @@ def mapped_case(plan, seed, kappa, worker, lambdas):
         raise ValueError('Adaptive κ exceeds the fixed PLAN limit')
     row = {k: deepcopy(v) for k, v in seed.items() if k not in ('rounds', 'id')}
     row['kappa'] = encode(kappa)
-    row['rounds'] = list(worker.rounds(plan['scope'], row, _frac(lambdas[str(row['prefix'])])))
+    scope = plan['scope']
+    if 'horizons' in scope and 'M' in row:
+        if row['M'] not in scope['horizons']:
+            raise ValueError('Adaptive case horizon differs from the fixed PLAN')
+        scope = dict(scope, M=row['M'])
+    row['rounds'] = list(worker.rounds(scope, row, _frac(lambdas[str(row['prefix'])])))
     row['id'] = worker.digest({'binding': plan['binding'], 'case': row})
     return row
 
@@ -95,7 +115,12 @@ def restore_worker_cases(packet, state, worker):
     lambdas = {str(p): encode(v) for p, v in state.lambdas.items()}
     checked = []
     for case in extra:
-        seed = original.get(family_key(case))
+        key = family_key(case)
+        seed = original.get(key)
+        if seed is None and 'horizons' in packet['scope'] and case.get('M') in packet['scope']['horizons']:
+            base = original.get((*key[:-1], None))
+            if base is not None:
+                seed = shorter_case(base, case['M'], packet['binding'], worker.digest)
         if seed is None or mapped_case(packet, seed, case['kappa'], worker, lambdas) != case:
             raise ValueError('Adaptive case differs from the fixed provider family or mapper')
         checked.append(case)

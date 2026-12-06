@@ -23,7 +23,8 @@ def exploratory_plan(plan):
     # Keep the original path seeds and separate receipt ownership so that old
     # circuit prices cannot enter a fit with the new observations.
     return dict(plan, owner='HCHAIN_ZZ_'+revised[:24], pr_df_price_lowering=CONTROLLED_ZZ,
-                price_cohort=plan.get('price_cohort', 'H6_SCOPE_'+owner))
+                price_cohort=plan.get('price_cohort', 'H6_SCOPE_'+owner),
+                terminal_shot_floor=True, refine_price_uncertainty=True)
 
 
 @contextmanager

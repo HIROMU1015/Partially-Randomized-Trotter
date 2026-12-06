@@ -113,6 +113,7 @@ def startup(assets, scope):
 
 def scoped_plan(assets, scope, provider_files):
     from trottertracks.rpe_h4_raw_inputs import exploratory_plan
+    from trottertracks.rpe_hchain_mapper import horizon_cases
 
     state = startup(assets, scope)
     contract = dict(system='H4', rank=state.binding['rank'], packages=PACKAGES,
@@ -121,7 +122,8 @@ def scoped_plan(assets, scope, provider_files):
                     startup_source_files=sorted(provider_files),
                     startup_asset_files=sorted(asset_files()))
     owner = digest(dict(scope=scope, binding=state.binding, contract=contract, source=provider_files))
-    plan = dict(scope=scope, cases=state.cases, designs=list(calibration_design(state.cases, scope).values()),
+    cases = horizon_cases(scope, state.cases, state.binding, digest)
+    plan = dict(scope=scope, cases=cases, designs=list(calibration_design(state.cases, scope).values()),
                 provider_contract=contract, owner=owner, binding=state.binding,
                 target=state.target, compiler=state.compiler, provider_files=provider_files,
                 price_input_sources=state.prices,

@@ -334,7 +334,8 @@ def test_exploratory_audit_waits_for_calibration_receipts(tmp_path):
     assert queued[-1] == ('audit', 'prices/q4-0.json') and len(queued) == 3
 
 
-@pytest.mark.parametrize('outcome', ('calibration_uncertain', 'validation_uncertain', 'validation_failed'))
+@pytest.mark.parametrize('outcome', ('calibration_uncertain', 'other_calibration_uncertain',
+                                    'validation_uncertain', 'validation_failed'))
 def test_matched_r_price_chooses_the_next_independent_look(tmp_path, outcome):
     import hashlib
     import json
@@ -368,14 +369,21 @@ def test_matched_r_price_chooses_the_next_independent_look(tmp_path, outcome):
         receipt_counts=lambda plan, cell, path, index: json.loads(path.read_bytes()))
 
     for cell in anchors[:-1]:
-        save(cell, range(4))
+        noise = [38, -38, 38, -38] if outcome == 'other_calibration_uncertain' and cell == anchors[-2] else ()
+        save(cell, range(4), noise)
+    if outcome == 'other_calibration_uncertain':
+        plan['refine_price_uncertainty'] = True
     save(anchors[-1], range(4), [30, -30, 30, -30] if outcome == 'calibration_uncertain' else ())
     result, work = matched.progress(provider, plan, tmp_path, design)
     assert result['status'] == 'WAITING_FOR_VALIDATION'
     assert work == [('audit', q9, i) for i in range(4)]
-    offsets = {'calibration_uncertain': (), 'validation_uncertain': [30, -30, 30, -30],
+    offsets = {'calibration_uncertain': (), 'other_calibration_uncertain': (),
+               'validation_uncertain': [30, -30, 30, -30],
                'validation_failed': [60] * 4}
     save(q9, range(4), offsets[outcome])
+    if outcome == 'other_calibration_uncertain':
+        result, work = matched.progress(provider, plan, tmp_path, design, allow_extra=False)
+        assert result['status'] == 'HOLD' and result['refinement_deferred'] and work == []
     result, work = matched.progress(provider, plan, tmp_path, design)
     if outcome == 'validation_failed':
         assert result['status'] == 'WAITING_FOR_VALIDATION'
@@ -390,8 +398,9 @@ def test_matched_r_price_chooses_the_next_independent_look(tmp_path, outcome):
         assert len(list((tmp_path/'matched_price_models'/q9['id']).glob('*.forecast.json'))) == 1
         return
     assert result['status'] == 'WAITING_FOR_CALIBRATION'
-    assert work == [('compile', anchors[-1], i) for i in range(4, 8)]
-    save(anchors[-1], range(4, 8))
+    chosen = anchors[-2] if outcome == 'other_calibration_uncertain' else anchors[-1]
+    assert work == [('compile', chosen, i) for i in range(4, 8)]
+    save(chosen, range(4, 8))
     result, work = matched.progress(provider, plan, tmp_path, design)
     assert result['status'] == 'WAITING_FOR_VALIDATION'
     assert work == [('audit', q9, i) for i in range(4, 8)]

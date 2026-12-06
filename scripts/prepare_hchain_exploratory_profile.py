@@ -16,12 +16,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src'))
 
 from trottertracks import rpe_hchain_scope as scope
-from trottertracks.rpe_hchain_mapper import adapter_capability_files
+from trottertracks.rpe_hchain_mapper import adapter_capability_files, horizon_cases
 from trottertracks.rpe_hchain_price_lowering import exploratory_plan
 from trottertracks.rpe_hchain_preparation_validation import (
     bind_plan, declared_saved_preparation_export, legacy_signal_phase_cache_policy, saved_preparation_archive,
 )
-from trottertracks.rpe_hchain_search_parameters import configure, plan_choices
+from trottertracks.rpe_hchain_search_parameters import configure
 from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
 
 
@@ -37,7 +37,7 @@ def with_search_parameters(plan, choices, schedules):
                    owner=schedules['digest'](dict(base_plan_owner=owner, scope=parameters)),
                    price_cohort=plan.get('price_cohort', f'{cohort_system}_SCOPE_{owner}'))
     revised.pop('continued_from', None)
-    if parameters['M'] == fixed['M'] and parameters['methods'] == fixed['methods']:
+    if all(parameters.get(key) == fixed.get(key) for key in ('M', 'horizons', 'methods')):
         return revised
     contract = plan.get('provider_contract') or {}
     if (contract.get('pr_df_signal_recipe') and not contract.get('h4_scoped_pr_df_requests')
@@ -54,7 +54,8 @@ def with_search_parameters(plan, choices, schedules):
             tail = schedules['exact'](mapping[prefix])
         case['rounds'] = list(schedules['rounds'](parameters, case, tail))
         case['id'] = schedules['digest'](dict(binding=plan['binding'], case=case))
-    revised.update(cases=cases, designs=list(schedules['calibration_design'](cases, parameters).values()))
+    revised.update(cases=horizon_cases(parameters, cases, plan['binding'], schedules['digest']),
+                   designs=list(schedules['calibration_design'](cases, parameters).values()))
     revised.pop('exploration_priority', None)
     return revised
 
@@ -93,6 +94,7 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     if search_parameters is not None:
         plan = with_search_parameters(plan, search_parameters, fixed_schedule(original, system, provider))
     plan = bind_plan(exploratory_plan(plan))
+    plan.update(terminal_shot_floor=True, refine_price_uncertainty=True)
     if uses_fixed_h68_provider(original, system):
         contract = plan.get('provider_contract') or {}
         if 'signal_phase_cache_policy' not in contract:
@@ -157,18 +159,14 @@ def main():
     parser.add_argument('--search-parameters', type=Path, help='Shared M, shot grid, PR-DF K and formula choices (JSON)')
     args=parser.parse_args()
     prior = json.loads(args.prior_plan.read_bytes())
-    variants = plan_choices(json.loads(args.search_parameters.read_bytes())) if args.search_parameters else [(None, None)]
-    for label, choices in variants:
-        output, remote = args.output.resolve(), args.remote_plan
-        if label:
-            output, remote = output/label, remote.parent/label/remote.name
-        if prior['round'].get('hchain'):
-            prepare(prior, output, remote, args.remote_transport, search_parameters=choices)
-        else:
-            if args.assets is None or remote.name != 'PLAN.json':
-                parser.error('A legacy width-search PLAN needs --assets and a --remote-plan ending in PLAN.json')
-            prepare_width_predecessor(prior, args.assets.resolve(), output, args.remote_transport, remote.parent,
-                                      price_paths=8, calibration_max_m=5, search_parameters=choices)
+    choices = json.loads(args.search_parameters.read_bytes()) if args.search_parameters else None
+    if prior['round'].get('hchain'):
+        prepare(prior, args.output.resolve(), args.remote_plan, args.remote_transport, search_parameters=choices)
+    else:
+        if args.assets is None or args.remote_plan.name != 'PLAN.json':
+            parser.error('A legacy width-search PLAN needs --assets and a --remote-plan ending in PLAN.json')
+        prepare_width_predecessor(prior, args.assets.resolve(), args.output.resolve(), args.remote_transport,
+                                  args.remote_plan.parent, price_paths=8, calibration_max_m=5, search_parameters=choices)
 
 
 if __name__ == '__main__':

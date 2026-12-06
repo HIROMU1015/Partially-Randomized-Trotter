@@ -1481,6 +1481,36 @@ class ScaleTests(unittest.TestCase):
                 self.assertEqual(summary['all_M_minimum_status'],'EVALUATED_MINIMUM')
 
 
+@pytest.mark.parametrize('adaptive, owned', [(False, False), (True, False), (False, True)])
+def test_terminal_shot_floor_skips_only_unowned_impossible_allocations(adaptive, owned):
+    from trottertracks.rpe_q3_evaluation import terminal_shot_minimum
+
+    raw = dict(real=0.8, imag=0.3)
+    assert terminal_shot_minimum(12, 0.1, S.EPSILON, raw) == 1
+    floor = terminal_shot_minimum(8, 0.1, S.EPSILON, raw)
+    assert floor > 11
+    shots = dict(M=[8], grid=dict(min_k=0, max_k=0, divisor=4), compare_paper=False, adaptive_bounds=adaptive)
+    candidate = dict(configuration_id='floor', method='FULL_PF', name='floor', M=8, key={}, ready=True,
+                     needs=[], prices=[F(1)] * 18, terminal_shot_minimum=floor,
+                     price_status='SOURCE_BOUND_HCHAIN_PRICES')
+    calls = []
+    def answer(row):
+        calls.append(row['vector'][-1])
+        return dict(status=O.FAIL, MSE_lower=2*TAU, MSE_upper=2*TAU, source='ARTIFICIAL', calls=1)
+    result = S.run('FULL_PF', [candidate], {}, SimpleNamespace(answer=answer),
+                   dict(scaled_shots=shots), TAU, 1,
+                   free=(lambda _: True) if owned else None,
+                   external_incumbent=dict(cost=10**6, M=8) if adaptive else None)
+    rows = result['by_configuration'][0]['allocations']
+    assert rows[0]['status'] == (O.FAIL if owned else S.TERMINAL_MSE_PRUNED)
+    if adaptive:
+        k = S.first_k_with_terminal_shots(floor, 1, 4)
+        assert calls == [S.dyadic_count(11, k, 4)]
+        assert S.dyadic_count(11, k - 1, 4) < floor <= calls[0]
+    else:
+        assert calls == ([11] if owned else [])
+
+
 def test_reprice_exact_saved_q3_during_exploratory_search():
     method = 'PR_DF'
     scope = small_policy((13,))

@@ -347,6 +347,10 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     from trottertracks import rpe_hchain_matched_price as matched
     from trottertracks.rpe_hchain_adaptive_price import matched_designs
 
+    contenders = {(row['M'], row['configuration_id']) for result in results.values()
+                  for field in ('estimated_order', 'unpriced_feasible')
+                  for row in result.get('scaled_shots', {}).get(field, ()) if 'M' in row}
+    counts = Counter(M for M, _ in contenders)
     winners = {row['configuration_id'] for row in results.get('PR_DF', {}).get('scaled_shots', {}).get(
         'estimated_order', ()) if row['leads_horizon']}
     if not winners or executor._user_stop_requested():
@@ -361,6 +365,7 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
         row = rows[cid]
         if row.get('price_axes') is None:
             continue
+        allow_extra = plan.get('refine_price_uncertainty') is not True or counts[row['M']] > 1
         extra = [case] if cid not in original_ids else []
         packet = dict(plan, matched_pr_price=True, adaptive_case_definitions=extra)
         accepted, matches = {}, []
@@ -374,8 +379,8 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
             probe = design['holdout']['id']
             try:
                 result = cache.get(probe)
-                if result is None:
-                    result, work = matched.progress(provider, plan, run, design)
+                if result is None or (result.get('refinement_deferred') and allow_extra):
+                    result, work = matched.progress(provider, plan, run, design, allow_extra=allow_extra)
                     if not work:
                         cache[probe] = result
                     for stage, cell, index in work:
@@ -390,7 +395,7 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                         seen.add(identity)
                         pending.add(job)
                         requests[job] = request
-                state = {k: v for k, v in result.items() if k in ('status', 'path', 'sha256')}
+                state = {k: v for k, v in result.items() if k in ('status', 'path', 'sha256', 'refinement_deferred')}
                 if result['status'] == 'VALIDATED':
                     accepted[key] = result
             except (OSError, ValueError, KeyError, TypeError) as error:
@@ -610,7 +615,7 @@ def cost_floor_deferred_prices(plan, worker, screen, ceilings):
     for case in plan["cases"]:
         if case["id"] in excluded:
             continue
-        ceiling = ceilings.get(case["method"])
+        ceiling = ceilings.get(case["method"]) if case.get('M', plan['scope']['M']) == plan['scope']['M'] else None
         try:
             over = ceiling is not None and sum(partial.get(cell["id"], 0) * shots[cell["m"]]
                                                for cell in case["rounds"]) > ceiling
@@ -634,6 +639,7 @@ def fixed_pf_price_pruning(plan, worker, ordering, ceilings, rows, protected=())
         cid, method = case['id'], case['method']
         ceiling = ceilings.get(method)
         if (method not in ('FULL_PF','TRUNCATED_PF') or ceiling is None or ceiling <= 0
+                or case.get('M', plan['scope']['M']) != plan['scope']['M']
                 or cid in protected or rows.get(cid, {}).get('ready') is not False):
             continue
         contributions = [(cell['id'], ordering.partial_prices.get(cell['id'], 0))
@@ -782,6 +788,8 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
                        price_status='WAITING_FOR_SCOPED_EXPLORATORY_PRICE')
             if 'signal_closure' in entry:
                 row['signal_closure'] = entry['signal_closure']
+            if 'terminal_shot_minimum' in entry:
+                row['terminal_shot_minimum'] = entry['terminal_shot_minimum']
             row.pop('preparation_hold', None)
             expected[cid] = dict(M=row['M'], signal_source=row['signal_source'])
             routes[method].append(route)
@@ -804,7 +812,8 @@ def exploratory_price_candidates(results, *, adaptive):
             statuses = {point['status'] for point in row.get('allocations', ())
                         if point.get('smallest_grid_k') is not None}
             if statuses & {optimizer.PASS, 'INCONCLUSIVE'} or (
-                    adaptive and row.get('M') in priced_horizons and statuses == {optimizer.FAIL}
+                    adaptive and row.get('M') in priced_horizons and statuses
+                    and statuses <= {optimizer.FAIL, scaled.TERMINAL_MSE_PRUNED}
                     and result['stop_reason'] not in HCHAIN_LIMIT_STOPS):
                 eligible.add(row['configuration_id'])
     return eligible
@@ -901,6 +910,8 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
             continue
         rows[cid].update(ready=True, needs=[], prices=prices, price_axes=axes,
                          price_status="SOURCE_BOUND_HCHAIN_PRICES")
+        if 'terminal_shot_minimum' in entry:
+            rows[cid]['terminal_shot_minimum'] = entry['terminal_shot_minimum']
         rows[cid].pop('preparation_hold', None)
         if price_cases is None:
             rows[cid]['signal_source'] = entry['signal_packet']

@@ -615,8 +615,12 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         # batch, against the same single numerical startup.
         restored_plan["designs"] = list(provider.calibration_design(state.cases,plan["scope"]).values())
         expected_cases=plan["cases"]
-        actual_cases={case["id"]:case for case in state.cases}
-        if len(actual_cases)!=len(state.cases) or len({case["id"] for case in expected_cases})!=len(expected_cases):
+        verified_cases = state.cases
+        if 'horizons' in plan['scope']:
+            mapper = transport_module('rpe_hchain_mapper')
+            verified_cases = mapper.horizon_cases(plan['scope'], state.cases, state.binding, provider.digest)
+        actual_cases={case["id"]:case for case in verified_cases}
+        if len(actual_cases)!=len(verified_cases) or len({case["id"] for case in expected_cases})!=len(expected_cases):
             raise ValueError('Duplicate case ID in full startup check')
         for case in expected_cases:
             mismatch('case:'+case['id'],case,actual_cases.get(case['id']))
@@ -649,7 +653,7 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             exported = dict(adaptive_plan=dict(path=str(path),sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
         return dict(status='HCHAIN_STARTUP_IDENTITY_PASS',leaf_calls=0,numerical_startup=True,
                     full_plan=True,cases=len(expected_cases),designs=len(plan["designs"]),
-                    restored_cases=len(state.cases),restored_designs=len(restored_plan["designs"]),
+                    restored_cases=len(verified_cases),restored_designs=len(restored_plan["designs"]),
                     schedules=counts,**exported)
     if (stage == 'signal' or plan.get('matched_pr_price') is True) and plan.get('adaptive_cases'):
         try:

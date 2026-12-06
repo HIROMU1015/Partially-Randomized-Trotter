@@ -19,7 +19,7 @@ from h2_scope_backend import SOURCE_FILES
 from trottertracks import baseline_signal_numerics as pf, rpe_hchain_scope, rpe_scaled_shots
 from trottertracks.rpe_h4_raw_inputs import REQUEST_INDEX
 from trottertracks.rpe_hchain_mapper import adapter_capability_files
-from trottertracks.rpe_hchain_search_parameters import configure, plan_choices
+from trottertracks.rpe_hchain_search_parameters import configure
 from trottertracks.rpe_schedule_search import INITIAL_ABSOLUTE_KAPPA
 
 Q3 = ('scripts/rpe_hchain_q3.py', 'scripts/run_rpe_optimizer_q3_job.py',
@@ -207,12 +207,10 @@ def main():
     parser.add_argument('--search-parameters', type=Path, help='Shared M, shot grid, PR-DF K and formula choices (JSON)')
     args = parser.parse_args()
     prior = json.loads(args.prior_plan.read_bytes())
-    variants = plan_choices(json.loads(args.search_parameters.read_bytes())) if args.search_parameters else [(None, None)]
-    for label, choices in variants:
-        suffix = Path(label) if label else Path()
-        prepare(prior, args.assets.resolve(), args.output.resolve()/suffix, args.remote_code,
-                args.remote_assets/suffix, price_paths=args.price_paths, calibration_max_m=args.calibration_max_m,
-                search_parameters=choices)
+    choices = json.loads(args.search_parameters.read_bytes()) if args.search_parameters else None
+    prepare(prior, args.assets.resolve(), args.output.resolve(), args.remote_code,
+            args.remote_assets, price_paths=args.price_paths, calibration_max_m=args.calibration_max_m,
+            search_parameters=choices)
 
 
 if __name__ == '__main__':

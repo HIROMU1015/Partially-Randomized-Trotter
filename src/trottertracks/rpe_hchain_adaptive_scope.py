@@ -69,7 +69,7 @@ def kappa_frontier(cases, results, aliases=None, *, maximum=None):
                 point.update(status='COST_LIMITED', best=cost, cost_lower=lower)
         families[family].append(point)
     frontier = []
-    for (formula, prefix, width, order), points in sorted(families.items(), key=lambda item: str(item[0])):
+    for (formula, prefix, width, order, horizon), points in sorted(families.items(), key=lambda item: str(item[0])):
         choices, status = adaptive_kappa_points(points)
         if maximum is not None and any(kappa > maximum for kappa, _ in choices):
             choices = [(kappa, reason) for kappa, reason in choices if kappa <= maximum]
@@ -77,6 +77,8 @@ def kappa_frontier(cases, results, aliases=None, *, maximum=None):
                 status = 'KAPPA_LIMIT_REACHED'
         frontier.append(dict(formula=formula, prefix=prefix, width_over_h=str(width), K=order,
                              status=status, next=[dict(kappa=str(kappa), reason=reason) for kappa, reason in choices]))
+        if horizon is not None:
+            frontier[-1]['M'] = horizon
         blocked = [p['blocker'] for p in points if p['blocker']]
         if blocked:
             frontier[-1]['unresolved_points'] = blocked
@@ -170,7 +172,7 @@ class AdaptiveCases:
         while True:
             wave = []
             for family in self.frontier(results):
-                key = family['formula'], family['prefix'], _frac(family['width_over_h']), family['K']
+                key = family_key(family)
                 for point in family['next']:
                     case = mapped_case(self.plan, self.families[key][0], point['kappa'], self.worker, self.mapping)
                     self._add(case)

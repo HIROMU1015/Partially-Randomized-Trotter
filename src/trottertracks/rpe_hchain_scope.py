@@ -82,6 +82,15 @@ def verify_startup_contract(settings,plan,distributed):
     from .rpe_q3_evaluation import EXPLORATORY_SIGNAL_RECIPES, scoped_horizon
     if 'M' in plan['scope'] and not scoped_horizon(plan['scope']['M'], declaration):
         raise ValueError('Scoped H-chain PLAN requires matching fixed evaluator support for its horizon')
+    if 'horizons' in plan['scope']:
+        frozen = plan['scope']
+        horizons = frozen['horizons']
+        if (not isinstance(horizons, list) or len(horizons) < 2
+                or any(not scoped_horizon(M, declaration) or (frozen['system'] == 'H2' and M == 0)
+                       for M in horizons)
+                or horizons != sorted(set(horizons)) or horizons[-1] != frozen['M']
+                or {c.get('M', frozen['M']) for c in plan['cases']} != set(horizons)):
+            raise ValueError('Fixed H-chain cases must cover the declared horizons')
     for field, recipe in EXPLORATORY_SIGNAL_RECIPES.items():
         if field in declaration and (declaration[field] != recipe or plan['binding'].get('system') != 'H4'
                 or settings.get('exploratory_cost') is not True):
@@ -144,7 +153,8 @@ def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods, *,
     root = Path(__file__).resolve().parents[2]
     required = {}
     contract = (plan or {}).get('provider_contract') or {}
-    mapper = settings.get('adaptive_kappa') is True and 'PR_DF' in methods
+    mapper = ('horizons' in (plan or {}).get('scope', {})
+              or settings.get('adaptive_kappa') is True and 'PR_DF' in methods)
     h4_raw = bool(('PR_DF' in methods and contract.get('pr_df_signal_recipe'))
                   or ({'FULL_PF', 'TRUNCATED_PF'}.intersection(methods) and contract.get('pf_signal_recipe')))
     validate = shared_validation(plan or {})
@@ -348,7 +358,7 @@ def resolve(config, requested):
         if (max_steps is not None or "max_steps_per_method" in stop) and (
                 type(max_steps) is not int or max_steps < 1):
             raise ValueError("An explicit optimization step limit must be a positive integer")
-        policy = scaled.settings(dict(frozen["scaled_shots"], M=[frozen["M"]]))
+        policy = scaled.settings(dict(frozen["scaled_shots"], M=frozen.get('horizons', [frozen["M"]])))
         if "adaptive_shots" in scope:
             if type(scope["adaptive_shots"]) is not bool:
                 raise ValueError("adaptive_shots must be a boolean")
@@ -358,6 +368,8 @@ def resolve(config, requested):
                        methods={m: dict(frozen["methods"][m], family="PR" if m == "PR_DF" else "PF") for m in methods},
                        execution_routes={}, search=dict(rule=scaled.RULE, scaled_shots=policy,
                            work_conserving_search=True, max_steps_per_method=max_steps))
+        if 'horizons' in frozen:
+            problem['search']['native_hchain_horizons'] = True
         spec.update(hchain=settings, methods=methods, max_new_q3_per_method=budgets,
                     max_steps_per_method=max_steps, science_approved=requested["action"] in ("start", "prepare"))
         settings.setdefault("batch_sizes", {})

@@ -1,4 +1,6 @@
 """Select a Q3 evaluator by allocation workload, independently of molecule."""
+from fractions import Fraction
+import math
 
 ADAPTIVE = 'ADAPTIVE_COUNT_SUPPORT_V1'
 BOUNDED = 'ADAPTIVE_BOUNDED_COUNT_SUPPORT_V2'
@@ -40,6 +42,28 @@ def signal_recipe(contract, method):
 
 def scoped_horizon(M, contract):
     return type(M) is int and (0 <= M <= 12 or M == 13 and contract.get('horizon_risk_source') == M13_RISK)
+
+
+def terminal_shot_minimum(M, h, epsilon, mean):
+    """Necessary symmetric count for the fixed scoped total decoder.
+
+    The perpendicular component of the terminal pair has second moment
+    at least (1-|xy|)/N. Its squared norm is at most two, and a zero pair
+    has zero perpendicular component even if the decoder holds its phase.
+    Allow the scoped decoder's 1e-12 rad per-step envelope, plus count-to-phase
+    and final energy rounding, before comparing the resulting RMS bound.
+    """
+    if not 0 <= M <= 12 or not valid_raw_mean(mean):
+        return 1
+    h, epsilon = Fraction(h), Fraction(epsilon)
+    scale = 1 << M
+    # Work in the terminal phase units. Wrapping to any branch does not
+    # change the sine of the true terminal phase error in exact arithmetic.
+    margin = scale * (h * epsilon + Fraction(M + 2, 10**12))
+    if margin >= Fraction(1, 2):
+        return 1
+    energy_noise = min(Fraction(1, 2), 1 - abs(Fraction(mean['real']) * Fraction(mean['imag'])))
+    return max(1, math.ceil(energy_noise / (2 * margin**2)))
 
 
 def fixed_m13_bound(risk, view):

@@ -100,7 +100,7 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
     fragment = np.array([lam * (occupations @ g.diagonal()).real**2
                          for lam, g in zip(ham.lambdas, ham.g_matrices, strict=True)])
     scope = backend.read(ROOT / "scripts/h2_df/scope.json")
-    scope.update(M=1, calibration_max_m=1, price_paths=1)
+    scope.update(M=2, horizons=[1, 2], calibration_max_m=2, price_paths=1)
     for method, spec in scope["methods"].items():
         spec.update(formulas=[formula], width_over_h=[1])
         if method != "FULL_PF":
@@ -116,6 +116,7 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
     identity = preparation.run(plan, None, None, tmp_path, tmp_path, worker,
                                check_startup=True, check_full_startup=True)
     assert identity["status"] == "HCHAIN_STARTUP_IDENTITY_PASS"
+    assert identity["restored_cases"] == 6 and identity["schedules"]["signal"] == 9
     # The distributed stage may be the first writer in a fresh work directory.
     probe = next(cell for design in plan["designs"] for cell in design["anchors"] if cell["method"] == "PR")
     scratch = tmp_path / "fresh-worker"
@@ -127,7 +128,7 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
     legacy = worker.price(probe, 0, plan["price_cohort"])
     assert priced["seeds"] == legacy["seeds"] and priced["laws"] == legacy["laws"]
     (tmp_path / "signals").mkdir()
-    for case in plan["cases"]:
+    for case in state.cases:
         for cell in case["rounds"]:
             signal = worker.signal(cell)
             assert cell["system"] == "H2"
@@ -153,13 +154,15 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
     assert not errors
     for case in plan["cases"]:
         prices, config, route = q3.prepared_case(entry, tmp_path, plan, case, models, interpreter=sys.executable)
-        counts = [1, 2]
+        counts = list(range(1, case.get("M", scope["M"]) + 2))
         cost = sum(counts[p["m"]] * entry.exact(p["unit_price_RZ"]) for p in prices)
         request = dict(method=case["method"], configuration_id=case["id"], route=route, N_X=counts, N_Y=counts,
                        expected=dict(configuration_id=case["id"]), cost=backend.enc(cost))
         assert q3.request_inputs(request)[2] == counts
-        assert [p["axis"] for p in prices] == ["X", "Y"] * 2
+        assert [p["axis"] for p in prices] == ["X", "Y"] * len(counts)
         assert entry.read(Path(config["configuration"]))["spec"]["binding"] == state.binding
+        signal_config, _ = q3.prepared_signals(entry, tmp_path, plan, case, interpreter=sys.executable)
+        assert config["terminal_shot_minimum"] == signal_config["terminal_shot_minimum"] > 1
     (tmp_path / backend.SNAPSHOT).write_bytes(b"foreign")
     with pytest.raises(ValueError, match="checksum"):
         worker.startup(tmp_path, scope)
@@ -187,7 +190,8 @@ def test_mixed_orbitals_signal_matches_controlled_circuit(tmp_path, monkeypatch)
         assert complex(raw["real"], raw["imag"]) == pytest.approx(2 * np.vdot(lo, hi), abs=2e-11)
 
 
-def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch):
+@pytest.mark.parametrize("horizons", [None, [8, 12]])
+def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, horizons):
     from trottertracks import rpe_local0_search as central
     from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
     from trottertracks.rpe_hchain_mapper import restore_worker_cases
@@ -197,6 +201,8 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch):
 
     synthetic_input(tmp_path, monkeypatch)
     scope = backend.read(ROOT / "scripts/h2_df/scope.json")
+    if horizons:
+        scope['horizons'] = horizons
     state = worker.startup(tmp_path, scope)
     plan = backend.fixed_plan(scope, state)
     path = tmp_path / "PLAN.json"
@@ -224,6 +230,7 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch):
     assert canonical['q3_evaluation_policy'] == 'ADAPTIVE_BOUNDED_COUNT_SUPPORT_V2'
     assert canonical['pr_df_price_lowering'] == 'CONTROLLED_ZZ_CX_CRZ_CX_V1'
     shots = preview["applied"]["search"]["scaled_shots"]
+    assert shots['M'] == (horizons or [12])
     menu = allocation_menu(12, shots)
     assert shots["adaptive_bounds"] and len(menu) == 29
     common = tuple(11 + 4 * (12 - m) for m in range(13) for _ in ('X', 'Y'))
@@ -239,9 +246,12 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch):
                       best=dict(cost=10-backend.exact(c["kappa"]).numerator))
                  for c in adaptive.physical_cases if c["method"] == "PR_DF"]
     additional = adaptive.advance({"PR_DF": {"by_configuration": simulated}})
-    assert len(adaptive.families) == 60
+    assert len(adaptive.families) == 60 * len(shots['M'])
     assert any(backend.exact(c["kappa"]) == 8 for c in additional)
-    assert restore_worker_cases(dict(plan, adaptive_cases=additional), state, worker) == plan["cases"] + additional
+    restored = restore_worker_cases(dict(plan, adaptive_cases=additional), state, worker)
+    assert restored == state.cases + additional
+    assert {c['id'] for case in restored for c in case['rounds']} == {
+        c['id'] for case in plan["cases"] + additional for c in case['rounds']}
     assert AdaptiveCases(*args).waves == adaptive.waves
 
 

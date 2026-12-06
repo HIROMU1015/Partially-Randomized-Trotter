@@ -10,7 +10,7 @@ sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
 
 from h2_df import h2_df_schedule as schedule
 from prepare_hchain_exploratory_profile import with_search_parameters
-from trottertracks.rpe_hchain_search_parameters import configure, plan_choices
+from trottertracks.rpe_hchain_search_parameters import configure
 from trottertracks.rpe_scaled_shots import scope_coverage
 
 
@@ -27,15 +27,14 @@ def test_molecule_independent_search_choices(system):
     original = base_scope(system)
     parameters = dict(M=[8, 3], scaled_shots=dict(grid=dict(max_k=19)),
                       methods=dict(PR_DF=dict(formulas=['2nd', '4th', '4th(m5_best)'], K=[2, 4, 6])))
-    variants = [(label, configure(original, choices)) for label, choices in plan_choices(parameters)]
-    assert [label for label, _ in variants] == ['M3', 'M8']
-    assert [scope['calibration_max_m'] for _, scope in variants] == [3, 5]
-    for _, scope in variants:
-        assert scope['scaled_shots'] == dict(grid=dict(min_k=-12, max_k=19, divisor=4), adaptive_bounds=False)
-        assert scope['methods']['FULL_PF'] == original['methods']['FULL_PF']
-        rows = list(schedule.case_rows(scope, 3))
-        assert {row['formula'] for row in rows if row['method'] == 'PR_DF'} == set(parameters['methods']['PR_DF']['formulas'])
-        assert {row['K'] for row in rows if row['method'] == 'PR_DF'} == {2, 4, 6}
+    scope = configure(original, parameters)
+    assert scope['M'] == 8 and scope['horizons'] == [3, 8]
+    assert scope['calibration_max_m'] == 5
+    assert scope['scaled_shots'] == dict(grid=dict(min_k=-12, max_k=19, divisor=4), adaptive_bounds=False)
+    assert scope['methods']['FULL_PF'] == original['methods']['FULL_PF']
+    rows = list(schedule.case_rows(scope, 3))
+    assert {row['formula'] for row in rows if row['method'] == 'PR_DF'} == set(parameters['methods']['PR_DF']['formulas'])
+    assert {row['K'] for row in rows if row['method'] == 'PR_DF'} == {2, 4, 6}
     assert original == base_scope(system)
     assert configure(original, dict(scaled_shots=dict(grid={'max_k': 20}, adaptive_bounds=True)))['scaled_shots']['adaptive_bounds']
 
@@ -52,8 +51,7 @@ def test_molecule_independent_search_choices(system):
 ])
 def test_invalid_search_choices_fail_before_startup(system, choices, error):
     with pytest.raises(ValueError, match=error):
-        for _, variant in plan_choices(choices):
-            configure(base_scope(system), variant)
+        configure(base_scope(system), choices)
 
 
 def test_coverage_distinguishes_selected_taylor_orders():
@@ -70,20 +68,28 @@ def test_fixed_h68_recreates_leaf_and_case_identities(system, rank):
                adaptive_kappa_mapper={'1': schedule.enc('0.9')}, cases=[], designs=[],
                continued_from={'owner': 'older'}, exploration_priority={'old': 0})
     original = deepcopy(old)
-    choices = dict(M=6, methods=dict(FULL_PF=dict(formulas=['4th']),
+    choices = dict(M=[3, 6], methods=dict(FULL_PF=dict(formulas=['4th']),
                                      PR_DF=dict(formulas=['4th', '4th(m5_best)'], K=[2, 6])))
     result = with_search_parameters(old, choices, vars(schedule))
     assert old == original
     assert result['owner'] != old['owner'] and result['price_cohort'] == 'H6_SCOPE_original'
     assert result['binding'] == binding and result['compiler'] == 'fixed'
     assert 'continued_from' not in result and 'exploration_priority' not in result
-    assert len(result['cases']) == 13
+    assert len(result['cases']) == 26
+    full = {}
     for row in result['cases']:
-        assert [cell['m'] for cell in row['rounds']] == list(range(7))
+        key = row['method'], row['formula'], row['K'], str(row['kappa'])
+        horizon = row.get('M', 6)
+        assert [cell['m'] for cell in row['rounds']] == list(range(horizon + 1))
+        if horizon == 6:
+            full[key] = row['rounds']
+        else:
+            assert row['rounds'] == full[key][:horizon + 1]
         assert row['id'] == schedule.digest(dict(binding=binding, case={k: v for k, v in row.items() if k != 'id'}))
         if row['method'] == 'PR_DF':
             assert min(cell['R_outer'] for cell in row['rounds']) >= schedule.FORMULAS[row['formula']]
-    assert result['designs'] == list(schedule.calibration_design(result['cases'], result['scope']).values())
+    assert result['designs'] == list(schedule.calibration_design(
+        [row for row in result['cases'] if 'M' not in row], result['scope']).values())
 
     shot_only = with_search_parameters(old, {'scaled_shots': {'grid': {'max_k': 20}}}, vars(schedule))
     assert shot_only['cases'] == old['cases'] and shot_only['designs'] == old['designs']

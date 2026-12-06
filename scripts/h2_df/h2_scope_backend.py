@@ -168,8 +168,10 @@ def fixed_plan(scope, state):
     owner = digest(dict(scope=scope, binding=state.binding, preparations=prep_ids, contract=contract, source=source))
     from trottertracks.rpe_hchain_price_lowering import exploratory_plan
     from trottertracks.rpe_hchain_preparation_validation import bind_plan
+    from trottertracks.rpe_hchain_mapper import horizon_cases
 
-    plan = dict(scope=scope, cases=state.cases, designs=list(calibration_design(state.cases, scope).values()),
+    cases = horizon_cases(scope, state.cases, state.binding, digest)
+    plan = dict(scope=scope, cases=cases, designs=list(calibration_design(state.cases, scope).values()),
                 provider_contract=contract, verified_saved_preparations=prep_ids, owner=owner, price_cohort="H2_SCOPE_" + owner, binding=state.binding,
                 target=state.target, compiler=state.compiler, provider_files=source,
                 adaptive_kappa_mapper={str(p): enc(value) for p, value in state.lambdas.items()})
@@ -235,7 +237,7 @@ def main():
     parser.add_argument("--round", type=Path, help="H2 execution template for the selected hosts")
     parser.add_argument("--pbs-settings", type=Path, help="The release's independent pbs_offline_search settings as JSON")
     parser.add_argument("--write-plan", type=Path,
-                        help="Numerically prepare a new PLAN.json, or an output directory when M is a list")
+                        help="Numerically prepare a new PLAN.json")
     args = parser.parse_args()
     sys.path.insert(0, str(ROOT / "src"))
     if args.profile_for_plan:
@@ -250,28 +252,20 @@ def main():
     if args.assets is not None and args.write_plan is None:
         parser.error("--assets is used with --write-plan or --profile-for-plan")
     scope = read(args.scope)
-    scopes = [(None, scope)]
     if args.search_parameters:
-        from trottertracks.rpe_hchain_search_parameters import configure, plan_choices
+        from trottertracks.rpe_hchain_search_parameters import configure
 
-        scopes = [(label, configure(scope, choices)) for label, choices in plan_choices(read(args.search_parameters))]
-    inspected = [(label, scope, scope_cases(scope)) for label, scope in scopes]
+        scope = configure(scope, read(args.search_parameters))
+    cases = scope_cases(scope)
     if args.write_plan is None:
-        if inspected[0][0] is None:
-            print(json.dumps(dict(system="H2", counts=Counter(c["method"] for c in inspected[0][2]),
-                                  scientific_calls=0)))
-        else:
-            print(json.dumps(dict(system="H2", horizons={scope["M"]: Counter(c["method"] for c in cases)
-                                                        for _, scope, cases in inspected}, scientific_calls=0)))
+        result = dict(system="H2", counts=Counter(c["method"] for c in cases), scientific_calls=0)
+        if 'horizons' in scope:
+            result['horizons'] = {M: result['counts'] for M in scope['horizons']}
+        print(json.dumps(result))
         return
     if args.assets is None or args.write_plan.exists():
         parser.error("--write-plan requires --assets and a new output file")
-    for label, scope, _ in inspected:
-        path = args.write_plan
-        if label is not None:
-            path = path / label / "PLAN.json"
-            path.parent.mkdir(parents=True, exist_ok=True)
-        write_scope_plan(path, args.assets, scope)
+    write_scope_plan(args.write_plan, args.assets, scope)
 
 
 if __name__ == "__main__":

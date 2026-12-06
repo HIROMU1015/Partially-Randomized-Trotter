@@ -195,10 +195,16 @@ def prepared_route(entry, price_path, *, owner, target, binding, interpreter, vi
 
 def prepared_case(provider, directory, plan, case, models, *, interpreter, view=None):
     """Build a shared Q3 route from the scoped provider's accepted prices/signals."""
+    if 'M' in case and case['M'] != plan['scope']['M']:
+        plan = dict(plan, scope=dict(plan['scope'], M=case['M']))
     axes, entry, price_path = provider.candidate_inputs(directory, plan, case, models)
     route = prepared_route(entry, price_path, owner=plan["owner"], target=plan["target"],
                            binding=plan["binding"], interpreter=interpreter, view=view,
                            provider_contract=plan.get("provider_contract"))
+    if plan.get('terminal_shot_floor') is True:
+        terminal = case['rounds'][-1]
+        raw = provider.read(directory/'signals'/(terminal['id']+'.json'))['signal']['raw']
+        set_terminal_shot_minimum(entry, terminal['m'], float(exact_price(plan['scope']['h'])), raw)
     return axes, entry, route
 
 
@@ -258,7 +264,15 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
                            interpreter=interpreter, provider_contract=plan.get('provider_contract'))
     if closure:
         entry['signal_closure'] = closure
+    if plan.get('terminal_shot_floor') is True:
+        set_terminal_shot_minimum(entry, horizon, h, signals[-1]['signal']['raw'])
     return entry, route
+
+
+def set_terminal_shot_minimum(entry, M, h, raw):
+    minimum = EVALUATION.terminal_shot_minimum(M, h, EPSILON, raw)
+    if minimum > 1:
+        entry['terminal_shot_minimum'] = minimum
 
 
 def same_prepared_inputs(cid, left, right):

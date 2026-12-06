@@ -58,7 +58,7 @@ def next_step(checks, matched_variance):
     return grade, calibrate
 
 
-def progress(provider, plan, run, design):
+def progress(provider, plan, run, design, *, allow_extra=True):
     """Request only the next independent look within the frozen path count.
 
     Each look freezes its model before submitting validation indices. After
@@ -103,7 +103,7 @@ def progress(provider, plan, run, design):
         design_matrix = [[Fraction(provider.features(cell)[name]) for name in FEATURES]
                          for cell, _, _ in observed]
         weights = prediction_weights(design_matrix, [Fraction(provider.features(holdout)[name]) for name in FEATURES])
-        matched_variance = {}
+        components_by_axis = {}
         for axis in AXES:
             records = []
             components = {}
@@ -119,7 +119,7 @@ def progress(provider, plan, run, design):
             models[axis] = linear.fit(records, features=FEATURES, design_source=dict(matched_R=design['matched_R']))
             predictions[axis] = linear.predict(models[axis], provider.features(holdout))
             variances[axis] = sum(components.values())
-            matched_variance[axis] = components[match['id']]
+            components_by_axis[axis] = components
         same_prediction = label in ('initial', 'extra-validation')
         forecast = directory/(('initial' if same_prediction else label) + '.forecast.json')
         if not forecast.exists() and any(raw_path(holdout, i).is_file() for i in indices):
@@ -134,20 +134,39 @@ def progress(provider, plan, run, design):
         n = min(len(indices), *(len(paths) for _, paths in calibration))
         checks = {axis: comparison(predictions[axis], variances[axis], samples[axis], minimum_samples=n)
                   for axis in AXES}
-        grade, more_calibration = next_step(checks, matched_variance)
+        grade, more_calibration = next_step(checks, {axis: parts[match['id']]
+                                                   for axis, parts in components_by_axis.items()})
+        calibration_target = match['id'] if more_calibration else None
+        if grade == 'HOLD' and plan.get('refine_price_uncertainty') is True:
+            hold_axes = [axis for axis in AXES if checks[axis]['grade'] == 'HOLD']
+            # All additional calibration cohorts get the same number of
+            # paths. Choose the contribution whose reduction helps most.
+            contributions = {cell['id']: sum(components_by_axis[axis][cell['id']] for axis in hold_axes)
+                             for cell in anchors}
+            largest = max(contributions, key=contributions.get)
+            validation = sum(checks[axis]['validation_variance'] for axis in hold_axes)
+            calibration_target = largest if contributions[largest] >= validation else None
         status = 'VALIDATED' if grade == 'PASS' else grade
         path = directory/(label + '.decision.json')
         provider.retain(path, dict(status=status, checks=checks, validation_sources=sources, prediction=str(forecast),
                                    prediction_sha256=provider.sha(forecast)))
-        return dict(status=status, calibrate=more_calibration, models=models, path=str(path),
+        return dict(status=status, calibrate=calibration_target is not None,
+                    calibration_target=calibration_target, models=models, path=str(path),
                     sha256=provider.sha(path)), []
 
     calibration = [(cell, range(first)) for cell in anchors]
     result, work = look(calibration, q9, range(first), 'initial')
     used = range(first)
     if result['status'] == 'HOLD':
-        if result['calibrate']:
-            calibration[-1] = (match, range(cap))
+        target = result['calibration_target']
+        if not allow_extra and (
+                any(not raw_path(cell, i).is_file() for cell in anchors if cell['id'] == target
+                    for i in range(first, cap))
+                or any(not raw_path(q9, i).is_file() for i in range(first, cap))):
+            return dict(result, refinement_deferred=True), []
+        if target is not None:
+            calibration = [(cell, range(cap) if cell['id'] == target else indices)
+                           for cell, indices in calibration]
             used = range(first, cap)
             result, work = look(calibration, q9, used, 'extra-calibration')
         else:

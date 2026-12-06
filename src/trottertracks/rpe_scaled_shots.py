@@ -12,6 +12,7 @@ GRID_COMPLETE_STOPS = frozenset({
 })
 EPSILON = '0.00159360010199040'
 DEFAULT = dict(M=[11, 12, 13], grid=dict(min_k=-12, max_k=16, divisor=4), compare_paper=True)
+TERMINAL_MSE_PRUNED = 'MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD'
 
 
 def settings(value=None):
@@ -62,6 +63,25 @@ def dyadic_count(b, k, divisor):
         else:
             lo = n + 1
     return lo
+
+
+def first_k_with_terminal_shots(minimum, start, divisor):
+    """The first exponent at or above start that can reach the shot floor."""
+    base = base_shots(0)[0]
+    if dyadic_count(base, start, divisor) >= minimum:
+        return start
+    low, step = start, 1
+    while dyadic_count(base, start + step, divisor) < minimum:
+        low = start + step
+        step *= 2
+    high = start + step
+    while low + 1 < high:
+        mid = (low + high) // 2
+        if dyadic_count(base, mid, divisor) >= minimum:
+            high = mid
+        else:
+            low = mid
+    return high
 
 
 def paper_counts(bases, kappa):
@@ -336,6 +356,7 @@ class MethodCostCutoff:
             and (external_incumbent or {}).get('retain_adaptive_frontier') is True)
         self.external_incumbent = external_incumbent if fixed_prices and (
             not adaptive_kappa or self.retain_adaptive_frontier) else None
+        self.native_horizons = search.get('native_hchain_horizons') is True
         self.enabled = self.native_enabled or self.external_incumbent is not None
         self.shared_key = (name, None, None, 'SOURCE_BOUND_HCHAIN_PRICES')
         self.adaptive = adaptive
@@ -354,7 +375,8 @@ class MethodCostCutoff:
             return None
         policy = (c.get('price_quote') or {}).get('policy')
         status = c.get('price_status')
-        if self.external_incumbent is not None and (c['method'], None, policy, status) == self.shared_key:
+        if (self.external_incumbent is not None and (c['method'], None, policy, status) == self.shared_key
+                and (not self.native_horizons or c['M'] == self.external_incumbent['M'])):
             return self.shared_key
         if self.native_enabled:
             return c['method'], c['M'], policy, status
@@ -624,11 +646,18 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             absorb(c, row, saved)
         elif (cid, vector) in held_keys and not held_keys[cid, vector].get('technical_recovery'):
             row.update(status='TECHNICAL_HOLD', reason='INHERITED_Q3_HOLD')
+        elif (ready and vector[-1] < c.get('terminal_shot_minimum', 1)
+              and (cid, vector) not in held_keys and (cid, vector) not in known
+              and not (free is not None and free(row))
+              and not (reservation_free is not None and reservation_free(row))):
+            row.update(status=TERMINAL_MSE_PRUNED, reason='TERMINAL_SHOT_FLOOR',
+                       minimum_terminal_shots=c['terminal_shot_minimum'])
         if (hold := held_keys.get((cid, vector))) and hold.get('technical_recovery'):
             row['recovery_job_id'] = hold['job_id']
             group.setdefault('recovery_rows', []).append(row)
         group['rows'].append(row)
-        if ready and ((cid, vector) not in held_keys or held_keys[cid, vector].get('technical_recovery') or saved is not None):
+        if (ready and row['status'] != TERMINAL_MSE_PRUNED
+                and ((cid, vector) not in held_keys or held_keys[cid, vector].get('technical_recovery') or saved is not None)):
             registered[cid, vector] = (c, row)
         return row
 
@@ -751,7 +780,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         scoped_price_pending = c.get('price_status') == 'WAITING_FOR_SCOPED_EXPLORATORY_PRICE'
         if scoped_price_pending and c.get('ready') and not c.get('execution_needs'):
             points = [r for r in rows if r['smallest_grid_k'] is not None]
-            if points and all(r['status'] == O.FAIL for r in points):
+            if points and all(r['status'] in (O.FAIL, TERMINAL_MSE_PRUNED) for r in points):
                 group['adaptive_wait'] = 'SCOPED_UPPER_GRID_PRICE_PENDING'
         if (not c.get('ready') or c.get('execution_needs') or prices is None
                 or len(prices) != 2 * (c['M'] + 1) or any(p < 0 for p in prices) or not any(prices)):
@@ -779,14 +808,19 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 open_cheaper_tail = O.cost(O.interleave(first_vector, first_vector), prices) >= shared_limit
             if (open_cheaper_tail or best is points[0]) and max(points[0]['vector']) > 1:
                 direction, edge = -1, points[0]
-            elif best is None and all(r['status'] == O.FAIL for r in points):
+            elif best is None and all(r['status'] in (O.FAIL, TERMINAL_MSE_PRUNED) for r in points):
                 direction, edge = 1, points[-1]
             else:
                 return None
             ks = [alias['k'] for alias in edge['aliases'] if alias['kind'] == 'GRID']
             k = (min(ks) if direction < 0 else max(ks)) + direction
+            minimum = c.get('terminal_shot_minimum')
+            if minimum and direction > 0:
+                k = first_k_with_terminal_shots(minimum, k, divisor)
             while True:
                 n = [dyadic_count(b, k, divisor) for b in bases]
+                if minimum and direction < 0 and n[-1] < minimum:
+                    return None
                 vector = O.interleave(n, n)
                 if vector != tuple(edge['vector']):
                     cost = O.cost(vector, prices)
@@ -1421,7 +1455,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 shortlist['closure_validation_candidates'] = sorted(closure_confirmations,key=lambda r:(
                     r['allocation']['cost'] is None,r['allocation']['cost'] or 0,r['configuration_id']))
         incumbent_scope = 'METHOD_AND_HORIZON' if cutoff.enabled else 'CONFIGURATION_AND_HORIZON'
-        if cutoff.external_incumbent is not None:
+        if cutoff.external_incumbent is not None and not cutoff.native_horizons:
             incumbent_scope = 'METHOD_ACROSS_HORIZONS'
             shortlist['method_cost_incumbent'] = cutoff.external_incumbent
         return dict(rule=RULE, incumbent_scope=incumbent_scope, incumbent=winning,
@@ -1453,6 +1487,7 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
     """Keep base identities for archival reuse and bind shorter views to their owners."""
     by_id = {r['configuration_id']: r for r in (catalog or {}).get('candidates', [])}
     exploratory = problem.get('search', {}).get('exploratory_cost') is True
+    native_horizons = problem.get('search', {}).get('native_hchain_horizons') is True
     sources = {(c['method'], c.get('source_configuration_id') or c.get('configuration_id'),
                 c.get('M', problem['rpe']['M'])) for c in candidates if c.get('configuration_id')}
     result, added_routes = [], []
@@ -1493,7 +1528,7 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
             if unsupported(c['method'], original_M, base_route):
                 c.update(unsupported_horizon=True, ready=False)
             result.append(c)
-        if c.get('technical_recovery_only') or c.get('closure_screening_rounds'):
+        if native_horizons or c.get('technical_recovery_only') or c.get('closure_screening_rounds'):
             continue  # Do not invent other horizon candidates for a replay.
         for M in policy['M']:
             if M == original_M or (original_id and (c['method'], original_id, M) in sources) or original.get('source_configuration_id'):
