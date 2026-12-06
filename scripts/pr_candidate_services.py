@@ -396,6 +396,80 @@ def scope_df_saved_index(entry, configuration, *, cache_dir=None, scope=None):
             for key, fields in differences.items()}
 
 
+def _df_validator_digest(raw):
+    """Identify the adapter's saved-packet validation and its local dependencies."""
+    body = ast.parse(raw).body
+    roots = {'_make_df_validation_entry', '_fixed_df_candidate_ids',
+             'saved_packet_blobs', '_batch_fixed_documents', '_index_packet', '_read_packet_index'}
+    definitions = {}
+    effects = []
+    main_guard = ast.dump(ast.parse("if __name__ == '__main__': main()").body[0])
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = [node.name]
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [alias.asname or alias.name.split('.')[0] for alias in node.names]
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = [target.id for target in targets if isinstance(target, ast.Name)]
+            if len(names) != len(targets):
+                effects.append(node)
+        else:
+            names = []
+            if node is body[0] and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+                continue
+            if ast.dump(node) != main_guard:
+                effects.append(node)
+        for name in names:
+            definitions.setdefault(name, []).append(node)
+
+    selected = set(effects)
+    roots.update(dep.id for node in effects for dep in ast.walk(node) if isinstance(dep, ast.Name))
+    while roots:
+        for node in definitions.get(roots.pop(), ()):
+            if node in selected:
+                continue
+            selected.add(node)
+            roots.update(dep.id for dep in ast.walk(node)
+                         if isinstance(dep, ast.Name) and isinstance(dep.ctx, ast.Load))
+    return hashlib.sha256('\n'.join(ast.dump(node) for node in body if node in selected).encode()).hexdigest()
+
+
+def _df_saved_scope(entry, tail_descriptor, configuration):
+    # These views supply the canonical reader, provider and scientific mapper.
+    # The mapper can also load the two passive functions outside src/.
+    views = (DF_VIEW, SIGNAL_VIEW)
+    if tail_descriptor is not None and not fixed_locator(tail_descriptor):
+        return None
+    fixed_paths = ['src', 'scripts/h46_long_time_signal.py', 'scripts/h46_new2_core.py']
+    try:
+        if any(subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--', *fixed_paths], cwd=view).returncode
+               for view in views):
+            return None
+        releases = [subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=view, text=True).strip()
+                    for view in views]
+        caller = Path(__file__).resolve()
+        helpers = []
+        if tail_descriptor is not None:
+            helpers.append('src/trottertracks/pr_df_descriptor_extension.py')
+        mapper = None
+        if max_width_api().selected(configuration):
+            mapper = configuration['spec'].get('A_release')
+            helpers.extend('src/trottertracks/' + name for name in (
+                'pr_df_max_width.py', 'pr_rpe_rmse.py', 'rpe_scope_map.py', 'pr_rpe_signal_plan.py',
+                'pf_pr_rpe_pipeline.py', 'h4_df10_rpe_connection.py', 'c1_stage3_accuracy.py',
+            ))
+            helpers.extend(('src/trotterlib/h46_m5_plan.py',
+                            'scripts/h46_long_time_signal.py', 'scripts/h46_new2_core.py'))
+        dependencies = {name: hashlib.sha256((caller.parents[1] / name).read_bytes()).hexdigest()
+                        for name in helpers}
+        return dict(schema='PR_DF_SAVED_VALIDATION_V2', views=releases, descriptor=tail_descriptor, mapper=mapper,
+                    validator=_df_validator_digest(caller.read_bytes()), dependencies=dependencies,
+                    validated_metadata=entry.info)
+    except (OSError, SyntaxError, subprocess.CalledProcessError):
+        return None  # Fall back to the canonical reader if identity cannot be established.
+
+
 def bind_df_conflicts(entry, conflicts):
     # The fixed stage and bundle paths also consult self.plan(). Pass the
     # affected rounds through their existing UNSUPPORTED guard.
@@ -597,7 +671,7 @@ def assemble_df_horizon(entry, configuration_source, raw_sources, horizon_parent
     return packet
 
 
-def df_entry(tail_descriptor=None,saved_bundles=(),configuration=None,cache_dir=None,terminal_reference=None):
+def _make_df_validation_entry(tail_descriptor,saved_bundles,configuration):
     # Same fixed entry as326fe; no source edits to its canonical/provider contracts.
     sys.path.insert(0,str(DF_VIEW/'src'))
     from trottertracks.pr_df_signal_entry import DFSignalEntry,FixedRuntime
@@ -638,6 +712,12 @@ def df_entry(tail_descriptor=None,saved_bundles=(),configuration=None,cache_dir=
                 return [reason for reason in reasons if reason!='NONEMPTY_PREFIX_AND_TAIL_REQUIRED']
             return reasons
         entry._support=support
+    return entry
+
+
+def df_entry(tail_descriptor=None,saved_bundles=(),configuration=None,cache_dir=None,terminal_reference=None):
+    entry = _make_df_validation_entry(tail_descriptor, saved_bundles, configuration)
+    runtime = entry.runtime
     if terminal_reference is not None:
         if configuration is None or configuration['spec']['M'] != 13:
             raise ValueError('Terminal reference requires a fourteen-round DF configuration')
@@ -659,23 +739,9 @@ def df_entry(tail_descriptor=None,saved_bundles=(),configuration=None,cache_dir=
         runtime.provider.saved_h4_reference = partial(provider.saved_h4_reference,
                                                         store=runtime.common.SavedArtifacts(ROOT))
     if configuration is not None and not entry._support(configuration):
-        scope = None
-        if cache_dir is not None:
-            views = (DF_VIEW, SIGNAL_VIEW)
-            # Cache only immutable Git locators validated by unmodified views.
-            if ((tail_descriptor is None or fixed_locator(tail_descriptor))
-                    and all(subprocess.run(['git','diff','--quiet','HEAD','--','src'],cwd=view).returncode == 0
-                            for view in views)):
-                scope = dict(views=[subprocess.check_output(['git','rev-parse','HEAD'],cwd=view,text=True).strip()
-                                    for view in views], descriptor=tail_descriptor,
-                             mapper=(configuration['spec'].get('A_release')
-                                     if max_width_api().selected(configuration) else None),
-                             caller=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                             extension=hashlib.sha256((ROOT/'src/trottertracks/pr_df_descriptor_extension.py').read_bytes()).hexdigest(),
-                             validated_metadata=entry.info)
-            else:
-                cache_dir = None
-        conflicts = scope_df_saved_index(entry, configuration, cache_dir=cache_dir, scope=scope)
+        scope = (_df_saved_scope(entry, tail_descriptor, configuration) if cache_dir is not None else None)
+        conflicts = scope_df_saved_index(entry, configuration, cache_dir=cache_dir if scope is not None else None,
+                                         scope=scope)
         if conflicts:
             bind_df_conflicts(entry, conflicts)
     return entry

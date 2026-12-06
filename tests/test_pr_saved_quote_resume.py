@@ -84,6 +84,92 @@ class SavedQuotes(unittest.TestCase):
                 self.assertEqual(service.validated_packet_index(entry, source, cache, 'new-scope', packet_blob='b'*40),
                                  {'physical':'changed'})
 
+    def test_df_plan_reuses_warm_packet_after_an_unrelated_service_edit(self):
+        script = ROOT / 'scripts/pr_candidate_services.py'
+        spec = importlib.util.spec_from_file_location('_stable_df_packet_scope', script)
+        service = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(service)
+        text = script.read_text()
+        source = dict(commit='1'*40, path='saved-packet.json')
+        packet = dict(configuration_source=source, means=[dict(source=source)])
+        item = dict(source=source, packet=source, m=0)
+        provider = SimpleNamespace(saved_h4_reference=lambda *_: None)
+        runtime = SimpleNamespace(jobs=lambda _: [dict(m=0)], provider=provider,
+                                  common=SimpleNamespace(SavedArtifacts=lambda _: None))
+        entry = SimpleNamespace(info={'binding': 'fixed'}, saved=[source], runtime=runtime,
+                                _support=lambda _: [], physical_key=lambda _: 'physical',
+                                reader=SimpleNamespace(read=lambda _: packet),
+                                saved_index=lambda: {'physical': item})
+
+        with tempfile.TemporaryDirectory() as directory:
+            caller = Path(directory) / script.name
+            cache = Path(directory) / 'index'
+            config = dict(spec={})
+            with (patch.object(service, '__file__', str(caller)),
+                  patch.object(service, '_make_df_validation_entry', return_value=entry),
+                  patch.object(service, 'max_width_api', return_value=SimpleNamespace(selected=lambda _: False)),
+                  patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0)),
+                  patch.object(service.subprocess, 'check_output', return_value='a'*40),
+                  patch.object(service, 'saved_packet_blobs', return_value={('1'*40, source['path']): 'b'*40}),
+                  patch.object(entry.reader, 'read', wraps=entry.reader.read) as read):
+                caller.write_text(text)
+                service.df_entry(configuration=config, cache_dir=cache)
+                self.assertEqual(entry._index, {'physical': item})
+                read.assert_called_once_with(source)
+
+                read.reset_mock()
+                caller.write_text(text.replace('def main():', 'def main():\n    """Changed CLI documentation."""')
+                                  .replace('def _index_packet(', '# Check a saved packet.\ndef _index_packet('))
+                service.df_entry(configuration=config, cache_dir=cache)
+                self.assertEqual(entry._index, {'physical': item})
+                read.assert_not_called()
+
+                caller.write_text(text.replace("'reuse', 'horizon_origin',", "'reuse',"))
+                service.df_entry(configuration=config, cache_dir=cache)
+                read.assert_called_once_with(source)
+
+                read.reset_mock()
+                entry.info = {'binding': 'changed'}
+                service.df_entry(configuration=config, cache_dir=cache)
+                read.assert_called_once_with(source)
+
+    def test_df_scope_checks_the_selected_release_helper_and_fixed_views(self):
+        script = ROOT / 'scripts/pr_candidate_services.py'
+        spec = importlib.util.spec_from_file_location('_df_scope_dependencies', script)
+        service = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(service)
+        entry = SimpleNamespace(info={'binding': 'fixed'})
+        descriptor = dict(commit='1'*40, path='df-descriptor.json')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            caller = root / 'scripts' / script.name
+            caller.parent.mkdir()
+            caller.write_bytes(script.read_bytes())
+            extension = root / 'src/trottertracks/pr_df_descriptor_extension.py'
+            extension.parent.mkdir(parents=True)
+            extension.write_text('validator = 1\n')
+            with (patch.object(service, '__file__', str(caller)),
+                  patch.object(service, 'max_width_api', return_value=SimpleNamespace(selected=lambda _: False)),
+                  patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as diff,
+                  patch.object(service.subprocess, 'check_output', side_effect=['a'*40, 'b'*40]*3) as head):
+                before = service._df_saved_scope(entry, descriptor, {})
+                extension.write_text('validator = 2\n')
+                self.assertNotEqual(service._df_saved_scope(entry, descriptor, {}), before)
+                head.side_effect = ['a'*40, 'c'*40]
+                self.assertNotEqual(service._df_saved_scope(entry, descriptor, {})['views'], before['views'])
+
+                diff.return_value.returncode = 1
+                self.assertIsNone(service._df_saved_scope(entry, descriptor, {}))
+                self.assertIn('scripts/h46_long_time_signal.py', diff.call_args.args[0])
+
+        with (patch.object(service, 'max_width_api', return_value=SimpleNamespace(selected=lambda _: True)),
+              patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0)),
+              patch.object(service.subprocess, 'check_output', return_value='a'*40)):
+            maximum = service._df_saved_scope(entry, None, {'spec': {'A_release': 'd'*40}})
+            self.assertEqual(maximum['mapper'], 'd'*40)
+            self.assertIn('src/trottertracks/pr_df_max_width.py', maximum['dependencies'])
+            self.assertIn('scripts/h46_new2_core.py', maximum['dependencies'])
+
     def test_shared_df_packet_proof_keeps_mixed_and_strict_inventories_distinct(self):
         spec = importlib.util.spec_from_file_location('_shared_df_packet_index', ROOT/'scripts/pr_candidate_services.py')
         service = importlib.util.module_from_spec(spec)
