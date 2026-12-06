@@ -240,6 +240,24 @@ def test_bounded_same_step_price_probes_and_independent_refinement(monkeypatch, 
     with pytest.raises(StartupMismatch):
         run(matched_packet, 'audit', [[same_R['id'], 1]], None, None, worker, check_startup=True)
 
+    for formula, minimum in [('4th', 3), ('4th(m5_best)', 11)]:
+        mapper.FORMULAS[formula] = minimum
+        mapper.grouped_rows = lambda cases: {
+            (c['method'], c['formula'], c['prefix'], F(1, 8), c['K']): {c['id']: c}
+            for case in cases for c in case['rounds']}
+        state.cases = [dict(rounds=[dict(exact_cell, formula=formula)])]
+        assert not A.matched_designs(state.cases, worker)
+        campaign, = A.matched_designs(state.cases, worker, all_formulas=True).values()
+        assert [(p['q'], p['R_outer']) for p in campaign['anchors']] == [
+            (1, minimum), (2, minimum), (1, minimum + 1), (4, minimum + 1), (4, cell['R_outer'])]
+        audit = campaign['holdout']
+        assert (audit['q'], audit['R_outer'], audit['formula']) == (9, cell['R_outer'], formula)
+        packet = dict(matched_packet, designs=[dict(anchors=[], holdout=audit)])
+        with pytest.raises(StartupMismatch):
+            run(packet, 'audit', [[audit['id'], 1]], None, None, worker, check_startup=True)
+        packet['matched_pr_all_formulas'] = True
+        assert run(packet, 'audit', [[audit['id'], 1]], None, None, worker, check_startup=True)['leaf_calls'] == 0
+
 
 def test_common_hchain_price_order_uses_observed_duration_not_only_size():
     from types import SimpleNamespace

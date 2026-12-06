@@ -51,21 +51,19 @@ def configure(scope, choices, *, contract=None):
                 raise ValueError('The H4 scoped PR-DF provider supports K=2, 4, 6')
         result['methods'][method].update(deepcopy(values))
 
+    shots = result['scaled_shots']
+    if 'adaptive_boundaries' in shots:
+        shots.setdefault('adaptive_bounds', shots.pop('adaptive_boundaries'))
+    shots.setdefault('adaptive_bounds', True)
     if 'scaled_shots' in choices:
         shot_choices = choices['scaled_shots']
         if not isinstance(shot_choices, dict) or set(shot_choices) - {'grid', 'adaptive_bounds', 'compare_paper'}:
             raise ValueError('scaled_shots accepts grid, adaptive_bounds and compare_paper')
-        shots = result['scaled_shots']
         if 'grid' in shot_choices:
             grid = shot_choices['grid']
             if not isinstance(grid, dict) or set(grid) - scaled.DEFAULT['grid'].keys():
                 raise ValueError('Use min_k, max_k and divisor to select the shot grid')
             shots['grid'] = dict(shots.get('grid', scaled.DEFAULT['grid']), **grid)
-            # A supplied range is a fixed grid unless extension is selected.
-            shots.pop('adaptive_boundaries', None)
-            shots['adaptive_bounds'] = False
-        if 'adaptive_bounds' in shot_choices:
-            shots.pop('adaptive_boundaries', None)
         shots.update({name: value for name, value in shot_choices.items() if name != 'grid'})
     scaled.settings(dict(result['scaled_shots'], M=result.get('horizons', [result['M']])))
     return result

@@ -251,11 +251,9 @@ def main():
         parser.error("--round and --pbs-settings are used with --profile-for-plan")
     if args.assets is not None and args.write_plan is None:
         parser.error("--assets is used with --write-plan or --profile-for-plan")
-    scope = read(args.scope)
-    if args.search_parameters:
-        from trottertracks.rpe_hchain_search_parameters import configure
+    from trottertracks.rpe_hchain_search_parameters import configure
 
-        scope = configure(scope, read(args.search_parameters))
+    scope = configure(read(args.scope), read(args.search_parameters) if args.search_parameters else {})
     cases = scope_cases(scope)
     if args.write_plan is None:
         result = dict(system="H2", counts=Counter(c["method"] for c in cases), scientific_calls=0)

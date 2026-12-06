@@ -30,13 +30,27 @@ def test_molecule_independent_search_choices(system):
     scope = configure(original, parameters)
     assert scope['M'] == 8 and scope['horizons'] == [3, 8]
     assert scope['calibration_max_m'] == 5
-    assert scope['scaled_shots'] == dict(grid=dict(min_k=-12, max_k=19, divisor=4), adaptive_bounds=False)
+    assert scope['scaled_shots'] == dict(grid=dict(min_k=-12, max_k=19, divisor=4), adaptive_bounds=True)
     assert scope['methods']['FULL_PF'] == original['methods']['FULL_PF']
     rows = list(schedule.case_rows(scope, 3))
     assert {row['formula'] for row in rows if row['method'] == 'PR_DF'} == set(parameters['methods']['PR_DF']['formulas'])
     assert {row['K'] for row in rows if row['method'] == 'PR_DF'} == {2, 4, 6}
     assert original == base_scope(system)
     assert configure(original, dict(scaled_shots=dict(grid={'max_k': 20}, adaptive_bounds=True)))['scaled_shots']['adaptive_bounds']
+
+
+@pytest.mark.parametrize('system', ['H4', 'H6', 'H8'])
+def test_new_profile_defaults_extend_grid_without_inheriting_kappa_limit(system):
+    scope = base_scope(system)
+    scope['maximum_kappa'] = 64
+    scope['scaled_shots'].pop('adaptive_bounds')
+    original = dict(scope=scope, owner='original', cases=[], designs=[])
+    revised = with_search_parameters(original, {}, None)
+    assert revised['scope']['scaled_shots']['adaptive_bounds'] is True
+    assert 'maximum_kappa' not in revised['scope']
+    assert revised['cases'] == original['cases'] and revised['designs'] == original['designs']
+    assert original['scope']['maximum_kappa'] == 64
+    assert not configure(scope, {'scaled_shots': {'adaptive_bounds': False}})['scaled_shots']['adaptive_bounds']
 
 
 @pytest.mark.parametrize(('system', 'choices', 'error'), [

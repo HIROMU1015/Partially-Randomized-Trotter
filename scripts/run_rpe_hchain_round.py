@@ -202,7 +202,8 @@ def batch_definition(executor, plan, batch, settings, budgets):
     metadata = {k: plan[k] for k in (
         "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations",
         "saved_preparation_export", "provider_contract", "signal_backend",
-        "adaptive_price_calibration", "matched_pr_price", "pr_df_price_lowering",
+        "adaptive_price_calibration", "matched_pr_price", "matched_pr_all_formulas",
+        "pr_df_price_lowering",
         "preparation_validation", "price_input_sources", "startup_git_inputs") if k in plan}
     stage = batch[0][0]
     cells = {cell["id"]: cell for _, cell, _ in batch}
@@ -369,7 +370,8 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
         extra = [case] if cid not in original_ids else []
         packet = dict(plan, matched_pr_price=True, adaptive_case_definitions=extra)
         accepted, matches = {}, []
-        for key, design in matched_designs([case], worker, fixed_cases=[*fixed_plan['cases'], *extra]).items():
+        for key, design in matched_designs([case], worker, fixed_cases=[*fixed_plan['cases'], *extra],
+                                           all_formulas=plan.get('matched_pr_all_formulas') is True).items():
             # There is no model price to refine if all requested axes at
             # this exact step and R already have compiled prices.
             if not any(axis['kind'] != 'DIRECT_COMPILED_RZ'
@@ -637,16 +639,16 @@ def fixed_pf_price_pruning(plan, worker, ordering, ceilings, rows, protected=())
     proofs = {}
     for case in plan['cases']:
         cid, method = case['id'], case['method']
-        ceiling = ceilings.get(method)
+        horizon = case.get('M', plan['scope']['M'])
+        ceiling = ceilings.get((method, horizon))
         if (method not in ('FULL_PF','TRUNCATED_PF') or ceiling is None or ceiling <= 0
-                or case.get('M', plan['scope']['M']) != plan['scope']['M']
                 or cid in protected or rows.get(cid, {}).get('ready') is not False):
             continue
         contributions = [(cell['id'], ordering.partial_prices.get(cell['id'], 0))
                          for cell in case['rounds']]
         lower = sum(cost for _, cost in contributions)
         if lower > ceiling:
-            proofs[cid] = dict(method=method, M=plan['scope']['M'], lower_bound_RZ=lower,
+            proofs[cid] = dict(method=method, M=horizon, lower_bound_RZ=lower,
                                method_cost_cutoff=ceiling, minimum_shots_per_axis=1,
                                direct_price_contributions=[dict(cell_id=cell, lower_bound_RZ=cost)
                                                            for cell, cost in contributions if cost > 0])
@@ -664,22 +666,42 @@ def exclusively_pruned_price_cells(plan, worker, excluded):
 
 def accepted_price_ceilings(plan, incumbents, results, threshold):
     """Only a same-horizon, MSE-feasible selected price may suppress work."""
-    checked = {}
+    scope = plan['scope']
+    horizons = set(scope.get('horizons', [scope['M']]))
+    ceilings = {}
+
+    def record(method, M, raw_cost):
+        if M not in horizons:
+            return
+        try:
+            cost = optimizer.frac(raw_cost)
+        except (ValueError, TypeError, KeyError, ArithmeticError):
+            return
+        if cost > 0:
+            key = method, M
+            ceilings[key] = min(ceilings.get(key, cost), cost)
+
+    # External incumbents already passed exact ownership, horizon, registered
+    # price and PASS checks. Never apply such a cost to another M.
+    for method, best in (incumbents or {}).items():
+        record(method, best.get('M', scope['M']), best.get('cost'))
     for method, result in results.items():
         scaled_result = result.get('scaled_shots') or {}
         if scaled_result.get('cost_stage') == 'EXPLORATORY_SHORTLIST':
             continue
-        best = scaled_result.get('all_M_best')
-        try:
-            if (best and best.get('M') == plan['scope']['M']
-                    and 0 <= optimizer.frac(best['MSE_lower']) <= optimizer.frac(best['MSE_upper']) <= threshold
-                    and optimizer.frac(best['cost']) > 0):
-                checked[method] = result
-        except (ValueError, TypeError, KeyError, ArithmeticError):
-            continue
-    # The external incumbents have already passed method_cost_incumbents'
-    # exact ownership, horizon, registered price and PASS evidence gates.
-    return method_cost_ceilings(plan, incumbents, checked)
+        overall = scaled_result.get('all_M_best')
+        winners = [] if overall is None else [(overall.get('M'), overall)]
+        if len(horizons) > 1:
+            winners.extend((row.get('M'), best) for row in result.get('by_configuration', ())
+                           if (best := row.get('best')) and best.get('status') == optimizer.PASS
+                           and not best.get('conflicting_results'))
+        for M, best in winners:
+            try:
+                if 0 <= optimizer.frac(best['MSE_lower']) <= optimizer.frac(best['MSE_upper']) <= threshold:
+                    record(method, M, best['cost'])
+            except (ValueError, TypeError, KeyError, ArithmeticError):
+                continue
+    return ceilings
 
 
 def method_cost_ceilings(plan, incumbents, results):

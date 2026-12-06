@@ -65,14 +65,14 @@ def allowed_designs(cases, worker):
     return result
 
 
-def matched_designs(cases, worker, *, fixed_cases=None):
+def matched_designs(cases, worker, *, fixed_cases=None, all_formulas=False):
     """Exact-step PR campaigns for each target R beyond the low-R anchors."""
     mapper = import_module(worker.calibration_design.__module__)
     all_cells = {cell['id']: cell for case in (fixed_cases if fixed_cases is not None else cases)
                  for cell in case['rounds']}
     result = {}
     for key, cells in mapper.grouped_rows(cases).items():
-        if key[0] != 'PR' or key[1] != '2nd' or key[4] != 2:
+        if key[0] != 'PR' or key[4] != 2 or (not all_formulas and key[1] != '2nd'):
             continue
         step = key[3]
         template = min(cells.values(), key=lambda cell: (cell['q'], cell['R_outer'], cell['id']))

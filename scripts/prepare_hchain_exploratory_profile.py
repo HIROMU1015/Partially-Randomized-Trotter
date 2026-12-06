@@ -27,13 +27,15 @@ from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
 def with_search_parameters(plan, choices, schedules):
     fixed = plan['scope']
     parameters = configure(fixed, choices, contract=plan.get('provider_contract'))
+    parameters.pop('maximum_kappa', None)
     if parameters == fixed:
         return plan
     owner = plan['owner']
     system = fixed['system']
     cohort_system = 'H6' if system in ('H6', 'H8') else system
+    scope_owner = hashlib.sha256(encode(dict(base_plan_owner=owner, scope=parameters))).hexdigest()
     revised = dict(plan, scope=parameters,
-                   owner=schedules['digest'](dict(base_plan_owner=owner, scope=parameters)),
+                   owner=scope_owner,
                    price_cohort=plan.get('price_cohort', f'{cohort_system}_SCOPE_{owner}'))
     revised.pop('continued_from', None)
     if all(parameters.get(key) == fixed.get(key) for key in ('M', 'horizons', 'methods')):
@@ -91,10 +93,10 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     if provider_directory:
         original = dict(original, provider_directory=provider_directory)
     provider = scope.provider_root(original)
-    if search_parameters is not None:
-        plan = with_search_parameters(plan, search_parameters, fixed_schedule(original, system, provider))
+    schedules = fixed_schedule(original, system, provider) if search_parameters is not None else None
+    plan = with_search_parameters(plan, {} if search_parameters is None else search_parameters, schedules)
     plan = bind_plan(exploratory_plan(plan))
-    plan.update(terminal_shot_floor=True, refine_price_uncertainty=True)
+    plan.update(terminal_shot_floor=True, refine_price_uncertainty=True, matched_pr_all_formulas=True)
     if uses_fixed_h68_provider(original, system):
         plan = dict(plan, **legacy_preparation_declarations(plan))
     if signal_mode is not None or spectral_tail is not None:

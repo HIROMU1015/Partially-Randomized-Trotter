@@ -775,7 +775,7 @@ def test_adaptive_audit_can_share_probe_with_matched_price_anchor(tmp_path, monk
         startup=lambda *_: SimpleNamespace(cases=[], binding={'system': 'H4'}, target=-1, compiler='fixed'))
     model = SimpleNamespace(
         allowed_designs=lambda *_: [dict(anchors=[anchor], holdout=shared)],
-        matched_designs=lambda *_: {'matched': dict(anchors=[shared], adaptive_holdouts=[])})
+        matched_designs=lambda *_, all_formulas: {'matched': dict(anchors=[shared], adaptive_holdouts=[])})
     monkeypatch.setattr(hchain, 'transport_module', lambda _: model)
     plan = dict(cases=[], designs=[dict(anchors=[], holdout=shared)], scope=dict(price_paths=1),
                 owner='fixture', binding={'system': 'H4'}, target=-1, compiler='fixed',

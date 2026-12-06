@@ -54,10 +54,8 @@ def scoped_parameters(prior, price_paths, calibration_max_m):
     if len(caps) != 1 or Fraction(next(iter(caps))) != 2:
         raise ValueError('Expected the fixed H4 requested width cap')
     shots = deepcopy(applied['search']['scaled_shots'])
-    shots['adaptive_bounds'] = shots.pop('adaptive_boundaries', False)
-    maximum = applied['search']['schedule_wide_by_method']['PR_DF']['max_kappa']
     return dict(system='H4', M=12, h=spec['h'], methods=methods, requested_step_cap='2',
-                maximum_kappa=provider.enc(Fraction(maximum)), scaled_shots=shots, price_paths=price_paths,
+                scaled_shots=shots, price_paths=price_paths,
                 calibration_max_m=calibration_max_m)
 
 
@@ -135,9 +133,8 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
         raise ValueError('Require the independent template and absolute compute-side paths')
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, cwd=ROOT).strip()
     source = source_manifest(commit, source_files())
-    scope = scoped_parameters(prior, price_paths, calibration_max_m)
-    if search_parameters is not None:
-        scope = configure(scope, search_parameters)
+    scope = configure(scoped_parameters(prior, price_paths, calibration_max_m),
+                      {} if search_parameters is None else search_parameters)
     plan, signals = provider.scoped_plan(assets, scope, source['files'])
     locations = list({(item['commit'], item['path']): dict(commit=item['commit'], path=item['path'])
                       for item in git_inputs(provider.source_inputs(assets, scope))}.values())

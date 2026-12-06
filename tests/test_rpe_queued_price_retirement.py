@@ -145,7 +145,7 @@ def test_verified_fixed_pf_floor_excludes_only_unowned_consumers(tmp_path):
         for c in (measured,obsolete,shared,old,adaptive,ready,cheap)])
     rows={c['id']:dict(ready=c['id']=='ready') for c in cases}
     ordering=SimpleNamespace(partial_prices={'measured':Fraction(101),'cheap':Fraction(4)})
-    ceilings=dict(FULL_PF=Fraction(100),PR_DF=Fraction(1),TRUNCATED_PF=Fraction(4))
+    ceilings={('FULL_PF',12):Fraction(100),('PR_DF',12):Fraction(1),('TRUNCATED_PF',12):Fraction(4)}
     store=JobStore(tmp_path/'QUEUE.sqlite3')
     prior=dict(request_id='job',configuration_id='prior',artificial=True)
     assert store.reserve('FULL_PF','job',prior,'UNLIMITED',True)
@@ -157,7 +157,7 @@ def test_verified_fixed_pf_floor_excludes_only_unowned_consumers(tmp_path):
     assert proofs['dominated']['minimum_shots_per_axis']==1
     assert proofs['dominated']['direct_price_contributions']==[dict(cell_id='measured',lower_bound_RZ=Fraction(101))]
     assert runner.exclusively_pruned_price_cells(plan,worker,proofs)=={'obsolete'}
-    ceilings['FULL_PF']=101
+    ceilings['FULL_PF',12]=101
     assert runner.fixed_pf_price_pruning(plan,worker,ordering,ceilings,rows,protected)=={}
 
 
@@ -201,7 +201,37 @@ def test_receipt_price_cutoff_accepts_only_feasible_same_horizon():
     result=runner.accepted_price_ceilings(plan,{'FULL_PF':dict(cost=10,M=12)},
         {'FULL_PF':best(5), 'TRUNCATED_PF':best(3,m=11), 'PR_DF':best(2,hi=Fraction(3,10))},
         Fraction(1,4))
-    assert result=={'FULL_PF':Fraction(5)}
+    assert result=={('FULL_PF',12):Fraction(5)}
+
+
+def test_multi_horizon_pruning_uses_each_adopted_price_and_keeps_shared_leaves():
+    from trottertracks.rpe_method_optimizer import PASS
+
+    method = 'FULL_PF'
+    shared, small, large = (dict(id=name, m=0) for name in ('shared', 'small', 'large'))
+    cases = [dict(id='short', method=method, M=8, rounds=[shared, small]),
+             dict(id='long', method=method, rounds=[shared, large])]
+    plan = dict(scope=dict(M=12, horizons=[8, 12]), cases=cases,
+                designs=[dict(mode='DIRECT', anchors=[leaf], holdout=None) for leaf in (shared, small, large)])
+    worker = SimpleNamespace(group_key=lambda c: c['id'], design_key=lambda d: d['anchors'][0]['id'])
+    rows = {case['id']: dict(ready=False) for case in cases}
+    ordering = SimpleNamespace(partial_prices={'shared': 50, 'small': 51, 'large': 55})
+
+    def best(cost, **options):
+        return dict(status=PASS, cost=cost, MSE_lower=0, MSE_upper=options.get('MSE_upper', 0))
+
+    result = {method: dict(scaled_shots=dict(all_M_best=dict(best(100), M=8)), by_configuration=[
+        dict(M=8, best=best(100)), dict(M=12, best=best(150)),
+        dict(M=12, best=best(10, MSE_upper=1))])}
+    ceilings = runner.accepted_price_ceilings(plan, {}, result, Fraction(1, 4))
+    assert ceilings == {(method, 8): 100, (method, 12): 150}
+    proofs = runner.fixed_pf_price_pruning(plan, worker, ordering, ceilings, rows)
+    assert {cid: proof['M'] for cid, proof in proofs.items()} == {'short': 8}
+    assert runner.exclusively_pruned_price_cells(plan, worker, proofs) == {'small'}
+
+    # A provisional price at M=12 cannot rule out its remaining compilations.
+    result[method]['scaled_shots']['cost_stage'] = 'EXPLORATORY_SHORTLIST'
+    assert runner.accepted_price_ceilings(plan, {}, result, Fraction(1, 4)) == {}
 
 
 def test_pruning_history_census_is_bounded_and_connection_recovers(tmp_path, monkeypatch):
