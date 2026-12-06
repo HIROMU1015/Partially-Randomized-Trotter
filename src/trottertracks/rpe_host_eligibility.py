@@ -386,7 +386,11 @@ def _saved_adapter(assignment, profile, evidence, observed):
     if adapter.get('sha256') != manifest['files'].get(entry) or adapter.get('original_assignment_manifest_rewritten') is not False:
         raise ValueError('Saved adapter hash differs or original manifest was rewritten')
     command = observed.get('command') or []
-    if len(command) < 3 or command[2] != str(Path(profile['adapter_root']) / entry):
+    selected_entry = str(Path(profile['adapter_root']) / entry)
+    dispatched = (assignment['request']['route'].get('input_storage') == 'HCHAIN_Q3_CAS_V1'
+                  and command[3:6] == ['--fixed-adapter', adapter['commit'], selected_entry]
+                  and Path(command[2]).is_absolute() and Path(command[2]).parts[-2:] == tuple(entry.split('/')))
+    if len(command) < 3 or (command[2] != selected_entry and not dispatched):
         raise ValueError('Dry-check command did not use the selected adapter')
     # The portability implementation is a separate fixed source, not an edit to
     # the original computation manifest. Verify its published entry/helper bytes.

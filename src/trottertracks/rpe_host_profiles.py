@@ -50,6 +50,19 @@ def check_compact_q3_runtime(interpreter, code=COMPACT_Q3_RUNTIME_PROBE):
     return result.stdout
 
 
+def fixed_q3_command(command, mode, adapter, *, transport_root):
+    """Dispatch a manifest-bound Q3 adapter through the active PBS release."""
+    entry_name = 'scripts/run_rpe_optimizer_q3_job.py'
+    if (mode not in ('dry-check', 'execute', 'collect') or not adapter
+            or entry_name not in adapter['files'] or not os.environ.get('PBS_JOBID')):
+        return command
+    entry = Path(adapter['root']) / entry_name
+    operational = Path(transport_root) / entry_name
+    if entry == operational or len(command) < 3 or command[2] != str(entry) or not operational.is_file():
+        return command
+    return [*command[:2], str(operational), '--fixed-adapter', adapter['commit'], *command[2:]]
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), default=str).encode()).hexdigest()
 

@@ -11,7 +11,7 @@ from . import rpe_pbs_attempt_control as PBSAttempt
 from . import rpe_local_audit_pilot as AuditPilot
 from . import rpe_q3_resources as Resources
 from . import rpe_worker_storage as Storage
-from .rpe_host_profiles import select_host_profile as _select_q3_profile, validate_adapter_profile, check_runtime_profile
+from .rpe_host_profiles import select_host_profile as _select_q3_profile, validate_adapter_profile, check_runtime_profile, fixed_q3_command
 from . import rpe_preparation_worker as Preparation
 from .rpe_preparation_artifacts import worker_cache, input_manifest, hchain_q3_hashes, resolve_hchain_q3
 import base64
@@ -429,21 +429,6 @@ def host_fingerprints(profile, challenges, *, q3_parallel=1, preparation_paralle
     return dict(host_fingerprints=fingerprints, readiness_errors=errors)
 
 
-def fixed_q3_command(command, mode, adapter):
-    """Dispatch a manifest-bound Q3 adapter through the PBS worker release."""
-    entry_name = 'scripts/run_rpe_optimizer_q3_job.py'
-    if (mode not in ('dry-check', 'execute', 'collect') or not adapter
-            or entry_name not in adapter['files'] or not os.environ.get('PBS_JOBID')):
-        return command
-    entry = Path(adapter['root'])/entry_name
-    # The allocation's keeper retains its original transport root on a live
-    # rollover. Use the release that runs this attempt's supervisor.
-    operational = Path(__file__).resolve().parents[2]/entry_name
-    if entry == operational or len(command) < 3 or command[2] != str(entry) or not operational.is_file():
-        return command
-    return [*command[:2], str(operational), '--fixed-adapter', adapter['commit'], *command[2:]]
-
-
 def _adapter_command(profile, attempt, mode, output):
     saved_assignment = Path(attempt) / 'ASSIGNMENT.json'
     if saved_assignment.is_file():
@@ -481,7 +466,8 @@ def _adapter_command(profile, attempt, mode, output):
             raise ValueError('Assigned adapter manifest changed')
         if not record.exists():
             atomic(record, adapter)
-    return fixed_q3_command(command, mode, adapter)
+    # A keeper can retain its original transport root after rollover.
+    return fixed_q3_command(command, mode, adapter, transport_root=Path(__file__).resolve().parents[2])
 
 
 def _run_adapter(profile, attempt, mode, output):

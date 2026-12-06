@@ -82,21 +82,20 @@ class WorkerTests(unittest.TestCase):
             original = str(root/'fixed'/name)
             command = [sys.executable,'-B',original,'--mode','execute','--route-views','views.json']
             adapter = dict(root=str(root/'fixed'), commit='06c50ce3628d7ce8b98c0cd04a54eb0c749557c8', files={name:'fixed'})
-            worker_module = root/'transport/src/trottertracks/rpe_q3_worker.py'
             previous = root/'previous'/name
             previous.parent.mkdir(parents=True)
             previous.touch()
-            with (patch.object(W, '__file__', str(worker_module)),
-                  patch.dict(os.environ, PBS_JOBID='test.job', RPE_PBS_TRANSPORT_ROOT=str(root/'previous'))):
+            with patch.dict(os.environ, PBS_JOBID='test.job', RPE_PBS_TRANSPORT_ROOT=str(root/'previous')):
                 for commit in (adapter['commit'], 'b'*40):
                     selected = dict(adapter, commit=commit)
                     for mode in ('dry-check', 'execute', 'collect'):
                         command[4] = mode
-                        self.assertEqual(W.fixed_q3_command(command,mode,selected),
+                        self.assertEqual(W.fixed_q3_command(command,mode,selected,transport_root=root/'transport'),
                             [*command[:2],str(entry),'--fixed-adapter',commit,*command[2:]])
-                self.assertEqual(W.fixed_q3_command(command,'collect',None),command)
+                self.assertEqual(W.fixed_q3_command(command,'collect',None,transport_root=root/'transport'),command)
                 same = [*command[:2],str(entry),*command[3:]]
-                self.assertEqual(W.fixed_q3_command(same,'collect',dict(adapter,root=str(root/'transport'))),same)
+                self.assertEqual(W.fixed_q3_command(same,'collect',dict(adapter,root=str(root/'transport')),
+                                                   transport_root=root/'transport'),same)
 
     def test_phased_execute_requires_the_matching_attempt_owner(self):
         with tempfile.TemporaryDirectory() as tmp:

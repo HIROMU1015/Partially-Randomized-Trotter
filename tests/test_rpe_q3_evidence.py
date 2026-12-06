@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import multiprocessing
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -108,16 +109,21 @@ raise SystemExit({'dry-check': 0, 'execute': 2, 'collect': 3}[mode])
 
 
 @pytest.mark.parametrize('mode', ['dry-check', 'execute', 'collect'])
-def test_h6_fixed_adapter_reads_cas_without_rewriting_the_request(tmp_path, mode):
+def test_h6_fixed_adapter_reads_cas_without_rewriting_the_request(tmp_path, mode, monkeypatch):
     import runpy
 
-    entry = tmp_path/'run_rpe_optimizer_q3_job.py'
-    entry.touch()
-    (tmp_path/'rpe_hchain_q3.py').write_text('''
+    scripts = tmp_path/'scripts'
+    scripts.mkdir()
+    entry = scripts/'run_rpe_optimizer_q3_job.py'
+    entry.write_text('raise ValueError("The original entry cannot accept CAS references")\n')
+    adapter = scripts/'rpe_hchain_q3.py'
+    adapter.write_text('''
 import json
 def run(request, output, mode):
     assert 'input_storage' not in request['route']
     (output/'SEEN.json').write_text(json.dumps([request['route']['configurations']['case'], mode]))
+    if mode == 'dry-check':
+        (output/'DRY_CHECK.json').write_text(json.dumps(dict(status='DRY_CHECK_PASS')))
     return 0
 ''')
     cache = tmp_path/'objects'
@@ -143,6 +149,43 @@ def run(request, output, mode):
     subprocess.run(command, capture_output=True, check=True)
     assert request.read_bytes() == original
     assert json.loads((out/'SEEN.json').read_text()) == [inline, mode]
+    if mode == 'dry-check':
+        # Exercise the official checker, including its separate fixed-worker
+        # import and its subprocess invocation of the fixed adapter.
+        package = tmp_path/'src/trottertracks'
+        package.mkdir(parents=True)
+        (package/'__init__.py').touch()
+        (package/'rpe_q3_worker.py').write_text(
+            'def validate_assignment(profile, assignment):\n'
+            '    return dict(assignment["request"], hchain_input_cache=profile["artifact_cache_directory"])\n')
+        fixed_commit = artifacts['H6_INLINE_STORAGE_ADAPTER']
+        git = tmp_path/'git'
+        git.write_text('#!/bin/sh\n[ "$*" = "rev-parse HEAD" ] && printf "%s\\n" ' + fixed_commit + '\n')
+        git.chmod(0o700)
+        monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+        monkeypatch.setenv('PBS_JOBID', 'synthetic.test')
+        manifest = {str(path.relative_to(tmp_path)): hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in (entry, adapter)}
+        profile = tmp_path/'PROFILE.json'
+        profile.write_text(json.dumps(dict(host_id='local', interpreter=sys.executable, root=str(tmp_path),
+            artifact_cache_directory=str(cache), adapter_root=str(tmp_path), route_views={},
+            adapter_manifest=dict(commit=fixed_commit, files=manifest))))
+        assignment = tmp_path/'ASSIGNMENT.json'
+        assignment.write_text(json.dumps(dict(job_id='case', request=value, source_manifest=dict(commit=fixed_commit),
+                                              request_sha256=hashlib.sha256(original).hexdigest())))
+        assignment_bytes = assignment.read_bytes()
+        check = tmp_path/'check'
+        checked = subprocess.run([sys.executable, '-B', str(ROOT/'scripts/check_rpe_q3_host_readiness.py'),
+                                  '--profile', str(profile), '--assignment', str(assignment), '--output', str(check)],
+                                 capture_output=True, text=True)
+        assert checked.returncode == 0, (checked.stdout, checked.stderr)
+        evidence = json.loads((check/'READINESS.json').read_text())
+        assert evidence['status'] == 'REAL_HOST_DRY_CHECK_PASS'
+        assert evidence['scientific_evaluation_calls'] == evidence['queue_operations'] == 0
+        assert evidence['command'][3:6] == ['--fixed-adapter', fixed_commit, str(entry)]
+        assert json.loads((check/'RESOLVED_REQUEST.json').read_text()) == value
+        assert json.loads((check/'adapter/SEEN.json').read_text()) == [inline, mode]
+        assert assignment.read_bytes() == assignment_bytes
     if mode == 'collect':
         cached.write_bytes(b'tampered')
         result = subprocess.run(command, capture_output=True)
