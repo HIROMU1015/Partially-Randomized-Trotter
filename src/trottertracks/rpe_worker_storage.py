@@ -3123,7 +3123,7 @@ def share_fixed_workspace_files(workspace, source_root, source, cache):
 
 
 def share_terminal_pf_fixed_source(attempt, cache, excluded=()):
-    """Losslessly share reproducible files in an acknowledged failed PF copy."""
+    """Share fixed files from an acknowledged failed PF or DF signal workspace."""
     attempt,cache=Path(attempt),Path(cache)
     if (attempt.resolve()!=attempt or _overlaps_exclusion(attempt,excluded)
             or _overlaps_exclusion(cache,excluded)):
@@ -3139,7 +3139,7 @@ def share_terminal_pf_fixed_source(attempt, cache, excluded=()):
         outcome=json.loads((attempt/'OUTCOME.json').read_bytes())
         receipt=json.loads((attempt/'PROCESS_RETURN.json').read_bytes())
         spec=assignment['request'].get('preparation') or {}
-        if (state.get('state')!='TRANSFERRED' or spec.get('provider')!='PF_SIGNALS'
+        if (state.get('state')!='TRANSFERRED' or spec.get('provider') not in ('PF_SIGNALS', 'DF_SIGNALS')
                 or spec.get('workspaces') or not spec.get('source_workspace')
                 or outcome.get('status')!='PREPARATION_FAILED'
                 or (outcome.get('request_id'),outcome.get('request_sha256'))!=

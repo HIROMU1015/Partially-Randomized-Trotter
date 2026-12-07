@@ -1274,7 +1274,8 @@ def test_ended_provider_cleanup_respects_waiting_q3_and_preparation_references(t
         assert (workspaces['unused']/copied_source).is_file()
 
 
-def test_terminal_pf_copies_share_fixed_input_docs_without_changing_unique_results(tmp_path):
+@pytest.mark.parametrize('provider', ['PF_SIGNALS', 'DF_SIGNALS'])
+def test_terminal_signal_copies_share_fixed_input_docs_without_changing_unique_results(tmp_path, provider):
     import shutil
     root=tmp_path/'source';root.mkdir()
     def git(where,*args):
@@ -1292,7 +1293,7 @@ def test_terminal_pf_copies_share_fixed_input_docs_without_changing_unique_resul
         (workspace/'docs/research/modified.json').write_text('unique scientific diagnostic '+job)
         write(attempt/'WORKER_STATE.json',{'state':'UNKNOWN'})
         write(attempt/'ASSIGNMENT.json',dict(job_id=job,attempt_id='attempt',request_sha256='x'*64,
-              request={'preparation':{'provider':'PF_SIGNALS','source_workspace':True,'source':{'commit':source}}}))
+              request={'preparation':{'provider':provider,'source_workspace':True,'source':{'commit':source}}}))
         write(attempt/'OUTCOME.json',dict(status='PREPARATION_FAILED',request_id=job,request_sha256='x'*64))
         write(attempt/'PROCESS_RETURN.json',dict(returncode=2))
         write(attempt/'WORKER_PROFILE.json',{'root':str(root)})
