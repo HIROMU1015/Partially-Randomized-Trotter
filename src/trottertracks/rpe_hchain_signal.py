@@ -9,6 +9,14 @@ DEFAULT_SIGNAL_BACKEND = {'mode': 'auto', 'spectral_tail': False}
 EARLY_SIGNAL_STARTUP = 'HCHAIN_SIGNAL_BEFORE_OPERATORS_V1'
 EARLY_SIGNAL_STARTUP_FILE = 'src/trottertracks/rpe_hchain_signal_startup.py'
 FIXED_H68_SIGNAL_SOURCE = '9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
+SIGNAL_SNAPSHOT_FILES = {'H6': 'payload-bound/inputs/H6_snapshot.npz', 'H8': 'inputs/h8_input_snapshot.npz'}
+
+
+def signal_snapshot_file(plan, assets):
+    name = SIGNAL_SNAPSHOT_FILES[plan['scope']['system']]
+    if name not in assets.get('files', {}):
+        raise ValueError('Early signal choice requires the declared fixed snapshot: '+name)
+    return name
 
 
 def fixed_raw_signal(plan):

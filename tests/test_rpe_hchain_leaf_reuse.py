@@ -51,12 +51,14 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
                   assets={'kind':'directory','files':{'asset':'d'*64},'controller_path':'fixed'},
                   openblas_coretype='HASWELL')
     if early_signal_adapter is not None:
-        from trottertracks.rpe_hchain_signal import EARLY_SIGNAL_STARTUP, FIXED_H68_SIGNAL_SOURCE
+        from trottertracks.rpe_hchain_signal import (EARLY_SIGNAL_STARTUP, FIXED_H68_SIGNAL_SOURCE,
+                                                     SIGNAL_SNAPSHOT_FILES)
         policy = dict(mode='auto', spectral_tail=False,
                       startup=dict(rule=EARLY_SIGNAL_STARTUP, dense_working_bytes=2**31))
         plan['signal_backend'] = packet['signal_backend'] = policy
         settings['provider_source'] = dict(commit=FIXED_H68_SIGNAL_SOURCE,
                                            files={'scripts/h6_fixed_run/h8_scope_backend.py': 'c'*64})
+        settings['assets']['files'][SIGNAL_SNAPSHOT_FILES['H8']] = 'e'*64
     if validation_upgrade:
         from trottertracks.rpe_hchain_price_lowering import CONTROLLED_ZZ
         plan['pr_df_price_lowering'] = packet['pr_df_price_lowering'] = CONTROLLED_ZZ

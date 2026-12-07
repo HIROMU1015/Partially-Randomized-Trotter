@@ -2,11 +2,6 @@
 from types import SimpleNamespace
 
 
-# The fixed providers use different input layouts. The choice below receives
-# only the coefficients and shape, with the same rule for either layout.
-SNAPSHOT_FILES = {'H6': 'H6_snapshot.npz', 'H8': 'h8_input_snapshot.npz'}
-
-
 def choose_mode(policy, scope, dimension, one_body, fragments):
     import numpy as np
 
@@ -103,11 +98,10 @@ def h6_sparse_startup(provider, assets, scope, sparse_action):
         tails=tails, lambdas=lambdas, identity=identity, constant=ham.constant)
 
 
-def startup(provider, assets, scope, policy, sparse_action):
+def startup(provider, assets, snapshot, scope, policy, sparse_action):
     import numpy as np
 
     layout = scope['system']
-    snapshot = assets / 'payload-bound/inputs' / SNAPSHOT_FILES[layout]
     with np.load(snapshot, allow_pickle=False) as raw:
         dimension = raw['sector_state_vector'].size
         mode = choose_mode(policy, scope, dimension, raw['one_body'], raw['g_matrices'])

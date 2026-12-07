@@ -134,6 +134,8 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     if shared_signal:
         engine = transport_module('rpe_hchain_signal')
         early_signal = 'startup' in engine.declared_signal_backend(plan, source)
+        if early_signal:
+            engine.signal_snapshot_file(plan, assets)
         if engine.uses_fixed_signal_primitives(plan):
             runtime.setdefault('imports', []).append('scipy.sparse.linalg')
     if mapper or price or h4_raw or lowering or validate or shared_signal:
@@ -539,7 +541,9 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             startup_engine = transport_module('rpe_hchain_signal_startup')
     try:
         if startup_engine is not None:
-            state, signal_mode = startup_engine.startup(provider, assets, plan['scope'], policy, engine.sparse_action)
+            snapshot = assets / engine.SIGNAL_SNAPSHOT_FILES[plan['scope']['system']]
+            state, signal_mode = startup_engine.startup(provider, assets, snapshot, plan['scope'], policy,
+                                                        engine.sparse_action)
         elif not check_full_startup and (plan.get('provider_contract') or {}).get('startup_prefixes') is True:
             prefixes=tuple(sorted({cell['prefix'] for cell,_,_ in selected}))
             state=provider.startup(assets,plan['scope'],prefixes=prefixes)

@@ -764,7 +764,8 @@ def test_signal_backend_uses_available_representation_not_molecule(tmp_path, sys
 
 def test_common_signal_request_binds_numeric_adapter_and_fixed_primitives():
     from trottertracks.rpe_hchain_signal import (EARLY_SIGNAL_STARTUP, EARLY_SIGNAL_STARTUP_FILE,
-                                                 FIXED_H68_SIGNAL_SOURCE, SIGNAL_ENGINE_FILE)
+                                                 FIXED_H68_SIGNAL_SOURCE, SIGNAL_ENGINE_FILE,
+                                                 SIGNAL_SNAPSHOT_FILES)
 
     cell = dict(id='signal', method='FULL', prefix=0, R_outer=None)
     plan = dict(cases=[dict(rounds=[cell])], scope=dict(system='H6', price_paths=1),
@@ -790,8 +791,11 @@ def test_common_signal_request_binds_numeric_adapter_and_fixed_primitives():
     plan['signal_backend']['startup'] = dict(rule=EARLY_SIGNAL_STARTUP, dense_working_bytes=1000)
     with pytest.raises(ValueError, match='supported fixed H6/H8 input provider'):
         hchain.preparation_request(plan, 'c'*64, 'signal', [['signal',0]], source=source, assets={})
-    spec = hchain.preparation_request(plan, 'c'*64, 'signal', [['signal',0]],
-                                      source=dict(source, commit=FIXED_H68_SIGNAL_SOURCE), assets={})['preparation']
+    source = dict(source, commit=FIXED_H68_SIGNAL_SOURCE)
+    with pytest.raises(ValueError, match='requires the declared fixed snapshot'):
+        hchain.preparation_request(plan, 'c'*64, 'signal', [['signal',0]], source=source, assets={})
+    spec = hchain.preparation_request(plan, 'c'*64, 'signal', [['signal',0]], source=source,
+                                      assets=dict(files={SIGNAL_SNAPSHOT_FILES['H6']: 'd'*64}))['preparation']
     assert EARLY_SIGNAL_STARTUP_FILE in spec['required_adapter_files']
 
 
@@ -817,12 +821,11 @@ def test_early_signal_choice_depends_on_shape_and_fixed_memory():
 def test_early_signal_uses_selected_startup_and_writes_normal_receipt(tmp_path, monkeypatch, system, mode):
     import numpy as np
     from scipy.linalg import expm
-    from trottertracks.rpe_hchain_signal import EARLY_SIGNAL_STARTUP, sparse_action
-    from trottertracks.rpe_hchain_signal_startup import SNAPSHOT_FILES
+    from trottertracks.rpe_hchain_signal import EARLY_SIGNAL_STARTUP, SIGNAL_SNAPSHOT_FILES, sparse_action
 
     matrix = np.array([[.17, .04+.08j], [.04-.08j, -.11]])
     initial = np.array([1., 1j])/np.sqrt(2)
-    snapshot = tmp_path/'payload-bound'/'inputs'/SNAPSHOT_FILES[system]
+    snapshot = tmp_path/SIGNAL_SNAPSHOT_FILES[system]
     snapshot.parent.mkdir(parents=True)
     np.savez(snapshot, sector_state_vector=initial, one_body=matrix, g_matrices=[])
     cell = dict(id='fixture', method='FULL', prefix=0, formula='2nd', q=3, T=.2, K=None, R_outer=None)

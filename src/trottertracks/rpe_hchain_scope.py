@@ -105,8 +105,9 @@ def verify_startup_contract(settings,plan,distributed):
     """Static declaration/placement check; no provider startup or leaf execution."""
     declaration=plan.get('provider_contract') or {}
     if 'signal_backend' in plan:
-        from .rpe_hchain_signal import declared_signal_backend
-        declared_signal_backend(plan, settings['provider_source'])
+        from .rpe_hchain_signal import declared_signal_backend, signal_snapshot_file
+        if 'startup' in declared_signal_backend(plan, settings['provider_source']):
+            signal_snapshot_file(plan, settings['assets'])
     from .rpe_q3_evaluation import EXPLORATORY_SIGNAL_RECIPES, scoped_horizon
     if 'M' in plan['scope'] and not scoped_horizon(plan['scope']['M'], declaration):
         raise ValueError('Scoped H-chain PLAN requires matching fixed evaluator support for its horizon')
