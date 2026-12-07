@@ -408,6 +408,11 @@ worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resu
 複数ノードを明示した新規H-chain RUNでは、共通PLANの互いに素なpackageを各計算ノードが独立に取得する。
 `ASSIGNMENT_PREPARED` はローカルの割当準備完了であり、計算開始ではない。
 
+`prepare_hchain_exploratory_profile.py --early-signal-selection` は、新しいH6・H8の
+固定PLANで、演算子を組み立てる前に信号計算方式を選ぶ。自動選択では、状態空間の次元、
+係数行列の非ゼロ成分、反復規模とPLANのメモリ見積もりを共通の規則に入力する。
+このオプションを使う場合は対応workerと組み合わせ、保存済みの固定入力で信号値とQ3判定を比較する。
+
 - 新しいkeeperは物理予約generationの `assignments/<session-token>` のファイルを処理する。
   `--remote-packet` はその `assignments` ディレクトリを指定する。
   `--publish PACKET` はSSH/SCPによる短時間の操作でpacketを公開し、Pythonは計算ノード内で動く。

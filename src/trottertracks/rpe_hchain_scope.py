@@ -190,7 +190,8 @@ def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods, *,
     shared_signal = 'signal_backend' in (plan or {})
     if budgets.get('signal') and (mapper or h4_raw or validate or shared_signal):
         required['signal'] = adapter_capability_files(root, mapper=mapper, h4_raw=h4_raw, validate=validate,
-                                                      signal_backend=shared_signal)
+                                                      signal_backend=shared_signal,
+                                                      early_signal=shared_signal and 'startup' in plan['signal_backend'])
     lowering = 'PR_DF' in methods and price_lowering(plan or {}) is not None
     price = settings.get('adaptive_price_calibration') is True
     if price or lowering or validate:

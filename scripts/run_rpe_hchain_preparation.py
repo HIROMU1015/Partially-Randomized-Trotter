@@ -130,15 +130,16 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     validate = ('preparation_validation' in plan
                 and transport_module('rpe_hchain_preparation_validation').enabled(plan))
     shared_signal = stage == 'signal' and 'signal_backend' in plan
+    early_signal = False
     if shared_signal:
         engine = transport_module('rpe_hchain_signal')
-        engine.declared_signal_backend(plan, source)
+        early_signal = 'startup' in engine.declared_signal_backend(plan, source)
         if not engine.fixed_raw_signal(plan):
             runtime.setdefault('imports', []).append('scipy.sparse.linalg')
     if mapper or price or h4_raw or lowering or validate or shared_signal:
         request['preparation']['required_adapter_files'] = dict(transport_module('rpe_hchain_mapper').adapter_capability_files(
             Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering,
-            validate=validate, signal_backend=shared_signal))
+            validate=validate, signal_backend=shared_signal, early_signal=early_signal))
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
     if archive:
@@ -528,8 +529,18 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     # prefix-scoped startup. Full identity checks and historical providers
     # retain the existing complete startup path and comparisons.
     prefixes = None
+    signal_mode = None
+    policy = None
+    startup_engine = None
+    if (stage == 'signal' or check_full_startup) and 'signal_backend' in plan:
+        engine = transport_module('rpe_hchain_signal')
+        policy = engine.declared_signal_backend(plan)
+        if 'startup' in policy:
+            startup_engine = transport_module('rpe_hchain_signal_startup')
     try:
-        if not check_full_startup and (plan.get('provider_contract') or {}).get('startup_prefixes') is True:
+        if startup_engine is not None:
+            state, signal_mode = startup_engine.startup(provider, assets, plan['scope'], policy, engine.sparse_action)
+        elif not check_full_startup and (plan.get('provider_contract') or {}).get('startup_prefixes') is True:
             prefixes=tuple(sorted({cell['prefix'] for cell,_,_ in selected}))
             state=provider.startup(assets,plan['scope'],prefixes=prefixes)
         else:
@@ -551,12 +562,10 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             raise StartupMismatch(field, expected, observed)
     for field in ('binding', 'target', 'compiler'):
         mismatch(field, plan[field], getattr(state, field))
-    signal_mode = None
-    if (stage == 'signal' or check_full_startup) and 'signal_backend' in plan:
-        engine = transport_module('rpe_hchain_signal')
-        policy = engine.declared_signal_backend(plan)
+    if policy is not None:
         try:
-            signal_mode = engine.select_signal_mode(provider, state, policy, raw=engine.fixed_raw_signal(plan))
+            selected_policy = policy if signal_mode is None else dict(policy, mode=signal_mode)
+            signal_mode = engine.select_signal_mode(provider, state, selected_policy, raw=engine.fixed_raw_signal(plan))
         except ValueError as error:
             mismatch('signal_backend', policy['mode'], str(error))
     if 'verified_saved_preparations' in plan:
@@ -691,6 +700,8 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                     raise ValueError('Declared H4 PR-DF recipe requires fixed worker inputs')
             if inputs is not None:
                 fixed_evaluator = partial(declared_signal, provider, contract, inputs)
+        if startup_engine is not None and signal_mode == 'dense':
+            fixed_evaluator = partial(startup_engine.dense_leaf, provider, state, signal_primitives)
         if signal_mode is not None:
             evaluate = engine.evaluate_batch(provider, state, cells, signal_primitives, signal_mode,
                                              spectral=policy['spectral_tail'], fixed_evaluator=fixed_evaluator)

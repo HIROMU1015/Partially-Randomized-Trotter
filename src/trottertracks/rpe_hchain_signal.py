@@ -6,6 +6,9 @@ from types import SimpleNamespace
 SIGNAL_MODES = ('auto', 'dense', 'state_vector')
 SIGNAL_ENGINE_FILE = 'src/trottertracks/rpe_hchain_signal.py'
 DEFAULT_SIGNAL_BACKEND = {'mode': 'auto', 'spectral_tail': False}
+EARLY_SIGNAL_STARTUP = 'HCHAIN_SIGNAL_BEFORE_OPERATORS_V1'
+EARLY_SIGNAL_STARTUP_FILE = 'src/trottertracks/rpe_hchain_signal_startup.py'
+FIXED_H68_SIGNAL_SOURCE = '9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
 
 
 def fixed_raw_signal(plan):
@@ -17,7 +20,8 @@ def declared_signal_backend(plan, source=None):
     if 'signal_backend' not in plan:
         return None
     policy = plan['signal_backend']
-    if (not isinstance(policy, dict) or set(policy) != {'mode', 'spectral_tail'}
+    if (not isinstance(policy, dict) or set(policy) - {'mode', 'spectral_tail', 'startup'}
+            or not {'mode', 'spectral_tail'} <= policy.keys()
             or policy['mode'] not in SIGNAL_MODES or type(policy['spectral_tail']) is not bool):
         raise ValueError('Invalid fixed H-chain signal backend')
     contract = plan.get('provider_contract') or {}
@@ -28,16 +32,26 @@ def declared_signal_backend(plan, source=None):
     directory = contract.get('provider_directory', 'scripts/h6_fixed_run')
     if source is not None and directory+'/h8_scope_backend.py' not in source.get('files', {}):
         raise ValueError('Fixed provider SOURCE does not include the shared signal primitives')
+    if 'startup' in policy:
+        startup = policy['startup']
+        if (not isinstance(startup, dict) or set(startup) != {'rule', 'dense_working_bytes'}
+                or startup['rule'] != EARLY_SIGNAL_STARTUP
+                or type(startup['dense_working_bytes']) is not int or startup['dense_working_bytes'] <= 0):
+            raise ValueError('Invalid fixed H-chain signal startup policy')
+        if (plan['scope'].get('system') not in ('H6', 'H8')
+                or (source is not None and source.get('commit') != FIXED_H68_SIGNAL_SOURCE)):
+            raise ValueError('Early signal choice requires the supported fixed H6/H8 input provider')
     return policy
 
 
-def dense_spectral_signal(provider, state, cells, backend):
+def dense_spectral_signal(provider, state, cells, backend, *, fallback=None):
     from scipy.sparse import csr_matrix
 
+    fallback = provider.signal if fallback is None else fallback
     eligible = [cell for cell in cells if cell['method'] == 'PR' and cell['R_outer'] is not None
                 and backend.spectral_work(cell, backend.signal_stages(state, cell)) >= backend.SPECTRAL_COLD_MIN_TOTAL]
     if not eligible:
-        return provider.signal
+        return fallback
     tails = SimpleNamespace(helpers=state.helpers, tails={
         prefix: csr_matrix(state.tail[prefix]) for prefix in {cell['prefix'] for cell in eligible}})
     backend.prepare_tail_spectra(tails, eligible)
@@ -45,7 +59,7 @@ def dense_spectral_signal(provider, state, cells, backend):
 
     def evaluate(cell):
         if cell['id'] not in eligible_ids:
-            return provider.signal(cell)
+            return fallback(cell)
         import numpy as np
         from trotterlib.rte import finite_rte_distribution, finite_taylor_operator
 
@@ -143,7 +157,9 @@ def evaluate_batch(provider, state, cells, backend, mode, *, spectral, fixed_eva
         return fixed_evaluator if fixed_evaluator is not None else provider.signal
     if mode == 'state_vector':
         return state_vector_signal(provider, state, cells, backend, spectral=spectral)
-    primary = dense_spectral_signal(provider, state, cells, backend) if spectral else provider.signal
+    primary = fixed_evaluator if fixed_evaluator is not None else provider.signal
+    if spectral:
+        primary = dense_spectral_signal(provider, state, cells, backend, fallback=primary)
     return partial(_record_dense_kernel, primary)
 
 

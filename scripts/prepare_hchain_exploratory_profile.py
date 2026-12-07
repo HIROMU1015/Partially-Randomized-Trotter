@@ -21,7 +21,8 @@ from trottertracks.rpe_hchain_mapper import adapter_capability_files, horizon_ca
 from trottertracks.rpe_hchain_price_lowering import exploratory_plan
 from trottertracks.rpe_hchain_preparation_validation import bind_plan, legacy_preparation_declarations
 from trottertracks.rpe_hchain_search_parameters import MAX_STEP, configure
-from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND, SIGNAL_MODES, declared_signal_backend, fixed_raw_signal
+from trottertracks.rpe_hchain_signal import (DEFAULT_SIGNAL_BACKEND, EARLY_SIGNAL_STARTUP, SIGNAL_MODES,
+                                             declared_signal_backend, fixed_raw_signal)
 from trottertracks.rpe_kappa_schedule import _frac
 from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
 
@@ -82,7 +83,7 @@ def fixed_schedule(settings, system, directory):
 
 
 def prepare(prior, directory, remote_plan, remote_transport, *, search_parameters=None,
-            signal_mode=None, spectral_tail=None):
+            signal_mode=None, spectral_tail=None, early_signal=False):
     old = prior['round']
     original = old['hchain']
     _, plan = scope.fixed_plan(original)
@@ -108,15 +109,18 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     if uses_fixed_h68_provider(original, system):
         plan = dict(plan, **legacy_preparation_declarations(plan))
     primitives = original.get('provider_directory', 'scripts/h6_fixed_run') + '/h8_scope_backend.py'
-    if (fixed_raw_signal(plan) or primitives in original['provider_source']['files']
+    if (fixed_raw_signal(plan) or primitives in original['provider_source']['files'] or early_signal
             or signal_mode is not None or spectral_tail is not None):
         policy = dict(plan.get('signal_backend', DEFAULT_SIGNAL_BACKEND))
         if signal_mode is not None:
             policy['mode'] = signal_mode
         if spectral_tail is not None:
             policy['spectral_tail'] = spectral_tail
+        if early_signal:
+            policy['startup'] = dict(rule=EARLY_SIGNAL_STARTUP,
+                                     dense_working_bytes=prior['settings']['memory_bytes_per_task'])
         plan['signal_backend'] = policy
-    signal_backend = declared_signal_backend(plan, original['provider_source']) is not None
+    policy = declared_signal_backend(plan, original['provider_source'])
     directory.mkdir(parents=True)
     plan_path.write_bytes(encode(plan))
     commit = subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
@@ -124,7 +128,7 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     raw_signals = bool(contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'))
     adapter = source_manifest(commit, (*PREPARATION, *adapter_capability_files(
         ROOT, mapper=True, price=True, h4_raw=raw_signals, lowering=True, validate=True,
-        signal_backend=signal_backend)))
+        signal_backend=policy is not None, early_signal=policy is not None and 'startup' in policy)))
     q3 = source_manifest(commit,Q3)
     distributed = deepcopy(old['executor']['distributed'])
     pbs = distributed['pbs']
@@ -149,7 +153,7 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
                     max_steps_per_method=None)
     settings = {name: original[name] for name in ('provider_root','provider_directory','provider_source','assets','pbs_nodes',
         'adaptive_kappa','adaptive_kappa_planning','openblas_coretype','spectral_signals') if name in original}
-    if signal_backend:
+    if policy is not None:
         settings.pop('spectral_signals', None)
     settings.update(plan=dict(path=str(plan_path),sha256=file_sha(plan_path)),
                     pbs_offline_search=offline,batch_sizes=dict(SCOPED_BATCH_SIZES))
@@ -178,14 +182,17 @@ def main():
     parser.add_argument('--signal-backend', choices=SIGNAL_MODES, help='Fix a common signal backend in the new PLAN')
     parser.add_argument('--spectral-tail', action=argparse.BooleanOptionalAction,
                         help='Set the common PR-DF spectrum option in the new PLAN')
+    parser.add_argument('--early-signal-selection', action='store_true',
+                        help='Select the H6/H8 signal representation before building sector operators')
     args=parser.parse_args()
     prior = json.loads(args.prior_plan.read_bytes())
     choices = json.loads(args.search_parameters.read_bytes()) if args.search_parameters else None
     if prior['round'].get('hchain'):
         prepare(prior, args.output.resolve(), args.remote_plan, args.remote_transport, search_parameters=choices,
-                signal_mode=args.signal_backend, spectral_tail=args.spectral_tail)
+                signal_mode=args.signal_backend, spectral_tail=args.spectral_tail,
+                early_signal=args.early_signal_selection)
     else:
-        if args.signal_backend not in (None, DEFAULT_SIGNAL_BACKEND['mode']) or args.spectral_tail is True:
+        if args.early_signal_selection or args.signal_backend not in (None, DEFAULT_SIGNAL_BACKEND['mode']) or args.spectral_tail is True:
             parser.error('The fixed H4 signal recipe requires automatic non-spectral selection')
         if args.assets is None or args.remote_plan.name != 'PLAN.json':
             parser.error('A legacy width-search PLAN needs --assets and a --remote-plan ending in PLAN.json')

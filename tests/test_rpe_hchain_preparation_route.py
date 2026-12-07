@@ -760,7 +760,8 @@ def test_signal_backend_uses_available_representation_not_molecule(tmp_path, sys
 
 
 def test_common_signal_request_binds_numeric_adapter_and_fixed_primitives():
-    from trottertracks.rpe_hchain_signal import SIGNAL_ENGINE_FILE
+    from trottertracks.rpe_hchain_signal import (EARLY_SIGNAL_STARTUP, EARLY_SIGNAL_STARTUP_FILE,
+                                                 FIXED_H68_SIGNAL_SOURCE, SIGNAL_ENGINE_FILE)
 
     cell = dict(id='signal', method='FULL', prefix=0, R_outer=None)
     plan = dict(cases=[dict(rounds=[cell])], scope=dict(system='H6', price_paths=1),
@@ -772,6 +773,87 @@ def test_common_signal_request_binds_numeric_adapter_and_fixed_primitives():
     assert '--spectral-signals' not in spec['command']
     with pytest.raises(ValueError, match='SOURCE does not include'):
         hchain.preparation_request(plan, 'c'*64, 'signal', [['signal',0]], source=dict(source, files={}), assets={})
+    plan['signal_backend']['startup'] = dict(rule=EARLY_SIGNAL_STARTUP, dense_working_bytes=1000)
+    with pytest.raises(ValueError, match='supported fixed H6/H8 input provider'):
+        hchain.preparation_request(plan, 'c'*64, 'signal', [['signal',0]], source=source, assets={})
+    spec = hchain.preparation_request(plan, 'c'*64, 'signal', [['signal',0]],
+                                      source=dict(source, commit=FIXED_H68_SIGNAL_SOURCE), assets={})['preparation']
+    assert EARLY_SIGNAL_STARTUP_FILE in spec['required_adapter_files']
+
+
+def test_early_signal_choice_depends_on_shape_and_fixed_memory():
+    import numpy as np
+    from trottertracks.rpe_hchain_signal_startup import choose_mode
+
+    policy = dict(mode='auto', startup=dict(dense_working_bytes=2**31))
+    one = np.eye(12) + np.ones((12, 12))
+    fragments = [one] * 19
+    for label in ('H6', 'H8'):
+        scope = dict(system=label, M=12, methods={'PR_DF': {'prefixes': list(range(19))}})
+        assert choose_mode(policy, scope, 400, one, fragments) == 'dense'
+        assert choose_mode(policy, scope, 4900, one, fragments) == 'state_vector'
+        assert choose_mode(policy, dict(scope, M=0), 400, one, fragments) == 'state_vector'
+
+
+@pytest.mark.parametrize('system', ['H6', 'H8'])
+def test_early_sparse_signal_avoids_dense_startup_and_writes_normal_receipt(tmp_path, monkeypatch, system):
+    import numpy as np
+    from scipy.linalg import expm
+    from trottertracks.rpe_hchain_signal import EARLY_SIGNAL_STARTUP, sparse_action
+    from trottertracks.rpe_hchain_signal_startup import SNAPSHOT_FILES
+
+    matrix = np.array([[.17, .04+.08j], [.04-.08j, -.11]])
+    initial = np.array([1., 1j])/np.sqrt(2)
+    snapshot = tmp_path/'payload-bound'/'inputs'/SNAPSHOT_FILES[system]
+    snapshot.parent.mkdir(parents=True)
+    np.savez(snapshot, sector_state_vector=initial, one_body=matrix, g_matrices=[])
+    cell = dict(id='fixture', method='FULL', prefix=0, q=3, T=.2, K=None, R_outer=None)
+    scope = dict(system=system, price_paths=1, M=5, methods={})
+    policy = dict(mode='auto', spectral_tail=False,
+                  startup=dict(rule=EARLY_SIGNAL_STARTUP, dense_working_bytes=1))
+    plan = dict(cases=[dict(rounds=[cell])], scope=scope, owner='fixture', binding={'system': system},
+                target=-1, compiler='fixture', signal_backend=policy)
+    state = SimpleNamespace(cases=plan['cases'], binding=plan['binding'], target=-1, compiler='fixture',
+                            state=initial, actions=(sparse_action(matrix),), helpers={}, lambdas={}, tails={})
+    calls = []
+
+    def sparse(*args):
+        calls.append('sparse')
+        return state
+
+    def native(*args):
+        assert system == 'H8', 'H6 must skip its dense startup'
+        return sparse(*args)
+
+    def evaluate(context, target, phase):
+        vector = context.state
+        for _ in range(target['q']):
+            vector = context.actions[0](vector, target['T']/target['q'])
+        value = np.vdot(initial, vector)
+        return dict(candidate=target, signal={'raw': dict(real=value.real, imag=value.imag)})
+
+    monkeypatch.setattr(hchain.transport_module('rpe_hchain_signal_startup'), 'h6_sparse_startup', sparse)
+    provider = SimpleNamespace(startup=native, scalar=lambda _: 0,
+                               write=lambda path, value: path.write_text(json.dumps(value)))
+    hchain.run(plan, 'signal', [['fixture', 0]], tmp_path, tmp_path, provider,
+               signal_primitives=SimpleNamespace(signal=evaluate))
+    receipt = json.loads((tmp_path/'signals/fixture.json').read_bytes())
+    assert calls == ['sparse']
+    assert receipt['signal_kernel'] == 'hchain_state_vector_v1'
+    assert complex(**receipt['signal']['raw']) == pytest.approx(
+        np.vdot(initial, expm(-1j*cell['T']*matrix) @ initial), abs=2e-13)
+
+
+def test_early_sparse_df_blocks_keep_occupation_order_and_square():
+    import numpy as np
+    from trottertracks.rpe_hchain_signal_startup import sparse_blocks
+
+    matrix = np.array([[.3, .2+.1j], [.2-.1j, -.2]])
+    one, fragment = sparse_blocks(matrix, [matrix], [.5], [1, 2])
+    # Occupation integers are in the reverse order of the orbital indices.
+    expected = matrix[::-1, ::-1]
+    np.testing.assert_allclose(one.toarray(), expected)
+    np.testing.assert_allclose(fragment.toarray(), .5 * (expected @ expected))
 
 
 def test_startup_failure_is_consumed_not_prelaunch(tmp_path):
