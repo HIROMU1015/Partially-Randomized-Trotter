@@ -661,19 +661,15 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     if type(cpus) is not int or cpus < 1:
         raise ValueError("H-chain preparation CPU reservation must be positive")
     if stage == "signal":
+        cells = [cell for cell, _, _ in selected]
         evaluate = None
-        if signal_mode is not None and signal_mode != 'fixed_raw':
-            cells = [cell for cell, _, _ in selected]
-            if cells:
-                evaluate = engine.evaluate_batch(provider, state, cells, signal_primitives, signal_mode,
-                                                 spectral=policy['spectral_tail'])
-        elif prepare_spectra is not None:
-            cells = [cell for cell, _, _ in selected]
+        if signal_mode is None and prepare_spectra is not None:
             if getattr(state, 'tail', None) is not None and getattr(state, 'actions', None) is None:
                 import h8_scope_backend
                 evaluate = transport_module('rpe_hchain_signal').dense_spectral_signal(provider, state, cells, h8_scope_backend)
             else:
                 prepare_spectra(state, iter(cells))
+        fixed_evaluator = None
         contract = dict(plan.get('provider_contract') or {})
         if contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'):
             inputs = getattr(provider, 'h4_raw_signal_input', None)
@@ -686,18 +682,23 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                 M = plan['scope']['M']
                 inputs = adapter.FixedH4RawInputs(source_root, assets, plan['binding'], index, lambdas=lambdas,
                     terminal_round=M == 13 and adapter.scoped_horizon(M, contract))
-                for cell, _, _ in selected:
+                for cell in cells:
                     if ((cell['method'] == 'PR' and index)
                             or (cell['method'] in ('FULL', 'B0I') and contract.get('pf_signal_recipe'))):
                         inputs(cell)  # Share the validated contexts with forked workers.
-            if contract.get('pr_df_signal_recipe') and any(c['method'] == 'PR' for c, _, _ in selected):
+            if contract.get('pr_df_signal_recipe') and any(cell['method'] == 'PR' for cell in cells):
                 if inputs is None or (not index and not callable(getattr(provider, 'h4_raw_signal_input', None))):
                     raise ValueError('Declared H4 PR-DF recipe requires fixed worker inputs')
             if inputs is not None:
-                evaluate = partial(declared_signal, provider, contract, inputs)
+                fixed_evaluator = partial(declared_signal, provider, contract, inputs)
+        if signal_mode is not None:
+            evaluate = engine.evaluate_batch(provider, state, cells, signal_primitives, signal_mode,
+                                             spectral=policy['spectral_tail'], fixed_evaluator=fixed_evaluator)
+        elif fixed_evaluator is not None:
+            evaluate = fixed_evaluator
         if validation is not None:
             evaluate = partial(validate_signal_leaf, evaluate or provider.signal, plan['scope'].get('system'))
-        values = signal_results(provider, [cell for cell, _, _ in selected], cpus, evaluate=evaluate)
+        values = signal_results(provider, cells, cpus, evaluate=evaluate)
         held = []
         for (_, _, name), value in zip(selected, values, strict=True):
             if validation is not None and value is None:

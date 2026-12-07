@@ -125,7 +125,7 @@ def test_scoped_q3_binds_fourteen_rounds_to_the_fixed_risk_source(tmp_path, monk
 
 
 def test_h4_scoped_signal_prepares_the_original_terminal_request(tmp_path, monkeypatch):
-    from run_rpe_hchain_preparation import run as prepare
+    from run_rpe_hchain_preparation import run as prepare, transport_module
     from test_pr_df_candidate_signal_jobs import ExploratoryRawSignalTests as fixture
     from trottertracks import pr_df_descriptor_extension as descriptor
     from trottertracks.rpe_h4_raw_inputs import REQUEST_INDEX
@@ -156,8 +156,19 @@ def test_h4_scoped_signal_prepares_the_original_terminal_request(tmp_path, monke
     receipt = json.loads((tmp_path/'signals'/(cell['id']+'.json')).read_bytes())
     assert receipt['m'] == 13 and receipt['signal_closure']['status'] == 'UNMEASURED'
     assert receipt['B_identity'] == job['B_identity']
+    engine = transport_module('rpe_hchain_signal')
+    original_evaluate_batch = engine.evaluate_batch
+    modes = []
+
+    def evaluate_batch(provider, state, cells, backend, mode, **options):
+        modes.append(mode)
+        assert callable(options['fixed_evaluator'])
+        return original_evaluate_batch(provider, state, cells, backend, mode, **options)
+
+    monkeypatch.setattr(engine, 'evaluate_batch', evaluate_batch)
     automatic = dict(packet, signal_backend={'mode': 'auto', 'spectral_tail': False})
     prepare(automatic, 'signal', targets, tmp_path, tmp_path/'automatic', provider)
+    assert modes == ['fixed_raw']
     repeated = json.loads((tmp_path/'automatic/signals'/(cell['id']+'.json')).read_bytes())
     assert {key: value for key, value in repeated.items() if key != 'macro_cache_hit'} == {
         key: value for key, value in receipt.items() if key != 'macro_cache_hit'}
@@ -254,9 +265,11 @@ def test_h4_raw_signal_uses_normal_scoped_q3_and_resume(tmp_path, monkeypatch):
         verify_startup_contract({}, plan, {})
     with pytest.raises(ValueError, match='binds new PR-DF requests'):
         verify_startup_contract(dict(exploratory_cost=True, assets=assets, adaptive_kappa=True), plan, {})
+    plan['signal_backend'] = dict(mode='auto', spectral_tail=False)
     targets = [(cell['id'], 0)]
     package = preparation_request(plan, 'fixed', 'signal', targets, source={}, assets=assets)
     assert 'src/trottertracks/rpe_h4_raw_inputs.py' in package['preparation']['required_adapter_files']
+    assert 'src/trottertracks/rpe_hchain_signal.py' in package['preparation']['required_adapter_files']
     prepare(plan, 'signal', targets, tmp_path, tmp_path, provider)
     signal_path = tmp_path/'signals'/(cell['id']+'.json')
     raw, signal_sha = provider.read(signal_path), provider.sha(signal_path)
@@ -472,8 +485,12 @@ def test_h4_raw_pf_worker_reuses_the_fixed_signal_and_q3_intake(tmp_path, monkey
                                retain=write, read=lambda p: json.loads(p.read_bytes()),
                                sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
 
-    prepare(plan, 'signal', [(cell['id'], 0)], tmp_path, tmp_path, provider)
+    targets = [(cell['id'], 0)]
+    prepare(plan, 'signal', targets, tmp_path, tmp_path/'legacy', provider)
+    plan['signal_backend'] = dict(mode='auto', spectral_tail=False)
+    prepare(plan, 'signal', targets, tmp_path, tmp_path, provider)
     round_result = provider.read(tmp_path/'signals'/'cell.json')
+    assert round_result == provider.read(tmp_path/'legacy'/'signals'/'cell.json')
     assert round_result['recipe'] == EXPLORATORY_PF_RECIPE
     assert round_result['signal'] == {'raw': strict['signal']['raw']}
     assert 'signal_closure' not in round_result

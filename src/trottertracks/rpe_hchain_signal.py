@@ -138,7 +138,9 @@ def select_signal_mode(provider, state, policy, *, raw=False):
     raise ValueError(f'Fixed provider inputs do not support the {mode} signal backend')
 
 
-def evaluate_batch(provider, state, cells, backend, mode, *, spectral):
+def evaluate_batch(provider, state, cells, backend, mode, *, spectral, fixed_evaluator=None):
+    if mode == 'fixed_raw':
+        return fixed_evaluator if fixed_evaluator is not None else provider.signal
     if mode == 'state_vector':
         return state_vector_signal(provider, state, cells, backend, spectral=spectral)
     primary = dense_spectral_signal(provider, state, cells, backend) if spectral else provider.signal
