@@ -74,8 +74,8 @@ def test_h8_batch_splits_before_phase_cache_overflow(tmp_path, monkeypatch):
 
 
 def test_common_preparation_order_applies_to_initial_batches_and_refresh(tmp_path):
-    smaller = dict(id='z', method='FULL', group='small', prefix=0, q=1, R_outer=None)
-    larger = dict(smaller, id='a', group='large')
+    smaller = dict(id='z', method='FULL', group='small', prefix=0, q=2, R_outer=None)
+    larger = dict(smaller, id='a', group='large', q=1)
     small_price = dict(smaller, id='small-price')
     large_price = dict(larger, id='large-price', q=1024)
     plan = dict(owner='fixture', scope=dict(system='H6', price_paths=1),
@@ -95,10 +95,15 @@ def test_common_preparation_order_applies_to_initial_batches_and_refresh(tmp_pat
     assert order(plan) == ['z', 'a']
     ranks = hchain.preparation_priorities({}, executor, plan, tmp_path, worker, descriptors=descriptors)
     assert ranks['small'] < ranks['large']
+    q3_ranks = hchain.preparation_priorities({}, executor, plan, tmp_path, worker,
+                                           descriptors=descriptors, q3_first=True)
+    assert q3_ranks['large'] < q3_ranks['small']
     (tmp_path/'prices').mkdir()
     (tmp_path/'prices'/'large-price-0.json').touch()
     refreshed = hchain.preparation_priorities({}, executor, plan, tmp_path, worker, descriptors=descriptors)
     assert refreshed['large'] < refreshed['small']
+    assert hchain.preparation_priorities({}, executor, plan, tmp_path, worker,
+                                        descriptors=descriptors, q3_first=True) == q3_ranks
     assert order(dict(plan, designs=[])) == ['a', 'z']
 
 

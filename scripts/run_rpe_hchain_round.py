@@ -184,9 +184,10 @@ def preparation_priority(plan, run, worker, *, common):
         return getattr(worker, name)(plan, run, circuit_size)
 
     signals = {path.stem for path in (run/'signals').glob('*.json')}
-    prices = {path.stem for path in (run/'prices').glob('*.json')}
+    designs = plan['designs']
+    prices = {path.stem for path in (run/'prices').glob('*.json')} if designs else set()
     pending_prices = {}
-    for design in plan['designs']:
+    for design in designs:
         for cell in (*design['anchors'], design['holdout']):
             if cell is None or cell['id'] in pending_prices:
                 continue
@@ -199,7 +200,7 @@ def preparation_priority(plan, run, worker, *, common):
     first_signals = {cell['id'] for cell in first_cells}
     first_groups = {worker.group_key(cell) for cell in first_cells}
     dependencies = {}
-    for design in plan['designs']:
+    for design in designs:
         anchors = {cell['id'] for cell in design['anchors']}
         holdout = design['holdout']
         fitted = anchors | ({holdout['id']} if holdout is not None else set())
@@ -224,7 +225,7 @@ def preparation_priority(plan, run, worker, *, common):
             for key in required:
                 scores[key] = min(scores.get(key, score), score)
 
-    first_prices = {cell['id'] for design in plan['designs'] if worker.design_key(design) in first_groups
+    first_prices = {cell['id'] for design in designs if worker.design_key(design) in first_groups
                     for cell in (*design['anchors'], design['holdout']) if cell is not None}
     fallback = max(scores.values(), default=0) + 1
 
@@ -820,19 +821,23 @@ def preparation_priority_descriptors(graph, executor):
 
 
 def preparation_priorities(graph, executor, plan, run, worker, screen=None, *, small_price_size=64, descriptors=None,
-                           ceilings=None):
+                           ceilings=None, q3_first=False):
     """Re-rank the frozen tasks using saved completion filenames, never resize them.
 
     Prices needed only by candidates proven above the method ceiling go last.
     """
     common = getattr(executor, 'distributed', {}).get('common_preparation_priority') is True
-    priority = preparation_priority(plan, run, worker, common=common)
-    inputs = {stage: planned_inputs(plan, stage) for stage in scope.STAGES}
-    costs = approximate_price_priorities(plan, worker, screen)
-    deferred = cost_floor_deferred_prices(plan, worker, screen, ceilings)
-    ranks = {}
     if descriptors is None:
         descriptors = preparation_priority_descriptors(graph, executor)
+    # The exploratory graph contains only signals. Its Q3 work becomes ready
+    # before price preparation, whose separate waves are ranked on submission.
+    signal_only = common and q3_first and all(stage == 'signal' for _, stage, _ in descriptors)
+    priority_plan = dict(plan, designs=[]) if signal_only else plan
+    priority = preparation_priority(priority_plan, run, worker, common=common)
+    inputs = {stage: planned_inputs(priority_plan, stage) for stage in scope.STAGES}
+    costs = {} if signal_only else approximate_price_priorities(plan, worker, screen)
+    deferred = set() if signal_only else cost_floor_deferred_prices(plan, worker, screen, ceilings)
+    ranks = {}
     for job, stage, targets in descriptors:
         kind = 'signal' if stage == 'signal' else 'price'
         rank = min(dispatch_preparation_order(kind, inputs[stage][cid],
@@ -1796,7 +1801,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if screen is None else None)
         ranks = preparation_priorities(graph, executor, plan, run, worker, screen,
             small_price_size=small_price_size, descriptors=priority_descriptors,
-            ceilings=method_cost_ceilings(plan, cost_incumbents, results))
+            ceilings=method_cost_ceilings(plan, cost_incumbents, results), q3_first=exploratory)
         # The rank table is complete before graph registration begins. Large
         # independent graphs must not keep already eligible leaves idle while
         # the remaining leaves are registered on the shared filesystem.
@@ -1889,7 +1894,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     ranks=preparation_priorities(graph, executor, initial_price_plan or plan, run, worker,
                         screen if screen is not None else ordering,
                         small_price_size=small_price_size, descriptors=priority_descriptors,
-                        ceilings=method_cost_ceilings(plan, cost_incumbents, results))
+                        ceilings=method_cost_ceilings(plan, cost_incumbents, results), q3_first=exploratory)
                     install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
                     if ordering is not None:
                         facts = (sum(ordering.observed_paths.values()), len(ordering.approximation.estimates),
