@@ -6787,10 +6787,26 @@ class DistributedExecutor(ConcurrentExecutor):
                     return False
                 if s.failure:
                     raise RuntimeError('Executor persistence failure: ' + s.failure)
-                if not any(self._live_readiness_has_room(host) for host in deferred):
+                existing = s.tasks.get(job)
+                if existing and existing.status != 'CANCELLED':
+                    set_task_demand(s, existing, existing.demand or demand)
+                    s.cv.notify_all()
+                    return existing
+                retry_hosts = [host for host in deferred
+                               if self.hosts.get(host, {}).get('accepting_new_jobs', True)]
+                if not retry_hosts:
+                    retry_hosts = [host for host, offer in self.hosts.items()
+                                   if offer.get('accepting_new_jobs', True)]
+                if not any(self._live_readiness_has_room(host) for host in retry_hosts):
                     s.cv.wait(.25)
                     continue
-            eligibility = self._eligibility_for(request, job.name, previous=eligibility)
+            previous = eligibility
+            eligibility = self._eligibility_for(request, job.name, previous=previous)
+            if eligibility == previous:
+                # A fresh cached deferral can outlast a host offer. Bound
+                # retries even when an unrelated task wakes the condition.
+                with s.cv:
+                    s.cv.wait_for(lambda: s.closed or s.failure, timeout=.25)
 
         with s.cv:
             resolved, task, row = current_job()

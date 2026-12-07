@@ -2240,6 +2240,37 @@ class ControllerFailures(unittest.TestCase):
             self.assertEqual(check.call_count, 2)
         self.assertEqual(ex.eligibility_holds[job], rejected)
 
+    def test_blocking_deferred_candidate_waits_for_admission_and_fresh_evidence(self):
+        ex = self.executor(controller_parallel=True, live_q3_readiness=True)
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('deferred-with-admission-closed')
+        ex.hosts['local'] = {'accepting_new_jobs': False}
+        initial, retried, finished = (threading.Event() for _ in range(3))
+        attempts = iter((initial, retried, finished))
+
+        def readiness(request, _job, **_):
+            phase = next(attempts)
+            phase.set()
+            result = dict(request_sha256=Q.digest(request), eligible_host_ids=[])
+            if phase is finished:
+                return dict(result, reasons=['ALL_LIVE_DRY_CHECKS_HELD'])
+            return dict(result, reasons=['LIVE_DRY_CHECK_DEFERRED'], deferred_hosts=['local'])
+
+        with (patch.object(view, '_eligibility_for', side_effect=readiness),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            future = pool.submit(view._enqueue, proposal)
+            try:
+                self.assertTrue(initial.wait(3))
+                self.assertFalse(retried.wait(.1))
+                self.assertNotIn(view.job_dir(proposal).name, ex.eligibility_holds)
+            finally:
+                with ex.state.cv:
+                    ex.hosts['local']['accepting_new_jobs'] = True
+                    ex.state.cv.notify_all()
+            self.assertTrue(retried.wait(3))
+            self.assertFalse(finished.wait(.1))
+            self.assertIs(future.result(timeout=3), False)
+
     def test_slow_readiness_receipt_keeps_the_queue_lock_available(self):
         ex = self.executor(controller_parallel=True, live_q3_readiness=True)
         start_check, writing, release, finished = (threading.Event() for _ in range(4))
