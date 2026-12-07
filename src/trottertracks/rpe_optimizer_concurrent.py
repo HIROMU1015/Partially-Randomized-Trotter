@@ -1900,6 +1900,7 @@ class DistributedExecutor(ConcurrentExecutor):
         self.prelaunch_recovery_future = None
         self.prelaunch_recovery_snapshot = (0., [])
         self.worker_state_batch = None
+        self.q3_completion_batch = None
         self.eligibility_policy_cache = {}
         self.live_readiness_inflight = {}
         self.live_readiness_grid_coordinates = {}
@@ -2277,12 +2278,14 @@ class DistributedExecutor(ConcurrentExecutor):
         # Reuse the existing dependency-wait boundaries emitted by the normal
         # answer path. These durations share the controller's monotonic clock.
         state = getattr(self, 'state', None)
-        if state is not None and hasattr(state, 'allocation_waits') and event.get('job'):
+        name = event.get('event')
+        if (name in ('DEPENDENCY_WAIT_START', 'DEPENDENCY_WAIT_END')
+                and state is not None and hasattr(state, 'allocation_waits') and event.get('job')):
             job = Path(str(event['job'])).name
             with self.lock:
-                if event.get('event') == 'DEPENDENCY_WAIT_START':
+                if name == 'DEPENDENCY_WAIT_START':
                     state.allocation_waits.setdefault(job, []).append(time.monotonic())
-                elif event.get('event') == 'DEPENDENCY_WAIT_END':
+                else:
                     starts = state.allocation_waits.get(job, [])
                     if starts:
                         elapsed = time.monotonic()-starts.pop()
@@ -6823,15 +6826,21 @@ class DistributedExecutor(ConcurrentExecutor):
         job = self.job_dir(proposal)
         s = self.state
 
-        def current_job():
+        def current_task():
             if self._user_stop_requested():
-                return True, False, None
+                return True, False
             if s.failure:
                 raise RuntimeError('Executor persistence failure: ' + s.failure)
             task = s.tasks.get(job)
             if task and task.status != 'CANCELLED':
                 set_task_demand(s,task,task.demand or demand)
                 s.cv.notify_all()
+                return True, task
+            return False, None
+
+        def current_job():
+            resolved, task = current_task()
+            if resolved:
                 return True, task, None
             row = self.store.row(job.name)
             if row and row['state'] == 'ACCEPTED':
@@ -6845,12 +6854,20 @@ class DistributedExecutor(ConcurrentExecutor):
             return False, None, row
 
         with s.cv:
-            resolved, task, row = current_job()
+            resolved, task = current_task()
             if resolved:
                 return task
-            if not row or row['state'] == 'CANCELLED':
-                if not s.approved or self._budget_reserved():
-                    return False
+        # The first ledger read only chooses what to prepare. Any ownership
+        # recovery or actual registration rechecks the row under the lock.
+        row = self.store.row(job.name)
+        if (s.closed or (row and row['state'] not in ('QUEUED', 'CANCELLED'))
+                or proposal['configuration_id'] in self.execution_holds.get(self.method, {})):
+            with self._defer_progress(), self._rpc_queue_lock('q3_enqueue_recovery', 'controller'):
+                resolved, task, row = current_job()
+                if resolved:
+                    return task
+        if (row is None or row['state'] == 'CANCELLED') and (not s.approved or self._budget_reserved()):
+            return False
         # Prior ownership and fixed route reads can traverse large Git blobs.
         # Do not block worker polls or outcome intake during these reads.
         if not row or row['state'] == 'CANCELLED':
@@ -6894,61 +6911,81 @@ class DistributedExecutor(ConcurrentExecutor):
                 with s.cv:
                     s.cv.wait_for(lambda: s.closed or s.failure, timeout=.25)
 
-        with s.cv:
-            resolved, task, row = current_job()
-            if resolved:
-                return task
-            if row and row['request'] != request:
-                if row['state'] == 'QUEUED':
-                    return self._restore_task(row, proposal, demand)
-                raise ValueError('Scientific request changed during host readiness')
-            if (not row or row['state'] == 'CANCELLED') and (
-                    (job/'OUTCOME.json').exists() or (job/'LAUNCH.json').exists()):
-                return None
-            if eligibility and 'input_hashes' in eligibility:
-                # A faster host may have published before the reservation existed.
-                key = (job.name, eligibility['request_sha256'])
-                cached = self.eligibility_policy_cache.get('live_checks', {}).get(key)
-                latest = self.live_readiness_partial.get(key) or (cached and cached[2])
-                if latest and set(latest['eligible_host_ids']) > set(eligibility['eligible_host_ids']):
-                    eligibility = latest
-            if defer_readiness and eligibility and not eligibility['eligible_host_ids']:
-                key = (job.name, eligibility['request_sha256'])
-                if key in self.live_readiness_inflight:
-                    return _CHECK_PENDING
-                if eligibility['reasons'] in (['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'],
-                                              ['HOST_ELIGIBILITY_CHANGED_REQUEST_SHA256']):
+        def publish():
+            nonlocal eligibility
+            with self._defer_progress(), self._rpc_queue_lock('q3_enqueue', 'controller'):
+                resolved, task, row = current_job()
+                if resolved:
+                    return task
+                if row and row['request'] != request:
+                    if row['state'] == 'QUEUED':
+                        return self._restore_task(row, proposal, demand)
+                    raise ValueError('Scientific request changed during host readiness')
+                if (not row or row['state'] == 'CANCELLED') and (
+                        (job/'OUTCOME.json').exists() or (job/'LAUNCH.json').exists()):
+                    return None
+                if eligibility and 'input_hashes' in eligibility:
+                    # A faster host may have published before the reservation existed.
+                    key = (job.name, eligibility['request_sha256'])
                     cached = self.eligibility_policy_cache.get('live_checks', {}).get(key)
-                    if cached is None:
+                    latest = self.live_readiness_partial.get(key) or (cached and cached[2])
+                    if latest and set(latest['eligible_host_ids']) > set(eligibility['eligible_host_ids']):
+                        eligibility = latest
+                if defer_readiness and eligibility and not eligibility['eligible_host_ids']:
+                    key = (job.name, eligibility['request_sha256'])
+                    if key in self.live_readiness_inflight:
                         return _CHECK_PENDING
-                    # The asynchronous check may have finished outside the lock.
-                    eligibility = cached[2]
-                if eligibility.get('deferred_hosts'):
-                    return _CHECK_PENDING
-            if not self.store.eligible(request, eligibility):
+                    if eligibility['reasons'] in (['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'],
+                                                  ['HOST_ELIGIBILITY_CHANGED_REQUEST_SHA256']):
+                        cached = self.eligibility_policy_cache.get('live_checks', {}).get(key)
+                        if cached is None:
+                            return _CHECK_PENDING
+                        # The asynchronous check may have finished outside the lock.
+                        eligibility = cached[2]
+                    if eligibility.get('deferred_hosts'):
+                        return _CHECK_PENDING
+                if not self.store.eligible(request, eligibility):
+                    if row and row['state'] == 'QUEUED':
+                        self.store.set_eligibility(job.name, eligibility)
+                    previous_hold = self.eligibility_holds.get(job.name)
+                    self.eligibility_holds[job.name] = eligibility
+                    if readiness_hold_signature(previous_hold) != readiness_hold_signature(eligibility):
+                        self.log(event='HOST_ELIGIBILITY_HOLD', job=job.name, eligibility=compact_hold_diagnostic(eligibility))
+                    if defer_readiness and not demand and eligibility['reasons'] == ['Q3_NO_ACCEPTING_PROBE_HOST']:
+                        return _PROBE_HOST_PENDING
+                    return False
+                self.eligibility_holds.pop(job.name, None)
                 if row and row['state'] == 'QUEUED':
                     self.store.set_eligibility(job.name, eligibility)
-                previous_hold = self.eligibility_holds.get(job.name)
-                self.eligibility_holds[job.name] = eligibility
-                if readiness_hold_signature(previous_hold) != readiness_hold_signature(eligibility):
-                    self.log(event='HOST_ELIGIBILITY_HOLD', job=job.name, eligibility=compact_hold_diagnostic(eligibility))
-                if defer_readiness and not demand and eligibility['reasons'] == ['Q3_NO_ACCEPTING_PROBE_HOST']:
-                    return _PROBE_HOST_PENDING
-                return False
-            self.eligibility_holds.pop(job.name, None)
-            if row and row['state'] == 'QUEUED':
-                self.store.set_eligibility(job.name, eligibility)
-                return self._restore_task(self.store.row(job.name), proposal, demand)
-            if not self.store.reserve(self.method, job.name, request, s.budgets.get(self.method), s.approved,
-                                      contract=dict(evaluation=self.contract, prefix_key=prefix_key(request)),
-                                      eligibility=eligibility):
-                return False
-            task = self._restore_task(self.store.row(job.name), proposal, demand)
-            s.metrics['submitted'] += 1
-            self.log(event='ENQUEUE', job=job.name, configuration=proposal['configuration_id'], demand=demand,
-                     origin=proposal.get('origin', {}).get('kind'))
-            s.cv.notify_all()
-            return task
+                    return self._restore_task(self.store.row(job.name), proposal, demand)
+                reserved = self.store.reserve_row(
+                    method=self.method, job_id=job.name, request=request, budget=s.budgets.get(self.method),
+                    approved=s.approved, contract=dict(evaluation=self.contract, prefix_key=prefix_key(request)),
+                    eligibility=eligibility)
+                if reserved is None:
+                    return False
+                task = self._restore_task(reserved, proposal, demand)
+                s.metrics['submitted'] += 1
+                self.log(event='ENQUEUE', job=job.name, configuration=proposal['configuration_id'], demand=demand,
+                         origin=proposal.get('origin', {}).get('kind'))
+                s.cv.notify_all()
+                return task
+
+        if not self._independent_local_host('local'):
+            return publish()
+        # A busy SQLite writer should not hold up /v1/poll. Retry with the
+        # original ownership and STOP checks and the normal overall deadline.
+        from .rpe_q3_store import _CONNECTION_TIMEOUT_SECONDS
+        deadline = time.monotonic() + _CONNECTION_TIMEOUT_SECONDS
+        while True:
+            try:
+                with self.store.bounded_busy_timeout(100):
+                    return publish()
+            except sqlite3.OperationalError as error:
+                if ((getattr(error, 'sqlite_errorcode', 0) or 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                        or time.monotonic() >= deadline):
+                    raise
+            time.sleep(.025)
 
     def _pbs_handoff_requested(self):
         marker=self.run_dir/'STOP_REQUESTED.json'
@@ -7392,13 +7429,22 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _batch_local_worker_state(self, host, value):
         """Coalesce simultaneous local worker RPCs without changing their protocol."""
+        def write(items, _):
+            return self.store.report_worker_states(items)
+
+        row, _ = self._batch_local_ledger_write('worker_state', host, (host, value), write)
+        return self._worker_state_reply(row, value)
+
+    def _batch_local_ledger_write(self, kind, host, value, write):
+        """Write a bounded group without holding the optimizer condition."""
         reply = Future()
+        batch_name = kind + '_batch'
         with self.worker_state_batch_lock:
-            batch = self.worker_state_batch
+            batch = getattr(self, batch_name)
             leader = batch is None or len(batch) >= 32
             if leader:
                 batch = []
-                self.worker_state_batch = batch
+                setattr(self, batch_name, batch)
             batch.append((value, reply))
         if leader:
             # Allow concurrent native lanes a brief opportunity to gather.
@@ -7414,25 +7460,27 @@ class DistributedExecutor(ConcurrentExecutor):
                 with self.worker_state_write_lock:
                     acquired = time.monotonic()
                     with self.worker_state_batch_lock:
-                        if self.worker_state_batch is batch:
-                            self.worker_state_batch = None
-                    rows = self.store.report_worker_states((host, report) for report, _ in batch)
+                        if getattr(self, batch_name) is batch:
+                            setattr(self, batch_name, None)
+                    timings = {}
+                    rows = write((item for item, _ in batch), timings)
                     written = time.monotonic()
                     with self.worker_state_batch_lock:
-                        self.state.metrics['worker_state_batch_items'] += len(rows)
-                        self.state.metrics['worker_state_batch_commits'] += 1
-                for (report, result), row in zip(batch, rows):
+                        self.state.metrics[batch_name+'_items'] += len(rows)
+                        self.state.metrics[batch_name+'_commits'] += 1
+                timings.update(batch_wait_seconds=acquired-waiting, batch_items=len(rows))
+                for (_, result), row in zip(batch, rows):
                     if isinstance(row, Exception):
                         result.set_exception(row)
                     else:
-                        result.set_result(self._worker_state_reply(row, report))
+                        result.set_result((row, timings))
                 if written-waiting >= 1:
-                    self.log(event='WORKER_STATE_BATCH_WRITE_TIMING',host_id=host,items=len(rows),
+                    self.log(event=kind.upper()+'_BATCH_WRITE_TIMING',host_id=host,items=len(rows),
                              wait_seconds=acquired-waiting,write_seconds=written-acquired)
             except BaseException as error:
                 with self.worker_state_batch_lock:
-                    if self.worker_state_batch is batch:
-                        self.worker_state_batch = None
+                    if getattr(self, batch_name) is batch:
+                        setattr(self, batch_name, None)
                 for _, result in batch:
                     if not result.done():
                         result.set_exception(error)
@@ -8644,9 +8692,19 @@ class DistributedExecutor(ConcurrentExecutor):
                 from .rpe_q3_recovery import preparation_failure_retry_reason
                 if reason:=preparation_failure_retry_reason(row,transfer):
                     retry_options['preparation_retry_reason']=reason
-            accepted, duplicate = self.store.complete_hashed(
-                host, job_id, attempt, row['request_sha256'], completion_sha, outcome_status=outcome['status'],
-                failure_phase=failure_phase,timings=ledger_timings,**retry_options)
+            identity = dict(host_id=host, job_id=job_id, attempt_id=attempt,
+                            request_sha256=row['request_sha256'], completion_sha=completion_sha)
+            if not preparation and self._independent_local_host(host):
+                def write(items, timings):
+                    return self.store.complete_hashed_many(items, timings=timings)
+
+                (accepted, duplicate), batch_timings = self._batch_local_ledger_write(
+                    'q3_completion', host, dict(identity, outcome_status=outcome['status']), write)
+                ledger_timings.update(batch_timings)
+            else:
+                accepted, duplicate = self.store.complete_hashed(
+                    **identity, outcome_status=outcome['status'], failure_phase=failure_phase,
+                    timings=ledger_timings, **retry_options)
             committed = time.monotonic()
             # Staging is durable and the attempt lock still owns this publication.
             # An unrelated poll or completion need not wait for file copies.
@@ -9293,7 +9351,8 @@ class DistributedExecutor(ConcurrentExecutor):
                           'preparation_reservation_batch_items','preparation_reservation_batch_commits',
                           'initial_readiness_write_seconds','initial_readiness_lock_wait_seconds',
                           'initial_readiness_batch_items','initial_readiness_batch_commits',
-                          'worker_state_batch_items','worker_state_batch_commits')},
+                          'worker_state_batch_items','worker_state_batch_commits',
+                          'q3_completion_batch_items','q3_completion_batch_commits')},
                       pbs=self.pbs_manager.metrics() if self.pbs_manager else None,
                       host_admission_error=admission_error,
                       allocation_settings=deepcopy(self.allocation_settings),

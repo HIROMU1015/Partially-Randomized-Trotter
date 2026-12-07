@@ -544,6 +544,41 @@ def test_batched_worker_reports_rollback_whole_transaction_on_io_failure(tmp_pat
     assert sum(e['event']=='RUNNING' for e in store.events())==2
 
 
+def test_batched_q3_completion_is_atomic_and_rechecks_each_owner(tmp_path):
+    import sqlite3
+    from unittest.mock import patch
+
+    store = JobStore(tmp_path/'queue.sqlite')
+    for job in ('a', 'b', 'c'):
+        assert store.reserve('TEST', job, {'artificial': True}, 3, True)
+    owners = store.claim('local', 3)
+    packets = [dict({key: row[key] for key in ('host_id', 'job_id', 'attempt_id', 'request_sha256')},
+                    completion_sha='fixture-'+row['job_id']) for row in owners]
+    commit = store._complete_hashed
+
+    def unavailable(db, **packet):
+        if packet['job_id'] == packets[1]['job_id']:
+            raise sqlite3.OperationalError('synthetic storage failure')
+        return commit(db, **packet)
+
+    with patch.object(store, '_complete_hashed', side_effect=unavailable):
+        with unittest.TestCase().assertRaises(sqlite3.OperationalError):
+            store.complete_hashed_many(packets)
+    assert all(store.row(row['job_id'])['state'] == 'ASSIGNED' for row in owners)
+
+    timings = {}
+    rows = store.complete_hashed_many(
+        (packets[0], dict(packets[1], attempt_id='wrong'), packets[2]), timings=timings)
+    assert isinstance(rows[1], ValueError)
+    assert [result[0]['state'] for result in (rows[0], rows[2])] == ['ACCEPTED', 'ACCEPTED']
+    assert not rows[0][1] and not rows[2][1]
+    assert 'sqlite_commit' in timings
+    duplicate, changed, final = store.complete_hashed_many(
+        (packets[0], dict(packets[2], completion_sha='wrong'), packets[1]))
+    assert duplicate[1] is True and isinstance(changed, ValueError) and final[1] is False
+    assert sum(event['event'] == 'ACCEPT' for event in store.events()) == 3
+
+
 def test_allocation_owner_inputs_reuse_exact_attempt_across_state_updates(tmp_path):
     from unittest.mock import patch
 

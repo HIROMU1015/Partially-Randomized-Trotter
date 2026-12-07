@@ -1226,25 +1226,30 @@ class JobStore:
         with self._connection(write=True) as db:
             return self._reserve(db, method, job_id, request, budget, approved, contract, eligibility)
 
+    def reserve_row(self, **reservation):
+        with self._connection(write=True) as db:
+            return self._reserve_row(db, reservation)
+
     def reserve_many(self, reservations):
         """Reserve independent requests in order, with one durable commit.
 
         Each reservation still uses the single-request identity, eligibility and
         budget checks. Return its committed row, None (hold), or input error.
         """
-        def reserve_one(db, item):
-            if not self._reserve(db, **item):
-                return None
-            return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?',
-                                            (item['job_id'],)).fetchone())
-        return self._write_many(reservations, reserve_one)
+        return self._write_many(reservations, self._reserve_row)
 
-    def _write_many(self, items, operation):
+    def _reserve_row(self, db, item):
+        if not self._reserve(db, **item):
+            return None
+        return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?',
+                                        (item['job_id'],)).fetchone())
+
+    def _write_many(self, items, operation, *, timings=None):
         # Savepoints keep malformed/stale individual requests from discarding
         # unrelated valid notifications. I/O/transaction failures still fail
         # the whole group, and no success is returned before the commit.
         results = []
-        with self._connection(write=True) as db:
+        with self._connection(write=True, claim_timings=timings) as db:
             for item in items:
                 db.execute('SAVEPOINT item')
                 try:
@@ -1554,34 +1559,44 @@ class JobStore:
                         failure_phase=None, preparation_retry_reason=None, timings=None):
         """Commit a receipt whose bytes the controller already validated and hashed."""
         with self._connection(write=True, claim_timings=timings) as db:
-            old = self._owned(db, host_id, job_id, attempt_id)
-            if old['request_sha256'] != request_sha256:
-                raise ValueError('Completion request hash mismatch')
-            if old['state'] == 'ACCEPTED':
-                if old['completion_sha256'] != completion_sha:
-                    raise ValueError('Duplicate completion changed artifacts')
-                return self._decoded(old), True
-            if old['state'] not in _TRANSITIONS:
-                raise ValueError('Completion has no assigned attempt')
-            now = time.time()
-            detail = json.loads(old['detail'])
-            if old['method'].startswith('PREPARATION:'):
-                # A previously held UNKNOWN can still be collected later.
-                # Its new validated receipt supersedes the old hold, while
-                # the original diagnostic event remains in the ledger.
-                detail.pop('preparation_retry_hold',None)
-            if outcome_status is not None:
-                detail['outcome_status'] = outcome_status
-            if failure_phase is not None:
-                detail['failure_phase'] = failure_phase
-            if preparation_retry_reason is not None:
-                if not old['method'].startswith('PREPARATION:') or outcome_status!='PREPARATION_FAILED':
-                    raise ValueError('Preparation retry requires a failed preparation receipt')
-                detail['preparation_retry_reason']=preparation_retry_reason
-            db.execute("UPDATE jobs SET state='ACCEPTED',completion_sha256=?,completed_epoch=?,updated_epoch=?,detail=? WHERE job_id=?",
-                       (completion_sha, now, now, canonical(detail), job_id))
-            self._event(db, job_id, 'ACCEPT', dict(host_id=host_id, attempt_id=attempt_id))
-            return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone()), False
+            return self._complete_hashed(db, host_id, job_id, attempt_id, request_sha256, completion_sha,
+                outcome_status=outcome_status, failure_phase=failure_phase,
+                preparation_retry_reason=preparation_retry_reason)
+
+    def complete_hashed_many(self, receipts, *, timings=None):
+        """Commit independently verified receipts together, checking each owner again."""
+        return self._write_many(receipts, lambda db, receipt: self._complete_hashed(db, **receipt), timings=timings)
+
+    def _complete_hashed(self, db, host_id, job_id, attempt_id, request_sha256, completion_sha, *,
+                         outcome_status=None, failure_phase=None, preparation_retry_reason=None):
+        old = self._owned(db, host_id, job_id, attempt_id)
+        if old['request_sha256'] != request_sha256:
+            raise ValueError('Completion request hash mismatch')
+        if old['state'] == 'ACCEPTED':
+            if old['completion_sha256'] != completion_sha:
+                raise ValueError('Duplicate completion changed artifacts')
+            return self._decoded(old), True
+        if old['state'] not in _TRANSITIONS:
+            raise ValueError('Completion has no assigned attempt')
+        now = time.time()
+        detail = json.loads(old['detail'])
+        if old['method'].startswith('PREPARATION:'):
+            # A previously held UNKNOWN can still be collected later.
+            # Its new validated receipt supersedes the old hold, while
+            # the original diagnostic event remains in the ledger.
+            detail.pop('preparation_retry_hold',None)
+        if outcome_status is not None:
+            detail['outcome_status'] = outcome_status
+        if failure_phase is not None:
+            detail['failure_phase'] = failure_phase
+        if preparation_retry_reason is not None:
+            if not old['method'].startswith('PREPARATION:') or outcome_status!='PREPARATION_FAILED':
+                raise ValueError('Preparation retry requires a failed preparation receipt')
+            detail['preparation_retry_reason']=preparation_retry_reason
+        db.execute("UPDATE jobs SET state='ACCEPTED',completion_sha256=?,completed_epoch=?,updated_epoch=?,detail=? WHERE job_id=?",
+                   (completion_sha, now, now, canonical(detail), job_id))
+        self._event(db, job_id, 'ACCEPT', dict(host_id=host_id, attempt_id=attempt_id))
+        return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone()), False
 
     def import_partition_preparation(self, job_id, method, request, contract, origin, *, publish=None):
         """Register a previously accepted block result, without a new reservation."""

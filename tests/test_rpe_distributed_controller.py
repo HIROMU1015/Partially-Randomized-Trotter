@@ -959,6 +959,104 @@ class ControllerFailures(unittest.TestCase):
             request_sha256=assignment['request_sha256'],
             files={name: base64.b64encode(json.dumps(value).encode()).decode() for name, value in files.items()})
 
+    def test_independent_q3_receipts_share_one_commit_before_acknowledgement(self):
+        ex = self.executor(capacity=4, independent_local_search=True, execution_hosts=['local'])
+        for i in range(4):
+            self.enqueue(ex, f'batch-completion-{i}')
+        owned = ex.rpc('/v1/poll', dict(host_id='local', slots=4, source_sha=self.source))['assignments']
+        self.assertEqual(len(owned), 4)
+        packets = [dict(self.completion(row), host_id='local') for row in owned]
+        # The per-attempt transfer lock uses stripes. Use two independent
+        # stripes so this fixture always reaches the same commit cohort.
+        stripe = lambda packet: hash((packet['job_id'], packet['attempt_id'])) % len(ex.transfer_locks)
+        first = packets[0]
+        second = next(packet for packet in packets if stripe(packet) != stripe(first))
+        with (patch.object(ex.store, 'complete_hashed_many', wraps=ex.store.complete_hashed_many) as write,
+              ThreadPoolExecutor(2) as pool):
+            with ex.worker_state_write_lock:
+                replies = [pool.submit(ex.rpc, '/v1/complete', packet) for packet in (first, second)]
+                deadline = time.monotonic()+5
+                while time.monotonic() < deadline:
+                    with ex.worker_state_batch_lock:
+                        if len(ex.q3_completion_batch or ()) == 2:
+                            break
+                    time.sleep(.005)
+                else:
+                    self.fail('Verified receipts did not gather in a batch')
+                self.assertTrue(all(not reply.done() for reply in replies))
+                self.assertTrue(all(ex.store.row(p['job_id'])['state'] == 'ASSIGNED' for p in (first, second)))
+            self.assertEqual([reply.result(timeout=5) for reply in replies],
+                             [dict(ok=True, duplicate=False)]*2)
+            write.assert_called_once()
+        self.assertEqual(ex.state.metrics['q3_completion_batch_items'], 2)
+        self.assertEqual(ex.rpc('/v1/complete', first), dict(ok=True, duplicate=True))
+        for packet in packets:
+            if packet not in (first, second):
+                ex.rpc('/v1/complete', packet)
+        self.assertEqual(sum(event['event'] == 'ACCEPT' for event in ex.store.events()), 4)
+
+    def test_busy_q3_reservation_releases_queue_condition_and_rechecks_stop(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        view = ex.for_method('PR_PAULI')
+        reserve = ex.store.reserve_row
+
+        def run(proposal, stop):
+            entered = threading.Event()
+
+            def reserve_candidate(**item):
+                entered.set()
+                return reserve(**item)
+
+            with (patch.object(ex.store, 'reserve_row', side_effect=reserve_candidate),
+                  ThreadPoolExecutor(1) as pool):
+                with ex.store._connection(write=True):
+                    future = pool.submit(view._enqueue, proposal, demand=True)
+                    self.assertTrue(entered.wait(2))
+                    self.assertTrue(ex.state.cv.acquire(timeout=2))
+                    try:
+                        self.assertFalse(future.done())
+                        if stop:
+                            Q.atomic_json(ex.run_dir/'STOP_REQUESTED.json', {'reason': 'USER_REQUESTED_STOP'})
+                    finally:
+                        ex.state.cv.release()
+                    if stop:
+                        self.assertIs(future.result(timeout=3), False)
+                return future.result(timeout=5)
+
+        active = run(self.proposal('contention-retry'), False)
+        self.assertIsNotNone(active)
+        self.assertEqual(ex.store.row(active.job.name)['state'], 'QUEUED')
+        # Remove the first unclaimed row so STOP does not itself need a
+        # cancellation transaction while the synthetic writer is paused.
+        with ex.state.cv:
+            ex._cancel(active)
+        stopped = self.proposal('contention-stop')
+        self.assertIs(run(stopped, True), False)
+        self.assertIsNone(ex.store.row(view.job_dir(stopped).name))
+
+    def test_q3_registration_does_not_hold_queue_condition_during_progress_write(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        view = ex.for_method('PR_PAULI')
+        prepared = threading.Event()
+        restore = view._restore_task
+
+        def restore_candidate(*args, **kwargs):
+            task = restore(*args, **kwargs)
+            prepared.set()
+            return task
+
+        with (patch.object(view, '_restore_task', side_effect=restore_candidate),
+              ThreadPoolExecutor(1) as pool):
+            with ex.lock:
+                queued = pool.submit(view._enqueue, self.proposal('blocked-progress-write'), demand=True)
+                self.assertTrue(prepared.wait(2))
+                self.assertTrue(ex.state.cv.acquire(timeout=2))
+                try:
+                    self.assertFalse(queued.done())
+                finally:
+                    ex.state.cv.release()
+            self.assertEqual(queued.result(timeout=3).status, 'QUEUED')
+
     def test_local_manifest_completion_shares_inode_and_keeps_legacy_digest(self):
         from trottertracks.rpe_q3_worker import local_result_manifest
         executor=self.executor(local_result_manifest=True)
