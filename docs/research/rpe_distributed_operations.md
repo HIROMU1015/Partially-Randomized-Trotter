@@ -1477,6 +1477,7 @@ PBS独立探索の明示的なSSH接続・ファイル割当CLIでは `ConnectTi
 - native workerの回収laneは科学slotの増減から分離し、既存の最大slot policyで確保したpoolを使用する。回収順は巡回し、再送backoff中のattemptにはlaneを割り当てない。科学的なlaunchのCPU/RAM入場判定は変更しない。
 - H-chainの `parallel_hchain_readiness` では、workerとcontrollerの準備確認windowを同じ資源算定で選ぶ。startup slot数を上限にせず、実CPU余力・空きRAM・既存pool上限に従う。資源サンプルがない場合は旧startup window、繁忙時は一件の先読みを維持する。準備計算自体の実行許可・予約・固定入力の照合とは区別する。
 - 同一ノードのローカルmanifest独立探索では、5秒間隔の技術的Q3再試行照合を重複なしの別laneで実施する。既存の試行所有・終了証拠・予算・STOP・転送lockをそのまま用い、新たな割当は通常pollでのみ行う。旧遠隔経路の照合順は保持する。poll timingは技術再試行照合とprelaunch readiness復帰を別項目に記録する。
+- 同一ノードのnative workerは、完了した事前照合を通常pollと別に `/v1/readiness` で届ける。送信が失敗した場合も次のpollで送る。照合完了から30秒以内の同一REQUESTの結果を使い、割当時は最新の試行所有・資源・STOPを再確認する。起動前に失敗した試行の復旧対象も別処理で走査し、通常pollはその完了を待たない。時間のかかった走査は `PRELAUNCH_RECOVERY_SCAN_TIMING` で確認できる。
 - 2 CPUのcompile/auditは上述の既存の運用設定で選択する。信号、Q3、科学SOURCE、固定packageには変更を加えない。これらの技術変更にはログインノードの常駐処理は不要。速度改善は通常のRUN切替後に計算ノード上の実測で判断する。
 
 - 混在負荷の準備確認では、workerの資源offerに含まれる実行中attemptごとのCPU予約・同じ資源classの実測から合算した `occupied_cpu_cores` を使う。旧offerでは従来の推定を使う。controllerの準備確認要求とworkerの確認枠は同じCPU・メモリ制限に従う。

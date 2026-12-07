@@ -12,6 +12,7 @@ from . import rpe_pbs_attempt_control as PBSAttempt
 from . import rpe_local_audit_pilot as AuditPilot
 from . import rpe_q3_resources as Resources
 from . import rpe_worker_storage as Storage
+from .rpe_readiness_io import NATIVE_READINESS_SECONDS
 from .rpe_host_profiles import select_host_profile as _select_q3_profile, validate_adapter_profile, check_runtime_profile, fixed_q3_command
 from . import rpe_preparation_worker as Preparation
 from .rpe_preparation_artifacts import (Q3_ROUTE_REFERENCE, worker_cache, input_manifest,
@@ -1585,9 +1586,8 @@ class Worker:
             # RPC deadline to publish an assignment. Let the original reply
             # finish rather than repeatedly claiming and losing its receipt.
             timeout = 120
-        # Prefetch has one background lane. Give it the ordinary metadata
-        # deadline without taking a slot used by polls or result receipts.
-        with nullcontext() if endpoint == '/v1/prefetch' else self._http_slots:
+        # The independent metadata lanes each have one sender.
+        with nullcontext() if endpoint in ('/v1/prefetch', '/v1/readiness') else self._http_slots:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.load(response)
 
@@ -1870,6 +1870,41 @@ class Worker:
                   if runtime_cache is not None else self._check_readiness_batch([item], report))
         return result, time.monotonic()
 
+    def _queue_readiness_publication(self, item, future):
+        if future.cancelled() or self.stop.is_set():
+            return
+        try:
+            observations, checked_at = future.result()
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            return  # The poll path still handles and logs the failure.
+        job = item['job_id']
+        facts = observations.get('host_fingerprints', {}).get(job)
+        if facts is None and job not in observations.get('readiness_errors', {}):
+            return
+        with self._native_publication_lock:
+            self._native_publications[job] = dict(request_sha256=item['request_sha256'],
+                                                  checked_at=checked_at, facts=facts)
+            if not self._native_publishing:
+                self._native_publishing = True
+                self._native_publication_lane.submit(self._publish_readiness)
+
+    def _publish_readiness(self):
+        while True:
+            with self._native_publication_lock:
+                if self.stop.is_set() or not self._native_publications:
+                    self._native_publishing = False
+                    return
+                observations = self._native_publications
+                self._native_publications = {}
+            after = time.monotonic() - NATIVE_READINESS_SECONDS
+            current = {job: proof for job, proof in observations.items() if proof['checked_at'] > after}
+            if not current:
+                continue
+            try:
+                self._post('/v1/readiness', dict(source_sha=self.source_sha, observations=current))
+            except (OSError, ValueError, urllib.error.URLError):
+                pass  # An older controller or a lost response can use the next poll.
+
     def _audit_readiness_refresh(self, report):
         preferred = (report.get('feedback') or {}).get('audit_prefetch_jobs', ())
         if not preferred or not AuditPilot.audit_prefetch_enabled(self.profile):
@@ -1900,12 +1935,12 @@ class Worker:
                     observations, checked_at = future.result()
                     if current.get(job, item) != item:
                         continue
-                    if checked_at+30. <= now:
+                    if checked_at+NATIVE_READINESS_SECONDS <= now:
                         expired += 1
                         continue
                     fact = observations.get('host_fingerprints', {}).get(job)
                     if fact is not None:
-                        cache[job] = (item, fact, checked_at+30.)
+                        cache[job] = (item, fact, checked_at+NATIVE_READINESS_SECONDS)
                     if accepting and job in observations.get('readiness_errors', {}):
                         cache.pop(job, None)
                         result['readiness_errors'][job] = observations['readiness_errors'][job]
@@ -1977,7 +2012,10 @@ class Worker:
                 except TypeError:  # legacy fixed metadata overlay
                     runtime_cache = RuntimeProbeBatch()
             args = (item, report, runtime_cache) if runtime_cache is not None else (item, report)
-            pending[job] = (item, self._native_readiness.submit(self._timed_readiness, *args))
+            future = self._native_readiness.submit(self._timed_readiness, *args)
+            pending[job] = (item, future)
+            if getattr(self, '_native_publication_lane', None) is not None:
+                future.add_done_callback(lambda done, challenge=item: self._queue_readiness_publication(challenge, done))
             if live_limit is not None:
                 self._last_readiness_preparation = preparation
             preparation_pending += int(preparation)
@@ -2175,6 +2213,10 @@ class Worker:
                                    for path,a in self.records.items() if path not in self._terminal_resources],
                                **self._poll_readiness(report, storage_accepting))
                 if self.profile.get('prefetch_before_poll') is True:
+                    if getattr(self, '_native_publication_lane', None) is not None:
+                        payload['native_readiness_checked_at'] = {
+                            job: self._native_proofs[job][2] - NATIVE_READINESS_SECONDS
+                            for job in payload['host_fingerprints']}
                     if storage_accepting:
                         self._prefetch_before_poll(report, payload)
                         if self.stop.is_set():
@@ -2356,6 +2398,10 @@ class Worker:
             self._native_prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-prefetch')
             self._native_prefetch_request = None
             self._native_prefetch_checks = 0
+            self._native_publication_lane = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-readiness-send')
+            self._native_publication_lock = threading.Lock()
+            self._native_publications = {}
+            self._native_publishing = False
         if ((self.profile.get('slot_policy') or {}).get('pss_memory_accounting') is True
                 and AuditPilot.unified_binding(self.profile) is not None):
             self._native_pss_sampling = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-pss')
@@ -2456,7 +2502,8 @@ class Worker:
         if background is not None:
             background.close()
             self._background_storage = None
-        for name in ('_native_prefetch', '_native_pss_sampling', '_native_readiness', '_native_launch', '_native_collection'):
+        for name in ('_native_prefetch', '_native_pss_sampling', '_native_readiness', '_native_publication_lane',
+                     '_native_launch', '_native_collection'):
             pool = getattr(self, name, None)
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)

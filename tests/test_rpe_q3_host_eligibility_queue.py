@@ -1,11 +1,14 @@
 """Synthetic eligibility at durable queue/RPC boundaries; no adapters run."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +82,103 @@ class EligibilityQueue(unittest.TestCase):
             reply=self.poll(ex,'local',slots=0)
             refresh.assert_called_once_with('local')
             self.assertEqual(reply['assignments'],[])
+
+    def test_independent_readiness_reaches_a_poll_already_waiting_for_the_queue(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = dict(prefetch_before_poll=True, slots=3)
+        proposal = self.proposal('exact-local-readiness')
+        facts, = self.policy(ex, [(proposal, ['local'])]).values()
+        task = ex.for_method('METHOD')._enqueue(proposal, demand=True)
+        job = task.job.name
+        proof = facts['local']
+        common = dict(host_id='local', source_sha=self.source)
+        poll = dict(common, slots=1, native_readiness_checked_at={})
+
+        def publish(stamp, request_sha, fact):
+            return ex.rpc('/v1/readiness', dict(common, observations={
+                job: dict(request_sha256=request_sha, facts=fact, checked_at=stamp)}))
+
+        with patch.object(ex, '_timing_queue'):
+            wrong = dict(proof, request_sha256='different')
+            publish(time.monotonic(), 'different', wrong)
+            publish(time.monotonic()-31., proof['request_sha256'], proof)
+            self.assertEqual(ex.rpc('/v1/poll', poll)['assignments'], [])
+            with ThreadPoolExecutor(max_workers=1) as lane:
+                entered = threading.Event()
+                load = ex.store.cached_owned_rows
+
+                def read_owners():
+                    entered.set()
+                    return load()
+
+                with patch.object(ex.store, 'cached_owned_rows', side_effect=read_owners), ex.state.cv:
+                    pending = lane.submit(ex.rpc, '/v1/poll', poll)
+                    self.assertTrue(entered.wait(3))
+                    stamp = time.monotonic()
+                    self.assertEqual(publish(stamp, proof['request_sha256'], proof), dict(ok=True))
+                    publish(stamp-.001, 'different', wrong)  # An older response cannot displace the proof.
+                    self.assertFalse(pending.done())
+                    self.assertEqual(ex.store.row(job)['state'], 'QUEUED')
+                assigned, = pending.result(timeout=3)['assignments']
+                self.assertEqual(assigned['job_id'], job)
+            (self.run/'STOP_REQUESTED.json').write_text('{"reason":"USER_REQUESTED_STOP"}')
+            self.assertEqual(publish(time.monotonic(), proof['request_sha256'], proof), dict(stop=True))
+            poll['durable_assignments'] = [[job, assigned['attempt_id'], assigned['request_sha256']]]
+            self.assertEqual(ex.rpc('/v1/poll', poll)['assignments'], [])
+
+    def test_independent_slow_prelaunch_scan_leaves_unrelated_claims_open(self):
+        ex = self.executor()
+        stopped, fresh = self.proposal('proved-before-launch'), self.proposal('fresh-job')
+        view = ex.for_method('METHOD')
+        first_job, next_job = (view.job_dir(p).name for p in (stopped, fresh))
+        facts = self.policy(ex, [(stopped, ['a', 'local']), (fresh, ['local'])])
+        view._enqueue(stopped, demand=True)
+        first, = self.poll(ex, 'a', {first_job: facts[first_job]['a']})['assignments']
+        evidence = dict(kind='FAILED_DRY_CHECK_BEFORE_EXECUTION', job_id=first_job,
+                        attempt_id=first['attempt_id'], request_sha256=first['request_sha256'],
+                        returncode=2, signal=None)
+        ex.rpc('/v1/state', dict(host_id='a', job_id=first_job, attempt_id=first['attempt_id'], state='UNKNOWN',
+            detail=dict(reason='ValueError: Existing adapter dry-check failed', automatic_retry=False,
+                        resource_released=True, prelaunch_rejection=evidence)))
+        view._enqueue(fresh, demand=True)
+        ex.distributed.update(independent_local_search=True, execution_hosts=['local'],
+                              local_worker=dict(prefetch_before_poll=True, slots=3))
+        ex.store.owned_rows()  # Prime the observer's snapshot after the first attempt exited.
+        common = dict(host_id='local', source_sha=self.source)
+        poll = dict(common, slots=1, native_readiness_checked_at={next_job: time.monotonic()},
+                    host_fingerprints={next_job: facts[next_job]['local']})
+        entered, release = threading.Event(), threading.Event()
+        read = ex.store.prelaunch_rejections
+
+        def scan():
+            entered.set()
+            assert release.wait(5)
+            return read()
+
+        with (patch.object(ex.store, 'prelaunch_rejections', side_effect=scan) as discovery,
+              patch.object(ex, '_timing_queue'), ThreadPoolExecutor(max_workers=1) as lane):
+            pending = lane.submit(ex.rpc, '/v1/poll', poll)
+            try:
+                self.assertTrue(entered.wait(3))
+                assigned, = pending.result(timeout=3)['assignments']
+                self.assertEqual(assigned['job_id'], next_job)
+                poll['durable_assignments'] = [[next_job, assigned['attempt_id'], assigned['request_sha256']]]
+                self.assertEqual(ex.store.row(first_job)['attempt_id'], first['attempt_id'])
+                fresh_facts = facts[first_job]['local']
+                ex.rpc('/v1/readiness', dict(common, observations={first_job: dict(
+                    request_sha256=fresh_facts['request_sha256'], checked_at=time.monotonic(), facts=fresh_facts)}))
+                self.assertEqual(ex.rpc('/v1/poll', poll)['assignments'], [])
+                discovery.assert_called_once()
+            finally:
+                release.set()
+            ex.prelaunch_recovery_future.result(timeout=3)
+            self.assertEqual(ex.store.row(first_job)['state'], 'QUEUED')
+            self.assertIsNone(ex.store.row(first_job)['attempt_id'])
+            replacement, = ex.rpc('/v1/poll', poll)['assignments']
+            self.assertEqual(replacement['job_id'], first_job)
+            self.assertNotEqual(replacement['attempt_id'], first['attempt_id'])
+            self.assertEqual(ex.store.counts('METHOD'), 2)
+            self.assertEqual([event['event'] for event in ex.store.events()].count('REDISPATCH_AFTER_DRY_CHECK'), 1)
 
     def test_independent_probe_window_prioritizes_startable_preferred_grid(self):
         from trottertracks import rpe_scaled_shots as S
