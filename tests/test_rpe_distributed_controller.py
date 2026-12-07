@@ -635,6 +635,26 @@ class ControllerFailures(unittest.TestCase):
         self.assertTrue(json.loads(profile_path.read_bytes())['prefetch_before_poll'])
         self.assertNotIn('prefetch_before_poll', older)
 
+    def test_normal_poll_reuses_prefetch_candidates_and_excludes_current_checks(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 3}
+        q3 = [dict(job_id=job, request_sha256=job+'-fixed', request={'route': {'kind': 'hchain_scoped_q3'}})
+              for job in ('proved', 'checking', 'remaining')]
+        common = dict(host_id='local', source_sha=self.source)
+        with (patch.object(ex, '_independent_q3_challenge', return_value=q3) as build,
+              patch.object(ex, '_pending_preparation_challenges', return_value=[]),
+              patch.object(ex, '_timing_queue')):
+            self.assertEqual(ex.rpc('/v1/prefetch', dict(common, limit=3, accepting_new_jobs=True))
+                             ['eligibility_challenges'], q3)
+            offer = dict(common, slots=0, capacity=3, observe_only=True,
+                         resource_report={'readiness_headroom_limit': 3},
+                         host_fingerprints={'proved': {'current': True}},
+                         readiness_inflight={'checking': 'checking-fixed'})
+            answer = ex.rpc('/v1/poll', offer)
+            self.assertEqual(answer['eligibility_challenges'], q3[2:])
+            self.assertEqual(answer['assignments'], [])
+            build.assert_called_once()
+
     def test_independent_poll_uses_cached_owners_until_the_atomic_claim(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
@@ -2190,6 +2210,58 @@ class ControllerFailures(unittest.TestCase):
                 gate.set()
                 with ex.state.cv:
                     self.assertTrue(ex.state.cv.wait_for(lambda: not ex.live_readiness_inflight, timeout=3))
+
+    def test_candidate_stays_pending_when_the_newly_cached_probe_was_deferred(self):
+        from trottertracks.rpe_optimizer_concurrent import _CHECK_PENDING
+
+        ex = self.executor(controller_parallel=True, live_q3_readiness=True)
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('deferred-before-queue-registration')
+
+        def finish_during_enqueue(request, job, **_):
+            original = dict(request_sha256=Q.digest(request), input_hashes=[], eligible_host_ids=[],
+                            reasons=['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'])
+            newer = dict(original, reasons=['ALL_LIVE_DRY_CHECKS_HELD'], deferred_hosts=['local'])
+            ex.eligibility_policy_cache['live_checks'] = {(job, original['request_sha256']): (0, set(), newer)}
+            return original
+
+        with patch.object(view, '_eligibility_for', side_effect=finish_during_enqueue):
+            self.assertIs(view._enqueue(proposal, defer_readiness=True), _CHECK_PENDING)
+        job = view.job_dir(proposal).name
+        self.assertNotIn(job, ex.eligibility_holds)
+        self.assertIsNone(ex.store.row(job))
+
+        route = view.route(proposal['configuration_id'])
+        request_sha = Q.digest(view.request(proposal, view.job_dir(proposal), route))
+        rejected = dict(request_sha256=request_sha, eligible_host_ids=[], reasons=['ALL_LIVE_DRY_CHECKS_HELD'])
+        pending = dict(rejected, reasons=['LIVE_DRY_CHECK_DEFERRED'], deferred_hosts=['local'])
+        with patch.object(view, '_eligibility_for', side_effect=[pending, rejected]) as check:
+            self.assertIs(view._enqueue(proposal), False)
+            self.assertEqual(check.call_count, 2)
+        self.assertEqual(ex.eligibility_holds[job], rejected)
+
+    def test_slow_readiness_receipt_keeps_the_queue_lock_available(self):
+        ex = self.executor(controller_parallel=True, live_q3_readiness=True)
+        start_check, writing, release, finished = (threading.Event() for _ in range(4))
+
+        def check(_item):
+            assert start_check.wait(3)
+            return 'local', {}
+
+        def save(_host, _result):
+            writing.set()
+            assert release.wait(3)
+
+        ex._dispatch_live_checks(('job', 'hash'), [('local', None)], check, save, lambda _deferred: finished.set())
+        start_check.set()
+        try:
+            self.assertTrue(writing.wait(3))
+            self.assertTrue(ex.state.cv.acquire(blocking=False))
+            ex.state.cv.release()
+            self.assertFalse(finished.is_set())
+        finally:
+            release.set()
+        self.assertTrue(finished.wait(3))
 
     def test_standby_dry_checks_roll_while_slow_request_is_pending(self):
         from concurrent.futures import ThreadPoolExecutor
