@@ -102,6 +102,8 @@ def test_h4_legacy_template_converts_each_new_worker(tmp_path, monkeypatch):
 @pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
 def test_molecule_independent_search_choices(system):
     original = base_scope(system)
+    original.update(maximum_kappa=64, exploration_order='coarse_then_intermediate')
+    saved = deepcopy(original)
     parameters = dict(M=[8, 0], scaled_shots=dict(grid=dict(max_k=19)),
                       methods=dict(PR_DF=dict(formulas=['2nd', '4th', '4th(m5_best)'], K=[2])))
     scope = configure(original, parameters)
@@ -112,7 +114,8 @@ def test_molecule_independent_search_choices(system):
     rows = list(schedule.case_rows(scope, 3))
     assert {row['formula'] for row in rows if row['method'] == 'PR_DF'} == set(parameters['methods']['PR_DF']['formulas'])
     assert {row['K'] for row in rows if row['method'] == 'PR_DF'} == {2}
-    assert original == base_scope(system)
+    assert 'maximum_kappa' not in scope and 'exploration_order' not in scope
+    assert original == saved
     assert configure(original, dict(scaled_shots=dict(grid={'max_k': 20}, adaptive_bounds=True)))['scaled_shots']['adaptive_bounds']
 
 
@@ -318,8 +321,11 @@ def test_fresh_fixed_profile_prepares_common_pbs_runtime(tmp_path, monkeypatch, 
     }
     pbs = pool(tmp_path)
     for worker in pbs['workers']:
+        worker['profile']['pbs'] = dict(q3_storage_adapter={'legacy': True},
+                                        offline_controller_overlay={'legacy': True})
         worker['profile']['preparation_profiles'] = [
-            dict(stage=stage, provider='HCHAIN_SCOPED', source_commit='previous', profile=dict(task_cpu_count=3))
+            dict(stage=stage, provider='HCHAIN_SCOPED', source_commit='previous',
+                 profile=dict(task_cpu_count=3, openblas_coretype='NEHALEM'))
             for stage in SCOPED_BATCH_SIZES]
     hosts = [worker['host_id'] for worker in pbs['workers']]
     template = dict(executor=dict(scheduler='concurrent', distributed=transport(pbs)),
@@ -350,6 +356,8 @@ def test_fresh_fixed_profile_prepares_common_pbs_runtime(tmp_path, monkeypatch, 
     monkeypatch.setattr(sys, 'argv', ['prepare_hchain_exploratory_profile.py', '--fixed-profile', str(fixed_profile),
                                      '--output', str(output), '--remote-plan', '/pbs/PLAN.json',
                                      '--remote-transport', '/pbs/current', '--pbs-round-template', str(placement_path)])
+    if nodes == 1:
+        sys.argv.extend(['--preparation-python', '/pbs/prep/python', '--preparation-openblas-core', 'HASWELL'])
     builder.main()
     assert (output/'PLAN.json').read_bytes() == plan_path.read_bytes()
     profile = json.loads((output/'PROFILE.json').read_bytes())['hchain_profiles'][system]
@@ -369,13 +377,18 @@ def test_fresh_fixed_profile_prepares_common_pbs_runtime(tmp_path, monkeypatch, 
     for row in distributed['pbs']['workers']:
         worker = row['profile']
         assert worker['adapter_root'] == '/pbs/current'
+        assert 'q3_storage_adapter' not in worker['pbs'] and 'offline_controller_overlay' not in worker['pbs']
         for rule in worker['preparation_profiles']:
+            assert rule['profile']['openblas_coretype'] == ('HASWELL' if nodes == 1 else 'NEHALEM')
+            if nodes == 1:
+                assert rule['profile']['interpreter'] == '/pbs/prep/python'
             assert rule['source_commit'] == revision
             assert rule['profile']['task_cpu_count'] == 3
             assert rule['profile']['preparation_sources'][revision] == '/pbs/current'
     assert payload[0][0][2] == dict(worker_root='/pbs/current', worker_source=revision)
     _, selected, _ = resolve(profile, dict(action='preview', scope=dict(system=system)))
     assert selected['hchain']['common_price_registration'] is True
+    assert selected['hchain']['openblas_coretype'] == ('HASWELL' if nodes == 1 else 'NEHALEM')
     profile['release_worker_policy'] = {'pbs_q3_cpu_policies': {host: {} for host in hosts[:nodes]},
         'pbs_q3_memory_learning': {'preferred_methods_by_host': {host: ['FULL_PF'] for host in hosts[:nodes]}}}
     reservation = {'action': 'preview', 'scope': {'system': system, 'pbs_reservations': {hosts[0]: 'fixture'}}}

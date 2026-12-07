@@ -41,6 +41,8 @@ def configure(scope, choices, *, contract=None):
     if not isinstance(choices, dict) or set(choices) - {'M', 'methods', 'scaled_shots'}:
         raise ValueError('Search parameters accept M, methods and scaled_shots')
     result = deepcopy(scope)
+    result.pop('maximum_kappa', None)
+    result.pop('exploration_order', None)
     if 'M' in choices:
         requested = choices['M']
         horizons = requested if isinstance(requested, list) else [requested]

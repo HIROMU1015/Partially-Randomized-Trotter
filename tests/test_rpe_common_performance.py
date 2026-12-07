@@ -184,6 +184,14 @@ def test_hchain_profile_reservation_is_bounded_by_actual_work():
     price=dict(preparation=dict(req['preparation'],stage='compile'))
     assert W.select_preparation_profile(dict(profile,preparation_stage='compile'),{'request':price})['task_cpu_count']==2
 
+    small_node = dict(profile, slot_policy={'resource_limits': {'cpu_count': 1}})
+    runtime = W.select_preparation_profile(small_node, {'request': req})
+    assert runtime['task_cpu_count'] == 1
+    bound = W.preparation_profile_core(runtime)
+    owned = dict(request=req, attempt_id='owned', host_execution_profile=bound,
+                 host_execution_profile_sha256=W.digest(bound))
+    assert W.select_preparation_profile(profile, owned)['task_cpu_count'] == 1
+
 
 def test_h4_existing_profile_without_coordinator_reservation_can_select_one_dp_cpu():
     profile=_profile(cpus=2);profile.pop('task_cpu_count');profile['dp_workers']=2

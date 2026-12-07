@@ -2912,6 +2912,35 @@ def test_combined_apply_probe_checks_reservation_before_apply(tmp_path):
     assert data['start'] is None  # attachment is not a scientific start
 
 
+def test_stopped_h2_resume_retains_fixed_controller_across_transport_updates(tmp_path):
+    from trottertracks.rpe_pbs_offline import OfflineSearch
+
+    old_root, fixed = tmp_path/'h2-controller', tmp_path/'fixed-inputs'
+    before = dict(profile={'pbs': dict(offline_common_controller=True, worker_root=str(old_root),
+                                        worker_source='a'*40)}, reason={}, token='0'*32)
+    old_shots = dict(M=[0, 1], h2_mk_expansion=True, adaptive_bounds=False)
+    plan = dict(schema='RPE_PBS_OFFLINE_PLAN_V2', settings=dict(interpreter=sys.executable),
+                problem=dict(problem=dict(system='H2'), search=dict(scaled_shots=old_shots)),
+                round=dict(hchain=dict(plan=dict(sha256='c'*64))))
+    successor = assignment.stopped_resume_spec(before, '1'*32, 'node', dict(
+        worker_root=str(tmp_path/'new-transport'), worker_source='b'*40), plan=plan)
+    next_update = assignment.stopped_resume_spec(successor, '2'*32, 'next-node', dict(
+        worker_root=str(tmp_path/'next-transport'), worker_source='d'*40), plan=plan)
+    expected = dict(worker_root=str(old_root), worker_source='a'*40)
+    assert 'offline_fixed_controller' not in before['profile']['pbs']
+    assert successor['profile']['pbs']['offline_fixed_controller'] == expected
+    assert next_update['profile']['pbs']['offline_fixed_controller'] == expected
+    search = object.__new__(OfflineSearch)
+    search.plan, search.profile = plan, next_update['profile']
+    assert search._controller_command(fixed/'scripts/run_rpe_method_optimizer.py') == [
+        sys.executable, '-B', str(old_root/'scripts/run_rpe_pbs_controller.py'),
+        str(fixed), 'a'*40, 'run_rpe_method_optimizer.py']
+    assert plan['problem']['search']['scaled_shots'] == old_shots
+    search.plan = dict(plan, problem=dict(problem=dict(system='H4')))
+    with pytest.raises(ValueError, match='Invalid fixed H2 controller'):
+        search._controller_command(fixed/'scripts/run_rpe_method_optimizer.py')
+
+
 @pytest.mark.parametrize('hosts', [HOSTS[:1],HOSTS])
 @pytest.mark.parametrize('cancelled',[False,True])
 @pytest.mark.parametrize('scheduler_end',[False,True])

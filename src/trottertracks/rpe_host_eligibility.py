@@ -372,7 +372,7 @@ def _portable_runtime(assignment, profile, evidence, observed, path):
                      dict(path=inner['view'], commit=inner['commit'])]
 
 
-def _saved_adapter(assignment, profile, evidence, observed):
+def _saved_adapter(profile, observed):
     manifest = profile.get('adapter_manifest')
     if not manifest and not profile.get('adapter_root'):
         return
@@ -387,8 +387,7 @@ def _saved_adapter(assignment, profile, evidence, observed):
         raise ValueError('Saved adapter hash differs or original manifest was rewritten')
     command = observed.get('command') or []
     selected_entry = str(Path(profile['adapter_root']) / entry)
-    dispatched = (assignment['request']['route'].get('input_storage') == 'HCHAIN_Q3_CAS_V1'
-                  and command[3:6] == ['--fixed-adapter', adapter['commit'], selected_entry]
+    dispatched = (command[3:6] == ['--fixed-adapter', adapter['commit'], selected_entry]
                   and Path(command[2]).is_absolute() and Path(command[2]).parts[-2:] == tuple(entry.split('/')))
     if len(command) < 3 or (command[2] != selected_entry and not dispatched):
         raise ValueError('Dry-check command did not use the selected adapter')
@@ -559,7 +558,7 @@ def _cell(assignment, profile, evidence, *, current_inputs=None, current_source=
                     or command[command.index('--mode') + 1] != 'dry-check'
                     or any(item.startswith('--mode=') for item in command)):
                 raise ValueError('Saved adapter interpreter or explicit dry-check command differs')
-            _saved_adapter(assignment, profile, evidence, observed)
+            _saved_adapter(profile, observed)
             precheck = observed.get('runtime_precheck') if profile.get('runtime_checks') else None
             if profile.get('runtime_checks'):
                 _verify_runtime_precheck(profile, precheck)

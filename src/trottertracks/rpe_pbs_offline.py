@@ -18,6 +18,7 @@ import subprocess
 import threading
 import time
 
+from .rpe_pbs_paths import offline_controller_release, uses_fixed_h2_shot_grid
 from .rpe_q3_worker import atomic, digest, read
 from .rpe_saved_report import report_sha256, saved_report_path
 
@@ -964,7 +965,7 @@ def common_controller_root(plan, profile):
     overlay = pbs.get('offline_controller_overlay') or {}
     if set(overlay) - {'base_source','q3_adapter'}:
         raise ValueError('Common controller cannot be combined with partial controller modules')
-    root = Path(pbs['worker_root'])
+    root = Path(offline_controller_release(plan, pbs)['worker_root'])
     if not root.is_absolute():
         raise ValueError('Common controller release requires an absolute worker root')
     return root
@@ -1138,12 +1139,11 @@ def uses_fixed_h68_provider(settings, system):
 def _parallel_compile_source(problem, spec):
     settings = spec.get('hchain') or {}
     system = problem.get('problem', {}).get('system')
-    if uses_fixed_h68_provider(settings, system):
-        # Retain the existing H6/H8 profile upgrade on old RUNs.
-        return FIXED_H68_PROVIDER
-    if (system in ('H2', 'H4') and settings.get('parallel_price_axes') is True
-            and settings.get('provider_directory') == 'scripts/h2_df'):
+    if settings.get('parallel_price_axes') is True:
         return (settings.get('provider_source') or {}).get('commit')
+    if uses_fixed_h68_provider(settings, system):
+        # Retain the fixed H6/H8 profile rule for earlier RUNs.
+        return FIXED_H68_PROVIDER
     return None
 
 
@@ -1510,7 +1510,8 @@ class OfflineSearch:
             pointer = Path(directory)/'offline-search'
             pointer.mkdir(parents=True, exist_ok=True)
             atomic(pointer/'INDEPENDENT.json', dict(root=str(self.directory)))
-            if profile['pbs'].get('offline_common_controller') is True:
+            if (profile['pbs'].get('offline_common_controller') is True
+                    and not uses_fixed_h2_shot_grid(plan)):
                 self.controller_rollover_path = Path(directory)/'CONTROLLER_ROLLOVER.json'
                 self._record_controller_rollover('READY')
         self.revision = 0
@@ -2367,8 +2368,9 @@ class OfflineSearch:
         """Run the common release against the fixed data checkout, or honor a legacy overlay."""
         command = [self.plan['settings']['interpreter'], '-B']
         if root := common_controller_root(self.plan, self.profile):
+            release = offline_controller_release(self.plan, self.profile['pbs'])
             return command+[str(root/'scripts/run_rpe_pbs_controller.py'), str(entry.parents[1]),
-                            self.profile['pbs']['worker_source'], entry.name]
+                            release['worker_source'], entry.name]
         overlay = self.profile.get('pbs', {}).get('offline_controller_overlay')
         if not overlay:
             return command+[str(entry)]

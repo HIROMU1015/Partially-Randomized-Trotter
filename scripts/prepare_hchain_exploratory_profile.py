@@ -46,7 +46,6 @@ def with_search_parameters(plan, choices, *, provider_settings=None):
         base['explicit_horizon_ids'] = True
         choices = dict({'M': horizons}, **choices)
     parameters = configure(base, choices, contract=plan.get('provider_contract'))
-    parameters.pop('maximum_kappa', None)
     if parameters == fixed:
         return plan
     owner = plan['owner']
@@ -363,9 +362,8 @@ def main():
     pbs_round = json.loads(args.pbs_round_template.read_bytes()) if args.pbs_round_template else None
     if args.fixed_profile:
         if (args.search_parameters or args.q3_history or args.assets or args.signal_backend is not None
-                or args.spectral_tail is not None or args.early_signal_selection or args.preparation_python is not None
-                or args.preparation_openblas_core is not None or args.pbs_operating_round is not None):
-            parser.error('--fixed-profile supplies the fixed PLAN, inputs and preparation interpreter')
+                or args.spectral_tail is not None or args.early_signal_selection or args.pbs_operating_round is not None):
+            parser.error('--fixed-profile supplies the fixed PLAN and inputs')
         profiles = json.loads(args.fixed_profile.read_bytes())['hchain_profiles']
         if len(profiles) != 1:
             parser.error('--fixed-profile must identify exactly one fixed PLAN')
@@ -375,7 +373,9 @@ def main():
         scope.provider_root(original)
         template = json.loads(Path(profile['round']).read_bytes())
         prepare_profile(original, template, original['pbs_offline_search'], plan, args.output.resolve(),
-                        args.remote_plan, args.remote_transport, q3_python=args.q3_python, pbs_round=pbs_round)
+                        args.remote_plan, args.remote_transport, preparation_python=args.preparation_python,
+                        preparation_openblas_core=args.preparation_openblas_core, q3_python=args.q3_python,
+                        pbs_round=pbs_round)
         return
     prior = json.loads(args.prior_plan.read_bytes())
     choices = json.loads(args.search_parameters.read_bytes()) if args.search_parameters else None

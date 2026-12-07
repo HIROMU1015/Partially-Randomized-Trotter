@@ -251,7 +251,9 @@ def main():
     parser.add_argument("--output", type=Path, help="Build the common deployment pack for a fixed H2 PLAN")
     parser.add_argument("--remote-plan", type=Path)
     parser.add_argument("--remote-transport", type=Path)
-    parser.add_argument("--q3-python", type=Path)
+    parser.add_argument("--q3-python", type=Path, help="Use a fixed compute-node interpreter for Q3")
+    parser.add_argument("--preparation-python", type=Path, help="Use a fixed compute-node interpreter for preparation")
+    parser.add_argument("--preparation-openblas-core", help="Pin the OpenBLAS core for preparation")
     parser.add_argument("--write-plan", type=Path,
                         help="Numerically prepare a new PLAN.json")
     parser.add_argument("--signal-backend", choices=SIGNAL_MODES, help="Fix a signal backend in a new PLAN")
@@ -259,13 +261,15 @@ def main():
     args = parser.parse_args()
     if not args.write_plan and (args.signal_backend is not None or args.spectral_tail is not None):
         parser.error("Signal settings apply to a new --write-plan PLAN")
+    deployment_options = (args.remote_plan, args.remote_transport, args.q3_python,
+                          args.preparation_python, args.preparation_openblas_core)
     if args.profile_for_plan:
         if args.search_parameters:
             parser.error("--search-parameters applies when creating a new --scope PLAN")
         if args.assets is None or args.round is None or args.pbs_settings is None or args.write_plan:
             parser.error("--profile-for-plan requires --assets, --round and --pbs-settings")
-        if args.output is None and any((args.remote_plan, args.remote_transport, args.q3_python)):
-            parser.error("--remote-plan, --remote-transport and --q3-python require --output")
+        if args.output is None and any(deployment_options):
+            parser.error("Deployment options require --output")
         if args.output is not None and (args.remote_plan is None or args.remote_transport is None):
             parser.error("--output requires --remote-plan and --remote-transport")
         config = deployment_profile(args.profile_for_plan, args.assets, args.round, args.pbs_settings)
@@ -276,9 +280,11 @@ def main():
 
             settings = config["hchain_profiles"]["H2"]["hchain"]
             prepare_profile(settings, read(args.round), settings["pbs_offline_search"], read(args.profile_for_plan),
-                            args.output.resolve(), args.remote_plan, args.remote_transport, q3_python=args.q3_python)
+                            args.output.resolve(), args.remote_plan, args.remote_transport,
+                            preparation_python=args.preparation_python,
+                            preparation_openblas_core=args.preparation_openblas_core, q3_python=args.q3_python)
         return
-    if any((args.output, args.remote_plan, args.remote_transport, args.q3_python)):
+    if args.output is not None or any(deployment_options):
         parser.error("Deployment options are used with --profile-for-plan")
     if args.round is not None or args.pbs_settings is not None:
         parser.error("--round and --pbs-settings are used with --profile-for-plan")

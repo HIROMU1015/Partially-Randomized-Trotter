@@ -107,9 +107,10 @@ def select_preparation_profile(base, assignment):
         if name in base:selected[name]=deepcopy(base[name])
     selected.pop('route_profiles',None);selected.pop('preparation_profiles',None)
     selected['preparation_stage']=spec.get('stage');selected['preparation_provider']=spec.get('provider')
+    bound=assignment.get('host_execution_profile')
     if spec.get('provider') == 'HCHAIN_SCOPED' and (selected.get('task_cpu_count') or 1) > 1:
-        # Reserve the CPUs the fixed batch can really use. Price targets use
-        # the existing two independent axes; signals fork distinct leaves.
+        # Signal leaves and the two price axes are the usable parallel work.
+        # Clamp new work to the worker's actual node allocation as well.
         if spec['stage'] == 'signal':
             command = spec['command']
             target_count = len(json.loads(command[command.index('--targets')+1]))
@@ -118,16 +119,16 @@ def select_preparation_profile(base, assignment):
             selected['task_cpu_count'] = min(selected['task_cpu_count'], target_count)
         elif spec['stage'] in ('compile', 'audit'):
             selected['task_cpu_count'] = min(selected['task_cpu_count'], 2)
-    bound=assignment.get('host_execution_profile')
+        cpus = (base.get('slot_policy') or {}).get('resource_limits', {}).get('cpu_count')
+        if type(cpus) is int and cpus > 0:
+            selected['task_cpu_count'] = min(selected['task_cpu_count'], cpus)
+        # Preserve a durable attempt's exact width if the node can still
+        # provide it. This also supports a previously one-CPU compile.
+        if assignment.get('attempt_id') and isinstance(bound, dict):
+            previous = bound.get('task_cpu_count')
+            if type(previous) is int and 1 <= previous <= selected['task_cpu_count']:
+                selected['task_cpu_count'] = previous
     if bound is not None:
-        # Preserve the exact one-CPU profile of a replayed compile attempt.
-        # New unassigned work proves the two-CPU profile.
-        if (assignment.get('attempt_id') and isinstance(bound,dict)
-                and digest(bound)==assignment.get('host_execution_profile_sha256')
-                and spec.get('provider')=='HCHAIN_SCOPED' and spec.get('stage')=='compile'
-                and selected.get('task_cpu_count')==2 and bound.get('task_cpu_count')==1
-                and preparation_profile_core(dict(selected,task_cpu_count=1))==bound):
-            selected['task_cpu_count']=1
         if digest(bound)!=assignment.get('host_execution_profile_sha256') or preparation_profile_core(selected)!=bound:
             raise ValueError('Preparation requires another verified stage profile; fallback forbidden')
     return selected

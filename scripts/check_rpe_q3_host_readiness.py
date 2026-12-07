@@ -117,11 +117,8 @@ def main():
             result['adapter_source'] = dict(root=adapter['root'], commit=adapter['commit'],
                 sha256=adapter['files']['scripts/run_rpe_optimizer_q3_job.py'], manifest=adapter,
                 original_assignment_manifest_rewritten=False)
-        if request['route'].get('input_storage') == 'HCHAIN_Q3_CAS_V1':
-            # The fixed worker validates the request above. Use our own release
-            # to provide the same input transport as the PBS attempt launcher.
-            command = profiles.fixed_q3_command(
-                command, 'dry-check', adapter, transport_root=Path(__file__).resolve().parents[1])
+        command = profiles.fixed_q3_command(
+            command, 'dry-check', adapter, transport_root=Path(__file__).resolve().parents[1])
         result['command'] = command
         with (output / 'ADAPTER.log').open('w') as log:
             process = subprocess.run(command, cwd=adapter_root,

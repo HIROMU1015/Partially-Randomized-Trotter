@@ -20,6 +20,12 @@ import time
 from types import SimpleNamespace
 import uuid
 
+try:
+    from rpe_pbs_paths import offline_controller_release, uses_fixed_h2_shot_grid
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+    from trottertracks.rpe_pbs_paths import offline_controller_release, uses_fixed_h2_shot_grid
+
 ROOT = Path(__file__).resolve().parents[1]
 SSH_CONNECT_TIMEOUT = 60
 SSH_CONNECT_OPTION = f'ConnectTimeout={SSH_CONNECT_TIMEOUT}'
@@ -100,6 +106,7 @@ def validate(root, spec, plan):
         if len(cases) != len(set(cases)):
             raise ValueError('Candidate IDs overlap between independent blocks')
     pbs = spec['profile']['pbs']
+    offline_controller_release(plan, pbs)
     if len(hosts) > 1 and pbs.get('file_assignment_shared_stop') is not True:
         raise ValueError('Multi-node worker profile must honor the shared RUN STOP')
     if settings.get('common_controller') is True and pbs.get('offline_common_controller') is not True:
@@ -223,7 +230,16 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
         raise ValueError('Fixed compute-node runtime is unavailable')
     pbs = spec['profile']['pbs']
     if pbs.get('offline_common_controller'):
-        common_root = Path(pbs['worker_root'])
+        release = offline_controller_release(plan, pbs)
+        common_root = Path(release['worker_root'])
+        if uses_fixed_h2_shot_grid(plan):
+            if controller_rollover:
+                raise ValueError('The fixed H2 controller uses the stopped RUN resume path')
+            # The frozen controller must interpret the original shot grid
+            # before the keeper reuses the existing queue or retires its STOP.
+            source = common_root/'src/trottertracks/rpe_scaled_shots.py'
+            if b'h2_mk_expansion' not in source.read_bytes():
+                raise ValueError('The previous fixed controller lacks its H2 shot grid')
         entry = ('run_rpe_method_optimizer.py' if plan['round'].get('hchain') else 'run_rpe_schedule_search.py')
         options = ['--check-imports']
         probe = {}
@@ -241,13 +257,13 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
                     for member, source in bundled_sources.items():
                         name = 'trottertracks/' + member
                         if (name in bundle.namelist()
-                                and bundle.read(name) != (common_root/'src/trottertracks'/source).read_bytes()):
+                                and bundle.read(name) != (Path(pbs['worker_root'])/'src/trottertracks'/source).read_bytes()):
                             raise ValueError('Q3 storage update requires the matching worker launcher: '+name)
             options.append('--check-q3-storage-profile')
             probe['input'] = json.dumps(dict(profile=spec['profile'],
                                              problem=plan['problem'], spec=plan['round']))
         result = subprocess.run([settings['interpreter'], '-B', str(common_root/'scripts/run_rpe_pbs_controller.py'),
-                        str(code), spec['profile']['pbs']['worker_source'], entry, *options],
+                        str(code), release['worker_source'], entry, *options],
                        check=True, timeout=30, text=True,
                        stdout=subprocess.PIPE if controller_rollover else subprocess.DEVNULL, **probe)
         if controller_rollover:
@@ -332,9 +348,8 @@ def apply(directory, *, generation=None):
             raise ValueError('Stopped RUN resume requires the selected keeper inbox')
         cancelled=stopped_resume_has_stop(root,spec,stopped_resume)
         if not cancelled:
-            verify_assignment_runtime(spec,plan,launcher)
             try:
-                verify_stopped_attachment(root,spec,plan,stopped_resume,generation)
+                verify_stopped_attachment(root,spec,plan,stopped_resume,generation,launcher=launcher)
             except StoppedResumeCancelled:
                 cancelled=True
         if cancelled:
@@ -1791,7 +1806,7 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
         return marker
 
 
-def stopped_resume_spec(before, token, slot, update):
+def stopped_resume_spec(before, token, slot, update, *, plan=None):
     """Replace only the ended reservation and operational transport."""
     before = interrupted_worker_spec(before)
     if (before.get('reason') or {}).get('replay_pilot'):
@@ -1800,6 +1815,10 @@ def stopped_resume_spec(before, token, slot, update):
             and before['profile']['pbs']['worker_source']!=update['worker_source'] and 'launcher' not in update):
         raise ValueError('The new transport requires its fixed matching worker launcher')
     result = updated_worker_spec(before, token, update)
+    if plan is not None and uses_fixed_h2_shot_grid(plan):
+        previous = offline_controller_release(plan, before['profile']['pbs'])
+        result['profile']['pbs']['offline_fixed_controller'] = {
+            key: previous[key] for key in ('worker_root', 'worker_source')}
     result['managed_reservation'] = dict(slot=slot, minimum_remaining_seconds=
         (before.get('managed_reservation') or {}).get('minimum_remaining_seconds',30))
     return result
@@ -1885,7 +1904,7 @@ def prepare_stopped_resume(prior, output, reservations, remote_packet, remote_sc
         python=read(run/'distributed/pbs/SETTINGS.json')['gateway_python']
         for _,path,delivery,before,_ in packets:
             host=before['profile']['host_id']
-            spec=stopped_resume_spec(before,selected[host],reservations[host],release_update)
+            spec=stopped_resume_spec(before,selected[host],reservations[host],release_update,plan=plan)
             packet=read(path/'ASSIGNMENT.json')
             packet.update(spec=spec,interrupted_resume=recovery)
             if 'launcher' in release_update:packet['launcher']=deepcopy(release_update['launcher'])
@@ -1906,7 +1925,7 @@ def prepare_stopped_resume(prior, output, reservations, remote_packet, remote_sc
         return marker
 
 
-def verify_stopped_attachment(root,spec,plan,resume,generation):
+def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
     """One compute-side ownership reconciliation for the whole resumed fleet."""
     import fcntl
     from rpe_pbs_gateway import matches_scheduler_end
@@ -1928,8 +1947,9 @@ def verify_stopped_attachment(root,spec,plan,resume,generation):
     if (predecessor/'SESSION_END.json').is_file() and read(predecessor/'SESSION_END.json').get('reason')=='DETACHED_BEFORE_START':
         raise ValueError('Stopped resume predecessor was detached before start; reconcile the prior selection')
     before=read(predecessor/'SPEC.json')
-    if stopped_resume_spec(before,spec['token'],resume['reservations'][host],update)!=spec:
+    if stopped_resume_spec(before,spec['token'],resume['reservations'][host],update,plan=plan)!=spec:
         raise ValueError('Stopped resume changed fixed worker or scientific resources')
+    verify_assignment_runtime(spec,plan,launcher)
     marker=root/'recovery'/hashlib.sha256(encode(previous)).hexdigest()
     marker.mkdir(parents=True,exist_ok=True)
     shared=root/'independent-search';shared.mkdir(parents=True,exist_ok=True)

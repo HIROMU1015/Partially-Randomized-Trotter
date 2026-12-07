@@ -74,11 +74,13 @@ def test_h2_profile_cli_can_build_the_fixed_deployment(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, 'argv', ['h2_scope_backend.py', '--profile-for-plan', str(plan),
         '--assets', str(tmp_path), '--round', str(template), '--pbs-settings', str(settings),
         '--output', str(tmp_path/'built'), '--remote-plan', '/pbs/PLAN.json', '--remote-transport', '/pbs/code',
-        '--q3-python', '/pbs/python'])
+        '--q3-python', '/pbs/python', '--preparation-python', '/pbs/preparation',
+        '--preparation-openblas-core', 'HASWELL'])
     backend.main()
     assert deployed == [((inputs, {'executor': 'fixture'}, {'mode': 'independent'},
                           {'owner': 'fixed'}, tmp_path/'built', Path('/pbs/PLAN.json'), Path('/pbs/code')),
-                         {'q3_python': Path('/pbs/python')})]
+                         {'preparation_python': Path('/pbs/preparation'), 'preparation_openblas_core': 'HASWELL',
+                          'q3_python': Path('/pbs/python')})]
 
 
 def synthetic_input(tmp_path, monkeypatch, *, mixed=False):

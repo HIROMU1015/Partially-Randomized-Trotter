@@ -709,8 +709,14 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
         with store._connection() as db:
             if db.execute('SELECT 1 FROM jobs LIMIT 1').fetchone():
                 return 0
-    core=settings.get('openblas_coretype')
-    if core not in ('HASWELL','NEHALEM'):
+    from trottertracks.rpe_hchain_preparation_validation import declared_preparation_openblas_core, saved_preparation_archive
+    from trottertracks.rpe_preparation_worker import valid_openblas_core
+
+    core = settings.get('openblas_coretype')
+    if core is None:
+        return 0
+    declared = declared_preparation_openblas_core(plan, core, saved_preparation_archive(plan))
+    if not valid_openblas_core(core, declared):
         return 0
     targets={}
     for stage in ('signal','compile','audit'):

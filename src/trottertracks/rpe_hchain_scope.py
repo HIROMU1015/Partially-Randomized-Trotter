@@ -164,8 +164,17 @@ def apply_new_scoped_pbs_policy(distributed, offline, system, *, storage_waterma
     storage_fields = ('limit_bytes', *RECLAIM_WATERMARK_FIELDS)
     if storage_watermarks is None:
         storage_watermarks = dict(zip(storage_fields, (100 * 1024**3, 40 * 1024**3, 35 * 1024**3)))
+    # A fresh scoped RUN already has its own manifest-bound Q3 adapter.
+    legacy_bindings = ('q3_storage_adapter', 'offline_controller_overlay', 'offline_fixed_controller')
+    for key in legacy_bindings:
+        pbs.pop(key, None)
     for worker in pbs['workers']:
         profile = worker['profile']
+        configured = (distributed.get('preparation_profiles') or {}).get(worker.get('host_id'))
+        for key in legacy_bindings:
+            (profile.get('pbs') or {}).pop(key, None)
+            if isinstance(configured, dict):
+                (configured.get('pbs') or {}).pop(key, None)
         # The method optimizer uses the same measured admission as the
         # older PBS width entry when it starts inside its allocation.
         profile.setdefault(UNIFIED, True)
@@ -194,6 +203,19 @@ def apply_new_scoped_pbs_policy(distributed, offline, system, *, storage_waterma
         policy.pop('from_dp_workers', None)
     if all(worker['profile'].get(UNIFIED) is True for worker in pbs['workers']):
         (pbs.get('allocation_sizing') or {}).pop('q3_startup_memory_bytes_per_task', None)
+
+
+def scoped_preparation_openblas_core(workers):
+    # Only infer a fixed runtime from a complete, unanimous stage declaration.
+    cores = []
+    for worker in workers:
+        scoped = [rule['profile'].get('openblas_coretype')
+                  for rule in worker['profile'].get('preparation_profiles', ())
+                  if rule['provider'] == 'HCHAIN_SCOPED']
+        if not scoped:
+            return None
+        cores.extend(scoped)
+    return cores[0] if cores and all(core == cores[0] for core in cores) else None
 
 
 def verify_startup_contract(settings,plan,distributed):
@@ -495,6 +517,9 @@ def resolve(config, requested):
         if policy:
             settings['worker_policy_disposition'] = dict(applied=sorted(applied),
                 not_applied=sorted(set(policy)-applied))
+        if uses_pbs and new_pbs_run and settings.get('openblas_coretype') is None:
+            if core := scoped_preparation_openblas_core(distributed['pbs']['workers']):
+                settings['openblas_coretype'] = core
         verify_startup_contract(settings,plan,distributed)
         prep = distributed.setdefault("preparation", {}).setdefault("budgets", {})
         changes = scope.get("preparation_budgets", {})

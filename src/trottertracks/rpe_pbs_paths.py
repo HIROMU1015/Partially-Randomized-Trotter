@@ -12,6 +12,26 @@ def hydrogen_chain(value):
     return isinstance(value, str) and re.fullmatch(r'H[1-9][0-9]*', value) is not None
 
 
+def uses_fixed_h2_shot_grid(plan):
+    problem = plan.get('problem') or {}
+    return (problem.get('problem', {}).get('system') == 'H2'
+            and problem.get('search', {}).get('scaled_shots', {}).get('h2_mk_expansion') is True
+            and bool(plan.get('round', {}).get('hchain')))
+
+
+def offline_controller_release(plan, pbs):
+    pinned = pbs.get('offline_fixed_controller')
+    if pinned is not None:
+        if (not uses_fixed_h2_shot_grid(plan) or not pbs.get('offline_common_controller')
+                or not isinstance(pinned, dict) or set(pinned) != {'worker_root', 'worker_source'}
+                or not isinstance(pinned['worker_root'], str) or not Path(pinned['worker_root']).is_absolute()
+                or not isinstance(pinned['worker_source'], str)
+                or not re.fullmatch(r'[0-9a-f]{40}', pinned['worker_source'])):
+            raise ValueError('Invalid fixed H2 controller release binding')
+        return pinned
+    return pbs
+
+
 def is_molecule_directory(root):
     return root.parent.name == MOLECULES_DIRECTORY and hydrogen_chain(root.name)
 

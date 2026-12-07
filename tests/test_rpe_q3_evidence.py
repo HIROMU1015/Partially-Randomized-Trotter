@@ -186,6 +186,29 @@ def run(request, output, mode):
         assert json.loads((check/'RESOLVED_REQUEST.json').read_text()) == value
         assert json.loads((check/'adapter/SEEN.json').read_text()) == [inline, mode]
         assert assignment.read_bytes() == assignment_bytes
+        # A legacy inline adapter also uses the transport's fixed wrapper.
+        entry.write_text(
+            'import argparse, json\nfrom pathlib import Path\n'
+            'p = argparse.ArgumentParser()\n'
+            'for flag in ("request", "output", "mode", "route-views"): p.add_argument("--"+flag)\n'
+            'a = p.parse_args(); out = Path(a.output); out.mkdir()\n'
+            '(out/"DRY_CHECK.json").write_text(json.dumps({"status":"DRY_CHECK_PASS"}))\n')
+        legacy = json.loads(profile.read_text())
+        legacy['adapter_manifest']['files']['scripts/run_rpe_optimizer_q3_job.py'] = hashlib.sha256(entry.read_bytes()).hexdigest()
+        profile.write_text(json.dumps(legacy))
+        legacy_request = dict(value, route=dict(value['route']))
+        legacy_request['route'].pop('input_storage')
+        legacy_request['route']['configurations'] = {'case': inline}
+        previous = json.loads(assignment.read_text())
+        assignment.write_text(json.dumps(dict(previous, request=legacy_request,
+            request_sha256=hashlib.sha256(json.dumps(legacy_request).encode()).hexdigest())))
+        check_inline = tmp_path/'check-inline'
+        subprocess.run([sys.executable, '-B', str(ROOT/'scripts/check_rpe_q3_host_readiness.py'),
+                        '--profile', str(profile), '--assignment', str(assignment), '--output', str(check_inline)],
+                       capture_output=True, text=True, check=True)
+        inline_evidence = json.loads((check_inline/'READINESS.json').read_text())
+        assert inline_evidence['status'] == 'REAL_HOST_DRY_CHECK_PASS'
+        assert inline_evidence['command'][3:6] == ['--fixed-adapter', fixed_commit, str(entry)]
     if mode == 'collect':
         cached.write_bytes(b'tampered')
         result = subprocess.run(command, capture_output=True)
