@@ -105,10 +105,13 @@ def test_invalid_search_choices_fail_before_startup(system, choices, error):
         configure(base_scope(system), choices)
 
 
-def test_scoped_pbs_policy_preserves_workload_sizes_and_uses_dynamic_q3():
+@pytest.mark.parametrize('previous_width,cpu_count,initial_width', [(2, 96, 2), (7, 96, 2), (16, 96, 2), (1, 1, 1)])
+def test_scoped_pbs_policy_preserves_workload_sizes_and_uses_dynamic_q3(previous_width, cpu_count, initial_width):
     measurements = {'fixed': [{'task_cpu_count': 2}]}
-    profile = dict(dp_workers=7, task_cpu_count=8, q3_cpu_policy=dict(classes={'FULL_PF:4': 4}, from_dp_workers=7,
+    profile = dict(dp_workers=previous_width, task_cpu_count=previous_width+1,
+                  q3_cpu_policy=dict(classes={'FULL_PF:4': 4}, from_dp_workers=previous_width,
                   measurements=measurements), storage_limit=dict(limit_bytes=5000, roots=['/fixed/runs']),
+                  slot_policy=dict(resource_limits=dict(cpu_count=cpu_count)),
                   preparation_profiles=[
         dict(provider='HCHAIN_SCOPED', stage=stage, profile=dict(task_cpu_count=1))
         for stage in SCOPED_BATCH_SIZES])
@@ -122,9 +125,9 @@ def test_scoped_pbs_policy_preserves_workload_sizes_and_uses_dynamic_q3():
         'finish_small_scaled_points'))
     assert profile['storage_limit'] == dict(limit_bytes=5000, roots=['/fixed/runs'], reclaim_ended_provider_sources=True)
     assert offline['node_q3_cpu_learning'] is True and offline['memory_bytes_per_task'] == 123
-    assert profile['dp_workers'] == 7 and profile['q3_cpu_policy'] == {'measurements': measurements}
+    assert profile['dp_workers'] == initial_width and profile['q3_cpu_policy'] == {'measurements': measurements}
     assert 'task_cpu_count' not in profile
-    assert runtime_cpu_footprint(profile) == 7
+    assert runtime_cpu_footprint(profile) == initial_width
     assert [rule['profile']['task_cpu_count'] for rule in profile['preparation_profiles']] == [1, 1, 1, 8]
 
 

@@ -120,8 +120,10 @@ def apply_new_scoped_pbs_policy(distributed, offline):
         if (pbs.get('library_threads', 1) != 1
                 or profile.get('library_threads', 1) != 1):
             continue
-        # Remove fixed Q3 reservation overrides. The configured DP width
-        # is the cold-start estimate; preparation footprints are separate.
+        # Start with a serial-versus-parallel comparison. The learner can
+        # grow beyond this seed within the actual allocation.
+        cpu_count = (profile.get('slot_policy') or {}).get('resource_limits', {}).get('cpu_count')
+        profile['dp_workers'] = 1 if cpu_count == 1 else 2
         profile.pop('task_cpu_count', None)
         policy = profile.get('q3_cpu_policy') or {}
         policy.pop('classes', None)

@@ -10,6 +10,8 @@ EARLY_SIGNAL_STARTUP = 'HCHAIN_SIGNAL_BEFORE_OPERATORS_V1'
 EARLY_SIGNAL_STARTUP_FILE = 'src/trottertracks/rpe_hchain_signal_startup.py'
 FIXED_H68_SIGNAL_SOURCE = '9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
 SIGNAL_SNAPSHOT_FILES = {'H6': 'payload-bound/inputs/H6_snapshot.npz', 'H8': 'inputs/h8_input_snapshot.npz'}
+# Limit of the frozen provider's native phase-cached action.
+NATIVE_PHASE_CACHE_KEYS = 32
 
 
 def signal_snapshot_file(plan, assets):
@@ -33,9 +35,11 @@ def declared_signal_backend(plan, source=None):
         return None
     policy = plan['signal_backend']
     required = DEFAULT_SIGNAL_BACKEND.keys()
-    if (not isinstance(policy, dict) or not required <= policy.keys() or policy.keys() - required - {'dense_only', 'startup'}
+    if (not isinstance(policy, dict) or not required <= policy.keys()
+            or policy.keys() - required - {'dense_only', 'startup', 'manage_phase_cache'}
             or policy['mode'] not in SIGNAL_MODES or type(policy['spectral_tail']) is not bool
-            or type(policy.get('dense_only', False)) is not bool):
+            or type(policy.get('dense_only', False)) is not bool
+            or type(policy.get('manage_phase_cache', False)) is not bool):
         raise ValueError('Invalid fixed H-chain signal backend')
     contract = plan.get('provider_contract') or {}
     if fixed_raw_signal(plan):
@@ -43,12 +47,15 @@ def declared_signal_backend(plan, source=None):
             raise ValueError('Fixed raw signal recipe requires automatic non-spectral selection')
         return policy
     if not uses_fixed_signal_primitives(plan):
-        if policy['mode'] == 'state_vector' or policy['spectral_tail'] or 'startup' in policy:
+        if (policy['mode'] == 'state_vector' or policy['spectral_tail'] or 'startup' in policy
+                or policy.get('manage_phase_cache')):
             raise ValueError('Fixed provider supports dense non-spectral signal evaluation only')
         return policy
     directory = contract.get('provider_directory', 'scripts/h6_fixed_run')
     if source is not None and directory+'/h8_scope_backend.py' not in source.get('files', {}):
         raise ValueError('Fixed provider SOURCE does not include the shared signal primitives')
+    if policy.get('manage_phase_cache') and source is not None and source.get('commit') != FIXED_H68_SIGNAL_SOURCE:
+        raise ValueError('Phase-cache management requires the supported fixed signal primitives')
     if 'startup' in policy:
         startup = policy['startup']
         if (not isinstance(startup, dict) or set(startup) != {'rule', 'dense_working_bytes'}
@@ -158,7 +165,24 @@ def sparse_action(matrix):
     return apply
 
 
-def state_vector_signal(provider, state, cells, backend, *, spectral):
+def prune_native_phase_caches(context, cell, stages):
+    # The primitive caches the half-step phases by exact binary64 time.
+    required = {cell['T'] * weight / cell['q'] / 2 for weight, _ in stages}
+    for action in context.actions[:cell['prefix'] + 1]:
+        cached = getattr(action, 'phases', None)
+        if cached is None:
+            continue
+        excess = len(cached.keys() | required) - NATIVE_PHASE_CACHE_KEYS
+        if excess > 0:
+            for time in tuple(cached):
+                if time not in required:
+                    del cached[time]
+                    excess -= 1
+                    if not excess:
+                        break
+
+
+def state_vector_signal(provider, state, cells, backend, *, spectral, manage_phase_cache=False):
     from scipy.sparse import csr_matrix
 
     actions = getattr(state, 'actions', None)
@@ -182,6 +206,8 @@ def state_vector_signal(provider, state, cells, backend, *, spectral):
     def evaluate(cell):
         use_spectrum = cell['id'] in use_spectra
         context = with_spectra if use_spectrum else direct
+        if manage_phase_cache:
+            prune_native_phase_caches(context, cell, backend.signal_stages(context, cell))
         return dict(backend.signal(context, cell, provider.scalar(cell)),
                     signal_kernel='hchain_state_vector_spectral_v1' if use_spectrum else 'hchain_state_vector_v1')
 
@@ -201,11 +227,13 @@ def select_signal_mode(provider, state, policy, *, raw=False):
     raise ValueError(f'Fixed provider inputs do not support the {mode} signal backend')
 
 
-def evaluate_batch(provider, state, cells, backend, mode, *, spectral, fixed_evaluator=None):
+def evaluate_batch(provider, state, cells, backend, mode, *, spectral, fixed_evaluator=None,
+                   manage_phase_cache=False):
     if mode == 'fixed_raw':
         return fixed_evaluator if fixed_evaluator is not None else provider.signal
     if mode == 'state_vector':
-        return state_vector_signal(provider, state, cells, backend, spectral=spectral)
+        return state_vector_signal(provider, state, cells, backend, spectral=spectral,
+                                   manage_phase_cache=manage_phase_cache)
     primary = partial(dense_signal, state, head_blocks=provider.head_blocks, scalar=provider.scalar)
     if spectral:
         primary = dense_spectral_signal(provider, state, cells, backend, fallback=primary)

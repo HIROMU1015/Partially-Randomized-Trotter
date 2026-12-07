@@ -95,6 +95,19 @@ def test_signal_and_price_preparation_use_the_first_dependent_horizon(tmp_path):
     assert sorted(ranks, key=ranks.get) == ['shared', 'first-price', 'large-only', 'last-price']
 
 
+@pytest.mark.parametrize('system', ['H6', 'H8'])
+def test_worker_managed_phase_cache_uses_the_shared_batch_limit(tmp_path, monkeypatch, system):
+    cells = {str(i): dict(id=str(i), method='B0I', formula='4th(m5_best)', prefix=1,
+                         q=1, T=float(i+1), R_outer=None) for i in range(17)}
+    monkeypatch.setattr(hchain, 'planned_inputs', lambda _, stage: cells if stage == 'signal' else {})
+    worker = SimpleNamespace(h8_preparation_priority=lambda *args: lambda row: (0,))
+    plan = dict(owner='fixture', scope=dict(system=system, price_paths=8),
+                signal_phase_cache_policy=None,
+                signal_backend=dict(mode='auto', spectral_tail=False, manage_phase_cache=True))
+    batches = list(hchain.batches(plan, tmp_path, worker, {'signal': 16}, {'signal': 'UNLIMITED'}))
+    assert [len(batch) for batch in batches] == [16, 1]
+
+
 def test_common_preparation_order_applies_to_initial_batches_and_refresh(tmp_path):
     smaller = dict(id='z', method='FULL', group='small', prefix=0, q=2, R_outer=None)
     larger = dict(smaller, id='a', group='large', q=1)

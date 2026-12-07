@@ -19,12 +19,14 @@ sys.path.insert(0, str(ROOT/'src'))
 from trottertracks import rpe_hchain_scope as scope
 from trottertracks.rpe_hchain_mapper import adapter_capability_files, horizon_cases
 from trottertracks.rpe_hchain_price_lowering import exploratory_plan
-from trottertracks.rpe_hchain_preparation_validation import bind_plan, legacy_preparation_declarations
+from trottertracks.rpe_hchain_preparation_validation import (bind_plan, legacy_preparation_declarations,
+                                                           legacy_signal_phase_cache_policy)
 from trottertracks.rpe_hchain_search_parameters import MAX_STEP, configure
 from trottertracks.rpe_hchain_signal import (DEFAULT_SIGNAL_BACKEND, EARLY_SIGNAL_STARTUP, SIGNAL_MODES,
                                              declared_signal_backend, fixed_raw_signal)
 from trottertracks.rpe_kappa_schedule import _frac
 from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
+from trottertracks.rpe_schedule_search import scoped_coarse_priorities
 
 
 def with_search_parameters(plan, choices, schedules):
@@ -106,7 +108,9 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     plan = with_search_parameters(plan, {} if search_parameters is None else search_parameters, schedules)
     plan = bind_plan(exploratory_plan(plan))
     plan.update(terminal_shot_floor=True, refine_price_uncertainty=True, matched_pr_all_formulas=True)
-    if uses_fixed_h68_provider(original, system):
+    plan['exploration_priority'] = scoped_coarse_priorities(plan['cases'])
+    fixed_h68 = uses_fixed_h68_provider(original, system)
+    if fixed_h68:
         plan = dict(plan, **legacy_preparation_declarations(plan))
     primitives = original.get('provider_directory', 'scripts/h6_fixed_run') + '/h8_scope_backend.py'
     if ('signal_backend' in plan or early_signal or fixed_raw_signal(plan) or primitives in original['provider_source']['files']
@@ -119,6 +123,15 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
         if early_signal:
             policy['startup'] = dict(rule=EARLY_SIGNAL_STARTUP,
                                      dense_working_bytes=prior['settings']['memory_bytes_per_task'])
+        contract = plan.get('provider_contract') or {}
+        phase_policy = plan.get('signal_phase_cache_policy')
+        if (fixed_h68 and not policy.get('dense_only') and not fixed_raw_signal(plan)
+                and 'signal_phase_cache_policy' not in contract
+                and (phase_policy is None or phase_policy == legacy_signal_phase_cache_policy(plan))):
+            # The shared worker evicts unused keys from cached primitives.
+            # Leave explicit provider limits intact for other contracts.
+            policy['manage_phase_cache'] = True
+            plan['signal_phase_cache_policy'] = None
         plan['signal_backend'] = policy
     # A predecessor supplies the PBS template. Its former search step limit
     # belongs to that RUN, while the new request can supply an explicit limit.

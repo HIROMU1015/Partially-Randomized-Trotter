@@ -21,7 +21,7 @@ from trottertracks.rpe_h4_raw_inputs import REQUEST_INDEX
 from trottertracks.rpe_hchain_mapper import adapter_capability_files
 from trottertracks.rpe_hchain_search_parameters import configure
 from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND
-from trottertracks.rpe_schedule_search import INITIAL_ABSOLUTE_KAPPA
+from trottertracks.rpe_schedule_search import INITIAL_ABSOLUTE_KAPPA, scoped_coarse_priorities
 
 Q3 = ('scripts/rpe_hchain_q3.py', 'scripts/run_rpe_optimizer_q3_job.py',
       'src/trottertracks/rpe_q3_evidence.py', 'src/trottertracks/rpe_q3_round_tables.py',
@@ -134,6 +134,7 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
     scope = configure(scoped_parameters(prior, price_paths, calibration_max_m),
                       {} if search_parameters is None else search_parameters)
     plan, signals = provider.scoped_plan(assets, scope, source['files'])
+    plan['exploration_priority'] = scoped_coarse_priorities(plan['cases'])
     plan['signal_backend'] = dict(DEFAULT_SIGNAL_BACKEND)
     locations = list({(item['commit'], item['path']): dict(commit=item['commit'], path=item['path'])
                       for item in git_inputs(provider.source_inputs(assets, scope))}.values())

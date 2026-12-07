@@ -706,7 +706,8 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                 fixed_evaluator = partial(declared_signal, provider, contract, inputs)
         if signal_mode is not None:
             evaluate = engine.evaluate_batch(provider, state, cells, signal_primitives, signal_mode,
-                                             spectral=policy['spectral_tail'], fixed_evaluator=fixed_evaluator)
+                                             spectral=policy['spectral_tail'], fixed_evaluator=fixed_evaluator,
+                                             manage_phase_cache=policy.get('manage_phase_cache', False))
         elif fixed_evaluator is not None:
             evaluate = fixed_evaluator
         if validation is not None:

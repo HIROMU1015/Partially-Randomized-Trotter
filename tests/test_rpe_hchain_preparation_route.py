@@ -885,6 +885,45 @@ def test_early_sparse_df_blocks_keep_occupation_order_and_square():
     np.testing.assert_allclose(fragment.toarray(), .5 * (expected @ expected))
 
 
+def test_shared_vector_signal_keeps_native_phase_cache_bounded_across_full_batch():
+    import cmath
+
+    from trottertracks.rpe_hchain_signal import NATIVE_PHASE_CACHE_KEYS, state_vector_signal
+
+    class CachedAction:
+        def __init__(self):
+            self.phases = {}
+
+        def __call__(self, value, time):
+            if time not in self.phases:
+                assert len(self.phases) < NATIVE_PHASE_CACHE_KEYS
+                self.phases[time] = cmath.exp(1j * time)
+            return value * self.phases[time]
+
+    action = CachedAction()
+    weights = (1, -1, 2, -2, 3, -3)
+    cells = [dict(id=str(n), method='FULL', prefix=0, T=float(100*n), q=1, R_outer=None)
+             for n in range(1, 17)]
+
+    def stages(context, cell):
+        return tuple((weight, None) for weight in weights)
+
+    def signal(context, cell, scalar):
+        value = 1+0j
+        for weight, _ in stages(context, cell):
+            time = cell['T'] * weight / cell['q'] / 2
+            value = context.actions[0](value, time)
+        return {'raw': value}
+
+    state = SimpleNamespace(actions=(action,), tails={}, state=None, helpers={}, lambdas={})
+    backend = SimpleNamespace(signal=signal, signal_stages=stages)
+    provider = SimpleNamespace(scalar=lambda _: 0)
+    evaluate = state_vector_signal(provider, state, cells, backend, spectral=False, manage_phase_cache=True)
+    for cell in cells:
+        assert evaluate(cell)['raw'] == pytest.approx(1+0j)
+        assert len(action.phases) <= NATIVE_PHASE_CACHE_KEYS
+
+
 def test_startup_failure_is_consumed_not_prelaunch(tmp_path):
     from trottertracks.rpe_preparation_worker import hchain_startup_failure, put
     request = {'preparation': {'provider':'HCHAIN_SCOPED','stage':'signal','inputs':{'PLAN.json':'fixed'}}}
