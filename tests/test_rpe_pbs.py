@@ -100,6 +100,9 @@ def test_standalone_width_to_scoped_handoff_uses_full_terminal_inventory(tmp_pat
         packages={'package':dict(counts={'PR_DF':{'ACCEPTED':4}},unresolved=[])})
     save(parent,'PBS_FILE_ASSIGNMENT_RECOVERY.json',inventory)
     assert P.managed_run_handoff(run, settings, [parent])['pbs-0']['job_id']=='13.prism'
+    launch = json.loads((parent/'LAUNCH.json').read_text())
+    assert P.finished_file_assignment(parent, launch)
+    assert not P.finished_file_assignment(parent, dict(launch, invocation_id='later'))
     current['problem']['binding']['snapshot']='c'*64
     save(run,'PROBLEM.json',current)
     with unittest.TestCase().assertRaisesRegex(ValueError,'same fixed physical problem'):
@@ -108,6 +111,7 @@ def test_standalone_width_to_scoped_handoff_uses_full_terminal_inventory(tmp_pat
     save(run,'PROBLEM.json',current)
     inventory['packages']['package']['counts']['PR_DF']['RUNNING']=1
     save(parent,'PBS_FILE_ASSIGNMENT_RECOVERY.json',inventory)
+    assert not P.finished_file_assignment(parent, launch)
     with unittest.TestCase().assertRaisesRegex(ValueError,'settled final'):
         P.managed_run_handoff(run,settings,[parent])
 

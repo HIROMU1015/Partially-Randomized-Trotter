@@ -1372,6 +1372,7 @@ class Gateway:
                                               verify_retired_preparation_attempts)
         prior_holds = verify_prior_q3_holds(root,run,problem,spec)
         from .rpe_pbs_ended_handoff import prior_failed_preparations
+        from .rpe_pbs import finished_file_assignment
         prior_pbs_failures = prior_failed_preparations(
             [(root / path).resolve() for path in spec.get('executor', {}).get('prior_run_dirs', [])], problem)
         retired_preparation = verify_retired_preparation_attempts(run)
@@ -1451,7 +1452,8 @@ class Gateway:
                     continue
                 ended=load(peer/'EXIT.json') if (peer/'EXIT.json').is_file() else {}
                 launched=load(launch_path)
-                if not launched.get('invocation_id') or launched['invocation_id']!=ended.get('invocation_id'):
+                if ((not launched.get('invocation_id') or launched['invocation_id']!=ended.get('invocation_id'))
+                        and not finished_file_assignment(peer, launched)):
                     in_progress.append(str(peer))
         # An unresolved candidate has no configuration identity. It must
         # not match unrelated prior attempts that also omit that identity.
@@ -1462,7 +1464,7 @@ class Gateway:
             if (prior_root/'APPLIED_SCOPE.json').exists() and (prior_root/'LAUNCH.json').exists():
                 launch=load(prior_root/'LAUNCH.json');exit=load(prior_root/'EXIT.json') if (prior_root/'EXIT.json').exists() else {}
                 if (launch.get('invocation_id')!=exit.get('invocation_id') and prior_root.resolve() not in reconciled
-                        and prior_root.name != handoff_parent):
+                        and prior_root.name != handoff_parent and not finished_file_assignment(prior_root, launch)):
                     previous=load(prior_root/'APPLIED_SCOPE.json')
                     if set(previous['applied']['methods']) & set(spec['methods']):in_progress.append(str(prior_root))
             for path in Path(directory).glob('jobs/*/*/REQUEST.json'):

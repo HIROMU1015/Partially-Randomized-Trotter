@@ -1155,6 +1155,29 @@ def file_assignment_fleet_recovery(launch, ended, recovery, plan, allocations, n
     return rows
 
 
+def finished_file_assignment(run, launch):
+    """Recognize the terminal PBS inventory of a standalone RUN."""
+    if (launch.get('mode') != 'PBS_FILE_ASSIGNMENT' or not launch.get('invocation_id')
+            or (run/'distributed/QUEUE.sqlite3').exists()):
+        return False
+    from .rpe_pbs_state import read_pbs_state
+
+    try:
+        stopped = read(run/'STOP_REQUESTED.json')
+        if (stopped.get('reason') != 'USER_REQUESTED_STOP'
+                or stopped.get('invocation_id') != launch['invocation_id']):
+            return False
+        pbs = run/'distributed/pbs'
+        settings = read(pbs/'SETTINGS.json')
+        allocations = read_pbs_state(pbs/'STATE.json')['allocations']
+        plan = read(run/'PBS_PARTITION_PLAN.json')
+        recovery = read(run/'PBS_FILE_ASSIGNMENT_RECOVERY.json')
+        settled_file_assignment_inventory(launch, recovery, plan, allocations, Path(settings['remote_root']).name)
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def same_width_to_scoped_problem(previous, current):
     """Compare the fixed physical identity across the two problem formats."""
     old = previous['problem']
