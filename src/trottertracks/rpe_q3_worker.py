@@ -2056,7 +2056,19 @@ class Worker:
         # Timestamps are not state transitions. Keep the full state receipt
         # locally, but only report a changed state or detail.
         previous=self.reported.get(attempt) or {}
-        if state['state'] != 'TRANSFERRED' and (previous.get('state'),previous.get('detail'))!=(state['state'],state['detail']):
+        transfer_pending = transfer and state['state'] == 'COMPLETED_PENDING_TRANSFER'
+        direct_completion = (transfer_pending and previous.get('state') == 'RUNNING'
+                             and state['detail'].get('outcome_status') in ('PASS', 'FAIL', 'INCONCLUSIVE')
+                             and self.profile.get('local_result_manifest') is True
+                             and not Preparation.is_preparation(assignment)
+                             and attempt not in getattr(self, '_transfer_backoff', {}))
+        state_report_seconds = 0.
+        # A successful local completion can close an already reported RUNNING
+        # attempt in one durable transaction. Retry the ordinary state report
+        # if receipt delivery failed or the controller has not seen its start.
+        if (not direct_completion and state['state'] != 'TRANSFERRED'
+                and (previous.get('state'),previous.get('detail')) != (state['state'],state['detail'])):
+            state_report_started = time.monotonic()
             try:
                 response=self._post('/v1/state', payload)
                 self.reported[attempt] = state
@@ -2076,7 +2088,9 @@ class Worker:
                     if self._outside_attempt(attempt, assignment, state['state'], response, owner_checked=True):
                         return
                 event(self.profile, 'STATE_OFFLINE', job_id=assignment['job_id'], reason=str(error))
-        if transfer and state['state'] == 'COMPLETED_PENDING_TRANSFER':
+            finally:
+                state_report_seconds = time.monotonic()-state_report_started
+        if transfer_pending:
             if not hasattr(self,'_transfer_backoff'):self._transfer_backoff={}
             deadline,delay=self._transfer_backoff.get(attempt,(0,1))
             if time.monotonic()<deadline:return
@@ -2093,6 +2107,7 @@ class Worker:
                     files=result_bundle(attempt)
                     transfer=dict(files=files)
                     size=sum(len(v)*3//4-v.count('=') for v in files.values())
+                receipt_prepared = time.monotonic()
                 if (deadline or already_accepted or local and state_report_failed) and not Preparation.is_preparation(assignment):
                     try:observed=self._post('/v1/attempt',owner) or {}
                     except (OSError,ValueError,urllib.error.URLError):observed={}
@@ -2112,12 +2127,18 @@ class Worker:
                     response=self._post('/v1/complete',dict(owner,**transfer))
                 if response.get('ok') is not True:
                     raise ValueError('Controller refused completion')
-                timing = dict(upload_roundtrip_seconds=time.monotonic()-started, bytes=size)
+                delivered = time.monotonic()
+                timing = dict(upload_roundtrip_seconds=delivered-started, bytes=size,
+                              state_report_seconds=state_report_seconds,
+                              receipt_preparation_seconds=receipt_prepared-started,
+                              delivery_seconds=delivered-receipt_prepared,
+                              coalesced_terminal_report=direct_completion)
                 save_state(attempt, 'TRANSFERRED', duplicate=response.get('duplicate', False))
                 self._transfer_backoff.pop(attempt,None)
                 Storage.reclaim_transferred_attempt(self.profile.get('storage_limit'), attempt)
                 event(self.profile, 'TRANSFER_ACK', job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
-                      seconds=timing['upload_roundtrip_seconds'], bytes=timing['bytes'],
+                      seconds=timing['upload_roundtrip_seconds'], bytes=size,
+                      state_report_seconds=state_report_seconds, coalesced_terminal_report=direct_completion,
                       duplicate=response.get('duplicate', False))
                 try:
                     self._post('/v1/transfer-metric', dict(job_id=assignment['job_id'], attempt_id=assignment['attempt_id'], timing=timing))

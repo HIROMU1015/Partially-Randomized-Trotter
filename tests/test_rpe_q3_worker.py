@@ -344,6 +344,41 @@ class WorkerTests(unittest.TestCase):
                     if case=='foreign':self.assertIn(attempt,worker.outside_current_run)
                 finally:worker.close()
 
+    def test_local_running_result_coalesces_terminal_write_and_falls_back_after_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile, assignment = fixture(directory)
+            profile['local_result_manifest'] = True
+            worker = W.Worker(profile, 'http://127.0.0.1:1')
+            try:
+                attempt = worker.work/assignment['job_id']/assignment['attempt_id']
+                attempt.mkdir(parents=True)
+                W.atomic(attempt/'ASSIGNMENT.json', assignment)
+                W.atomic(attempt/'OUTCOME.json', {'status': 'PASS'})
+                W.atomic(attempt/'PROCESS_RETURN.json', {'returncode': 0})
+                W.save_state(attempt, 'COMPLETED_PENDING_TRANSFER', outcome_status='PASS')
+                state = W.read(attempt/'WORKER_STATE.json')
+                worker.reported[attempt] = {'state': 'RUNNING', 'detail': {}}
+                endpoints = []
+
+                def post(endpoint, payload):
+                    endpoints.append(endpoint)
+                    if endpoint == '/v1/complete' and endpoints == ['/v1/complete']:
+                        raise OSError('Synthetic transfer interruption')
+                    return {'ok': True}
+
+                with (patch.object(worker, '_reconcile', return_value=state),
+                      patch.object(worker, '_upload_artifacts'),
+                      patch.object(worker, '_post', side_effect=post)):
+                    worker._service_attempt(attempt, assignment)
+                    self.assertEqual(endpoints, ['/v1/complete'])
+                    self.assertEqual(W.read(attempt/'WORKER_STATE.json')['state'], 'COMPLETED_PENDING_TRANSFER')
+                    worker._transfer_backoff[attempt] = (0, 2)
+                    worker._service_attempt(attempt, assignment)
+                self.assertEqual(endpoints, ['/v1/complete', '/v1/state', '/v1/complete', '/v1/transfer-metric'])
+                self.assertEqual(W.read(attempt/'WORKER_STATE.json')['state'], 'TRANSFERRED')
+            finally:
+                worker.close()
+
     def test_native_readiness_publishes_fast_result_without_waiting_and_reuses_exact_proof(self):
         from concurrent.futures import Future
         from types import SimpleNamespace

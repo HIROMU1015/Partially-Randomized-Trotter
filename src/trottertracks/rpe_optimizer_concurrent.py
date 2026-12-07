@@ -1882,6 +1882,7 @@ class DistributedExecutor(ConcurrentExecutor):
         self.worker_state_write_lock = threading.Lock()
         self.prefetch_lock = threading.Lock()
         self.prefetch_tasks = ()
+        self.prefetch_q3_challenges = {}
         self.worker_state_batch = None
         self.eligibility_policy_cache = {}
         self.live_readiness_inflight = {}
@@ -3426,18 +3427,15 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _dispatch_live_checks(self, key, participants, check, receive, finish):
         """Use separate bounded lanes and publish each host as it finishes."""
+        delivery = threading.Lock()
+        checking, deferred = {}, set()
         with self.state.cv:
             self._clear_readiness_planning(key)
-            if self.state.closed:
-                finish(())
-                return
-            checking = {}
-            deferred = set()
             started = getattr(self, 'live_readiness_check_started', None)
             if started is None:
                 started = self.live_readiness_check_started = {}
             kind = getattr(self, 'method', None)
-            for item in participants:
+            for item in participants if not self.state.closed else ():
                 host = item[0]
                 if self._blocking_readiness_count(host) >= self._host_readiness_limit(host):
                     deferred.add(host)
@@ -3452,37 +3450,41 @@ class DistributedExecutor(ConcurrentExecutor):
                 checking[future] = host
                 started[future] = (host, time.monotonic(), kind)
 
-            def complete(future):
-                with self.state.cv:
-                    host = checking.pop(future)
-                    started.pop(future, None)
-                    self.live_readiness_host_counts[host] -= 1
-                    try:
-                        if not self.state.closed and not future.cancelled():
-                            observed_host, result = future.result()
-                            lane = getattr(self,'readiness_io_lane',None)
-                            local = self.distributed.get('local_worker') or {}
-                            if lane is not None and host == local.get('host_id'):
-                                change = lane.observe(result, inflight=self.live_readiness_host_counts[host]+1,
+        def complete(future):
+            # Serialize this request's callbacks, while unrelated polls and
+            # results can proceed during its durable readiness receipt write.
+            with delivery:
+                host = checking.pop(future)
+                try:
+                    if not self.state.closed and not future.cancelled():
+                        observed_host, result = future.result()
+                        lane = getattr(self,'readiness_io_lane',None)
+                        local = self.distributed.get('local_worker') or {}
+                        if lane is not None and host == local.get('host_id'):
+                            with self.state.cv:
+                                change = lane.observe(result, inflight=self.live_readiness_host_counts[host],
                                     maximum=self.live_readiness_max_workers or self.live_readiness_workers,
                                     kind=kind)
-                                if change:
-                                    self.log(event='Q3_READINESS_IO_WINDOW',host_id=host,old=change[0],
-                                             new=change[1],seconds=result.get('readiness_seconds'),
-                                             status=result.get('status'))
-                            receive(observed_host, result)
-                    except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                        self.log(event='Q3_HOST_READINESS_ERROR', job=key[0], host_id=host, reason=str(error))
-                    finally:
+                            if change:
+                                self.log(event='Q3_READINESS_IO_WINDOW',host_id=host,old=change[0],
+                                         new=change[1],seconds=result.get('readiness_seconds'),
+                                         status=result.get('status'))
+                        receive(observed_host, result)
+                except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    self.log(event='Q3_HOST_READINESS_ERROR', job=key[0], host_id=host, reason=str(error))
+                finally:
+                    with self.state.cv:
+                        started.pop(future, None)
+                        self.live_readiness_host_counts[host] -= 1
                         self.state.probe_revision = getattr(self.state, 'probe_revision', 0) + 1
-                        if not checking:
-                            finish(deferred)
                         self.state.cv.notify_all()
+                    if not checking:
+                        finish(deferred)
 
-            if not checking:
-                finish(deferred)
-            for future in tuple(checking):
-                future.add_done_callback(complete)
+        if not checking:
+            finish(deferred)
+        for future in tuple(checking):
+            future.add_done_callback(complete)
 
     def _standby_priority_deadline(self, proposal, checking, now):
         """A brief opportunity for an earlier, much cheaper grid head's check.
@@ -5048,14 +5050,17 @@ class DistributedExecutor(ConcurrentExecutor):
                         decision['decision_sha256'] = digest(decision)
                         return decision
 
+                    def record_first_pass():
+                        if key not in self.live_readiness_partial:
+                            elapsed = time.monotonic() - started
+                            previous_seconds = getattr(self.state, 'q3_readiness_seconds', elapsed)
+                            self.state.q3_readiness_seconds = .75 * previous_seconds + .25 * elapsed
+
                     def publish(decision):
                         with self.state.cv:
-                            if key not in self.live_readiness_partial:
-                                elapsed = time.monotonic() - started
-                                previous_seconds = getattr(self.state, 'q3_readiness_seconds', elapsed)
-                                self.state.q3_readiness_seconds = .75 * previous_seconds + .25 * elapsed
                             if self.state.closed:
                                 return
+                            record_first_pass()
                             decision['eligible_host_ids'].sort()
                             decision = merge(decision)
                             self.live_readiness_partial[key] = decision
@@ -5067,6 +5072,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     def finish(decision):
                         with self.state.cv:
                             decision = merge(decision)
+                            if decision['eligible_host_ids'] and not self.state.closed:
+                                record_first_pass()
                             cache[key] = (time.monotonic(), seen, decision)
                             self.live_readiness_partial.pop(key, None)
                             self.live_readiness_inflight.pop(key, None)
@@ -6771,6 +6778,19 @@ class DistributedExecutor(ConcurrentExecutor):
 
         options = dict(blocking=False, prefetch=True) if defer_readiness else {}
         eligibility = self._eligibility_for(request, job.name, previous=row and row['eligibility'], **options)
+        while (not defer_readiness and eligibility and not eligibility['eligible_host_ids']
+               and (deferred := eligibility.get('deferred_hosts'))):
+            # Blocking callers still need a conclusive answer. Wait for a
+            # probe lane to free up without retaining the queue lock.
+            with s.cv:
+                if s.closed or self._user_stop_requested():
+                    return False
+                if s.failure:
+                    raise RuntimeError('Executor persistence failure: ' + s.failure)
+                if not any(self._live_readiness_has_room(host) for host in deferred):
+                    s.cv.wait(.25)
+                    continue
+            eligibility = self._eligibility_for(request, job.name, previous=eligibility)
 
         with s.cv:
             resolved, task, row = current_job()
@@ -6794,8 +6814,6 @@ class DistributedExecutor(ConcurrentExecutor):
                 key = (job.name, eligibility['request_sha256'])
                 if key in self.live_readiness_inflight:
                     return _CHECK_PENDING
-                if eligibility.get('deferred_hosts'):
-                    return _CHECK_PENDING
                 if eligibility['reasons'] in (['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'],
                                               ['HOST_ELIGIBILITY_CHANGED_REQUEST_SHA256']):
                     cached = self.eligibility_policy_cache.get('live_checks', {}).get(key)
@@ -6803,6 +6821,8 @@ class DistributedExecutor(ConcurrentExecutor):
                         return _CHECK_PENDING
                     # The asynchronous check may have finished outside the lock.
                     eligibility = cached[2]
+                if eligibility.get('deferred_hosts'):
+                    return _CHECK_PENDING
             if not self.store.eligible(request, eligibility):
                 if row and row['state'] == 'QUEUED':
                     self.store.set_eligibility(job.name, eligibility)
@@ -7443,6 +7463,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     self.state.cv.release()
             challenges = self._independent_q3_challenge(host, fingerprints, limit=limit, inflight=inflight,
                                                         tasks=self.prefetch_tasks)
+            self.prefetch_q3_challenges[host] = (time.monotonic(), challenges)
             preparation = self._pending_preparation_challenges(host, limit, fingerprints=fingerprints,
                                                                inflight=inflight, advisory=True)
             challenges = challenges + preparation
@@ -7575,9 +7596,17 @@ class DistributedExecutor(ConcurrentExecutor):
             lookahead = readiness_headroom
             if lookahead is None:
                 lookahead = max(1, min(self._host_readiness_limit(host), max(new_slots, host_capacity or 1)))
-            pending_challenges = self._independent_q3_challenge(
-                host, fingerprints, limit=lookahead, **({'inflight': inflight} if inflight else {})
-            ) + pending_challenges
+            last = self.prefetch_q3_challenges.get(host)
+            if last is not None and time.monotonic() - last[0] <= 5:
+                # These are hints only. The dispatch below uses current row
+                # identities, readiness proofs and ownership for its claim.
+                q3_hints = [item for item in last[1] if item['job_id'] not in fingerprints
+                            and (item['job_id'] not in inflight
+                                 or item['request_sha256'] != inflight[item['job_id']])][:lookahead]
+            else:
+                q3_hints = self._independent_q3_challenge(
+                    host, fingerprints, limit=lookahead, **({'inflight': inflight} if inflight else {}))
+            pending_challenges = q3_hints + pending_challenges
         mark("prepare_readiness_challenges")
         observed_only = value.get('observe_only') is True
         if observed_only:
@@ -8364,10 +8393,11 @@ class DistributedExecutor(ConcurrentExecutor):
             accepted, duplicate = self.store.complete_hashed(
                 host, job_id, attempt, row['request_sha256'], completion_sha, outcome_status=outcome['status'],
                 failure_phase=failure_phase,**retry_options)
-            lock_wait = time.monotonic()-verified
+            committed = time.monotonic()
             # Staging is durable and the attempt lock still owns this publication.
             # An unrelated poll or completion need not wait for file copies.
             self._publish_transfer(accepted)
+            published = time.monotonic()
             if not preparation:
                 self._learn_local_q3_cpu(accepted, transfer)
             if preparation and not duplicate:
@@ -8409,7 +8439,9 @@ class DistributedExecutor(ConcurrentExecutor):
                 view.log(event='TRANSFER_COMPLETE', job=job_id, host_id=host,
                     attempt_id=attempt, stage=preparation['stage'] if preparation else 'q3',
                     transfer_seconds=time.monotonic()-started, validation_seconds=verified-started,
-                    lock_wait_seconds=lock_wait, transfer_bytes=transfer_bytes,
+                    lock_wait_seconds=committed-verified, ledger_seconds=committed-verified,
+                    publication_seconds=published-committed, post_publication_seconds=time.monotonic()-published,
+                    transfer_bytes=transfer_bytes,
                     worker_transfer_seconds=value.get('transfer_seconds'))
             return dict(ok=True, duplicate=duplicate)
 

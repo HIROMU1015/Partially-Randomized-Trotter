@@ -21,6 +21,9 @@ from . import rpe_q3_coordinator as Q
 from .rpe_pbs import task_estimate
 
 
+_RECEIPT_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+
 class ReadinessConnections:
     """One private OpenSSH master per target for short metadata checks."""
 
@@ -556,7 +559,7 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
         decision.update(reasons=[hold['reason']], execution_profiles={}, host_decisions={}, controller_scope=hold)
         record = executor.run_dir/'distributed'/'q3-readiness'/job_id/'READINESS.json'
         # Keep host observations already saved by an earlier controller version.
-        with executor.state.cv:
+        with _RECEIPT_LOCKS[hash(record) % len(_RECEIPT_LOCKS)]:
             if not executor.state.closed:
                 record.parent.mkdir(parents=True, exist_ok=True)
                 Q.atomic_json(record.with_name('CONTROLLER_SCOPE.json'), dict(assignment=assignment, scope=hold))
@@ -681,11 +684,15 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
         host, result = check_host(item)
         return host, dict(result, readiness_seconds=time.monotonic() - started)
 
-    def snapshot():
+    def snapshot(deferred=()):
         value = deepcopy(decision)
         value['eligible_host_ids'].sort()
+        if deferred:
+            value['deferred_hosts'] = sorted(deferred)
         if value['eligible_host_ids']:
             value['reasons'] = []
+        elif deferred and not value['host_decisions']:
+            value['reasons'] = ['LIVE_DRY_CHECK_DEFERRED']
         elif configured and not participants:
             value['reasons'] = ['Q3_NO_ACCEPTING_PROBE_HOST']
         else:
@@ -701,7 +708,9 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
             previous = saved.get('observations', {})
 
     def save(complete):
-        with executor.state.cv:
+        # Concurrent checks for different requests can publish independently.
+        # Serialize replacements of the same receipt without the queue lock.
+        with _RECEIPT_LOCKS[hash(record) % len(_RECEIPT_LOCKS)]:
             if not executor.state.closed:
                 record.parent.mkdir(parents=True, exist_ok=True)
                 snapshot=dict(assignment=assignment,observations={**previous,**observations},complete=complete)
@@ -729,15 +738,16 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
             decision['host_decisions'][host] = dict(status='PASS', reasons=[])
             if result.get('evaluator'):
                 decision['host_decisions'][host]['evaluator'] = result['evaluator']
-            if publish is not None:
+            if publish is not None and (dispatch is None or len(participants) > 1):
                 save(complete=False)
                 publish(snapshot())
         else:
             decision['host_decisions'][host] = dict(status='HOLD', reasons=[result.get('reason', 'Fingerprint differs')])
 
     def finish(deferred=()):
-        save(complete=not deferred)
-        return dict(snapshot(), deferred_hosts=sorted(deferred)) if deferred else snapshot()
+        if observations or not deferred:
+            save(complete=not deferred)
+        return snapshot(deferred)
 
     if dispatch is not None:
         dispatch(participants, check, receive, finish)
