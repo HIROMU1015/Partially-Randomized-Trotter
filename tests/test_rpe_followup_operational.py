@@ -289,6 +289,41 @@ def test_assigned_preparation_rechecks_profile_after_live_memory_binding():
         select_preparation_profile(owned, dict(assignment, **{UNIFIED:False}))
 
 
+def test_live_preparation_completion_accepts_the_exact_legacy_allocation_binding():
+    from trottertracks.rpe_completion_acceptance import preparation_result_manifest
+    from trottertracks.rpe_local_audit_pilot import PBS_POLICY, UNIFIED
+    from trottertracks.rpe_preparation_worker import digest
+
+    profile = {'interpreter':'/fixed/python', 'task_cpu_count':2}
+    allocation = {'allocation_dir':'/fixed/allocation', 'job_id':'job', 'memory_bytes':800}
+    source = {'commit':'fixed'}
+    row = dict(job_id='prep', request_sha256='sha', host_id='local', detail={UNIFIED:True},
+               request={'preparation':dict(stage='signal', source=source)},
+               eligibility={'execution_profiles':{'local':profile}})
+    outcome = dict(request_id='prep', request_sha256='sha', stage='signal', source_manifest=source,
+                   status='PREPARATION_COMPLETE', execution_profile_sha256=digest(profile))
+    assert preparation_result_manifest(row, {'returncode':0}, outcome) == {}
+    outcome['execution_profile_sha256'] = digest(dict(profile, **{UNIFIED:True, PBS_POLICY:allocation}))
+    assert preparation_result_manifest(row, {'returncode':0}, outcome, legacy_live_binding=allocation) == {}
+    with pytest.raises(ValueError, match='execution profile differs'):
+        preparation_result_manifest(row, {'returncode':0}, outcome,
+                                    legacy_live_binding=dict(allocation, job_id='another'))
+
+
+def test_preparation_retry_keeps_the_first_staged_timing_bytes(tmp_path):
+    from base64 import b64encode
+    from trottertracks.rpe_completion_acceptance import keep_staged_transfer_timing
+
+    name = 'TRANSPORT_TIMING.jsonl'
+    saved = tmp_path/name
+    first = b'{"event":"WORKER_TRANSFER_START"}\n'
+    saved.write_bytes(first)
+    retry = {name:b64encode(first+first).decode(), 'OUTCOME.json':'original'}
+    assert keep_staged_transfer_timing(retry, saved) == dict(retry, **{name:b64encode(first).decode()})
+    changed = {name:b64encode(first+b'{"event":"CHANGED"}\n').decode()}
+    assert keep_staged_transfer_timing(changed, saved) == changed
+
+
 def test_continuation_price_metadata_is_bound_to_current_registry_revision(tmp_path,monkeypatch):
     c=object.__new__(C.Completion);c.directory=tmp_path;c.registry=tmp_path/'registry.json'
     c.registry.write_text('{"entries":[]}')

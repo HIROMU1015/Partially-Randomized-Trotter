@@ -1090,9 +1090,12 @@ def execute(assignment, base_profile, directory):
         cache.materialize(artifact_inputs,directory/'inputs')
     elif cache.missing(artifact_inputs.values()):
         raise ValueError('Missing fixed preparation input artifact')
+    execution_profile = assignment.get('host_execution_profile')
+    if execution_profile is None:
+        execution_profile = preparation_profile_core(profile)
     outcome=dict(route='preparation',request_id=request['request_id'],task_id=request['request_id'],
                  request_sha256=assignment['request_sha256'],stage=spec['stage'],source=spec['source'],
-                 source_manifest=spec['source'],execution_profile_sha256=digest(preparation_profile_core(profile)),
+                 source_manifest=spec['source'],execution_profile_sha256=digest(execution_profile),
                  automatic_retry=False)
     try:
         source,owned=_clone_owned_workspaces(spec,profile,fingerprint['views'],directory,cache)

@@ -8290,7 +8290,8 @@ class DistributedExecutor(ConcurrentExecutor):
         """Verify independent transfers before taking the shared queue lock."""
         from . import rpe_q3_coordinator as Q
         from .rpe_completion_acceptance import (
-            MissingPreparationArtifacts, preparation_transfer_retry_matches, validate_preparation_result,
+            MissingPreparationArtifacts, keep_staged_transfer_timing, preparation_transfer_retry_matches,
+            validate_preparation_result,
         )
 
         host, job_id, attempt = (value[k] for k in ('host_id', 'job_id', 'attempt_id'))
@@ -8329,6 +8330,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 files = None
             else:
                 files = value['files']
+                if preparation and row['state'] != 'ACCEPTED':
+                    files = keep_staged_transfer_timing(files, transfer/'TRANSPORT_TIMING.jsonl')
                 completion_sha = Q.digest(files)
                 transfer_bytes = sum(len(x)*3//4-x.count('=') for x in files.values())
             if row['state'] == 'ACCEPTED':
@@ -8368,7 +8371,11 @@ class DistributedExecutor(ConcurrentExecutor):
             validation, rejection, validation_key = None, None, None
             if preparation:
                 try:
-                    validate_preparation_result(row, receipt, outcome, self.artifact_cache)
+                    live_binding = None
+                    if self._independent_local_host(host) and row['detail'].get(AuditPilot.UNIFIED) is True:
+                        live_binding = AuditPilot.unified_binding(self._configured_preparation_profile(host))
+                    validate_preparation_result(row, receipt, outcome, self.artifact_cache,
+                                                legacy_live_binding=live_binding)
                 except MissingPreparationArtifacts:
                     raise  # Keep the original uploader able to supply missing blobs.
                 except ValueError as error:
