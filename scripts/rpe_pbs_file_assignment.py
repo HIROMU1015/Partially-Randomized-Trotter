@@ -161,6 +161,9 @@ def validate_fleet(plan, sessions):
         releases = {(p.get('worker_source'),p.get('worker_root')) for p in bindings}
         if len(releases) != 1 or not all(p.get('offline_common_controller') is True for p in bindings):
             raise ValueError('Independent fleet requires one common controller release')
+        controllers = [offline_controller_release(plan, pbs) for pbs in bindings]
+        if len({(row['worker_source'], row['worker_root']) for row in controllers}) != 1:
+            raise ValueError('Independent fleet requires one fixed scientific controller')
     named = [s['managed_reservation']['slot'] for s in sessions.values() if 'managed_reservation' in s]
     retained = [s['managed_handoff']['pilot_token'] for s in sessions.values() if 'managed_handoff' in s]
     if len(set(named)) != len(named) or len(set(retained)) != len(retained):
@@ -216,6 +219,27 @@ def h4_saved_signal_repair(root):
     return runpy.run_path(str(path)) if path.is_file() else None
 
 
+def verify_fixed_h2_shot_settings(release_root, interpreter, shot_settings):
+    # Import the fixed parser in isolation. This command reads metadata
+    # only and never runs the optimizer or attaches to the queue.
+    parser = (
+        'import json, sys; sys.path.insert(0, sys.argv[1]); '
+        'from trottertracks.rpe_scaled_shots import settings; '
+        'json.dump(settings(json.load(sys.stdin)), sys.stdout)'
+    )
+    failure = 'The previous fixed H2 controller does not preserve its shot settings'
+    try:
+        result = subprocess.run([interpreter, '-IB', '-c', parser, str(release_root/'src')],
+                                check=True, timeout=30, text=True, capture_output=True,
+                                input=json.dumps(shot_settings))
+        resolved = json.loads(result.stdout)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        raise ValueError(failure) from error
+    if not isinstance(resolved, dict) or any(
+            key not in resolved or encode(resolved[key]) != encode(value) for key, value in shot_settings.items()):
+        raise ValueError(failure)
+
+
 def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=False):
     """Fixed runtime and launcher import checks; callers run on a compute node."""
     if launcher is not None:
@@ -232,14 +256,9 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
     if pbs.get('offline_common_controller'):
         release = offline_controller_release(plan, pbs)
         common_root = Path(release['worker_root'])
-        if uses_fixed_h2_shot_grid(plan):
-            if controller_rollover:
-                raise ValueError('The fixed H2 controller uses the stopped RUN resume path')
-            # The frozen controller must interpret the original shot grid
-            # before the keeper reuses the existing queue or retires its STOP.
-            source = common_root/'src/trottertracks/rpe_scaled_shots.py'
-            if b'h2_mk_expansion' not in source.read_bytes():
-                raise ValueError('The previous fixed controller lacks its H2 shot grid')
+        legacy_h2 = uses_fixed_h2_shot_grid(plan)
+        if legacy_h2 and controller_rollover:
+            raise ValueError('The fixed H2 controller uses the stopped RUN resume path')
         entry = ('run_rpe_method_optimizer.py' if plan['round'].get('hchain') else 'run_rpe_schedule_search.py')
         options = ['--check-imports']
         probe = {}
@@ -266,6 +285,9 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
                         str(code), release['worker_source'], entry, *options],
                        check=True, timeout=30, text=True,
                        stdout=subprocess.PIPE if controller_rollover else subprocess.DEVNULL, **probe)
+        if legacy_h2:
+            verify_fixed_h2_shot_settings(common_root, settings['interpreter'],
+                                          plan['problem']['search']['scaled_shots'])
         if controller_rollover:
             from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_PROTOCOL
 
@@ -1870,11 +1892,10 @@ def prepare_stopped_resume(prior, output, reservations, remote_packet, remote_sc
             # A crash after selecting LAUNCH but before retiring its old
             # STOP may be retried. Never retire a later invocation's STOP.
             archived=run/'invocations'/current['previous_invocation']/'STOP_REQUESTED.json'
-            if stop_path.exists():
-                if not archived.exists() or stop_path.read_bytes()!=archived.read_bytes():
-                    raise ValueError('Stopped resume encountered a new RUN STOP')
-                stop_path.unlink()
+            if stop_path.exists() and (not archived.exists() or stop_path.read_bytes()!=archived.read_bytes()):
+                raise ValueError('Stopped resume encountered a new RUN STOP')
             selected_packets(output)
+            stop_path.unlink(missing_ok=True)
             return current
         run,multi,packets=selected_packets(prior)
         previous={row[3]['profile']['host_id']:row[3]['token'] for row in packets}

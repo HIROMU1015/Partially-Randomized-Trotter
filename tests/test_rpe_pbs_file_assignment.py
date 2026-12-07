@@ -2941,6 +2941,46 @@ def test_stopped_h2_resume_retains_fixed_controller_across_transport_updates(tmp
         search._controller_command(fixed/'scripts/run_rpe_method_optimizer.py')
 
 
+def test_h2_runtime_probe_rejects_controller_that_drops_its_fixed_grid(tmp_path, monkeypatch):
+    fixed, old, new = (tmp_path/name for name in ('fixed', 'old-controller', 'new-transport'))
+    for root, script in ((fixed, 'run_rpe_method_optimizer.py'), (old, 'run_rpe_pbs_controller.py'),
+                         (new, 'run_rpe_pbs_worker.py')):
+        (root/'scripts').mkdir(parents=True)
+        (root/'scripts'/script).touch()
+    package = old/'src/trottertracks'
+    package.mkdir(parents=True)
+    (package/'__init__.py').touch()
+    module = package/'rpe_scaled_shots.py'
+    module.write_text("def settings(value): return {k: v for k, v in value.items() if k != 'h2_mk_expansion'}\n")
+    monkeypatch.setattr(assignment.subprocess, 'check_output', lambda *args, **kwargs: 'a'*40)
+    plan = dict(settings=dict(interpreter=sys.executable, code_root=str(fixed), source='a'*40),
+                problem=dict(problem=dict(system='H2'),
+                             search=dict(scaled_shots=dict(M=[0, 1], h2_mk_expansion=True))),
+                round=dict(hchain=dict(plan={'sha256': 'b'*64})))
+    spec = dict(python=sys.executable, transport_root=str(new), profile=dict(pbs=dict(
+        offline_common_controller=True, worker_root=str(new), worker_source='c'*40,
+        offline_fixed_controller=dict(worker_root=str(old), worker_source='a'*40))))
+    with pytest.raises(ValueError, match='does not preserve its shot settings'):
+        assignment.verify_assignment_runtime(spec, plan)
+    module.write_text("def settings(value): return dict(value)\n")
+    assignment.verify_assignment_runtime(spec, plan)
+
+
+def test_h2_fleet_rejects_mixed_fixed_controllers_on_the_same_transport(tmp_path, monkeypatch):
+    run, output, _ = prepare(tmp_path, monkeypatch, hosts=HOSTS)
+    _, _, packets = assignment.selected_packets(output)
+    plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
+    plan['problem']['problem']['system'] = 'H2'
+    plan['problem']['search'] = {'scaled_shots': {'h2_mk_expansion': True}}
+    fleet = {host: spec for host, _, _, spec, _ in packets}
+    for spec in fleet.values():
+        spec['profile']['pbs']['offline_fixed_controller'] = dict(worker_root='/fixed/h2', worker_source='a'*40)
+    assignment.validate_fleet(plan, fleet)
+    fleet[HOSTS[1]]['profile']['pbs']['offline_fixed_controller']['worker_source'] = 'b'*40
+    with pytest.raises(ValueError, match='one fixed scientific controller'):
+        assignment.validate_fleet(plan, fleet)
+
+
 @pytest.mark.parametrize('hosts', [HOSTS[:1],HOSTS])
 @pytest.mark.parametrize('cancelled',[False,True])
 @pytest.mark.parametrize('scheduler_end',[False,True])
@@ -3142,8 +3182,17 @@ def test_stopped_resume_crash_then_new_local_stop_is_not_retired(tmp_path,monkey
     update=dict(worker_source='b'*40,worker_root='/new/common')
     marker=assignment.prepare_stopped_resume(*args,release_update=update)
     # Simulate interruption between writing the new LAUNCH and retiring
-    # the old local marker, followed by a new user STOP.
+    # the old local marker. A malformed successor must retain that STOP.
     put(run/'STOP_REQUESTED.json',stop)
+    packet_path = out/'ASSIGNMENT.json'
+    original_packet = assignment.read(packet_path)
+    broken = deepcopy(original_packet)
+    broken['spec']['token'] = 'e'*32
+    put(packet_path, broken)
+    with pytest.raises(ValueError, match='Packet does not match the selected RUN'):
+        assignment.prepare_stopped_resume(*args,release_update=update)
+    assert assignment.read(run/'STOP_REQUESTED.json') == stop
+    put(packet_path, original_packet)
     monkeypatch.setattr(assignment,'remote_control',lambda *args:None)
     assignment.request_stop(out)
     active=assignment.read(run/'STOP_REQUESTED.json')
