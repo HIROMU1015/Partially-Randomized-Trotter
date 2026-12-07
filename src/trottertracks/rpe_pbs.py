@@ -1090,13 +1090,16 @@ def settled_package_inventory(row, plan):
 
 def settled_file_assignment_inventory(launch, recovery, plan, allocations, namespace):
     """Validate the collected terminal inventory without claiming raw result adoption."""
-    tokens = launch['sessions']
+    tokens = launch.get('sessions')
+    if tokens is None:
+        token = launch['token']
+        tokens = {allocations[token]['spec']['profile']['host_id']: token}
     expected_packages = {unit['id'] for unit in plan['packages']}
     rows = recovery.get('sessions', {})
     packages = recovery.get('packages', {})
     plan_sha = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     if (recovery.get('ownership_only') or recovery.get('status') != 'PASS' or recovery.get('namespace') != namespace
-            or recovery.get('plan_sha256') != plan_sha or len(tokens) < 2
+            or recovery.get('plan_sha256') != plan_sha or not tokens
             or set(tokens) != set(rows) or set(allocations) != set(tokens.values())
             or set(packages) != expected_packages or not expected_packages):
         raise ValueError('PBS file-assignment predecessor has no settled final fleet inventory')
@@ -1143,6 +1146,23 @@ def file_assignment_fleet_recovery(launch, ended, recovery, plan, allocations, n
     return rows
 
 
+def same_width_to_scoped_problem(previous, current):
+    """Compare the fixed physical identity across the two problem formats."""
+    old = previous['problem']
+    model = current['problem']
+    binding = model.get('binding') or {}
+    hamiltonian = old.get('hamiltonian_data') or {}
+    snapshot = (hamiltonian.get('snapshot') or {}).get('sha256')
+    return (isinstance(snapshot, str) and len(snapshot) == 64 and snapshot == binding.get('snapshot')
+            and all(old.get(key) is not None and old[key] == model.get(key, binding.get(key))
+                    for key in ('system', 'geometry', 'basis'))
+            and type(binding.get('rank')) is int
+            and (hamiltonian.get('expected') or {}).get('fragment_count') == binding['rank']
+            and previous['rpe'] == current['rpe']
+            and previous['target']['energy_ha'] == current['target']['energy_ha']
+            and previous['accuracy']['epsilon_E_decimal'] == current['accuracy']['epsilon_E_decimal'])
+
+
 def managed_run_handoff(run, settings, prior_runs):
     """Resolve explicit predecessor sessions from existing central records."""
     handoff = settings.get('managed_run_handoff')
@@ -1162,9 +1182,15 @@ def managed_run_handoff(run, settings, prior_runs):
             or not isinstance(sessions, dict) or not sessions or not sessions.keys() <= hosts):
         raise ValueError('PBS handoff requires a distinct prior RUN and explicit configured hosts')
     parent = parents.pop()
-    launch, ended = read(parent/'LAUNCH.json'), read(parent/'EXIT.json')
-    if (not launch.get('invocation_id') or launch['invocation_id'] != ended.get('invocation_id')
-            or read(parent/'STOP_REQUESTED.json').get('reason') != 'USER_REQUESTED_STOP'):
+    launch = read(parent/'LAUNCH.json')
+    ended = read(parent/'EXIT.json') if (parent/'EXIT.json').is_file() else None
+    stop = read(parent/'STOP_REQUESTED.json')
+    queue_path = parent/'distributed/QUEUE.sqlite3'
+    file_assignment = launch.get('mode') == 'PBS_FILE_ASSIGNMENT' and not queue_path.exists()
+    if (not launch.get('invocation_id') or stop.get('reason') != 'USER_REQUESTED_STOP'
+            or stop.get('invocation_id', launch['invocation_id']) != launch['invocation_id']
+            or (ended is not None and launch['invocation_id'] != ended.get('invocation_id'))
+            or (ended is None and not file_assignment)):
         raise ValueError('PBS handoff requires the previous RUN to finish its normal Stop')
     old_problem, new_problem = read(parent/'PROBLEM.json'), read(run/'PROBLEM.json')
     if old_problem != new_problem:
@@ -1175,7 +1201,9 @@ def managed_run_handoff(run, settings, prior_runs):
             return dict(fixed={k: problem[k] for k in ('problem','rpe','target','accuracy')},
                         methods={m: {k:v for k,v in rule.items() if k not in ('width_over_h','kappas')}
                                  for m,rule in problem['methods'].items()})
-        if handoff.get('allow_search_scope_change') is not True or physical(old_problem) != physical(new_problem):
+        if handoff.get('allow_search_scope_change') is not True or (
+                physical(old_problem) != physical(new_problem)
+                and not (file_assignment and same_width_to_scoped_problem(old_problem, new_problem))):
             raise ValueError('PBS handoff requires the same fixed physical problem')
     pbs = parent/'distributed/pbs'
     previous = read(pbs/'SETTINGS.json')
@@ -1189,8 +1217,6 @@ def managed_run_handoff(run, settings, prior_runs):
         raise ValueError('PBS handoff requires the same gateway host and reservation namespace')
     origin = encode_run_path(new_root, old_root)
     allocations = read_pbs_state(pbs/'STATE.json')['allocations']
-    queue_path = parent/'distributed/QUEUE.sqlite3'
-    file_assignment = launch.get('mode') == 'PBS_FILE_ASSIGNMENT' and not queue_path.exists()
     fleet_recovery = None
     if file_assignment:
         # The standalone compute-node package never creates a central queue.
@@ -1198,10 +1224,17 @@ def managed_run_handoff(run, settings, prior_runs):
         # evidence, not an invented empty central ledger.
         recovery = read(parent/'PBS_FILE_ASSIGNMENT_RECOVERY.json')
         package_plan = read(parent/'PBS_PARTITION_PLAN.json')
-        if 'sessions' in launch:
-            fleet_recovery = file_assignment_fleet_recovery(launch, ended, recovery, package_plan,
-                                                             allocations, old_root.name)
-        elif (recovery.get('status') != 'PASS' or recovery.get('session') != launch.get('token')
+        if 'sessions' in recovery:
+            if ended is None or 'sessions' not in launch:
+                fleet_recovery = settled_file_assignment_inventory(
+                    launch, recovery, package_plan, allocations, old_root.name)
+                if ended is not None and next(iter(fleet_recovery.values()))['session_end'] != ended.get('session_end'):
+                    raise ValueError('PBS file-assignment terminal session differs')
+            else:
+                fleet_recovery = file_assignment_fleet_recovery(launch, ended, recovery, package_plan,
+                                                                 allocations, old_root.name)
+        elif ('sessions' in launch or ended is None
+                or recovery.get('status') != 'PASS' or recovery.get('session') != launch.get('token')
                 or recovery.get('namespace') != old_root.name
                 or recovery.get('session_end') != ended.get('session_end')
                 or recovery['session_end'].get('reason') not in ('WORKER_EXIT','WORKER_ERROR')

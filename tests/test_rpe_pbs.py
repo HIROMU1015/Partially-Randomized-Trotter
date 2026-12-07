@@ -61,6 +61,55 @@ def test_standalone_file_assignment_handoff_can_change_search_scope(tmp_path):
     with unittest.TestCase().assertRaisesRegex(ValueError,'settled final package inventory'):
         P.managed_run_handoff(run,settings,[parent])
 
+
+def test_standalone_width_to_scoped_handoff_uses_full_terminal_inventory(tmp_path):
+    import hashlib
+    parent, run = tmp_path/'old', tmp_path/'scoped'
+    pbs = parent/'distributed/pbs'
+    pbs.mkdir(parents=True)
+    run.mkdir()
+    settings = dict(remote_root='/rpe/runs', ssh_alias='test', workers=[dict(host_id='pbs-0')],
+                    managed_run_handoff=dict(parent_run_id='old', sessions={'pbs-0':'old-session'},
+                                             allow_search_scope_change=True))
+    namespace = Path(P.namespaced_remote_root(settings, parent)).name
+    def save(root, name, value):
+        (root/name).write_text(json.dumps(value))
+    snapshot = 'd'*64
+    fixed = dict(system='H4', geometry='linear', basis='STO-3G')
+    common = dict(rpe={'M':12},target={'energy_ha':-2},accuracy={'epsilon_E_decimal':'0.002'})
+    previous = dict(common, problem=dict(fixed, hamiltonian_data={
+        'snapshot':{'sha256':snapshot}, 'expected':{'fragment_count':10}}), methods={'PR_DF':{}})
+    current = dict(common, problem={'system':'H4','binding':dict(fixed,snapshot=snapshot,rank=10)},
+                   methods={'PR_DF':{'K':2}})
+    save(parent,'PROBLEM.json',previous)
+    save(run,'PROBLEM.json',current)
+    save(parent,'LAUNCH.json',dict(mode='PBS_FILE_ASSIGNMENT',invocation_id='original',token='old-session'))
+    save(parent,'STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',invocation_id='original'))
+    save(pbs,'SETTINGS.json',dict(remote_root='/rpe/runs/'+namespace,ssh_alias='test'))
+    save(pbs,'STATE.json',dict(allocations={'old-session':dict(spec=dict(profile={
+        'host_id':'pbs-0','pbs':{'independent_root':'/rpe/part'}}))},requests={}))
+    plan = dict(packages=[dict(id='package')],round={})
+    save(parent,'PBS_PARTITION_PLAN.json',plan)
+    inventory = dict(status='PASS', namespace=namespace,
+        plan_sha256=hashlib.sha256(json.dumps(plan,sort_keys=True,separators=(',', ':')).encode()).hexdigest(),
+        sessions={'pbs-0':dict(session='old-session',session_start=dict(job_id='13.prism'),
+            session_end=dict(reason='WORKER_EXIT',returncode=0),
+            pilot=dict(token='physical',managed_host='pbs-0'))},
+        packages={'package':dict(counts={'PR_DF':{'ACCEPTED':4}},unresolved=[])})
+    save(parent,'PBS_FILE_ASSIGNMENT_RECOVERY.json',inventory)
+    assert P.managed_run_handoff(run, settings, [parent])['pbs-0']['job_id']=='13.prism'
+    current['problem']['binding']['snapshot']='c'*64
+    save(run,'PROBLEM.json',current)
+    with unittest.TestCase().assertRaisesRegex(ValueError,'same fixed physical problem'):
+        P.managed_run_handoff(run, settings, [parent])
+    current['problem']['binding']['snapshot']=snapshot
+    save(run,'PROBLEM.json',current)
+    inventory['packages']['package']['counts']['PR_DF']['RUNNING']=1
+    save(parent,'PBS_FILE_ASSIGNMENT_RECOVERY.json',inventory)
+    with unittest.TestCase().assertRaisesRegex(ValueError,'settled final'):
+        P.managed_run_handoff(run,settings,[parent])
+
+
 spec = importlib.util.spec_from_file_location('pbs_gateway_test', ROOT/'scripts/rpe_pbs_gateway.py')
 G = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(G)

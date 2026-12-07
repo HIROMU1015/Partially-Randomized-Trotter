@@ -1379,10 +1379,13 @@ class Gateway:
         reconciled = reconciled_prior_runs(spec)
         pbs_settings = (spec.get('executor', {}).get('distributed') or {}).get('pbs') or {}
         handoff = {}
+        handoff_parent = None
         if pbs_settings.get('managed_run_handoff') is not None:
             from .rpe_pbs import managed_run_handoff
             try:
                 handoff = managed_run_handoff(run, pbs_settings, spec['executor'].get('prior_run_dirs', ()))
+                if handoff:
+                    handoff_parent = pbs_settings['managed_run_handoff']['parent_run_id']
             except (OSError, KeyError, TypeError, ValueError) as error:
                 raise RequestError('managed_run_handoff', str(error)) from error
         scoped = CLI.price_overrides(CLI.scoped(problem,spec.get('method_overrides')),spec)
@@ -1458,7 +1461,8 @@ class Gateway:
             prior_root=Path(directory)
             if (prior_root/'APPLIED_SCOPE.json').exists() and (prior_root/'LAUNCH.json').exists():
                 launch=load(prior_root/'LAUNCH.json');exit=load(prior_root/'EXIT.json') if (prior_root/'EXIT.json').exists() else {}
-                if launch.get('invocation_id')!=exit.get('invocation_id') and prior_root.resolve() not in reconciled:
+                if (launch.get('invocation_id')!=exit.get('invocation_id') and prior_root.resolve() not in reconciled
+                        and prior_root.name != handoff_parent):
                     previous=load(prior_root/'APPLIED_SCOPE.json')
                     if set(previous['applied']['methods']) & set(spec['methods']):in_progress.append(str(prior_root))
             for path in Path(directory).glob('jobs/*/*/REQUEST.json'):
