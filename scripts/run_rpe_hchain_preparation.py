@@ -100,14 +100,16 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
         # Historical frozen providers eagerly import these dependencies via
         # trotterlib.__init__. Check them before starting numerical startup.
         runtime['imports'] = ['matplotlib.pyplot', 'openfermionpyscf']
+    checks = transport_module('rpe_hchain_preparation_validation')
+    archive = checks.saved_preparation_archive(plan)
+    declared_core = checks.declared_preparation_openblas_core(plan, openblas_coretype, archive)
     if openblas_coretype is not None:
         from trottertracks.rpe_preparation_worker import valid_openblas_core
-        declared=(plan.get('provider_contract') or {}).get('openblas_coretype')
-        if not valid_openblas_core(openblas_coretype,declared) or (declared is not None and declared!=openblas_coretype):
+        if not valid_openblas_core(openblas_coretype, declared_core):
             raise ValueError("Unsupported fixed H-chain OpenBLAS core")
         runtime.update(openblas_coretype=openblas_coretype,
                        imports=[*runtime.get('imports', []), "numpy", "scipy.linalg"])
-        if declared is not None:runtime['declared_openblas_coretype']=declared
+        if declared_core is not None:runtime['declared_openblas_coretype']=declared_core
     request = dict(method="HCHAIN", route=dict(kind="preparation"),
                 original_contract=dict(scope_owner=plan["owner"], binding=plan["binding"], plan_sha256=plan_sha),
                 preparation=dict(stage=stage, provider="HCHAIN_SCOPED", source=source,
@@ -137,8 +139,7 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
             validate=validate, signal_backend=shared_signal))
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
-    checks = transport_module('rpe_hchain_preparation_validation')
-    if archive := checks.saved_preparation_archive(plan):
+    if archive:
         if checks.declared_saved_preparation_export(plan) is None:
             # Preserve request identity when replaying a frozen legacy H8 PLAN.
             request['preparation']['h8_saved_preparation_hashes'] = archive['hashes']

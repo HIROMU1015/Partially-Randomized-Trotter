@@ -1,6 +1,7 @@
 """Common receipt validation for newly prepared H-chain scopes."""
 from functools import wraps
 import json
+from pathlib import PurePosixPath
 import re
 
 
@@ -17,13 +18,28 @@ def legacy_signal_phase_cache_policy(plan):
 def declared_saved_preparation_export(plan):
     archive = plan.get('saved_preparation_export')
     provider_archive = (plan.get('provider_contract') or {}).get('saved_preparation_export')
-    if archive is not None and provider_archive is not None and archive != provider_archive:
-        raise ValueError('Saved preparation export differs from the fixed provider')
+    if isinstance(provider_archive, dict) and 'openblas_coretype' in provider_archive:
+        raise ValueError('Declare the saved preparation OpenBLAS core in the fixed PLAN')
+    if archive is not None and provider_archive is not None:
+        if not isinstance(archive, dict) or {key: value for key, value in archive.items()
+                                              if key != 'openblas_coretype'} != provider_archive:
+            raise ValueError('Saved preparation export differs from the fixed provider')
     return archive if archive is not None else provider_archive
 
 
 def legacy_saved_preparation_export():
     return dict(path='inputs/h8_preparation_export.json', key_prefix='faithful:p', hash_field='preparation_hash')
+
+
+def validate_saved_preparation_export(archive):
+    required = {'path', 'key_prefix', 'hash_field'}
+    if (not isinstance(archive, dict) or not required <= archive.keys()
+            or archive.keys() - required - {'openblas_coretype'}
+            or any(not isinstance(value, str) or not value for value in archive.values())
+            or PurePosixPath(archive['path']).is_absolute() or '..' in PurePosixPath(archive['path']).parts):
+        raise ValueError('Invalid saved preparation export declaration')
+    if 'openblas_coretype' in archive and re.fullmatch(r'[A-Z][A-Z0-9_]{0,31}', archive['openblas_coretype']) is None:
+        raise ValueError('Invalid OpenBLAS core for saved preparation export')
 
 
 def saved_preparation_archive(plan):
@@ -36,10 +52,24 @@ def saved_preparation_archive(plan):
         archive = legacy_saved_preparation_export()
     if not identities:
         raise ValueError('Declared saved preparation export requires fixed hashes')
-    if (not isinstance(archive, dict) or set(archive) != {'path', 'key_prefix', 'hash_field'}
-            or any(not isinstance(value, str) or not value for value in archive.values())):
-        raise ValueError('Invalid saved preparation export declaration')
+    validate_saved_preparation_export(archive)
     return dict(archive, hashes={str(prefix): value['saved'] for prefix, value in saved.items()})
+
+
+def declared_preparation_openblas_core(plan, selected, archive):
+    """Match the selected environment to the fixed provider and archive."""
+    provider_core = (plan.get('provider_contract') or {}).get('openblas_coretype')
+    archive_core = archive.get('openblas_coretype') if archive is not None else None
+    if provider_core is not None and archive_core is not None and provider_core != archive_core:
+        raise ValueError('Fixed provider and saved preparation export OpenBLAS cores differ')
+    declared = archive_core if archive_core is not None else provider_core
+    if declared is not None and selected != declared:
+        raise ValueError('Fixed PLAN and selected OpenBLAS core differ')
+    # Old exports rely on the fixed profile to name their OpenBLAS core.
+    if selected is None and archive is not None and all(
+            archive.get(key) == value for key, value in legacy_saved_preparation_export().items()):
+        raise ValueError('Legacy saved preparation export requires a declared OpenBLAS core')
+    return declared
 
 
 def legacy_preparation_declarations(plan):

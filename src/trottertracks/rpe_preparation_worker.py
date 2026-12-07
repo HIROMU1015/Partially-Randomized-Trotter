@@ -338,6 +338,9 @@ def verify_saved_preparation_metadata(spec, path_facts, *, verify_file_hash=Fals
     if declaration is None:
         from .rpe_hchain_preparation_validation import legacy_saved_preparation_export
         declaration=dict(legacy_saved_preparation_export(),hashes=expected)
+    if (core := declaration.get('openblas_coretype')) is not None:
+        if spec.get('runtime_requirements', {}).get('openblas_coretype') != core:
+            raise ValueError('Preparation fixed OpenBLAS core differs from the saved preparation export')
     name=declaration['path'];expected=declaration['hashes']
     from pathlib import PurePosixPath
     if PurePosixPath(name).is_absolute() or '..' in PurePosixPath(name).parts:raise ValueError('Invalid saved preparation export path')

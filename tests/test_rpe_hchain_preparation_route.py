@@ -534,6 +534,89 @@ def test_generic_saved_export_metadata(tmp_path):
     verify_saved_preparation_metadata(spec,{'hchain_assets':{'path':str(tmp_path),'files':{'exports.json':'fixture'}}})
 
 
+@pytest.mark.parametrize('system', ['H6', 'H8'])
+def test_archive_openblas_core_is_fixed_in_startup_and_request(tmp_path, system):
+    from hashlib import sha256
+    from rpe_hchain_q3 import declared_provider_contract
+    from trottertracks.rpe_hchain_scope import verify_startup_contract
+    from trottertracks.rpe_preparation_worker import verify_saved_preparation_metadata
+
+    path = tmp_path/'export.json'
+    path.write_text(json.dumps({'p:7': {'hash': 'saved-fixture'}}))
+    assets = dict(controller_path=str(tmp_path), files={'export.json': sha256(path.read_bytes()).hexdigest()})
+    facts = {'hchain_assets': {'path': str(tmp_path), 'files': assets['files']}}
+    cell = dict(id='signal', method='FULL', R_outer=None)
+    location = dict(path='export.json', key_prefix='p:', hash_field='hash')
+    archive = dict(location, openblas_coretype='HASWELL')
+    contract = dict(system=system, rank=1, packages={'numpy':'1.26.4', 'qiskit':'1.3.0'},
+                    saved_preparation_export=location)
+    plan = dict(owner='fixture', binding={'system': system, 'rank': 1}, scope={'system': system, 'price_paths': 1},
+                cases=[dict(rounds=[cell])], provider_contract=contract,
+                saved_preparation_export=archive, verified_saved_preparations={'7': {'saved': 'saved-fixture'}})
+    assert declared_provider_contract(plan['binding'], contract)['saved_preparation_export'] == location
+    profiles = {'preparation_profiles': {'fixed': {'preparation_provider': 'HCHAIN_SCOPED',
+                                                   'openblas_coretype': 'HASWELL'}}}
+    source = {'commit': 'a'*40, 'files': {}}
+    def request(core):
+        return hchain.preparation_request(plan, 'b'*64, 'signal', [['signal',0]],
+                                         source=source, assets=assets, openblas_coretype=core)['preparation']
+
+    verify_startup_contract(dict(assets=assets, openblas_coretype='HASWELL'), plan, profiles)
+    for core in (None, 'NEHALEM'):
+        with pytest.raises(ValueError, match='OpenBLAS core differ'):
+            verify_startup_contract(dict(assets=assets, openblas_coretype=core), plan, profiles)
+        with pytest.raises(ValueError, match='OpenBLAS core differ'):
+            request(core)
+    spec = request('HASWELL')
+    assert spec['runtime_requirements']['openblas_coretype'] == 'HASWELL'
+    assert spec['runtime_requirements']['declared_openblas_coretype'] == 'HASWELL'
+    verify_saved_preparation_metadata(spec, facts)
+    with pytest.raises(ValueError, match='OpenBLAS core differs from the saved'):
+        verify_saved_preparation_metadata(dict(spec, runtime_requirements={}), facts)
+    with pytest.raises(ValueError, match='provider and saved preparation export OpenBLAS cores differ'):
+        verify_startup_contract(dict(assets=assets, openblas_coretype='HASWELL'),
+                                dict(plan, provider_contract=dict(contract, openblas_coretype='NEHALEM')), profiles)
+    malformed = dict(archive, openblas_coretype='haswell')
+    with pytest.raises(ValueError, match='Invalid OpenBLAS core'):
+        verify_startup_contract(dict(assets=assets, openblas_coretype='HASWELL'),
+                                dict(plan, saved_preparation_export=malformed), profiles)
+    with pytest.raises(ValueError, match='Saved preparation export differs from the fixed provider'):
+        verify_startup_contract(dict(assets=assets, openblas_coretype='HASWELL'),
+                                dict(plan, saved_preparation_export=dict(archive, path='other.json')), profiles)
+
+
+def test_legacy_export_uses_fixed_profile_core_before_request(tmp_path):
+    from hashlib import sha256
+    from trottertracks.rpe_hchain_preparation_validation import legacy_saved_preparation_export
+    from trottertracks.rpe_hchain_scope import verify_startup_contract
+
+    archive = legacy_saved_preparation_export()
+    path = tmp_path/archive['path']
+    path.parent.mkdir()
+    path.write_text(json.dumps({'faithful:p7': {'preparation_hash': 'saved-fixture'}}))
+    assets = dict(controller_path=str(tmp_path), files={archive['path']: sha256(path.read_bytes()).hexdigest()})
+    profiles = {'preparation_profiles': {'fixed': {'preparation_provider': 'HCHAIN_SCOPED',
+                                                   'openblas_coretype': 'HASWELL'}}}
+    cell = dict(id='signal', method='FULL', R_outer=None)
+    base = dict(owner='fixture', cases=[dict(rounds=[cell])],
+                verified_saved_preparations={'7': {'saved': 'saved-fixture'}})
+    legacy = dict(base, binding={'system':'H8'}, scope={'system':'H8', 'price_paths':1})
+    explicit = dict(base, binding={'system':'H6'}, scope={'system':'H6', 'price_paths':1},
+                    saved_preparation_export=archive)
+    for plan in (legacy, explicit):
+        with pytest.raises(ValueError, match='requires a declared OpenBLAS core'):
+            verify_startup_contract({'assets': assets}, plan, profiles)
+        verify_startup_contract(dict(assets=assets, openblas_coretype='HASWELL'), plan, profiles)
+        args = dict(source={'commit': 'a'*40}, assets=assets)
+        with pytest.raises(ValueError, match='requires a declared OpenBLAS core'):
+            hchain.preparation_request(plan, 'b'*64, 'signal', [['signal',0]], **args)
+        spec = hchain.preparation_request(plan, 'b'*64, 'signal', [['signal',0]],
+                                          openblas_coretype='HASWELL', **args)['preparation']
+        assert spec['runtime_requirements']['openblas_coretype'] == 'HASWELL'
+        assert 'declared_openblas_coretype' not in spec['runtime_requirements']
+        assert ('h8_saved_preparation_hashes' in spec) == (plan is legacy)
+
+
 def test_h6_saved_preparation_checks_archive_and_reconstructed_identity(tmp_path):
     from hashlib import sha256
     from trottertracks.rpe_hchain_scope import verify_startup_contract

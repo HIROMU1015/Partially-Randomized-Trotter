@@ -112,13 +112,15 @@ def verify_startup_contract(settings,plan,distributed):
             verify_scoped_index(plan, json.loads(raw), Path(settings['provider_root']), asset_files=assets['files'])
         elif settings.get('adaptive_kappa') is True:
             raise ValueError('Adaptive H4 κ needs a provider that binds new PR-DF requests beyond the fixed index')
-    core=declaration.get('openblas_coretype',settings.get('openblas_coretype'))
-    if plan['scope'].get('system')=='H8' and plan.get('verified_saved_preparations') and core is None:
-        raise ValueError('Fixed H8 startup requires a declared OpenBLAS core')
+    from .rpe_hchain_preparation_validation import declared_preparation_openblas_core, saved_preparation_archive
+
+    archive = saved_preparation_archive(plan)
+    core = settings.get('openblas_coretype')
+    declared_core = declared_preparation_openblas_core(plan, core, archive)
     if core is not None:
         from .rpe_preparation_worker import valid_openblas_core
-        if not valid_openblas_core(core,declaration.get('openblas_coretype')) or settings.get('openblas_coretype')!=core:
-            raise ValueError('Fixed PLAN and selected OpenBLAS core differ')
+        if not valid_openblas_core(core, declared_core):
+            raise ValueError('Unsupported fixed H-chain OpenBLAS core')
         profiles=distributed.get('preparation_profiles') or {}
         if not profiles:raise ValueError('Missing H-chain preparation profiles for fixed OpenBLAS core')
         allowed=(distributed.get('preparation_provider_hosts') or {}).get('HCHAIN_SCOPED',profiles.keys())
@@ -139,12 +141,11 @@ def verify_startup_contract(settings,plan,distributed):
     # The archived side of startup identity is fixed, so verify it once at
     # Start without invoking the numerical provider. Remote readiness still
     # checks the host's actual declared file bytes.
-    from .rpe_hchain_preparation_validation import saved_preparation_archive
-    from .rpe_preparation_worker import verify_saved_preparation_metadata
-
-    if archive := saved_preparation_archive(plan):
+    if archive:
+        from .rpe_preparation_worker import verify_saved_preparation_metadata
         assets = settings['assets']
-        verify_saved_preparation_metadata({'saved_preparation_export': archive},
+        verify_saved_preparation_metadata({'saved_preparation_export': archive,
+                                           'runtime_requirements': {'openblas_coretype': core}},
             {'hchain_assets': dict(path=assets['controller_path'], files=assets['files'])}, verify_file_hash=True)
 
 
