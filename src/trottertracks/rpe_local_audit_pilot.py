@@ -290,7 +290,11 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
             history.append((now, free))
         while history and now-history[0][0] > 65:
             history.popleft()
-    guard = needed_headroom(list(history))
+    # Node-wide free memory can look flat when an older task frees memory
+    # as a new one grows. Also account for measured growth of early starts.
+    early = [job for job in occupied if 'startup_rss_growth_bytes' in job]
+    guard = max(needed_headroom(list(history)),
+                PBS_MEMORY_FLOOR + sum(job['startup_rss_growth_bytes'] for job in early))
     cpus = resources.get('allowed_cpu_count') or 0
     measured_cpu = resources.get('observed_live_cpu_cores')
     preflight = [job for job in occupied if job.get(PHASED_Q3) in ('checking', 'ready')]
@@ -298,7 +302,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
                 if (job.get(PHASED_Q3) not in ('checking', 'ready')
                     and job['state'] in ('ASSIGNED', 'STARTING'))
                 or (job['state'] == 'RUNNING' and job.get('launch_observed') is False)]
-    account = starting if measured_cpu is not None else (
+    account = starting + early if measured_cpu is not None else (
         job for job in occupied if job.get(PHASED_Q3) not in ('checking', 'ready'))
     used_cpu = measured_cpu or 0
     for job in account:
@@ -313,7 +317,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
     demand = report['feedback'].get('live_headroom_ready', ())
     memory_window = max(1, (free-guard)//guard) if free is not None and free > guard else 0
     observed_wave = sum(1 for job in occupied if job.get('launch_observed') is True
-                        and job.get('recent_live_launch') is True)
+                        and job.get('recent_live_launch') is True and 'startup_rss_growth_bytes' not in job)
     # Grow the initial batch sublinearly with spare memory. Increase it as
     # recent starts become visible; keep all unfinished launches in the same
     # window even when they were assigned by separate polls.
@@ -395,6 +399,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
                   stage='PBS_LIVE_HEADROOM', reasons=[reason],
                   pbs_live_headroom=dict(jobs=chosen, free_bytes=free, guard_bytes=guard, occupied=count,
                                          launch_window=launch_window, pending_launches=len(starting),
+                                         early_observed_launches=len(early),
                                          preflight_pending=len(preflight), execute_permits=len(permits),
                                          observed_cpu_cores=measured_cpu, available_cpu=remaining_cpu,
                                          wait=None if chosen else reason,

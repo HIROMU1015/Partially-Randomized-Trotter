@@ -235,6 +235,46 @@ class EligibilityQueue(unittest.TestCase):
             f=ex._capacity_feedback('local',history=(0,0,0))
             self.assertEqual(f['ready_task_class_order'],['q3:low','q3:far','q3:near'])
 
+    def test_live_capacity_uses_published_proofs_without_another_poll(self):
+        from trottertracks import rpe_local_audit_pilot as pilot
+
+        allocation = dict(job_id='job.pbs', allocation_dir='/pbs/a', memory_bytes=350*pilot.GIB)
+        local = dict(host_id='local', prefetch_before_poll=True,
+                     **{pilot.UNIFIED: True, pilot.PBS_POLICY: allocation})
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], local_worker=local)
+        proposal = self.proposal('published-before-poll')
+        facts, = self.policy(ex, [(proposal, ['local'])]).values()
+        job = ex.for_method('METHOD')._enqueue(proposal, demand=True).job.name
+        proof = facts['local']
+        with patch.dict('os.environ', PBS_JOBID='job.pbs', RPE_PBS_Q3_ALLOCATION_DIR='/pbs/a'), patch.object(
+                ex, '_task_resource_class', return_value='q3:class'), patch.object(ex, '_declared_task_cpu', return_value=1), \
+                patch.object(ex, '_timing_queue'):
+            ex.rpc('/v1/poll', dict(host_id='local', source_sha=self.source, slots=0, capacity=0, observe_only=True,
+                    resource_report={'separate_task_resources': True}, native_readiness_checked_at={}))
+
+            def feedback():
+                return ex._capacity_feedback('local', history=(0, 0, 0))['live_headroom_ready']
+
+            def publish(fact):
+                return ex.rpc('/v1/readiness', dict(host_id='local', source_sha=self.source,
+                    observations={job: dict(checked_at=time.monotonic(), request_sha256=fact['request_sha256'],
+                                            facts=fact)}))
+
+            self.assertEqual(feedback(), [])
+            self.assertEqual(publish(dict(proof, request_sha256='old')), {'ok': True})
+            self.assertEqual(feedback(), [])
+            self.assertEqual(publish(proof), {'ok': True})
+            self.assertEqual([row['job'] for row in feedback()], [job])
+            later = time.monotonic() + C.NATIVE_READINESS_SECONDS + 1.
+            with patch.object(C.time, 'monotonic', return_value=later):
+                # An old poll must not renew an expired native proof.
+                ex.hosts['local']['host_fingerprints'] = {job: proof}
+                self.assertEqual(feedback(), [])
+                ex.rpc('/v1/poll', dict(host_id='local', source_sha=self.source, slots=0, capacity=0, observe_only=True,
+                    resource_report={'separate_task_resources': True}, host_fingerprints={job: proof}))
+                self.assertEqual([row['job'] for row in feedback()], [job])
+        self.assertEqual(ex.store.row(job)['state'], 'QUEUED')
+
     def test_prelaunch_failure_redispatches_once_with_same_reservation(self):
         self.check_prelaunch_failure_redispatch(generic=False)
 

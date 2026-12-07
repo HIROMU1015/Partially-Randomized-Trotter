@@ -1510,6 +1510,27 @@ def test_prior_keeper_session_end_releases_resources_without_retry(tmp_path):
     assert control.exit_evidence(attempt, dict(assignment, attempt_id='different'), profile, lambda *_:False) is None
 
 
+def test_live_startup_rss_requires_a_body_and_two_current_samples(tmp_path):
+    assignment = {'request': {'route': {'kind': 'preparation'}}}
+    rss = {'sampled_pids': 3, 'rss_bytes': 1000}
+    clock = {'clock_id': 'local-boot', 'monotonic': 1}
+    identity = (1, 2, 100., 'local-boot')
+    assert W.startup_rss_observation(tmp_path, assignment, rss, clock, identity, None) is None
+    (tmp_path/'JOB_STAGES.jsonl').write_text(json.dumps(dict(clock, event='PREPARATION_BODY_START')) + '\n')
+    assert W.startup_rss_observation(tmp_path, assignment, dict(rss, sampled_pids=2), clock, identity, None) is None
+    first = W.startup_rss_observation(tmp_path, assignment, rss, clock, identity, None)
+    assert first[3] is None
+    same = W.startup_rss_observation(tmp_path, assignment, rss, dict(clock, monotonic=1.1), identity, first)
+    assert same == first
+    second = W.startup_rss_observation(tmp_path, assignment, dict(rss, rss_bytes=1200),
+                                       dict(clock, monotonic=2), identity, first)
+    assert second[3] > 200
+    stale = W.startup_rss_observation(tmp_path, assignment, rss, dict(clock, monotonic=40), identity, second)
+    assert stale[3] is None
+    changed = W.startup_rss_observation(tmp_path, assignment, rss, clock, (1, 3, 100., 'local-boot'), first)
+    assert changed[3] is None
+
+
 def test_mailbox_readiness_reuses_resource_bounded_parallel_checker():
     challenges=[{'job_id':'a'},{'job_id':'b'},{'job_id':'c'}]
     profile={'host_id':'fixture'}

@@ -302,6 +302,14 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     assert alongside['launch_window'] == 3 and alongside['pending_launches'] == 1
     assert alongside['jobs'] == ['short', 'retry']
     assert offer(120, jobs=[starting]*3)['pbs_live_headroom']['wait'] == 'LIVE_STARTUP_OBSERVATION_WAIT'
+    early = dict(state='RUNNING', dp_workers=2, launch_observed=True, recent_live_launch=True,
+                 startup_rss_growth_bytes=0)
+    refill = offer(120, jobs=[starting, starting, early])['pbs_live_headroom']
+    assert refill['jobs'] == ['short'] and refill['launch_window'] == 3
+    assert refill['early_observed_launches'] == 1 and refill['pending_launches'] == 2
+    growth = dict(early, startup_rss_growth_bytes=115*Pilot.GIB)
+    assert offer(120, jobs=[growth])['pbs_live_headroom']['wait'] == 'LIVE_MEMORY_HEADROOM_WAIT'
+    assert offer(120, jobs=[early], used=18)['pbs_live_headroom']['wait'] == 'CPU_CAPACITY_WAIT'
     assert offer(120, jobs=[starting], used=18)['pbs_live_headroom']['wait'] == 'CPU_CAPACITY_WAIT'
     assert offer(120, jobs=[dict(starting, observed_cpu_cores=2)], used=18)['slots'] == 1
     assert offer(120, jobs=[starting], observed_free=140)['pbs_live_headroom']['wait'] == 'LIVE_MEMORY_HEADROOM_WAIT'

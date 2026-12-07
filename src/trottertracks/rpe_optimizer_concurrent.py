@@ -4405,8 +4405,12 @@ class DistributedExecutor(ConcurrentExecutor):
         surplus_class_order = []
         pending_surplus_class_order = []
         observed = self.hosts.get(host, {})
-        fingerprints = observed.get('host_fingerprints') or {}
         rejected = observed.get('readiness_errors') or {}
+        # Native workers publish checks independently of acquisition. Use
+        # their current proofs for the next offer, just as the claim does.
+        native = unified and observed.get('native_readiness') is True
+        fingerprints = ({job: facts for job, facts in self._native_worker_facts().items()
+                         if job not in rejected} if native else observed.get('host_fingerprints') or {})
         admission = observed.get('host_admission') or {}
         storage = (observed.get('resource_report') or {}).get('storage') or {}
         can_plan = (admission.get('accepting', True) and admission.get('max_slots') != 0
@@ -4495,6 +4499,8 @@ class DistributedExecutor(ConcurrentExecutor):
             eligibility = row['eligibility'] or {}
             fresh = self.store.eligible(row['request'], row['eligibility'], host, fingerprints, row['job_id'],
                                         request_sha256=row['request_sha256'])
+            if native and row['eligibility'] is not None and fresh:
+                fresh = fingerprints[row['job_id']]['request_sha256'] == row['request_sha256']
             live_fit = self._fits_host_preparation_forecast(host, row, live=True)
             storage_fit = not storage or self._fits_preparation_storage(
                 report, self._preparation_forecast(host, row), reserved_storage)
@@ -7697,6 +7703,7 @@ class DistributedExecutor(ConcurrentExecutor):
                                    owned_at_offer=[row['attempt_id'] for row in self._resource_owners(host, owned, value.get('resource_report'))],
                                    resource_report=value.get('resource_report'),
                                    live_reselection=live_budget is not None,
+                                   native_readiness=native_readiness,
                                    cached_prefixes=value.get('cached_prefixes', []),
                                    host_fingerprints=fingerprints, readiness_errors=value.get('readiness_errors'))
             s.cv.notify_all()

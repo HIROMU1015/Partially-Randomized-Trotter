@@ -259,6 +259,34 @@ def q3_resource_state(attempt, state, assignment):
     return 'EXITED'
 
 
+def startup_rss_observation(attempt, assignment, sample, observed, identity, previous):
+    """Use distinct samples of the executing body, with a fresh growth margin."""
+    preparation = Preparation.is_preparation(assignment)
+    # The preparation body is a child of the adapter. The Q3 body can run
+    # inside the adapter, but the supervisor alone never qualifies.
+    if sample.get('sampled_pids', 0) < (3 if preparation else 2):
+        return None
+    when, rss = observed['monotonic'], sample['rss_bytes']
+    if previous is not None and previous[0] == identity:
+        _, then, previous_rss, growth = previous
+        elapsed = when - then
+        if 0 <= elapsed < AuditPilot.MONITOR_INTERVAL:
+            return previous
+        if AuditPilot.MONITOR_INTERVAL <= elapsed <= Resources.PSS_SAMPLE_MAX_AGE:
+            margin = AuditPilot.needed_headroom([(then, -previous_rss), (when, -rss)]) - AuditPilot.PBS_MEMORY_FLOOR
+            return identity, when, rss, max(growth or 0, margin)
+    stages, start = (('JOB_STAGES.jsonl', 'PREPARATION_BODY_START') if preparation
+                     else ('Q3_BODY_TIMING.jsonl', 'Q3_BODY_START'))
+    try:
+        if any(row.get('event') == start and row.get('clock_id') == observed['clock_id']
+               and type(row.get('monotonic')) in (int, float) and row['monotonic'] <= when
+               for row in timing_read(attempt/stages, expand_queue=False)):
+            return identity, when, rss, None
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
 def event(profile, name, **detail):
     value = dict(stamp(), event=name, host_id=profile['host_id'], **detail)
     path = Path(profile['work_dir']) / 'WORKER_EVENTS.jsonl'
@@ -1055,6 +1083,7 @@ class Worker:
                   overlap_offered_slots=(report.get('pbs_overlap_pilot') or {}).get('slots', 0),
                   **({'live_launch_window': headroom['launch_window'],
                       'live_launches_pending': headroom['pending_launches'],
+                      'live_launches_observed_early': headroom.get('early_observed_launches', 0),
                       'live_preflight_pending': headroom.get('preflight_pending', 0),
                       'live_execute_permits': headroom.get('execute_permits', 0),
                       'live_offered_slots': report['slots']} if headroom else {}),
@@ -1326,6 +1355,8 @@ class Worker:
         jobs = []
         preparation_observations = []
         unified = AuditPilot.unified_binding(self.profile) is not None
+        previous_startup_rss = getattr(self, '_live_startup_rss', {})
+        startup_rss = {}
         phased_q3 = unified and getattr(self, '_native_launch', None) is not None
         ready_to_execute = {}
         background_pss = unified and getattr(self, '_native_pss_sampling', None) is not None
@@ -1447,12 +1478,24 @@ class Worker:
                 age = time.time()-epoch if type(epoch) in (int, float) else 0
                 job['launch_observed'] = bool(sample['rss_bytes'] and age >= PBSAttempt.STOP_GRACE_SECONDS)
                 job['recent_live_launch'] = 0 <= age < 3*PBSAttempt.STOP_GRACE_SECONDS
+                if (type(epoch) in (int, float) and 0 <= age < PBSAttempt.STOP_GRACE_SECONDS
+                        and pid is not None and launch.get('supervisor_pid') == pid
+                        and type(launch.get('pid')) is int and launch['pid'] > 0
+                        and sample['rss_bytes'] > 0 and sample.get('cpu_sample_consistent') is True):
+                    identity = (pid, launch['pid'], epoch, observed['clock_id'])
+                    point = startup_rss_observation(attempt, assignment, sample, observed, identity,
+                                                    previous_startup_rss.get(attempt))
+                    if point is not None:
+                        startup_rss[attempt] = point
+                        if point[3] is not None:
+                            job.update(launch_observed=True, startup_rss_growth_bytes=point[3])
             jobs.append(job)
             observation = Resources.owned_preparation_observation(attempt, assignment, saved, peak, memory_sample=job)
             if observation is not None:
                 if observation.get('completed') is True and job.get('measurement_host'):
                     self._bind_observation_host(observation,job['measurement_host'])
                 preparation_observations.append(observation)
+        self._live_startup_rss = startup_rss
         jobs.extend(getattr(self,'_terminal_class_resources',self._terminal_resources).values())
         preparation_observations.extend(self._terminal_preparation_observations.values())
         feedback_path = self.capacity_state_dir / 'CAPACITY_FEEDBACK.json'
