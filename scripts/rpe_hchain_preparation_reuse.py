@@ -26,10 +26,10 @@ PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort","pr_df
              "verified_saved_preparations","saved_preparation_export","provider_contract","price_input_sources",
              "preparation_validation","startup_git_inputs","signal_backend")
 
-# This update removes an extra diagnostic and checks the existing RTE law
-# before division. Successful propagation uses the same operations and inputs.
-# Bind both sides so a later numerical revision must establish its own reuse.
-SIGNAL_DIAGNOSTIC_UPDATE = {
+# Accepted signals retain their original bytes and fixed scientific SOURCE.
+# These digests cover the diagnostic and sparse startup changes. Bind the
+# destination as well so a later revision must establish its own compatibility.
+SIGNAL_ADAPTER_COMPATIBLE_DIGESTS = {
     SIGNAL_ENGINE_FILE: (
         '6119c51d47283e758e1351a0f3a58dec25af1a25b00230f9f6a903ade33ccd25',
         '5c8fac6e9f79f0f141c113af98f80f008a940d8ddfd0ae851151bb167672a1a6',
@@ -41,12 +41,26 @@ SIGNAL_DIAGNOSTIC_UPDATE = {
     'src/trottertracks/pr_rpe_signal_provider.py': (
         '6b12ac3b5700b8487fb3bf379dd4ccbde865ae896139547d77d7183ae719fadc',
         'fbd14b407b5771940768d45a942e9d7a9987a5388c9351c65c6ff93a7c40154d',
+        'e71aeaf9f5c9208967f52d926609440f298c9aa421233c2aa2371b8272c58280',
+    ),
+    'src/trottertracks/baseline_signal_numerics.py': (
+        'b1119edd28a6c6d25cc5bdc56952a1adf7fc1c52b559752e6b522a8388587e1f',
+        '6dc71eb463fc86fd46cac0d2c61242a0599bc50c496e00580ab88f99c822ef21',
+    ),
+    'src/trottertracks/pr_df_descriptor_extension.py': (
+        'fccb20a4f1743e7e5727a578a4ce0ea3cd83d8afcc082218c8203ab2e31d969f',
+        '41a70f30b705dbe88adaaad3d540405dc3f0dc75cb2d4f58f4a7bd65bda4115f',
+    ),
+    'src/trottertracks/rpe_h4_raw_inputs.py': (
+        '4c96f28ea2687f34e3fda6fdca26c22b4bac60f5d2453e9ffea032c516fd74e1',
+        '05daa4d546bc0de3862d1de037cc6ff0fb3fce8f28ef56cd335fcec7a56f0153',
     ),
 }
 
 
 def _signal_adapter_matches(name, previous, current):
-    return previous == current or (previous, current) == SIGNAL_DIAGNOSTIC_UPDATE.get(name)
+    compatible = SIGNAL_ADAPTER_COMPATIBLE_DIGESTS.get(name, ())
+    return previous == current or (bool(compatible) and current == compatible[-1] and previous in compatible[:-1])
 
 
 def _read(path):

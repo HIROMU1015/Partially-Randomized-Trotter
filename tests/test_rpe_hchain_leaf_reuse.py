@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from rpe_hchain_preparation_reuse import SIGNAL_DIAGNOSTIC_UPDATE, reuse_prior_leaves
+from rpe_hchain_preparation_reuse import SIGNAL_ADAPTER_COMPATIBLE_DIGESTS, reuse_prior_leaves
 from rpe_hchain_reporting import intermediate_report
 from run_rpe_hchain_preparation import preparation_request
 from trottertracks.rpe_hchain_preparation_validation import SIGNAL_RANGE_HOLD, bind_plan, legacy_preparation_declarations
@@ -123,7 +123,7 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
                 elif status == 'missing':
                     files.pop(protected_file)
                 elif status == 'diagnostic_predecessor':
-                    files.update({name: previous for name, (previous, _) in SIGNAL_DIAGNOSTIC_UPDATE.items()
+                    files.update({name: hashes[0] for name, hashes in SIGNAL_ADAPTER_COMPATIBLE_DIGESTS.items()
                                   if name in files})
             if legacy_imports:prep['runtime_requirements']['imports']=['numpy']
             req_sha=digest(request)

@@ -231,27 +231,21 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
 
 
 def prepared_signal_inputs(provider, run, plan, case):
-    from trottertracks.rpe_df_closure_screening import closure_observation, recorded_closure
+    from trottertracks.rpe_df_closure_screening import recorded_closure
+    from trottertracks.rpe_h4_raw_inputs import q3_signal_provenance
     from trottertracks.rpe_method_optimizer import enc
 
     cid, method = case['id'], case['method']
     horizon = case.get('M', plan['scope']['M'])
     provider_contract = declared_provider_contract(plan['binding'], plan.get('provider_contract'))
-    recipe = EVALUATION.signal_recipe(provider_contract or {}, method)
     h = float(exact_price(plan['scope']['h']))
     signals, rounds, closure = [], [], {}
     for cell in case['rounds']:
         raw = provider.read(run / 'signals' / (cell['id'] + '.json'))
-        if raw['owner'] != plan['owner'] or raw['candidate'] != cell:
+        if raw['owner'] != plan['owner']:
             raise ValueError('Scoped signal belongs to a different physical schedule')
-        validate_raw_mean(raw['signal']['raw'])
-        if recipe or raw.get('recipe') in EVALUATION.EXPLORATORY_SIGNAL_RECIPES.values():
-            if (recipe != raw.get('recipe') or raw.get('status') != 'EXPLORATORY_RAW_MEAN'
-                    or raw.get('m') != cell['m'] or set(raw['signal']) != {'raw'}):
-                raise ValueError('Invalid H4 exploratory raw signal receipt')
-            if method == 'PR_DF' and (raw.get('raw_corrected_independent_propagation') is not False
-                    or raw.get('signal_closure') != closure_observation()):
-                raise ValueError('Invalid H4 exploratory raw signal receipt')
+        EVALUATION.validate_prepared_signal(raw, cell)
+        provenance = q3_signal_provenance(raw, cell, provider_contract or {}, method)
         if method == 'PR_DF':
             closure[str(cell['m'])] = recorded_closure(raw)
             if closure[str(cell['m'])]['status'] not in ('UNMEASURED', 'WITHIN_STRICT_TOLERANCE'):
@@ -259,10 +253,7 @@ def prepared_signal_inputs(provider, run, plan, case):
         signal_row = dict(m=cell['m'], candidate=cell, signal=raw['signal'])
         if (diagnostics := raw.get('signal_diagnostics')) and diagnostics.get('head_unitarity_exceeds_tolerance'):
             signal_row['signal_diagnostics'] = diagnostics
-        if 'scoped_request' in raw:
-            if method != 'PR_DF' or not (provider_contract or {}).get('h4_scoped_pr_df_requests'):
-                raise ValueError('Unexpected H4 scoped PR-DF signal receipt')
-            signal_row['scoped_request'] = raw['scoped_request']
+        signal_row.update(provenance)
         signals.append(signal_row)
         rounds.append(dict(m=cell['m'], q_PF=cell['q'], R_outer=cell['R_outer'],
                            actual_delta_pf=cell['actual_step']))

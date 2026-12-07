@@ -97,8 +97,10 @@ def entry(root,locator,base_class,*,runtime=None):
     return result
 
 
-def context(root,config,locator,provider,*,path_for=None):
+def context(root,config,locator,provider,*,path_for=None,sparse_snapshot=None):
     """Relocate saved-H inputs while preserving supplied or saved tail SOURCE."""
+    import importlib
+
     if path_for is None:
         from trottertracks.rpe_preparation_paths import resolve
         path_for = resolve
@@ -108,9 +110,6 @@ def context(root,config,locator,provider,*,path_for=None):
         if split['lambda_source']!=locator:raise ValueError('Configuration does not bind supplied DF descriptor')
         value=split['lambda_R'];lam=Fraction(value['numerator'],value['denominator'])if isinstance(value,dict)else Fraction(value)
         if lam!=Fraction(descriptor['lambda_R']):raise ValueError('Configuration DF lambda differs')
-    # Relative module namespace is the fixed provider's own namespace.
-    import importlib
-    completion=importlib.import_module(provider.__package__+'.h4_pr_rmse_completion')
     index=read(root,INDEX)
     saved=index['T20_reference_files']['H4']
     inputs=index['saved_inputs']['H4']['inputs']
@@ -138,6 +137,17 @@ def context(root,config,locator,provider,*,path_for=None):
     else:
         tail_source=deepcopy(locator)
         context_source=dict(saved_index=INDEX,descriptor=locator,descriptor_execution_source=document['execution_source'])
+    tails={config['spec']['L_D']:dict(descriptor,source=tail_source)}
+    if sparse_snapshot is not None:
+        loaded = sparse_snapshot()
+        receipt = json.loads(Path(inputs['H4_tol_receipt.json']['path']).read_bytes())
+        result = provider.make_context(loaded.matrices, loaded.state, loaded.ham.constant, tails,
+            binding=config['spec']['binding'], source=context_source, sparse=True)
+        result.state_metadata = {key: receipt[key] for key in ('state_energy', 'state_residual')}
+        return result
+
+    # Relative module namespace is the fixed provider's own namespace.
+    completion=importlib.import_module(provider.__package__+'.h4_pr_rmse_completion')
     load_context=completion.load_context
     if relocated:
         # Pass relocated packet paths to the existing frozen loader. Its
@@ -149,7 +159,6 @@ def context(root,config,locator,provider,*,path_for=None):
         )
         load_context=FunctionType(load_context.__code__,namespace)
     loaded,state_metadata=load_context(root,original['binding'])
-    tails={config['spec']['L_D']:dict(descriptor,source=tail_source)}
     result=provider.make_context(loaded.matrices,loaded.state,loaded.ham.constant,tails,
         binding=config['spec']['binding'],source=context_source)
     result.state_metadata=state_metadata

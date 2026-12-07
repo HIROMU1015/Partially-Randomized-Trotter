@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path, PurePosixPath
 import re
+from types import SimpleNamespace
 
 from .rpe_hchain_mapper import _frac
 from .rpe_q3_evaluation import EXPLORATORY_PF_RECIPE, EXPLORATORY_RAW_RECIPE, scoped_horizon
@@ -12,6 +13,27 @@ from .rpe_q3_evaluation import EXPLORATORY_PF_RECIPE, EXPLORATORY_RAW_RECIPE, sc
 H4_B0I_SCALAR_SOURCE = '5e6f9fd214631f7ce92fad0e9c0d273dfb479533'
 REQUEST_INDEX = 'H4_SIGNAL_REQUESTS.json'
 SCOPED_REQUEST = 'H4_SCOPED_PR_DF_SIGNAL_V1'
+
+
+def q3_signal_provenance(receipt, cell, contract, method):
+    """Check H4's historical receipt fields at the shared Q3 input boundary."""
+    from .rpe_df_closure_screening import closure_observation
+    from .rpe_q3_evaluation import EXPLORATORY_SIGNAL_RECIPES, signal_recipe
+
+    recipe = signal_recipe(contract, method)
+    if recipe or receipt.get('recipe') in EXPLORATORY_SIGNAL_RECIPES.values():
+        if (recipe != receipt.get('recipe') or receipt.get('status') != 'EXPLORATORY_RAW_MEAN'
+                or receipt.get('m') != cell['m'] or set(receipt['signal']) != {'raw'}):
+            raise ValueError('Invalid H4 exploratory raw signal receipt')
+        if method == 'PR_DF' and (receipt.get('raw_corrected_independent_propagation') is not False
+                or receipt.get('signal_closure') != closure_observation()):
+            raise ValueError('Invalid H4 exploratory raw signal receipt')
+    if 'scoped_request' in receipt:
+        if method != 'PR_DF' or not contract.get('h4_scoped_pr_df_requests'):
+            raise ValueError('Unexpected H4 scoped PR-DF signal receipt')
+        return {'scoped_request': receipt['scoped_request']}
+    return {}
+
 
 def signal_index_name(value):
     if (not isinstance(value, str) or not value or PurePosixPath(value).name != value
@@ -140,8 +162,11 @@ def verify_scoped_index(plan, index, root, *, asset_files=None):
 class FixedH4RawInputs:
     """Load one saved context per prefix and original tail descriptor."""
 
-    def __init__(self, root, assets, binding, index_name=None, *, lambdas=None, terminal_round=False):
+    def __init__(self, root, assets, binding, index_name=None, *, lambdas=None, terminal_round=False,
+                 sparse_blocks=None):
         self.root, self.assets, self.binding = root, Path(assets), binding
+        self.sparse_blocks = sparse_blocks
+        self.sparse_snapshot = None
         self.pf_context = None
         self.pf_scalar_prefixes = set()
         self.df_contexts = {}
@@ -162,18 +187,29 @@ class FixedH4RawInputs:
     def asset_path(self, original):
         return self.assets / Path(original).name
 
-    def _df_context(self, config, tail):
+    def _load_sparse_snapshot(self):
+        from .baseline_signal_numerics import load_h4_snapshot
+
+        if self.sparse_snapshot is None:
+            ham, sector, state, metadata = load_h4_snapshot(self.root, self.binding, path_for=self.asset_path)
+            matrices = tuple(self.sparse_blocks(ham.one_body, ham.g_matrices, ham.lambdas, sector.basis_indices))
+            self.sparse_snapshot = SimpleNamespace(ham=ham, state=state, matrices=matrices, metadata=metadata)
+        return self.sparse_snapshot
+
+    def _df_context(self, config, tail, *, scoped=False):
         from . import pr_df_descriptor_extension as descriptor, pr_rpe_signal_provider as provider
 
         spec = config['spec']
-        key = json.dumps([spec['L_D'], spec['split'], tail], sort_keys=True)
+        sparse = scoped and self.sparse_blocks is not None
+        key = json.dumps([spec['L_D'], spec['split'], tail, sparse], sort_keys=True)
         if key not in self.df_contexts:
             loader = provider
             if spec['L_D'] == 0 and spec['split'].get('one_body_policy') == 'DETERMINISTIC':
                 from .pr_df_max_width import enable_endpoint
                 loader = enable_endpoint(provider)
+            options = {'sparse_snapshot': self._load_sparse_snapshot} if sparse else {}
             self.df_contexts[key] = descriptor.context(self.root, config, tail, loader,
-                                                        path_for=self.asset_path)
+                                                        path_for=self.asset_path, **options)
         return self.df_contexts[key]
 
     def _scoped_prefix(self, prefix):
@@ -202,7 +238,7 @@ class FixedH4RawInputs:
                                          else {'binding_template': source['prototype']}),
                    prefix_configuration_id=config['id'],
                    tail_descriptor=source.get('tail_descriptor'))
-        return self._df_context(config, source.get('tail_descriptor')), job
+        return self._df_context(config, source.get('tail_descriptor'), scoped=True), job
 
     def __call__(self, cell):
         if cell['method'] == 'PR':
@@ -241,10 +277,19 @@ class FixedH4RawInputs:
             return self._df_context(config, tail), row['job']
 
         if self.pf_context is None:
-            from . import baseline_signal_numerics as pf
+            if self.sparse_blocks is None:
+                from . import baseline_signal_numerics as pf
 
-            saved, binding, metadata = pf.load_shared_h4(self.root, self.binding, path_for=self.asset_path)
-            self.pf_context = pf.Context(self.root, saved, binding, metadata)
+                saved, binding, metadata = pf.load_shared_h4(self.root, self.binding, path_for=self.asset_path)
+                self.pf_context = pf.Context(self.root, saved, binding, metadata)
+            else:
+                from .pr_rpe_signal_provider import make_context
+
+                saved = self._load_sparse_snapshot()
+                self.pf_context = make_context(saved.matrices, saved.state, saved.ham.constant, {},
+                    binding=self.binding, source=saved.metadata['source'], sparse=True)
+                self.pf_context.tail_scalars = {}
+                self.pf_context.tail_scalar = self.pf_context.tail_scalars.__getitem__
         prefix = cell['prefix']
         if cell['method'] == 'B0I' and prefix not in self.pf_scalar_prefixes:
             from .pr_df_descriptor_extension import read

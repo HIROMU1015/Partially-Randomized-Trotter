@@ -27,7 +27,7 @@ def numerical_recipe(source):
         finite_RTE=RECIPE,sampling=False)
 
 
-def make_context(matrices, state, constant, tails, *, binding, source):
+def make_context(matrices, state, constant, tails, *, binding, source, sparse=False):
     """Supplied saved/fictional arrays only. Never generate H/state/tail norms."""
     import numpy as np
     if not source or len(matrices)!=binding['rank']+1:
@@ -35,21 +35,34 @@ def make_context(matrices, state, constant, tails, *, binding, source):
     state=np.array(state,dtype=np.complex128,copy=True)
     if state.ndim!=1 or not np.isfinite(state).all() or abs(np.linalg.norm(state)-1)>1e-12:
         raise ValueError('Finite normalized supplied state required; no renormalization')
-    blocks=tuple(np.array(a,dtype=np.complex128,copy=True) for a in matrices)
+    shape = (len(state), len(state))
+    if sparse:
+        from scipy.sparse import csr_matrix, eye
+
+        blocks = tuple(csr_matrix(a, dtype=np.complex128) for a in matrices)
+        zero, unit = csr_matrix(shape, dtype=complex), eye(len(state), dtype=complex, format='csr')
+    else:
+        blocks=tuple(np.array(a,dtype=np.complex128,copy=True) for a in matrices)
+        zero, unit = np.zeros(shape, dtype=complex), np.eye(len(state))
     if not math.isfinite(constant):raise ValueError('Finite saved scalar required')
     for a in blocks:
-        if (a.shape!=(len(state),len(state)) or not np.isfinite(a).all()
-                or np.linalg.norm(a-a.conj().T,'fro')>1e-9):
+        if a.shape != shape or not np.isfinite(a.data if sparse else a).all():
             raise ValueError('Finite saved Hermitian blocks required; no symmetrization')
-        a.setflags(write=False)
+        skew = a - a.conj().T
+        error = np.linalg.norm(skew.data) if sparse else np.linalg.norm(skew, 'fro')
+        if error > 1e-9:
+            raise ValueError('Finite saved Hermitian blocks required; no symmetrization')
+        if not sparse:
+            a.setflags(write=False)
     state.setflags(write=False)
     descriptors=deepcopy(tails)
     for prefix,t in descriptors.items():
         if (type(prefix) is not int or not 1<=prefix<binding['rank'] or not t.get('source')
                 or not math.isfinite(t['scalar']) or not math.isfinite(t['lambda_R']) or t['lambda_R']<=0):
             raise ValueError('Explicit prefix-specific scalar/lambda SOURCE required')
-        t['matrix']=sum(blocks[prefix+1:],np.zeros_like(blocks[0]))-t['scalar']*np.eye(len(state))
-        t['matrix'].setflags(write=False)
+        t['matrix']=sum(blocks[prefix+1:],zero)-t['scalar']*unit
+        if not sparse:
+            t['matrix'].setflags(write=False)
     return SimpleNamespace(matrices=blocks,state=state,constant=float(constant),tails=descriptors,
         binding=deepcopy(binding),source=deepcopy(source),heads={},exact_tails={},macros={})
 

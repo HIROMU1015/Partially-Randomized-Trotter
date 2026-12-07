@@ -445,6 +445,8 @@ def declared_signal(provider, contract, inputs, cell, *, propagation=None):
         from importlib import import_module
         evaluator = import_module(h4_raw_adapter().__package__ + '.pr_rpe_signal_provider')
         context, job = inputs(cell)
+        if propagation is not None and job.get('kind') != h4_raw_adapter().SCOPED_REQUEST:
+            options = {}
         evaluate, arguments = evaluator.scoped_exploratory_signal, (context, job, cell)
     elif cell['method'] in ('FULL', 'B0I') and contract.get('pf_signal_recipe'):
         from importlib import import_module
@@ -723,8 +725,9 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                 lambdas = state.lambdas if contract.get('h4_scoped_pr_df_requests') is True else None
                 adapter = h4_raw_adapter()
                 M = plan['scope']['M']
+                sparse_blocks = startup_engine.sparse_blocks if raw_propagation_mode == 'state_vector' else None
                 inputs = adapter.FixedH4RawInputs(source_root, assets, plan['binding'], index, lambdas=lambdas,
-                    terminal_round=M == 13 and adapter.scoped_horizon(M, contract))
+                    terminal_round=M == 13 and adapter.scoped_horizon(M, contract), sparse_blocks=sparse_blocks)
                 for cell in cells:
                     if ((cell['method'] == 'PR' and index)
                             or (cell['method'] in ('FULL', 'B0I') and contract.get('pf_signal_recipe'))):

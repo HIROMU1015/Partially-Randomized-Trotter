@@ -47,8 +47,8 @@ def kernels(root):
     return SimpleNamespace(**scope)
 
 
-def load_shared_h4(root, binding, *, path_for=None):
-    """Same frozen saved-snapshot loader/matrix constructor as A; no prepare/N.
+def load_h4_snapshot(root, binding, *, path_for=None):
+    """Open the frozen snapshot without assembling the sector matrices.
 
     Only called by explicit execute, never by planning. Reuses array/hash/state
     checks, reads original inputs without writing or rebuilding the state/H.
@@ -81,8 +81,14 @@ def load_shared_h4(root, binding, *, path_for=None):
         tol_receipt=inputs['H4_tol_receipt.json']['path'])))
     if ham.n_blocks != 10 or ham.n_qubits != 8 or len(state) != 36:
         raise ValueError('H4 DF10/sector saved layout required')
+    return ham, sector, state, dict(prefixes=meta['prefixes'], source=dict(index=INDEX, inputs=inputs, context=spec))
+
+
+def load_shared_h4(root, binding, *, path_for=None):
+    """Same frozen saved-snapshot loader/matrix constructor as A; no prepare/N."""
+    ham, sector, state, metadata = load_h4_snapshot(root, binding, path_for=path_for)
     saved = kernels(str(root)).make_context(ham, sector, state, {})
-    return saved, deepcopy(binding), dict(prefixes=meta['prefixes'], source=dict(index=INDEX, inputs=inputs, context=spec))
+    return saved, deepcopy(binding), metadata
 
 
 class Context:

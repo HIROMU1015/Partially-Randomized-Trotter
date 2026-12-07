@@ -506,6 +506,145 @@ def test_h4_raw_pf_worker_reuses_the_fixed_signal_and_q3_intake(tmp_path, monkey
     assert retained['signal'] == round_result['signal']
 
 
+def test_h4_shared_sparse_blocks_feed_pf_and_scoped_pr_q3(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from functools import partial
+
+    import numpy as np
+    from scipy.sparse import isspmatrix_csr
+    from h46_new2_core import occupation_one_body
+    from run_rpe_hchain_preparation import run as prepare
+    from test_rpe_large_shot_bounds import FIXTURE
+    from trottertracks import baseline_signal_numerics as pf, pr_df_descriptor_extension as descriptor
+    from trottertracks import pr_rpe_signal_provider as pr
+    from trottertracks import rpe_hchain_signal, rpe_hchain_signal_primitives
+    from trottertracks.pf_pr_rpe_pipeline import structure
+    from trottertracks.rpe_h4_raw_inputs import REQUEST_INDEX, exploratory_plan, H4_B0I_SCALAR_SOURCE
+    from trottertracks.rpe_hchain_signal import EARLY_SIGNAL_STARTUP
+
+    binding = dict(system='H4', rank=2)
+    scope = dict(system='H4', M=0, h=.25)
+    one_body = np.array([[.12, .08 + .09j], [.08 - .09j, -.05]])
+    fragments = np.array([[[.36, -.17], [-.17, .1]], [[.21, .13], [.13, .16]]])
+    ham = SimpleNamespace(one_body=one_body, g_matrices=fragments, lambdas=[.7, .9], constant=.08)
+    sector = SimpleNamespace(basis_indices=[1, 2])
+    state = np.array([1., 1j]) / np.sqrt(2)
+    snapshot = tmp_path/'tol_only_snapshot.npz'
+    np.savez(snapshot, sector_state_vector=state, one_body=one_body, g_matrices=fragments)
+    scalar, lam = .12, .5
+    prefix, prefix_record = '1', dict(scalar=scalar, lambda_R=lam)
+    saved = tmp_path/'H4_context.json'
+    saved_sha = write(saved, dict(binding=binding, prefixes={prefix: prefix_record}))
+    receipt_path = tmp_path/'H4_tol_receipt.json'
+    write(receipt_path, dict(state_energy=-.1, state_residual=0))
+    tail_source = dict(index=descriptor.INDEX, context_sha256=saved_sha, selector=['prefixes', prefix])
+    loc = dict(commit='a'*40, path='fixed/configuration.json')
+    split = dict(L_D=1, randomized_scope='TAIL_AFTER_PREFIX', deterministic_scope='PREFIX',
+                 lambda_R=lam, lambda_source=tail_source)
+    law = dict(model='ideal_finite_RTE_law', source={'fixture': 'law'})
+    cfg = dict(schema='PR_RPE_RMSE_V2', id='fixed-prefix',
+               spec=dict(binding=binding, L_D=1, method='PR', split=split, law=law))
+    index_source = dict(T20_reference_files={'H4': dict(path=str(saved), sha256=saved_sha)},
+        saved_inputs={'H4': dict(inputs={'H4_tol_receipt.json': dict(path=str(receipt_path))})})
+
+    def saved_document(_, locator):
+        if locator == loc:
+            return cfg
+        if locator == descriptor.INDEX:
+            return deepcopy(index_source)
+        if locator['commit'] == H4_B0I_SCALAR_SOURCE:
+            return scalar
+        return dict(binding=binding)
+
+    monkeypatch.setattr(descriptor, 'read', saved_document)
+    opened = []
+
+    def read_snapshot(root, selected, *, path_for):
+        assert selected == binding and path_for('/old/tol_only_snapshot.npz') == snapshot
+        opened.append(snapshot)
+        return ham, sector, state, dict(source={'fixed': 'fixture'})
+
+    monkeypatch.setattr(pf, 'load_h4_snapshot', read_snapshot)
+    dense_blocks = [occupation_one_body(one_body, sector)]
+    for weight, fragment in zip(ham.lambdas, fragments, strict=True):
+        block = occupation_one_body(fragment, sector)
+        dense_blocks.append(weight * (block @ block))
+    original = descriptor.context
+
+    def df_context(root, config, tail, provider, *, path_for, sparse_snapshot=None):
+        assert sparse_snapshot is not None, 'Sparse PR-DF called the dense snapshot loader'
+        context = original(root, config, tail, provider, path_for=path_for, sparse_snapshot=sparse_snapshot)
+        assert all(isspmatrix_csr(block) for block in context.matrices)
+        assert isspmatrix_csr(context.tails[1]['matrix'])
+        for sparse, dense in zip(context.matrices, dense_blocks, strict=True):
+            assert np.allclose(sparse.toarray(), dense, atol=1e-15, rtol=0)
+        return context
+
+    monkeypatch.setattr(descriptor, 'context', df_context)
+    cases = []
+    for name, method, prefix_num in [('FULL_PF', 'FULL', 2), ('TRUNCATED_PF', 'B0I', 1), ('PR_DF', 'PR', 1)]:
+        randomized = method == 'PR'
+        cell = dict(id=name, m=0, system='H4', method=method, prefix=prefix_num, formula='4th',
+                    q=2, T=.25, delta=.125, actual_step=.125, R_outer=12 if randomized else None,
+                    K=2 if randomized else None)
+        cases.append(dict(id=f'case-{name}', method=name, formula=cell['formula'], prefix=prefix_num,
+                          rounds=[cell], width_over_h=1, K=cell['K'], kappa=1 if randomized else None))
+    plan = dict(cases=cases, owner='fixture', binding=binding, scope=scope, target=-.1, compiler='fixture',
+                adaptive_kappa_mapper={prefix: lam},
+                provider_contract=dict(system='H4', rank=2, packages=dict(numpy='test', qiskit='test')))
+    plan, index = exploratory_plan(plan, {}, prefix_inputs={prefix: {'configuration': loc}})
+    write(tmp_path/REQUEST_INDEX, index)
+    startup = SimpleNamespace(binding=binding, target=plan['target'], compiler=plan['compiler'],
+                              cases=cases, lambdas={1: lam})
+    provider = SimpleNamespace(startup=lambda *_: startup, __file__=__file__, write=write, retain=write,
+                               read=hchain.read, sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
+    plan['signal_backend'] = dict(mode='state_vector', shared_primitives=True, spectral_tail=False,
+                                 startup=dict(rule=EARLY_SIGNAL_STARTUP, dense_working_bytes=1024))
+    prepare(plan, 'signal', [(case['rounds'][0]['id'], 0) for case in cases], tmp_path, tmp_path, provider)
+    assert len(opened) == 1
+    dense = pr.make_context(dense_blocks, state, ham.constant,
+                            {1: dict(prefix_record, source=tail_source)}, binding=binding, source={'fixture': 'dense'})
+    pf_dense = pf.Context(ROOT, SimpleNamespace(state=state, matrices=dense_blocks, ham=ham),
+                          binding, dict(prefixes={prefix: prefix_record}))
+    propagation = partial(rpe_hchain_signal.fixed_raw_propagation, 'dense', rpe_hchain_signal_primitives)
+    compare_q3 = (FIXTURE/'src/trottertracks/rpe_total_risk.py').is_file()
+    dense_run = tmp_path/'dense'
+    (dense_run/'signals').mkdir(parents=True)
+    for case in cases:
+        cell = case['rounds'][0]
+        _, route = hchain.prepared_signals(provider, tmp_path, plan, case, interpreter=sys.executable)
+        request = dict(method=case['method'], route=route, configuration_id=case['id'],
+                       cost=None, N_X=[2], N_Y=[2], expected=dict(configuration_id=case['id']))
+        _, [row], shots, *_ = hchain.request_inputs(request)
+        if case['method'] == 'PR_DF':
+            expected = pr._exploratory_raw_mean(dense, cell, structure(cell, allow_pr_yoshida=True),
+                                                dense.tails[1], propagation=propagation)
+            assert row['scoped_request']['prefix_configuration'] == loc
+        else:
+            expected = pf.scoped_exploratory_pf_signal(pf_dense, cell, propagation=propagation)
+        assert row['signal']['raw'] == pytest.approx(expected['signal']['raw'], abs=2e-13)
+        assert shots == [2]
+        if compare_q3:
+            leaf = Path('signals') / (cell['id'] + '.json')
+            write(dense_run/leaf, dict(provider.read(tmp_path/leaf), signal=expected['signal']))
+            _, dense_route = hchain.prepared_signals(provider, dense_run, plan, case, interpreter=sys.executable)
+            results = []
+            for mode, selected_route in [('sparse', route), ('dense', dense_route)]:
+                output = tmp_path/f"q3-{case['method']}-{mode}"
+                output.mkdir()
+                request_file = output/'REQUEST.json'
+                write(request_file, dict(request, request_id=output.name, route=dict(selected_route, view=str(FIXTURE))))
+                subprocess.run([sys.executable, '-B', str(ROOT/'scripts/run_rpe_optimizer_q3_job.py'),
+                    '--request', str(request_file), '--output', str(output), '--mode', 'execute'],
+                    check=True, timeout=30)
+                results.append(hchain.read(output/'OUTCOME.json'))
+            sparse_result, dense_result = results
+            assert sparse_result['status'] == dense_result['status']
+            for bound in ('MSE_lower', 'MSE_upper'):
+                assert float(hchain.exact_price(sparse_result[bound])) == pytest.approx(
+                    float(hchain.exact_price(dense_result[bound])), abs=2e-13, rel=0)
+
+
 @pytest.mark.parametrize(("shots", "evaluator"), [(2, "RPE_COUNT_DP"), (128, "RPE_FINITE_SUPPORT_MSE_V1")])
 def test_adaptive_scoped_q3_executes_and_collects_the_same_evaluator(tmp_path, shots, evaluator):
     from test_rpe_large_shot_bounds import FIXTURE
