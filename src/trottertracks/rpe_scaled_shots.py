@@ -628,7 +628,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     def point_order(row):
         # All points in this selector use the same fixed grid divisor.
         k = row['smallest_grid_k']
-        return row['M'], k if k is not None else float('inf')
+        return k if k is not None else float('inf'), row['M']
 
     def allocation_row(group, vector, aliases):
         c = group['candidate']

@@ -10,7 +10,8 @@ from trottertracks.rpe_optimizer_concurrent import DistributedExecutor, optimize
 
 @pytest.mark.parametrize("with_pbs", [False, True], ids=["romutail", "pbs-node"])
 @pytest.mark.parametrize("balance", [False, True])
-def test_independent_queue_horizon_order_preserves_preparation_and_backfill(with_pbs, balance):
+@pytest.mark.parametrize("finish_small", [False, True])
+def test_independent_queue_horizon_order_preserves_preparation_and_backfill(with_pbs, balance, finish_small):
     def task(name, M, k, n, serial):
         kind = "preparation" if M is None else "q3"
         proposal = {} if M is None else dict(cost=1, vector=(n, n) * (M + 1), origin=dict(
@@ -23,10 +24,11 @@ def test_independent_queue_horizon_order_preserves_preparation_and_backfill(with
     dst = SimpleNamespace(distributed={} if with_pbs else dict(independent_local_search=True, execution_hosts=["local"]),
                           local_pbs_horizon=with_pbs, state=SimpleNamespace(owner_clock={}), pbs_held_methods=set(),
                           _fits_host_walltime=lambda *_: True, _task_ready=lambda *_, **__: True)
+    dst.distributed['finish_small_scaled_points'] = finish_small
     dst._independent_local_host = MethodType(DistributedExecutor._independent_local_host, dst)
     queue = DistributedExecutor._ready_queue(dst, tasks=tasks)
     assert [t.job.name for t in queue] == (
-        ["short", "signal", "far", "long"] if balance else ["long", "signal", "short", "far"])
+        ["short", "signal", "far", "long"] if balance and not finish_small else ["long", "signal", "short", "far"])
     ledger = {t.job.name: dict(state="QUEUED", method="FULL_PF", eligibility=None, request=t.proposal) for t in tasks}
     waiting = {"far"} if balance else {"short", "far"}
     assert DistributedExecutor._upper_grid_backfill(dst, "local", queue, ledger) == (waiting, waiting)
@@ -119,7 +121,7 @@ def test_small_points_gate_selection_and_readiness_lookahead(preparation_arrives
                        candidate('late-small', 0, False)], {}, None, search, tau, None,
               answer_now=answer, submit_standby=standby, await_ready=await_ready, refresh_ready=refresh)
     points = [p for _, p in queried]
-    assert points == sorted(points)
+    assert points == sorted(points, key=lambda p: (p[1], p[0]))
     assert any(cid in ('small-a', 'small-b') and p == (0, 0) for cid, p in offered)
     assert (('late-small', (0, 0)) in queried) is preparation_arrives
     assert set(points) == {(0, 0), (0, 1), (1, 0), (1, 1)}
@@ -136,8 +138,8 @@ def test_independent_methods_share_the_small_point_admission_order(tmp_path, mon
             # Let the high-k method try first, before this method has read its
             # candidate history. Its early check must not register anything.
             assert high_seen.wait(2)
-            assert small_point_admission((8, 0), wait=True)
-            started.append((8, 0))
+            assert small_point_admission((0, 12), wait=True)
+            started.append((0, 12))
         else:
             small_point_admission((8, 8), wait=False)
             blocked = not small_point_admission((8, 8), wait=True)
@@ -155,4 +157,4 @@ def test_independent_methods_share_the_small_point_admission_order(tmp_path, mon
                                metrics=lambda: {'by_method': {}})
     optimize_concurrent(tmp_path, dict(search=options), executor=executor,
                         methods=['FULL_PF', 'PR_DF'], context={})
-    assert started == [(8, 0), (8, 8)]
+    assert started == [(0, 12), (8, 8)]

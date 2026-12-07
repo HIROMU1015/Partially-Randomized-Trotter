@@ -2987,7 +2987,8 @@ class DistributedExecutor(ConcurrentExecutor):
 
                 def point(task):
                     level = q3_grid_level(task.proposal)
-                    return task.proposal['origin'].get('M', float('inf')), level if level is not None else float('inf')
+                    M = task.proposal['origin'].get('M', float('inf'))
+                    return level if level is not None else float('inf'), M
 
                 for i, task in zip(positions, sorted((queue[i] for i in positions), key=point)):
                     queue[i] = task
@@ -9113,7 +9114,7 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
     finish_small = (len(methods) > 1 and search.get('rule') == 'RPE_SCALED_SHOTS_V1'
                     and not grid.get('adaptive_boundaries') and O.execution_search_policy(search, executor).get(
                         'finish_small_scaled_points') is True)
-    initial_point = (min(grid['M']), float('-inf')) if finish_small else None
+    initial_point = (float('-inf'), min(grid['M'])) if finish_small else None
     active_points = dict.fromkeys(methods, initial_point)
 
     def admit_point(selector, point, *, wait):
