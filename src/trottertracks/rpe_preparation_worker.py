@@ -129,7 +129,17 @@ def select_preparation_profile(base, assignment):
             if type(previous) is int and 1 <= previous <= selected['task_cpu_count']:
                 selected['task_cpu_count'] = previous
     if bound is not None:
-        if digest(bound)!=assignment.get('host_execution_profile_sha256') or preparation_profile_core(selected)!=bound:
+        from .rpe_local_audit_pilot import ASSIGNED, PBS_POLICY, UNIFIED
+
+        core = preparation_profile_core(selected)
+        if isinstance(bound, dict):
+            # The worker appends scheduler fields after selecting the verified
+            # profile. Any fields already in the binding still match exactly.
+            if assignment.get(UNIFIED) is True and core.get(UNIFIED) is True and UNIFIED not in bound:
+                del core[UNIFIED]
+            if (assignment.get(UNIFIED) is True or assignment.get(ASSIGNED) is True) and PBS_POLICY not in bound:
+                core.pop(PBS_POLICY, None)
+        if digest(bound)!=assignment.get('host_execution_profile_sha256') or core!=bound:
             raise ValueError('Preparation requires another verified stage profile; fallback forbidden')
     return selected
 

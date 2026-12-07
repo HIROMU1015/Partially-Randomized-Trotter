@@ -270,6 +270,25 @@ def test_h8_owned_serial_compile_replays_exact_bound_profile():
     assert select_preparation_profile(new,{'request':request})['task_cpu_count']==2
 
 
+def test_assigned_preparation_rechecks_profile_after_live_memory_binding():
+    from trottertracks.rpe_local_audit_pilot import PBS_POLICY, UNIFIED
+    from trottertracks.rpe_preparation_worker import digest
+
+    _, _, host = h8_profiles()
+    request = dict(route={'kind':'preparation'}, preparation=dict(provider='HCHAIN_SCOPED',
+        stage='compile', source={'commit':P._H8_PARALLEL_PRICE_SOURCE}))
+    profile = select_preparation_profile(host, {'request':request})
+    bound = preparation_profile_core(profile)
+    assignment = dict(request=request, attempt_id='attempt', host_execution_profile=bound,
+        host_execution_profile_sha256=digest(bound), **{UNIFIED:True})
+    owned = dict(profile, **{UNIFIED:True, PBS_POLICY:dict(allocation_dir='/fixed/allocation')})
+    assert select_preparation_profile(owned, assignment) == owned
+    with pytest.raises(ValueError, match='verified stage profile'):
+        select_preparation_profile(dict(owned, interpreter='/different/python'), assignment)
+    with pytest.raises(ValueError, match='verified stage profile'):
+        select_preparation_profile(owned, dict(assignment, **{UNIFIED:False}))
+
+
 def test_continuation_price_metadata_is_bound_to_current_registry_revision(tmp_path,monkeypatch):
     c=object.__new__(C.Completion);c.directory=tmp_path;c.registry=tmp_path/'registry.json'
     c.registry.write_text('{"entries":[]}')
