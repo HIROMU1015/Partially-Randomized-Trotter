@@ -177,8 +177,68 @@ def split_preparation_batches(entries, sizes, phase_weights, phase_limit):
         yield pending
 
 
-def batches(plan, run, worker, sizes, budgets):
-    priority = getattr(worker,(plan.get('provider_contract') or {}).get('priority_function','h8_preparation_priority'))(plan,run,circuit_size)
+def preparation_priority(plan, run, worker, *, common):
+    """Rank new scoped PBS work with the H4 circuit-size estimate."""
+    if not common:
+        name = (plan.get('provider_contract') or {}).get('priority_function', 'h8_preparation_priority')
+        return getattr(worker, name)(plan, run, circuit_size)
+
+    signals = {path.stem for path in (run/'signals').glob('*.json')}
+    prices = {path.stem for path in (run/'prices').glob('*.json')}
+    pending_prices = {}
+    for design in plan['designs']:
+        for cell in (*design['anchors'], design['holdout']):
+            if cell is None or cell['id'] in pending_prices:
+                continue
+            cid = cell['id']
+            count = sum(f'{cid}-{index}' not in prices for index in range(worker.path_count(plan, cell)))
+            pending_prices[cid] = count * max(1, sum(circuit_size(cell)).bit_length())
+
+    coarse = plan.get('exploration_priority', {})
+    first_cells = [cell for case in plan['cases'] if coarse.get(case['id'], 0) == 0 for cell in case['rounds']]
+    first_signals = {cell['id'] for cell in first_cells}
+    first_groups = {worker.group_key(cell) for cell in first_cells}
+    dependencies = {}
+    for design in plan['designs']:
+        anchors = {cell['id'] for cell in design['anchors']}
+        holdout = design['holdout']
+        fitted = anchors | ({holdout['id']} if holdout is not None else set())
+        dependencies[worker.design_key(design)] = (anchors, ()) if design['mode'] == 'DIRECT' else (None, fitted)
+    scores = {}
+    for case in plan['cases']:
+        required = {}
+        for cell in case['rounds']:
+            cid = cell['id']
+            direct, fitted = dependencies.get(worker.group_key(cell), (None, ()))
+            if direct is not None and cid not in direct:
+                # This direct design cannot complete the whole candidate.
+                break
+            if cid not in signals:
+                repeats = cell['q'] * (cell['R_outer'] or 0)
+                required['signal', cid] = cell['q'].bit_length() + repeats.bit_length()
+            for dep in (cid,) if direct is not None else fitted:
+                if effort := pending_prices.get(dep):
+                    required['price', dep] = effort
+        else:
+            score = sum(required.values()).bit_length()
+            for key in required:
+                scores[key] = min(scores.get(key, score), score)
+
+    first_prices = {cell['id'] for design in plan['designs'] if worker.design_key(design) in first_groups
+                    for cell in (*design['anchors'], design['holdout']) if cell is not None}
+    fallback = max(scores.values(), default=0) + 1
+
+    def priority(job):
+        kind, cell, _, _, _ = job
+        cid = cell['id']
+        first = first_signals if kind == 'signal' else first_prices
+        return int(cid not in first), scores.get((kind, cid), fallback)
+
+    return priority
+
+
+def batches(plan, run, worker, sizes, budgets, *, common_priority=False):
+    priority = preparation_priority(plan, run, worker, common=common_priority)
     work = []
     for stage in scope.STAGES:
         if not budgets.get(stage):
@@ -232,7 +292,8 @@ def batch_definition(executor, plan, batch, settings, budgets):
 
 def task_graph(executor, plan, run, worker, settings, budgets):
     definitions = []
-    for batch in batches(plan, run, worker, settings["batch_sizes"], budgets):
+    common = getattr(executor, 'distributed', {}).get('common_preparation_priority') is True
+    for batch in batches(plan, run, worker, settings["batch_sizes"], budgets, common_priority=common):
         task = batch_definition(executor, plan, batch, settings, budgets)
         definitions.append(dict(name=f"hchain-{batch[0][0]}-{len(definitions)}", **task))
     return dict(tasks=definitions)
@@ -764,7 +825,8 @@ def preparation_priorities(graph, executor, plan, run, worker, screen=None, *, s
 
     Prices needed only by candidates proven above the method ceiling go last.
     """
-    priority = getattr(worker,(plan.get('provider_contract') or {}).get('priority_function','h8_preparation_priority'))(plan,run,circuit_size)
+    common = getattr(executor, 'distributed', {}).get('common_preparation_priority') is True
+    priority = preparation_priority(plan, run, worker, common=common)
     inputs = {stage: planned_inputs(plan, stage) for stage in scope.STAGES}
     costs = approximate_price_priorities(plan, worker, screen)
     deferred = cost_floor_deferred_prices(plan, worker, screen, ceilings)

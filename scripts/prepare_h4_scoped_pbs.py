@@ -120,11 +120,10 @@ def round_template(prior, source, code, inputs):
                    preparation_profiles=stages)
     pbs['transport_root'] = str(code)
     pbs['transport_source'] = commit
-    preparation = distributed['preparation']
-    prior_preparation = {k: preparation[k] for k in ('automatic_technical_preparation_recovery', 'budgets') if k in preparation}
     distributed.update(computation_root=str(code), computation_source=commit,
                        preparation_profiles={host: deepcopy(profile)}, preparation_provider_hosts={'HCHAIN_SCOPED': [host]},
-                       preparation=prior_preparation, worker_script=str(code/'scripts/run_rpe_q3_worker.py'))
+                       preparation={'budgets': distributed['preparation'].get('budgets', {})},
+                       worker_script=str(code/'scripts/run_rpe_q3_worker.py'))
     for field in ('live_q3_input_base', 'pbs_offline_search'):
         distributed.pop(field, None)
     return dict(round_id='H4_DF10_SHARED', executor=dict(scheduler='concurrent', distributed=distributed),

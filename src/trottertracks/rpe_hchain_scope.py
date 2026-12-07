@@ -77,14 +77,19 @@ def pbs_profiles(distributed, node_count):
 
 
 def apply_new_scoped_pbs_policy(distributed, offline):
-    """Use shared transport and automatic Q3 sizing for new independent RUNs."""
+    """Use shared execution and cleanup defaults for new independent RUNs."""
     if offline.get('mode') != 'independent':
         raise ValueError('The shared scoped PBS policy requires an independent RUN')
     distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
+    for key in ('work_conserving_search', 'pbs_ready_buffer', 'pbs_q3_memory_backfill',
+                'common_preparation_priority'):
+        distributed.setdefault(key, True)
     offline['node_q3_cpu_learning'] = True
     pbs = distributed['pbs']
     for worker in pbs['workers']:
         profile = worker['profile']
+        if storage := profile.get('storage_limit'):
+            storage.setdefault('reclaim_ended_provider_sources', True)
         if (pbs.get('library_threads', 1) != 1
                 or profile.get('library_threads', 1) != 1):
             continue

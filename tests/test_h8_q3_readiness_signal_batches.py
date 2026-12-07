@@ -11,7 +11,7 @@ from trottertracks.rpe_q3_store import JobStore
 
 @pytest.mark.parametrize("policy", [None, {"schema": "INVALID", "jobs": {}}])
 def test_hchain_initializes_only_missing_live_q3_policy(tmp_path, monkeypatch, policy):
-    monkeypatch.setattr(hchain, "selected_plan", lambda *_: ({}, []))
+    monkeypatch.setattr(hchain, "selected_plan", lambda *_: ({"scope": {"system": "H8"}}, []))
     monkeypatch.setattr(hchain.scope, "provider_root", lambda _: tmp_path)
     provider = SimpleNamespace(select_cases=lambda plan, cases: plan)
     monkeypatch.setattr(hchain, "load_provider", lambda _: (provider, None))
@@ -73,8 +73,38 @@ def test_h8_batch_splits_before_phase_cache_overflow(tmp_path, monkeypatch):
     assert {cell["id"] for batch in batches for _, cell, _ in batch} == set(cells)
 
 
+def test_common_preparation_order_applies_to_initial_batches_and_refresh(tmp_path):
+    smaller = dict(id='z', method='FULL', group='small', prefix=0, q=1, R_outer=None)
+    larger = dict(smaller, id='a', group='large')
+    small_price = dict(smaller, id='small-price')
+    large_price = dict(larger, id='large-price', q=1024)
+    plan = dict(owner='fixture', scope=dict(system='H6', price_paths=1),
+                cases=[dict(id='first', rounds=[larger]), dict(id='second', rounds=[smaller])],
+                designs=[dict(mode='FIT', group=cell['group'], anchors=[cell], holdout=None)
+                         for cell in (small_price, large_price)])
+    worker = SimpleNamespace(group_key=lambda cell: cell['group'], design_key=lambda design: design['group'],
+                             path_count=lambda plan, cell: 1)
+    sizes, budgets = {'signal': 1}, {'signal': 'UNLIMITED'}
+    executor = SimpleNamespace(distributed=dict(common_preparation_priority=True))
+    descriptors = [('large', 'signal', [['a', 0]]), ('small', 'signal', [['z', 0]])]
+
+    def order(selected):
+        return [batch[0][1]['id'] for batch in hchain.batches(
+            selected, tmp_path, worker, sizes, budgets, common_priority=True)]
+
+    assert order(plan) == ['z', 'a']
+    ranks = hchain.preparation_priorities({}, executor, plan, tmp_path, worker, descriptors=descriptors)
+    assert ranks['small'] < ranks['large']
+    (tmp_path/'prices').mkdir()
+    (tmp_path/'prices'/'large-price-0.json').touch()
+    refreshed = hchain.preparation_priorities({}, executor, plan, tmp_path, worker, descriptors=descriptors)
+    assert refreshed['large'] < refreshed['small']
+    assert order(dict(plan, designs=[])) == ['a', 'z']
+
+
 def test_pbs_profile_binding_keeps_preparation_provider_through_round_start(tmp_path, monkeypatch):
-    monkeypatch.setattr(hchain, "selected_plan", lambda *_: ({"owner": "fixture", "cases": []}, []))
+    monkeypatch.setattr(hchain, "selected_plan", lambda *_: (
+        {"owner": "fixture", "cases": [], "scope": {"system": "H8"}}, []))
     monkeypatch.setattr(hchain.scope, "provider_root", lambda _: tmp_path)
     plan_provider = SimpleNamespace(select_cases=lambda plan, cases: plan)
     preparation_worker = SimpleNamespace(h8_preparation_priority=Mock(return_value={}))
