@@ -1531,6 +1531,32 @@ def test_live_startup_rss_requires_a_body_and_two_current_samples(tmp_path):
     assert changed[3] is None
 
 
+def test_hchain_startup_uses_owned_receipt_then_two_rss_samples(tmp_path):
+    assignment = dict(job_id='q3', request=dict(request_id='q3', configuration_id='case',
+        N_X=[3], N_Y=[3], route={'kind': 'hchain_scoped_q3'}))
+    identity = (1, 2, 100., 'local-boot')
+    marker = tmp_path/'HCHAIN_STARTED.json'
+    receipt = dict(request_id='q3', identity=dict(configuration_id='case',
+        allocation=[dict(m=0, N_X=3, N_Y=3)]))
+
+    def sample(when, previous=None):
+        clock = dict(clock_id='local-boot', monotonic=when)
+        return W.startup_rss_observation(tmp_path, assignment, dict(sampled_pids=2, rss_bytes=1000),
+                                         clock, identity, previous)
+
+    marker.write_text(json.dumps(dict(receipt, request_id='other')))
+    assert sample(1) is None
+    marker.write_text(json.dumps(dict(receipt, identity=dict(receipt['identity'], allocation=[]))))
+    assert sample(1) is None
+    marker.write_text(json.dumps(receipt))
+    found = sample(1)
+    assert found == (identity, 1, None, None)
+    assert sample(1.1, found) == found
+    first = sample(2, found)
+    assert first == (identity, 2, 1000, None)
+    assert sample(3, first) == (identity, 3, 1000, 0)
+
+
 def test_mailbox_readiness_reuses_resource_bounded_parallel_checker():
     challenges=[{'job_id':'a'},{'job_id':'b'},{'job_id':'c'}]
     profile={'host_id':'fixture'}

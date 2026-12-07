@@ -273,8 +273,24 @@ def startup_rss_observation(attempt, assignment, sample, observed, identity, pre
         if 0 <= elapsed < AuditPilot.MONITOR_INTERVAL:
             return previous
         if AuditPilot.MONITOR_INTERVAL <= elapsed <= Resources.PSS_SAMPLE_MAX_AGE:
+            if previous_rss is None:
+                return identity, when, rss, None
             margin = AuditPilot.needed_headroom([(then, -previous_rss), (when, -rss)]) - AuditPilot.PBS_MEMORY_FLOOR
             return identity, when, rss, max(growth or 0, margin)
+    request = assignment['request']
+    if request.get('route', {}).get('kind') == 'hchain_scoped_q3':
+        try:
+            marker = PBSAttempt.read(attempt/'HCHAIN_STARTED.json')
+            allocation = [dict(m=m, N_X=nx, N_Y=ny)
+                          for m, (nx, ny) in enumerate(zip(request['N_X'], request['N_Y'], strict=True))]
+            if (marker and marker['request_id'] == assignment['job_id'] == request['request_id']
+                    and marker['identity']['configuration_id'] == request['configuration_id']
+                    and marker['identity']['allocation'] == allocation):
+                # This fixed receipt has no monotonic timestamp. Take both RSS
+                # samples after the worker has seen it on this owned launch.
+                return identity, when, None, None
+        except (OSError, KeyError, ValueError, TypeError):
+            pass
     stages, start = (('JOB_STAGES.jsonl', 'PREPARATION_BODY_START') if preparation
                      else ('Q3_BODY_TIMING.jsonl', 'Q3_BODY_START'))
     try:
