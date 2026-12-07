@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
+import subprocess
 import tempfile
 import zlib
 
@@ -20,6 +22,8 @@ NAMES = RESULTS | SIDECARS
 ARCHIVE = 'q3-proof-archive'
 SINGLE = 'RPE_Q3_PROOF_GZIP_V1'
 MULTIPLE = 'RPE_Q3_PROOF_GZIP_V2'
+ZSTD = 'RPE_Q3_PROOF_ZSTD_V1'
+GZIP_RESULTS = frozenset(name + '.gz' for name in RESULTS)
 
 
 @dataclass(frozen=True)
@@ -31,10 +35,29 @@ class RetainedProof:
     sha256: str
     mode: int
     paths: tuple
+    encoding: str = SINGLE
 
     @contextmanager
     def open(self):
         """Report truncated or invalid compressed data as a proof read error."""
+        if self.encoding == ZSTD:
+            with tempfile.SpooledTemporaryFile(max_size=8 * 1024**2) as original:
+                with tempfile.TemporaryFile() as decoded:
+                    try:
+                        subprocess.run(['zstd', '-qdc', '--', str(self.blob)],
+                                       stdout=decoded, check=True, timeout=120)
+                    except subprocess.SubprocessError as error:
+                        raise OSError(f'Cannot decode retained Q3 proof {self.blob}') from error
+                    decoded.seek(0)
+                    # GZIP_JSON_V1 used this recipe. Publication checks that
+                    # this reproduces the original gzip bytes, not just JSON.
+                    with gzip.GzipFile(fileobj=original, filename='', mode='wb',
+                                       mtime=0, compresslevel=3) as packed:
+                        shutil.copyfileobj(decoded, packed, length=1024**2)
+                        packed.flush()
+                original.seek(0)
+                yield original
+            return
         try:
             with gzip.open(self.blob, 'rb') as stream:
                 yield stream
@@ -55,10 +78,10 @@ def _layout(stage, job):
     return part, jid, attempt, part/ARCHIVE/jid/(attempt+'.json')
 
 
-def _proof_paths(stage, job, layout, name):
+def _proof_paths(stage, job, layout, name, *, zstd=False):
     part, jid, attempt, _ = layout
     relative = Path(name)
-    if relative.name not in NAMES or relative.as_posix() != name or relative not in (
+    if relative.name not in (GZIP_RESULTS if zstd else NAMES) or relative.as_posix() != name or relative not in (
             Path(relative.name), Path(jid)/relative.name):
         raise ValueError('Unexpected retained Q3 proof name')
     return tuple(base/relative for base in (stage, job, part/'worker'/jid/attempt))
@@ -77,7 +100,7 @@ def _blob_path(marker, name):
 
 
 def retained_proofs(stage, job):
-    """Return gzip members by their original transfer-relative names."""
+    """Return retained members by their original transfer-relative names."""
     stage, job = Path(stage), Path(job)
     layout = _layout(stage, job)
     if layout is None:
@@ -90,7 +113,7 @@ def retained_proofs(stage, job):
     if not isinstance(data, dict) or data.get('method') != job.parent.name:
         raise ValueError('Invalid retained Q3 proof record')
     schema = data.get('schema')
-    entries = [data] if schema == SINGLE else data.get('files') if schema == MULTIPLE else None
+    entries = [data] if schema in (SINGLE, ZSTD) else data.get('files') if schema == MULTIPLE else None
     if not isinstance(entries, list) or not entries:
         raise ValueError('Invalid retained Q3 proof record')
     proofs = {}
@@ -103,14 +126,15 @@ def retained_proofs(stage, job):
                 or type(entry.get('mode')) is not int or not 0 <= entry['mode'] <= 0o7777):
             raise ValueError('Invalid retained Q3 proof member')
         name = entry['name']
-        paths = _proof_paths(stage, job, layout, name)
-        blob = _blob_path(marker, name)
+        paths = _proof_paths(stage, job, layout, name, zstd=schema == ZSTD)
+        blob = marker.with_suffix('.zst') if schema == ZSTD else _blob_path(marker, name)
         parents.add(Path(name).parent)
         if blob in blobs or len(parents) != 1 or (schema == SINGLE and Path(name).name not in LEGACY_RESULTS):
             raise ValueError('Unexpected members in retained Q3 proof record')
         _regular(blob)
         blobs.add(blob)
-        proofs[name] = RetainedProof(marker, blob, name, entry['size'], entry['sha256'], entry['mode'], paths)
+        proofs[name] = RetainedProof(marker, blob, name, entry['size'], entry['sha256'], entry['mode'], paths,
+                                     encoding=ZSTD if schema == ZSTD else SINGLE)
     return proofs
 
 
@@ -226,6 +250,8 @@ def archive_accepted_proof(stage, job, completion):
         raise ValueError('Unexpected accepted Q3 stage')
     _, jid, _, marker = layout
     proofs = retained_proofs(stage, job)
+    if any(proof.encoding == ZSTD for proof in proofs.values()):
+        return 0  # The optional colder tier has its own publication path.
     main = {Path(name) for name in proofs if Path(name).name in RESULTS}
     main.update(path.relative_to(stage) for base in (stage, stage/jid) for name in RESULTS
                 if (path := base/name).is_file() and not path.is_symlink())
@@ -276,6 +302,112 @@ def archive_accepted_proof(stage, job, completion):
     return sum(_retire_raw(proof, compressed_identities.get(name)) for name, proof in proofs.items())
 
 
+def prepare_zstd_proof(stage, job, completion, temporary):
+    """Build and verify one independently readable frame in compute-local scratch."""
+    from .rpe_q3_coordinator import verified_staged_result
+
+    layout = _layout(stage, job)
+    if layout is None:
+        raise ValueError('Unexpected accepted Q3 stage')
+    _, jid, _, marker = layout
+    old = retained_proofs(stage, job)
+    if old:
+        proof = next(iter(old.values()))
+        if proof.encoding != ZSTD or not any(p.exists() or p.is_symlink() for p in proof.paths):
+            return None
+        if not verified_staged_result(stage, job, completion, use_archive=True):
+            raise ValueError('Archived Q3 proof does not match the accepted transfer')
+        return proof, None
+
+    names = [(base/name).relative_to(stage).as_posix()
+             for base in (stage, stage/jid) for name in GZIP_RESULTS
+             if (base/name).exists() or (base/name).is_symlink()]
+    if not names:
+        return None
+    if len(names) != 1:
+        raise ValueError('Expected one gzipped Q3 proof in the accepted transfer')
+    name, = names
+    paths = _proof_paths(stage, job, layout, name, zstd=True)
+    source = paths[0]
+    info = _regular(source)
+    source_identity = _identity(info)
+    if (info.st_nlink != len(paths)
+            or any(_identity(_regular(path)) != source_identity for path in paths[1:])):
+        raise ValueError('Q3 proof links extend outside the verified archive scope')
+    if info.st_blocks <= 8:
+        return None  # No room to save even a filesystem block plus a marker.
+
+    with tempfile.TemporaryFile(dir=temporary.parent) as decoded:
+        try:
+            with gzip.open(source, 'rb') as original:
+                shutil.copyfileobj(original, decoded, length=1024**2)
+        except (EOFError, zlib.error) as error:
+            raise ValueError('Cannot decode the original Q3 gzip proof') from error
+        decoded.seek(0)
+        with temporary.open('xb') as packed:
+            subprocess.run(['zstd', '-q6c', '--check'], stdin=decoded, stdout=packed,
+                           check=True, timeout=120)
+    if temporary.stat().st_size >= info.st_blocks*512:
+        return None
+    proof = RetainedProof(marker, temporary, name, info.st_size,
+                         _digest(lambda: source.open('rb')), stat.S_IMODE(info.st_mode), paths, ZSTD)
+    try:
+        valid = verified_staged_result(stage, job, completion, use_archive=True, provisional={name: proof})
+    except ValueError as error:
+        if str(error) != 'Local result content differs: '+name:
+            raise
+        # Another gzip encoder or zlib release may emit different bytes.
+        return None
+    if not valid or _identity(_regular(source)) != source_identity:
+        raise ValueError('Zstandard Q3 proof does not match the accepted transfer')
+    return proof, source_identity
+
+
+def publish_zstd_proof(prepared, method):
+    """Publish after rechecking the ended transfer under its existing locks."""
+    from .rpe_q3_coordinator import _sync_directory, atomic_json
+
+    proof, source_identity = prepared
+    if source_identity is None:
+        return _retire_raw(proof, None)  # Continue an interrupted retirement.
+    marker = proof.marker
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    if marker.parent.resolve() != marker.parent or marker.exists() or marker.is_symlink():
+        raise ValueError('Unexpected Q3 archive destination')
+    info = _regular(proof.paths[0])
+    if _identity(info) != source_identity:
+        raise ValueError('Q3 proof changed before archive publication')
+    blob = marker.with_suffix('.zst')
+    with tempfile.NamedTemporaryFile(dir=marker.parent, prefix='.q3-zstd-') as packed:
+        with proof.blob.open('rb') as local:
+            shutil.copyfileobj(local, packed, length=1024**2)
+        packed.flush()
+        os.fsync(packed.fileno())
+        # Include one block for the small marker in the savings test.
+        if packed.tell()+4096 >= info.st_blocks*512:
+            return 0
+        if Path(packed.name).stat().st_blocks+8 >= info.st_blocks:
+            # Shared filesystems can retain speculative allocation past EOF.
+            size = packed.tell()
+            os.ftruncate(packed.fileno(), size+1)
+            os.fsync(packed.fileno())
+            os.ftruncate(packed.fileno(), size)
+            os.fsync(packed.fileno())
+            if Path(packed.name).stat().st_blocks+8 >= info.st_blocks:
+                return 0
+        # A blob without a marker is unpublished and can be from an
+        # interrupted previous attempt. Never replace a referenced blob.
+        blob.unlink(missing_ok=True)
+        os.link(packed.name, blob)
+        _sync_directory(marker.parent)
+    # Make new directory entries durable before any original link can retire.
+    _sync_directory(marker.parent.parent)
+    _sync_directory(marker.parent.parent.parent)
+    atomic_json(marker, dict(schema=ZSTD, method=method, name=proof.name, size=proof.raw_size,
+                             sha256=proof.sha256, mode=proof.mode, zlib_version=zlib.ZLIB_RUNTIME_VERSION))
+    return _retire_raw(proof, source_identity)
+
+
 def restore_proof(proof):
     """Recover the exact ordinary paths for older readers using one inode."""
     from .rpe_q3_coordinator import _sync_directory
@@ -289,7 +421,7 @@ def restore_proof(proof):
             if _digest(lambda: path.open('rb')) != proof.sha256:
                 raise ValueError('Existing Q3 proof differs from its archive')
             present.append(path)
-    if _digest(proof.open) != proof.sha256:
+    if present and _digest(proof.open) != proof.sha256:
         raise ValueError('Retained Q3 proof digest differs')
     temporary = None
     try:
@@ -314,4 +446,17 @@ def restore_proof(proof):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+    if proof.encoding == ZSTD:
+        # Older transfer readers reject an unknown marker even when the
+        # ordinary paths are present. Remove it only after durable restoration.
+        layout = proof.marker.parents[2]
+        for path in proof.paths:
+            for directory in path.parents:
+                _sync_directory(directory)
+                if directory == layout:
+                    break
+        proof.marker.unlink()
+        _sync_directory(proof.marker.parent)
+        proof.blob.unlink()
+        _sync_directory(proof.marker.parent)
     return len(proof.paths)-len(present)

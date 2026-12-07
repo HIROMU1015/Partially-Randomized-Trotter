@@ -1,13 +1,17 @@
 import gzip
+import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
 from compact_rpe_pbs_q3_results import run as compact
+from rpe_hchain_pbs_history import TransferValidationCache
+from rpe_hchain_q3 import write_compressed_proof
 from trottertracks import rpe_q3_coordinator, rpe_q3_retention
 from trottertracks.rpe_pbs_offline import OfflineSearch
 from trottertracks.rpe_q3_coordinator import digest, staged_result_digest, verified_staged_result
@@ -214,6 +218,127 @@ def test_finite_support_compaction_waits_for_positive_pbs_handoff(tmp_path):
     assert compact(part, storage_lock, restore=True)['restored_paths'] == 3
     assert verified_staged_result(stage, job, completion)
     assert compact(part, storage_lock)['retained_bytes'] == 0
+
+
+@pytest.fixture
+def ended_gzip_proof(tmp_path):
+    if shutil.which('zstd') is None:
+        pytest.skip('Zstandard CLI is unavailable')
+    jid, attempt = 'a'*20, 'b'*32
+    part = tmp_path/'independent-search/parts/example'
+    session = tmp_path/'allocations/worker'
+    session.mkdir(parents=True)
+    (session/'SESSION_START.json').write_text('{"job_id":"synthetic","epoch":1}')
+    (session/'SESSION_END.json').write_text('{"reason":"WORKER_EXIT","returncode":0,"epoch":2}')
+    stage = part/'distributed/transfers'/jid/attempt
+    job = part/'jobs/PR_DF'/jid
+    worker = part/'worker'/jid/attempt
+    for base in (stage, job, worker):
+        base.mkdir(parents=True)
+    source = stage/'HCHAIN_RESULT.json.gz'
+    write_compressed_proof(source, {'proof': list(range(3000))*60})
+    source.chmod(0o440)
+    for base in (job, worker):
+        (base/source.name).hardlink_to(source)
+    for name in ('OUTCOME.json', 'PROCESS_RETURN.json'):
+        (stage/name).write_text('{}')
+        (job/name).hardlink_to(stage/name)
+    completion = staged_result_digest({path.name: path for path in stage.iterdir()})
+    request = {'request_id': jid}
+    (job/'REQUEST.json').write_text(json.dumps(request))
+    with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+        db.execute('CREATE TABLE jobs(method,job_id,state,attempt_id,completion_sha256,request_sha256)')
+        db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?)',
+                   ('PR_DF', jid, 'ACCEPTED', attempt, completion, digest(request)))
+    (part/'STOP_REQUESTED.json').write_text('{"reason":"PBS_BLOCK_HANDOFF"}')
+    (part/'OWNER.lock').touch()
+    storage_lock = tmp_path/'STORAGE_COPY_RECLAIM.lock'
+    storage_lock.touch()
+    return part, storage_lock, stage, job, source, completion
+
+
+def test_zstd_archive_keeps_prior_cache_and_restores_exact_gzip(ended_gzip_proof, monkeypatch):
+    part, storage_lock, stage, job, source, completion = ended_gzip_proof
+    original = source.read_bytes()
+    cache_path = part/'PBS_RELEASE_TRANSFER_CACHE.json'
+    signature, newest, _ = TransferValidationCache._signature(stage, job)
+    cache_path.write_text(json.dumps({
+        'validator': '100ea34b3069927f320ff6bf831c694b7c246d720be6a31b4b033572ae58d788',
+        'entries': {str(stage): {'completion': completion, 'signature': signature}},
+    }))
+    cache = TransferValidationCache(cache_path)
+    cache.cache_mtime = newest + 1_000_000_000
+    assert cache.verify(stage, job, completion) and cache.hits == 1
+
+    prepare = rpe_q3_retention.prepare_zstd_proof
+    def outside_lock(*args):
+        with storage_lock.open('rb') as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return prepare(*args)
+
+    monkeypatch.setattr(rpe_q3_retention, 'prepare_zstd_proof', outside_lock)
+    assert compact(part, storage_lock)['archived'] == 0
+    assert compact(part, storage_lock, zstd=True, after_job_id=job.name)['archived'] == 0
+    stats = compact(part, storage_lock, zstd=True, job_id=job.name)
+    assert stats['failures'] == 0 and stats['archived'] == 1
+    assert stats['reclaimed_bytes'] > stats['retained_bytes'] > 0
+    proof = retained_proofs(stage, job)[source.name]
+    assert proof.encoding == rpe_q3_retention.ZSTD and proof.blob.suffix == '.zst'
+    assert all(not path.exists() for path in proof.paths)
+    assert cache.verify(stage, job, completion) and (cache.hits, cache.misses) == (1, 1)
+    assert compact(part, storage_lock, zstd=True)['archived'] == 0
+
+    frame = proof.blob.read_bytes()
+    proof.blob.write_bytes(frame[:-10])
+    with pytest.raises(OSError, match='Cannot decode'):
+        verified_staged_result(stage, job, completion)
+    proof.blob.write_bytes(frame)
+    assert compact(part, storage_lock, restore=True, job_id=job.name)['restored_paths'] == 3
+    assert not proof.marker.exists() and not proof.blob.exists()
+    assert all(path.samefile(source) and path.read_bytes() == original
+               and path.stat().st_mode & 0o777 == 0o440 for path in proof.paths)
+    assert verified_staged_result(stage, job, completion)
+
+
+def test_zstd_archive_keeps_original_on_encoder_or_input_change(ended_gzip_proof, monkeypatch):
+    part, storage_lock, stage, job, source, completion = ended_gzip_proof
+    original = source.read_bytes()
+    source.chmod(0o640)
+    source.write_bytes(gzip.compress(gzip.decompress(original), compresslevel=3, mtime=0))
+    assert source.read_bytes() != original
+    with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+        different = staged_result_digest({path.name: path for path in stage.iterdir()})
+        db.execute('UPDATE jobs SET completion_sha256=?', (different,))
+    assert compact(part, storage_lock, zstd=True)['archived'] == 0
+    assert source.exists() and not retained_proofs(stage, job)
+    source.write_bytes(original)
+    with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+        db.execute('UPDATE jobs SET completion_sha256=?', (completion,))
+
+    prepare = rpe_q3_retention.prepare_zstd_proof
+    def change_after_verification(*args):
+        prepared = prepare(*args)
+        assert prepared is not None
+        (stage/'OUTCOME.json').write_text('{"changed":true}')
+        return prepared
+    monkeypatch.setattr(rpe_q3_retention, 'prepare_zstd_proof', change_after_verification)
+    assert compact(part, storage_lock, zstd=True)['failures'] == 1
+    assert source.read_bytes() == original and not retained_proofs(stage, job)
+
+
+def test_zstd_archive_finishes_partial_retirement(ended_gzip_proof, monkeypatch):
+    part, storage_lock, stage, job, source, completion = ended_gzip_proof
+
+    def interrupted(proof, _):
+        proof.paths[1].unlink()
+        raise OSError('interrupted before all paths were retired')
+
+    with monkeypatch.context() as publishing:
+        publishing.setattr(rpe_q3_retention, '_retire_raw', interrupted)
+        assert compact(part, storage_lock, zstd=True)['failures'] == 1
+    assert source.exists() and verified_staged_result(stage, job, completion, use_archive=True)
+    assert compact(part, storage_lock, zstd=True)['archived'] == 1
+    assert not source.exists() and verified_staged_result(stage, job, completion)
 
 
 @pytest.mark.parametrize('damage', ['truncated_footer', 'invalid_deflate'])

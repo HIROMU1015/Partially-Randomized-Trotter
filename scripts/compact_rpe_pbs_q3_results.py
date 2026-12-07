@@ -8,10 +8,12 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
@@ -29,18 +31,23 @@ def identity(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def accepted(part):
-    queue = part/'distributed/QUEUE.sqlite3'
-    before = identity(queue)
+def settled_queue_identity(queue):
+    current = identity(queue)
     for suffix in ('-wal', '-journal'):
         journal = queue.with_name(queue.name+suffix)
         if journal.is_symlink() or (journal.exists() and journal.stat().st_size):
             raise ValueError('Uncheckpointed ended Q3 queue')
+    return current
+
+
+def accepted(part):
+    queue = part/'distributed/QUEUE.sqlite3'
+    before = settled_queue_identity(queue)
     with closing(sqlite3.connect(queue.as_uri()+'?mode=ro&immutable=1', uri=True)) as connection:
         rows = connection.execute("""SELECT method,job_id,attempt_id,completion_sha256,request_sha256
              FROM jobs WHERE state='ACCEPTED' AND method NOT LIKE 'PREPARATION:%'
              ORDER BY job_id""").fetchall()
-    if identity(queue) != before:
+    if settled_queue_identity(queue) != before:
         raise ValueError('Ended Q3 ledger changed')
     return queue, before, rows
 
@@ -64,11 +71,14 @@ def archive_bytes(proofs):
     return sum(path.stat().st_blocks for path in paths)*512
 
 
-def run(part, storage_lock, *, restore=False, limit=None, workers=4):
+def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
+        job_id=None, after_job_id=None):
+    if zstd and restore:
+        raise ValueError('Select either Zstandard compaction or restoration')
     require_ended(part)
     queue, generation, rows = accepted(part)
 
-    def process(row):
+    def process(row, scratch=None):
         method, jid, attempt, completion, request_hash = row
         if (Path(method).name != method or Path(jid).name != jid
                 or not attempt or Path(attempt).name != attempt or not completion):
@@ -83,6 +93,19 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4):
             identity(request)
             if digest(json.loads(request.read_bytes())) != request_hash:
                 raise ValueError('Published Q3 request differs from accepted owner')
+            if scratch is not None:
+                from rpe_hchain_pbs_history import TransferValidationCache
+                from trottertracks.rpe_q3_retention import prepare_zstd_proof
+
+                before = TransferValidationCache._signature(stage, job)
+                if before is None:
+                    raise ValueError('Cannot verify the ended Q3 transfer identity')
+                prepared = prepare_zstd_proof(stage, job, completion, scratch/jid)
+                if prepared is None:
+                    return {}
+                if TransferValidationCache._signature(stage, job) != before:
+                    raise ValueError('Ended Q3 transfer changed during compression')
+                return dict(publication=(stage, job, before, prepared))
             if restore:
                 from trottertracks.rpe_q3_coordinator import verified_staged_result
                 if not verified_staged_result(stage, job, completion, use_archive=True):
@@ -98,19 +121,51 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4):
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             return dict(job=jid, error=type(error).__name__, detail=str(error)[:200])
 
+    def publish(row):
+        from rpe_hchain_pbs_history import TransferValidationCache
+        from trottertracks.rpe_q3_retention import publish_zstd_proof
+
+        stage, job, before, prepared = row['publication']
+        try:
+            if TransferValidationCache._signature(stage, job) != before:
+                raise ValueError('Ended Q3 transfer changed before archive publication')
+            previous_bytes = archive_bytes(retained_proofs(stage, job))
+            reclaimed = publish_zstd_proof(prepared, job.parent.name)
+            if not reclaimed:
+                return {}
+            return dict(reclaimed_bytes=reclaimed,
+                        retained_bytes=archive_bytes(retained_proofs(stage, job))-previous_bytes)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return dict(job=job.name, error=type(error).__name__, detail=str(error)[:200])
+
+    if job_id is not None:
+        rows = [row for row in rows if row[1] == job_id]
+    if after_job_id is not None:
+        rows = [row for row in rows if row[1] > after_job_id]
     totals = dict(archived=0, reclaimed_bytes=0, retained_bytes=0, restored_paths=0, failures=0)
     if limit is not None:
         rows = rows[:limit]
+    batch_size = 8 if zstd else 32
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for offset in range(0, len(rows), 32):
-            with ExitStack() as locks:
-                hold(locks, storage_lock)
-                hold(locks, part/'OWNER.lock')
-                require_ended(part)
-                if identity(queue) != generation:
-                    raise ValueError('Ended Q3 ledger changed before compaction')
-                with historical_storage_mutation(part):
-                    batch = list(pool.map(process, rows[offset:offset+32]))
+        for offset in range(0, len(rows), batch_size):
+            selection = rows[offset:offset+batch_size]
+            with ExitStack() as scratch:
+                if zstd:
+                    local = Path(scratch.enter_context(tempfile.TemporaryDirectory(
+                        prefix='rpe-q3-zstd-', dir='/tmp')))
+                    batch = list(pool.map(lambda row: process(row, local), selection))
+                if not zstd or any('publication' in result for result in batch):
+                    with ExitStack() as locks:
+                        hold(locks, storage_lock)
+                        hold(locks, part/'OWNER.lock')
+                        require_ended(part)
+                        if settled_queue_identity(queue) != generation:
+                            raise ValueError('Ended Q3 ledger changed before compaction')
+                        with historical_storage_mutation(part):
+                            if zstd:
+                                batch = [publish(result) if 'publication' in result else result for result in batch]
+                            else:
+                                batch = list(pool.map(process, selection))
             for row in batch:
                 if 'error' in row:
                     totals['failures'] += 1
@@ -120,7 +175,8 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4):
                     totals['archived'] += 1
                 for key in ('reclaimed_bytes', 'retained_bytes', 'restored_paths'):
                     totals[key] += row.get(key, 0)
-            print(json.dumps(dict(event='PROGRESS', scanned=min(offset+32,len(rows)), **totals)), flush=True)
+            print(json.dumps(dict(event='PROGRESS', scanned=offset+len(selection),
+                                  last_job_id=selection[-1][1], **totals)), flush=True)
     return totals
 
 
@@ -131,14 +187,26 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--apply', action='store_true', help='Use after archive-aware readers are in service')
     mode.add_argument('--restore', action='store_true', help='Restore original names before using a legacy reader')
+    parser.add_argument('--zstd', action='store_true', help='Repack completed gzip proofs with Zstandard')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--job-id')
+    selection.add_argument('--after-job-id')
     parser.add_argument('--limit', type=int)
     args = parser.parse_args()
     if not os.environ.get('PBS_JOBID') or not args.part.is_absolute() or not args.storage_lock.is_absolute():
         parser.error('Use absolute paths inside an existing PBS compute allocation')
     if args.storage_lock.name != 'STORAGE_COPY_RECLAIM.lock' or args.limit is not None and args.limit < 1:
         parser.error('Use the molecule storage maintenance lock and a positive limit')
+    if args.zstd and not args.apply:
+        parser.error('--zstd requires --apply')
+    if any(value is not None and not re.fullmatch(r'[a-f0-9]{20}', value)
+           for value in (args.job_id, args.after_job_id)):
+        parser.error('Expected a 20-digit hexadecimal job ID')
+    from rpe_pbs_file_assignment import on_compute_node
+    on_compute_node()
     os.nice(10)
-    totals = run(args.part, args.storage_lock, restore=args.restore, limit=args.limit)
+    totals = run(args.part, args.storage_lock, restore=args.restore, limit=args.limit, zstd=args.zstd,
+                 job_id=args.job_id, after_job_id=args.after_job_id)
     print(json.dumps(dict(event='FINISHED', part=str(args.part), **totals)), flush=True)
     return bool(totals['failures'])
 

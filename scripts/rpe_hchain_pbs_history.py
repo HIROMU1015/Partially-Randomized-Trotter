@@ -30,6 +30,14 @@ def read(path):
     return json.loads(Path(path).read_bytes())
 
 
+# Keyed by the exact current validator so later rule changes cannot inherit
+# the exception. Old signatures cannot match files whose archive was replaced.
+COMPATIBLE_TRANSFER_VALIDATORS = {
+    '2c155f7335db4fd14460d6beaa40198879f32ed6f1cf6a2befbe9b9eddc45018': (
+        '100ea34b3069927f320ff6bf831c694b7c246d720be6a31b4b033572ae58d788',),
+}
+
+
 class TransferValidationCache:
     """Disposable, current-RUN proof of earlier exact transfer-byte checks.
 
@@ -75,7 +83,8 @@ class TransferValidationCache:
                 info = os.fstat(stream.fileno())
             if ((before.st_size,before.st_mtime_ns,before.st_ctime_ns) ==
                     (info.st_size,info.st_mtime_ns,info.st_ctime_ns)
-                    and saved.get('validator') == self.validator
+                    and saved.get('validator') in (
+                        self.validator, *COMPATIBLE_TRANSFER_VALIDATORS.get(self.validator, ()))
                     and isinstance(saved.get('entries'), dict)):
                 self.entries = saved['entries']
                 self.cache_device, self.cache_mtime = info.st_dev, min(info.st_mtime_ns,info.st_ctime_ns)
@@ -502,13 +511,16 @@ class AdoptedReceiptMemo:
         self.dirty = False
         try:
             if transfer_validator:
-                self.validator = digest([transfer_validator, *[inspect.getsource(f) for f in
-                    (_accepted_receipt, _adopted_summary, _adopted_binding, _same_bound_pair,
-                     optimizer.job_outcome, optimizer._outcome_int)]])
+                rules = [inspect.getsource(f) for f in (_accepted_receipt, _adopted_summary, _adopted_binding,
+                                                       _same_bound_pair, optimizer.job_outcome,
+                                                       optimizer._outcome_int)]
+                self.validator = digest([transfer_validator, *rules])
             if self.validator is None or self.path.stat().st_size > self.MAX_BYTES:
                 return
             saved = read(self.path)
-            if saved.get('validator') == self.validator and isinstance(saved.get('entries'), dict):
+            allowed = (self.validator, *(digest([old, *rules])
+                                         for old in COMPATIBLE_TRANSFER_VALIDATORS.get(transfer_validator, ())))
+            if saved.get('validator') in allowed and isinstance(saved.get('entries'), dict):
                 self.entries = saved['entries']
         except (OSError, ValueError, TypeError, AttributeError):
             pass
@@ -529,6 +541,8 @@ class AdoptedReceiptMemo:
 
 # Raise whenever the accepted-history rules elided by a sealed import change.
 # tests/test_rpe_hchain_q3_route.py pins the sources this version vouches for.
+# The optional Zstandard tier preserves the exact existing completion bytes,
+# so it does not change the acceptance rules or stale an existing seal.
 HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v8'
 
 
