@@ -2520,6 +2520,25 @@ def test_explicit_drain_stops_maintenance_before_scientific_worker_exits(monkeyp
     assert waits and stop.is_set() and maintenance.is_set()
 
 
+def test_storage_child_exit_pending_does_not_block_scientific_drain(monkeypatch):
+    from types import SimpleNamespace
+    import run_rpe_pbs_storage_worker as launcher
+
+    children = iter(('101 202', '101'))
+    monkeypatch.setattr(launcher, 'Path', lambda _: SimpleNamespace(read_text=lambda: next(children)))
+    monkeypatch.setattr(launcher.os, 'getpgid', lambda pid: pid)
+    reaped = []
+
+    def wait(pid, options):
+        assert options == launcher.os.WNOHANG
+        reaped.append(pid)
+        return pid, 0
+
+    monkeypatch.setattr(launcher.os, 'waitpid', wait)
+    launcher.drain_adopted_worker_children(lambda: {101})
+    assert reaped == [202]
+
+
 @pytest.mark.parametrize('shell_status', [False,True])
 def test_release_drain_interrupts_only_owned_quiescent_controller(tmp_path,shell_status,monkeypatch):
     import signal

@@ -493,6 +493,94 @@ def policy_identity(policy):
 
 
 _storage_thread = threading.local()
+_pending_storage_children = {}
+_pending_storage_lock = threading.Lock()
+STORAGE_CHILD_EXIT_SECONDS = 2
+
+
+class StorageChildExitPending(subprocess.TimeoutExpired):
+    def __str__(self):
+        return f'Storage child termination unconfirmed after {self.timeout}s: {self.cmd!r}'
+
+
+@contextmanager
+def storage_child_locks(*locks):
+    previous = getattr(_storage_thread, 'locks', ())
+    _storage_thread.locks = (*previous, *locks)
+    try:
+        yield
+    finally:
+        _storage_thread.locks = previous
+
+
+def pending_storage_child_groups():
+    with _pending_storage_lock:
+        return set(_pending_storage_children)
+
+
+def _scoped_storage_child_pending(locks):
+    with _pending_storage_lock:
+        return any(pending.intersection(locks) for pending in _pending_storage_children.values())
+
+
+def _start_storage_child(command, **kwargs):
+    locks = getattr(_storage_thread, 'locks', ())
+    if _scoped_storage_child_pending(locks):
+        raise StorageChildExitPending(command, STORAGE_CHILD_EXIT_SECONDS)
+    return subprocess.Popen(command, start_new_session=True, pass_fds=tuple(lock.fileno() for lock in locks), **kwargs)
+
+
+def _storage_child_exited(process):
+    if process.poll() is None:
+        return False
+    # The leader may exit before git's children. A child blocked in I/O can
+    # still hold the shared-filesystem lock or use its temporary files.
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return True
+    from .rpe_pbs_attempt_control import group_has_live_members
+
+    try:
+        return not group_has_live_members(process.pid)
+    except OSError:
+        return False
+
+
+def _finish_storage_child(process, command):
+    try:
+        if _storage_child_exited(process):
+            return
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        deadline = time.monotonic()+STORAGE_CHILD_EXIT_SECONDS
+        while not _storage_child_exited(process):
+            remaining = deadline-time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(.05, remaining))
+        else:
+            return
+
+        locks = getattr(_storage_thread, 'locks', ())
+        descriptors = [os.dup(lock.fileno()) for lock in locks]
+        with _pending_storage_lock:
+            _pending_storage_children[process.pid] = frozenset(locks)
+
+        def reap():
+            while not _storage_child_exited(process):
+                time.sleep(.2)
+            for fd in descriptors:
+                os.close(fd)
+            with _pending_storage_lock:
+                _pending_storage_children.pop(process.pid)
+
+        threading.Thread(target=reap, name='storage-child-exit', daemon=True).start()
+        raise StorageChildExitPending(command, STORAGE_CHILD_EXIT_SECONDS)
+    finally:
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
 
 
 def set_storage_stop_event(event):
@@ -502,16 +590,17 @@ def set_storage_stop_event(event):
 
 def storage_stopping():
     stop = getattr(_storage_thread, 'stop', None)
-    return stop is not None and stop.is_set()
+    return ((stop is not None and stop.is_set())
+            or _scoped_storage_child_pending(getattr(_storage_thread, 'locks', ())))
 
 
 def _maintenance_output(command, *, timeout=None, input=None, **kwargs):
     """Cancel only maintenance-owned reads or temporary builds, not workers."""
     stop = getattr(_storage_thread, 'stop', None)
-    if stop is None:
+    if stop is None and timeout is None:
         options = {} if input is None else dict(input=input)
         return subprocess.check_output(command, timeout=timeout, **options, **kwargs)
-    if stop.is_set():
+    if stop is not None and stop.is_set():
         raise subprocess.TimeoutExpired(command, 0)
     with ExitStack() as stack:
         if input is not None:
@@ -535,29 +624,24 @@ def _maintenance_output(command, *, timeout=None, input=None, **kwargs):
             stream.write(input)
             stream.seek(0)
             kwargs['stdin'] = stream
-        if stop.is_set():
+        if stop is not None and stop.is_set():
             raise subprocess.TimeoutExpired(command, 0)
-        process = stack.enter_context(subprocess.Popen(command, stdout=subprocess.PIPE, start_new_session=True, **kwargs))
+        process = _start_storage_child(command, stdout=subprocess.PIPE, **kwargs)
         deadline = None if timeout is None else time.monotonic()+timeout
-        complete = False
         try:
             while True:
                 remaining = .2 if deadline is None else deadline-time.monotonic()
-                if stop.is_set() or remaining <= 0:
+                if (stop is not None and stop.is_set()) or remaining <= 0:
                     raise subprocess.TimeoutExpired(command, timeout)
                 try:
                     output, errors = process.communicate(timeout=min(.2,remaining))
-                    complete = True
                     if process.returncode:
                         raise subprocess.CalledProcessError(process.returncode,command,output,errors)
                     return output
                 except subprocess.TimeoutExpired:
                     continue
         finally:
-            if not complete:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                process.communicate()
+            _finish_storage_child(process, command)
 
 
 def _du_output(command, *, timeout, **kwargs):
@@ -578,11 +662,11 @@ def _timed_du(command, roots, observations, *, timeout):
     env = dict(os.environ, LC_ALL='C')
     if stop is not None and stop.is_set():
         raise subprocess.TimeoutExpired(command, 0)
-    with tempfile.TemporaryFile() as errors, selectors.DefaultSelector() as ready, subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=errors, env=env) as process:
-        ready.register(process.stdout, selectors.EVENT_READ)
-        stream_closed = False
+    with tempfile.TemporaryFile() as errors, selectors.DefaultSelector() as ready:
+        process = _start_storage_child(command, stdout=subprocess.PIPE, stderr=errors, env=env)
         try:
+            ready.register(process.stdout, selectors.EVENT_READ)
+            stream_closed = False
             while True:
                 remaining = started+timeout-time.monotonic()
                 if remaining <= 0 or (stop is not None and stop.is_set()):
@@ -616,8 +700,7 @@ def _timed_du(command, roots, observations, *, timeout):
                 raise ValueError('Incomplete du totals')
             return total
         finally:
-            if process.poll() is None:
-                process.kill()
+            _finish_storage_child(process, command)
 
 
 def _used_bytes(roots, *, timeout=10, excluded_paths=(), observations=None):
@@ -670,6 +753,7 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations, indepe
     started = time.monotonic()
     deadline = started + timeout
     stop = getattr(_storage_thread, 'stop', None)
+    locks = getattr(_storage_thread, 'locks', ())
     observations.clear()
     existing = sorted({Path(path).resolve() for path in roots if Path(path).exists()},
                       key=lambda path: (len(path.parts), str(path)))
@@ -778,6 +862,10 @@ def _parallel_used_bytes(roots, *, timeout, excluded_paths, observations, indepe
     find_env = dict(os.environ, LC_ALL='C')
 
     def measure(batch):
+        with storage_child_locks(*locks):
+            return measure_batch(batch)
+
+    def measure_batch(batch):
         root, paths = batch
         set_storage_stop_event(stop)
         remaining = deadline-time.monotonic()
@@ -2806,13 +2894,14 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
             if not (compacted or abandoned):
                 return observation
             refresh = True
-        with sample.with_suffix('.lock').open('a+b') as lock:
+        with sample.with_suffix('.lock').open('a+b') as lock, ExitStack() as child_scope:
             try:
                 fcntl.flock(lock,fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
             except BlockingIOError:
                 cached=recent(while_measuring=True)
                 return cached if cached is not None else dict(limit_bytes=limit,used_bytes=None,
                         accepting_new_jobs=False,reason='STORAGE_MEASUREMENT_PENDING')
+            child_scope.enter_context(storage_child_locks(lock))
             cached = recent()
             if cached is not None:
                 return cached
@@ -2924,7 +3013,8 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                     measured.update(independent_reserve_lease=True,recent_growth_bytes=growth)
             measured['measurement_seconds'] = time.monotonic()-started
             stop = getattr(_storage_thread, 'stop', None)
-            if measurement_only and measured.get('measurement_error') == 'TimeoutExpired' and stop is not None and stop.is_set():
+            if (measurement_only and measured.get('measurement_error') in ('TimeoutExpired', 'StorageChildExitPending')
+                    and stop is not None and stop.is_set()):
                 # A stopped sampler did not complete a new observation.
                 # Keep the previous shared sample and its original expiry.
                 return measured
@@ -3669,6 +3759,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return dict(status='CLEANUP_ALREADY_RUNNING')
+        mutations.enter_context(storage_child_locks(owner))
         exclusions = _cleanup_exclusions(policy)
         extra = {}
         def publish_progress(stage, **counts):
@@ -3888,7 +3979,10 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     result['shared_bytes'] += shared['bytes']
                     compact_history(result, float('inf'))
                 if storage_stopping():
-                    result['status'] = 'INTERRUPTED'
+                    if _scoped_storage_child_pending((owner,)):
+                        result.update(status='CLEANUP_DEFERRED', reason='STORAGE_CHILD_EXIT_UNCONFIRMED')
+                    else:
+                        result['status'] = 'INTERRUPTED'
                 return result
         shared = share_independent_q3_copies(independent, roots, target_bytes, excluded=exclusions)
         used = measured['used_bytes']

@@ -760,7 +760,7 @@ def test_cleanup_batches_measure_whole_policy_only_once(tmp_path):
         return ''.join(f'4096\t{name}\n' for name in command[command.index('--')+1:])
     with patch.object(storage,'_acknowledged_copies',return_value=[(1,i,path) for i,path in enumerate(paths)]), \
          patch.object(storage,'_remove_copy',return_value=True), \
-         patch.object(storage.subprocess,'check_output',side_effect=small_du) as du, \
+         patch.object(storage,'_du_output',side_effect=small_du) as du, \
          patch.object(storage,'_used_bytes',return_value=0) as measure:
         used,removed=storage._reclaim([], [str(tmp_path)], 65*4096, 0)
     assert removed==65 and used==0 and du.call_count==3 and measure.call_count==1
@@ -864,6 +864,82 @@ def test_owned_sampler_child_is_reaped_when_stopping(tmp_path):
         thread.join(timeout=5)
     assert not thread.is_alive() and errors == ['cancelled']
     assert not Path('/proc',str(pid)).exists()
+
+
+@pytest.mark.parametrize('streamed', [False, True])
+def test_storage_timeout_keeps_lane_locked_until_child_exit(tmp_path, monkeypatch, streamed):
+    import fcntl
+    import time
+    from io import BytesIO
+
+    exited = threading.Event()
+    signals = []
+
+    class Child:
+        pid = 43210
+        stdin = stderr = None
+        stdout = BytesIO()
+
+        def communicate(self, *, timeout):
+            assert timeout is not None
+            raise subprocess.TimeoutExpired('storage scan', timeout)
+
+        def poll(self):
+            return -9 if exited.is_set() else None
+
+    child = Child()
+
+    def signal_group(pid, sig):
+        assert pid == child.pid
+        if sig == 0:
+            assert exited.is_set()
+            raise ProcessLookupError
+        signals.append(sig)
+
+    class FakeSelector:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def register(self, *args):
+            pass
+
+        def select(self, timeout):
+            return []
+
+    with (patch.object(storage, '_start_storage_child', return_value=child),
+          patch.object(storage.os, 'killpg', side_effect=signal_group)):
+        monkeypatch.setattr(storage, 'STORAGE_CHILD_EXIT_SECONDS', .01)
+        if streamed:
+            monkeypatch.setattr(storage.selectors, 'DefaultSelector', FakeSelector)
+
+        lock_path = tmp_path/'sampler.lock'
+        try:
+            with lock_path.open('a+b') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with storage.storage_child_locks(lock):
+                    with pytest.raises(storage.StorageChildExitPending, match='termination unconfirmed'):
+                        if streamed:
+                            storage._timed_du(['du'], [tmp_path], {}, timeout=.01)
+                        else:
+                            storage._maintenance_output(['find'], timeout=.01)
+                    assert storage.storage_stopping()
+            assert child.stdout.closed
+            assert signals == [storage.signal.SIGKILL]
+            assert storage.pending_storage_child_groups() == {child.pid}
+            with lock_path.open('a+b') as next_owner:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(next_owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            exited.set()
+            deadline = time.monotonic()+3
+            while storage.pending_storage_child_groups() and time.monotonic() < deadline:
+                time.sleep(.01)
+    assert not storage.pending_storage_child_groups()
+    with lock_path.open('a+b') as next_owner:
+        fcntl.flock(next_owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_contended_storage_sampler_uses_only_recent_actual_sample(tmp_path):

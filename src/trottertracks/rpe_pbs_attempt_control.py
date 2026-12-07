@@ -133,6 +133,37 @@ def before_launch(attempt, owner, write_once):
         raise AttemptStopped
 
 
+def before_phased_q3_launch(attempt, owner, write_once):
+    """Let an owned Q3 waiting for execution leave on a normal RUN drain."""
+    before_launch(attempt, owner, write_once)
+    if not owner or not owner.get('allocation_dir'):
+        return
+    allocation = Path(owner['allocation_dir'])
+    part = controller_rollover_part()
+    # The detached supervisor must only read the independent RUN it belongs to.
+    if part is None or not attempt.is_relative_to(part/'worker'):
+        spool = attempt.parent.parent
+        candidate = spool.parent
+        part = (candidate if spool.name == 'worker' and candidate.parent.name == 'parts'
+                and candidate.parent.parent.name == 'independent-search' else None)
+    control = read(allocation/'CONTROL.json')
+    stopped = isinstance(control, dict) and control.get('stop') is True
+    if part is not None and not stopped:
+        stopped = (part.parent.parent/'STOP_REQUESTED.json').is_file()
+        if not stopped:
+            marker = part/'STOP_REQUESTED.json'
+            value = read(marker)
+            scope = value.get('controller_rollover') if isinstance(value, dict) else None
+            keep_owner = (isinstance(scope, dict) and value.get('reason') == 'PBS_BLOCK_HANDOFF'
+                          and scope.get('protocol') == CONTROLLER_ROLLOVER_PROTOCOL
+                          and scope.get('allocation') == str(allocation))
+            stopped = value is not None and not keep_owner
+    if stopped:
+        write_once(attempt/INTERRUPTED, dict(owner, action='BEFORE_ADAPTER_LAUNCH',
+                   reason='RUN_STOP_REQUESTED', stopped_epoch=time.time()))
+        raise AttemptStopped
+
+
 def adapter_environment(owner, profile=None):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     if owner:

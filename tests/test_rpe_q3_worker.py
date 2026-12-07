@@ -165,6 +165,77 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaises(W.PBSAttempt.AttemptStopped):
                 W.wait_for_q3_execute(attempt,owner,lambda: None)
 
+    def test_unstarted_pbs_q3_stops_with_run_but_survives_live_handoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)/'independent-search'
+            part = run/'parts'/'part'
+            allocation = run/'allocation'
+            allocation.mkdir(parents=True)
+            for reason in ('allocation', 'run', 'part', 'foreign_handoff', 'live_handoff', 'no_rollover_env'):
+                with self.subTest(reason=reason):
+                    attempt = part/'worker'/'job'/reason
+                    attempt.mkdir(parents=True)
+                    owner = dict(allocation_dir=str(allocation))
+                    control = allocation/'CONTROL.json'
+                    run_stop = run/'STOP_REQUESTED.json'
+                    part_stop = part/'STOP_REQUESTED.json'
+                    for path in (control, run_stop, part_stop):
+                        path.unlink(missing_ok=True)
+                    W.exclusive(control, dict(stop=reason == 'allocation', pause=True))
+                    if reason == 'run':
+                        W.exclusive(run_stop, dict(reason='USER_REQUESTED_STOP'))
+                    marker = dict(reason='PBS_BLOCK_HANDOFF')
+                    if reason not in ('part', 'no_rollover_env'):
+                        marker['controller_rollover'] = dict(
+                            protocol=W.PBSAttempt.CONTROLLER_ROLLOVER_PROTOCOL,
+                            allocation=str(allocation if reason != 'foreign_handoff' else run/'other'))
+                    W.exclusive(part_stop, marker)
+                    # An already published permit may race with Stop. The
+                    # supervisor checks the current stop before using it.
+                    W.exclusive(attempt/W.AuditPilot.Q3_PERMIT, owner)
+                    configured_part = '' if reason == 'no_rollover_env' else str(part)
+                    with patch.dict(os.environ, {W.PBSAttempt.CONTROLLER_ROLLOVER_ENV:configured_part}):
+                        if reason == 'live_handoff':
+                            W.wait_for_q3_execute(attempt, owner, lambda: None)
+                            self.assertFalse((attempt/W.PBSAttempt.INTERRUPTED).exists())
+                        else:
+                            with self.assertRaises(W.PBSAttempt.AttemptStopped):
+                                W.wait_for_q3_execute(attempt, owner, lambda: None)
+                            stopped = W.read(attempt/W.PBSAttempt.INTERRUPTED)
+                            self.assertEqual(stopped['action'], 'BEFORE_ADAPTER_LAUNCH')
+                            self.assertEqual(stopped['reason'], 'RUN_STOP_REQUESTED')
+                            self.assertFalse((attempt/'SCIENTIFIC_STARTING.json').exists())
+
+    def test_pbs_q3_observes_stop_after_final_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            attempt = Path(directory)
+            profile, assignment = fixture(directory)
+            profile[W.AuditPilot.PHASED_Q3] = True
+            W.exclusive(attempt/'WORKER_PROFILE.json', profile)
+            W.exclusive(attempt/'ASSIGNMENT.json', assignment)
+            W.save_state(attempt, 'STARTING')
+            owner = dict(allocation_dir=directory)
+
+            def adapter(profile, attempt, mode, output):
+                self.assertEqual(mode, 'dry-check')
+                W.exclusive(output/'DRY_CHECK.json', dict(status='DRY_CHECK_PASS'))
+                return 0
+
+            def final_validation():
+                W.exclusive(attempt/'CONTROL.json', dict(stop=True))
+                return {}
+
+            W.exclusive(attempt/W.AuditPilot.Q3_PERMIT, owner)
+            with (patch.object(W.PBSAttempt, 'register'),
+                  patch.object(W.PBSAttempt, 'local_supervisor', return_value=owner),
+                  patch.object(W, 'validate_assignment', side_effect=lambda *a, **kw:
+                               final_validation() if (attempt/W.AuditPilot.Q3_READY).exists() else {}),
+                  patch.object(W, '_run_adapter', side_effect=adapter)):
+                self.assertEqual(W.supervise(attempt), 2)
+            self.assertFalse((attempt/'SCIENTIFIC_STARTING.json').exists())
+            self.assertEqual(W.read(attempt/W.PBSAttempt.INTERRUPTED)['reason'], 'RUN_STOP_REQUESTED')
+            self.assertFalse(W.read(attempt/'WORKER_STATE.json')['detail']['automatic_retry'])
+
     def test_adapter_modes_reuse_fixed_file_observations_and_detect_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Start the fixed PBS transport with allocation-local gateway storage samples."""
+from contextlib import nullcontext
 import fcntl
 import hashlib
 import json
@@ -54,7 +55,7 @@ def storage_retry_delay(report):
     seconds = report.get('measurement_seconds')
     if type(seconds) not in (int, float) or not 0 <= seconds < float('inf'):
         return 60
-    if report.get('measurement_error') in ('TimeoutExpired', 'TimeoutError'):
+    if report.get('measurement_error') in ('TimeoutExpired', 'TimeoutError', 'StorageChildExitPending'):
         deadline = report.get('measurement_timeout_seconds')
         if type(deadline) in (int, float) and 0 < deadline < float('inf'):
             seconds = deadline
@@ -489,20 +490,31 @@ def become_worker_subreaper():
         raise OSError(ctypes.get_errno(), 'Cannot track allocation worker children')
 
 
-def drain_adopted_worker_children():
+def drain_adopted_worker_children(pending_storage_groups=None):
     # After an abrupt worker death (including SIGKILL), Linux reparents its
     # descendants to this subreaper's main thread. Do not waitpid(-1) here:
     # the independent sampling threads have their own du subprocesses.
     children = Path(f'/proc/self/task/{os.getpid()}/children')
     while True:
         pids = children.read_text().split()
-        if not pids:
-            return
-        for pid in pids:
+        pending = pending_storage_groups() if pending_storage_groups is not None else ()
+        waiting = False
+        reaped = False
+        for pid in map(int, pids):
             try:
-                os.waitpid(int(pid), 0)
-            except (ChildProcessError, InterruptedError):
+                if pending and os.getpgid(pid) in pending:
+                    continue
+                ended, _ = os.waitpid(pid, os.WNOHANG)
+                waiting |= not ended
+                reaped |= bool(ended)
+            except (ChildProcessError, ProcessLookupError):
                 pass
+            except InterruptedError:
+                waiting = True
+        if not waiting and not reaped:
+            return
+        if waiting:
+            time.sleep(.2)
 
 
 def drain_requested(directory, *, shared_stop=False):
@@ -515,7 +527,7 @@ def drain_requested(directory, *, shared_stop=False):
 
 
 def run_sampled_worker(launcher, script, args, stop_sampling, sampler_threads=(),
-                       *, maintenance_stop=None, draining=None):
+                       *, maintenance_stop=None, draining=None, pending_storage_groups=None):
     # Sampling/maintenance stay in the launcher process. Exceptions in the
     # allocation worker cannot stop these threads while its owned children drain.
     try:
@@ -537,7 +549,10 @@ def run_sampled_worker(launcher, script, args, stop_sampling, sampler_threads=()
                         from trottertracks.rpe_pbs_paths import reap_worker_zombies
                         reap_worker_zombies(exclude={worker.pid})
             maintenance_stop.set()
-        drain_adopted_worker_children()
+        if pending_storage_groups is None:
+            drain_adopted_worker_children()
+        else:
+            drain_adopted_worker_children(pending_storage_groups)
         return returncode
     finally:
         stop_sampling.set()
@@ -545,6 +560,12 @@ def run_sampled_worker(launcher, script, args, stop_sampling, sampler_threads=()
             maintenance_stop.set()
         for thread in sampler_threads:
             thread.join()
+        if pending_storage_groups is not None and (pending := pending_storage_groups()):
+            print(f'PBS storage child exit unconfirmed for process groups {sorted(pending)}; '
+                  'keeping their locks until exit', file=sys.stderr, flush=True)
+            while pending_storage_groups():
+                time.sleep(.2)
+            drain_adopted_worker_children()
 
 
 def main():
@@ -622,6 +643,7 @@ def main():
     stop_sampling = threading.Event()
     if compute_sampling and profile.get('storage_limit') and not worker_only:
         implementation = sampler or storage
+        storage_child_locks = getattr(implementation, 'storage_child_locks', lambda *locks: nullcontext())
         cleanup_on_completion = False
         if reference := profile['pbs'].get('offline_plan'):
             from trottertracks.rpe_pbs_offline import independent_plan
@@ -940,13 +962,15 @@ def main():
                                 try:
                                     started = time.monotonic()
                                     options = {'joint_history': True} if joint_history_due.is_set() else {}
-                                    result = sample_report(shared_policy, refresh=True, proactive=True,
-                                                           measurement_only=True, du_timeout=sweep_timeout, **options)
+                                    with storage_child_locks(lock):
+                                        result = sample_report(shared_policy, refresh=True, proactive=True,
+                                                               measurement_only=True, du_timeout=sweep_timeout, **options)
                                     if stop_sampling.is_set():
                                         break
                                     if result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
                                         local_retry_at = time.monotonic()+storage_retry_delay(result)
-                                        if time.monotonic()-started >= sweep_timeout or result.get('measurement_error') == 'TimeoutExpired':
+                                        if (time.monotonic()-started >= sweep_timeout
+                                                or result.get('measurement_error') in ('TimeoutExpired', 'StorageChildExitPending')):
                                             print('PBS storage measurement unavailable after %ds' % sweep_timeout, file=sys.stderr, flush=True)
                                             timeout = min(MAX_STORAGE_SWEEP_SECONDS, 2*sweep_timeout)
                                     else:
@@ -972,8 +996,9 @@ def main():
                                     record, due, low_water_seconds=low_water_seconds, max_age=observer.max_age)
                                 bind_storage_stop(renewal_stop)
                                 try:
-                                    delay = renew_ended(shared_policy, shared_sample,
-                                        timeout=min(full_storage_sweep_timeout(timeout, policy, report), remaining))
+                                    with storage_child_locks(lock):
+                                        delay = renew_ended(shared_policy, shared_sample,
+                                            timeout=min(full_storage_sweep_timeout(timeout, policy, report), remaining))
                                 finally:
                                     bind_storage_stop(stop_sampling)
                                 next_ended_renewal = time.monotonic()+(delay if delay is not None else observer.max_age)
@@ -1004,7 +1029,8 @@ def main():
         raise SystemExit(run_sampled_worker(launcher, script, args, stop_sampling, threads,
             maintenance_stop=stop_maintenance, draining=(lambda: drain_requested(directory,
                 shared_stop=profile['pbs'].get('file_assignment_shared_stop') is True))
-                if cleanup_on_completion else None))
+                if cleanup_on_completion else None,
+            pending_storage_groups=getattr(implementation, 'pending_storage_child_groups', None)))
     if worker_only:
         # PBS's Linux keeper already uses this same subreaper mechanism. Put
         # it inside the worker subprocess so that the sampling parent remains

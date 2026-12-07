@@ -668,7 +668,7 @@ def wait_for_q3_execute(attempt, owner, check_horizon):
         raise ValueError('Phased Q3 launch requires the local attempt owner')
     exclusive(attempt/AuditPilot.Q3_READY, owner)
     while True:
-        PBSAttempt.before_launch(attempt, owner, exclusive)
+        PBSAttempt.before_phased_q3_launch(attempt, owner, exclusive)
         check_horizon()
         if PBSAttempt.read(attempt/AuditPilot.Q3_PERMIT) == owner:
             return
@@ -691,6 +691,10 @@ def supervise(attempt):
         exclusive(attempt / 'SUPERVISOR_STARTED.json',
                   dict(pid=os.getpid(), session_id=os.getsid(0), epoch=time.time()))
         PBSAttempt.register(profile, attempt, assignment, exclusive)
+        owner = PBSAttempt.local_supervisor(attempt)
+        phased = profile.get(AuditPilot.PHASED_Q3) is True
+        if phased:
+            PBSAttempt.before_phased_q3_launch(attempt, owner, exclusive)
         runtime_cache = None
         if Preparation.is_preparation(assignment):
             import inspect
@@ -708,7 +712,6 @@ def supervise(attempt):
         evaluation_policy = (resolved.get('execution_profile') or {}).get('q3_evaluation_policy')
         if evaluation_policy and checked.get('q3_evaluation_policy') != evaluation_policy:
             raise ValueError('Worker adapter did not recognize the selected Q3 evaluation policy')
-        owner = PBSAttempt.local_supervisor(attempt)
         limit = os.environ.get('RPE_PBS_LOCAL_HORIZON')
 
         def check_horizon():
@@ -717,12 +720,16 @@ def supervise(attempt):
                 if not fits_local_pbs_request(assignment['request'], json.loads(limit)):
                     raise ValueError('PBS allocation has insufficient remaining time before execution')
 
-        if profile.get(AuditPilot.PHASED_Q3) is True:
+        if phased:
             wait_for_q3_execute(attempt, owner, check_horizon)
         # Recheck the supplied fixed bytes immediately before the scientific launch.
         validate_assignment(profile, assignment, **({'runtime_cache':runtime_cache} if runtime_cache is not None else {}))
-        PBSAttempt.before_launch(attempt, owner, exclusive)
-        check_horizon()
+        if phased:
+            check_horizon()
+            PBSAttempt.before_phased_q3_launch(attempt, owner, exclusive)
+        else:
+            PBSAttempt.before_launch(attempt, owner, exclusive)
+            check_horizon()
         exclusive(attempt / 'SCIENTIFIC_STARTING.json', dict(epoch=time.time(), automatic_retry=False))
         _run_adapter(profile, attempt, 'execute', attempt)
         if (AuditPilot.authorized(profile, assignment, owner=PBSAttempt.local_supervisor(attempt))
