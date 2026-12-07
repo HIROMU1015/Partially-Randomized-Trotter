@@ -214,7 +214,9 @@ def deployment_profile(plan_path, assets, round_path, pbs_settings_path):
     template = read(round_path)
     if template["executor"]["scheduler"] != "concurrent" or not set(plan["scope"]["methods"]) <= template["max_new_q3_per_method"].keys():
         raise ValueError("The H2 ROUND must cover the selected methods with the shared concurrent executor")
-    return {"hchain_profiles": {"H2": new_scoped_pbs_profile(round_path.resolve(), hchain, offline)}}
+    profile = new_scoped_pbs_profile(round_path.resolve(), hchain, offline)
+    profile["scoped_deployment_input"] = True
+    return {"hchain_profiles": {"H2": profile}}
 
 
 def write_scope_plan(path, assets, scope, *, signal_mode="auto", spectral_tail=False):
@@ -235,7 +237,7 @@ def write_scope_plan(path, assets, scope, *, signal_mode="auto", spectral_tail=F
 
 
 def main():
-    sys.path.insert(0, str(ROOT / "src"))
+    sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
     from trottertracks.rpe_hchain_signal import SIGNAL_MODES
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -246,6 +248,10 @@ def main():
     parser.add_argument("--assets", type=Path, help="Directory containing the original H2 snapshot")
     parser.add_argument("--round", type=Path, help="H2 execution template for the selected hosts")
     parser.add_argument("--pbs-settings", type=Path, help="The release's independent pbs_offline_search settings as JSON")
+    parser.add_argument("--output", type=Path, help="Build the common deployment pack for a fixed H2 PLAN")
+    parser.add_argument("--remote-plan", type=Path)
+    parser.add_argument("--remote-transport", type=Path)
+    parser.add_argument("--q3-python", type=Path)
     parser.add_argument("--write-plan", type=Path,
                         help="Numerically prepare a new PLAN.json")
     parser.add_argument("--signal-backend", choices=SIGNAL_MODES, help="Fix a signal backend in a new PLAN")
@@ -258,8 +264,22 @@ def main():
             parser.error("--search-parameters applies when creating a new --scope PLAN")
         if args.assets is None or args.round is None or args.pbs_settings is None or args.write_plan:
             parser.error("--profile-for-plan requires --assets, --round and --pbs-settings")
-        print(json.dumps(deployment_profile(args.profile_for_plan, args.assets, args.round, args.pbs_settings), indent=2))
+        if args.output is None and any((args.remote_plan, args.remote_transport, args.q3_python)):
+            parser.error("--remote-plan, --remote-transport and --q3-python require --output")
+        if args.output is not None and (args.remote_plan is None or args.remote_transport is None):
+            parser.error("--output requires --remote-plan and --remote-transport")
+        config = deployment_profile(args.profile_for_plan, args.assets, args.round, args.pbs_settings)
+        if args.output is None:
+            print(json.dumps(config, indent=2))
+        else:
+            from prepare_hchain_exploratory_profile import prepare_profile
+
+            settings = config["hchain_profiles"]["H2"]["hchain"]
+            prepare_profile(settings, read(args.round), settings["pbs_offline_search"], read(args.profile_for_plan),
+                            args.output.resolve(), args.remote_plan, args.remote_transport, q3_python=args.q3_python)
         return
+    if any((args.output, args.remote_plan, args.remote_transport, args.q3_python)):
+        parser.error("Deployment options are used with --profile-for-plan")
     if args.round is not None or args.pbs_settings is not None:
         parser.error("--round and --pbs-settings are used with --profile-for-plan")
     if args.assets is not None and args.write_plan is None:

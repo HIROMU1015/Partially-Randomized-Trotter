@@ -168,6 +168,25 @@ def test_legacy_owner_lookup_after_read_gets_fresh_bytes_even_with_cached_attrib
         assert earlier.result(3) == {'attempt_id': 'old'}
 
 
+def test_independent_live_headroom_does_not_need_a_startup_memory_estimate(tmp_path):
+    run = tmp_path/'central'
+    plan = independent_fixture(run)
+    plan['settings']['memory_bytes_per_task'] = 4 * rpe_pbs.GIB
+    plan['round']['executor']['distributed']['pbs'] = {
+        'allocation_sizing': {'q3_startup_memory_bytes_per_task': 252 * rpe_pbs.GIB}}
+    remote = tmp_path/'remote'
+    allocation = remote/'allocations'/'token'
+    allocation.mkdir(parents=True)
+    profile = dict(host_id='pbs0', dp_workers=2, pbs_live_headroom_scheduling=True,
+                   pbs=dict(library_threads=1, independent_root=str(remote/'independent-search')))
+    atomic(allocation/'PROFILE.json', profile)
+    search = OfflineSearch(plan, profile, allocation,
+                           dict(cpu_count=8, maximum_slots=8, memory_bytes=3 * rpe_pbs.GIB))
+    policy = search.profile['slot_policy']
+    assert policy['mode'] == 'auto' and policy['initial_slots'] == 4 and policy['max_slots'] == 8
+    assert 'q3_trial_memory_bytes' not in policy
+
+
 @pytest.mark.parametrize("delta", [False, True])
 def test_offline_parts_advance_and_import_only_completed_results(tmp_path, monkeypatch, delta):
     revision = 'a'*40

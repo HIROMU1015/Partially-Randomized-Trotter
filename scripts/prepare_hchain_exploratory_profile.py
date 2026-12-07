@@ -57,7 +57,12 @@ def with_search_parameters(plan, choices, *, provider_settings=None):
                    owner=scope_owner,
                    price_cohort=plan.get('price_cohort', f'{cohort_system}_SCOPE_{owner}'))
     revised.pop('continued_from', None)
-    same_geometry = all(parameters.get(key) == fixed.get(key) for key in ('M', 'horizons', 'methods'))
+    old_methods = deepcopy(fixed['methods'])
+    if pr := old_methods.get('PR_DF'):
+        if pr.get('K', 2) in (2, [2]):
+            pr['K'] = 2
+    same_geometry = (all(parameters.get(key) == fixed.get(key) for key in ('M', 'horizons'))
+                     and parameters['methods'] == old_methods)
     if same_geometry and _frac(fixed.get('requested_step_cap', MAX_STEP)) == MAX_STEP:
         return revised
     if provider_settings is not None and not (
@@ -87,7 +92,8 @@ def with_search_parameters(plan, choices, *, provider_settings=None):
 
 def prepare(prior, directory, remote_plan, remote_transport, *, search_parameters=None,
             signal_mode=None, spectral_tail=None, early_signal=False, preparation_python=None,
-            preparation_openblas_core=None, q3_python=None, pbs_operating_round=None, pbs_round=None):
+            preparation_openblas_core=None, q3_python=None, pbs_operating_round=None, pbs_round=None,
+            q3_history=None):
     old = prior['round']
     original = old['hchain']
     _, plan = scope.fixed_plan(original)
@@ -140,6 +146,15 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
                 if rule['provider'] != 'HCHAIN_SCOPED' or rule.get('source_commit') == original['provider_source']['commit']]
         original = dict(original, provider_root=str(ROOT), provider_directory=WORKER_DIR, provider_source=source)
     plan = bind_plan(exploratory_plan(plan))
+    if q3_history is not None:
+        if (not isinstance(q3_history, list) or not q3_history or any(not isinstance(ref, dict)
+                or not Path(ref.get('session_directory', '')).is_absolute() or not ref.get('package')
+                for ref in q3_history)):
+            raise ValueError('Use ended PBS session and package references for Q3 history')
+        if not legacy_h2_grid:
+            plan.pop('h2_q3_predecessor', None)
+            plan['q3_predecessor'] = dict(plan_sha256=original['plan']['sha256'], owner=legacy_owner)
+        original = dict(original, pbs_q3_predecessors=q3_history)
     plan.update(terminal_shot_floor=True, refine_price_uncertainty=True, matched_pr_all_formulas=True)
     plan['exploration_priority'] = scoped_coarse_priorities(plan['cases'])
     fixed_h68 = uses_fixed_h68_provider(original, system)
@@ -221,25 +236,20 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
         for worker in pbs['workers']:
             worker['profile'].update(root=str(remote_transport), interpreter=node_python)
         offline = dict(offline, interpreter=node_python)
+    storage_watermarks = None
     if pbs_operating_round is not None:
         reference = pbs_operating_round['executor']['distributed']
         for key in ('pbs_dispatch_gateway','pbs_gateway_storage_launcher','pbs_gateway_completion_workers',
                     'pbs_collection_workers'):
             distributed[key] = deepcopy(reference[key])
         reference_worker = reference['pbs']['workers'][0]['profile']
-        storage = reference_worker['storage_limit']
+        storage_watermarks = {key: reference_worker['storage_limit'][key]
+                              for key in ('limit_bytes', 'reclaim_start_bytes', 'reclaim_target_bytes')}
         widths = {rule['stage']: rule['profile']['task_cpu_count']
                   for rule in reference_worker['preparation_profiles'] if rule['provider'] == 'HCHAIN_SCOPED'}
         for worker in distributed['pbs']['workers']:
             profile = worker['profile']
-            for key in ('limit_bytes','reclaim_start_bytes','reclaim_target_bytes'):
-                profile['storage_limit'][key] = storage[key]
             if h2_migration:
-                from trottertracks.rpe_pbs import MOLECULES_DIRECTORY
-
-                profile['storage_limit']['roots'] = [
-                    str(Path(distributed['pbs']['remote_root']) / MOLECULES_DIRECTORY / system)]
-                profile['storage_limit'].pop('include_run_root', None)
                 resources = distributed['pbs']['resources']
                 reference_resources = reference['pbs']['resources']
                 if all(resources.get(key) == reference_resources.get(key) for key in ('ncpus', 'mem')):
@@ -283,7 +293,7 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
     scope.pin_scoped_pbs_runtime(distributed, remote_transport, adapter, q3,
         preparation_python=preparation_python, preparation_openblas_core=preparation_openblas_core,
         q3_python=q3_python)
-    scope.apply_new_scoped_pbs_policy(distributed, offline)
+    scope.apply_new_scoped_pbs_policy(distributed, offline, system, storage_watermarks=storage_watermarks)
     template = dict(old, round_id=system+'_SHARED_EXPLORATION',
                     executor=dict(old['executor'], distributed=distributed))
     template.setdefault('max_steps_per_method', None)
@@ -296,8 +306,12 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
             ids = {case['id'] for case in plan['cases']}
             settings['case_exclusions'] = {
                 cid: reason for cid, reason in original['case_exclusions'].items() if cid in ids}
-    if plan.get('h2_q3_predecessor') and original.get('pbs_q3_predecessors'):
-        settings['pbs_q3_predecessors'] = original['pbs_q3_predecessors']
+    if original.get('pbs_q3_predecessors'):
+        if plan.get('h2_q3_predecessor'):
+            settings['pbs_q3_predecessors'] = original['pbs_q3_predecessors']
+        elif prior_q3 := plan.get('q3_predecessor'):
+            settings['pbs_q3_predecessors'] = [dict(ref, price_independent_plan_sha256=prior_q3['plan_sha256'])
+                                                for ref in original['pbs_q3_predecessors']]
     if policy is not None:
         settings.pop('spectral_signals', None)
     if preparation_openblas_core is not None:
@@ -306,6 +320,8 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
     template_path = directory/'ROUND.json'
     template_path.write_bytes(encode(template))
     config = scope.new_scoped_pbs_profile(template_path, settings, offline)
+    if storage_watermarks is not None:
+        config['scoped_storage_watermarks'] = storage_watermarks
     problem, spec, canonical = scope.resolve(config,dict(action='preview',scope={'system':system}))
     from run_rpe_hchain_round import preflight_context
     inspected = preflight_context(problem,spec)
@@ -333,6 +349,7 @@ def main():
     parser.add_argument('--search-parameters', type=Path, help='Shared M, shot grid, PR-DF K and formula choices (JSON)')
     parser.add_argument('--preparation-python', type=Path, help='Use a fixed compute-node interpreter for preparation')
     parser.add_argument('--q3-python', type=Path, help='Use a fixed compute-node interpreter for Q3')
+    parser.add_argument('--q3-history', type=Path, help='Ended PBS session/package references for the preceding PLAN (JSON)')
     parser.add_argument('--preparation-openblas-core', help='Pin the OpenBLAS core for the new preparation profile')
     parser.add_argument('--pbs-operating-round', type=Path, help='Reuse PBS transport, preparation CPU widths and storage thresholds')
     parser.add_argument('--pbs-round-template', type=Path, help='ROUND with worker placements for the new PBS RUN')
@@ -344,7 +361,7 @@ def main():
     args=parser.parse_args()
     pbs_round = json.loads(args.pbs_round_template.read_bytes()) if args.pbs_round_template else None
     if args.fixed_profile:
-        if (args.search_parameters or args.assets or args.signal_backend is not None
+        if (args.search_parameters or args.q3_history or args.assets or args.signal_backend is not None
                 or args.spectral_tail is not None or args.early_signal_selection or args.preparation_python is not None
                 or args.preparation_openblas_core is not None or args.pbs_operating_round is not None):
             parser.error('--fixed-profile supplies the fixed PLAN, inputs and preparation interpreter')
@@ -367,8 +384,10 @@ def main():
                 early_signal=args.early_signal_selection, preparation_python=args.preparation_python,
                 preparation_openblas_core=args.preparation_openblas_core, q3_python=args.q3_python,
                 pbs_operating_round=json.loads(args.pbs_operating_round.read_bytes()) if args.pbs_operating_round else None,
-                pbs_round=pbs_round)
+                pbs_round=pbs_round, q3_history=json.loads(args.q3_history.read_bytes()) if args.q3_history else None)
     else:
+        if args.q3_history is not None:
+            parser.error('--q3-history requires a previously scoped PLAN')
         if args.pbs_operating_round is not None:
             parser.error('The legacy H4 entry uses its fixed PBS operating template')
         if args.signal_backend not in (None, DEFAULT_SIGNAL_BACKEND['mode']) or args.spectral_tail is True:

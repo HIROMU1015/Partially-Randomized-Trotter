@@ -726,20 +726,24 @@ def prepare_plan(run, settings, *, round_spec=None):
             # against its original durable queue and adaptive family mapping.
             seen_refs = {}
             by_id = Counter()
+            selected_cases = {cid for p in parts for cid in p['case_ids']}
             for ref in round_spec['hchain']['pbs_q3_predecessors']:
                 key = Path(ref['session_directory']).parent.parent, ref['package']
                 if key in seen_refs:
                     if any(seen_refs[key].get(field) != ref.get(field) for field in
-                           ('q3_charges','repaired_validation_attempts')):
+                           ('q3_charges','repaired_validation_attempts','price_independent_plan_sha256')):
                         raise ValueError('Conflicting predecessor inventories for one PBS package')
                     continue
                 seen_refs[key] = ref
                 if 'q3_charges' not in ref and any(type(cap) is int for cap in budgets.values()):
                     raise ValueError('Finite PBS continuation requires predecessor Q3 charge inventory')
                 for cid,n in ref.get('q3_charges',{}).items():
-                    if type(n) is not int or n < 0 or cid not in {cid for p in parts for cid in p['case_ids']}:
+                    if type(n) is not int or n < 0:
+                        raise ValueError('Invalid previous PBS Q3 charge')
+                    if cid in selected_cases:
+                        by_id[cid] += n
+                    elif not ref.get('price_independent_plan_sha256'):
                         raise ValueError('Previous PBS Q3 charge outside fixed scope')
-                    by_id[cid]+=n
             for p in parts:
                 charges[p['id']] = charges.get(p['id'],0)+sum(by_id[cid] for cid in p['case_ids'])
         remaining = {method: cap if cap == 'UNLIMITED' else max(
@@ -1431,10 +1435,15 @@ class OfflineSearch:
             self.profile['pbs']['independent_storage_sample'] = str(Path(directory)/'STORAGE_USAGE_GATEWAY.json')
         self.parts = pbs_units(plan)
         self.claim = None
+        from .rpe_local_audit_pilot import UNIFIED
+        live_headroom = self.independent and profile.get(UNIFIED) is True
         cpu_slots = resources['cpu_count'] // task_cpu_footprint(profile)
-        memory = max(0, resources['memory_bytes']-1024**3)
-        task_memory = plan['settings'].get('memory_bytes_per_task') or memory
-        self.slots = min(resources['maximum_slots'], cpu_slots, memory//task_memory if task_memory else 0)
+        if live_headroom:
+            self.slots = min(resources['maximum_slots'], cpu_slots)
+        else:
+            memory = max(0, resources['memory_bytes']-1024**3)
+            task_memory = plan['settings'].get('memory_bytes_per_task') or memory
+            self.slots = min(resources['maximum_slots'], cpu_slots, memory//task_memory if task_memory else 0)
         self.profile['slots'] = self.slots
         self.profile['slot_policy'] = dict(mode='fixed', initial_slots=self.slots, max_slots=self.slots,
             resource_limits={k: resources[k] for k in ('cpu_count', 'memory_bytes')})
@@ -1464,7 +1473,7 @@ class OfflineSearch:
                     dynamic_cold_compile_backfill=pss and compile_backfill)
             sizing = (plan['round'].get('executor', {}).get('distributed', {}).get('pbs') or {}).get('allocation_sizing', {})
             q3_memory = sizing.get('q3_startup_memory_bytes_per_task')
-            if type(q3_memory) is int and q3_memory > 0:
+            if not live_headroom and type(q3_memory) is int and q3_memory > 0:
                 self.profile['slot_policy']['q3_trial_memory_bytes'] = q3_memory
             if plan['round'].get('hchain'):
                 self.profile['slot_policy'].update(mixed_cold_preparation_trials=True,

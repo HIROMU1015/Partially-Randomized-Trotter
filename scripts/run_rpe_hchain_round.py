@@ -1624,12 +1624,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='coverage',
                               seconds=round(time.monotonic()-coverage_started, 3))), flush=True)
     if settings.get('pbs_q3_predecessors'):
-        pbs_history = list(pbs_history_io.predecessors(settings, full_plan, worker))
+        pbs_history = list(pbs_history_io.predecessors(settings, full_plan, worker,
+                           evaluation_policy=spec['executor'].get('q3_evaluation_policy')))
         # Earlier RUNs' adopted PASS costs (all packages) may only lower the
         # method ceilings, through the same exact gate as same-RUN peer hints.
         ceilings_started = time.monotonic()
         hints = legacy_io.predecessor_cost_hints([part for ref, part, _, _ in pbs_history
-                                                   if 'h2_q3_owner' not in ref], spec['methods'])
+                                                   if 'h2_q3_owner' not in ref and 'q3_owner' not in ref],
+                                                  spec['methods'])
         adopted = legacy_io.merge_cost_hints(cost_incumbents, hints, root, settings, plan, problem, spec['methods'],
                                              ended=True)
         print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='cost_incumbents', hints=len(hints),

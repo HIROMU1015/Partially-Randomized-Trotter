@@ -145,9 +145,11 @@ def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest,
         profiles[worker['host_id']] = deepcopy(profile)
 
 
-def apply_new_scoped_pbs_policy(distributed, offline):
+def apply_new_scoped_pbs_policy(distributed, offline, system, *, storage_watermarks=None):
     """Use shared execution and cleanup defaults for new independent RUNs."""
     from .rpe_local_audit_pilot import UNIFIED
+    from .rpe_pbs_paths import MOLECULES_DIRECTORY, hydrogen_chain
+    from .rpe_worker_storage import RECLAIM_WATERMARK_FIELDS
 
     if offline.get('mode') != 'independent':
         raise ValueError('The shared scoped PBS policy requires an independent RUN')
@@ -157,12 +159,23 @@ def apply_new_scoped_pbs_policy(distributed, offline):
         distributed.setdefault(key, True)
     offline.pop('node_q3_cpu_learning', None)
     pbs = distributed['pbs']
+    if not hydrogen_chain(system):
+        raise ValueError('Expected a hydrogen-chain system for scoped PBS storage')
+    storage_fields = ('limit_bytes', *RECLAIM_WATERMARK_FIELDS)
+    if storage_watermarks is None:
+        storage_watermarks = dict(zip(storage_fields, (100 * 1024**3, 40 * 1024**3, 35 * 1024**3)))
     for worker in pbs['workers']:
         profile = worker['profile']
         # The method optimizer uses the same measured admission as the
         # older PBS width entry when it starts inside its allocation.
         profile.setdefault(UNIFIED, True)
         if storage := profile.get('storage_limit'):
+            if pbs.get('remote_root'):
+                storage['roots'] = [str(Path(pbs['remote_root']) / MOLECULES_DIRECTORY / system)]
+                storage.pop('include_run_root', None)
+            if storage.get('filesystem_only') is not True:
+                storage.update({key: storage_watermarks[key] for key in storage_fields})
+            storage.setdefault('cleanup_on_completion', True)
             storage.setdefault('reclaim_ended_provider_sources', True)
             if 'sample_path' not in storage and pbs.get('remote_root'):
                 # The launcher keys shared receipts by the accounting policy.
@@ -179,6 +192,8 @@ def apply_new_scoped_pbs_policy(distributed, offline):
         policy = profile.get('q3_cpu_policy') or {}
         policy.pop('classes', None)
         policy.pop('from_dp_workers', None)
+    if all(worker['profile'].get(UNIFIED) is True for worker in pbs['workers']):
+        (pbs.get('allocation_sizing') or {}).pop('q3_startup_memory_bytes_per_task', None)
 
 
 def verify_startup_contract(settings,plan,distributed):
@@ -359,6 +374,8 @@ def resolve(config, requested):
         policy = common_worker_policy(config.get("release_worker_policy"))
         new_pbs_run = (config.get('new_scoped_pbs_policy') is True
                        and requested['action'] in ('preview', 'prepare', 'start'))
+        if config.get('scoped_deployment_input') and requested['action'] in ('prepare', 'start'):
+            raise ValueError('Build the shared PBS deployment from this fixed profile before starting')
         if settings.get("pbs_nodes", 0) > 0 and "pbs_offline_search" in policy:
             if new_pbs_run:
                 settings.get('pbs_offline_search', {}).pop('node_q3_cpu_learning', None)
@@ -428,8 +445,10 @@ def resolve(config, requested):
             settings.pop("pbs_offline_search", None)
             select_non_pbs_hosts(distributed, host_ids)
         if uses_pbs and new_pbs_run:
-            apply_new_scoped_pbs_policy(distributed, settings['pbs_offline_search'])
+            apply_new_scoped_pbs_policy(distributed, settings['pbs_offline_search'], system,
+                                        storage_watermarks=config.get('scoped_storage_watermarks'))
             spec.setdefault('max_steps_per_method', None)
+            spec['executor']['wait_for_running_jobs'] = False
             settings['common_price_registration'] = True
             settings['parallel_price_axes'] = True
         if uses_pbs and policy.get("pbs_preparation_resources"):

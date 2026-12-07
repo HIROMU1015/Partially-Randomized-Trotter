@@ -976,6 +976,62 @@ def test_migrated_h2_reuses_the_exact_shot_vector_without_legacy_prices(tmp_path
     assert 'registered_prices' in route['configurations'][cid]
 
 
+def test_prior_scoped_q3_matches_across_pbs_paths_only(tmp_path):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    cid = 'same'
+    route = prepared(tmp_path, cid, price_independent=True)
+    expected = dict(configuration_id=cid, M=0)
+    method = optimizer.Executor
+    view = SimpleNamespace(route=lambda _: route, expected_for=lambda *_: expected,
+                           q3_evaluation_policy=hchain.EVALUATION.BOUNDED)
+    view.prior_route_fields = method.prior_route_fields.__get__(view)
+    request = dict(configuration_id=cid, expected=expected, origin=dict(kind='RPE_SCALED_SHOTS_V1'),
+                   execution_profile=dict(q3_evaluation_policy=hchain.EVALUATION.BOUNDED),
+                   route=dict(deepcopy(route), interpreter='/old/bin/python', view='/old/view'))
+
+    assert method.same_route(view, tmp_path, cid, request=request)
+    for field, changed in (('view_commit', '0'*40), ('scope_owner', 'other')):
+        assert not method.same_route(view, tmp_path, cid, request=dict(request, route=dict(request['route'], **{field:changed})))
+    assert not method.same_route(view, tmp_path, cid, request=dict(request, execution_profile={}))
+    request['route']['configurations'][cid]['signal_packet']['sha256'] = '0' * 64
+    assert not method.same_route(view, tmp_path, cid, request=request)
+
+
+def test_scoped_successor_recovers_only_exact_candidates_and_evaluator(tmp_path, monkeypatch):
+    import rpe_hchain_pbs_history as history
+
+    routes = {cid: prepared(tmp_path, cid, owner='before')
+              for cid in ('match', 'removed', 'different-evaluator', 'different-step')}
+    accepted = {}
+    items = []
+    for cid, route in routes.items():
+        request = dict(configuration_id=cid, method='PR_DF', route=route,
+                       N_X=[3], N_Y=[3], expected=dict(configuration_id=cid),
+                       execution_profile=dict(q3_evaluation_policy=(
+                           hchain.EVALUATION.ADAPTIVE if cid == 'different-evaluator' else hchain.EVALUATION.BOUNDED)))
+        accepted[cid] = dict(configuration_id=cid, N_X=[3], N_Y=[3], job=str(tmp_path/cid/'old-job'))
+        items.append((cid, request, accepted[cid], None, 1))
+    monkeypatch.setattr(history, 'raw_history', lambda *args, **kw: iter(items))
+    plan = dict(binding=routes['match']['binding'], target=-1, compiler='test', owner='after')
+    cells = {cid: json.loads(route['configurations'][cid]['signal_packet']['json'])['methods']['PR-DF'][0]['candidate']
+             for cid, route in routes.items() if cid != 'removed'}
+    cells['different-step']['actual_step'] = .125
+    ref = dict(q3_owner='before', matching_q3_cases={cid: [cell] for cid, cell in cells.items()},
+               q3_evaluation_policy=hchain.EVALUATION.BOUNDED, q3_charges=dict.fromkeys(routes, 1))
+    installed = {'PR_DF': []}
+    recovered, holds, charged = history.recover(
+        plan, [(ref, tmp_path, (), None)], {cid: {'M': 0} for cid in routes}, installed, {}, [])
+
+    assert recovered == [accepted['match']] and holds == []
+    assert charged == {'PR_DF': 3}
+    assert len(installed['PR_DF']) == 1
+    selected = installed['PR_DF'][0]
+    assert selected['scope_owner'] == 'before' and selected['price_independent'] is True
+    assert set(selected['configurations']['match']) == {'configuration','signal_packet'}
+
+
 @pytest.mark.parametrize('journal', ['checkpointed', 'wal', 'changed-wal'])
 def test_ended_pbs_history_keeps_charges_without_shared_sqlite_locks(tmp_path, monkeypatch, journal):
     import os

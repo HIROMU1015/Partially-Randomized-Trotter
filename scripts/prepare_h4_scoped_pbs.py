@@ -174,7 +174,7 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
     template = round_template(prior, source, code, remote_assets, preparation_python=preparation_python,
                               preparation_openblas_core=preparation_openblas_core, early_signal=early_signal,
                               q3_python=q3_python, pbs_round=pbs_round)
-    rpe_hchain_scope.apply_new_scoped_pbs_policy(template['executor']['distributed'], offline)
+    rpe_hchain_scope.apply_new_scoped_pbs_policy(template['executor']['distributed'], offline, 'H4')
     template_path = output/'ROUND.json'
     template_path.write_bytes(encode(template))
     hchain = dict(plan=dict(path=str(plan_path), sha256=file_sha(plan_path)), provider_root=str(ROOT),

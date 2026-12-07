@@ -3244,10 +3244,11 @@ class DistributedExecutor(ConcurrentExecutor):
                     'cpu_count', settings['resources']['ncpus']))
                 runtimes = [profile] + [r['profile'] for r in profile.get('route_profiles', ())]
                 per_job = max(runtime_cpu_footprint(profile, rt) for rt in runtimes)
-                memory = max(settings['allocation_sizing']['q3_startup_memory_bytes_per_task'],
+                usable = usable_memory(profile, settings)
+                memory = max(settings['allocation_sizing'].get('q3_startup_memory_bytes_per_task', 0),
                              (profile.get('pbs') or {}).get('task_memory_bytes') or 0)
-                potential[host] = min(cpu // per_job, usable_memory(profile, settings) // memory,
-                                      slots.get('max_slots') or cpu)
+                memory_lanes = usable // memory if memory else int(usable > 0)
+                potential[host] = min(cpu // per_job, memory_lanes, slots.get('max_slots') or cpu)
         if self.ready_queue_waves > 1:
             for host in self.hosts:
                 if lanes := self._independent_q3_supply_lanes(host):

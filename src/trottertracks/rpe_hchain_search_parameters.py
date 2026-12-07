@@ -71,17 +71,17 @@ def configure(scope, choices, *, contract=None):
                 raise ValueError(f'Choose distinct product formulas for {method} from {FORMULAS}')
         if 'K' in values:
             order = values['K']
-            orders = order if isinstance(order, list) else [order]
-            if (not orders or any(type(k) is not int or k < 0 or k % 2 for k in orders)
-                    or len(set(orders)) != len(orders)):
-                raise ValueError('PR-DF K must be a nonnegative even integer or a list of distinct such integers')
+            if isinstance(order, list) and len(order) == 1:
+                order = order[0]
+            if type(order) is not int or order != 2:
+                raise ValueError('New PR-DF searches use K=2')
         result['methods'][method].update(deepcopy(values))
 
-    available = provider_taylor_orders(contract or {})
-    if available is not None and (pr := result['methods'].get('PR_DF')) is not None:
-        orders = pr.get('K', 2)
-        if any(k not in available for k in (orders if isinstance(orders, list) else [orders])):
-            raise ValueError(f'The fixed PR-DF provider supports K={", ".join(map(str, available))}')
+    if pr := result['methods'].get('PR_DF'):
+        available = provider_taylor_orders(contract or {})
+        if available is not None and 2 not in available:
+            raise ValueError('The fixed PR-DF provider does not support K=2')
+        pr['K'] = 2
 
     shots = result['scaled_shots']
     if 'adaptive_boundaries' in shots:

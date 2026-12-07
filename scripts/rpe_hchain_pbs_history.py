@@ -328,7 +328,30 @@ def migrated_h2_q3_source(previous, plan):
     return old
 
 
-def predecessors(settings, plan, worker):
+def scoped_q3_predecessor(previous, settings, plan, sha256):
+    from trottertracks.rpe_hchain_scope import fixed_plan
+
+    declared = plan.get('q3_predecessor') or {}
+    if (sha256 != declared.get('plan_sha256') or sha256 != previous.get('plan', {}).get('sha256')
+            or previous.get('provider_source') != settings.get('provider_source')):
+        raise ValueError('Previous PBS Q3 package differs from the declared fixed SOURCE')
+    _, old = fixed_plan(previous)
+    if (old['owner'] != declared['owner']
+            or any(old[key] != plan[key] for key in ('binding', 'target', 'compiler'))
+            or not compatible_provider_contract(plan['binding'], old.get('provider_contract'),
+                                                plan.get('provider_contract'))
+            or old['scope']['h'] != plan['scope']['h']):
+        raise ValueError('Previous PBS Q3 package has different evaluation inputs')
+    # A retained signal packet must still use the old fixed signal recipe
+    # and the complete original schedule of that exact case.
+    from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND
+    if (old.get('signal_backend', DEFAULT_SIGNAL_BACKEND) != plan.get('signal_backend', DEFAULT_SIGNAL_BACKEND)
+            or previous.get('spectral_signals') != settings.get('spectral_signals')):
+        raise ValueError('Previous PBS Q3 package has a different fixed signal policy')
+    return old
+
+
+def predecessors(settings, plan, worker, *, evaluation_policy=None):
     """Check ownership, science and the original whole-family checkpoint."""
     seen = set()
     for ref in settings.get('pbs_q3_predecessors', ()):
@@ -342,27 +365,35 @@ def predecessors(settings, plan, worker):
                 raise ValueError('Previous PBS package is missing its fixed ROUND')
             continue
         old = read(part/'ROUND.json')['hchain']
-        migration = migrated_h2_q3_source(old, plan)
+        migrated = ref.get('price_independent_plan_sha256')
+        migration = (scoped_q3_predecessor(old, settings, plan, migrated) if migrated
+                     else migrated_h2_q3_source(old, plan))
         if migration is None and (any(old.get(k) != settings.get(k) for k in
                        ('provider_source', 'adaptive_kappa', 'adaptive_shots',
                         'adaptive_price_calibration', 'spectral_signals'))
                 or not compatible_fixed_plan(old, settings, current_plan=plan)):
             raise ValueError('Previous PBS Q3 package has different scientific conditions')
         ids = set(old['case_ids'])
-        seeds = [c for c in plan['cases'] if c['id'] in ids]
+        seed_plan = migration if migrated else plan
+        seeds = [c for c in seed_plan['cases'] if c['id'] in ids]
         if {c['id'] for c in seeds} != ids:
             raise ValueError('Previous PBS Q3 package has different seed scope')
-        if migration is not None:
+        if migration is not None and not migrated:
             old_cases = {case['id']: case for case in migration['cases']}
             if any(case != old_cases.get(case['id']) for case in seeds):
                 raise ValueError('Previous H2 Q3 schedules differ from the migrated seeds')
         adaptive = None
         if old.get('adaptive_kappa') and any(c['method']=='PR_DF' for c in seeds):
-            adaptive = AdaptiveCases(plan, seeds, worker, part/'ADAPTIVE_CASES.json',
+            adaptive = AdaptiveCases(seed_plan, seeds, worker, part/'ADAPTIVE_CASES.json',
                                      old['plan']['sha256'], preserve_seed=bool(old.get('legacy')))
         elif (part/'ADAPTIVE_CASES.json').exists():
             raise ValueError('Unexpected adaptive checkpoint in previous PBS package')
-        if migration is not None:
+        if migrated:
+            selected = {case['id']: case for case in plan['cases']}
+            matching = {case['id']: case['rounds'] for case in seeds if case == selected.get(case['id'])}
+            ref = dict(ref, q3_owner=migration['owner'], matching_q3_cases=matching,
+                       q3_evaluation_policy=evaluation_policy)
+        elif migration is not None:
             ref = dict(ref, h2_q3_owner=migration['owner'], h2_q3_contract=migration.get('provider_contract'))
         yield ref, part, seeds, adaptive
 
@@ -951,18 +982,27 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(),
     known = {key(r):r for r in existing}
     records, holds, spent = [], [], Counter()
     inputs = Q3HistoryInputCache() if input_cache is None else input_cache
+    from trottertracks.rpe_q3_evaluation import request_policy
     for ref, part, seeds, adaptive in sources:
         charges = Counter()
+        matching_cases = ref.get('matching_q3_cases')
+        migrated = matching_cases is not None
         for seed_id, request, record, hold, charge in raw_history(
                 part, seeds, adaptive, repaired_attempts=ref.get('repaired_validation_attempts'),
                 input_cache=inputs, **({'transfer_cache':transfer_cache} if transfer_cache is not None else {})):
             charges[seed_id] += charge
             cid, method = request['configuration_id'], request['method']
+            if migrated and cid not in matching_cases:
+                continue
             if cid in seed_aliases:
+                if migrated:
+                    continue
                 raise ValueError('Previous PBS Q3 evidence belongs to an aliased candidate: '+cid)
             if cid not in rows:
                 continue
             spent[method] += charge
+            if migrated and request_policy(request) != ref['q3_evaluation_policy']:
+                continue
             if hold is not None:
                 if key(hold) not in known:
                     holds.append(hold)
@@ -971,21 +1011,31 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(),
                 continue
             route = request['route']
             old_h2_owner = ref.get('h2_q3_owner')
-            if old_h2_owner is not None:
+            source_owner = ref.get('q3_owner', old_h2_owner)
+            if source_owner is not None:
                 # Q3 depended on the saved raw means and shots. Its old
                 # registered unit prices belong to a different lowering.
-                if route['scope_owner'] != old_h2_owner or route['binding'] != plan['binding']:
+                if route['scope_owner'] != source_owner or route['binding'] != plan['binding']:
                     continue
                 bundle = route['configurations'][cid]
                 route = dict(route, price_independent=True, configurations={cid: {
                     key: bundle[key] for key in ('configuration', 'signal_packet')}})
+                if migrated:
+                    try:
+                        _, signals, *_ = request_inputs(
+                            dict(request, route=route, cost=None), expected_compiler=plan['compiler'],
+                            read_inline_input=inputs.inline)
+                    except (KeyError, ValueError, TypeError):
+                        continue
+                    if [row['candidate'] for row in signals] != matching_cases[cid]:
+                        continue
             # Legacy preparation installs a verified, case-specific route
             # before PBS history is recovered. Its original owner is part
             # of the signal packet identity and may differ from the merged
             # plan owner. Require that exact installed owner and, below,
             # the same input hashes. An uninstalled case still requires the
             # fixed plan owner.
-            owner = old_h2_owner or (installed[cid]['scope_owner'] if cid in installed else plan['owner'])
+            owner = source_owner or (installed[cid]['scope_owner'] if cid in installed else plan['owner'])
             contract = ref.get('h2_q3_contract') if old_h2_owner is not None else plan.get('provider_contract')
             if (route['binding'] != plan['binding'] or route['scope_owner'] != owner
                     or route['target_energy'] != plan['target']
@@ -994,7 +1044,7 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(),
                 raise ValueError('Previous PBS Q3 route differs from fixed scope')
             if cid in installed:
                 if not same_prepared_inputs(cid, installed[cid], route):
-                    if old_h2_owner is not None:
+                    if source_owner is not None:
                         continue
                     raise ValueError('Previous PBS Q3 prepared inputs conflict')
             else:

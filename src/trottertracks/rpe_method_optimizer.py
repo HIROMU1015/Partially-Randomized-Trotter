@@ -45,6 +45,7 @@ import hashlib
 import inspect
 from itertools import groupby, islice
 import json
+import re
 import math
 import os
 from pathlib import Path
@@ -940,6 +941,20 @@ class Executor:
                     old.get('expected')!=json.loads(json.dumps(self.expected_for(cid,now),default=str))):
                 return False
             before_fields, now_fields = self.prior_route_fields(before,cid), self.prior_route_fields(now,cid)
+            if (now.get('kind') == 'hchain_scoped_q3'
+                    and before.get('view_commit') == now.get('view_commit')
+                    and isinstance(view_commit := now.get('view_commit'), str)
+                    and re.fullmatch(r'[0-9a-f]{40}', view_commit)):
+                # The pinned evaluator and prepared input hashes determine
+                # the route. Placement paths vary across PBS hosts/releases.
+                from .rpe_q3_evaluation import request_policy
+                desired = (getattr(self, 'q3_evaluation_policy', None)
+                           if (old.get('origin') or {}).get('kind') == 'RPE_SCALED_SHOTS_V1' else None)
+                if request_policy(old) != desired:
+                    return False
+                for fields in (before_fields, now_fields):
+                    fields['route'].pop('interpreter', None)
+                    fields['route'].pop('view', None)
             if (before_fields != now_fields and before.get('kind') == now.get('kind') == 'prdf_d2_common_entry'
                     and before.get('view_commit') and before['view_commit'] == now.get('view_commit')
                     and (retired := getattr(self, 'retired_pbs_history_roots', ()))):

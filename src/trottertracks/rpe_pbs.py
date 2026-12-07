@@ -536,8 +536,12 @@ def resource_need_with_q3_memory(request, profile, settings, host):
         # retain conservative isolation until comparable observations exist.
         declared = runtime.get('task_memory_bytes') if request.get('preparation') else None
         cold_preparation = bool(request.get('preparation')) and not (type(declared) is int and declared > 0)
-        memory = declared if type(declared) is int and declared > 0 else (
-            usable_memory(profile, settings) if request.get('preparation') else settings['allocation_sizing']['q3_startup_memory_bytes_per_task'])
+        if type(declared) is int and declared > 0:
+            memory = declared
+        elif not prep:
+            memory = settings.get('allocation_sizing', {}).get('q3_startup_memory_bytes_per_task')
+        if memory is None:
+            memory = usable_memory(profile, settings)
     measured = measured_q3_memory(request, runtime, host, settings.get('q3_measured_memory'))
     learned = measured_q3_memory(request, runtime, host, settings.get('q3_learned_memory'))
     measurements = [v for v in (measured,learned) if v is not None]

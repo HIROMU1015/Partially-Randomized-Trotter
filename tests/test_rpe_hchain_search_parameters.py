@@ -103,7 +103,7 @@ def test_h4_legacy_template_converts_each_new_worker(tmp_path, monkeypatch):
 def test_molecule_independent_search_choices(system):
     original = base_scope(system)
     parameters = dict(M=[8, 0], scaled_shots=dict(grid=dict(max_k=19)),
-                      methods=dict(PR_DF=dict(formulas=['2nd', '4th', '4th(m5_best)'], K=[2, 4, 6])))
+                      methods=dict(PR_DF=dict(formulas=['2nd', '4th', '4th(m5_best)'], K=[2])))
     scope = configure(original, parameters)
     assert scope['M'] == 8 and scope['horizons'] == [0, 8]
     assert scope['calibration_max_m'] == 5
@@ -111,7 +111,7 @@ def test_molecule_independent_search_choices(system):
     assert scope['methods']['FULL_PF'] == original['methods']['FULL_PF']
     rows = list(schedule.case_rows(scope, 3))
     assert {row['formula'] for row in rows if row['method'] == 'PR_DF'} == set(parameters['methods']['PR_DF']['formulas'])
-    assert {row['K'] for row in rows if row['method'] == 'PR_DF'} == {2, 4, 6}
+    assert {row['K'] for row in rows if row['method'] == 'PR_DF'} == {2}
     assert original == base_scope(system)
     assert configure(original, dict(scaled_shots=dict(grid={'max_k': 20}, adaptive_bounds=True)))['scaled_shots']['adaptive_bounds']
 
@@ -185,8 +185,8 @@ def test_new_profile_defaults_extend_grid_without_inheriting_kappa_limit(system)
     ('H8', dict(M=13), 'Unsupported M'),
     ('H6', dict(M=[8, 8]), 'distinct'),
     ('H6', dict(scaled_shots=dict(grid=dict(min_k=19))), 'min_k <= max_k'),
-    ('H4', dict(methods=dict(PR_DF=dict(K=[2, 8]))), 'supports K=2, 4, 6'),
-    ('H4', dict(methods=dict(PR_DF=dict(K=True))), 'nonnegative even integer'),
+    ('H4', dict(methods=dict(PR_DF=dict(K=[2, 8]))), 'New PR-DF searches use K=2'),
+    ('H4', dict(methods=dict(PR_DF=dict(K=True))), 'New PR-DF searches use K=2'),
     ('H6', dict(methods=dict(FULL_PF=dict(K=2))), 'Unsupported search parameters for FULL_PF'),
     ('H8', dict(methods=dict(PR_DF=dict(formulas=['Yoshida']))), 'Choose distinct product formulas'),
 ])
@@ -196,12 +196,16 @@ def test_invalid_search_choices_fail_before_startup(system, choices, error):
         configure(base_scope(system), choices, contract=contract)
 
 
-@pytest.mark.parametrize('system', ['H4', 'H6', 'H8'])
-def test_taylor_order_domain_is_taken_from_provider_declaration(system):
-    choices = {'methods': {'PR_DF': {'K': 8}}}
-    assert configure(base_scope(system), choices)['methods']['PR_DF']['K'] == 8
-    with pytest.raises(ValueError, match='supports K=2, 4, 6'):
-        configure(base_scope(system), choices, contract={'pr_df_taylor_orders': [2, 4, 6]})
+@pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
+def test_new_plan_uses_k2_with_a_compatible_fixed_provider(system):
+    scope = base_scope(system)
+    scope['methods']['PR_DF']['K'] = [2, 4, 6]
+    assert configure(scope, {}, contract={'pr_df_taylor_orders': [2, 4, 6]})['methods']['PR_DF']['K'] == 2
+    assert scope['methods']['PR_DF']['K'] == [2, 4, 6]
+    with pytest.raises(ValueError, match='New PR-DF searches use K=2'):
+        configure(scope, {'methods': {'PR_DF': {'K':8}}})
+    with pytest.raises(ValueError, match='does not support K=2'):
+        configure(scope, {}, contract={'pr_df_taylor_orders': [4, 6]})
 
 
 @pytest.mark.parametrize('previous_width,cpu_count,initial_width', [(2, 96, 2), (7, 96, 2), (16, 96, 2), (1, 1, 1)])
@@ -215,19 +219,25 @@ def test_scoped_pbs_policy_preserves_workload_sizes_and_uses_dynamic_q3(previous
         dict(provider='HCHAIN_SCOPED', stage=stage, profile=dict(task_cpu_count=1))
         for stage in SCOPED_BATCH_SIZES])
     profile['preparation_profiles'].append(dict(provider='PF_SIGNALS', profile=dict(task_cpu_count=8)))
-    distributed = dict(pbs=dict(remote_root='/fixed/runs', workers=[dict(profile=profile)]))
+    sizing = {'q3_startup_memory_bytes_per_task': 252 * 1024**3, 'per_task_resources': True}
+    distributed = dict(pbs=dict(remote_root='/fixed/runs', workers=[dict(profile=profile)], allocation_sizing=sizing))
     offline = dict(mode='independent', memory_bytes_per_task=123, node_q3_cpu_learning=False)
-    apply_new_scoped_pbs_policy(distributed, offline)
+    apply_new_scoped_pbs_policy(distributed, offline, 'H2')
     assert distributed['hchain_cas_inputs'] is True and distributed['hchain_compressed_proof'] is True
     assert all(distributed[key] is True for key in (
         'work_conserving_search', 'pbs_ready_buffer', 'pbs_q3_memory_backfill', 'common_preparation_priority',
         'finish_small_scaled_points'))
-    assert profile['storage_limit'] == dict(limit_bytes=5000, roots=['/fixed/runs'], reclaim_ended_provider_sources=True,
+    assert profile['storage_limit'] == dict(limit_bytes=100 * 1024**3, roots=['/fixed/runs/molecules/H2'],
+        reclaim_start_bytes=40 * 1024**3, reclaim_target_bytes=35 * 1024**3,
+        cleanup_on_completion=True, reclaim_ended_provider_sources=True,
         sample_path='/fixed/runs/operational-launchers/storage-limits/usage.json')
+    assert sizing == {'per_task_resources': True}
     assert profile['pbs_live_headroom_scheduling'] is True
     profile['storage_limit']['sample_path'] = '/fixed/existing/usage.json'
     profile['pbs_live_headroom_scheduling'] = False
-    apply_new_scoped_pbs_policy(distributed, offline)
+    sizing['q3_startup_memory_bytes_per_task'] = 160 * 1024**3
+    apply_new_scoped_pbs_policy(distributed, offline, 'H2')
+    assert sizing['q3_startup_memory_bytes_per_task'] == 160 * 1024**3
     assert profile['storage_limit']['sample_path'] == '/fixed/existing/usage.json'
     assert profile['pbs_live_headroom_scheduling'] is False
     assert offline == dict(mode='independent', memory_bytes_per_task=123)
@@ -238,7 +248,8 @@ def test_scoped_pbs_policy_preserves_workload_sizes_and_uses_dynamic_q3(previous
 
 
 def test_coverage_distinguishes_selected_taylor_orders():
-    scope = configure(base_scope('H4'), {'methods': {'PR_DF': {'K': [2, 4]}}})
+    scope = base_scope('H4')
+    scope['methods']['PR_DF']['K'] = [2, 4]  # Saved PLANs retain their declared orders.
     rows = [dict(M=12, configuration_id='seed', configuration=dict(formula='2nd', K=2))]
     assert scope_coverage(scope['methods']['PR_DF'], [12], rows)['missing_sample'] == [
         dict(M=12, formula='2nd', K=4)]
@@ -252,14 +263,14 @@ def test_fixed_h68_recreates_leaf_and_case_identities(system, rank):
                continued_from={'owner': 'older'}, exploration_priority={'old': 0})
     original = deepcopy(old)
     choices = dict(M=[3, 6], methods=dict(FULL_PF=dict(formulas=['4th']),
-                                     PR_DF=dict(formulas=['4th', '4th(m5_best)'], K=[2, 6])))
+                                     PR_DF=dict(formulas=['4th', '4th(m5_best)'], K=2)))
     provider = dict(provider_source=dict(commit=FIXED_H68_PROVIDER))
     result = with_search_parameters(old, choices, provider_settings=provider)
     assert old == original
     assert result['owner'] != old['owner'] and result['price_cohort'] == 'H6_SCOPE_original'
     assert result['binding'] == binding and result['compiler'] == 'fixed'
     assert 'continued_from' not in result and 'exploration_priority' not in result
-    assert len(result['cases']) == 26
+    assert len(result['cases']) == 14
     full = {}
     for row in result['cases']:
         key = row['method'], row['formula'], row['K'], str(row['kappa'])

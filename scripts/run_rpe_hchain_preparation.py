@@ -445,12 +445,17 @@ def declared_signal(provider, contract, inputs, cell, *, propagation=None):
         from importlib import import_module
         evaluator = import_module(h4_raw_adapter().__package__ + '.pr_rpe_signal_provider')
         context, job = inputs(cell)
-        return evaluator.scoped_exploratory_signal(context, job, cell, **options)
-    if cell['method'] in ('FULL', 'B0I') and contract.get('pf_signal_recipe'):
+        evaluate, arguments = evaluator.scoped_exploratory_signal, (context, job, cell)
+    elif cell['method'] in ('FULL', 'B0I') and contract.get('pf_signal_recipe'):
         from importlib import import_module
         evaluator = import_module(h4_raw_adapter().__package__ + '.baseline_signal_numerics')
-        return evaluator.scoped_exploratory_pf_signal(inputs(cell), cell, **options)
-    return provider.signal(cell)
+        evaluate, arguments = evaluator.scoped_exploratory_pf_signal, (inputs(cell), cell)
+    else:
+        return provider.signal(cell)
+    try:
+        return evaluate(*arguments, **options)
+    except FloatingPointError as error:
+        raise ValueError('RAW_OUTCOME_RANGE') from error
 
 
 def validate_signal_leaf(evaluate, system, cell, *, legacy=False):

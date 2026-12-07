@@ -54,10 +54,31 @@ def test_h2_independent_pbs_profile(tmp_path, monkeypatch, nodes):
     settings.write_text(json.dumps(dict(offline, node_q3_cpu_learning=False)))
     profile = backend.deployment_profile(plan, tmp_path, template, settings)["hchain_profiles"]["H2"]
     assert profile["new_scoped_pbs_policy"] is True
+    assert profile["scoped_deployment_input"] is True
     assert profile["hchain"]["pbs_nodes"] == nodes and profile["hchain"]["pbs_offline_search"] == offline
     settings.write_text("{}")
     with pytest.raises(ValueError, match="independent"):
         backend.deployment_profile(plan, tmp_path, template, settings)
+
+
+def test_h2_profile_cli_can_build_the_fixed_deployment(tmp_path, monkeypatch):
+    import prepare_hchain_exploratory_profile as common
+
+    plan, settings, template = (tmp_path/name for name in ('plan.json', 'offline.json', 'round.json'))
+    plan.write_text('{"owner": "fixed"}')
+    template.write_text('{"executor": "fixture"}')
+    inputs = {'pbs_offline_search': {'mode': 'independent'}}
+    monkeypatch.setattr(backend, 'deployment_profile', lambda *_: {'hchain_profiles': {'H2': {'hchain': inputs}}})
+    deployed = []
+    monkeypatch.setattr(common, 'prepare_profile', lambda *args, **kwargs: deployed.append((args, kwargs)))
+    monkeypatch.setattr(sys, 'argv', ['h2_scope_backend.py', '--profile-for-plan', str(plan),
+        '--assets', str(tmp_path), '--round', str(template), '--pbs-settings', str(settings),
+        '--output', str(tmp_path/'built'), '--remote-plan', '/pbs/PLAN.json', '--remote-transport', '/pbs/code',
+        '--q3-python', '/pbs/python'])
+    backend.main()
+    assert deployed == [((inputs, {'executor': 'fixture'}, {'mode': 'independent'},
+                          {'owner': 'fixed'}, tmp_path/'built', Path('/pbs/PLAN.json'), Path('/pbs/code')),
+                         {'q3_python': Path('/pbs/python')})]
 
 
 def synthetic_input(tmp_path, monkeypatch, *, mixed=False):

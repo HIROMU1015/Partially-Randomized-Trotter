@@ -1180,6 +1180,47 @@ def test_range_hold_publishes_valid_neighbors_and_keeps_original(tmp_path, cpus,
     assert result['status'] == 'PREPARATION_FAILED' and adopted == ['test', 'test']
 
 
+@pytest.mark.parametrize('method', ['FULL', 'PR'])
+def test_h4_raw_recipe_overflow_keeps_other_signals(tmp_path, monkeypatch, method):
+    import numpy as np
+
+    from trottertracks import pr_rpe_signal_provider
+    from trottertracks.rpe_hchain_preparation_validation import SIGNAL_RANGE_HOLD, bind_plan
+
+    cells = [dict(id=name, system='H4', method=method, prefix=3, formula='2nd', q=2,
+                  R_outer=1 if method == 'PR' else None, m=0, T=.1)
+             for name in ('first', 'bad', 'last')]
+    plan = bind_plan(dict(cases=[dict(rounds=cells)], designs=[], scope=dict(system='H4', price_paths=1),
+                          owner='fixture', binding=dict(system='H4', rank=3), target=-1, compiler='fixed'))
+    context = SimpleNamespace(binding=plan['binding'], state=np.array([1+0j]), constant=0., source={},
+        pf_step=lambda cell, weights: np.array([[1e200 if cell['id'] == 'bad' else 1]], dtype=complex))
+
+    def fixed_propagation(ctx, cell, weights, allocation, tail):
+        if cell['id'] == 'bad':
+            np.multiply(np.float64(1e200), np.float64(1e200))
+        return .5+0j, 0.
+
+    def pr_signal(ctx, _job, cell):
+        return dict(pr_rpe_signal_provider._exploratory_raw_mean(ctx, cell,
+                    dict(signed_weights=[1.], allocation=[]), {}, propagation=fixed_propagation), candidate=cell)
+
+    monkeypatch.setattr(pr_rpe_signal_provider, 'scoped_exploratory_signal', pr_signal)
+    monkeypatch.setattr(hchain, 'h4_raw_adapter', lambda: pr_rpe_signal_provider)
+    contract = {'pr_df_signal_recipe': 'fixed'} if method == 'PR' else {'pf_signal_recipe': 'fixed'}
+    state = SimpleNamespace(cases=plan['cases'], binding=plan['binding'], target=-1, compiler='fixed')
+    worker = SimpleNamespace(startup=lambda *_:state, write=lambda path, value: path.write_text(json.dumps(value)))
+
+    def inputs(_):
+        return (context, {}) if method == 'PR' else context
+
+    worker.signal = lambda cell: hchain.declared_signal(worker, contract, inputs, cell)
+    output = tmp_path/'attempt'
+    with pytest.raises(ValueError, match='RAW_OUTCOME_RANGE'):
+        hchain.run(plan, 'signal', [[cell['id'], 0] for cell in cells], tmp_path, output, worker, cpus=2)
+    assert json.loads((output/SIGNAL_RANGE_HOLD).read_text()) == ['signals/bad.json']
+    assert {path.stem for path in (output/'signals').iterdir()} == {'first', 'last'}
+
+
 @pytest.mark.parametrize('system', ['H4', 'H6', 'H8'])
 def test_pr_numerical_failure_holds_a_round_but_preserves_the_scope_stop(system):
     from trottertracks.pr_rpe_signal_provider import NumericalFailure
