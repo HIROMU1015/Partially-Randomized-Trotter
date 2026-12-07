@@ -213,9 +213,12 @@ def test_scoped_pbs_policy_preserves_workload_sizes_and_uses_dynamic_q3(previous
         'finish_small_scaled_points'))
     assert profile['storage_limit'] == dict(limit_bytes=5000, roots=['/fixed/runs'], reclaim_ended_provider_sources=True,
         sample_path='/fixed/runs/operational-launchers/storage-limits/usage.json')
+    assert profile['pbs_live_headroom_scheduling'] is True
     profile['storage_limit']['sample_path'] = '/fixed/existing/usage.json'
+    profile['pbs_live_headroom_scheduling'] = False
     apply_new_scoped_pbs_policy(distributed, offline)
     assert profile['storage_limit']['sample_path'] == '/fixed/existing/usage.json'
+    assert profile['pbs_live_headroom_scheduling'] is False
     assert offline == dict(mode='independent', memory_bytes_per_task=123)
     assert profile['dp_workers'] == initial_width and profile['q3_cpu_policy'] == {'measurements': measurements}
     assert 'task_cpu_count' not in profile

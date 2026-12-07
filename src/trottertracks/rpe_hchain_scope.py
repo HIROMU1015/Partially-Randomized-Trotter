@@ -143,6 +143,8 @@ def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest,
 
 def apply_new_scoped_pbs_policy(distributed, offline):
     """Use shared execution and cleanup defaults for new independent RUNs."""
+    from .rpe_local_audit_pilot import UNIFIED
+
     if offline.get('mode') != 'independent':
         raise ValueError('The shared scoped PBS policy requires an independent RUN')
     distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
@@ -153,6 +155,9 @@ def apply_new_scoped_pbs_policy(distributed, offline):
     pbs = distributed['pbs']
     for worker in pbs['workers']:
         profile = worker['profile']
+        # The method optimizer uses the same measured admission as the
+        # older PBS width entry when it starts inside its allocation.
+        profile.setdefault(UNIFIED, True)
         if storage := profile.get('storage_limit'):
             storage.setdefault('reclaim_ended_provider_sources', True)
             if 'sample_path' not in storage and pbs.get('remote_root'):
