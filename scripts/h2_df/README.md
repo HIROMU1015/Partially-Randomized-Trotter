@@ -18,7 +18,7 @@ H2・H4・H6・H8の既存RUNで使う価格検証条件は、[既存RUNの価�
 
 新規H2のショット配分は、H4・H6・H8と共通の基準 $11+4(M-m)$ を使う。旧H2で評価した配分は元の実ショット数と合否のまま探索実績に含める。[共通の運用ルール](../../docs/research/rpe_distributed_operations.md)
 
-実計算の範囲を許可した後、固定provider環境で同じコマンドに `--assets DIR --write-plan PLAN.json` を加える。PLANには候補、各ラウンドの物理刻み、κからRTE回数を求める値、各prefixの準備ハッシュ、価格校正用入力が入る。計算ノード側の環境には既存H-chain科学依存（NumPy 1.26.4、Qiskit 1.3.0等）が必要になる。
+実計算の範囲を許可した後、固定provider環境で同じコマンドに `--assets DIR --write-plan PLAN.json` を加える。PLANには候補、共通ルールで求めた初期候補順位、各ラウンドの物理刻み、κからRTE回数を求める値、各prefixの準備ハッシュ、価格校正用入力が入る。計算ノード側の環境には既存H-chain科学依存（NumPy 1.26.4、Qiskit 1.3.0等）が必要になる。
 
 ```sh
 python -B scripts/h2_df/h2_scope_backend.py --profile-for-plan PLAN.json \

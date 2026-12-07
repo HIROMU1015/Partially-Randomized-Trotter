@@ -235,6 +235,7 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     from trottertracks.rpe_hchain_mapper import restore_worker_cases
     from trottertracks.rpe_pbs_offline import part_documents, pbs_units, prepare_plan
     from trottertracks.rpe_scaled_shots import allocation_menu
+    from trottertracks.rpe_schedule_search import scoped_coarse_priorities
     from test_rpe_hchain_normal_entry import pool, transport
     import run_rpe_hchain_round as runner
 
@@ -251,6 +252,10 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
                     provider_directory=backend.WORKER_DIR, provider_source=dict(commit="test", files=plan["provider_files"]),
                     assets=dict(controller_path=str(tmp_path), files={backend.SNAPSHOT: backend.SNAPSHOT_SHA}),
                     pbs_nodes=1, adaptive_kappa=True, adaptive_price_calibration=True, adaptive_kappa_planning=True)
+    fixed = backend.read(path)
+    priorities = scoped_coarse_priorities(fixed['cases'])
+    assert set(priorities.values()) == {0, 1}
+    assert runner.prioritize_scoped_cases(fixed, settings, unlimited=False)['exploration_priority'] == priorities
     offline = dict(mode="independent", code_root="/artificial/compute")
     settings["pbs_offline_search"] = offline
     pbs = pool(tmp_path)
