@@ -245,7 +245,7 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     assert transport_settings['hchain_cas_inputs'] is True and transport_settings['hchain_compressed_proof'] is True
     assert spec['hchain']['pbs_offline_search']['node_q3_cpu_learning'] is True
     worker_profile = transport_settings['pbs']['workers'][0]['profile']
-    assert worker_profile['dp_workers'] == 7 and 'task_cpu_count' not in worker_profile
+    assert worker_profile['dp_workers'] == 2 and 'task_cpu_count' not in worker_profile
     assert central.load(template)['executor']['distributed']['pbs']['workers'][0]['profile']['task_cpu_count'] == 8
     assert 'node_q3_cpu_learning' not in offline
     assert spec['max_steps_per_method'] is None
@@ -253,7 +253,8 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     older_profile = dict(config['hchain_profiles']['H2'], new_scoped_pbs_policy=False)
     _, unchanged, _ = central.resolve(older_profile, {'action': 'preview', 'scope': {'system': 'H2'}})
     assert 'hchain_cas_inputs' not in unchanged['executor']['distributed']
-    assert unchanged['executor']['distributed']['pbs']['workers'][0]['profile']['task_cpu_count'] == 8
+    unchanged_worker = unchanged['executor']['distributed']['pbs']['workers'][0]['profile']
+    assert unchanged_worker['dp_workers'] == 7 and unchanged_worker['task_cpu_count'] == 8
     assert unchanged['max_steps_per_method'] == 100000
     assert 'common_price_registration' not in unchanged['hchain']
     new_profile = config['hchain_profiles']['H2']

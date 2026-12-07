@@ -783,6 +783,7 @@ Statusの最新観測では、公開時点のsnapshotがmapper追加前で構成
 #### 新規PLANの $M$・$k$・$K$・積公式の指定
 
 H2・H4・H6・H8は、PLAN作成時に同じ `--search-parameters 設定.json` を受け付ける。共通のPBS入口は `scripts/prepare_hchain_exploratory_profile.py`。H2の単体PLAN生成 `scripts/h2_df/h2_scope_backend.py --scope` とH4の旧幅探索からの生成 `scripts/prepare_h4_scoped_pbs.py` でも同じ設定を使う。初期グリッドや積公式を省略した場合は、元の探索設定を使う。
+候補、各ラウンドの分割、価格の較正点・独立検証点は `rpe_hchain_schedule` で共通に生成する。固定providerは実行時に保存PLANとの照合を行う。既存RUNを再開するときは保存PLANを使う。
 
 ```json
 {

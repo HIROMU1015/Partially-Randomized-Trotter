@@ -4,7 +4,6 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
-import runpy
 import subprocess
 import sys
 
@@ -18,6 +17,7 @@ sys.path.insert(0, str(ROOT/'src'))
 
 from trottertracks import rpe_hchain_scope as scope
 from trottertracks.rpe_hchain_mapper import adapter_capability_files, horizon_cases
+from trottertracks.rpe_hchain_schedule import bind_rounds, calibration_design, case_rows, digest, exact
 from trottertracks.rpe_hchain_price_lowering import exploratory_plan
 from trottertracks.rpe_hchain_preparation_validation import (bind_plan, legacy_preparation_declarations,
                                                            legacy_signal_phase_cache_policy)
@@ -29,7 +29,7 @@ from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
 from trottertracks.rpe_schedule_search import scoped_coarse_priorities
 
 
-def with_search_parameters(plan, choices, schedules):
+def with_search_parameters(plan, choices, *, provider_settings=None):
     fixed = plan['scope']
     parameters = configure(fixed, choices, contract=plan.get('provider_contract'))
     parameters.pop('maximum_kappa', None)
@@ -46,42 +46,29 @@ def with_search_parameters(plan, choices, schedules):
     same_geometry = all(parameters.get(key) == fixed.get(key) for key in ('M', 'horizons', 'methods'))
     if same_geometry and _frac(fixed.get('requested_step_cap', MAX_STEP)) == MAX_STEP:
         return revised
-    if callable(schedules):
-        schedules = schedules()
+    if provider_settings is not None and not (
+            uses_fixed_h68_provider(provider_settings, system)
+            or system in ('H2', 'H4') and provider_settings.get('provider_directory') == 'scripts/h2_df'):
+        raise ValueError('Search parameter selection needs a supported fixed scoped provider')
     contract = plan.get('provider_contract') or {}
     if (contract.get('pr_df_signal_recipe') and not contract.get('h4_scoped_pr_df_requests')
             and 'PR_DF' in parameters['methods']):
         raise ValueError('Changing an H4 PR-DF schedule requires a scoped prefix input index')
     mapping = plan.get('adaptive_kappa_mapper', {})
-    cases = list(schedules['case_rows'](parameters, plan['binding']['rank']))
-    for case in cases:
+    cases = []
+    binding = plan['binding']
+    for case in case_rows(parameters, binding['rank']):
         tail = None
         if case['method'] == 'PR_DF':
             prefix = str(case['prefix'])
             if prefix not in mapping:
                 raise ValueError(f'A fixed exact PR-DF tail mapper is required for prefix {prefix}')
-            tail = schedules['exact'](mapping[prefix])
-        case['rounds'] = list(schedules['rounds'](parameters, case, tail))
-        case['id'] = schedules['digest'](dict(binding=plan['binding'], case=case))
-    revised.update(cases=horizon_cases(parameters, cases, plan['binding'], schedules['digest']),
-                   designs=list(schedules['calibration_design'](cases, parameters).values()))
+            tail = exact(mapping[prefix])
+        cases.append(bind_rounds(parameters, case, binding, tail))
+    revised.update(cases=horizon_cases(parameters, cases, binding, digest),
+                   designs=list(calibration_design(cases, parameters).values()))
     revised.pop('exploration_priority', None)
     return revised
-
-
-def fixed_schedule(settings, system, directory):
-    if uses_fixed_h68_provider(settings, system):
-        name = 'scripts/h6_fixed_run/h6_scope.py'
-    elif system in ('H2', 'H4') and settings.get('provider_directory') == 'scripts/h2_df':
-        name = 'scripts/h2_df/h2_df_schedule.py'
-    else:
-        raise ValueError('Search parameter selection needs a supported fixed scoped provider')
-    source = directory/Path(name).name
-    commit = settings['provider_source']['commit']
-    archived = subprocess.check_output(['git', 'show', f'{commit}:{name}'], cwd=directory)
-    if source.read_bytes() != archived:
-        raise ValueError('Schedule module differs from the fixed provider')
-    return runpy.run_path(str(source))
 
 
 def prepare(prior, directory, remote_plan, remote_transport, *, search_parameters=None,
@@ -100,12 +87,9 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     provider_directory = (plan.get('provider_contract') or {}).get('provider_directory')
     if provider_directory:
         original = dict(original, provider_directory=provider_directory)
-    provider = scope.provider_root(original)
-
-    def schedules():
-        return fixed_schedule(original, system, provider)
-
-    plan = with_search_parameters(plan, {} if search_parameters is None else search_parameters, schedules)
+    scope.provider_root(original)
+    plan = with_search_parameters(plan, {} if search_parameters is None else search_parameters,
+                                  provider_settings=original)
     plan = bind_plan(exploratory_plan(plan))
     plan.update(terminal_shot_floor=True, refine_price_uncertainty=True, matched_pr_all_formulas=True)
     plan['exploration_priority'] = scoped_coarse_priorities(plan['cases'])

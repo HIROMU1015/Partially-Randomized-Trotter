@@ -13,7 +13,7 @@ import sys
 import subprocess
 from types import SimpleNamespace
 
-from h2_df_schedule import calibration_design, case_rows, digest, enc, exact, read, rounds
+from h2_df_schedule import bind_rounds, calibration_design, case_rows, digest, enc, exact, read
 
 ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT = "tol_only_snapshot.npz"
@@ -30,6 +30,7 @@ SOURCE_FILES = [RECORD, f"{ARCHIVED_SRC}/trottertracks/resource_applicability/h6
                 "scripts/h46_new2_native.py", "scripts/h46_new2_core.py", "src/trotterlib/h46_m5_plan.py",
                 "src/trottertracks/rpe_hchain_preparation_validation.py",
                 "src/trottertracks/rpe_hchain_prices.py",
+                "src/trottertracks/rpe_hchain_schedule.py",
                 "src/trottertracks/rpe_hchain_signal.py", "src/trottertracks/rpe_q3_evaluation.py"]
 PACKAGES = {"numpy": "1.26.4", "qiskit": "1.3.0"}
 
@@ -130,9 +131,7 @@ def startup(assets, scope):
     lambdas = {p: preps[p].rte_preparation.symbolic_tail.lambda_r for p in pr}
     tail = {p: sum(matrices[p+1:]) - preps[p].extracted_identity_coefficient * np.eye(len(state)) for p in pr}
     binding = dict(binding, compiler=COMPILER_HASH)
-    for case in cases:
-        case["rounds"] = list(rounds(scope, case, lambdas.get(case["prefix"])))
-        case["id"] = digest({"binding": binding, "case": case})
+    cases = [bind_rounds(scope, case, binding, lambdas.get(case["prefix"])) for case in cases]
     return SimpleNamespace(cases=cases, binding=binding, target=target, compiler=COMPILER_HASH,
                            helpers={"core": core, "sample_requests": sample_requests}, preparations=preps,
                            preparation_sources={str(p): prep.preparation_hash for p, prep in preps.items()},

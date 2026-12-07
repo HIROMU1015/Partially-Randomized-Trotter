@@ -8,10 +8,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
 
-from h2_df import h2_df_schedule as schedule
+from trottertracks import rpe_hchain_schedule as schedule
 from prepare_h4_scoped_pbs import SCOPED_BATCH_SIZES
 from prepare_hchain_exploratory_profile import with_search_parameters
 from trottertracks.rpe_hchain_scope import apply_new_scoped_pbs_policy
+from trottertracks.rpe_pbs_offline import FIXED_H68_PROVIDER
 from trottertracks.rpe_hchain_search_parameters import configure
 from trottertracks.rpe_q3_resources import runtime_cpu_footprint
 from trottertracks.rpe_scaled_shots import scope_coverage
@@ -61,6 +62,22 @@ def test_new_step_cap_is_applied_to_widths_the_frozen_provider_reads(system):
         assert all(schedule.exact(cell['actual_step']) <= 2 for cell in capped)
 
 
+def test_provider_schedule_loads_from_its_own_fixed_source(tmp_path):
+    from importlib import import_module
+    from runpy import run_path
+
+    relative_shim = Path('scripts/h2_df/h2_df_schedule.py')
+    relative_schedule = Path('src/trottertracks/rpe_hchain_schedule.py')
+    for relative in (relative_shim, relative_schedule):
+        (tmp_path/relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path/relative).write_bytes((ROOT/relative).read_bytes())
+    with (tmp_path/relative_schedule).open('a') as provider_file:
+        provider_file.write('\nFORMULAS["2nd"] = 2\n')
+    fixed = run_path(str(tmp_path/relative_shim))
+    assert fixed['FORMULAS']['2nd'] == 2 and schedule.FORMULAS['2nd'] == 1
+    assert import_module(fixed['calibration_design'].__module__).FORMULAS == fixed['FORMULAS']
+
+
 def test_profile_regenerates_schedule_after_step_cap_changes():
     scope = base_scope('H4')
     scope['methods'] = {'FULL_PF': dict(formulas=['2nd'], width_over_h=[20])}
@@ -70,7 +87,7 @@ def test_profile_regenerates_schedule_after_step_cap_changes():
     case['rounds'] = list(schedule.rounds(scope, case))
     case['id'] = schedule.digest(dict(binding=binding, case=case))
     original = dict(scope=scope, binding=binding, owner='original', cases=[case], designs=[])
-    revised = with_search_parameters(original, {}, lambda: vars(schedule))
+    revised = with_search_parameters(original, {})
     assert revised['scope']['requested_step_cap'] == '2'
     assert revised['cases'][0]['id'] != case['id']
     assert max(schedule.exact(cell['actual_step']) for cell in case['rounds']) <= 1
@@ -83,7 +100,7 @@ def test_new_profile_defaults_extend_grid_without_inheriting_kappa_limit(system)
     scope['maximum_kappa'] = 64
     scope['scaled_shots'].pop('adaptive_bounds')
     original = dict(scope=scope, owner='original', cases=[], designs=[])
-    revised = with_search_parameters(original, {}, None)
+    revised = with_search_parameters(original, {})
     assert revised['scope']['scaled_shots']['adaptive_bounds'] is True
     assert 'maximum_kappa' not in revised['scope']
     assert revised['cases'] == original['cases'] and revised['designs'] == original['designs']
@@ -147,7 +164,8 @@ def test_fixed_h68_recreates_leaf_and_case_identities(system, rank):
     original = deepcopy(old)
     choices = dict(M=[3, 6], methods=dict(FULL_PF=dict(formulas=['4th']),
                                      PR_DF=dict(formulas=['4th', '4th(m5_best)'], K=[2, 6])))
-    result = with_search_parameters(old, choices, vars(schedule))
+    provider = dict(provider_source=dict(commit=FIXED_H68_PROVIDER))
+    result = with_search_parameters(old, choices, provider_settings=provider)
     assert old == original
     assert result['owner'] != old['owner'] and result['price_cohort'] == 'H6_SCOPE_original'
     assert result['binding'] == binding and result['compiler'] == 'fixed'
@@ -168,11 +186,11 @@ def test_fixed_h68_recreates_leaf_and_case_identities(system, rank):
     assert result['designs'] == list(schedule.calibration_design(
         [row for row in result['cases'] if 'M' not in row], result['scope']).values())
 
-    shot_only = with_search_parameters(old, {'scaled_shots': {'grid': {'max_k': 20}}}, vars(schedule))
+    shot_only = with_search_parameters(old, {'scaled_shots': {'grid': {'max_k': 20}}})
     assert shot_only['cases'] == old['cases'] and shot_only['designs'] == old['designs']
     assert shot_only['owner'] != old['owner']
     with pytest.raises(ValueError, match='fixed exact PR-DF tail mapper'):
-        with_search_parameters(dict(old, adaptive_kappa_mapper={}), choices, vars(schedule))
+        with_search_parameters(dict(old, adaptive_kappa_mapper={}), choices)
 
 
 @pytest.mark.parametrize('system', ['H2', 'H8'])
