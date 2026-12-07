@@ -13,7 +13,16 @@ STAGES = ("signal", "compile", "audit")
 
 def fixed_plan(settings):
     record = settings["plan"]
-    raw = Path(record["path"]).read_bytes()
+    path = Path(record["path"])
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        # Ended PBS packages can still name the controller-side PLAN.
+        from .rpe_pbs_ended_handoff import source_path
+        mapped = source_path(path)
+        if mapped == path:
+            raise
+        raw = mapped.read_bytes()
     if hashlib.sha256(raw).hexdigest() != record["sha256"]:
         raise ValueError("H-chain fixed PLAN.json changed")
     plan = json.loads(raw)

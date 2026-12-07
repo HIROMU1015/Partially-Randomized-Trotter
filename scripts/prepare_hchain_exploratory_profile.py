@@ -171,8 +171,13 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     scoped_raw = raw_signals and (not contract.get('pr_df_signal_recipe') or contract.get('h4_scoped_pr_df_requests'))
     # Retained Q3 requires the exact signal policy of the predecessor PLAN.
     live_signal = q3_history is None and (early_signal or h2_primitives or fixed_h68 or scoped_raw)
-    if ('signal_backend' in plan or early_signal or fixed_raw_signal(plan) or primitives in original['provider_source']['files']
-            or h2_primitives or signal_mode is not None or spectral_tail is not None):
+    retain_fixed_h68_signal = q3_history is not None and fixed_h68
+    if retain_fixed_h68_signal and (signal_mode is not None or spectral_tail is not None or early_signal):
+        raise ValueError('Saved PBS Q3 history requires the original signal policy')
+    if not retain_fixed_h68_signal and (
+            'signal_backend' in plan or early_signal or raw_signals
+            or primitives in original['provider_source']['files'] or h2_primitives
+            or signal_mode is not None or spectral_tail is not None):
         policy = dict(plan.get('signal_backend', DEFAULT_SIGNAL_BACKEND))
         if signal_mode is not None:
             policy['mode'] = signal_mode
