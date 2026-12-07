@@ -319,6 +319,10 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     admit = offer(120, jobs=[starting]*2+[prepared], demand=[next_q3,candidates[1]])
     assert admit['permits'] == ['prepared']
     assert admit['pbs_live_headroom']['jobs'] == ['heavy']
+    budget = Pilot.LiveSelectionBudget.from_offer(admit['pbs_live_headroom'])
+    assert budget.launches == 0 and budget.cpu == 2
+    assert budget.fit(candidates[1]['class'], 2, phased=False) is None
+    assert budget.fit(next_q3['class'], 8, phased=True) == 1
     granted = dict(prepared, **{Pilot.PHASED_Q3: 'permitted'})
     assert offer(120, jobs=[starting]*2+[granted], demand=())['permits'] == []
     assert offer(120, jobs=[prepared], accepting=False, demand=())['permits'] == []

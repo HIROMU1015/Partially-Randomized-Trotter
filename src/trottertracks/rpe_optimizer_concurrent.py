@@ -4010,10 +4010,24 @@ class DistributedExecutor(ConcurrentExecutor):
                 preparation_detail=version in (2, 3), workload=workload)
         return resource_class(row['request'], decision.get('evaluator'))
 
+    @staticmethod
+    def _declared_task_cpu(request, runtime, evaluator):
+        preparation = request.get('preparation')
+        if ((preparation or {}).get('provider') == 'HCHAIN_SCOPED' or not preparation and runtime):
+            from .rpe_q3_resources import runtime_cpu_footprint
+            return runtime_cpu_footprint(runtime, request=request, evaluator=evaluator)
+        return runtime.get('task_cpu_count') or runtime.get('dp_workers')
+
+    def _phased_live_launch(self, row, report):
+        return (report.get(AuditPilot.PHASED_Q3) is True and not row['request'].get('preparation')
+                and self._may_interrupt_for_live_memory(row))
+
     def _fits_host_task_class(self, host, row):
-        report = self.hosts.get(host, {}).get('resource_report') or {}
+        observed = self.hosts.get(host, {})
+        report = observed.get('resource_report') or {}
         classes = report.get('admitted_task_classes')
-        if classes is not None and self._task_resource_class(row, host) not in classes:
+        if (classes is not None and not observed.get('live_reselection')
+                and self._task_resource_class(row, host) not in classes):
             return False
         return self._fits_host_preparation_forecast(host, row, live=True)
 
@@ -4296,11 +4310,13 @@ class DistributedExecutor(ConcurrentExecutor):
                 and (type(free) is not int or type(minimum) is not int or free-reserved-needed >= minimum))
 
     def _prioritize_probe_classes(self, host, rows, limit, slots):
-        classes = (self.hosts.get(host, {}).get('resource_report') or {}).get('admitted_task_classes')
+        observed = self.hosts.get(host, {})
+        classes = (observed.get('resource_report') or {}).get('admitted_task_classes')
         if not classes:return rows[:limit]
         fitting, other = [], []
         for row in rows:
-            (fitting if self._fits_host_task_class(host, row) else other).append(row)
+            preferred = not observed.get('live_reselection') or self._task_resource_class(row, host) in classes
+            (fitting if preferred and self._fits_host_task_class(host, row) else other).append(row)
         preferred = min(limit, max(1, slots), len(fitting))
         # A cold class needs its own current proof rather than a round trip
         # through the entire heterogeneous queue. Other requests still get
@@ -4400,12 +4416,8 @@ class DistributedExecutor(ConcurrentExecutor):
             runtime=(row.get('eligibility') or {}).get('execution_profiles', {}).get(host) or {}
             memory=runtime.get('task_memory_bytes') or 0
             explicit_memory=memory
-            cpus=runtime.get('task_cpu_count') or runtime.get('dp_workers')
             evaluator=((row.get('eligibility') or {}).get('host_decisions') or {}).get(host, {}).get('evaluator')
-            if ((row['request'].get('preparation') or {}).get('provider') == 'HCHAIN_SCOPED'
-                    or not row['request'].get('preparation') and runtime):
-                from .rpe_q3_resources import runtime_cpu_footprint
-                cpus = runtime_cpu_footprint(runtime, request=row['request'], evaluator=evaluator)
+            cpus = self._declared_task_cpu(row['request'], runtime, evaluator)
             if (q3_trial_enabled and kind.startswith('q3:')
                     and runtime and type(cpus) is int and 0 < cpus <= runtime.get('q3_initial_cpu_count', cpus)):
                 q3_trial_cpus[kind] = max(cpus, q3_trial_cpus.get(kind,0))
@@ -4515,7 +4527,8 @@ class DistributedExecutor(ConcurrentExecutor):
                         if len(choices) < 4:
                             choices.append((row['job_id'], fresh))
                 admitted = report.get('admitted_task_classes')
-                if fresh and live_fit and admitted is not None and kind not in admitted:
+                if (fresh and live_fit and admitted is not None and kind not in admitted
+                        and not observed.get('live_reselection')):
                     wait_counts['RESOURCE_CLASS_WAIT'] += 1
                 ready_classes.add(kind)
                 if class_admission and live_fit:
@@ -4535,8 +4548,7 @@ class DistributedExecutor(ConcurrentExecutor):
                             age=max(0., now-task.enqueue), retry=(row.get('detail') or {}).get(AuditPilot.LIVE_RETRY))
                         if getattr(self, 'q3_time_priority', False) and q3_horizon_lane(task.proposal) is not None:
                             planned[AuditPilot.BALANCED_Q3_ORDER] = True
-                        if (report.get(AuditPilot.PHASED_Q3) is True and not kind.startswith('preparation:')
-                                and self._may_interrupt_for_live_memory(row)):
+                        if self._phased_live_launch(row, report):
                             planned[AuditPilot.PHASED_Q3] = True
                         live_ready.append(planned)
         for item in live_ready:
@@ -7613,8 +7625,22 @@ class DistributedExecutor(ConcurrentExecutor):
         if value.get('source_sha') != self.optimizer_source: raise ValueError('Worker fixed SOURCE differs')
         slots = value['slots']
         if type(slots) is not int or slots < 0: raise ValueError('Nonnegative free slots required')
-        pbs_offer = (value.get('resource_report') or {}).get('pbs') or {}
+        report = value.get('resource_report') or {}
+        pbs_offer = report.get('pbs') or {}
         pool = pbs_offer.get('resource_pool')
+        pilot_profile = self.distributed.get('local_worker') or {}
+        unified = host == 'local' and AuditPilot.unified_binding(pilot_profile) is not None
+        live_offer = report.get('pbs_live_headroom') or {}
+        offered = ()
+        live_budget = None
+        if (unified and pool is None and type(live_offer.get('free_bytes')) is int
+                and type(live_offer.get('guard_bytes')) is int
+                and live_offer['free_bytes'] > live_offer['guard_bytes']):
+            offered = live_offer.get('jobs') or ()
+            # A controller-only overlay may still import an older fixed module.
+            budget_type = getattr(AuditPilot, 'LiveSelectionBudget', None)
+            if slots and offered and budget_type is not None:
+                live_budget = budget_type.from_offer(live_offer)
         buffered = (self.distributed.get('pbs_ready_buffer') is True and pool is not None
                     and pbs_offer.get('ready_buffer') is True and pbs_offer.get('launch_fit') is True)
         from .rpe_pbs import standby_capacity
@@ -7670,6 +7696,7 @@ class DistributedExecutor(ConcurrentExecutor):
                                    observed_monotonic=time.monotonic(),
                                    owned_at_offer=[row['attempt_id'] for row in self._resource_owners(host, owned, value.get('resource_report'))],
                                    resource_report=value.get('resource_report'),
+                                   live_reselection=live_budget is not None,
                                    cached_prefixes=value.get('cached_prefixes', []),
                                    host_fingerprints=fingerprints, readiness_errors=value.get('readiness_errors'))
             s.cv.notify_all()
@@ -8170,23 +8197,18 @@ class DistributedExecutor(ConcurrentExecutor):
             # atomic claim compares request, eligibility and detail before
             # creating an owner; a stale proposal can only leave a slot idle.
             claim_rows = rows
-            class_quotas = (value.get('resource_report') or {}).get('admitted_task_class_slots')
-            pilot = (value.get('resource_report') or {}).get(AuditPilot.ASSIGNED)
-            pilot_profile = self.distributed.get('local_worker') or {}
+            class_quotas = report.get('admitted_task_class_slots') if live_budget is None else None
+            pilot = report.get(AuditPilot.ASSIGNED)
             pilot_end = pilot_profile.get(AuditPilot.POLICY)
-            unified = host == 'local' and AuditPilot.unified_binding(pilot_profile) is not None
-            live_offer = (value.get('resource_report') or {}).get('pbs_live_headroom') or {}
-            live_positions = {}
             if unified:
-                offered = live_offer.get('jobs') or ()
-                if (resource_pool is not None or type(live_offer.get('free_bytes')) is not int
-                        or type(live_offer.get('guard_bytes')) is not int
-                        or live_offer['free_bytes'] <= live_offer['guard_bytes']):
-                    offered = ()
+                # Preferred jobs keep their order. A measured selection
+                # budget can also fund replacements from the ready queue.
                 live_positions = {job: i for i, job in enumerate(offered)}
                 remaining = min(remaining, len(live_positions))
                 extra = 0
                 eligible.sort(key=lambda task: live_positions.get(task.job.name, len(live_positions)))
+            if live_budget is not None and native_readiness and not (stale or stopping):
+                current_fingerprints = self._native_worker_facts(task.job.name for task in eligible)
             live_headroom = (pilot is True and pilot_profile.get(AuditPilot.LIVE_HEADROOM) is True
                              and AuditPilot.pbs_binding(pilot_profile) is not None)
             if pilot is not None:
@@ -8214,7 +8236,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     continue
                 row = claim_rows.get(task.job.name)
                 if task.status != 'QUEUED' or row is None or row['state']!='QUEUED':continue
-                if unified and (row['job_id'] not in live_positions or not AuditPilot.retry_fits(
+                if unified and ((live_budget is None and row['job_id'] not in live_positions)
+                        or not AuditPilot.retry_fits(
                         (row.get('detail') or {}).get(AuditPilot.LIVE_RETRY), live_offer['free_bytes'], len(owned_now),
                         live_offer['guard_bytes'])):
                     continue
@@ -8240,7 +8263,6 @@ class DistributedExecutor(ConcurrentExecutor):
                     wait(task, 'CALIBRATION_PAIR_WAIT')
                     continue
                 forecast = self._preparation_forecast(host, row)
-                report = value.get('resource_report') or {}
                 if not self._fits_preparation_storage(report, forecast, reserved_storage):
                     wait(task, 'STORAGE_RESERVATION_WAIT')
                     continue
@@ -8252,6 +8274,22 @@ class DistributedExecutor(ConcurrentExecutor):
                     if ((pilot is None and type(allowed) is int and reserved_memory + forecast['memory_bytes'] > allowed)
                             or (available and new_memory + forecast['memory_bytes'] > min(available))):
                         wait(task, 'MEMORY_RESERVATION_WAIT')
+                        continue
+                if live_budget is not None:
+                    if native_readiness and (row['job_id'] in errors or not self.store.eligible(
+                            row['request'], row['eligibility'], host, current_fingerprints, row['job_id'],
+                            request_sha256=row['request_sha256'])):
+                        wait(task, 'WORKER_READINESS_CHECK_WAIT')
+                        continue
+                    eligibility = row['eligibility'] or {}
+                    runtime = (eligibility.get('execution_profiles') or {}).get(host) or {}
+                    evaluator = (eligibility.get('host_decisions') or {}).get(host, {}).get('evaluator')
+                    phased = self._phased_live_launch(row, report)
+                    declared_cpu = self._declared_task_cpu(row['request'], runtime, evaluator)
+                    cpu = (live_budget.fit(self._task_resource_class(row, host), declared_cpu, phased)
+                           if type(declared_cpu) is int and declared_cpu > 0 else None)
+                    if cpu is None:
+                        wait(task, 'LIVE_HEADROOM_BUDGET_WAIT')
                         continue
                 launch_fit = None
                 standby = False
@@ -8307,6 +8345,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     from .rpe_q3_resources import preparation_workload
                     workload = preparation_workload(row['request'], artifact_cache=getattr(self,'artifact_cache',None))
                     if workload:detail['preparation_workload'] = workload
+                if live_budget is not None:
+                    live_budget.charge(cpu, phased)
                 planned[row['job_id']] = (task, standby)
                 if class_quotas is not None:
                     class_claimed[task_class] += 1

@@ -1,5 +1,6 @@
 """Opt-in RomuTail pilot that trades audit reservations for measured headroom."""
 from collections import Counter, deque
+from dataclasses import dataclass
 import fcntl
 import json
 import math
@@ -23,6 +24,7 @@ LIVE_RETRY = 'pbs_live_memory_retry'
 LIVE_LAUNCH = 'pbs_live_memory_launch'
 PHASED_Q3 = 'pbs_phased_q3_launch'
 BALANCED_Q3_ORDER = 'balanced_q3_order'
+LIVE_SELECTION_BUDGET = 'selection_budget'
 Q3_READY = 'Q3_READY_FOR_EXECUTE.json'
 Q3_PERMIT = 'Q3_EXECUTE_PERMIT.json'
 LIVE_BATCH_UNTIL = 'pbs_audit_live_batch_until'
@@ -235,6 +237,44 @@ def request_allows_pressure_stop(request, contract=None):
                for scope in (request, request.get('original_contract') or {}, contract or {}))
 
 
+@dataclass
+class LiveSelectionBudget:
+    cpu: float
+    launches: int
+    preflights: int
+    admissions: int
+    measured_cpu: dict
+
+    @classmethod
+    def from_offer(cls, offer):
+        values = offer.get(LIVE_SELECTION_BUDGET)
+        if not isinstance(values, dict):
+            return None
+        cpu, launches, preflights, admissions, measured = (
+            values.get(key) for key in ('cpu', 'launches', 'preflights', 'admissions', 'measured_cpu'))
+        if (type(cpu) not in (int, float) or not math.isfinite(cpu) or cpu < 0
+                or any(type(value) is not int or value < 0 for value in (launches, preflights, admissions))
+                or not isinstance(measured, dict)
+                or any(type(value) not in (int, float) or not math.isfinite(value) or value < 1
+                       for value in measured.values())):
+            return None
+        return cls(cpu, launches, preflights, admissions, measured)
+
+    def fit(self, kind, declared_cpu, phased):
+        if not self.admissions or not (self.preflights if phased else self.launches):
+            return None
+        cpu = 1 if phased else self.measured_cpu.get(kind, declared_cpu)
+        return cpu if type(cpu) in (int, float) and 0 < cpu <= self.cpu else None
+
+    def charge(self, cpu, phased):
+        self.cpu -= cpu
+        self.admissions -= 1
+        if phased:
+            self.preflights -= 1
+        else:
+            self.launches -= 1
+
+
 def unified_offer(profile, report, jobs, resources, history, peaks):
     """Replace the reservation offer with a single measured admission decision."""
     occupied = [job for job in jobs if job['state'] in Resources.OCCUPIED]
@@ -293,6 +333,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
         reason = 'STORAGE_RESERVATION_WAIT'
     quota = Counter()
     chosen = []
+    selection_budget = {}
     if reason == 'LIVE_HEADROOM_READY':
         # Owners which finished their dry-check go first. Reserving a permit
         # counts as a scientific start until the ordinary RSS observation.
@@ -319,6 +360,14 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
         elif not any(retry_fits(row.get('retry'), free, count, guard) for row in demand):
             reason = 'LIVE_RETRY_HEADROOM_WAIT'
     if reason == 'LIVE_HEADROOM_READY':
+        measured_cpu_by_class = {kind: Resources._class_cpu_charge(sample, cpus)
+                                 for kind, sample in peaks.items() if sample}
+        selection = LiveSelectionBudget(remaining_cpu, budget, preflight_budget,
+                                        admission_budget, measured_cpu_by_class)
+        # Existing Q3 execute permits have already spent their share. Send
+        # the remaining budget before charging any of the preferred jobs.
+        selection_budget = dict(cpu=selection.cpu, launches=selection.launches, preflights=selection.preflights,
+                                admissions=selection.admissions, measured_cpu=selection.measured_cpu)
         seconds_default = max((row.get('seconds') or 0 for row in demand), default=0)
         preferred = sorted(demand, key=lambda row: (
             (row.get('seconds') or seconds_default)-row['age'],
@@ -328,23 +377,16 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
         balanced = iter(row for row in demand if row.get(BALANCED_Q3_ORDER))
         preferred = [next(balanced) if row.get(BALANCED_Q3_ORDER) else row for row in preferred]
         for row in preferred:
-            if len(chosen) >= remaining_slots or not admission_budget:
+            if len(chosen) >= remaining_slots or not selection.admissions:
                 break
             phased = row.get(PHASED_Q3)
-            if not (preflight_budget if phased else budget):
-                continue
-            sample = peaks.get(row['class'])
-            cpu = 1 if phased else (Resources._class_cpu_charge(sample, cpus) if sample else row['cpu'])
-            if cpu > remaining_cpu or not retry_fits(row.get('retry'), free, count, guard):
+            cpu = selection.fit(row['class'], row['cpu'], phased)
+            if cpu is None or not retry_fits(row.get('retry'), free, count, guard):
                 continue
             quota[row['class']] += 1
             chosen.append(row['job'])
-            remaining_cpu -= cpu
-            admission_budget -= 1
-            if phased:
-                preflight_budget -= 1
-            else:
-                budget -= 1
+            selection.charge(cpu, phased)
+        remaining_cpu = selection.cpu
         if not chosen:
             reason = ('LIVE_STARTUP_OBSERVATION_WAIT' if not budget and not preflight_budget
                       else 'CPU_CAPACITY_WAIT')
@@ -355,7 +397,8 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
                                          launch_window=launch_window, pending_launches=len(starting),
                                          preflight_pending=len(preflight), execute_permits=len(permits),
                                          observed_cpu_cores=measured_cpu, available_cpu=remaining_cpu,
-                                         wait=None if chosen else reason))
+                                         wait=None if chosen else reason,
+                                         **({LIVE_SELECTION_BUDGET: selection_budget} if chosen else {})))
     report['memory_estimate_scope'] = 'OBSERVED_PBS_HEADROOM'
     report['limits'].update(memory_slots=None, cpu_slots=None)
     report['limits'].pop('memory_sample_headroom_factor', None)

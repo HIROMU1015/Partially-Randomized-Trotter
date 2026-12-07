@@ -1,5 +1,6 @@
 """Synthetic eligibility at durable queue/RPC boundaries; no adapters run."""
 import base64
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import json
@@ -32,9 +33,9 @@ class EligibilityQueue(unittest.TestCase):
         self.routes = {'METHOD': [dict(kind='artificial', interpreter=sys.executable, configuration_ids='*')]}
         self.problem = dict(accuracy=dict(epsilon_E_decimal='1'), target=dict(energy_ha=0), rpe=dict(M=1))
 
-    def executor(self, **distributed):
+    def executor(self, *, max_concurrent=3, **distributed):
         ex = DistributedExecutor(ROOT, self.run, self.routes, {}, self.problem, optimizer_source=self.source,
-            max_concurrent=3, budgets={'METHOD':8}, distributed=dict(port=0, affinity_wait_seconds=0, **distributed))
+            max_concurrent=max_concurrent, budgets={'METHOD':8}, distributed=dict(port=0, affinity_wait_seconds=0, **distributed))
         self.executors.append(ex)
         return ex
 
@@ -380,6 +381,57 @@ class EligibilityQueue(unittest.TestCase):
             assignment, = ex.rpc('/v1/poll', poll)['assignments']
         assert assignment['job_id'] == chosen and assignment[pilot.UNIFIED] is True
         assert ex.store.row(view.job_dir(other).name)['state'] == 'QUEUED'
+
+    def test_live_pbs_reselects_within_measured_budget_when_preferred_proofs_expire(self):
+        from trottertracks import rpe_local_audit_pilot as pilot
+
+        allocation = dict(job_id='job.pbs', allocation_dir='/pbs/a', memory_bytes=350*pilot.GIB)
+        local = dict(host_id='local', prefetch_before_poll=True, slots=3,
+                     **{pilot.UNIFIED: True, pilot.PBS_POLICY: allocation})
+        ex = self.executor(max_concurrent='auto', independent_local_search=True,
+                           execution_hosts=['local'], local_worker=local)
+        ex.state.budgets['METHOD'] = 'UNLIMITED'
+        view = ex.for_method('METHOD')
+        names = ('expired', 'preferred', 'expired-during-poll', 'over-cpu', 'fits', 'other')
+        proposals = {name: self.proposal(name) for name in names}
+        facts = self.policy(ex, [(proposal, ['local']) for proposal in proposals.values()])
+        for proposal in proposals.values():
+            view._enqueue(proposal, demand=True)
+        ids = {name: view.job_dir(proposal).name for name, proposal in proposals.items()}
+        preferred = names[:3]
+        report = dict(limits={}, feedback=dict(live_headroom_ready=[
+            dict(job=ids[name], cpu=1, age=0, seconds=1, **{'class': name}) for name in preferred]))
+        resources = dict(allocation_bounds_complete=True, allowed_cpu_count=12, observed_live_cpu_cores=7.5,
+                         machine_mem_available_bytes=100*pilot.GIB, machine_mem_total_bytes=350*pilot.GIB,
+                         clock=dict(monotonic=2))
+        peaks = {'preferred': dict(measured_q3_cpu=True, average_cpu_cores=1.2),
+                 'over-cpu': dict(dp_workers=4), 'fits': dict(dp_workers=3)}
+        now = time.monotonic()
+        checked = {job: now for job in facts}
+        checked[ids['expired']] = now - C.NATIVE_READINESS_SECONDS - 1
+        native_facts = ex._native_worker_facts
+
+        def facts_at_selection(jobs=None):
+            current = native_facts(jobs)
+            if jobs is not None and not isinstance(jobs, dict):
+                current.pop(ids['expired-during-poll'], None)
+            return current
+
+        with patch.dict('os.environ', PBS_JOBID='job.pbs', RPE_PBS_Q3_ALLOCATION_DIR='/pbs/a'), patch.object(
+                ex, '_task_resource_class', side_effect=lambda row, host: row['request']['configuration_id']), patch.object(
+                ex, '_declared_task_cpu', return_value=1), patch.object(
+                ex, '_native_worker_facts', side_effect=facts_at_selection):
+            pilot.unified_offer(local, report, [], resources, deque([(1, 100*pilot.GIB)]), peaks)
+            self.assertEqual(report['pbs_live_headroom']['jobs'], [ids[name] for name in preferred])
+            poll = dict(host_id='local', slots=report['slots'], capacity=report['capacity'],
+                        source_sha=ex.optimizer_source, resource_report=report,
+                        host_fingerprints={job: proof['local'] for job, proof in facts.items()},
+                        native_readiness_checked_at=checked)
+            assigned = ex.rpc('/v1/poll', poll)['assignments']
+
+        self.assertEqual([assignment['job_id'] for assignment in assigned], [ids['preferred'], ids['fits']])
+        for name in ('expired', 'expired-during-poll', 'over-cpu', 'other'):
+            self.assertEqual(ex.store.row(ids[name])['state'], 'QUEUED')
 
     def test_q3_waits_for_host_admission_and_claims_original_request_once(self):
         ex = self.executor(controller_parallel=True, live_q3_readiness=True,
