@@ -43,7 +43,7 @@ from fractions import Fraction
 from functools import lru_cache
 import hashlib
 import inspect
-from itertools import islice
+from itertools import groupby, islice
 import json
 import math
 import os
@@ -1959,6 +1959,8 @@ def execution_search_policy(search, executor):
             independent_host is not None and independent_host('local')):
         search = dict(search, prefer_short_q3=True, prune_method_cost_dominated=True,
                       progressive_scaled_q3=True)
+        if getattr(executor, 'distributed', {}).get('finish_small_scaled_points') is True:
+            search['finish_small_scaled_points'] = True
         if getattr(executor, 'adaptive_kappa_required', False):
             search['adaptive_kappa'] = True
     return search
@@ -1966,7 +1968,8 @@ def execution_search_policy(search, executor):
 
 def optimize(root, problem, *, context=None, methods=None, initial='all', extra_results=(), backend=None, max_new=None,
              executor=None, saved_is_free=True, science_approved=True, ready_source=None, scaled_finalizers=None,
-             close_executor=True, on_feasible=None, price_work_pending=None, on_method_cost_limit=None):
+             close_executor=True, on_feasible=None, price_work_pending=None, on_method_cost_limit=None,
+             small_point_admission=None):
     """Run the per-method search.
 
     initial: 'all' saved results, 'none', or {method: [saved labels]} (replay from seeds).
@@ -2020,6 +2023,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                           and search.get('work_conserving_search') is True
                           and (budget is None or search.get('controller_parallel') is True)
                           and bool(ex.prior_run_dirs))
+        finish_small = search.get('finish_small_scaled_points') is True
         history_io = None
         inventory = getattr(ex, 'prior_history_inventory', None) if stream_initial else None
         if inventory is not None and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
@@ -2059,6 +2063,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 initial_ready.sort(key=lambda c: (c['configuration_id'] not in boundary_ready,
                     c['configuration_id'] not in first_ready and c.get('source_configuration_id') not in first_ready,
                     sizes.get(c['configuration_id'], 0)))
+            if finish_small:
+                initial_ready.sort(key=lambda c: c['M'])
             streamed = {id(c) for c in initial_ready}
             cands = [c for c in cands if id(c) not in streamed]
         start = initial if isinstance(initial, str) else initial.get(name, [])
@@ -2102,12 +2108,16 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             abandon_history = Event()
             initial_batches = deque()
             late_batches = deque()
-            remaining = iter(initial_ready)
-            size = 1
-            while batch := list(islice(remaining, size)):
-                initial_batches.append(batch)
-                # Fit the first placements quickly and bound each later scan.
-                size = min(size * 2, 4 if history_io is not None else 8)
+
+            def ready_batches(candidates, maximum):
+                # No low-M cohort waits for history from a higher horizon.
+                for _, remaining in groupby(candidates, key=lambda c: c['M'] if finish_small else 0):
+                    size = 1
+                    while batch := list(islice(remaining, size)):
+                        yield batch
+                        size = min(size * 2, maximum)
+
+            initial_batches.extend(ready_batches(initial_ready, 4 if history_io is not None else 8))
             # Independent PBS already splits late arrivals by candidate. Allow
             # a second candidate to pass its own history check while the first
             # is still reading predecessors, using the same bounded pool.
@@ -2193,6 +2203,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             if ((price_work_pending is not None and price_work_pending())
                                     or (not ready_history and not registrations_pending())
                                     or ex.state.closed or ex.state.failure is not None
+                                    or (rollover_requested is not None and rollover_requested())
                                     or (ex.run_dir/'STOP_REQUESTED.json').exists()):
                                 return False
                             ex.state.cv.wait(.5)
@@ -2230,14 +2241,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         else:
                             # Keep subsequent cohorts bounded, with one validation in
                             # flight per lane. Older cohorts cannot occupy the late lane.
-                            remaining = iter(arrived)
-                            size = 1
-                            while batch := list(islice(remaining, size)):
+                            if finish_small:
+                                arrived.sort(key=lambda c: c['M'])
+                            for batch in ready_batches(arrived, 1 if history_io is not None else 8):
                                 late_batches.append((batch, saved_snapshot))
-                                # Publish each newly ready series as soon as
-                                # its own history has been checked on PBS.
-                                if history_io is None:
-                                    size = min(size * 2, 8)
                     if history_pool is not None:
                         for lane in late_lanes:
                             if lane not in ready_history and late_batches:
@@ -2270,7 +2277,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     def saved(p):
                         return (p['configuration_id'], p['vector']) in table
                     ex.prefetch_standby(None if choice is None or saved(choice) else choice, [p for p in proposals if not saved(p)],
-                        **({'retain_independent': True} if search.get('rule') == 'RPE_SCALED_SHOTS_V1'
+                        **({'retain_independent': True} if not finish_small and search.get('rule') == 'RPE_SCALED_SHOTS_V1'
                            and hasattr(ex, 'retire_queued_allocations') else {}))
             if search.get('rule') == 'RPE_SCALED_SHOTS_V1':
                 read_completed = None
@@ -2350,11 +2357,14 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         reservation_free = lambda p: (p['configuration_id'], p['vector']) in table or current_job(p)
                     leverage_sink = (getattr(ex, 'q3_incumbent_leverage_sink', lambda: None)()
                                      if executor is not None else None)
-                    result = scaled.run(name, cands, knowledge, answer, search, threshold, budget,
+                    # The initial history cohorts are still part of the small-point
+                    # frontier until prior ownership and results have been checked.
+                    selector_candidates = cands + [dict(c, ready=False) for c in initial_ready] if finish_small else cands
+                    result = scaled.run(name, selector_candidates, knowledge, answer, search, threshold, budget,
                                         spent=spent, free=free, science_approved=science_approved,
                                         reservation_free=reservation_free,
                                         method_scope=method_scope, refresh_ready=refresh_ready, submit_standby=submit_standby,
-                                        await_ready=await_ready if parallel_history else None,
+                                        await_ready=await_ready if parallel_history or (finish_small and ready_source is not None) else None,
                                         answer_now=answer_now, await_dispatch=await_dispatch,
                                         on_feasible=on_feasible, price_work_pending=price_work_pending,
                                         on_method_cost_limit=on_method_cost_limit,
@@ -2368,7 +2378,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         leverage_evidence_sink=leverage_sink,
                                         held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),
                                         flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None,
-                                        rollover_requested=rollover_requested)
+                                        rollover_requested=rollover_requested, small_point_admission=small_point_admission)
                     if leverage_sink is not None:
                         leverage_sink({})
                     track_recovery(result)

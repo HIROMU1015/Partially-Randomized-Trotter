@@ -2769,6 +2769,7 @@ class DistributedExecutor(ConcurrentExecutor):
     def _ready_queue(self, *, rows=None, readiness=None, tasks=None, include_preparation=True, probe_only=False):
         manager = getattr(self, 'pbs_manager', None)
         offline_priority = manager.offline_priority() if hasattr(manager, 'offline_priority') else {}
+        finish_small = self.distributed.get('finish_small_scaled_points') is True
 
         def priority(task):
             preparation = task.rule['kind'] == 'preparation'
@@ -2786,7 +2787,11 @@ class DistributedExecutor(ConcurrentExecutor):
             if hchain is not None and not preparation and task.demand:
                 # A ready Q3 advances the actual candidate and ranking directly.
                 rank = -1
-            priority_key = (hchain or {}).get(task.job.name, (3,) if preparation and hchain is not None else (0,))
+            if preparation and hchain is not None:
+                default = (float('inf'), 3) if finish_small else (3,)
+                priority_key = hchain.get(task.job.name, default)
+            else:
+                priority_key = (0,)
             return (getattr(task, 'optional_price_validation', False), rank,
                     offline_priority.get(task.owner, offline_priority.get(task.view.method, len(offline_priority))),
                     priority_key,
@@ -2820,7 +2825,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 if stage not in ('compile', 'audit'):
                     continue
                 base = priority(task)
-                tier = base[3][:2] if base[3][0] == 2 else base[3][:1]
+                stage_index = int(finish_small and getattr(self, 'hchain_preparation_priority', None) is not None)
+                tier = base[3][:stage_index + (2 if base[3][stage_index] == 2 else 1)]
                 lane = (*base[:3], stage, tier)
                 if examined[lane] >= window:
                     continue
@@ -2973,6 +2979,18 @@ class DistributedExecutor(ConcurrentExecutor):
                     ordered_grid = [(index, q3_grid_level(queue[index].proposal), queue[index])
                                     for index, _, _ in grid]
                     reorder_measured_q3(queue, ordered_grid, rows, estimates)
+            if finish_small:
+                # Different methods can offer work concurrently. Keep the
+                # measured ordering inside a point, and preparation positions.
+                positions = [i for i, task in enumerate(queue)
+                             if task.proposal.get('origin', {}).get('kind') == RULE]
+
+                def point(task):
+                    level = q3_grid_level(task.proposal)
+                    return task.proposal['origin'].get('M', float('inf')), level if level is not None else float('inf')
+
+                for i, task in zip(positions, sorted((queue[i] for i in positions), key=point)):
+                    queue[i] = task
         return queue
 
     def _ready_queue_snapshot(self):
@@ -9090,6 +9108,25 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
     methods=list(methods or problem['methods'])
     finalizers = {}
     ready_source = kwargs.get('ready_source')
+    search = problem.get('search', {})
+    grid = search.get('scaled_shots') or {}
+    finish_small = (len(methods) > 1 and search.get('rule') == 'RPE_SCALED_SHOTS_V1'
+                    and not grid.get('adaptive_boundaries') and O.execution_search_policy(search, executor).get(
+                        'finish_small_scaled_points') is True)
+    initial_point = (min(grid['M']), float('-inf')) if finish_small else None
+    active_points = dict.fromkeys(methods, initial_point)
+
+    def admit_point(selector, point, *, wait):
+        with executor.state.cv:
+            if active_points.get(selector) != point:
+                active_points[selector] = point
+                executor.state.cv.notify_all()
+            if wait and any(other is not None and other < point for other in active_points.values()):
+                # Wake also on READY, a completion or STOP, so the caller can
+                # refresh its own frontier rather than wait on a stale point.
+                executor.state.cv.wait(.25)
+                return False
+            return True
     keep_active = (not close_executor and isinstance(executor, DistributedExecutor)
                    and executor.distributed.get('work_conserving_search')
                    and (ready_source is not None or getattr(executor.state, 'retain_between_cycles', False)))
@@ -9107,20 +9144,31 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
                     return
                 try:executor._stop_after_failure(error)
                 finally:O.record_runtime_error(executor.run_dir,error,'METHOD_OPTIMIZE',method=method)
-            def finished(method, view, future):
+            def finished(method, view, selector, future):
                 try:
                     report_failure(method, future)
                 finally:
                     view.detach_standby_view()
                     with executor.state.cv:
+                        active_points.pop(selector, None)
                         executor.state.cv.notify_all()
 
             def submit(method):
                 options = dict(kwargs, close_executor=False) if keep_active else kwargs
                 view=executor.for_method(method)
+                selector = object()
+                if finish_small:
+                    with executor.state.cv:
+                        # A streamed method may restart before the prior
+                        # future's done callback. Give it its own entry.
+                        active_points.pop(method, None)
+                        active_points[selector] = initial_point
+                    def admission(point, *, wait):
+                        return admit_point(selector, point, wait=wait)
+                    options = dict(options, small_point_admission=admission)
                 future = pool.submit(O.optimize, root, problem, executor=view,
                                      methods=[method], scaled_finalizers=finalizers, **options)
-                future.add_done_callback(lambda done: finished(method, view, done))
+                future.add_done_callback(lambda done: finished(method, view, selector, done))
                 return future
 
             futures = {m: submit(m) for m in methods}

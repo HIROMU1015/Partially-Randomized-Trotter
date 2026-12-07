@@ -109,7 +109,7 @@ def apply_new_scoped_pbs_policy(distributed, offline):
         raise ValueError('The shared scoped PBS policy requires an independent RUN')
     distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
     for key in ('work_conserving_search', 'pbs_ready_buffer', 'pbs_q3_memory_backfill',
-                'common_preparation_priority'):
+                'common_preparation_priority', 'finish_small_scaled_points'):
         distributed.setdefault(key, True)
     offline['node_q3_cpu_learning'] = True
     pbs = distributed['pbs']

@@ -4,6 +4,7 @@ from collections import Counter
 from copy import deepcopy
 from functools import partial
 from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby
 import hashlib
 import importlib
 import json
@@ -240,8 +241,24 @@ def preparation_priority(plan, run, worker, *, common):
     return priority
 
 
-def batches(plan, run, worker, sizes, budgets, *, common_priority=False):
+def preparation_horizons(plan, worker):
+    """A shared leaf takes the earliest horizon that requires it."""
+    horizons = {}
+    designs = {worker.design_key(d): d for d in plan['designs']}
+    for case in plan['cases']:
+        M = case.get('M', plan['scope']['M'])
+        for cell in case['rounds']:
+            key = 'signal', cell['id']
+            horizons[key] = min(M, horizons.get(key, M))
+        for cid in price_dependencies(plan, worker, case, designs):
+            key = 'price', cid
+            horizons[key] = min(M, horizons.get(key, M))
+    return horizons
+
+
+def batches(plan, run, worker, sizes, budgets, *, common_priority=False, finish_small=False):
     priority = preparation_priority(plan, run, worker, common=common_priority)
+    horizons = preparation_horizons(plan, worker) if finish_small else {}
     work = []
     for stage in scope.STAGES:
         if not budgets.get(stage):
@@ -254,11 +271,14 @@ def batches(plan, run, worker, sizes, budgets, *, common_priority=False):
                 if (run / name).is_file():
                     continue
                 rank = preparation_order(kind, cell, priority((kind, cell, index, name, plan["owner"])))
-                work.append((*rank, stage, cell, index))
+                M = horizons.get((kind, cell['id']), plan['scope']['M'] + 1) if finish_small else 0
+                work.append((M, rank, stage, cell, index))
     work.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]["id"], entry[4]))
     # Count an upper bound per target, even when times repeat across targets.
-    entries = ((stage, cell, index) for _, _, stage, cell, index in work)
-    yield from split_preparation_batches(entries, sizes, *signal_batch_policy(plan, worker))
+    phase_policy = signal_batch_policy(plan, worker)
+    for _, horizon in groupby(work, key=lambda entry: entry[0]):
+        entries = ((stage, cell, index) for _, _, stage, cell, index in horizon)
+        yield from split_preparation_batches(entries, sizes, *phase_policy)
 
 
 def batch_definition(executor, plan, batch, settings, budgets):
@@ -295,8 +315,10 @@ def batch_definition(executor, plan, batch, settings, budgets):
 
 def task_graph(executor, plan, run, worker, settings, budgets):
     definitions = []
-    common = getattr(executor, 'distributed', {}).get('common_preparation_priority') is True
-    for batch in batches(plan, run, worker, settings["batch_sizes"], budgets, common_priority=common):
+    distributed = getattr(executor, 'distributed', {})
+    for batch in batches(plan, run, worker, settings["batch_sizes"], budgets,
+                         common_priority=distributed.get('common_preparation_priority') is True,
+                         finish_small=distributed.get('finish_small_scaled_points') is True):
         task = batch_definition(executor, plan, batch, settings, budgets)
         definitions.append(dict(name=f"hchain-{batch[0][0]}-{len(definitions)}", **task))
     return dict(tasks=definitions)
@@ -353,7 +375,7 @@ def ordered_hchain_price_cells(executor, plan, cells, stage, settings):
 
 
 def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *,
-                          dynamic_ranks=None, skip_cells=()):
+                          dynamic_ranks=None, skip_cells=(), worker=None):
     """Reconcile missing direct anchors and the next independent validation.
 
     The initial graph normally owns all direct compiles. On a continuation,
@@ -363,6 +385,9 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
     """
     if executor._user_stop_requested():
         return
+    finish_small = getattr(executor, 'distributed', {}).get('finish_small_scaled_points') is True
+    horizons = preparation_horizons(plan, worker or provider) if finish_small else {}
+    default_M = plan['scope']['M'] + 1 if finish_small else 0
     skip_cells = set(skip_cells)
     required = {
         'compile': [c for d in plan['designs'] if d.get('adaptive_status') == 'DIRECT' for c in d['anchors']],
@@ -391,7 +416,10 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
                 indices.append(index)
             if indices:
                 missing[cid] = cell, indices
-        for cell in ordered_hchain_price_cells(executor, plan, [v[0] for v in missing.values()], stage, settings):
+        ordered = ordered_hchain_price_cells(executor, plan, [v[0] for v in missing.values()], stage, settings)
+        if finish_small:
+            ordered.sort(key=lambda cell: horizons.get(('price', cell['id']), default_M))
+        for cell in ordered:
             for index in missing[cell['id']][1]:
                 if executor._user_stop_requested():
                     return
@@ -402,11 +430,12 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
                 pending.add(job)
                 requests[job] = request
                 if dynamic_ranks is not None:
-                    dynamic_ranks[job] = dispatch_preparation_order('price',cell,(0,1))
+                    rank = dispatch_preparation_order('price',cell,(0,1))
+                    dynamic_ranks[job] = (horizons.get(('price', cell['id']), default_M), *rank) if finish_small else rank
 
 
 def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settings, budgets,
-                       results, rows, seen, pending, requests, cache):
+                       results, rows, seen, pending, requests, cache, *, dynamic_ranks=None):
     """Check matched PR prices for the evaluated leaders, independently of Q3."""
     from trottertracks import price_model_validation as linear
     from trottertracks import rpe_hchain_matched_price as matched
@@ -422,6 +451,9 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
         return False
     original_ids = {case['id'] for case in fixed_plan['cases']}
     selected = [case for case in plan['cases'] if case['id'] in winners]
+    finish_small = getattr(executor, 'distributed', {}).get('finish_small_scaled_points') is True
+    if finish_small:
+        selected.sort(key=lambda case: rows[case['id']]['M'])
     # Every package has the same fixed probe mapper. Include adaptive cases
     # introduced in this package so their physical probes can be rederived.
     changed = False
@@ -461,6 +493,8 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                         seen.add(identity)
                         pending.add(job)
                         requests[job] = request
+                        if finish_small and dynamic_ranks is not None:
+                            dynamic_ranks[job] = (row['M'], *dispatch_preparation_order('price', cell, (0, 1)))
                 state = {k: v for k, v in result.items() if k in ('status', 'path', 'sha256', 'refinement_deferred')}
                 if result['status'] == 'VALIDATED':
                     accepted[key] = result
@@ -489,7 +523,7 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     return changed
 
 
-def adaptive_signal_batches(plan, adaptive, worker, size):
+def adaptive_signal_batches(plan, adaptive, worker, size, *, finish_small=False):
     """Replay batches from candidate waves, independent of receipt arrival.
 
     Seed/shared physical cells never acquire a second preparation owner.
@@ -502,16 +536,22 @@ def adaptive_signal_batches(plan, adaptive, worker, size):
         cells = {c['id']: c for case in candidates for c in case['rounds'] if c['id'] not in seen}
         seen.update(cells)
         packet_plan = dict(plan, adaptive_case_definitions=candidates)
-        ordered = sorted(cells.values(), key=lambda c: (circuit_size(c), c['id']))
-        entries = (('signal', cell, 0) for cell in ordered)
-        for batch in split_preparation_batches(entries, {'signal': size}, phase_weights, phase_limit):
-            yield packet_plan, batch
+        horizons = preparation_horizons(dict(plan, cases=candidates, designs=[]), worker) if finish_small else {}
+        def horizon(cell):
+            return horizons.get(('signal', cell['id']), 0)
+        ordered = sorted(cells.values(), key=lambda c: (horizon(c), circuit_size(c), c['id']))
+        for _, same_M in groupby(ordered, key=horizon):
+            entries = (('signal', cell, 0) for cell in same_M)
+            for batch in split_preparation_batches(entries, {'signal': size}, phase_weights, phase_limit):
+                yield packet_plan, batch
 
 
 def submit_adaptive_signals(executor, plan, adaptive, run, worker, settings, budgets, seen, pending, requests, *, dynamic_ranks=None):
     if not budgets.get('signal') or executor._user_stop_requested():
         return
-    for packet, batch in adaptive_signal_batches(plan, adaptive, worker, settings['batch_sizes'].get('signal', 1)):
+    finish_small = getattr(executor, 'distributed', {}).get('finish_small_scaled_points') is True
+    for packet, batch in adaptive_signal_batches(plan, adaptive, worker, settings['batch_sizes'].get('signal', 1),
+                                                  finish_small=finish_small):
         identity = tuple(cell['id'] for _, cell, _ in batch)
         if identity in seen:
             continue
@@ -524,12 +564,20 @@ def submit_adaptive_signals(executor, plan, adaptive, run, worker, settings, bud
         pending.add(job)
         requests[job] = request
         if dynamic_ranks is not None:
-            dynamic_ranks[job] = min(dispatch_preparation_order('signal',cell,(0,1)) for _,cell,_ in batch)
+            rank = min(dispatch_preparation_order('signal',cell,(0,1)) for _,cell,_ in batch)
+            if finish_small:
+                ids = set(identity)
+                M = min(case.get('M', plan['scope']['M']) for case in packet['adaptive_case_definitions']
+                        if any(cell['id'] in ids for cell in case['rounds']))
+                rank = (M, *rank)
+            dynamic_ranks[job] = rank
 
 
 def price_dependencies(plan, worker, case, designs):
     """Price cells a case needs, by the fixed provider's dependency identity
     (direct anchors versus shared fitted anchors/holdout)."""
+    if not designs:
+        return
     for cell in case["rounds"]:
         design = designs.get(worker.group_key(cell))
         if not design: continue
@@ -828,7 +876,9 @@ def preparation_priorities(graph, executor, plan, run, worker, screen=None, *, s
 
     Prices needed only by candidates proven above the method ceiling go last.
     """
-    common = getattr(executor, 'distributed', {}).get('common_preparation_priority') is True
+    distributed = getattr(executor, 'distributed', {})
+    common = distributed.get('common_preparation_priority') is True
+    finish_small = distributed.get('finish_small_scaled_points') is True
     if descriptors is None:
         descriptors = preparation_priority_descriptors(graph, executor)
     # The exploratory graph contains only signals. Its Q3 work becomes ready
@@ -836,6 +886,7 @@ def preparation_priorities(graph, executor, plan, run, worker, screen=None, *, s
     signal_only = common and q3_first and all(stage == 'signal' for _, stage, _ in descriptors)
     priority_plan = dict(plan, designs=[]) if signal_only else plan
     priority = preparation_priority(priority_plan, run, worker, common=common)
+    horizons = preparation_horizons(priority_plan, worker) if finish_small else {}
     inputs = {stage: planned_inputs(priority_plan, stage) for stage in scope.STAGES}
     costs = {} if signal_only else approximate_price_priorities(plan, worker, screen)
     deferred = set() if signal_only else cost_floor_deferred_prices(plan, worker, screen, ceilings)
@@ -847,6 +898,8 @@ def preparation_priorities(graph, executor, plan, run, worker, screen=None, *, s
                     small_price_size=small_price_size) for cid, index in targets)
         if kind == 'price' and deferred and all(cid in deferred for cid, _ in targets):
             rank = (3, *rank)
+        if finish_small:
+            rank = (min(horizons.get((kind, cid), plan['scope']['M'] + 1) for cid, _ in targets), *rank)
         ranks[job] = rank
     return ranks
 
@@ -1716,6 +1769,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         legacy_io.seed_local_worker(legacy, distributed)
     # Runtime-only start fence: the durable graph and scientific scope never change.
     distributed = dict(distributed, hchain_initialize_priority=True)
+    finish_small = distributed.get('finish_small_scaled_points') is True
     if held_results:
         distributed['pbs_held_methods'] = list(held_results)
     spec = dict(spec, executor=dict(spec["executor"], distributed=distributed))
@@ -1904,7 +1958,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
                     if ordering is not None:
                         facts = (sum(ordering.observed_paths.values()), len(ordering.approximation.estimates),
-                                 sum(rank[0] == 3 for rank in ranks.values()))
+                                 sum(rank[int(finish_small)] == 3 for rank in ranks.values()))
                         if facts != last_ordering_report:
                             executor.log(event='HCHAIN_SAVED_PRICE_ORDERING', verified_receipts=facts[0],
                                          ranked_candidates=facts[1], deferred_jobs=facts[2], excluded=len(receipt_pruned))
@@ -2016,13 +2070,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         plan = progress(provider, selected, run, cache=adaptive_price_cache)
                     prior_ranks = len(dynamic_ranks)
                     adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen_audits, pending, requests,
-                                          dynamic_ranks=dynamic_ranks,
+                                          dynamic_ranks=dynamic_ranks, worker=worker,
                                           skip_cells=screen.state['skip_price_cells'] if screen is not None else receipt_skip_cells)
-                    if len(dynamic_ranks)!=prior_ranks:install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
                     if future is None and exploratory and settings.get('matched_pr_price') is True:
                         if matched_price_wave(executor, plan, full_plan, run, provider, worker, settings, budgets,
-                                              results, rows, seen_audits, pending, requests, matched_price_cache):
+                                              results, rows, seen_audits, pending, requests, matched_price_cache,
+                                              dynamic_ranks=dynamic_ranks):
                             initial_ready.add('PR_DF')
+                    if len(dynamic_ranks)!=prior_ranks:install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
                 if (future is not None and live_source is not None and refresh
                         and (not pending or time.monotonic()-last_ready_install>=1)):
                     last_ready_install=time.monotonic()
@@ -2040,6 +2095,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         with executor.state.cv:
                             executor.routes, executor.expected = routes, expected
                     live_source.publish(rows, routes, expected, excluded)
+                    if finish_small and not pending:
+                        live_source.finish_registration()
                 elif future is not None and live_source is not None and live_source.retry_due():
                     # Recheck a held route without rereading the signal/price tree.
                     live_source.publish(rows, routes, expected, excluded)
@@ -2089,6 +2146,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             options = {}
                             if streaming:
                                 live_source = HChainReadySource(executor, rows)
+                                if finish_small and not pending:
+                                    live_source.finish_registration()
                                 options['ready_source'] = live_source
                             if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
                                 options['defer_rollover_report'] = True

@@ -1,10 +1,11 @@
 from fractions import Fraction
+from threading import Condition, Event
 from types import MethodType, SimpleNamespace
 
 import pytest
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks import rpe_scaled_shots as shots
-from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+from trottertracks.rpe_optimizer_concurrent import DistributedExecutor, optimize as optimize_concurrent
 
 
 @pytest.mark.parametrize("with_pbs", [False, True], ids=["romutail", "pbs-node"])
@@ -69,3 +70,89 @@ def test_single_horizon_does_not_tag_q3_proposals():
     shots.run(method, [candidate], {}, None, dict(scaled_shots=policy), tau, 1, answer_now=answer)
     assert len(requested) == 1
     assert "balance_horizon_q3" not in requested[0]
+
+
+@pytest.mark.parametrize('preparation_arrives', [True, False])
+def test_small_points_gate_selection_and_readiness_lookahead(preparation_arrives):
+    tau = Fraction(shots.EPSILON)**2
+    method = 'FULL_PF'
+
+    def candidate(cid, M, ready=True):
+        return dict(configuration_id=cid, method=method, name=cid, M=M, key={}, ready=ready,
+                    needs=[], prices=[1] * (2 * (M + 1)))
+
+    def point(row):
+        return row['M'], row['smallest_grid_k']
+
+    policy = dict(M=[0, 1], compare_paper=False, grid=dict(min_k=0, max_k=8, divisor=1))
+    search = dict(scaled_shots=policy, progressive_scaled_q3=True, balance_horizon_q3=True,
+                  work_conserving_search=True, finish_small_scaled_points=True, lookahead=4)
+    queried, offered, waits = [], [], []
+    late = []
+
+    def answer(row):
+        queried.append((row['configuration_id'], point(row)))
+        passed = row['smallest_grid_k'] in (1, 8)
+        return dict(status=optimizer.PASS if passed else optimizer.FAIL,
+                    MSE_lower=0 if passed else 2*tau, MSE_upper=tau if passed else 3*tau, calls=1, source='synthetic')
+
+    def standby(head, rows):
+        if head is not None:
+            assert all(point(row) == point(head) for row in rows)
+            offered.extend((row['configuration_id'], point(row)) for row in rows)
+
+    def await_ready():
+        if len(waits) == 0:
+            assert queried and all(p == (0, 0) for _, p in queried)
+            if preparation_arrives:
+                late.append(candidate('late-small', 0))
+            waits.append(True)
+            return preparation_arrives
+        return False
+
+    def refresh():
+        added = late[:]
+        late.clear()
+        return added, {}
+
+    shots.run(method, [candidate('large', 1), candidate('small-b', 0), candidate('small-a', 0),
+                       candidate('late-small', 0, False)], {}, None, search, tau, None,
+              answer_now=answer, submit_standby=standby, await_ready=await_ready, refresh_ready=refresh)
+    points = [p for _, p in queried]
+    assert points == sorted(points)
+    assert any(cid in ('small-a', 'small-b') and p == (0, 0) for cid, p in offered)
+    assert (('late-small', (0, 0)) in queried) is preparation_arrives
+    assert set(points) == {(0, 0), (0, 1), (1, 0), (1, 1)}
+
+
+def test_independent_methods_share_the_small_point_admission_order(tmp_path, monkeypatch):
+    high_seen = Event()
+    started = []
+    options = dict(rule=shots.RULE, scaled_shots=dict(M=[8, 12]))
+
+    def select(root, problem, *, methods, small_point_admission, **kwargs):
+        method, = methods
+        if method == 'PR_DF':
+            # Let the high-k method try first, before this method has read its
+            # candidate history. Its early check must not register anything.
+            assert high_seen.wait(2)
+            assert small_point_admission((8, 0), wait=True)
+            started.append((8, 0))
+        else:
+            small_point_admission((8, 8), wait=False)
+            blocked = not small_point_admission((8, 8), wait=True)
+            high_seen.set()
+            assert blocked
+            while not small_point_admission((8, 8), wait=True):
+                pass
+            started.append((8, 8))
+        return {method: dict(new_calls=0, budget={})}
+
+    monkeypatch.setattr(optimizer, 'optimize', select)
+    executor = SimpleNamespace(local_pbs_horizon=True, distributed={'finish_small_scaled_points': True},
+                               state=SimpleNamespace(cv=Condition()), finish=lambda: None,
+                               for_method=lambda _: SimpleNamespace(detach_standby_view=lambda: None),
+                               metrics=lambda: {'by_method': {}})
+    optimize_concurrent(tmp_path, dict(search=options), executor=executor,
+                        methods=['FULL_PF', 'PR_DF'], context={})
+    assert started == [(8, 0), (8, 8)]

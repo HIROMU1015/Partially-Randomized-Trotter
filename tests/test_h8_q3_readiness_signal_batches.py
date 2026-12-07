@@ -73,6 +73,28 @@ def test_h8_batch_splits_before_phase_cache_overflow(tmp_path, monkeypatch):
     assert {cell["id"] for batch in batches for _, cell, _ in batch} == set(cells)
 
 
+def test_signal_and_price_preparation_use_the_first_dependent_horizon(tmp_path):
+    shared = dict(id='shared', method='FULL', group='first', prefix=0, q=64, R_outer=None)
+    large = dict(shared, id='large-only', group='last', q=1)
+    first_price = dict(shared, id='first-price')
+    last_price = dict(large, id='last-price')
+    plan = dict(owner='fixture', scope=dict(system='H6', M=12, price_paths=1),
+                cases=[dict(id='large', M=12, rounds=[large, shared]), dict(id='small', M=8, rounds=[shared])],
+                designs=[dict(mode='FIT', group=cell['group'], anchors=[cell], holdout=None)
+                         for cell in (last_price, first_price)])
+    worker = SimpleNamespace(group_key=lambda cell: cell['group'], design_key=lambda design: design['group'],
+                             path_count=lambda plan, cell: 1)
+    batches = hchain.batches(plan, tmp_path, worker, {'signal': 16, 'compile': 16}, {'signal': 8, 'compile': 8},
+                            common_priority=True, finish_small=True)
+    assert [[cell['id'] for _, cell, _ in batch] for batch in batches] == [
+        ['shared'], ['first-price'], ['large-only'], ['last-price']]
+    executor = SimpleNamespace(distributed=dict(common_preparation_priority=True, finish_small_scaled_points=True))
+    ranks = hchain.preparation_priorities(None, executor, plan, tmp_path, worker, descriptors=[
+        ('shared', 'signal', [['shared', 0]]), ('large-only', 'signal', [['large-only', 0]]),
+        ('last-price', 'compile', [['last-price', 0]]), ('first-price', 'compile', [['first-price', 0]])])
+    assert sorted(ranks, key=ranks.get) == ['shared', 'first-price', 'large-only', 'last-price']
+
+
 def test_common_preparation_order_applies_to_initial_batches_and_refresh(tmp_path):
     smaller = dict(id='z', method='FULL', group='small', prefix=0, q=2, R_outer=None)
     larger = dict(smaller, id='a', group='large', q=1)

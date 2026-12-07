@@ -528,7 +528,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         refresh_completions=None, answer_now=None, await_dispatch=None,
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
-        rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None):
+        rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
+        small_point_admission=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -542,6 +543,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     # extended (rpe_scaled_shots_h4.BoundaryWalk). It has never used the
     # cross-horizon incumbent, timing estimates or horizon balancing.
     walking = policy.get('adaptive_boundaries') is True
+    finish_small = not walking and search.get('finish_small_scaled_points') is True
     if walking:
         external_incumbent = on_method_cost_limit = proposal_estimator = leverage_evidence_sink = None
     adaptive = policy.get('adaptive_bounds') is True
@@ -621,6 +623,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     native_parents = set()
     series_dirty = True
+    front = waiting_front = None
+
+    def point_order(row):
+        # All points in this selector use the same fixed grid divisor.
+        k = row['smallest_grid_k']
+        return row['M'], k if k is not None else float('inf')
 
     def allocation_row(group, vector, aliases):
         c = group['candidate']
@@ -722,6 +730,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     # the priced boundary decision reaches the same vector.
                     continue
                 register_allocation(group, vector, [dict(kind='TECHNICAL_RECOVERY', job_id=hold['job_id'])])
+        if finish_small and not group['ready']:
+            group['waiting_front'] = min((point_order(row) for row in group['rows']
+                if row['status'] == 'INPUT_WAITING'), default=None)
 
     def best_for(group, grid):
         return min((row for row in group['rows'] if row['status'] == O.PASS and row['cost'] is not None and
@@ -737,6 +748,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     def dispatch_order(row):
         order = allocation_order(row)
+        if finish_small:
+            return (*point_order(row), *short_q3_order(row), *order)
         if progressive:
             return (*progressive_q3_order(row), *order)
         if search.get('prefer_short_q3') is True:
@@ -899,6 +912,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if extension is not None:
                 grid.append(extension)
         if grid:
+            if finish_small:
+                return [min(grid, key=point_order)]
             if progressive:
                 return progressive_grid_heads(grid, limit, policy, has_incumbent=(
                     best is not None or feasible_k is not None or cutoff.key(group) in cutoff.limits))
@@ -991,14 +1006,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         nonlocal standby_pool
         if standby_pool is None:
             references = []
-            if submit_standby is not None and search.get('prefetch_independent_references') and budget is None:
+            if (not finish_small and submit_standby is not None
+                    and search.get('prefetch_independent_references') and budget is None):
                 head_ids = {id(row) for row in heads}
                 references = [row for group in groups.values() for row in group['rows']
                               if row['status'] == 'PENDING' and row['smallest_grid_k'] is None
                               and id(row) not in head_ids]
                 references.sort(key=allocation_order)
             dense, endgame = [], []
-            if depth > 1:
+            if depth > 1 and not finish_small:
                 # Give every series its next point before opening a deeper
                 # layer. Within a series the cheapest unresolved points lead.
                 # A deeper sparse (k > 0) point of the progressive order only
@@ -1023,6 +1039,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     def offer_standby(choice, standby):
         """Early lower steps always follow every ordinary standby row."""
         nonlocal last_standby, offered_lookaheads
+        if finish_small:
+            standby = [row for row in standby if point_order(row) == front]
         last_standby = standby
         extra = [r for r in lookaheads if lookahead_key(r) not in registered] if science_approved else []
         offered_lookaheads = {lookahead_key(r) for r in extra}
@@ -1069,7 +1087,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     if 'pending_cache' not in group:
                         ordinary = pending_allocations(group, depth)
                         group['pending_cache'] = recovery_heads(group, ordinary, depth, free,
-                            dispatch_order if progressive else allocation_order, progressive=progressive)
+                            dispatch_order if progressive or finish_small else allocation_order,
+                            progressive=progressive or finish_small)
                     if group['pending_cache']:
                         series.append(group['pending_cache'])
                 # Reading a previously saved out-of-grid PASS can establish
@@ -1094,6 +1113,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     } for key in terminal - retired})
                     retired.update(terminal)
             heads = [rows[0] for rows in series]
+            if finish_small:
+                front = min(map(point_order, heads), default=None)
+                heads = [row for row in heads if point_order(row) == front]
+                waiting_front = min((value for group in groups.values()
+                    if (value := group.get('waiting_front')) is not None), default=None)
             order_cache, standby_pool = {}, None
             if walk is not None:
                 lookaheads = sorted((g['boundary_lookahead'] for g in groups.values() if g.get('boundary_lookahead')),
@@ -1113,6 +1137,20 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 if published is not None:
                     leverage_evidence = published
             series_dirty = False
+        waiting_for_small = (finish_small and waiting_front is not None and (front is None or waiting_front < front)
+                             and await_ready is not None and (flagged_stop is None or not flagged_stop()))
+        if waiting_for_small:
+            # Give small points awaiting inputs or history a chance to enter
+            # the same wave. When registration is finished, unresolved inputs
+            # remain in the report and do not prevent independent work.
+            if small_point_admission is not None:
+                small_point_admission(waiting_front, wait=False)
+            if submit_standby is not None:
+                offer_standby(None, [])
+            if await_ready():
+                continue
+        if finish_small and small_point_admission is not None:
+            small_point_admission(front, wait=False)
         proposals = [row for row in heads if (row['configuration_id'], row['vector']) not in deferred]
         if (replan_at_slice and completed_steps >= work_slice
                 and (step_limit is None or steps < step_limit)
@@ -1146,7 +1184,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if not proposals:
             if depth > 1:
                 offer_standby(None, [])
-            if await_ready is not None and not (flagged_stop is not None and flagged_stop()) and await_ready():
+            if (not waiting_for_small and await_ready is not None
+                    and not (flagged_stop is not None and flagged_stop()) and await_ready()):
                 continue
             break
         references = generation_pool()[0]
@@ -1166,6 +1205,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if not can_continue:
                 requested_stop = 'WORK_SLICE_YIELDED'
                 break
+        if (finish_small and small_point_admission is not None and (flagged_stop is None or not flagged_stop())
+                and not small_point_admission(front, wait=True)):
+            continue
         estimate = (proposal_estimator() if proposal_estimator is not None
                     and (balance_horizons or single_time_order) else None)
         time_order = balance_horizons or (single_time_order and estimate is not None)
