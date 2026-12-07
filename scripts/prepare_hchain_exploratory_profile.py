@@ -213,6 +213,15 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
     distributed = deepcopy(old['executor']['distributed'])
     distributed.pop('pbs_offline_search', None)
     h2_migration = (plan.get('h2_q3_predecessor') or {}).get('plan_sha256') == original['plan']['sha256']
+    if h2_migration:
+        pbs = distributed['pbs']
+        # The old deployment translated RomuTail's interpreter through an
+        # allocation-specific wrapper. Use its PBS Python directly.
+        node_python = pbs.get('gateway_python') or offline['interpreter']
+        pbs['python'] = node_python
+        for worker in pbs['workers']:
+            worker['profile']['interpreter'] = node_python
+        offline = dict(offline, interpreter=node_python)
     if pbs_operating_round is not None:
         reference = pbs_operating_round['executor']['distributed']
         for key in ('pbs_dispatch_gateway','pbs_gateway_storage_launcher','pbs_gateway_completion_workers',
