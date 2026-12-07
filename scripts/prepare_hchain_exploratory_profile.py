@@ -20,8 +20,9 @@ from trottertracks import rpe_hchain_scope as scope
 from trottertracks.rpe_hchain_mapper import adapter_capability_files, horizon_cases
 from trottertracks.rpe_hchain_price_lowering import exploratory_plan
 from trottertracks.rpe_hchain_preparation_validation import bind_plan, legacy_preparation_declarations
-from trottertracks.rpe_hchain_search_parameters import configure
+from trottertracks.rpe_hchain_search_parameters import MAX_STEP, configure
 from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND, SIGNAL_MODES, declared_signal_backend, fixed_raw_signal
+from trottertracks.rpe_kappa_schedule import _frac
 from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
 
 
@@ -39,8 +40,11 @@ def with_search_parameters(plan, choices, schedules):
                    owner=scope_owner,
                    price_cohort=plan.get('price_cohort', f'{cohort_system}_SCOPE_{owner}'))
     revised.pop('continued_from', None)
-    if all(parameters.get(key) == fixed.get(key) for key in ('M', 'horizons', 'methods')):
+    same_geometry = all(parameters.get(key) == fixed.get(key) for key in ('M', 'horizons', 'methods'))
+    if same_geometry and _frac(fixed.get('requested_step_cap', MAX_STEP)) == MAX_STEP:
         return revised
+    if callable(schedules):
+        schedules = schedules()
     contract = plan.get('provider_contract') or {}
     if (contract.get('pr_df_signal_recipe') and not contract.get('h4_scoped_pr_df_requests')
             and 'PR_DF' in parameters['methods']):
@@ -94,7 +98,10 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     if provider_directory:
         original = dict(original, provider_directory=provider_directory)
     provider = scope.provider_root(original)
-    schedules = fixed_schedule(original, system, provider) if search_parameters is not None else None
+
+    def schedules():
+        return fixed_schedule(original, system, provider)
+
     plan = with_search_parameters(plan, {} if search_parameters is None else search_parameters, schedules)
     plan = bind_plan(exploratory_plan(plan))
     plan.update(terminal_shot_floor=True, refine_price_uncertainty=True, matched_pr_all_formulas=True)

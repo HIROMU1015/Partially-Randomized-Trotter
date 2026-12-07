@@ -64,11 +64,8 @@ def scoped_parameters(prior, price_paths, calibration_max_m):
         if pr:
             row.update(K=spec['finite_K'], kappas=[provider.enc(k) for k in INITIAL_ABSOLUTE_KAPPA])
         methods[name] = row
-    caps = {applied['method_settings'][m]['requested_step_cap'] for m in methods if m != 'PR_DF'}
-    if len(caps) != 1 or Fraction(next(iter(caps))) != 2:
-        raise ValueError('Expected the fixed H4 requested width cap')
     shots = deepcopy(applied['search']['scaled_shots'])
-    return dict(system='H4', M=12, h=spec['h'], methods=methods, requested_step_cap='2',
+    return dict(system='H4', M=12, h=spec['h'], methods=methods,
                 scaled_shots=shots, price_paths=price_paths,
                 calibration_max_m=calibration_max_m)
 

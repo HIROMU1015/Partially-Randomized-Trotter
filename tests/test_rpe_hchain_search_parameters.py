@@ -41,6 +41,41 @@ def test_molecule_independent_search_choices(system):
     assert configure(original, dict(scaled_shots=dict(grid={'max_k': 20}, adaptive_bounds=True)))['scaled_shots']['adaptive_bounds']
 
 
+@pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
+def test_new_step_cap_is_applied_to_widths_the_frozen_provider_reads(system):
+    original = base_scope(system)
+    original['methods']['TRUNCATED_PF'] = dict(formulas=['2nd'], prefixes=[1], width_over_h=[1])
+    for method in original['methods'].values():
+        method['width_over_h'] = [1, 20, 32, 40]
+    scope = configure(original, {})
+    assert scope['requested_step_cap'] == '2'
+    assert original['methods']['FULL_PF']['width_over_h'] == [1, 20, 32, 40]
+    # H6/H8's pinned mapper reads the widths and ignores the cap field.
+    uncapped_mapper_scope = {key: value for key, value in scope.items() if key != 'requested_step_cap'}
+    for rule in scope['methods'].values():
+        assert list(map(schedule.exact, rule['width_over_h'])) == [1, 20]
+    for case in schedule.case_rows(scope, 3):
+        capped = list(schedule.rounds(scope, case, 1))
+        assert capped == list(schedule.rounds(uncapped_mapper_scope, case, 1))
+        assert all(schedule.exact(cell['actual_step']) <= 2 for cell in capped)
+
+
+def test_profile_regenerates_schedule_after_step_cap_changes():
+    scope = base_scope('H4')
+    scope['methods'] = {'FULL_PF': dict(formulas=['2nd'], width_over_h=[20])}
+    scope['requested_step_cap'] = '1'
+    binding = dict(system='H4', rank=3)
+    case, = schedule.case_rows(scope, 3)
+    case['rounds'] = list(schedule.rounds(scope, case))
+    case['id'] = schedule.digest(dict(binding=binding, case=case))
+    original = dict(scope=scope, binding=binding, owner='original', cases=[case], designs=[])
+    revised = with_search_parameters(original, {}, lambda: vars(schedule))
+    assert revised['scope']['requested_step_cap'] == '2'
+    assert revised['cases'][0]['id'] != case['id']
+    assert max(schedule.exact(cell['actual_step']) for cell in case['rounds']) <= 1
+    assert 1 < max(schedule.exact(cell['actual_step']) for cell in revised['cases'][0]['rounds']) <= 2
+
+
 @pytest.mark.parametrize('system', ['H4', 'H6', 'H8'])
 def test_new_profile_defaults_extend_grid_without_inheriting_kappa_limit(system):
     scope = base_scope(system)

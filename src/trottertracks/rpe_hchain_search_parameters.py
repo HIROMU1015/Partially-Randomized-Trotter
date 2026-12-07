@@ -1,11 +1,40 @@
 """Apply shared search choices while preparing a new fixed H-chain PLAN."""
 from copy import deepcopy
+from fractions import Fraction
+from math import ceil
 
 from . import rpe_scaled_shots as scaled
+from .rpe_kappa_schedule import _frac
 from .rpe_q3_evaluation import scoped_horizon
 
 
 FORMULAS = ('2nd', '4th', '4th(m5_best)')
+MAX_STEP = 2
+
+
+def _apply_step_cap(scope):
+    """Express the physical cap in the widths read by each fixed provider."""
+    scope['requested_step_cap'] = str(MAX_STEP)
+    nominal_h = _frac(scope['h'])
+    h = Fraction(float(nominal_h))
+    if h <= 0:
+        raise ValueError('The base evolution time h must be positive')
+    maximum_width = MAX_STEP / h
+    times = (h * (1 << m) for m in range(scope['M'] + 1))
+    rounds = [(T, ceil(T / MAX_STEP)) for T in times]
+    capped_width = MAX_STEP / nominal_h
+    if any(ceil(T / (h * capped_width)) != q for T, q in rounds):
+        capped_width = maximum_width
+    for rule in scope['methods'].values():
+        widths = {}
+        for raw in rule['width_over_h']:
+            width = _frac(raw)
+            # Keep the original coordinate if integer rounding already
+            # produces the same partition as the capped request.
+            if width > maximum_width and any(ceil(T / (h * width)) < q for T, q in rounds):
+                width, raw = capped_width, str(capped_width)
+            widths.setdefault(width, raw)
+        rule['width_over_h'] = list(widths.values())
 
 
 def configure(scope, choices, *, contract=None):
@@ -66,4 +95,5 @@ def configure(scope, choices, *, contract=None):
             shots['grid'] = dict(shots.get('grid', scaled.DEFAULT['grid']), **grid)
         shots.update({name: value for name, value in shot_choices.items() if name != 'grid'})
     scaled.settings(dict(result['scaled_shots'], M=result.get('horizons', [result['M']])))
+    _apply_step_cap(result)
     return result
