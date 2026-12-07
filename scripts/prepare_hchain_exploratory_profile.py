@@ -299,7 +299,8 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
     template.setdefault('max_steps_per_method', None)
     settings = {name: original[name] for name in ('provider_root','provider_directory','provider_source','assets',
         'adaptive_kappa','adaptive_kappa_planning','openblas_coretype','spectral_signals') if name in original}
-    if plan['scope'].get('explicit_horizon_ids'):
+    # Repackaging the same PLAN must keep the registered candidate subset.
+    if predecessor is None or plan['scope'].get('explicit_horizon_ids'):
         if 'case_ids' in original:
             settings['case_ids'] = original['case_ids']
         if 'case_exclusions' in original:

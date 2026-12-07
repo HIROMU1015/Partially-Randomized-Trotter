@@ -312,6 +312,10 @@ def test_fresh_fixed_profile_prepares_common_pbs_runtime(tmp_path, monkeypatch, 
     settings['provider_root'] = str(ROOT)
     settings['provider_source'] = dict(commit=revision, files={})
     settings['pbs_nodes'] = 1
+    settings['case_ids'] = [plan['cases'][0]['id']]
+    settings['case_exclusions'] = {
+        case['id']: {'reason': 'OUTSIDE_REQUESTED_CASE_IDS'} for case in plan['cases'][1:]
+    }
     pbs = pool(tmp_path)
     for worker in pbs['workers']:
         worker['profile']['preparation_profiles'] = [
@@ -351,6 +355,9 @@ def test_fresh_fixed_profile_prepares_common_pbs_runtime(tmp_path, monkeypatch, 
     profile = json.loads((output/'PROFILE.json').read_bytes())['hchain_profiles'][system]
     assert profile['new_scoped_pbs_policy'] is True
     assert profile['hchain']['provider_source'] == settings['provider_source']
+    assert profile['hchain']['case_ids'] == settings['case_ids']
+    assert profile['hchain']['case_exclusions'] == settings['case_exclusions']
+    assert json.loads((output/'PREVIEW.json').read_bytes())['cases'] == len(settings['case_ids'])
     assert profile['hchain']['pbs_nodes'] == nodes
     assert profile['hchain']['pbs_offline_search']['code_root'] == '/pbs/current'
     assert profile['hchain']['pbs_offline_search']['source'] == revision
