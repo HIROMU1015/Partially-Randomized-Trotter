@@ -89,7 +89,7 @@ def git_inputs(state):
     ]
 
 
-def round_template(prior, source, code, inputs):
+def round_template(prior, source, code, inputs, *, preparation_python=None):
     old = prior['round']
     distributed = deepcopy(old['executor']['distributed'])
     pbs = distributed['pbs']
@@ -118,7 +118,8 @@ def round_template(prior, source, code, inputs):
                        preparation_profiles={}, preparation_provider_hosts={'HCHAIN_SCOPED': [host]},
                        preparation={'budgets': distributed['preparation'].get('budgets', {})})
     rpe_hchain_scope.pin_scoped_pbs_runtime(distributed, code,
-        source_manifest(commit, (*PREPARATION, *source['files'])), source_manifest(commit, Q3))
+        source_manifest(commit, (*PREPARATION, *source['files'])), source_manifest(commit, Q3),
+        preparation_python=preparation_python)
     for field in ('live_q3_input_base', 'pbs_offline_search'):
         distributed.pop(field, None)
     return dict(round_id='H4_DF10_SHARED', executor=dict(scheduler='concurrent', distributed=distributed),
@@ -126,7 +127,8 @@ def round_template(prior, source, code, inputs):
                 max_steps_per_method=None)
 
 
-def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibration_max_m, search_parameters=None):
+def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibration_max_m,
+            search_parameters=None, preparation_python=None):
     if prior['settings']['mode'] != 'independent' or not code.is_absolute() or not remote_assets.is_absolute():
         raise ValueError('Require the independent template and absolute compute-side paths')
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, cwd=ROOT).strip()
@@ -160,7 +162,7 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
     offline.update(code_root=str(code), source=commit, input_repositories=[str(code)],
                    common_controller=True,
                    path_map={str(ROOT): str(code), str(copied): str(remote_assets)})
-    template = round_template(prior, source, code, remote_assets)
+    template = round_template(prior, source, code, remote_assets, preparation_python=preparation_python)
     rpe_hchain_scope.apply_new_scoped_pbs_policy(template['executor']['distributed'], offline)
     template_path = output/'ROUND.json'
     template_path.write_bytes(encode(template))
@@ -202,12 +204,13 @@ def main():
     parser.add_argument('--price-paths', type=int, default=8)
     parser.add_argument('--calibration-max-m', type=int, default=5)
     parser.add_argument('--search-parameters', type=Path, help='Shared M, shot grid, PR-DF K and formula choices (JSON)')
+    parser.add_argument('--preparation-python', type=Path, help='Use a fixed compute-node interpreter for preparation')
     args = parser.parse_args()
     prior = json.loads(args.prior_plan.read_bytes())
     choices = json.loads(args.search_parameters.read_bytes()) if args.search_parameters else None
     prepare(prior, args.assets.resolve(), args.output.resolve(), args.remote_code,
             args.remote_assets, price_paths=args.price_paths, calibration_max_m=args.calibration_max_m,
-            search_parameters=choices)
+            search_parameters=choices, preparation_python=args.preparation_python)
 
 
 if __name__ == '__main__':

@@ -72,7 +72,7 @@ def with_search_parameters(plan, choices, *, provider_settings=None):
 
 
 def prepare(prior, directory, remote_plan, remote_transport, *, search_parameters=None,
-            signal_mode=None, spectral_tail=None, early_signal=False):
+            signal_mode=None, spectral_tail=None, early_signal=False, preparation_python=None):
     old = prior['round']
     original = old['hchain']
     _, plan = scope.fixed_plan(original)
@@ -122,10 +122,11 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     old = {key: old[key] for key in ('executor', 'max_new_q3_per_method')}
     predecessor = dict(run_id=prior['run_id'], plan_sha256=hashlib.sha256(encode(prior)).hexdigest())
     return prepare_profile(original, old, prior['settings'], plan, directory, remote_plan, remote_transport,
-                           predecessor=predecessor)
+                           predecessor=predecessor, preparation_python=preparation_python)
 
 
-def prepare_profile(original, old, offline, plan, directory, remote_plan, remote_transport, *, predecessor=None):
+def prepare_profile(original, old, offline, plan, directory, remote_plan, remote_transport, *,
+                    predecessor=None, preparation_python=None):
     if offline.get('mode') != 'independent' or old['executor'].get('scheduler') != 'concurrent':
         raise ValueError('Use an independent PBS template with a concurrent executor')
     if not remote_plan.is_absolute() or not remote_transport.is_absolute():
@@ -164,7 +165,7 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
                     rule['profile'].setdefault('preparation_sources', {})[commit] = str(remote_transport)
     if predecessor is None:
         offline.update(code_root=str(remote_transport), source=commit)
-    scope.pin_scoped_pbs_runtime(distributed, remote_transport, adapter, q3)
+    scope.pin_scoped_pbs_runtime(distributed, remote_transport, adapter, q3, preparation_python=preparation_python)
     scope.apply_new_scoped_pbs_policy(distributed, offline)
     template = dict(old, round_id=system+'_SHARED_EXPLORATION',
                     executor=dict(old['executor'], distributed=distributed))
@@ -202,6 +203,7 @@ def main():
     parser.add_argument('--remote-transport', type=Path, required=True)
     parser.add_argument('--assets', type=Path, help='Verified fixed assets for a legacy width-search PLAN')
     parser.add_argument('--search-parameters', type=Path, help='Shared M, shot grid, PR-DF K and formula choices (JSON)')
+    parser.add_argument('--preparation-python', type=Path, help='Use a fixed compute-node interpreter for preparation')
     parser.add_argument('--signal-backend', choices=SIGNAL_MODES, help='Fix a common signal backend in the new PLAN')
     parser.add_argument('--spectral-tail', action=argparse.BooleanOptionalAction,
                         help='Set the common PR-DF spectrum option in the new PLAN')
@@ -210,8 +212,8 @@ def main():
     args=parser.parse_args()
     if args.fixed_profile:
         if (args.search_parameters or args.assets or args.signal_backend is not None
-                or args.spectral_tail is not None or args.early_signal_selection):
-            parser.error('--fixed-profile supplies the fixed PLAN and inputs')
+                or args.spectral_tail is not None or args.early_signal_selection or args.preparation_python is not None):
+            parser.error('--fixed-profile supplies the fixed PLAN, inputs and preparation interpreter')
         profiles = json.loads(args.fixed_profile.read_bytes())['hchain_profiles']
         if len(profiles) != 1:
             parser.error('--fixed-profile must identify exactly one fixed PLAN')
@@ -228,14 +230,15 @@ def main():
     if prior['round'].get('hchain'):
         prepare(prior, args.output.resolve(), args.remote_plan, args.remote_transport, search_parameters=choices,
                 signal_mode=args.signal_backend, spectral_tail=args.spectral_tail,
-                early_signal=args.early_signal_selection)
+                early_signal=args.early_signal_selection, preparation_python=args.preparation_python)
     else:
         if args.early_signal_selection or args.signal_backend not in (None, DEFAULT_SIGNAL_BACKEND['mode']) or args.spectral_tail is True:
             parser.error('The fixed H4 signal recipe requires automatic non-spectral selection')
         if args.assets is None or args.remote_plan.name != 'PLAN.json':
             parser.error('A legacy width-search PLAN needs --assets and a --remote-plan ending in PLAN.json')
         prepare_width_predecessor(prior, args.assets.resolve(), args.output.resolve(), args.remote_transport,
-                                  args.remote_plan.parent, price_paths=8, calibration_max_m=5, search_parameters=choices)
+                                  args.remote_plan.parent, price_paths=8, calibration_max_m=5,
+                                  search_parameters=choices, preparation_python=args.preparation_python)
 
 
 if __name__ == '__main__':

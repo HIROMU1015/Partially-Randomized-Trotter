@@ -11,7 +11,7 @@ sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
 from trottertracks import rpe_hchain_schedule as schedule
 from prepare_h4_scoped_pbs import SCOPED_BATCH_SIZES
 from prepare_hchain_exploratory_profile import with_search_parameters
-from trottertracks.rpe_hchain_scope import apply_new_scoped_pbs_policy
+from trottertracks.rpe_hchain_scope import apply_new_scoped_pbs_policy, pin_scoped_pbs_runtime
 from trottertracks.rpe_pbs_offline import FIXED_H68_PROVIDER
 from trottertracks.rpe_hchain_search_parameters import configure
 from trottertracks.rpe_q3_resources import runtime_cpu_footprint
@@ -24,6 +24,22 @@ def base_scope(system):
                              PR_DF=dict(formulas=['2nd'], prefixes=[1],
                                         width_over_h=[1], kappas=[1, 2, 4], K=2)),
                 scaled_shots=dict(grid=dict(min_k=-12, max_k=16, divisor=4), adaptive_bounds=True))
+
+
+def test_new_profile_can_share_preparation_python_without_changing_q3_or_blas():
+    scoped = dict(provider='HCHAIN_SCOPED', stage='signal',
+                  profile=dict(interpreter='/pbs/old/bin/python', openblas_coretype='HASWELL'))
+    legacy = dict(provider='PF_SIGNAL', stage='signal', profile=dict(interpreter='/pbs/legacy/bin/python'))
+    profile = dict(interpreter='/pbs/q3/bin/python', preparation_profiles=[scoped, legacy])
+    distributed = dict(pbs=dict(workers=[dict(host_id='worker', profile=profile)]))
+
+    pin_scoped_pbs_runtime(distributed, Path('/pbs/new'), {'commit': 'prep'}, {'commit': 'q3'},
+                           preparation_python=Path('/pbs/common/bin/python'))
+    assert scoped['profile']['interpreter'] == '/pbs/common/bin/python'
+    assert scoped['profile']['openblas_coretype'] == 'HASWELL'
+    assert legacy['profile']['interpreter'] == '/pbs/legacy/bin/python'
+    assert profile['interpreter'] == '/pbs/q3/bin/python'
+    assert distributed['preparation_profiles']['worker'] == profile
 
 
 @pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])

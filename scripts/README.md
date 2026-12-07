@@ -408,6 +408,9 @@ worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resu
 複数ノードを明示した新規H-chain RUNでは、共通PLANの互いに素なpackageを各計算ノードが独立に取得する。
 `ASSIGNMENT_PREPARED` はローカルの割当準備完了であり、計算開始ではない。
 
+新規PLANの準備ワーカーは `--preparation-python` で共通のPython環境を指定できる。
+信号・compile・auditがこのパスを使い、OpenBLASのコア指定とQ3の実行環境は既存の設定に従う。
+
 `prepare_hchain_exploratory_profile.py --early-signal-selection` は、新しいH6・H8の
 固定PLANで、演算子を組み立てる前に信号計算方式を選ぶ。自動選択では、状態空間の次元、
 係数行列の非ゼロ成分、反復規模とPLANのメモリ見積もりを共通の規則に入力する。

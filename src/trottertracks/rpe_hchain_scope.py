@@ -87,8 +87,11 @@ def new_scoped_pbs_profile(round_path, settings, offline):
                 hchain=dict(settings, pbs_offline_search=offline, batch_sizes=dict(SCOPED_BATCH_SIZES)))
 
 
-def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest):
+def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest, *,
+                           preparation_python=None):
     """Record the same controller and adapter release in each worker placement."""
+    if preparation_python is not None and not Path(preparation_python).is_absolute():
+        raise ValueError('Preparation Python must be an absolute compute-node path')
     pbs = distributed['pbs']
     pbs.update(transport_root=str(root), transport_source=q3_manifest['commit'])
     distributed['worker_script'] = str(root/'scripts/run_rpe_q3_worker.py')
@@ -97,8 +100,11 @@ def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest)
         profile = worker['profile']
         for rule in profile.get('preparation_profiles', ()):
             if rule['provider'] == 'HCHAIN_SCOPED':
-                rule['profile'].update(preparation_adapter_root=str(root),
-                                       preparation_adapter_manifest=preparation_manifest)
+                stage = rule['profile']
+                stage.update(preparation_adapter_root=str(root),
+                             preparation_adapter_manifest=preparation_manifest)
+                if preparation_python is not None:
+                    stage['interpreter'] = str(preparation_python)
         profile.update(adapter_root=str(root), adapter_manifest=q3_manifest, route_profiles=[])
         profiles[worker['host_id']] = deepcopy(profile)
 
