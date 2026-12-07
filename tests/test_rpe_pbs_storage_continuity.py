@@ -608,6 +608,41 @@ def test_maintenance_reclaims_without_using_estimate_for_admission(tmp_path):
     assert measured['used_bytes']==48*GIB and not Path(policy['sample_path']).exists()
 
 
+@pytest.mark.parametrize('measurement', ['missing', 'timeout', 'below_threshold'])
+def test_periodic_cleanup_shares_only_verified_terminal_copies_without_a_scan(tmp_path, measurement, monkeypatch):
+    molecule = tmp_path/'molecules/H2'
+    active, ended, running = (molecule/(letter*20) for letter in 'abc')
+    parts = {run: run/'independent-search/parts' for run in (active, ended, running)}
+    live_spool, live_copy, live_original = independent_attempt(parts[active]/'accepted')
+    _, ended_copy, ended_original = independent_attempt(parts[ended]/'accepted')
+    _, unknown_copy, unknown_original = independent_attempt(parts[ended]/'unknown', state='UNKNOWN')
+    _, running_copy, running_original = independent_attempt(parts[running]/'accepted')
+    for run in (ended, running):
+        write(run/'allocations/session/SESSION_START.json', {'job_id':'fixture', 'epoch':1})
+    write(ended/'allocations/session/SESSION_END.json', {'reason':'WORKER_EXIT', 'returncode':0, 'epoch':2})
+    samples = dict(missing={},
+                   timeout=dict(used_bytes=None, limit_bytes=100*GIB, reason='STORAGE_USAGE_UNAVAILABLE',
+                                measurement_error='TimeoutExpired'),
+                   below_threshold=dict(used_bytes=GIB, limit_bytes=100*GIB, reason=None))
+    policy = dict(limit_bytes=100*GIB, roots=[str(molecule)], sample_path=str(tmp_path/'admission.json'),
+                  cleanup_on_completion=True)
+    def forbidden(*args, **kwargs):
+        pytest.fail('Periodic cleanup must not scan usage or evict caches to meet a quota')
+    monkeypatch.setattr(storage, '_used_bytes', forbidden)
+    monkeypatch.setattr(storage, '_parallel_used_bytes', forbidden)
+    monkeypatch.setattr(storage, '_reclaim', forbidden)
+    monkeypatch.setattr(storage, 'PrefixStore', forbidden)
+
+    result = storage.reclaim_from_measurement(policy, samples[measurement], periodic=True,
+        spools=[live_spool], pbs_runs=molecule, active_namespace=active)
+    assert result['status'] == 'CHECKED'
+    assert result['ended_namespace_checked'] == str(ended)
+    assert live_copy.samefile(live_original) and ended_copy.samefile(ended_original)
+    assert not unknown_copy.samefile(unknown_original) and not running_copy.samefile(running_original)
+    assert not Path(policy['sample_path']).exists()
+    assert storage.allocation_storage_report(policy, policy['sample_path'])['accepting_new_jobs'] is False
+
+
 def test_maintenance_compacts_only_unprotected_provider_source_in_ended_packages(tmp_path):
     from trottertracks.rpe_q3_coordinator import digest
 

@@ -31,6 +31,7 @@ from .rpe_pbs_paths import is_molecule_directory, run_molecule
 
 
 SAMPLE_SECONDS = 5
+COMPLETION_CLEANUP_SECONDS = 300
 STALE_LOW_WATER_SECONDS = 30
 INDEPENDENT_LOW_WATER_SECONDS = 600
 INDEPENDENT_SWEEP_MAX_SECONDS = 1800
@@ -3632,16 +3633,18 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
     return compacted, reclaimed
 
 
-def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cache_directories=(), du_timeout=150, active_namespace=None, progress=None):
+def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cache_directories=(),
+                             du_timeout=150, active_namespace=None, progress=None, periodic=False):
     """Clean terminal copies while the independent admission sampler runs.
 
     The returned counts/bytes are cleanup diagnostics only. The next actual
-    filesystem scan decides admission; never subtract hypothetical savings
-    from a live quota measurement.
+    filesystem scan decides admission. A periodic pass may reconcile verified
+    copies and compact ended RUNs without a measurement or eviction target.
     """
     completion = _cleanup_on_completion(policy)
     scoped = (active_namespace is not None and pbs_runs is not None
               and is_molecule_directory(Path(pbs_runs).resolve()))
+    periodic_history = periodic and completion and scoped
     reconciled = reconcile_transferred_workspaces(policy, spools) if completion and not scoped else None
     if reconciled is not None and reconciled['status'] != 'CHECKED':
         return reconciled
@@ -3671,6 +3674,26 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
         def publish_progress(stage, **counts):
             if progress is not None:
                 progress(dict(status='CLEANUP_IN_PROGRESS',stage=stage,**extra,**counts))
+
+        def compact_history(result, remaining):
+            freed = 0
+            if policy.get('reclaim_ended_provider_sources') is True:
+                compacted, freed = _compact_ended_provider_copies(
+                    pbs_runs, roots, remaining, excluded_paths=exclusions, diagnostics=result,
+                    scratch_root=lock.parent, namespaces={selected_ended} if scoped else None)
+                result.update(compacted_provider_workspaces=compacted,
+                              reclaimed_provider_bytes=freed-result.get('reclaimed_ended_history_bytes',0)
+                                  -result.get('reclaimed_ended_metadata_bytes',0)
+                                  -result.get('reclaimed_ended_worker_source_bytes',0))
+            if selected_ended is not None:
+                checked = stamp()
+                history[str(selected_ended)].update(epoch=checked['epoch'],maintenance_clock=checked,
+                    complete=not storage_stopping() and not result.get('ended_history_deferred')
+                    and not old_delivery_progress and freed < remaining,
+                    made_progress=bool(freed or extra.get('reclaimed_ended_controller_pack_bytes')
+                                       or old_delivery_bytes))
+                atomic_json(history_marker,history)
+
         selected_ended = None
         ended_cleanup_needs_joint_sample = False
         active_reconcile_checked = False
@@ -3743,7 +3766,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     history = {}
             except (OSError, ValueError):
                 history = {}
-            if target_bytes > sum(extra.values()) and not storage_stopping():
+            if (periodic_history or target_bytes > sum(extra.values())) and not storage_stopping():
                 ended = []
                 history_changed=False
                 clock=stamp();now=clock['epoch']
@@ -3784,7 +3807,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                         # Largest previously unscanned namespace first, then
                         # rotate by last check so small RUNs cannot starve.
                         ended.append((checked,-size,name,generation))
-                if ended and measured.get('historical_mutations') and not actual_pressure:
+                if ended and measured.get('historical_mutations') and not actual_pressure and not periodic_history:
                     # A write to any of these RUNs invalidates the admission
                     # subtotal for every pending job. Keep it usable while
                     # the sampler obtains a joint measurement for cleanup.
@@ -3829,7 +3852,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                                 old_delivery_bytes += net
                                 old_delivery_progress |= bool(net) or shared_repair_pending(part)
                                 publish_progress('ENDED_DELIVERY_CACHE')
-                                if not net or sum(extra.values())>=target_bytes:
+                                if not net or not periodic_history and sum(extra.values()) >= target_bytes:
                                     break
                         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error,subprocess.SubprocessError):
                             # A still-owned or changed original must remain.
@@ -3854,8 +3877,19 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
             if selected_ended:
                 candidates.extend(selected_ended.glob('workers/*'))
             if not target_bytes or storage_stopping():
-                return dict(reconciled or dict(status='CHECKED',copied_files=0,shared_files=0,shared_bytes=0),
-                            active_reconcile_checked=active_reconcile_checked,**extra)
+                result = dict(reconciled or dict(status='CHECKED',copied_files=0,shared_files=0,shared_bytes=0),
+                              active_reconcile_checked=active_reconcile_checked,**extra)
+                if periodic_history and selected_ended is not None and not storage_stopping():
+                    result['ended_namespace_checked'] = str(selected_ended)
+                    shared = share_independent_q3_copies(
+                        selected_ended.glob('independent-search/parts/*/worker'), roots, float('inf'),
+                        excluded=exclusions)
+                    result['shared_files'] += shared['files']
+                    result['shared_bytes'] += shared['bytes']
+                    compact_history(result, float('inf'))
+                if storage_stopping():
+                    result['status'] = 'INTERRUPTED'
+                return result
         shared = share_independent_q3_copies(independent, roots, target_bytes, excluded=exclusions)
         used = measured['used_bytes']
         goal = max(0, used-target_bytes)
@@ -3904,25 +3938,16 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                       shared_bytes=shared['bytes']+pack_bytes+reconciled['shared_bytes'],
                       evicted_prefix_checkpoints=evicted, **extra)
         publish_progress('CURRENT_AND_SELECTED_HISTORY',**{k:v for k,v in result.items() if k!='status' and k not in extra})
-        if pbs_runs and (not scoped or selected_ended is not None) and estimated > goal and not storage_stopping() and policy.get('reclaim_ended_provider_sources') is True:
-            compacted, bytes_freed = _compact_ended_provider_copies(
-                pbs_runs, roots, estimated-goal, excluded_paths=exclusions,diagnostics=result,
-                scratch_root=Path(policy.get('exclusion_file',policy['sample_path'])).parent,
-                namespaces={selected_ended} if scoped else None)
-            result.update(compacted_provider_workspaces=compacted,
-                          reclaimed_provider_bytes=bytes_freed-result.get('reclaimed_ended_history_bytes',0)
-                              -result.get('reclaimed_ended_metadata_bytes',0)
-                              -result.get('reclaimed_ended_worker_source_bytes',0))
-            if scoped:
-                checked_clock=stamp()
-                history[str(selected_ended)].update(epoch=checked_clock['epoch'],maintenance_clock=checked_clock,
-                    complete=not storage_stopping() and not result.get('ended_history_deferred')
-                    and not old_delivery_progress and bytes_freed < estimated-goal,
-                    made_progress=bool(bytes_freed or extra.get('reclaimed_ended_controller_pack_bytes')
-                                       or old_delivery_bytes))
-                atomic_json(history_marker,history)
+        if not storage_stopping():
+            if periodic_history and selected_ended is not None:
+                compact_history(result, float('inf'))
+            elif (pbs_runs and (not scoped or selected_ended is not None) and estimated > goal
+                  and policy.get('reclaim_ended_provider_sources') is True):
+                compact_history(result, estimated-goal)
         if scoped:
             result['active_reconcile_checked'] = active_reconcile_checked
+            if periodic_history and selected_ended is not None:
+                result['ended_namespace_checked'] = str(selected_ended)
         if ended_cleanup_needs_joint_sample:
             result['ended_cleanup_needs_joint_sample'] = True
         if storage_stopping():

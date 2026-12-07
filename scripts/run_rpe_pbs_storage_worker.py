@@ -635,6 +635,8 @@ def main():
                       cleanup_on_completion=cleanup_on_completion)
         if cleanup_on_completion:
             policy.setdefault('reclaim_ended_provider_sources',True)
+        cleanup_interval = (getattr(implementation, 'COMPLETION_CLEANUP_SECONDS', None)
+                            if cleanup_on_completion else None)
         policy['exclusion_file'] = str(implementation.storage_exclusion_file(profile['storage_limit']))
 
         # A shared-filesystem policy can have several physical reservations.
@@ -687,7 +689,7 @@ def main():
             except OSError:
                 pass
             while not stop_maintenance.is_set():
-                if not maintenance_due.wait(5) and not cleanup_on_completion:
+                if cleanup_interval is None and not maintenance_due.wait(5) and not cleanup_on_completion:
                     continue
                 maintenance_due.clear()
                 if stop_maintenance.is_set():
@@ -699,20 +701,22 @@ def main():
                     result = None
                     try:
                         data = json.loads(sample.read_bytes())
-                    except FileNotFoundError:
+                    except (OSError, ValueError):
                         data = {}
-                    measured = (data.get('report', {})
-                                if data.get('policy') == observer.policy_fingerprint(policy) else {})
-                    if cleanup_on_completion and not measured:
-                        # Do not compete with the first capacity scan and
-                        # restart admission before a real observation exists.
+                    measured = {}
+                    if (isinstance(data, dict) and isinstance(data.get('report'), dict)
+                            and data.get('policy') == observer.policy_fingerprint(policy)):
+                        if cleanup_interval is None or (
+                                (age := implementation.local_storage_sample_age(data)) is not None
+                                and 0 <= age <= observer.max_age):
+                            measured = data['report']
+                    if cleanup_interval is None and cleanup_on_completion and not measured:
                         stop_maintenance.wait(10)
                         continue
                     if cleanup_on_completion and time.monotonic() < startup_maintenance_until:
-                        # Use the existing admission reader, not a stale raw
-                        # sample, for this scheduling decision. Never defer
-                        # reclamation required for the hard quota/free space.
-                        delay = startup_maintenance_delay(observer.report(policy),
+                        # Only fresh healthy measurements defer optional
+                        # startup maintenance. Unknown capacity can be cleaned.
+                        delay = startup_maintenance_delay(measured if cleanup_interval is not None else observer.report(policy),
                             remaining=startup_maintenance_until-time.monotonic(),
                             limit=policy['limit_bytes'],
                             reserve_boundary=implementation.independent_reserve_boundary)
@@ -732,6 +736,7 @@ def main():
                         result = implementation.reclaim_from_measurement(maintenance_policy, measured,
                             spools=spools, cache_directories=storage.prefix_caches(profile),
                             pbs_runs=str(directory.parents[2]), du_timeout=COMPUTE_DU_TIMEOUT,
+                            **({'periodic':True} if cleanup_interval is not None else {}),
                             **({'active_namespace':str(directory.parents[1]),
                                 'progress':lambda row: storage.atomic_json(Path(maintenance_policy['sample_path']),
                                                                            dict(epoch=time.time(),**row))}
@@ -750,6 +755,8 @@ def main():
                         if result.get('ended_cleanup_needs_joint_sample'):
                             joint_history_due.set()
                             continue
+                        if result.get('ended_namespace_checked') in (measured.get('historical_mutations') or {}):
+                            rescan_due.set()
                         if (cleanup_on_completion and low_water_reclaim_progress(result)
                                 and (measured.get('accepting_new_jobs') is not True
                                      or measured.get('used_bytes',0) is not None and
@@ -774,7 +781,7 @@ def main():
                 # The common central storage service also reclaims verified
                 # copies; avoid repeated expensive reconciliation at poll rate.
                 bind_storage_stop(stop_maintenance)
-                stop_maintenance.wait(300)
+                stop_maintenance.wait(cleanup_interval or 300)
 
         initial_observation=SharedStorageObservation(initial_identity,stamp,warm_start=cleanup_on_completion)
 
