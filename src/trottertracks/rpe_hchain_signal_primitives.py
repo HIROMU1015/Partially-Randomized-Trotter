@@ -118,7 +118,6 @@ def real_action(basis, vector):
 def signal(state, cell, scalar):
     """Apply the paired finite Taylor operator in the original PF stage order."""
     import numpy as np
-    from trotterlib.rte import finite_rte_distribution
 
     vector = state.state.copy()
     prefix = cell["prefix"]
@@ -136,8 +135,7 @@ def signal(state, cell, scalar):
             stages.append((time, count, None, None, None))
             continue
         delta = time / count
-        normalization = finite_rte_distribution(state.lambdas[prefix] * delta,
-                                                cell["K"]).exact_finite_distribution
+        normalization = state.tail_normalizer(state.lambdas[prefix] * delta, cell["K"])
         power = None
         if use_spectrum and count >= SPECTRAL_MIN_REPETITIONS:
             values, basis = spectrum.get()

@@ -26,6 +26,28 @@ PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort","pr_df
              "verified_saved_preparations","saved_preparation_export","provider_contract","price_input_sources",
              "preparation_validation","startup_git_inputs","signal_backend")
 
+# This update removes an extra diagnostic and checks the existing RTE law
+# before division. Successful propagation uses the same operations and inputs.
+# Bind both sides so a later numerical revision must establish its own reuse.
+SIGNAL_DIAGNOSTIC_UPDATE = {
+    SIGNAL_ENGINE_FILE: (
+        '6119c51d47283e758e1351a0f3a58dec25af1a25b00230f9f6a903ade33ccd25',
+        '5c8fac6e9f79f0f141c113af98f80f008a940d8ddfd0ae851151bb167672a1a6',
+    ),
+    SIGNAL_PRIMITIVES_FILE: (
+        '58e8e1c8a2c832a1ec24fa218faf19e0a535a66934eadf9a591bda7d15472117',
+        '168cdf11edf7c3a74158fa89e99cdd2f12a207e71575aac77fd3b03923097ab7',
+    ),
+    'src/trottertracks/pr_rpe_signal_provider.py': (
+        '6b12ac3b5700b8487fb3bf379dd4ccbde865ae896139547d77d7183ae719fadc',
+        'fbd14b407b5771940768d45a942e9d7a9987a5388c9351c65c6ff93a7c40154d',
+    ),
+}
+
+
+def _signal_adapter_matches(name, previous, current):
+    return previous == current or (previous, current) == SIGNAL_DIAGNOSTIC_UPDATE.get(name)
+
 
 def _read(path):
     return json.loads(Path(path).read_bytes())
@@ -824,13 +846,11 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                     continue
                 adapter_files = expected.get('required_adapter_files', {})
                 prior_adapter_files = prep.get('required_adapter_files', {})
-                if any(name in adapter_files and prior_adapter_files.get(name) != adapter_files[name]
-                       for name in (SIGNAL_ENGINE_FILE, EARLY_SIGNAL_STARTUP_FILE, SIGNAL_PRIMITIVES_FILE)):
-                    rejected['SIGNAL_ADAPTER_DIFFERS'] += 1
-                    continue
-                if stage == 'signal' and 'src/trottertracks/rpe_h4_raw_inputs.py' in adapter_files and any(
-                        prep.get('required_adapter_files', {}).get(name) != adapter_files[name]
-                        for name in H4_SIGNAL_ADAPTER_FILES):
+                signal_files = (SIGNAL_ENGINE_FILE, EARLY_SIGNAL_STARTUP_FILE, SIGNAL_PRIMITIVES_FILE)
+                if stage == 'signal' and 'src/trottertracks/rpe_h4_raw_inputs.py' in adapter_files:
+                    signal_files += H4_SIGNAL_ADAPTER_FILES
+                if any(name in adapter_files and not _signal_adapter_matches(
+                        name, prior_adapter_files.get(name), adapter_files[name]) for name in signal_files):
                     rejected['SIGNAL_ADAPTER_DIFFERS'] += 1
                     continue
                 # These additional imports are metadata/readiness probes,

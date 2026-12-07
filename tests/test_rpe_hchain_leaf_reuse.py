@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from rpe_hchain_preparation_reuse import reuse_prior_leaves
+from rpe_hchain_preparation_reuse import SIGNAL_DIAGNOSTIC_UPDATE, reuse_prior_leaves
 from rpe_hchain_reporting import intermediate_report
 from run_rpe_hchain_preparation import preparation_request
 from trottertracks.rpe_hchain_preparation_validation import SIGNAL_RANGE_HOLD, bind_plan, legacy_preparation_declarations
@@ -63,6 +63,9 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
         else:
             protected_file = SIGNAL_PRIMITIVES_FILE
             policy['shared_primitives'] = True
+        if h4_adapter is not None:
+            policy['startup'] = dict(rule=EARLY_SIGNAL_STARTUP, dense_working_bytes=2**31)
+            settings['assets']['files'][SIGNAL_SNAPSHOT_FILES['H4']] = 'e'*64
         plan['signal_backend'] = packet['signal_backend'] = policy
         settings['provider_source'] = dict(commit=FIXED_H68_SIGNAL_SOURCE,
                                            files={'scripts/h6_fixed_run/h8_scope_backend.py': 'c'*64})
@@ -119,6 +122,9 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
                     files[protected_file] = '0'*64
                 elif status == 'missing':
                     files.pop(protected_file)
+                elif status == 'diagnostic_predecessor':
+                    files.update({name: previous for name, (previous, _) in SIGNAL_DIAGNOSTIC_UPDATE.items()
+                                  if name in files})
             if legacy_imports:prep['runtime_requirements']['imports']=['numpy']
             req_sha=digest(request)
             process={'returncode':0,'signal':None}
@@ -310,6 +316,16 @@ def test_signal_reuse_binds_numerical_adapter(tmp_path, adapter, status, expecte
     executor, plan, settings, run, _, name, _, _, _ = fixture(tmp_path, signal_adapter=(adapter, status))
     assert reuse_prior_leaves(executor, plan, settings, {'signal': 1}, run) == expected
     assert (run/name).exists() == bool(expected)
+
+
+@pytest.mark.parametrize('h4_adapter', [None, 'same'])
+def test_signal_reuse_accepts_the_previous_diagnostic_implementation(tmp_path, h4_adapter):
+    override = {'signal': {'raw': {'real': .5, 'imag': 0}}}
+    executor, plan, settings, run, _, name, manifest, old, _ = fixture(
+        tmp_path, h4_adapter=h4_adapter, signal_adapter=('primitives', 'diagnostic_predecessor'),
+        leaf_override=override)
+    assert reuse_prior_leaves(executor, plan, settings, {'signal': 1}, run) == 1
+    assert (run/name).samefile(old.path(manifest[name]))
 
 
 @pytest.mark.parametrize('partial_signal,expected', [

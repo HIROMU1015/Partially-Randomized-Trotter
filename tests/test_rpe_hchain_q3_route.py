@@ -272,7 +272,9 @@ def test_h4_raw_signal_uses_normal_scoped_q3_and_resume(tmp_path, monkeypatch):
     assert 'src/trottertracks/rpe_hchain_signal.py' in package['preparation']['required_adapter_files']
     prepare(plan, 'signal', targets, tmp_path, tmp_path, provider)
     signal_path = tmp_path/'signals'/(cell['id']+'.json')
-    raw, signal_sha = provider.read(signal_path), provider.sha(signal_path)
+    raw = provider.read(signal_path)
+    raw['signal_diagnostics'] = dict(maximum_head_unitarity=2e-9, head_unitarity_exceeds_tolerance=True)
+    signal_sha = write(signal_path, raw)
     with pytest.raises(ValueError, match='differs from the fixed scoped cell'):
         raw_provider.scoped_exploratory_signal(context, job, dict(cell, actual_step=.12))
 
@@ -292,6 +294,7 @@ def test_h4_raw_signal_uses_normal_scoped_q3_and_resume(tmp_path, monkeypatch):
                    execution_profile=dict(q3_evaluation_policy=BOUNDED))
     _, [retained], _, _, _, source, _ = hchain.request_inputs(request)
     assert retained['signal'] == raw['signal']
+    assert retained['signal_diagnostics'] == raw['signal_diagnostics']
     assert source['signal_packet_sha256'] == route['configurations']['case']['signal_packet']['sha256']
     if (FIXTURE/'src/trottertracks/rpe_total_risk.py').is_file():
         request['route'] = dict(route, view=str(FIXTURE))

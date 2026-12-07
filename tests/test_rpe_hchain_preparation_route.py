@@ -663,6 +663,54 @@ def test_h4_fixed_pf_can_use_state_vector_propagation(method, prefix):
     assert sparse == pytest.approx(dense, abs=2e-13)
 
 
+def test_h4_pr_state_vector_does_not_build_a_dense_head_for_diagnostics(monkeypatch):
+    import numpy as np
+    from scipy import linalg
+    from trottertracks import pr_rpe_signal_provider
+
+    engine = hchain.transport_module('rpe_hchain_signal')
+    primitives = hchain.transport_module('rpe_hchain_signal_primitives')
+    context = SimpleNamespace(state=np.array([1., 0.]), source={}, heads={}, constant=.06,
+                              matrices=(np.array([[0., .1], [.1, 0.]]),))
+    cell = dict(id='pr-fixture', method='PR', prefix=0, formula='2nd',
+                T=.3, q=3, R_outer=2, K=2)
+    tail = dict(scalar=.01, lambda_R=.2, matrix=np.diag([.1, -.1]))
+    structure = dict(signed_weights=(1.,), allocation=(2,))
+
+    dense = pr_rpe_signal_provider._exploratory_raw_mean(context, cell, structure, tail,
+        propagation=lambda *args: engine.fixed_raw_propagation('dense', primitives, *args))
+    assert 'signal_diagnostics' in dense
+    context.heads.clear()
+    monkeypatch.setattr(linalg, 'expm', lambda *_: pytest.fail('built a dense head'))
+    sparse = pr_rpe_signal_provider._exploratory_raw_mean(context, cell, structure, tail,
+        propagation=lambda *args: engine.fixed_raw_propagation('state_vector', primitives, *args))
+    assert sparse['signal']['raw'] == pytest.approx(dense['signal']['raw'], abs=2e-13)
+    assert 'signal_diagnostics' not in sparse
+    assert sparse['signal_closure'] == {'status': 'UNMEASURED', 'residual': None}
+    assert not context.heads
+
+
+@pytest.mark.parametrize('mode', ['dense', 'state_vector', 'dense_spectral'])
+def test_common_pr_backends_hold_an_invalid_taylor_normalizer(monkeypatch, mode):
+    import numpy as np
+    from trotterlib import rte
+
+    engine = hchain.transport_module('rpe_hchain_signal')
+    primitives = hchain.transport_module('rpe_hchain_signal_primitives')
+    cell = dict(id='pr-fixture', method='PR', prefix=0, formula='2nd',
+                T=.3, q=8, R_outer=512, K=2)
+    state = SimpleNamespace(state=np.array([1., 0.]), matrices=(np.zeros((2, 2)),),
+                            tail={0: np.diag([.1, -.1])}, lambdas={0: .2},
+                            helpers=dict(core=SimpleNamespace(weights=lambda _: (1.,))))
+    provider = SimpleNamespace(scalar=lambda _: 0., head_blocks=lambda *_: (np.eye(2), np.eye(2)))
+    evaluate = engine.evaluate_batch(provider, state, [cell], primitives,
+                                     'dense' if mode == 'dense_spectral' else mode,
+                                     spectral=mode == 'dense_spectral')
+    monkeypatch.setattr(rte, 'finite_rte_distribution',
+                        lambda *_: SimpleNamespace(exact_finite_distribution=float('inf')))
+    assert hchain.validate_signal_leaf(evaluate, 'H6', cell) is None
+
+
 @pytest.mark.parametrize('imaginary', [0., .04])
 def test_h6_spectral_tail_preserves_dense_head_and_low_count_fallback(tmp_path, monkeypatch, imaginary):
     import math

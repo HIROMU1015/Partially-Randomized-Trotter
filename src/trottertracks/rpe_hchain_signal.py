@@ -1,5 +1,6 @@
 """Select a scoped signal implementation from the fixed inputs and PLAN."""
 from functools import partial
+import math
 from types import SimpleNamespace
 
 
@@ -78,10 +79,22 @@ def declared_signal_backend(plan, source=None):
     return policy
 
 
+def raw_signal_normalizer(tau, order):
+    """Validate the paired Taylor sampling normalization before using it."""
+    from trotterlib.rte import finite_rte_distribution
+
+    if not math.isfinite(tau):
+        raise ValueError('Invalid raw signal normalizer')
+    normalizer = finite_rte_distribution(tau, order).exact_finite_distribution
+    if not math.isfinite(normalizer) or normalizer < 1.:
+        raise ValueError('Invalid raw signal normalizer')
+    return normalizer
+
+
 def dense_signal(state, cell, *, head_blocks, scalar):
     """Evaluate the normalized dense propagation in fixed stage order."""
     import numpy as np
-    from trotterlib.rte import finite_rte_distribution, finite_taylor_operator
+    from trotterlib.rte import finite_taylor_operator
 
     prefix, T, q = cell['prefix'], cell['T'], cell['q']
     normalized = np.eye(len(state.state), dtype=complex)
@@ -99,7 +112,7 @@ def dense_signal(state, cell, *, head_blocks, scalar):
         if count is not None:
             lam = state.lambdas[prefix]
             scaled = lam * (interval / count)
-            norm = finite_rte_distribution(scaled, cell['K']).exact_finite_distribution
+            norm = raw_signal_normalizer(scaled, cell['K'])
             step = finite_taylor_operator(state.tail[prefix] / lam, scaled, cell['K'])
             part = np.linalg.matrix_power(step / norm, count) @ forward
         normalized = (reverse @ part) @ normalized
@@ -127,7 +140,7 @@ def dense_spectral_signal(provider, state, cells, backend, *, fallback=None):
         if cell['id'] not in eligible_ids:
             return fallback(cell)
         import numpy as np
-        from trotterlib.rte import finite_rte_distribution, finite_taylor_operator
+        from trotterlib.rte import finite_taylor_operator
 
         prefix, q = cell['prefix'], cell['q']
         spectrum = tails.tail_spectra[prefix]
@@ -140,7 +153,7 @@ def dense_spectral_signal(provider, state, cells, backend, *, fallback=None):
             if count is not None:
                 delta = interval / count
                 scaled = lam * delta
-                norm = finite_rte_distribution(scaled, cell['K']).exact_finite_distribution
+                norm = raw_signal_normalizer(scaled, cell['K'])
                 if count >= backend.SPECTRAL_MIN_REPETITIONS:
                     values, basis = spectrum.get()
                     powers = backend.taylor_power(values, delta, cell['K'] + 1, norm, count)
@@ -204,7 +217,8 @@ def state_vector_signal(provider, state, cells, backend, *, spectral, manage_pha
     else:
         tails = state.tails
     direct = SimpleNamespace(actions=actions, tails=tails, state=state.state,
-                             lambdas=state.lambdas, helpers=state.helpers)
+                             lambdas=state.lambdas, helpers=state.helpers,
+                             tail_normalizer=raw_signal_normalizer)
     # Decide before forking so a finished spectrum never changes another cell's route.
     accelerated = [cell for cell in cells if spectral and cell['R_outer'] is not None
                    and backend.spectral_work(cell, backend.signal_stages(direct, cell)) >= backend.SPECTRAL_COLD_MIN_TOTAL]
@@ -258,14 +272,26 @@ def _record_dense_kernel(primary, cell):
 
 def fixed_raw_propagation(mode, primitives, context, cell, weights, counts=None, tail=None):
     """Propagate the validated H4 head, tail law and phase with the common kernels."""
-    import math
-    import numpy as np
-    from scipy.linalg import expm
-    from trotterlib.rte import finite_rte_distribution
-    from trottertracks.pr_rpe_signal_provider import NumericalFailure
-
     prefix = cell['prefix']
     matrices = context.matrices[:prefix + 1]
+    coefficient = context.constant
+    state = SimpleNamespace(state=context.state, matrices=matrices, lambdas={}, tail={},
+        helpers={'core': SimpleNamespace(weights=lambda _: weights, allocation=lambda *_: counts)})
+    if tail is not None:
+        coefficient += tail['scalar']
+        lam = tail['lambda_R']
+        state.lambdas, state.tail = {prefix: lam}, {prefix: tail['matrix']}
+    elif cell['method'] == 'B0I':
+        coefficient += context.tail_scalar(prefix)
+
+    if mode == 'state_vector':
+        provider = SimpleNamespace(scalar=lambda _: coefficient)
+        result = state_vector_signal(provider, state, [cell], primitives, spectral=False)(cell)
+        return complex(**result['signal']['raw']), None
+
+    import numpy as np
+    from scipy.linalg import expm
+
     identity = np.eye(len(context.state), dtype=complex)
     maximum_error = 0.
     half_steps = context.heads if tail is not None else context.half
@@ -280,33 +306,10 @@ def fixed_raw_propagation(mode, primitives, context, cell, weights, counts=None,
             factor = half_steps[key]
             error = float(np.linalg.norm(factor.conj().T @ factor - identity, 'fro'))
             if not math.isfinite(error):
-                raise NumericalFailure('Nonfinite raw signal head diagnostic', {})
+                raise ValueError('Nonfinite raw signal head diagnostic')
             maximum_error = max(maximum_error, error)
             forward, reverse = factor @ forward, reverse @ factor
         return forward, reverse
 
-    coefficient = context.constant
-    state = SimpleNamespace(state=context.state, matrices=matrices, lambdas={}, tail={},
-        helpers={'core': SimpleNamespace(weights=lambda _: weights, allocation=lambda *_: counts)})
-    if tail is not None:
-        coefficient += tail['scalar']
-        lam = tail['lambda_R']
-        state.lambdas, state.tail = {prefix: lam}, {prefix: tail['matrix']}
-        for weight, count in zip(weights, counts, strict=True):
-            tau = lam * ((cell['T'] * weight / cell['q']) / count)
-            normalizer = finite_rte_distribution(tau, cell['K']).exact_finite_distribution
-            if not math.isfinite(normalizer) or normalizer < 1.:
-                raise NumericalFailure('Invalid raw signal normalizer', {'tau': tau, 'normalizer': normalizer})
-    elif cell['method'] == 'B0I':
-        coefficient += context.tail_scalar(prefix)
-
-    if mode == 'dense':
-        result = dense_signal(state, cell, head_blocks=head_blocks, scalar=lambda _: coefficient)
-    else:
-        # Record the same H4 head diagnostic for either representation.
-        if tail is not None:
-            for weight in weights:
-                head_blocks(prefix, cell['T'] * weight / cell['q'])
-        provider = SimpleNamespace(scalar=lambda _: coefficient)
-        result = state_vector_signal(provider, state, [cell], primitives, spectral=False)(cell)
+    result = dense_signal(state, cell, head_blocks=head_blocks, scalar=lambda _: coefficient)
     return complex(**result['signal']['raw']), maximum_error

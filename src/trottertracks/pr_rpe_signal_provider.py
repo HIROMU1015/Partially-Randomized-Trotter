@@ -240,11 +240,12 @@ def _exploratory_raw_mean(ctx, candidate, structure, tail, *, propagation=None):
     raw = dict(real=value.real, imag=value.imag)
     if not valid_raw_mean(raw) or abs(value) > 1 + 1e-9:
         raise ValueError('RAW_OUTCOME_RANGE')
+    if head_error is not None:
+        details['signal_diagnostics'] = dict(maximum_head_unitarity=head_error,
+                                             head_unitarity_exceeds_tolerance=head_error > 1e-9)
     return dict(status='EXPLORATORY_RAW_MEAN', recipe=EXPLORATORY_RAW_RECIPE,
                 input_source=deepcopy(ctx.source), signal=dict(raw=raw),
                 signal_closure=closure_observation(),
-                signal_diagnostics=dict(maximum_head_unitarity=head_error,
-                    head_unitarity_exceeds_tolerance=head_error > 1e-9),
                 scalar_once=True, raw_corrected_independent_propagation=False, **details)
 
 
