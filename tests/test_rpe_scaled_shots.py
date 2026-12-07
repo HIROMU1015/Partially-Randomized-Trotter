@@ -151,7 +151,8 @@ def test_report_cache_keeps_working_set_above_old_limit():
 
 def test_shorter_horizon_uses_its_registered_route_when_base_route_is_missing():
     base = dict(configuration_id='base', name='base', method='FULL_PF', key={}, ready=True,
-                needs=[], execution_needs=['Q3_ROUTE_CONFIGURATION_OR_TEMPLATE'], prices=[F(1)]*26)
+                needs=[], execution_needs=['Q3_ROUTE_CONFIGURATION_OR_TEMPLATE'], prices=[F(1)]*26,
+                terminal_shot_minimum=200)
     short_id = S.projection_id('base', 12, 11)
     execution = SimpleNamespace(route=lambda cid: {'configuration_ids': [short_id]} if cid == short_id else None,
                                 refresh_execution_hold=lambda cid: None)
@@ -159,6 +160,8 @@ def test_shorter_horizon_uses_its_registered_route_when_base_route_is_missing():
     assert base_result['execution_needs'] == ['Q3_ROUTE_CONFIGURATION_OR_TEMPLATE']
     assert short['configuration_id'] == short_id and not short['execution_needs']
     assert len(short['prices']) == 24
+    assert base_result['terminal_shot_minimum'] == 200
+    assert 'terminal_shot_minimum' not in short
 
 
 def small_policy(horizons=(11,12,13)):
@@ -1572,6 +1575,74 @@ class ScaleTests(unittest.TestCase):
                 self.assertTrue(any(g['required_rounds']==[13] for g in row['by_configuration']))
                 self.assertTrue(any(g['M']==13 and g['best'] for g in row['by_configuration']))
                 self.assertEqual(summary['all_M_minimum_status'],'EVALUATED_MINIMUM')
+
+
+@pytest.mark.parametrize('history_floor, budget, expected_order', [
+    (100, None, ['run', 'history']),
+    (1, None, ['history', 'run']),
+    (100, 1, ['history', 'run']),
+])
+def test_small_point_wait_respects_known_floor_without_losing_saved_history(history_floor, budget, expected_order):
+    method = 'FULL_PF'
+    policy = dict(M=[0], grid=dict(min_k=-1, max_k=1, divisor=1), compare_paper=False)
+    search = dict(scaled_shots=policy, exploratory_cost=True, finish_small_scaled_points=True)
+    template = dict(method=method, M=0, ready=True, key={}, needs=[], prices=[F(1), F(1)])
+    active = dict(template, configuration_id='active', name='active', terminal_shot_minimum=12)
+    historical = dict(template, configuration_id='old', name='old', terminal_shot_minimum=history_floor)
+    placeholder = dict(historical, ready=False, history_pending=True)
+    events = []
+    waits = []
+    retired = {}
+
+    def answer(row):
+        assert row['configuration_id'] == 'active'
+        events.append('run')
+        return dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='ARTIFICIAL', calls=1)
+
+    def await_ready():
+        if 'history' in events:
+            return False
+        events.append('history')
+        return True
+
+    def refresh_ready():
+        if 'history' in events and not retired.get(('old', (6, 6))):
+            return [historical], {('old', (6, 6)): dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2,
+                                                         source='PRIOR_ROUND_JOB')}
+        return [], {}
+
+    result = S.run(method, [active, placeholder], {}, SimpleNamespace(answer=answer), search, TAU, budget,
+                   refresh_ready=refresh_ready, await_ready=await_ready, on_small_point_wait=waits.append,
+                   retire_allocations=retired.update)
+    assert events == expected_order
+    assert retired['old', (6, 6)]['status'] == O.PASS
+    assert result['scaled_shots']['all_M_best']['configuration_id'] == 'old'
+    assert [wait['reason'] for wait in waits] == ([] if expected_order[0] == 'run' else ['PRIOR_HISTORY_PENDING'])
+    assert S.fixed_grid_start(historical, S.settings(policy)) == (
+        (float('inf'), 0) if history_floor > 22 else (-1, 0))
+
+
+def test_closed_input_registrations_do_not_block_a_ready_higher_point():
+    method = 'FULL_PF'
+    policy = dict(M=[0], grid=dict(min_k=-1, max_k=1, divisor=1), compare_paper=False)
+    template = dict(method=method, M=0, key={}, needs=[], prices=[F(1), F(1)])
+    active = dict(template, configuration_id='active', name='active', ready=True, terminal_shot_minimum=12)
+    missing = dict(template, configuration_id='missing', name='missing', ready=False, needs=['SIGNAL'])
+    order = []
+
+    def answer(row):
+        order.append('run')
+        return dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='ARTIFICIAL', calls=1)
+
+    def await_ready():
+        order.append('wait')
+        return False
+
+    result = S.run(method, [active, missing], {}, SimpleNamespace(answer=answer),
+                   dict(scaled_shots=policy, exploratory_cost=True, finish_small_scaled_points=True),
+                   TAU, None, await_ready=await_ready, input_registrations_pending=lambda: False)
+    assert order == ['run', 'wait']
+    assert next(row for row in result['by_configuration'] if row['configuration_id'] == 'missing')['needs'] == ['SIGNAL']
 
 
 @pytest.mark.parametrize('adaptive, owned', [(False, False), (True, False), (False, True)])

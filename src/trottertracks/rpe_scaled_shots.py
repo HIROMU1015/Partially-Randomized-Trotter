@@ -85,6 +85,18 @@ def first_k_with_terminal_shots(minimum, start, divisor):
     return high
 
 
+def fixed_grid_start(candidate, policy):
+    """Order history checks by the first grid point the known floor permits."""
+    grid = policy['grid']
+    start, end, divisor = grid['min_k'], grid['max_k'], grid['divisor']
+    minimum = candidate.get('terminal_shot_minimum', 1)
+    if minimum <= 1:
+        return start, candidate['M']
+    if dyadic_count(base_shots(0)[0], end, divisor) < minimum:
+        return float('inf'), candidate['M']
+    return first_k_with_terminal_shots(minimum, start, divisor), candidate['M']
+
+
 def paper_counts(bases, kappa):
     """Certify each ceiling using enclosing Decimal bounds for exp(2/kappa)."""
     if kappa <= 0:
@@ -530,7 +542,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
-        small_point_admission=None, on_preparation_progress=None, defer_rollover_report=None):
+        small_point_admission=None, on_small_point_wait=None, input_registrations_pending=None,
+        on_preparation_progress=None, defer_rollover_report=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -643,13 +656,35 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 on_feasible(name, c, row)
 
     native_parents = set()
+    waiting_projections = {}
     series_dirty = True
     front = waiting_front = None
+    incremental_small = (finish_small and not adaptive and not cutoff.enabled
+                         and not (leverage_evidence_sink is not None and (balance_horizons or single_time_order)))
+    prioritize_new_work = finish_small and not adaptive and not cutoff.enabled and budget is None and step_limit is None
+    changed_groups = {}
+    ready_heads = {}
+    waiting_inputs, waiting_history = {}, {}
 
     def point_order(row):
         # All points in this selector use the same fixed grid divisor.
         k = row['smallest_grid_k']
         return k if k is not None else float('inf'), row['M']
+
+    def remove_group_points(key, group):
+        old_head = group.pop('indexed_head', None)
+        if old_head is not None:
+            bucket = ready_heads[old_head]
+            del bucket[key]
+            if not bucket:
+                del ready_heads[old_head]
+        old_wait = group.pop('indexed_wait', None)
+        if old_wait is not None:
+            points = waiting_history if group['candidate'].get('history_pending') else waiting_inputs
+            bucket = points[old_wait]
+            del bucket[key]
+            if not bucket:
+                del points[old_wait]
 
     def allocation_row(group, vector, aliases):
         c = group['candidate']
@@ -702,19 +737,27 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             for competing in groups.values():
                 competing.pop('pending_cache', None)
         M, cid = c['M'], c['configuration_id']
+        key = (c['method'], cid or c['name'], M)
         parent = c.get('source_configuration_id')
+        projection_key = (c['method'], parent, M)
         if parent and c.get('horizon_preparation'):
-            if (c['method'], parent, M) in native_parents:
+            if projection_key in native_parents:
                 return
         elif parent and c.get('ready') and not c.get('execution_needs'):
-            native_parents.add((c['method'], parent, M))
+            native_parents.add(projection_key)
             # A projection awaiting inputs is replaced by its collected native
             # configuration. Other parents and selected shot attempts are independent.
-            for key, previous in list(groups.items()):
-                pending_candidate = previous['candidate']
-                if (key[0] == c['method'] and key[2] == M and pending_candidate.get('horizon_preparation')
-                        and pending_candidate.get('source_configuration_id') == parent and not pending_candidate['ready']):
-                    del groups[key]
+            for obsolete in waiting_projections.pop(projection_key, ()):
+                remove_group_points(obsolete, groups.pop(obsolete))
+                changed_groups.pop(obsolete, None)
+        if previous := groups.get(key):
+            remove_group_points(key, previous)
+            previous_parent = previous['candidate'].get('source_configuration_id')
+            previous_projections = waiting_projections.get((c['method'], previous_parent, M))
+            if previous_projections is not None:
+                previous_projections.discard(key)
+        if parent and c.get('horizon_preparation') and not c['ready']:
+            waiting_projections.setdefault(projection_key, set()).add(key)
         coordinates = dict(c.get('key') or {})
         if c.get('kappa_value') is not None:
             coordinates['kappa'] = c['kappa_value']
@@ -723,7 +766,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         known_prices = prices is not None and len(prices) == 2 * (M + 1) and all(p >= 0 for p in prices)
         group = dict(candidate=c, rows=[], scope_priority=priority, prices=prices if known_prices else None,
                      ready=bool(cid) and c['ready'] and not c.get('execution_needs') and (known_prices or exploratory))
-        groups[c['method'], cid or c['name'], M] = group
+        groups[key] = group
+        if incremental_small:
+            changed_groups[key] = group
         if c.get('unsupported_horizon'):
             return
         kappa = c.get('kappa_value')
@@ -752,8 +797,13 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     continue
                 register_allocation(group, vector, [dict(kind='TECHNICAL_RECOVERY', job_id=hold['job_id'])])
         if finish_small and not group['ready']:
+            # History reconciliation is independent of fresh dispatch. An
+            # exact saved/owned allocation still gets the ordinary checks
+            # when this candidate's history is installed.
+            floor = c.get('terminal_shot_minimum', 1) if prioritize_new_work and c.get('history_pending') else 1
             group['waiting_front'] = min((point_order(row) for row in group['rows']
-                if row['status'] == 'INPUT_WAITING'), default=None)
+                if row['status'] == 'INPUT_WAITING' and (
+                    row['vector'][-1] >= floor or (cid, row['vector']) in held_keys)), default=None)
 
     def best_for(group, grid):
         return min((row for row in group['rows'] if row['status'] == O.PASS and row['cost'] is not None and
@@ -979,9 +1029,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 replayed_steps += 1
             else:
                 completed_steps += 1
-        group = groups.get((c['method'], c['configuration_id'] or c['name'], c['M']))
+        key = (c['method'], c['configuration_id'] or c['name'], c['M'])
+        group = groups.get(key)
         if group is not None:
             group.pop('pending_cache', None)
+            if incremental_small:
+                changed_groups[key] = group
         if adaptive:
             # A new feasible result can release another configuration's
             # upper-endpoint wait, or tighten its cost stopping point.
@@ -1027,6 +1080,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         group['preparation_reported'] = True
         on_preparation_progress(name, dict(configuration_id=cid, best=None if best is None else {'cost': best['cost']},
                                            minimum_status=verdict, unresolved_competitors=0))
+
+    def pending_series(group):
+        ordinary = pending_allocations(group, depth)
+        rows = group['pending_cache'] = recovery_heads(group, ordinary, depth, free,
+            dispatch_order if progressive or finish_small else allocation_order,
+            progressive=progressive or finish_small)
+        if on_preparation_progress is not None and name == 'PR_DF' and not walking:
+            publish_settled_grid(group)
+        return rows
 
     def collect_completed():
         changed = False
@@ -1109,6 +1171,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         return handoff
     if refresh_completions is not None:
         refresh_completions({cid for cid, _ in registered})
+    last_wait = None
     while True:
         # A same-RUN handoff can arrive with all heads awaiting dispatch.
         # Stop before refreshing history or ranking another wave. The normal
@@ -1134,6 +1197,36 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if price_work_pending is not None and price_work_pending():
             requested_stop = 'WORK_SLICE_YIELDED'
             break
+        if series_dirty and incremental_small:
+            terminal = {}
+            for index, (key, group) in enumerate(changed_groups.items()):
+                if index % 16 == 0 and (handoff := deferred_report()) is not None:
+                    return handoff
+                remove_group_points(key, group)
+                rows = pending_series(group)
+                if rows:
+                    point = group['indexed_head'] = point_order(rows[0])
+                    ready_heads.setdefault(point, {})[key] = rows[0]
+                if (point := group.get('waiting_front')) is not None:
+                    group['indexed_wait'] = point
+                    points = waiting_history if group['candidate'].get('history_pending') else waiting_inputs
+                    points.setdefault(point, {})[key] = group
+                if retire_allocations is not None:
+                    for row in group['rows']:
+                        allocation = (row['configuration_id'], row['vector'])
+                        if (row['status'] in (*evaluated, 'COST_PRUNED', 'TECHNICAL_HOLD')
+                                and allocation not in retired and allocation in registered
+                                and registered[allocation][1] is row):
+                            terminal[allocation] = {field: row[field] for field in (
+                                'status', 'reason', 'method_cost_cutoff') if field in row}
+            if terminal:
+                retire_allocations(terminal)
+                retired.update(terminal)
+            changed_groups.clear()
+            front = min(ready_heads, default=None)
+            heads = list(ready_heads.get(front, {}).values())
+            order_cache, standby_pool = {}, None
+            series_dirty = False
         if series_dirty:
             # A pending dispatch does not change any series. Recompute a group's
             # head only after its own evidence changes or it is registered anew.
@@ -1147,12 +1240,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     if index % 16 == 0 and (handoff := deferred_report()) is not None:
                         return handoff
                     if 'pending_cache' not in group:
-                        ordinary = pending_allocations(group, depth)
-                        group['pending_cache'] = recovery_heads(group, ordinary, depth, free,
-                            dispatch_order if progressive or finish_small else allocation_order,
-                            progressive=progressive or finish_small)
-                        if on_preparation_progress is not None and name == 'PR_DF' and not walking:
-                            publish_settled_grid(group)
+                        pending_series(group)
                     if group['pending_cache']:
                         series.append(group['pending_cache'])
                 # Reading a previously saved out-of-grid PASS can establish
@@ -1201,9 +1289,31 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 if published is not None:
                     leverage_evidence = published
             series_dirty = False
+        if incremental_small:
+            waiting_front = min(waiting_history, default=None)
+            inputs_open = (not prioritize_new_work or input_registrations_pending is None
+                           or input_registrations_pending())
+            if inputs_open and waiting_inputs:
+                input_front = min(waiting_inputs)
+                if waiting_front is None or input_front < waiting_front:
+                    waiting_front = input_front
         waiting_for_small = (finish_small and waiting_front is not None and (front is None or waiting_front < front)
                              and await_ready is not None and (flagged_stop is None or not flagged_stop()))
         if waiting_for_small:
+            if on_small_point_wait is not None and last_wait != (front, waiting_front):
+                if incremental_small:
+                    blockers = tuple(waiting_history.get(waiting_front, {}).values())
+                    if inputs_open:
+                        blockers += tuple(waiting_inputs.get(waiting_front, {}).values())
+                else:
+                    blockers = [g for g in groups.values() if g.get('waiting_front') == waiting_front]
+                blocked = next(iter(blockers))['candidate']
+                k, M = waiting_front
+                on_small_point_wait(dict(blocking_configuration=blocked['configuration_id'],
+                                         blocking_M=M, blocking_grid_k=None if k == float('inf') else k,
+                                         blockers_at_point=len(blockers),
+                                         reason='PRIOR_HISTORY_PENDING' if blocked.get('history_pending') else 'INPUT_WAITING'))
+                last_wait = front, waiting_front
             # Give small points awaiting inputs or history a chance to enter
             # the same wave. When registration is finished, unresolved inputs
             # remain in the report and do not prevent independent work.
@@ -1213,6 +1323,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 offer_standby(None, [])
             if await_ready():
                 continue
+        last_wait = None
         if finish_small and small_point_admission is not None:
             small_point_admission(front, wait=False)
         proposals = [row for row in heads if (row['configuration_id'], row['vector']) not in deferred]
@@ -1658,6 +1769,7 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
                 continue
             item = dict(c, M=M, name=c['name'] + ':M=' + str(M), source_configuration_id=original_id,
                         key=dict(c['key'], M=M), needs=list(c['needs']), execution_needs=list(c.get('execution_needs', [])))
+            item.pop('terminal_shot_minimum', None)  # A different terminal round needs its own bound.
             if original_id:
                 item['configuration_id'] = projection_id(original_id, original_M, M)
             if unsupported(c['method'], M, base_route):

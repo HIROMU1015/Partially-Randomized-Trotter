@@ -2042,6 +2042,14 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                           and (budget is None or search.get('controller_parallel') is True)
                           and bool(ex.prior_run_dirs))
         finish_small = search.get('finish_small_scaled_points') is True
+        fixed_small_order = (finish_small and budget is None and search.get('max_steps_per_method') is None
+                             and search.get('rule') == 'RPE_SCALED_SHOTS_V1'
+                             and search.get('exploratory_cost') is True
+                             and not (policy.get('adaptive_bounds') or policy.get('adaptive_boundaries')))
+
+        def history_order(candidate):
+            return scaled.fixed_grid_start(candidate, policy) if fixed_small_order else candidate['M']
+
         history_io = None
         inventory = getattr(ex, 'prior_history_inventory', None) if stream_initial else None
         if inventory is not None and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
@@ -2082,7 +2090,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     c['configuration_id'] not in first_ready and c.get('source_configuration_id') not in first_ready,
                     sizes.get(c['configuration_id'], 0)))
             if finish_small:
-                initial_ready.sort(key=lambda c: c['M'])
+                initial_ready.sort(key=history_order)
             streamed = {id(c) for c in initial_ready}
             cands = [c for c in cands if id(c) not in streamed]
         start = initial if isinstance(initial, str) else initial.get(name, [])
@@ -2120,6 +2128,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
         if search.get('rule') in ('METHOD_MINIMUM_PRIORITY_V2', 'RPE_SCALED_SHOTS_V1'):
             from trottertracks import rpe_priority_search as P
             refresh_ready = None
+            input_registrations_pending = None
             history_pool = None
             ready_history = {}
             from threading import Event
@@ -2128,8 +2137,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             late_batches = deque()
 
             def ready_batches(candidates, maximum):
-                # No low-M cohort waits for history from a higher horizon.
-                for _, remaining in groupby(candidates, key=lambda c: c['M'] if finish_small else 0):
+                # A cohort need not wait for checks from a later shot point.
+                for _, remaining in groupby(candidates, key=history_order if finish_small else lambda _: 0):
                     size = 1
                     while batch := list(islice(remaining, size)):
                         yield batch
@@ -2227,6 +2236,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             ex.state.cv.wait(.5)
                         return True
 
+                def input_registrations_pending():
+                    return (registrations_pending() or pending_ready() or bool(late_batches)
+                            or any(kind == 'late' for kind, _ in ready_history))
+
                 ex.ready_pending = ready_pending
 
                 def refresh_ready():
@@ -2260,7 +2273,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             # Keep subsequent cohorts bounded, with one validation in
                             # flight per lane. Older cohorts cannot occupy the late lane.
                             if finish_small:
-                                arrived.sort(key=lambda c: c['M'])
+                                arrived.sort(key=history_order)
                             for batch in ready_batches(arrived, 1 if history_io is not None else 8):
                                 late_batches.append((batch, saved_snapshot))
                     if history_pool is not None:
@@ -2379,9 +2392,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         reservation_free = lambda p: (p['configuration_id'], p['vector']) in table or current_job(p)
                     leverage_sink = (getattr(ex, 'q3_incumbent_leverage_sink', lambda: None)()
                                      if executor is not None else None)
-                    # The initial history cohorts are still part of the small-point
-                    # frontier until prior ownership and results have been checked.
-                    selector_candidates = cands + [dict(c, ready=False) for c in initial_ready] if finish_small else cands
+                    # Keep exact history work pending, with the known shot floor
+                    # available to the selector's separate new-dispatch frontier.
+                    selector_candidates = (cands + [dict(c, ready=False, history_pending=True) for c in initial_ready]
+                                           if finish_small else cands)
                     result = scaled.run(name, selector_candidates, knowledge, answer, search, threshold, budget,
                                         spent=spent, free=free, science_approved=science_approved,
                                         reservation_free=reservation_free,
@@ -2401,6 +2415,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),
                                         flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None,
                                         rollover_requested=rollover_requested, small_point_admission=small_point_admission,
+                                        on_small_point_wait=(lambda detail: ex.log(event='Q3_SMALL_POINT_WAIT', **detail))
+                                        if executor is not None and finish_small else None,
+                                        input_registrations_pending=input_registrations_pending,
                                         on_preparation_progress=on_preparation_progress,
                                         defer_rollover_report=report_can_wait if defer_rollover_report else None)
                     if leverage_sink is not None:
