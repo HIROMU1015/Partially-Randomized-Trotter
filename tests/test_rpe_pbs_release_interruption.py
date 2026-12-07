@@ -189,6 +189,49 @@ def test_compile_release_requeues_only_proved_same_run_attempt(tmp_path,monkeypa
     assert not release.reconcile_interruptions(path,sessions,update,inventory)
 
 
+@pytest.mark.parametrize('fault',[None,'no_lock','wrong_peer','no_budget','saved_leaf','late_leaf','missing_marker'])
+def test_release_signal_requires_verified_owner_and_replays_exact_request(tmp_path,monkeypatch,fault):
+    import fcntl
+
+    f=fixture(tmp_path,monkeypatch,budget=1 if fault=='no_budget' else 'UNLIMITED',
+              preparation=('signal','HCHAIN_SCOPED'))
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    original=store.row('job')
+    monkeypatch.setattr(local_release,'live_supervisor',lambda *_:False)
+    monkeypatch.setattr(release,'active_signal_peers',lambda *_:{
+        owner['token']:(owner['pbs_job_id'],'wrong' if fault=='wrong_peer' else owner['clock_id'])})
+    if fault=='saved_leaf':
+        put(worker/'compile-output.json',dict(result=True))
+    with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
+        if fault!='no_lock':
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert not release.request_interruptions(path,sessions,update)
+        preview=release.request_interruptions(path,sessions,update,include_q3=False,include_signal=True,preview=True)
+        assert not (worker/release.attempt_control.REQUEST).exists()
+        requested=release.request_interruptions(path,sessions,update,include_q3=False,include_signal=True)
+        assert requested==preview
+    if fault in ('no_lock','wrong_peer','no_budget','saved_leaf'):
+        assert not requested and store.row('job')['state']=='RUNNING'
+        return
+    assert len(requested)==1
+    inventory=ended(f)
+    if fault=='late_leaf':
+        put(worker/'compile-output.json',dict(result=True))
+    if fault=='missing_marker':
+        (worker/release.RELEASE_RETRY).unlink()
+    restored=release.reconcile_interruptions(path,sessions,update,inventory)
+    if fault:
+        assert not restored and store.row('job')['state']=='UNKNOWN'
+        return
+    assert restored==requested
+    row=store.row('job')
+    assert row['state']=='QUEUED' and row['attempt_id'] is None
+    assert row['request']==original['request'] and row['contract']==original['contract']
+    assert store.technical_retry_charges('PREPARATION:signal')==1
+    assert (worker/'PROCESS_RETURN.json').is_file()
+    assert not release.reconcile_interruptions(path,sessions,update,inventory)
+
+
 @pytest.mark.parametrize('compile',[False,True])
 @pytest.mark.parametrize('fault',[None,'budget','result','science_stop','wrong_stop'])
 def test_user_resume_retires_only_ended_selected_operator_attempt(tmp_path,monkeypatch,compile,fault):

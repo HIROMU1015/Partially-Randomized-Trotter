@@ -28,7 +28,7 @@ from trottertracks.rpe_q3_recovery import (potential_scientific_evidence, interr
 from trottertracks.rpe_q3_store import JobStore
 from trottertracks.rpe_pbs_release_interruption import (
     RELEASE_RETRY, locations, owned_attempt, release_q3_grace, request_part_interruptions,
-    release_compile, release_budget)
+    release_compile, release_signal, release_budget)
 
 def optional(path):
     try:
@@ -61,9 +61,31 @@ def context(plan_path, sessions, update):
     return root, plan
 
 
-def request_interruptions(plan_path, sessions, update, *, include_compile=False, include_q3=True):
+def active_signal_peers(root, sessions):
+    def sample():
+        active = {}
+        for token in sessions.values():
+            directory = root/'allocations'/token
+            state = optional(directory/'STATE.json') or {}
+            start = optional(directory/'SESSION_START.json') or {}
+            clock, tick, job = state.get('clock_id'), state.get('monotonic'), state.get('job_id')
+            if (state.get('state') == 'DRAINING' and state.get('independent_active') is True
+                    and job and start.get('job_id') == job and isinstance(clock,str)
+                    and type(tick) in (int,float) and not (directory/'SESSION_END.json').exists()):
+                active[token] = (job,clock,tick)
+        return active
+
+    first = sample()
+    time.sleep(6)
+    return {token:(job,clock) for token,(job,clock,tick) in sample().items()
+            if token in first and first[token][:2] == (job,clock) and first[token][2] < tick}
+
+
+def request_interruptions(plan_path, sessions, update, *, include_compile=False, include_q3=True,
+                          include_signal=False, preview=False):
     """The finite compute entry uses the same local request path as the worker."""
     root,plan = context(plan_path,sessions,update)
+    signal_peers = active_signal_peers(root,sessions) if include_signal else None
     requested=[]
     for package in plan['packages']:
         if not re.fullmatch(r'[0-9a-f]{20}',package['id']):
@@ -71,7 +93,8 @@ def request_interruptions(plan_path, sessions, update, *, include_compile=False,
         part=root/'independent-search/parts'/package['id']
         try:
             requested.extend(request_part_interruptions(part,root,sessions,update,
-                    include_compile=include_compile,include_q3=include_q3))
+                    include_compile=include_compile,include_q3=include_q3,include_signal=include_signal,
+                    signal_peers=signal_peers,preview=preview))
         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
             continue  # A later local request can recheck the same exact evidence.
     return requested
@@ -117,8 +140,9 @@ def release_retry_plan(store, part, row, root, sessions, update, *, user_resume=
     return row,retry,count,versions
 
 
-def release_compile_retry_plan(store, part, row, root, sessions, update, inventory, *, user_resume=False):
-    if not release_compile(row):
+def release_preparation_retry_plan(store, part, row, root, sessions, update, inventory, *, user_resume=False):
+    signal = release_signal(row)
+    if not (release_compile(row) or signal and not user_resume):
         return None
     worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
     if (optional(worker/RELEASE_RETRY)!=(None if user_resume else dict(owner=owner,release_update=update))
@@ -126,7 +150,8 @@ def release_compile_retry_plan(store, part, row, root, sessions, update, invento
         return None
     with store._connection() as db:
         holds=list(ended_preparation_holds(part,db,inventory['sessions'],
-                    retry_stopped_preparation={(row['job_id'],row['attempt_id'])},held_attempt=worker))
+                    retry_stopped_preparation={(row['job_id'],row['attempt_id'])},held_attempt=worker,
+                    retry_release_signal=signal))
         if not any(all(hold.get(k)==row[k] for k in attempt_control.IDENTITY) for hold in holds):
             return None
         count=db.execute("SELECT count(*) FROM events WHERE job_id=? AND event='PREPARATION_RELEASE_REQUEUED'",
@@ -134,7 +159,8 @@ def release_compile_retry_plan(store, part, row, root, sessions, update, invento
     versions={}
     if retry_blocked_by_saved_evidence((worker,job,transfer),historical=True,versions=versions):
         return None
-    proof=dict(owner,reason=('USER_RESUME_COMPILE_INTERRUPTED' if user_resume else 'PBS_RELEASE_COMPILE_INTERRUPTED'),
+    stage = row['request']['preparation']['stage'].upper()
+    proof=dict(owner,reason=f'{"USER_RESUME" if user_resume else "PBS_RELEASE"}_{stage}_INTERRUPTED',
                scientific_execution_started=True)
     if not user_resume:proof['release_update']=update
     return row,proof,count,versions
@@ -326,7 +352,7 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                             if retry_interrupted_preparation(store,part,row,inventory,round_spec):
                                 restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
                             continue
-                        if not release_compile(row):
+                        if not (release_compile(row) or release_signal(row)):
                             continue
                     worker,job,_=locations(part,row)
                     with (worker/'WORKER_PROCESS.lock').open('rb') as owner_lock:
@@ -350,11 +376,16 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                             attempt_sessions,attempt_inventory=sessions,inventory
                         else:
                             continue
-                        compile_retry=release_compile(row)
-                        retry=(release_compile_retry_plan(store,part,row,root,attempt_sessions,original_update,attempt_inventory,user_resume=attempt_user_resume)
-                               if compile_retry else release_retry_plan(store,part,row,root,attempt_sessions,original_update,user_resume=attempt_user_resume))
-                        commit=((store.commit_stopped_compile_retry if attempt_user_resume else store.commit_release_compile_retry)
-                                if compile_retry else store.commit_technical_q3_retry)
+                        if row['method'].startswith('PREPARATION:'):
+                            retry=release_preparation_retry_plan(store,part,row,root,attempt_sessions,original_update,
+                                attempt_inventory,user_resume=attempt_user_resume)
+                            commit=(store.commit_release_signal_retry if release_signal(row)
+                                    else store.commit_stopped_compile_retry if attempt_user_resume
+                                    else store.commit_release_compile_retry)
+                        else:
+                            retry=release_retry_plan(store,part,row,root,attempt_sessions,original_update,
+                                                     user_resume=attempt_user_resume)
+                            commit=store.commit_technical_q3_retry
                         if retry and commit(retry,release_budget(round_spec,row),job):
                             restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
                 except (OSError,ValueError,KeyError,TypeError):
@@ -394,8 +425,10 @@ def main():
     parser.add_argument('--release-file',type=Path,required=True)
     parser.add_argument('--wait-seconds',type=float,default=600)
     parser.add_argument('--include-compile',action='store_true',help='Explicitly include HCHAIN_SCOPED compile during this same-RUN release drain')
+    parser.add_argument('--signal-only',action='store_true',help='Select only HCHAIN_SCOPED signals during a release drain')
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument('--request-only',action='store_true',help='Interrupt eligible attempts during an already requested version drain')
+    mode.add_argument('--preview',action='store_true',help='Check which signals can be interrupted without requesting STOP')
     mode.add_argument('--reconcile-only',action='store_true',help='Reconcile only after all old sessions ended')
     args=parser.parse_args()
     sessions=dict(s.split('=',1) for s in args.session)
@@ -403,9 +436,15 @@ def main():
         parser.error('Repeated session host')
     if args.include_compile and not args.request_only:
         parser.error('--include-compile applies to an already requested release drain')
+    if args.signal_only and not (args.request_only or args.preview) or args.preview and not args.signal_only:
+        parser.error('Signal selection requires --request-only or --preview')
+    if args.signal_only and args.include_compile:
+        parser.error('Select either signal-only or include-compile')
     update=read(args.release_file)
-    if args.request_only:
-        result=dict(requested=request_interruptions(args.plan,sessions,update,include_compile=args.include_compile))
+    if args.request_only or args.preview:
+        result=dict(preview=args.preview,requested=request_interruptions(args.plan,sessions,update,
+            include_compile=args.include_compile,include_q3=not args.signal_only,
+            include_signal=args.signal_only,preview=args.preview))
     elif args.reconcile_only:
         inventory=ended_inventory(args.plan,sessions)
         restored=reconcile_interruptions(args.plan,sessions,update,inventory) if reconciliation_needed(inventory) else []

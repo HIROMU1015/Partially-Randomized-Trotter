@@ -1840,7 +1840,7 @@ class OfflineSearch:
             with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
                 rows=db.execute("SELECT job_id,method,state,attempt_id,request_sha256,detail,request FROM jobs "
                     "WHERE state IN ('ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER','UNKNOWN')").fetchall()
-            from .rpe_pbs_release_interruption import release_compile, compile_outputs_absent
+            from .rpe_pbs_release_interruption import release_compile, release_signal, preparation_outputs_absent
             for job,method,state,attempt,sha,detail,raw_request in rows:
                 if state != 'UNKNOWN' or not attempt:
                     return False
@@ -1848,7 +1848,7 @@ class OfflineSearch:
                 worker=self.part/'worker'/job/attempt
                 if method.startswith('PREPARATION:'):
                     row=dict(method=method,request=json.loads(raw_request))
-                    if (not release_compile(row) or not compile_outputs_absent(row,worker)
+                    if (not (release_compile(row) or release_signal(row)) or not preparation_outputs_absent(row,worker)
                             or detail.get('reason')!='OPERATOR_PBS_ATTEMPT_STOP'):
                         return False
                 marker=read(worker/'PBS_RELEASE_HANDOFF_RETRY.json')

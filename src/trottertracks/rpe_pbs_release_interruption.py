@@ -35,15 +35,23 @@ def optional(path):
         return None
 
 
-def release_compile(row):
+def release_preparation(row, stage):
     request = row.get('request') or {}
     prep = request.get('preparation') or {}
-    return (row.get('method') == 'PREPARATION:compile' and request.get('method') == 'HCHAIN'
+    return (row.get('method') == 'PREPARATION:'+stage and request.get('method') == 'HCHAIN'
             and request.get('route',{}).get('kind') == 'preparation'
-            and prep.get('provider') == 'HCHAIN_SCOPED' and prep.get('stage') == 'compile')
+            and prep.get('provider') == 'HCHAIN_SCOPED' and prep.get('stage') == stage)
 
 
-def compile_outputs_absent(row, worker):
+def release_compile(row):
+    return release_preparation(row, 'compile')
+
+
+def release_signal(row):
+    return release_preparation(row, 'signal')
+
+
+def preparation_outputs_absent(row, worker):
     outputs = row['request']['preparation'].get('outputs')
     return (isinstance(outputs,list) and bool(outputs) and all(
         isinstance(name,str) and bool(name) and not Path(name).is_absolute()
@@ -51,17 +59,17 @@ def compile_outputs_absent(row, worker):
 
 
 def release_budget(round_spec, row):
-    if release_compile(row):
-        return round_spec['executor']['distributed']['preparation']['budgets']['compile']
+    if release_compile(row) or release_signal(row):
+        return round_spec['executor']['distributed']['preparation']['budgets'][row['request']['preparation']['stage']]
     return round_spec['max_new_q3_per_method'][row['method']]
 
 
 def locations(part, row):
     if (not all(isinstance(row.get(key),str) and re.fullmatch(r'[A-Za-z0-9_-]+',row[key])
                 for key in ('job_id','attempt_id'))
-            or not (release_compile(row) or (isinstance(row.get('method'),str)
+            or not (release_compile(row) or release_signal(row) or (isinstance(row.get('method'),str)
                 and re.fullmatch(r'[A-Za-z0-9_-]+',row['method'])))):
-        raise ValueError('Only exact Q3 or HCHAIN_SCOPED compile attempts may be interrupted')
+        raise ValueError('Only exact Q3 or supported HCHAIN_SCOPED preparations may be interrupted')
     jid, attempt = row['job_id'], row['attempt_id']
     paths = (part/'worker'/jid/attempt, part/'jobs'/row['method']/jid,
              part/'distributed/transfers'/jid/attempt)
@@ -80,7 +88,8 @@ def owned_attempt(part, row, root, sessions):
             or owner.get('supervisor_pid') != read(worker/'SUPERVISOR_STARTED.json').get('pid')
             or read(job/'REQUEST.json') != row['request'] or assignment.get('request') != row['request']
             or digest(row['request']) != row['request_sha256']
-            or row['request'].get('route',{}).get('kind') == 'preparation' and not release_compile(row)):
+            or row['request'].get('route',{}).get('kind') == 'preparation'
+            and not (release_compile(row) or release_signal(row))):
         raise ValueError('Attempt ownership differs from the fixed queue')
     start = read(root/'allocations'/owner['token']/'SESSION_START.json')
     if owner['pbs_job_id'] != start['job_id']:
@@ -125,6 +134,19 @@ def live_supervisor(worker, owner):
                 and str(worker).encode() in (path/'cmdline').read_bytes())
     except (OSError,ProcessLookupError):
         return False
+
+
+def peer_supervisor(worker, owner, peers):
+    # The remote supervisor consumes only a STOP matching its own owner.
+    # Require both its allocation heartbeat and a currently held attempt lock.
+    if peers.get(owner['token']) != (owner.get('pbs_job_id'), owner.get('clock_id')):
+        return False
+    with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
 
 
 def release_q3_grace(update):
@@ -232,7 +254,8 @@ def _log_release(part, update, clock, requested, kept):
         stream.write(json.dumps(value, sort_keys=True)+'\n')
 
 
-def request_part_interruptions(part, root, sessions, update, *, include_compile=False, include_q3=True):
+def request_part_interruptions(part, root, sessions, update, *, include_compile=False, include_q3=True,
+                               include_signal=False, signal_peers=None, preview=False):
     """Request only positively owned, retry-budgeted Q3s in the local block.
 
     A finite entry and the allocation parent may overlap. Serialize only
@@ -258,8 +281,9 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
             db.row_factory=sqlite3.Row
             rows=[JobStore._decoded(row) for row in db.execute(
                 "SELECT * FROM jobs WHERE state IN ('RUNNING','UNKNOWN') AND "
-                "(method NOT LIKE 'PREPARATION:%' OR method='PREPARATION:compile')")]
+                "(method NOT LIKE 'PREPARATION:%' OR method IN ('PREPARATION:compile','PREPARATION:signal'))")]
             rows=[r for r in rows if (include_compile and release_compile(r)
+                    or include_signal and release_signal(r)
                     or include_q3 and not r['method'].startswith('PREPARATION:'))]
             outstanding={}
             already=set()
@@ -291,11 +315,14 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                     continue
                 try:
                     worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
-                    if not live_supervisor(worker,owner):
+                    signal=release_signal(row)
+                    if not (live_supervisor(worker,owner)
+                            or signal and signal_peers and peer_supervisor(worker,owner,signal_peers)):
                         continue
                     state=read(worker/'WORKER_STATE.json')
                     if (state['state']!='RUNNING' or (worker/'PROCESS_RETURN.json').exists()
-                            or release_compile(row) and not compile_outputs_absent(row,worker)
+                            or (signal or release_compile(row)) and not preparation_outputs_absent(row,worker)
+                            or (worker/attempt_control.REQUEST).exists()
                             or any(potential_scientific_evidence(p,allow_attempt_stop=p==worker)
                                    or any((p/name).exists() for name in ('OUTCOME.json','API_RETURN.json','PREPARATION_RECEIPT.json','COLLECTED_OUTCOME.json'))
                                    for p in (worker,job,transfer))
@@ -318,7 +345,8 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                     if limit!='UNLIMITED' and (type(limit) is not int or
                             JobStore._counts(db,row['method'])+outstanding.get(row['method'],0)+1>limit):
                         continue
-                    if not _current_drain(root,part,owner['token'],update) or not publish_request(worker,owner,update):
+                    if (not _current_drain(root,part,owner['token'],update)
+                            or not preview and not publish_request(worker,owner,update)):
                         continue
                     outstanding[row['method']]=outstanding.get(row['method'],0)+1
                     requested.append(dict(package=part.name,**{k:row[k] for k in attempt_control.IDENTITY}))
@@ -327,8 +355,9 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                         elapsed_seconds=None if start is None else round(clock['epoch']-start,3)))
                 except (OSError,ValueError,KeyError,TypeError,AttributeError):
                     continue
-        try:
-            _log_release(part,update,clock,interrupted,list(kept.values()))
-        except (OSError,ValueError,TypeError,KeyError):
-            pass  # The log never blocks or changes an interruption.
+        if not preview:
+            try:
+                _log_release(part,update,clock,interrupted,list(kept.values()))
+            except (OSError,ValueError,TypeError,KeyError):
+                pass  # The log never blocks or changes an interruption.
     return requested
