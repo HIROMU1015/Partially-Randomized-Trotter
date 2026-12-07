@@ -1576,11 +1576,7 @@ class Worker:
         data = json.dumps(payload, allow_nan=False).encode()
         request = urllib.request.Request(self.controller + endpoint, data=data, headers={'Content-Type': 'application/json'})
         timeout = 10
-        if endpoint == '/v1/prefetch':
-            # This request is advisory. A slow metadata read must not delay
-            # normal acquisition for the entire assignment RPC budget.
-            timeout = 1
-        elif endpoint == '/v1/complete':
+        if endpoint == '/v1/complete':
             timeout = self.profile.get('completion_timeout_seconds', 60)
         elif (endpoint == '/v1/poll' and self.host_id == 'local'
               and self.profile.get('local_result_manifest') is True):
@@ -1588,7 +1584,9 @@ class Worker:
             # RPC deadline to publish an assignment. Let the original reply
             # finish rather than repeatedly claiming and losing its receipt.
             timeout = 120
-        with self._http_slots:
+        # Prefetch has one background lane. Give it the ordinary metadata
+        # deadline without taking a slot used by polls or result receipts.
+        with nullcontext() if endpoint == '/v1/prefetch' else self._http_slots:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.load(response)
 

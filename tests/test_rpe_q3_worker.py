@@ -2031,6 +2031,8 @@ def test_same_node_assignment_poll_waits_for_durable_controller_reply():
     with patch.object(W.urllib.request, 'urlopen', side_effect=lambda *a, **k: io.BytesIO(b'{}')) as call:
         assert worker._http('/v1/poll', {}) == {}
         assert call.call_args.kwargs['timeout'] == 120
+        worker._http('/v1/prefetch', {})
+        assert call.call_args.kwargs['timeout'] == 10
         worker._http('/v1/state', {})
         assert call.call_args.kwargs['timeout'] == 10
         worker._http('/v1/complete', {})
