@@ -13,6 +13,7 @@ import time
 # The positive lookup hint is shorter than a slow dry-check. Never cache missing
 # objects, and never use the cache as evidence of a completed evaluation.
 HINT_SECONDS = 30
+NATIVE_READINESS_SECONDS = 30.
 
 
 class ReadinessIOLane:

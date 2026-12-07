@@ -498,6 +498,43 @@ class WorkerTests(unittest.TestCase):
         assert len(scheduled) == 2
         assert checks == ['next']
 
+    def test_native_completed_readiness_is_sent_without_another_poll(self):
+        from concurrent.futures import Future, ThreadPoolExecutor
+        from types import SimpleNamespace
+
+        worker = object.__new__(W.Worker)
+        worker.profile = {}
+        worker.source_sha = 'fixed'
+        worker.stop = threading.Event()
+        worker._native_proofs, worker._native_probes = {}, {}
+        worker._native_publications = {}
+        worker._native_publishing = False
+        worker._native_publication_lock = threading.Lock()
+        observed = threading.Event()
+        replies = []
+        check = Future()
+        worker._native_readiness = SimpleNamespace(submit=lambda *_: check)
+        worker.eligibility_challenges = [dict(job_id='next', request_sha256='exact',
+                                              request=dict(route=dict(kind='artificial')))]
+
+        def post(path, payload):
+            replies.append((path, payload))
+            observed.set()
+            return dict(ok=True)
+
+        worker._post = post
+        with ThreadPoolExecutor(max_workers=1) as lane:
+            worker._native_publication_lane = lane
+            worker._submit_native_readiness(worker.eligibility_challenges, {'slots': 1})
+            checked_at = time.monotonic()
+            facts = dict(request_sha256='exact')
+            check.set_result(({'host_fingerprints': {'next': facts}}, checked_at))
+            assert observed.wait(3)
+            assert replies == [('/v1/readiness', dict(source_sha='fixed', observations={
+                'next': dict(request_sha256='exact', checked_at=checked_at, facts=facts)}))]
+            assert worker._native_proofs == {}
+            assert worker._poll_readiness({'slots': 1}, True)['host_fingerprints'] == {'next': facts}
+
     def test_native_readiness_keeps_a_preparation_check_moving_during_q3_refill(self):
         from concurrent.futures import Future
         from types import SimpleNamespace

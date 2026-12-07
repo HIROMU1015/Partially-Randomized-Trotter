@@ -31,6 +31,10 @@ import stat
 
 from . import rpe_method_optimizer as O
 from .rpe_q3_timing import stamp, compact_queue_reasons, q3_count_cells, q3_horizon_lane
+try:
+    from .rpe_readiness_io import NATIVE_READINESS_SECONDS
+except ImportError:  # A controller-only overlay can retain the older fixed module.
+    NATIVE_READINESS_SECONDS = 30.
 # This operational module may be selected ahead of an older frozen profile
 # module. Keep its route vocabulary available in that supported resume path.
 try:
@@ -1883,6 +1887,11 @@ class DistributedExecutor(ConcurrentExecutor):
         self.prefetch_lock = threading.Lock()
         self.prefetch_tasks = ()
         self.prefetch_q3_challenges = {}
+        self.native_readiness_lock = threading.Lock()
+        self.native_readiness = {}
+        self.prelaunch_recovery_lane = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-prelaunch-recovery')
+        self.prelaunch_recovery_future = None
+        self.prelaunch_recovery_snapshot = (0., [])
         self.worker_state_batch = None
         self.eligibility_policy_cache = {}
         self.live_readiness_inflight = {}
@@ -3821,11 +3830,12 @@ class DistributedExecutor(ConcurrentExecutor):
                  if all(level != fronts[lane][0] for level, _ in aliases)}
         # Rounded aliases can give the same exact allocation at both k+1
         # and k+2. Keep its single job eligible at the next allowed band.
+        stride = 1 if self.distributed.get('finish_small_scaled_points') is True else PROGRESSIVE_K_STRIDE
         deferred = set()
         for job in upper:
             lane, aliases = waiting[job]
             front, divisor = fronts[lane]
-            next_level = front + Fraction(PROGRESSIVE_K_STRIDE, divisor)
+            next_level = front + Fraction(stride, divisor)
             if all(level != next_level for level, _ in aliases):
                 deferred.add(job)
         return upper, deferred
@@ -5980,13 +5990,43 @@ class DistributedExecutor(ConcurrentExecutor):
             # it neither grants a new owner nor blocks unrelated dispatch.
             self.log(event='Q3_TECHNICAL_RECOVERY_SCAN_FAILED', reason=str(error))
 
+    def _local_prelaunch_challenges(self, host, slots):
+        # Read only the last completed discovery. Do not wait for a ledger
+        # scan or acquire the controller condition on this path.
+        with self.native_readiness_lock:
+            future = self.prelaunch_recovery_future
+            if future is not None and future.done():
+                self.prelaunch_recovery_snapshot = future.result()
+                self.prelaunch_recovery_future = None
+            checked_at, challenges = self.prelaunch_recovery_snapshot
+            now = time.monotonic()
+            if (self.prelaunch_recovery_future is None and now >= checked_at + 5.
+                    and not self.state.closed and not self.state.failure):
+                self.prelaunch_recovery_future = self.prelaunch_recovery_lane.submit(
+                    self._scan_local_prelaunch, host, slots)
+            return challenges[:slots] if now < checked_at + NATIVE_READINESS_SECONDS else []
+
+    def _scan_local_prelaunch(self, host, slots):
+        started = time.monotonic()
+        try:
+            challenges = self._prelaunch_recovery_challenges(host, slots, None)
+        except Exception as error:
+            self.log(event='PRELAUNCH_RECOVERY_SCAN_FAILED', host_id=host, reason=str(error))
+            challenges = []
+        finished = time.monotonic()
+        if finished-started >= 1.:
+            self.log(event='PRELAUNCH_RECOVERY_SCAN_TIMING', host_id=host,
+                     seconds=finished-started, challenges=len(challenges))
+        return finished, challenges
+
     def _prelaunch_recovery_challenges(self, host, slots, fingerprints):
         """Use normal host checks and keep an ended attempt's reservation."""
         from .rpe_q3_coordinator import atomic_json, digest
         from .rpe_preparation_worker import validate_preparation_fingerprint
 
         challenges = []
-        if not self.state.approved:
+        if (not self.state.approved or self.state.closed or self.state.failure
+                or self._user_stop_requested()):
             return challenges
         for row in self.store.prelaunch_rejections():
             if row['method'] in self.pbs_held_methods:
@@ -5994,7 +6034,10 @@ class DistributedExecutor(ConcurrentExecutor):
             if self._user_stop_requested() or self.state.failure or self.state.closed:
                 break
             job_id, request = row['job_id'], row['request']
-            facts = fingerprints.get(job_id)
+            facts = (self._native_worker_facts({job_id}).get(job_id) if fingerprints is None
+                     else fingerprints.get(job_id))
+            if fingerprints is None and facts is not None and facts['request_sha256'] != row['request_sha256']:
+                facts = None
             if facts is None and len(challenges) >= slots:
                 continue
             if not self._host_supports_stage(host, request) or not self._fits_host_walltime(host, request):
@@ -6036,6 +6079,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 with self.state.cv:
                     if self._user_stop_requested() or self.state.closed or self.state.failure:
                         break
+                    if fingerprints is None and self._native_worker_facts({job_id}).get(job_id) != facts:
+                        continue
                     current = self.store.attempt_owner(job_id)
                     if (current is None or current['attempt_id'] != row['attempt_id']
                             or current['state'] != 'UNKNOWN'):
@@ -7383,6 +7428,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 return self._prefetch_candidates(host, value)
             finally:
                 self.prefetch_lock.release()
+        if path == '/v1/readiness':
+            if not self._native_readiness_enabled(host) or value.get('source_sha') != self.optimizer_source:
+                raise ValueError('Readiness publication requires the independent worker and fixed SOURCE')
+            if (s.closed or s.failure or (self.run_dir/'STOP_REQUESTED.json').exists()
+                    or self._controller_rollover_requested()):
+                return dict(stop=True)
+            self._record_native_readiness(value['observations'])
+            return dict(ok=True)
         if path == '/v1/poll':
             response = self._poll(host, value)
             if (value.get('shared_q3_route_cache') is True and self._independent_local_host(host)
@@ -7444,10 +7497,42 @@ class DistributedExecutor(ConcurrentExecutor):
                 return dict(ok=True)
         raise ValueError('Unknown Q3 RPC endpoint')
 
+    def _native_readiness_enabled(self, host):
+        profile = self.distributed.get('local_worker') or {}
+        return self._independent_local_host(host) and profile.get('prefetch_before_poll') is True
+
+    def _record_native_readiness(self, observations):
+        if not isinstance(observations, dict):
+            raise ValueError('Readiness observations must map job IDs to check results')
+        with self.native_readiness_lock:
+            now = time.monotonic()
+            cutoff = now - NATIVE_READINESS_SECONDS
+            for job, old in list(self.native_readiness.items()):
+                if old['checked_at'] <= cutoff:
+                    del self.native_readiness[job]
+            for job, proof in observations.items():
+                checked_at = proof['checked_at']
+                sha, facts = proof['request_sha256'], proof['facts']
+                if (type(checked_at) not in (float, int) or not cutoff < checked_at <= now
+                        or not isinstance(sha, str) or not sha
+                        or (facts is not None and (not isinstance(facts, dict) or facts.get('request_sha256') != sha))):
+                    continue
+                previous = self.native_readiness.get(job)
+                if previous is None or previous['checked_at'] < checked_at:
+                    self.native_readiness[job] = proof
+
+    def _native_worker_facts(self, jobs=None):
+        with self.native_readiness_lock:
+            after = time.monotonic() - NATIVE_READINESS_SECONDS
+            records = (self.native_readiness.items() if jobs is None
+                       else ((job, self.native_readiness.get(job)) for job in jobs))
+            return {job: proof['facts'] for job, proof in records
+                    if proof is not None and proof['checked_at'] > after and proof['facts'] is not None}
+
     def _prefetch_candidates(self, host, value):
         """Deliver metadata work before the native worker asks for an allocation."""
         profile = self.distributed.get('local_worker') or {}
-        if not self._independent_local_host(host) or profile.get('prefetch_before_poll') is not True:
+        if not self._native_readiness_enabled(host):
             raise ValueError('Prefetch requires the independent PBS worker profile')
         if value.get('source_sha') != self.optimizer_source:
             raise ValueError('Worker fixed SOURCE differs')
@@ -7540,6 +7625,12 @@ class DistributedExecutor(ConcurrentExecutor):
         errors = value.get('readiness_errors') or {}
         if not isinstance(fingerprints, dict) or not isinstance(errors, dict):
             raise ValueError('Host readiness must map job IDs to current facts or errors')
+        checked_at = value.get('native_readiness_checked_at')
+        native_readiness = isinstance(checked_at, dict) and self._native_readiness_enabled(host)
+        if native_readiness:
+            self._record_native_readiness({
+                job: dict(request_sha256=facts.get('request_sha256'), facts=facts, checked_at=checked_at[job])
+                for job, facts in fingerprints.items() if job in checked_at and isinstance(facts, dict)})
         inflight = value.get('readiness_inflight') if self._independent_local_host(host) else None
         if not isinstance(inflight, dict):
             inflight = {}
@@ -7549,7 +7640,8 @@ class DistributedExecutor(ConcurrentExecutor):
         with self.worker_contact_lock:
             self.worker_contact[host] = time.time()
         # Profile and request validation are independent of queue ownership.
-        preparation_reports = self._check_pending_preparation_reports(host, fingerprints, errors)
+        preparation_reports = (None if native_readiness else
+                               self._check_pending_preparation_reports(host, fingerprints, errors))
         mark("validate_preparation_reports")
         admission_policy, admission_error = self._host_admission_policy()
         # The background queue observer and the claim transaction refresh the
@@ -7586,6 +7678,13 @@ class DistributedExecutor(ConcurrentExecutor):
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             self.log(event='PREPARATION_RESOURCE_OBSERVATION_FAILED', host_id=host, reason=str(error))
         mark("learn_preparation_resources")
+        if native_readiness:
+            fingerprints = {job: facts for job, facts in self._native_worker_facts().items() if job not in errors}
+            pending_facts = {job: facts for job, facts in fingerprints.items()
+                             if (record := self.preparation_pending.get(job)) is not None
+                             and record['decision']['request_sha256'] == facts['request_sha256']}
+            preparation_reports = self._check_pending_preparation_reports(host, pending_facts, errors)
+            mark("validate_native_preparation_reports")
         self._refresh_pending_preparation(host, preparation_reports, poll_started=poll_started)
         mark("publish_preparation_readiness")
         new_slots = self._offer_free(host, admission_policy, admission_error, owned=owned, current_poll=poll_started)
@@ -7661,9 +7760,9 @@ class DistributedExecutor(ConcurrentExecutor):
                 if scan:
                     self._recover_technical_q3()
         mark("technical_q3_recovery")
-        if may_probe:
-            if new_slots:
-                pending_challenges.extend(self._prelaunch_recovery_challenges(host, new_slots, fingerprints))
+        if may_probe and new_slots:
+            pending_challenges.extend(self._local_prelaunch_challenges(host, new_slots) if native_readiness
+                                      else self._prelaunch_recovery_challenges(host, new_slots, fingerprints))
         mark("prelaunch_recovery")
         queue = rows = None
         if may_probe and (new_slots or buffer_slots):
@@ -7791,6 +7890,9 @@ class DistributedExecutor(ConcurrentExecutor):
         if s.failure or s.closed: return reply(assignments=assignments, stop=False, host_admission=admission)
         eligible, challenges = [], []
         skipped = False
+        if native_readiness:
+            fingerprints = {job: facts for job, facts in self._native_worker_facts(rows).items()
+                            if job not in errors and rows[job]['request_sha256'] == facts['request_sha256']}
         mark("load_queue")
         for task in queue:
             row = rows.get(task.job.name)
@@ -8233,8 +8335,12 @@ class DistributedExecutor(ConcurrentExecutor):
             # Planning has no durable side effects. Check STOP again before
             # the single transaction, without reopening the marker per task.
             if planned and not self._user_stop_requested():
+                claim_fingerprints = fingerprints
+                if native_readiness:
+                    claim_fingerprints = {job: facts for job, facts in self._native_worker_facts(planned).items()
+                                          if job not in errors and expected[job][0] == facts['request_sha256']}
                 claimed = self.store.claim(host,len(planned),value.get('cached_prefixes', []),list(planned),
-                    host_fingerprints=fingerprints,assignment_details=details,expected=expected,
+                    host_fingerprints=claim_fingerprints,assignment_details=details,expected=expected,
                     expected_owners=owner_snapshot,timings=claim_timings)
                 if claim_timings.get('ownership_snapshot_changed'):
                     for task in eligible:
@@ -9114,6 +9220,7 @@ class DistributedExecutor(ConcurrentExecutor):
                          owner_preserved=True,automatic_retry=False)
             self.state.cv.notify_all()
         super().finish()
+        self.prelaunch_recovery_lane.shutdown(wait=True, cancel_futures=True)
         pool = getattr(self.state, 'technical_q3_recovery_pool', None)
         if pool is not None:
             # The closed state prevents new scans and further requeues.
@@ -9254,7 +9361,12 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
             if active_points.get(selector) != point:
                 active_points[selector] = point
                 executor.state.cv.notify_all()
-            if wait and any(other is not None and other < point for other in active_points.values()):
+            # Register one same-M grid step ahead so readiness can begin
+            # before the last smaller trial returns. The queue still gives
+            # smaller ready work priority and checks resources at assignment.
+            if wait and any(other is not None and other < point
+                            and not (other[1] == point[1] and other[0] + 1 == point[0])
+                            for other in active_points.values()):
                 # Wake also on READY, a completion or STOP, so the caller can
                 # refresh its own frontier rather than wait on a stale point.
                 executor.state.cv.wait(.25)

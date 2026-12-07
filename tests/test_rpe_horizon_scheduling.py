@@ -174,3 +174,53 @@ def test_independent_methods_share_the_small_point_admission_order(tmp_path, mon
     optimize_concurrent(tmp_path, dict(search=options), executor=executor,
                         methods=['FULL_PF', 'PR_DF'], context={})
     assert started == [(0, 12), (8, 8)]
+
+
+def test_independent_methods_allow_only_next_same_horizon_point(tmp_path, monkeypatch):
+    higher_reported, lower_active, checked = Event(), Event(), Event()
+    options = dict(rule=shots.RULE, scaled_shots=dict(M=[12, 13]))
+
+    def select(root, problem, *, methods, small_point_admission, **kwargs):
+        method, = methods
+        if method == 'TRUNCATED_PF':
+            assert higher_reported.wait(3)
+            assert small_point_admission((-5, 12), wait=True)
+            lower_active.set()
+            assert checked.wait(3)
+        else:
+            small_point_admission((-4, 12), wait=False)
+            higher_reported.set()
+            assert lower_active.wait(3)
+            assert small_point_admission((-4, 12), wait=True)
+            assert not small_point_admission((-3, 12), wait=True)
+            assert not small_point_admission((-4, 13), wait=True)
+            assert not small_point_admission((-5, 13), wait=True)
+            checked.set()
+        return {method: dict(new_calls=0, budget={})}
+
+    monkeypatch.setattr(optimizer, 'optimize', select)
+    executor = SimpleNamespace(local_pbs_horizon=True, distributed={'finish_small_scaled_points': True},
+                               state=SimpleNamespace(cv=Condition()), finish=lambda: None,
+                               for_method=lambda _: SimpleNamespace(detach_standby_view=lambda: None),
+                               metrics=lambda: {'by_method': {}})
+    optimize_concurrent(tmp_path, dict(search=options), executor=executor,
+                        methods=['FULL_PF', 'TRUNCATED_PF'], context={})
+
+
+@pytest.mark.parametrize('finish_small, preferred', [(True, 'next'), (False, 'later')])
+def test_independent_backfill_prefers_next_allowed_grid_point(finish_small, preferred):
+    def candidate(job, k):
+        return SimpleNamespace(job=SimpleNamespace(name=job),
+                               proposal=dict(origin=dict(kind=shots.RULE, M=12,
+                                             aliases=[dict(kind='GRID', k=k, divisor=4)])))
+
+    pending = [candidate('next', -4), candidate('later', -3)]
+    rows = {task.job.name: dict(state='QUEUED', method='FULL_PF', eligibility=None, request=task.proposal)
+            for task in pending}
+    executor = SimpleNamespace(distributed={'finish_small_scaled_points': finish_small},
+                               pbs_held_methods=set(), _independent_local_host=lambda _: True,
+                               _fits_host_walltime=lambda *_: True)
+    upper, deferred = DistributedExecutor._upper_grid_backfill(
+        executor, 'local', pending, rows, [candidate('running', -5).proposal])
+    assert upper == {'next', 'later'}
+    assert upper - deferred == {preferred}
