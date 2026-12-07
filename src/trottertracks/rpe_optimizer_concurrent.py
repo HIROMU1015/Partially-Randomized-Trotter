@@ -3830,11 +3830,12 @@ class DistributedExecutor(ConcurrentExecutor):
                  if all(level != fronts[lane][0] for level, _ in aliases)}
         # Rounded aliases can give the same exact allocation at both k+1
         # and k+2. Keep its single job eligible at the next allowed band.
+        stride = 1 if self.distributed.get('finish_small_scaled_points') is True else PROGRESSIVE_K_STRIDE
         deferred = set()
         for job in upper:
             lane, aliases = waiting[job]
             front, divisor = fronts[lane]
-            next_level = front + Fraction(PROGRESSIVE_K_STRIDE, divisor)
+            next_level = front + Fraction(stride, divisor)
             if all(level != next_level for level, _ in aliases):
                 deferred.add(job)
         return upper, deferred
@@ -9353,7 +9354,12 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
             if active_points.get(selector) != point:
                 active_points[selector] = point
                 executor.state.cv.notify_all()
-            if wait and any(other is not None and other < point for other in active_points.values()):
+            # Register one same-M grid step ahead so readiness can begin
+            # before the last smaller trial returns. The queue still gives
+            # smaller ready work priority and checks resources at assignment.
+            if wait and any(other is not None and other < point
+                            and not (other[1] == point[1] and other[0] + 1 == point[0])
+                            for other in active_points.values()):
                 # Wake also on READY, a completion or STOP, so the caller can
                 # refresh its own frontier rather than wait on a stale point.
                 executor.state.cv.wait(.25)
