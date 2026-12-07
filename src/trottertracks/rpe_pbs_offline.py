@@ -1293,6 +1293,7 @@ def part_documents(plan, part, profile, path):
         # The readiness pool is provider-independent despite its historic
         # flag name. H4 PF signals also need multiple independent checks.
         selected['parallel_hchain_readiness'] = True
+        selected['prefetch_before_poll'] = True
     if spec.get('hchain'):
         spec['hchain'].pop('pbs_offline_search', None)
         distributed.pop('auto_allocation', None)
@@ -2503,6 +2504,8 @@ class OfflineSearch:
                                 source=_parallel_compile_source(problem, spec))
                             if new_profile.get('parallel_hchain_readiness') is True:
                                 old_profile['parallel_hchain_readiness'] = True
+                            if new_profile.get('prefetch_before_poll') is True:
+                                old_profile['prefetch_before_poll'] = True
                         memory = (new_profile.get('slot_policy') or {}).get('q3_trial_memory_bytes')
                         if type(memory) is int and memory>0:
                             old_profile.setdefault('slot_policy', {})['q3_trial_memory_bytes'] = memory

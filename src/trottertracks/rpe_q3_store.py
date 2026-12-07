@@ -59,6 +59,15 @@ _TRANSITIONS = {
     'ACCEPTED': set(),
 }
 
+_OWNED_FIELDS = ('job_id', 'host_id', 'attempt_id', 'request_sha256', 'state', 'method', 'detail', 'assigned_epoch')
+_OWNED_ROWS_SQL = (
+    "SELECT " + ",".join(_OWNED_FIELDS) + " FROM jobs "
+    "WHERE host_id IS NOT NULL AND state IN "
+    "('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER')"
+)
+_OWNER_RESERVATION_FIELDS = ('pbs_launch_resources', 'pbs_allocation_token',
+                             'storage_reservation_bytes', 'preparation_workload')
+
 
 class QueueConnectionBusy(sqlite3.OperationalError):
     """Exhausted the contention budget before starting a queue operation."""
@@ -468,20 +477,49 @@ class JobStore:
                 cached=self._owned_snapshot
             if cached is not None and cached[0]==revision:
                 return [dict(row) for row in cached[1]]
-            rows=tuple(dict(row) for row in db.execute(
-                "SELECT job_id,host_id,attempt_id,request_sha256,state,method,detail,assigned_epoch FROM jobs "
-                "WHERE host_id IS NOT NULL AND state IN "
-                "('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER') ORDER BY rowid"))
-        # Preserve the exact snapshot for this caller, even if another
-        # reader observed a later event while this shared FS read was slow.
+            rows=tuple(dict(row) for row in db.execute(_OWNED_ROWS_SQL + ' ORDER BY rowid'))
+        self._remember_owned_rows(revision, rows)
+        return [dict(row) for row in rows]
+
+    def _remember_owned_rows(self, revision, rows):
+        # An earlier read may finish after a later claim has committed.
         with self._owned_lock:
             if self._owned_snapshot is None or revision>=self._owned_snapshot[0]:
-                self._owned_snapshot=(revision,rows)
-        return [dict(row) for row in rows]
+                self._owned_snapshot=(revision,tuple(rows))
+
+    def cached_owned_rows(self):
+        """Return the last observed owners for advisory planning only."""
+        with self._owned_lock:
+            snapshot = self._owned_snapshot
+        return None if snapshot is None else [dict(row) for row in snapshot[1]]
 
     @staticmethod
     def allocation_owner_key(row):
         return row['job_id'], row['host_id'], row['attempt_id'], row['request_sha256']
+
+    @classmethod
+    def _owner_plan_still_fits(cls, current_owners, previous):
+        """Reconcile capacity assumptions inside the same transaction as a claim."""
+        planned = {cls.allocation_owner_key(row): row for row in previous}
+        for row in current_owners:
+            old = planned.get(cls.allocation_owner_key(row))
+            if old is None or row['method'] != old['method'] or row['assigned_epoch'] != old['assigned_epoch']:
+                return False
+            if row['state'] == old['state'] and row['detail'] == old['detail']:
+                continue
+            # UNKNOWN can be excluded by recovered owner evidence outside the
+            # ledger. Leave its transitions to the next fresh resource plan.
+            if old['state'] == 'UNKNOWN' or row['state'] == 'UNKNOWN':
+                return False
+            before, current = json.loads(old['detail']), json.loads(row['detail'])
+            if any(before.get(field) != current.get(field) for field in _OWNER_RESERVATION_FIELDS):
+                return False
+            if (old['state'] == 'ASSIGNED' and (before.get('pbs_launch_resources') or {}).get('standby')
+                    and row['state'] != 'ASSIGNED'):
+                return False  # A buffered owner can now consume live resources.
+            if old['state'] == 'COMPLETED_PENDING_TRANSFER' and row['state'] != old['state']:
+                return False
+        return True
 
     def allocation_owner_inputs(self, owners):
         """Read immutable resource inputs by exact attempt before the poll takes its lock."""
@@ -1325,14 +1363,24 @@ class JobStore:
             return True
 
     def claim(self, host_id, slots, cached_prefixes=(), allowed_jobs=None, host_fingerprints=None, *,
-              assignment_detail=None, assignment_details=None, expected=None, timings=None):
+              assignment_detail=None, assignment_details=None, expected=None, expected_owners=None, timings=None):
         if not isinstance(host_id, str) or not host_id:
             raise ValueError('Nonempty host_id required')
         if type(slots) is not int or slots < 0:
             raise ValueError('Nonnegative free slots required')
         if slots == 0:
             return []
+        current_owners = None
+        new_owners = []
         with self._connection(write=True, claim_timings=timings) as db:
+            if expected_owners is not None:
+                current_owners = [dict(row) for row in db.execute(_OWNED_ROWS_SQL + ' ORDER BY rowid')]
+                if not self._owner_plan_still_fits(current_owners, expected_owners):
+                    revision = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
+                    self._remember_owned_rows(revision, current_owners)
+                    if timings is not None:
+                        timings['ownership_snapshot_changed'] = True
+                    return []
             if allowed_jobs is None:
                 queued = {row['job_id']: row for row in db.execute(
                     f"SELECT * FROM {self._read_jobs} WHERE state='QUEUED' ORDER BY enqueued_epoch,job_id")}
@@ -1382,9 +1430,16 @@ class JobStore:
                 row.update(state='ASSIGNED', host_id=host_id, attempt_id=attempt,
                            assigned_epoch=now, updated_epoch=now, detail=json.loads(serialized_detail))
                 selected.append(row)
+                if current_owners is not None:
+                    new_owners.append({field: (serialized_detail if field == 'detail' else row[field])
+                                       for field in _OWNED_FIELDS})
                 if len(selected) >= slots:
                     break
-            return selected
+            if current_owners is not None:
+                revision = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
+        if current_owners is not None:
+            self._remember_owned_rows(revision, (*current_owners, *new_owners))
+        return selected
 
     def _owned(self,db, host_id, job_id, attempt_id):
         row = db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone()

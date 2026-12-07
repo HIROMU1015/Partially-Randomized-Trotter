@@ -2183,6 +2183,7 @@ def test_common_controller_handoff_changes_only_operational_settings(tmp_path):
     for profile_ in (expected['executor']['distributed']['local_worker'],
                      expected['executor']['distributed']['preparation_profiles']['local']):
         profile_['parallel_hchain_readiness']=True
+        profile_['prefetch_before_poll']=True
     assert expected==after and problem==after_problem
     search=object.__new__(offline.OfflineSearch)
     search.plan=plan;search.profile=profile;search.independent=True;search.claim=None;search.slots=4
@@ -2853,6 +2854,7 @@ def test_h4_large_shot_adapter_migrates_settled_round_at_normal_part_start(tmp_p
     for pr in (d['local_worker'],d['preparation_profiles']['local']):
         O.migrate_h4_large_shot_pf_adapter(pr,after['executor']['distributed']['local_worker'])
         pr['parallel_hchain_readiness']=True
+        pr['prefetch_before_poll']=True
     assert expected==after
     search=object.__new__(O.OfflineSearch)
     search.plan=plan;search.profile=profile;search.independent=True;search.claim=None;search.slots=4

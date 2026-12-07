@@ -1873,6 +1873,8 @@ class DistributedExecutor(ConcurrentExecutor):
         self.launch_marker_lock = threading.Lock()
         self.worker_state_batch_lock = threading.Lock()
         self.worker_state_write_lock = threading.Lock()
+        self.prefetch_lock = threading.Lock()
+        self.prefetch_tasks = ()
         self.worker_state_batch = None
         self.eligibility_policy_cache = {}
         self.live_readiness_inflight = {}
@@ -2594,10 +2596,10 @@ class DistributedExecutor(ConcurrentExecutor):
         record = self.preparation_pending.get(row['job_id'], {})
         return preferred not in record.get('failures', {})
 
-    def _owned_attempts(self):
-        if hasattr(self.store,'owned_rows'):
+    def _owned_attempts(self, rows=None):
+        if rows is None and hasattr(self.store,'owned_rows'):
             rows=self.store.owned_rows()
-        else:
+        elif rows is None:
             with self.store._connection() as database:
                 rows=[dict(row) for row in database.execute(
                     "SELECT job_id,host_id,attempt_id,request_sha256,state,method,detail,assigned_epoch FROM jobs "
@@ -3878,16 +3880,17 @@ class DistributedExecutor(ConcurrentExecutor):
         return any(row['host_id'] == host and not row['method'].startswith('PREPARATION:')
                    and row['state'] in ('ASSIGNED', 'STARTING', 'RUNNING') for row in owned)
 
-    def _independent_q3_challenge(self, host, fingerprints, *, limit=1, inflight=None):
+    def _independent_q3_challenge(self, host, fingerprints, *, limit=1, inflight=None, tasks=None):
         """Preflight a bounded window of already queued Q3, even at saturation.
 
         The proof is metadata only. Actual assignment still needs the live
         fingerprint, the worker's resource offer and its atomic queue claim.
         """
-        with self.state.cv:
-            tasks = tuple(task for task in tasks_with_status(self.state, 'QUEUED')
-                          if task.rule['kind'] in Q3_EXECUTION_ROUTE_KINDS)
-        queue = self._ready_queue(tasks=tasks, include_preparation=False, probe_only=True)
+        if tasks is None:
+            with self.state.cv:
+                tasks = tasks_with_status(self.state, 'QUEUED')
+        q3 = tuple(task for task in tasks if task.rule['kind'] in Q3_EXECUTION_ROUTE_KINDS)
+        queue = self._ready_queue(tasks=q3, include_preparation=False, probe_only=True)
         # Do not read thousands of unrelated preparation rows, or the
         # entire Q3 queue, just to refresh the next metadata window.
         requests = []
@@ -5367,7 +5370,8 @@ class DistributedExecutor(ConcurrentExecutor):
             reason='ALL_PARTICIPATING_PREPARATION_HOSTS_FAIL_OR_UNCHECKED'if targets else'NO_PARTICIPATING_PREPARATION_HOST',
             host_reasons=reasons,probe_host_ids=sorted(targets))
 
-    def _pending_preparation_challenges(self, host, free_slots, *, fingerprints=None, inflight=None, refresh_due=None):
+    def _pending_preparation_challenges(self, host, free_slots, *, fingerprints=None, inflight=None,
+                                        refresh_due=None, advisory=False):
         if host not in self._preparation_probe_targets():return []
         pending = self.preparation_pending.copy()
         ids = list(pending)
@@ -5425,6 +5429,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     if priority:
                         prefetched.add(job_id)
                 except (OSError,KeyError,ValueError,TypeError) as exc:
+                    if advisory:
+                        continue  # The normal poll records persistent preparation failures.
                     with self.state.cv:
                         if self.preparation_pending.get(job_id) is not record:
                             continue
@@ -7325,6 +7331,15 @@ class DistributedExecutor(ConcurrentExecutor):
             if path == '/v1/artifacts/get': return dict(blobs=self.artifact_cache.get(value.get('hashes', [])))
             if path == '/v1/artifacts/put': return dict(ok=True, **self.artifact_cache.put(value.get('blobs', {})))
             raise ValueError('Unknown artifact RPC endpoint')
+        if path == '/v1/prefetch':
+            # A timed-out advisory caller may retry while SQLite is still
+            # serving the previous request. Keep only one such reader.
+            if not self.prefetch_lock.acquire(blocking=False):
+                return dict(eligibility_challenges=[])
+            try:
+                return self._prefetch_candidates(host, value)
+            finally:
+                self.prefetch_lock.release()
         if path == '/v1/poll':
             response = self._poll(host, value)
             if (value.get('shared_q3_route_cache') is True and self._independent_local_host(host)
@@ -7385,6 +7400,48 @@ class DistributedExecutor(ConcurrentExecutor):
                         self._finished(task, None, row['assigned_epoch'])
                 return dict(ok=True)
         raise ValueError('Unknown Q3 RPC endpoint')
+
+    def _prefetch_candidates(self, host, value):
+        """Deliver metadata work before the native worker asks for an allocation."""
+        profile = self.distributed.get('local_worker') or {}
+        if not self._independent_local_host(host) or profile.get('prefetch_before_poll') is not True:
+            raise ValueError('Prefetch requires the independent PBS worker profile')
+        if value.get('source_sha') != self.optimizer_source:
+            raise ValueError('Worker fixed SOURCE differs')
+        limit = value.get('limit')
+        fingerprints = value.get('host_fingerprints') or {}
+        inflight = value.get('readiness_inflight') or {}
+        if type(limit) is not int or limit < 0 or not isinstance(fingerprints, dict) or not isinstance(inflight, dict):
+            raise ValueError('Invalid readiness offer')
+
+        def stopping():
+            return (self.state.closed or self.state.failure
+                    or (self.run_dir/'STOP_REQUESTED.json').exists()
+                    or self._controller_rollover_requested())
+
+        if stopping():
+            return dict(stop=True, eligibility_challenges=[])
+        policy, error = self._host_admission_policy()
+        admission = self._host_admission(host, policy, error)
+        challenges = []
+        if (limit and value.get('accepting_new_jobs') is True and admission['accepting']
+                and admission['max_slots'] != 0 and not getattr(self, 'hchain_priority_pending', False)):
+            limit = min(limit, profile.get('slots', limit))
+            # Read a recent view if another poll is committing. The metadata
+            # selector still verifies queued state and request identity.
+            if self.state.cv.acquire(blocking=False):
+                try:
+                    self.prefetch_tasks = tasks_with_status(self.state, 'QUEUED')
+                finally:
+                    self.state.cv.release()
+            challenges = self._independent_q3_challenge(host, fingerprints, limit=limit, inflight=inflight,
+                                                        tasks=self.prefetch_tasks)
+            preparation = self._pending_preparation_challenges(host, limit, fingerprints=fingerprints,
+                                                               inflight=inflight, advisory=True)
+            challenges = challenges + preparation
+        if stopping():
+            return dict(stop=True, eligibility_challenges=[])
+        return dict(stop=False, host_admission=admission, eligibility_challenges=challenges)
 
     def _poll(self, host, value):
         started = checkpoint = time.monotonic()
@@ -7451,7 +7508,15 @@ class DistributedExecutor(ConcurrentExecutor):
         preparation_reports = self._check_pending_preparation_reports(host, fingerprints, errors)
         mark("validate_preparation_reports")
         admission_policy, admission_error = self._host_admission_policy()
-        owned = self._owned_attempts()
+        # The background queue observer and the claim transaction refresh the
+        # independent PBS plan. Only an uninitialized cache needs a read here.
+        owner_snapshot = None
+        if self._independent_local_host(host):
+            if (self.distributed.get('local_worker') or {}).get('prefetch_before_poll') is True:
+                owner_snapshot = self.store.cached_owned_rows()
+            if owner_snapshot is None:
+                owner_snapshot = self.store.owned_rows()
+        owned = self._owned_attempts(owner_snapshot) if owner_snapshot is not None else self._owned_attempts()
         mark('load_ownership')
         with self._defer_progress(), self._rpc_queue_lock('/v1/poll', host):
             observed = self.hosts.get(host, {})
@@ -7853,7 +7918,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 and self.pbs_manager.replacement_fenced(host,pbs_offer.get('job_id')))
             stale = self.hosts[host]['poll_started'] != poll_started
             admission_policy, admission_error = latest_policy, latest_error
-            owned_now = self._owned_attempts() if not (stale or stopping) else []
+            owned_now = ([] if stale or stopping else owned if owner_snapshot is not None
+                         else self._owned_attempts())
             host_owners = [row for row in owned_now if row['host_id'] == host]
             if owner_inputs is None:
                 owner_rows = self.store.rows_for(row['job_id'] for row in host_owners)
@@ -8116,7 +8182,12 @@ class DistributedExecutor(ConcurrentExecutor):
             # the single transaction, without reopening the marker per task.
             if planned and not self._user_stop_requested():
                 claimed = self.store.claim(host,len(planned),value.get('cached_prefixes', []),list(planned),
-                    host_fingerprints=fingerprints,assignment_details=details,expected=expected,timings=claim_timings)
+                    host_fingerprints=fingerprints,assignment_details=details,expected=expected,
+                    expected_owners=owner_snapshot,timings=claim_timings)
+                if claim_timings.get('ownership_snapshot_changed'):
+                    for task in eligible:
+                        if task.status == 'QUEUED':
+                            wait(task, 'OWNERSHIP_SNAPSHOT_CHANGED')
             last_poll, last_waits = getattr(s, 'dispatch_wait_observations', {}).get(host, (poll_started, {}))
             for row in claimed:
                 task, standby = planned[row['job_id']]

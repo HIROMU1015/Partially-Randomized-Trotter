@@ -325,6 +325,38 @@ def test_owned_snapshot_invalidates_for_exact_owner_and_detail_changes(tmp_path)
     assert json.loads(owner.owned_rows()[0]['detail'])['pid']==2
 
 
+def test_claim_rechecks_owners_and_refreshes_the_advisory_snapshot(tmp_path):
+    path = tmp_path/'QUEUE.sqlite3'
+    store, concurrent = JobStore(path), JobStore(path)
+    for job in ('running', 'new'):
+        assert store.reserve('PR', job, {'route': {'kind': 'artificial'}}, 2, True)
+    before = store.owned_rows()
+    running, = concurrent.claim('local', 1, allowed_jobs=['running'])
+    timings = {}
+    assert store.claim('local', 1, allowed_jobs=['new'], expected_owners=before, timings=timings) == []
+    assert timings['ownership_snapshot_changed']
+    assert store.row('new')['state'] == 'QUEUED'
+
+    after = store.cached_owned_rows()
+    assert after[0]['attempt_id'] == running['attempt_id']
+    concurrent.update('local', 'running', running['attempt_id'], 'RUNNING', {'pid': 1})
+    new, = store.claim('local', 1, allowed_jobs=['new'], expected_owners=after)
+    assert {row['attempt_id'] for row in store.cached_owned_rows()} == {running['attempt_id'], new['attempt_id']}
+
+
+def test_claim_defers_when_a_standby_owner_starts_consuming_resources(tmp_path):
+    store = JobStore(tmp_path/'QUEUE.sqlite3')
+    for job in ('standby', 'new'):
+        assert store.reserve('PR', job, {'route': {'kind': 'artificial'}}, 2, True)
+    standby, = store.claim('local', 1, allowed_jobs=['standby'],
+                          assignment_detail={'pbs_launch_resources': {'standby': True, 'cpu': 2, 'memory_bytes': 1024}})
+    snapshot = store.owned_rows()
+    store.update('local', 'standby', standby['attempt_id'], 'RUNNING', {'pid': 1})
+    assert store.claim('local', 1, allowed_jobs=['new'], expected_owners=snapshot) == []
+    assert store.row('new')['state'] == 'QUEUED'
+    assert store.cached_owned_rows()[0]['state'] == 'RUNNING'
+
+
 def test_capacity_history_batch_matches_individual_hosts(tmp_path):
     from trottertracks.rpe_q3_store import JobStore
     store=JobStore(tmp_path/'queue.sqlite3')

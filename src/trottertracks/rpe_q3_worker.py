@@ -1045,6 +1045,8 @@ class Worker:
                   interval_seconds=None if previous_at is None else round(now-previous_at, 1),
                   ready_jobs=feedback.get('ready_jobs_now'), wait_counts=feedback.get('wait_counts', {}),
                   readiness_inflight=len(getattr(self, '_native_probes', ())),
+                  **({'prefetch_checks_started': self._native_prefetch_checks}
+                     if hasattr(self, '_native_prefetch_checks') else {}),
                   **({'readiness_headroom_limit': report['readiness_headroom_limit']}
                      if 'readiness_headroom_limit' in report else {}),
                   memory_overlap_enabled=overlap_enabled,
@@ -1574,7 +1576,11 @@ class Worker:
         data = json.dumps(payload, allow_nan=False).encode()
         request = urllib.request.Request(self.controller + endpoint, data=data, headers={'Content-Type': 'application/json'})
         timeout = 10
-        if endpoint == '/v1/complete':
+        if endpoint == '/v1/prefetch':
+            # This request is advisory. A slow metadata read must not delay
+            # normal acquisition for the entire assignment RPC budget.
+            timeout = 1
+        elif endpoint == '/v1/complete':
             timeout = self.profile.get('completion_timeout_seconds', 60)
         elif (endpoint == '/v1/poll' and self.host_id == 'local'
               and self.profile.get('local_result_manifest') is True):
@@ -2148,6 +2154,14 @@ class Worker:
                                durable_assignments=[[a['job_id'],a['attempt_id'],a['request_sha256']]
                                    for path,a in self.records.items() if path not in self._terminal_resources],
                                **self._poll_readiness(report, storage_accepting))
+                if self.profile.get('prefetch_before_poll') is True:
+                    if storage_accepting:
+                        self._prefetch_before_poll(report, payload)
+                        if self.stop.is_set():
+                            return active
+                    elif request := getattr(self, '_native_prefetch_request', None):
+                        request.cancel()
+                        self._native_prefetch_request = None
                 if (self.profile.get('central_artifact_cache_directory')
                         and not getattr(self, '_shared_q3_route_cache_failed', False)):
                     payload['shared_q3_route_cache'] = True
@@ -2318,6 +2332,10 @@ class Worker:
         self._native_readiness_workers = bound
         self._native_receipts, self._native_launches, self._native_retired = {}, {}, set()
         self._native_proofs, self._native_probes = {}, {}
+        if self.profile.get('prefetch_before_poll') is True:
+            self._native_prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-prefetch')
+            self._native_prefetch_request = None
+            self._native_prefetch_checks = 0
         if ((self.profile.get('slot_policy') or {}).get('pss_memory_accounting') is True
                 and AuditPilot.unified_binding(self.profile) is not None):
             self._native_pss_sampling = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-pss')
@@ -2340,8 +2358,36 @@ class Worker:
     def _readiness_delivered(self, response):
         """Allocation workers may schedule their own readiness after delivery."""
 
+    def _prefetch_before_poll(self, report, payload):
+        lane = getattr(self, '_native_prefetch', None)
+        if lane is None or self.stop.is_set():
+            return
+        if request := self._native_prefetch_request:
+            if not request.done():
+                return
+            self._native_prefetch_request = None
+            try:
+                response = request.result()
+            except (OSError, ValueError, urllib.error.URLError):
+                pass  # The ordinary acquisition response still carries challenges.
+            else:
+                if response.get('stop'):
+                    self.stop.set()
+                    return
+                before = len(self._native_probes)
+                self._prefetch_delivered_readiness(response, report, failed=payload.get('readiness_errors', ()))
+                self._native_prefetch_checks += len(self._native_probes) - before
+        pending = self._native_probes
+        limit = report.get('readiness_headroom_limit', max(1, report['slots']))
+        if limit <= len(pending):
+            return
+        inflight = {job: item['request_sha256'] for job, (item, _) in pending.items()}
+        self._native_prefetch_request = lane.submit(self._post, '/v1/prefetch', dict(source_sha=self.source_sha,
+            accepting_new_jobs=True, limit=limit-len(pending), readiness_inflight=inflight,
+            host_fingerprints=payload['host_fingerprints']))
+
     def _prefetch_delivered_readiness(self, response, report, *, failed=()):
-        """Start the next metadata wave during the existing poll interval."""
+        """Start a delivered metadata wave without waiting for execution slots."""
         admission = response.get('host_admission') or {}
         if (getattr(self, '_native_readiness', None) is None
                 or self.profile.get('parallel_hchain_readiness') is not True
@@ -2349,8 +2395,9 @@ class Worker:
                 or self.stop.is_set()):
             return
         assigned = {item['job_id'] for item in response.get('assignments', ())}
+        challenges = response.get('eligibility_challenges', self.eligibility_challenges)
         self._submit_native_readiness(
-            [item for item in self.eligibility_challenges if item['job_id'] not in assigned], report, failed=failed)
+            [item for item in challenges if item['job_id'] not in assigned], report, failed=failed)
 
     def run(self, *, once=False, drain=False, controller_owner_pid=None):
         polled = False
@@ -2389,7 +2436,7 @@ class Worker:
         if background is not None:
             background.close()
             self._background_storage = None
-        for name in ('_native_pss_sampling', '_native_readiness', '_native_launch', '_native_collection'):
+        for name in ('_native_prefetch', '_native_pss_sampling', '_native_readiness', '_native_launch', '_native_collection'):
             pool = getattr(self, name, None)
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)

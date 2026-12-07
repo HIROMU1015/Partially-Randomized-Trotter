@@ -587,6 +587,56 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(reply['assignments'],[])
         self.assertEqual(reply['eligibility_challenges'],[q3,prep])
 
+    def test_independent_prefetch_delivers_metadata_during_slow_owner_read(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        q3 = {'job_id': 'q', 'request': {'route': {'kind': 'hchain_scoped_q3'}}}
+        prep = {'job_id': 'p', 'request': {'route': {'kind': 'preparation'}}}
+        slow, release = threading.Event(), threading.Event()
+
+        def read_owners():
+            slow.set()
+            assert release.wait(5)
+            return []
+
+        common = dict(host_id='local', source_sha=self.source)
+        offer = dict(common, slots=0, capacity=2, observe_only=True)
+        request = dict(common, limit=9, accepting_new_jobs=True)
+        with (patch.object(ex.store, 'cached_owned_rows', return_value=None),
+              patch.object(ex.store, 'owned_rows', side_effect=read_owners),
+              patch.object(ex, '_independent_q3_challenge', return_value=[q3]) as probe,
+              patch.object(ex, '_pending_preparation_challenges', return_value=[prep]),
+              patch.object(ex, '_timing_queue'),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            normal = pool.submit(ex.rpc, '/v1/poll', offer)
+            try:
+                self.assertTrue(slow.wait(3))
+                hints = pool.submit(ex.rpc, '/v1/prefetch', request).result(timeout=3)
+                self.assertEqual(hints['eligibility_challenges'], [q3, prep])
+                probe.assert_called_once_with('local', {}, limit=2, inflight={}, tasks=())
+                self.assertFalse(normal.done())
+                self.assertEqual(ex.store.counts('PR_PAULI'), 0)
+                with ex.state.cv:
+                    while_claiming = pool.submit(ex.rpc, '/v1/prefetch', request).result(timeout=3)
+                self.assertEqual(while_claiming['eligibility_challenges'], [q3, prep])
+                (self.run/'STOP_REQUESTED.json').write_text('{"reason":"USER_REQUESTED_STOP"}')
+                self.assertEqual(ex.rpc('/v1/prefetch', request), dict(stop=True, eligibility_challenges=[]))
+            finally:
+                release.set()
+            self.assertEqual(normal.result(timeout=3)['assignments'], [])
+
+    def test_independent_poll_uses_cached_owners_until_the_atomic_claim(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        job = self.enqueue(ex, 'claim-from-advisory-snapshot')
+        self.assertEqual(ex.store.owned_rows(), [])
+        with (patch.object(ex.store, 'owned_rows', side_effect=AssertionError('Synchronous owner read')),
+              patch.object(ex, '_timing_queue')):
+            offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2)
+            assignment, = ex.rpc('/v1/poll', offer)['assignments']
+        self.assertEqual(assignment['job_id'], job.job.name)
+        self.assertEqual(ex.store.cached_owned_rows()[0]['attempt_id'], assignment['attempt_id'])
+
     def test_saturated_independent_q3_refreshes_next_proof_even_with_active_q3(self):
         ex=self.executor()
         ex.local_pbs_horizon={'deadline':1}

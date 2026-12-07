@@ -418,6 +418,50 @@ class WorkerTests(unittest.TestCase):
         worker._prefetch_delivered_readiness(response, offer, failed={'failed'})
         assert submitted == ['light']
 
+    def test_native_prefetch_never_waits_for_the_advisory_response(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        worker = object.__new__(W.Worker)
+        worker.profile = {'parallel_hchain_readiness': True}
+        worker.source_sha = 'fixed'
+        worker.stop = threading.Event()
+        worker._native_proofs, worker._native_probes = {}, {}
+        worker._native_prefetch_request = None
+        worker._native_prefetch_checks = 0
+        worker.eligibility_challenges = []
+        scheduled, checks = [], []
+
+        def request(fn, path, payload):
+            assert path == '/v1/prefetch'
+            assert payload['source_sha'] == 'fixed'
+            future = Future()
+            scheduled.append((payload, future))
+            return future
+
+        def submit(fn, item, report, cache):
+            checks.append(item['job_id'])
+            return Future()
+
+        worker._native_prefetch = SimpleNamespace(submit=request)
+        worker._native_readiness = SimpleNamespace(submit=submit)
+        offer, payload = {'slots': 2}, {'host_fingerprints': {}}
+        worker._prefetch_before_poll(offer, payload)
+        worker._prefetch_before_poll(offer, payload)
+        assert len(scheduled) == 1
+        assert checks == []
+        challenge = dict(job_id='next', request_sha256='next-fixed', request={'route': {'kind': 'artificial'}})
+        scheduled[0][1].set_result({'eligibility_challenges': [challenge]})
+        worker._prefetch_before_poll(offer, payload)
+        assert checks == ['next']
+        assert worker._native_prefetch_checks == 1
+        assert scheduled[1][0]['readiness_inflight'] == {'next': 'next-fixed'}
+        scheduled[1][1].set_result({'stop': True, 'eligibility_challenges': [challenge]})
+        worker._prefetch_before_poll(offer, payload)
+        assert worker.stop.is_set()
+        assert len(scheduled) == 2
+        assert checks == ['next']
+
     def test_native_readiness_keeps_a_preparation_check_moving_during_q3_refill(self):
         from concurrent.futures import Future
         from types import SimpleNamespace
