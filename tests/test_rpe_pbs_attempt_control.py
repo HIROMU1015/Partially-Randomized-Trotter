@@ -6,6 +6,8 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from unittest.mock import patch
 
@@ -31,6 +33,67 @@ def until(predicate, tick=lambda: None, timeout=10):
             return
         time.sleep(.02)
     raise AssertionError('Artificial PBS attempt did not reach the expected state')
+
+
+def test_readiness_probe_reads_metadata_in_subprocess_without_allocating_work():
+    reply = control.run_readiness_probe({}, [], threading.Event(), batch=True)
+    assert reply == dict(host_fingerprints={}, readiness_errors={})
+
+
+def test_running_readiness_probe_stops_on_shutdown(tmp_path, monkeypatch):
+    fake = tmp_path/'scripts/run_rpe_q3_worker.py'
+    fake.parent.mkdir()
+    ready = tmp_path/'child'
+    fake.write_text('import os, pathlib, time\n'
+                    f'pathlib.Path({str(ready)!r}).write_text(str(os.getpid()))\n'
+                    'time.sleep(30)\n')
+    monkeypatch.setattr(control, '__file__', str(tmp_path/'src/trottertracks/rpe_pbs_attempt_control.py'))
+    stop = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(control.run_readiness_probe, {}, [], stop)
+        try:
+            until(ready.is_file)
+            pid = int(ready.read_text())
+        finally:
+            stop.set()
+        control.wait_readiness_shutdown(None, pool, {'candidate': (future,)})
+        with pytest.raises(subprocess.TimeoutExpired):
+            future.result(timeout=1)
+        assert not Path(f'/proc/{pid}').exists()
+
+
+def test_shutdown_diagnostic_keeps_last_progress_and_owned_process(capsys, monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', PBS_JOB)
+    progress = control.ShutdownProgress()
+    progress.mark('storage-sample', 'measuring')
+    progress.next_report = 0
+    waiting = [dict(role='storage-command', pid=100, state='D')]
+    progress.report(lambda: waiting)
+    progress.report(lambda: pytest.fail('repeated shutdown report was not rate limited'))
+    row = json.loads(capsys.readouterr().err)
+    assert row['pbs_job_id'] == PBS_JOB
+    assert row['event'] == 'PBS_SHUTDOWN_WAIT'
+    assert row['waiting'] == waiting
+    assert row['stages']['storage-sample']['stage'] == 'measuring'
+    assert row['stages']['storage-sample']['last_progress_epoch'] <= row['epoch']
+
+
+def test_readiness_stop_remains_pending_until_owned_group_disappears(monkeypatch):
+    group_checked, ended = threading.Event(), threading.Event()
+
+    def pending():
+        group_checked.set()
+        return set() if ended.is_set() else {12345}
+
+    with ThreadPoolExecutor(max_workers=1) as waiter:
+        shut_down = waiter.submit(control.wait_optional_shutdown, 'readiness', None, None, {},
+                                  pending_groups=pending)
+        try:
+            assert group_checked.wait(1)
+            assert not shut_down.done()
+        finally:
+            ended.set()
+        shut_down.result(timeout=2)
 
 
 def test_stop_one_attempt_and_adopt_another_on_the_same_reservation(tmp_path, monkeypatch):

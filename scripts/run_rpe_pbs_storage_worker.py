@@ -475,13 +475,21 @@ def drain_worker_children():
     Keep capacity observation alive in the parent until they have exited;
     never signal or relaunch a scientific child during technical shutdown.
     """
+    from trottertracks.rpe_pbs_attempt_control import ShutdownProgress, owned_shutdown_children
+
+    progress = ShutdownProgress()
+    progress.mark('allocation-worker', 'draining_owned_children')
     while True:
         try:
-            os.waitpid(-1, 0)
+            if os.waitpid(-1, os.WNOHANG)[0]:
+                progress.mark('allocation-worker', 'reaped_owned_child')
+                continue
         except InterruptedError:
             continue
         except ChildProcessError:
             return
+        progress.report(lambda: owned_shutdown_children(os.getpid()))
+        time.sleep(.2)
 
 
 def become_worker_subreaper():
@@ -490,7 +498,7 @@ def become_worker_subreaper():
         raise OSError(ctypes.get_errno(), 'Cannot track allocation worker children')
 
 
-def drain_adopted_worker_children(pending_storage_groups=None):
+def drain_adopted_worker_children(pending_storage_groups=None, progress=None):
     # After an abrupt worker death (including SIGKILL), Linux reparents its
     # descendants to this subreaper's main thread. Do not waitpid(-1) here:
     # the independent sampling threads have their own du subprocesses.
@@ -513,7 +521,13 @@ def drain_adopted_worker_children(pending_storage_groups=None):
                 waiting = True
         if not waiting and not reaped:
             return
+        if progress is not None and reaped:
+            progress.mark('launcher', 'reaped_adopted_child')
         if waiting:
+            if progress is not None:
+                from trottertracks.rpe_pbs_attempt_control import owned_shutdown_children
+
+                progress.report(lambda: owned_shutdown_children(os.getpid()))
             time.sleep(.2)
 
 
@@ -527,9 +541,12 @@ def drain_requested(directory, *, shared_stop=False):
 
 
 def run_sampled_worker(launcher, script, args, stop_sampling, sampler_threads=(),
-                       *, maintenance_stop=None, draining=None, pending_storage_groups=None):
+                       *, maintenance_stop=None, draining=None, pending_storage_groups=None, progress=None):
     # Sampling/maintenance stay in the launcher process. Exceptions in the
     # allocation worker cannot stop these threads while its owned children drain.
+    from trottertracks.rpe_pbs_attempt_control import ShutdownProgress, owned_shutdown_children
+
+    progress = progress or ShutdownProgress()
     try:
         become_worker_subreaper()
         command = [sys.executable, '-B', str(launcher), '--worker-only', str(script), *args]
@@ -542,28 +559,40 @@ def run_sampled_worker(launcher, script, args, stop_sampling, sampler_threads=()
                 while True:
                     if not maintenance_stop.is_set() and draining():
                         maintenance_stop.set()
+                        progress.mark('launcher', 'stop_received')
                     try:
                         returncode = worker.wait(timeout=2)
                         break
                     except subprocess.TimeoutExpired:
                         from trottertracks.rpe_pbs_paths import reap_worker_zombies
                         reap_worker_zombies(exclude={worker.pid})
+                        if maintenance_stop.is_set():
+                            progress.report(lambda: owned_shutdown_children(os.getpid()))
             maintenance_stop.set()
+        progress.mark('launcher', 'allocation_worker_exited')
         if pending_storage_groups is None:
             drain_adopted_worker_children()
         else:
-            drain_adopted_worker_children(pending_storage_groups)
+            drain_adopted_worker_children(pending_storage_groups, progress)
         return returncode
     finally:
         stop_sampling.set()
         if maintenance_stop is not None:
             maintenance_stop.set()
-        for thread in sampler_threads:
-            thread.join()
+        progress.mark('launcher', 'stop_storage')
+        while (live := [thread for thread in sampler_threads if thread.is_alive()]):
+            progress.report(lambda: [dict(role=thread.name, pid=os.getpid(), tid=thread.native_id)
+                                     for thread in live] + owned_shutdown_children(os.getpid()))
+            live[0].join(timeout=.2)
         if pending_storage_groups is not None and (pending := pending_storage_groups()):
-            print(f'PBS storage child exit unconfirmed for process groups {sorted(pending)}; '
-                  'keeping their locks until exit', file=sys.stderr, flush=True)
+            try:
+                print(f'PBS storage child exit unconfirmed for process groups {sorted(pending)}; '
+                      'keeping their locks until exit', file=sys.stderr, flush=True)
+            except OSError:
+                pass
             while pending_storage_groups():
+                progress.report(lambda: [dict(role='storage-command', process_group=group)
+                                         for group in sorted(pending_storage_groups())])
                 time.sleep(.2)
             drain_adopted_worker_children()
 
@@ -571,6 +600,17 @@ def run_sampled_worker(launcher, script, args, stop_sampling, sampler_threads=()
 def main():
     args = sys.argv[1:]
     launcher = Path(sys.argv[0]).resolve()
+    if args[:1] == ['--readiness-probe']:
+        _, transport_root = args
+        sys.path.insert(0, str(Path(transport_root)/'src'))
+        configure_artifact_transport(launcher)
+        if launcher.suffix == '.pyz':
+            load_bundled_module(launcher, 'rpe_pbs_attempt_control')
+        from trottertracks.rpe_pbs_attempt_control import serve_readiness_probe
+        from trottertracks.rpe_q3_worker import host_fingerprints
+
+        serve_readiness_probe(host_fingerprints)
+        return
     if args[:1] == ['--supervise-attempt']:
         _, transport_root, attempt = args
         sys.path.insert(0, str(Path(transport_root)/'src'))
@@ -642,6 +682,9 @@ def main():
         return
     stop_sampling = threading.Event()
     if compute_sampling and profile.get('storage_limit') and not worker_only:
+        from trottertracks.rpe_pbs_attempt_control import ShutdownProgress
+
+        shutdown_progress = ShutdownProgress()
         implementation = sampler or storage
         storage_child_locks = getattr(implementation, 'storage_child_locks', lambda *locks: nullcontext())
         cleanup_on_completion = False
@@ -705,6 +748,7 @@ def main():
                 return stop_maintenance.is_set() or time.monotonic() >= self.deadline
 
         def maintain_storage():
+            shutdown_progress.mark('storage-cleanup', 'waiting')
             bind_storage_stop(stop_maintenance)
             try:
                 os.nice(10)
@@ -755,6 +799,7 @@ def main():
                         parts = sorted(p.parent for p in (directory.parents[1]/'independent-search/parts').glob('*/worker'))
                         spools.extend(part/'worker' for part in parts)
                     if cleanup_on_completion or measured:
+                        shutdown_progress.mark('storage-cleanup', 'reclaiming')
                         result = implementation.reclaim_from_measurement(maintenance_policy, measured,
                             spools=spools, cache_directories=storage.prefix_caches(profile),
                             pbs_runs=str(directory.parents[2]), du_timeout=COMPUTE_DU_TIMEOUT,
@@ -763,6 +808,7 @@ def main():
                                 'progress':lambda row: storage.atomic_json(Path(maintenance_policy['sample_path']),
                                                                            dict(epoch=time.time(),**row))}
                                if cleanup_on_completion else {}))
+                    shutdown_progress.mark('storage-cleanup', 'reclaim_returned')
                     if stop_maintenance.is_set():
                         break
                     if (cleanup_on_completion and result is not None and result.get('status') == 'CHECKED'
@@ -808,6 +854,7 @@ def main():
         initial_observation=SharedStorageObservation(initial_identity,stamp,warm_start=cleanup_on_completion)
 
         def sample_storage():
+            shutdown_progress.mark('storage-sample', 'waiting')
             bind_storage_stop(stop_sampling)
             try:
                 os.nice(5)
@@ -962,9 +1009,11 @@ def main():
                                 try:
                                     started = time.monotonic()
                                     options = {'joint_history': True} if joint_history_due.is_set() else {}
+                                    shutdown_progress.mark('storage-sample', 'measuring')
                                     with storage_child_locks(lock):
                                         result = sample_report(shared_policy, refresh=True, proactive=True,
                                                                measurement_only=True, du_timeout=sweep_timeout, **options)
+                                    shutdown_progress.mark('storage-sample', 'measurement_returned')
                                     if stop_sampling.is_set():
                                         break
                                     if result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
@@ -1030,7 +1079,8 @@ def main():
             maintenance_stop=stop_maintenance, draining=(lambda: drain_requested(directory,
                 shared_stop=profile['pbs'].get('file_assignment_shared_stop') is True))
                 if cleanup_on_completion else None,
-            pending_storage_groups=getattr(implementation, 'pending_storage_child_groups', None)))
+            pending_storage_groups=getattr(implementation, 'pending_storage_child_groups', None),
+            progress=shutdown_progress))
     if worker_only:
         # PBS's Linux keeper already uses this same subreaper mechanism. Put
         # it inside the worker subprocess so that the sampling parent remains

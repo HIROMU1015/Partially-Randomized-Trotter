@@ -1880,6 +1880,9 @@ class Worker:
         return state
 
     def _prepare_challenge_artifacts(self, challenges):
+        stop = getattr(self, '_native_readiness_stop', None)
+        if stop is not None and stop.is_set():
+            raise InterruptedError('Readiness stopped before artifact lookup')
         hashes=[]
         for assignment in challenges:
             if Preparation.is_preparation(assignment):hashes.extend(Preparation.missing_metadata_bundle_hashes(assignment,self.profile))
@@ -1887,6 +1890,8 @@ class Worker:
         if not hashes:return
         cache=worker_cache(self.profile)
         for sha in cache.missing(hashes):
+            if stop is not None and stop.is_set():
+                raise InterruptedError('Readiness stopped before artifact transfer')
             try:
                 blobs = self._post('/v1/artifacts/get', dict(hashes=[sha]))['blobs']
             except urllib.error.HTTPError as error:
@@ -1950,8 +1955,13 @@ class Worker:
                 failed[assignment['job_id']] = str(error)
             else:
                 ready.append(assignment)
-        result = (self._check_challenges(ready, report, runtime_cache=runtime_cache)
-                  if runtime_cache is not None else self._check_challenges(ready, report))
+        stop = getattr(self, '_native_readiness_stop', None)
+        if ready and stop is not None and os.environ.get('PBS_JOBID'):
+            result = PBSAttempt.run_readiness_probe(self.profile, ready, stop, batch=runtime_cache is not None,
+                cache=getattr(self, '_native_readiness_cache', None))
+        else:
+            result = (self._check_challenges(ready, report, runtime_cache=runtime_cache)
+                      if runtime_cache is not None else self._check_challenges(ready, report))
         result.setdefault('readiness_errors', {}).update(failed)
         return result
 
@@ -1965,7 +1975,8 @@ class Worker:
         return dict(result, readiness_seconds=checked_at-started), checked_at
 
     def _queue_readiness_publication(self, item, future):
-        if future.cancelled() or self.stop.is_set():
+        stop = getattr(self, '_native_readiness_stop', None)
+        if future.cancelled() or self.stop.is_set() or (stop is not None and stop.is_set()):
             return
         try:
             observations, checked_at = future.result()
@@ -2067,6 +2078,9 @@ class Worker:
         return self._check_readiness_batch(challenges, report)
 
     def _submit_native_readiness(self, challenges, report, *, failed=()):
+        stop = getattr(self, '_native_readiness_stop', None)
+        if stop is not None and stop.is_set():
+            return
         cache, pending = self._native_proofs, self._native_probes
         refresh = self._audit_readiness_refresh(report)
         # One metadata check per free slot; keep a replacement check in
@@ -2538,6 +2552,7 @@ class Worker:
                                                      thread_name_prefix='rpe-local-receipt')
         self._native_launch = ThreadPoolExecutor(max_workers=bound, thread_name_prefix='rpe-local-launch')
         self._native_readiness = ThreadPoolExecutor(max_workers=bound, thread_name_prefix='rpe-local-readiness')
+        self._native_readiness_stop = threading.Event()
         self._native_readiness_workers = bound
         self._native_receipts, self._native_launches, self._native_retired = {}, {}, set()
         self._native_proofs, self._native_probes = {}, {}
@@ -2653,6 +2668,8 @@ class Worker:
                          if hasattr(PBSAttempt, 'controller_rollover_part') else None)
         local_run = (PBSAttempt.local_controller_rollover_run()
                      if hasattr(PBSAttempt, 'local_controller_rollover_run') else None)
+        pbs_part = PBSAttempt.independent_worker_part(self.work) if os.environ.get('PBS_JOBID') else None
+        next_stop_check = 0.
         try:
             if type(self) is Worker and not once and not drain:
                 self._open_native_lanes()
@@ -2661,6 +2678,12 @@ class Worker:
                 if ((rollover_part is not None and PBSAttempt.controller_rollover_requested(rollover_part))
                         or (local_run is not None and PBSAttempt.local_controller_rollover_requested(local_run))):
                     break
+                if pbs_part is not None and not drain and time.monotonic() >= next_stop_check:
+                    next_stop_check = time.monotonic()+1
+                    drain = ((pbs_part/'STOP_REQUESTED.json').is_file()
+                             or (pbs_part.parent.parent/'STOP_REQUESTED.json').is_file())
+                if drain and (stop := getattr(self, '_native_readiness_stop', None)) is not None:
+                    stop.set()
                 acquire = not drain and not self.stop.is_set() and not (once and polled)
                 started = time.monotonic()
                 self.tick(acquire=acquire)
@@ -2679,16 +2702,21 @@ class Worker:
             self.close()
 
     def close(self):
+        if (stop := getattr(self, '_native_readiness_stop', None)) is not None:
+            stop.set()
         background = getattr(self, '_background_storage', None)
         if background is not None:
             background.close()
             self._background_storage = None
-        for name in ('_native_prefetch', '_native_pss_sampling', '_native_readiness', '_native_publication_lane',
+        for name in ('_native_prefetch', '_native_pss_sampling', '_native_publication_lane',
                      '_native_assignment_poll', '_native_launch', '_native_collection'):
             pool = getattr(self, name, None)
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
                 setattr(self, name, None)
+        if (pool := getattr(self, '_native_readiness', None)) is not None:
+            PBSAttempt.wait_readiness_shutdown(None, pool, self._native_probes)
+            self._native_readiness = None
         if cache := getattr(self, '_native_readiness_cache_directory', None):
             cache.cleanup()
             self._native_readiness_cache_directory = None

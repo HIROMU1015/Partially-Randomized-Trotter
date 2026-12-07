@@ -594,9 +594,9 @@ def storage_stopping():
             or _scoped_storage_child_pending(getattr(_storage_thread, 'locks', ())))
 
 
-def _maintenance_output(command, *, timeout=None, input=None, **kwargs):
+def _maintenance_output(command, *, timeout=None, input=None, stop_event=None, **kwargs):
     """Cancel only maintenance-owned reads or temporary builds, not workers."""
-    stop = getattr(_storage_thread, 'stop', None)
+    stop = stop_event if stop_event is not None else getattr(_storage_thread, 'stop', None)
     if stop is None and timeout is None:
         options = {} if input is None else dict(input=input)
         return subprocess.check_output(command, timeout=timeout, **options, **kwargs)
@@ -4061,12 +4061,21 @@ class BackgroundStorage:
         self.spools = spools
         self.caches = cache_directories
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='rpe-storage')
+        self.stop = threading.Event()
         self.sample = self.cleanup = None
         self.measured = None
         self.measured_at = float('-inf')
         self.cleanup_error = None
         self.cleanup_after = float('-inf')
         self.physical_pressure = False
+
+    def _run(self, operation, *args, **kwargs):
+        previous = getattr(_storage_thread, 'stop', None)
+        set_storage_stop_event(self.stop)
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            set_storage_stop_event(previous)
 
     def poll(self):
         now = time.monotonic()
@@ -4106,10 +4115,10 @@ class BackgroundStorage:
                 if (self.cleanup is None and (now >= self.cleanup_after or newly_low)
                         and (_cleanup_on_completion(self.policy)
                              or duplicate_reclaim_target(self.measured))):
-                    self.cleanup = self.pool.submit(reclaim_from_measurement, self.policy, self.measured,
+                    self.cleanup = self.pool.submit(self._run, reclaim_from_measurement, self.policy, self.measured,
                         spools=self.spools, cache_directories=self.caches, du_timeout=10)
         if self.sample is None and now-self.measured_at >= .8*SAMPLE_SECONDS:
-            self.sample = self.pool.submit(report, self.policy, spools=self.spools,
+            self.sample = self.pool.submit(self._run, report, self.policy, spools=self.spools,
                 cache_directories=self.caches, proactive=True, measurement_only=True, refresh=True,nonblocking=True)
         age=now-self.measured_at
         if self.measured is None:
@@ -4138,7 +4147,13 @@ class BackgroundStorage:
         return value
 
     def close(self):
-        self.pool.shutdown(wait=True, cancel_futures=True)
+        from .rpe_pbs_attempt_control import wait_optional_shutdown
+
+        self.stop.set()
+        running = {kind: (future,) for kind, future in (('sample', self.sample), ('cleanup', self.cleanup))
+                   if future is not None}
+        wait_optional_shutdown('background-storage', None, self.pool, running,
+                               pending_groups=pending_storage_child_groups)
 
 
 _Q3_RESULT_COPY_NAMES = ('RESULT.json', 'API_RETURN.json')

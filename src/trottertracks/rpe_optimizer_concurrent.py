@@ -9501,7 +9501,20 @@ class DistributedExecutor(ConcurrentExecutor):
             # Leave the RPC open while the old poller finishes in-flight
             # spool writes and relinquishes WORKER.lock. Nobody signals its
             # attempt supervisors.
-            worker.wait()
+            if os.environ.get('PBS_JOBID'):
+                from .rpe_pbs_attempt_control import ShutdownProgress, owned_shutdown_children
+
+                progress = ShutdownProgress()
+                progress.mark('controller', 'waiting_for_local_poller_handoff')
+                while True:
+                    try:
+                        worker.wait(timeout=2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        progress.report(lambda: [dict(role='queue-worker', pid=worker.pid),
+                                                 *owned_shutdown_children(worker.pid)])
+            else:
+                worker.wait()
             Q.atomic_json(self.run_dir/'distributed'/'LOCAL_WORKER_EXIT.json',
                           dict(pid=worker.pid, controller_pid=os.getpid(),
                                returncode=worker.returncode, reason='CONTROLLER_ROLLOVER'))

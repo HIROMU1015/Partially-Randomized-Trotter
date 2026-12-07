@@ -20,6 +20,7 @@ import time
 import uuid
 
 from . import rpe_q3_resources as Resources
+from . import rpe_pbs_attempt_control as PBSAttempt
 from .rpe_host_profiles import check_runtime_profile
 from .rpe_preparation_artifacts import worker_cache
 from .rpe_preparation_worker import missing_metadata_bundle_hashes
@@ -376,15 +377,12 @@ class AllocationWorker(Worker):
         super().close()
 
     def _close_readiness(self):
-        if getattr(self, 'readiness_thread', None) is not None:
-            self.readiness_stop.set()
-            self.readiness_thread.join()
-            self.readiness_thread = None
-        if getattr(self, 'readiness_pool', None) is not None:
-            # Pending readiness probes have no scientific owner. Do not
-            # run all queued probes during drain; running checks still finish.
-            self.readiness_pool.shutdown(wait=True, cancel_futures=True)
-            self.readiness_pool = None
+        if getattr(self, 'readiness_thread', None) is None and getattr(self, 'readiness_pool', None) is None:
+            return
+        if (stop := getattr(self, 'readiness_stop', None)) is not None:
+            stop.set()
+            PBSAttempt.wait_readiness_shutdown(self.readiness_thread, self.readiness_pool, self.readiness_running)
+            self.readiness_thread = self.readiness_pool = None
 
     def _close_collection(self):
         if getattr(self, 'collection', None) is not None:
@@ -442,9 +440,15 @@ class AllocationWorker(Worker):
         started = time.monotonic()
         job = challenge['job_id']
         try:
+            if self.readiness_stop.is_set():
+                raise InterruptedError('Readiness stopped before input verification')
             if kind == 'transfer':
                 self._prepare_challenge_artifacts([challenge])
-            checked = host_fingerprints(self.profile, [challenge])
+            if os.environ.get('PBS_JOBID'):
+                checked = PBSAttempt.run_readiness_probe(self.profile, [challenge], self.readiness_stop,
+                    launcher=os.environ.get('RPE_PBS_OPERATIONAL_LAUNCHER'))
+            else:
+                checked = host_fingerprints(self.profile, [challenge])
             proof = checked['host_fingerprints'].get(job)
             error = checked['readiness_errors'].get(job)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
@@ -459,6 +463,9 @@ class AllocationWorker(Worker):
                                   for job, (_, kind, future) in self.readiness_running.items()}
 
     def _poll_readiness(self, report, accepting):
+        if self.readiness_stop.is_set():
+            return dict(host_fingerprints={}, readiness_errors={}, readiness_checked_monotonic={},
+                        pbs_cached_challenges={})
         with self.readiness_lock:
             self.readiness_offer = report['slots'], accepting
             self._advance_readiness(report['slots'], accepting and self.accepting())
@@ -511,6 +518,8 @@ class AllocationWorker(Worker):
         cache = worker_cache(self.profile)
         started = {}
         for job, (key, challenge, _) in self.readiness_pending.items():
+            if self.readiness_stop.is_set():
+                break
             if len(self.readiness_running) >= limit:
                 break
             if job in self.readiness_ready or job in self.readiness_running or (job, key) in self.readiness_retry:
@@ -536,6 +545,8 @@ class AllocationWorker(Worker):
             event(self.profile, 'PBS_READINESS_STARTED', jobs=started, pending=len(self.readiness_pending))
 
     def _readiness_delivered(self, response):
+        if self.readiness_stop.is_set():
+            return
         with self.readiness_lock:
             self._apply_readiness_response(response)
 
@@ -628,6 +639,8 @@ class AllocationWorker(Worker):
             self.exit_reason = self.exit_reason or 'CONTROLLER_STOP_DRAIN'
         elif not self.draining and type(control.get('pause')) is bool:
             self.paused=control['pause']
+        if self.draining and (stop := getattr(self, 'readiness_stop', None)) is not None:
+            stop.set()
 
     def heartbeat(self, *, state=None, force=False):
         now = time.monotonic()
@@ -731,9 +744,12 @@ class AllocationWorker(Worker):
                 self.exit_reason = 'ALLOCATION_WALLTIME_END'
         finally:
             self.draining = True
+            if (stop := getattr(self, 'readiness_stop', None)) is not None:
+                stop.set()
             if getattr(self, 'offline_search', None) is not None:
                 self.offline_search.request_stop()
             self._close_collection()
+            self._close_readiness()
             self.heartbeat(state='EXITED', force=True)
             # No signal is sent to a scientific child; PBS owns the remaining
             # allocation lifetime. Original receipts/UNKNOWN policy is retained.

@@ -1280,7 +1280,7 @@ def test_sampling_survives_worker_child_drain(monkeypatch):
     assert calls and stop.is_set()
     waited=[]
     def waitpid(pid,flags):
-        assert (pid,flags)==(-1,0)
+        assert (pid,flags)==(-1,os.WNOHANG)
         if waited:raise ChildProcessError
         waited.append(123);return (123,0)
     monkeypatch.setattr(launcher.os,'waitpid',waitpid)
@@ -1363,7 +1363,7 @@ def test_sampler_parent_waits_for_detached_child_after_abrupt_worker_exit(tmp_pa
           'stop=threading.Event()\n'
           'assert launcher.run_sampled_worker(Path('+repr(str(fake))+'),Path("unused"),[],stop)==7\n'
           'assert stop.is_set() and Path('+repr(str(marker))+').read_text()=="done"\n')
-    env=dict(os.environ,PYTHONPATH=str(ROOT/'scripts'))
+    env=dict(os.environ,PYTHONPATH=os.pathsep.join(map(str,(ROOT/'scripts',ROOT/'src'))))
     subprocess.run([sys.executable,'-B','-c',code],env=env,check=True,timeout=10)
 
 

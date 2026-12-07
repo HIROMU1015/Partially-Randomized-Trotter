@@ -14,6 +14,8 @@ Q3_TRANSPORT = 'trottertracks/_collection_q3_worker.py'
 PREPARATION = 'trottertracks/_pipeline_pbs_preparation_batch.py'
 COMMON_MODULES = {
     'trottertracks/rpe_pbs_offline.py': 'rpe_pbs_offline.py',
+    'trottertracks/rpe_pbs_attempt_control.py': 'rpe_pbs_attempt_control.py',
+    'trottertracks/rpe_process_tags.py': 'rpe_process_tags.py',
     'trottertracks/_pbs_storage_report.py': 'rpe_worker_storage.py',
     'trottertracks/_pipeline_preparation_artifacts.py': 'rpe_preparation_artifacts.py',
 }
@@ -42,6 +44,8 @@ def build(base, base_sha256, output_directory, python):
                 write(target, item, (ROOT/'src/trottertracks'/COMMON_MODULES[item]).read_bytes())
             elif item not in ('__main__.py', PREPARATION):
                 write(target, item, source.read(item))
+        for item in sorted(COMMON_MODULES.keys() - set(source.namelist())):
+            write(target, item, (ROOT/'src/trottertracks'/COMMON_MODULES[item]).read_bytes())
         write(target, '__main__.py', (ROOT/'scripts/run_rpe_pbs_storage_worker.py').read_bytes())
         write(target, PREPARATION, (ROOT/'src/trottertracks/rpe_pbs_preparation_batch.py').read_bytes())
     content = result.getvalue()

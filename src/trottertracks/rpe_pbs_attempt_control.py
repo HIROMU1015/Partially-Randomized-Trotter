@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
+import threading
 import time
 
 from .rpe_process_tags import remains as process_tag_remains
@@ -23,6 +25,144 @@ LOCAL_CONTROLLER_HANDOFF = 'LOCAL_CONTROLLER_HANDOFF'
 CONTROLLER_QUEUE_BUSY_EXIT = 75
 STOP_GRACE_SECONDS = 10
 ATTEMPT_ENV = 'RPE_PBS_ATTEMPT_OWNER'
+SHUTDOWN_POLL_SECONDS = .2
+
+
+class ShutdownProgress:
+    """Report an outstanding stop using in-memory progress and owned children."""
+    def __init__(self):
+        self.next_report = time.monotonic()+5
+        self.stages = {}
+
+    def mark(self, role, stage):
+        self.stages[role] = dict(stage=stage, last_progress_epoch=time.time())
+
+    def report(self, waiting):
+        now = time.monotonic()
+        if now < self.next_report:
+            return
+        self.next_report = now+30
+        try:
+            row = dict(stamp(), event='PBS_SHUTDOWN_WAIT', pbs_job_id=os.environ.get('PBS_JOBID'),
+                       pid=os.getpid(), stages=self.stages.copy(), waiting=waiting())
+            print(json.dumps(row, sort_keys=True), file=sys.stderr, flush=True)
+        except OSError:
+            pass  # Diagnostic output never decides whether an owner has exited.
+
+
+def owned_shutdown_children(pid):
+    """Collect only this launcher's descendants, without reading the shared spool."""
+    waiting = []
+    parents = [pid]
+    seen = set()
+    for parent in parents:
+        for task in Path(f'/proc/{parent}/task').glob('[0-9]*'):
+            try:
+                children = (task/'children').read_text().split()
+            except OSError:
+                continue
+            for child in map(int, children):
+                if child in seen:
+                    continue
+                seen.add(child)
+                parents.append(child)
+                path = Path(f'/proc/{child}')
+                try:
+                    fields = (path/'stat').read_text().rsplit(')', 1)[1].split()
+                    state, cpu_ticks = fields[0], int(fields[11])+int(fields[12])
+                    args = (path/'cmdline').read_bytes().split(b'\0')
+                    command = (path/'comm').read_text().strip()
+                except (OSError, IndexError, ValueError):
+                    continue
+                role = next((role for marker, role in (
+                    (b'--readiness-probe', 'readiness-probe'),
+                    (b'--supervise-attempt', 'attempt-supervisor'),
+                    (b'--worker-only', 'allocation-worker'),
+                ) if marker in args), command)
+                if role == command:
+                    role = next((role for name, role in (
+                        (b'run_rpe_pbs_controller.py', 'controller'),
+                        (b'run_rpe_q3_worker.py', 'queue-worker'),
+                        (b'run_rpe_preparation_job.py', 'preparation'),
+                        (b'run_rpe_optimizer_q3_job.py', 'Q3'),
+                    ) if any(arg.endswith(b'/'+name) for arg in args)), command)
+                waiting.append(dict(pid=child, parent_pid=parent, role=role, state=state, cpu_ticks=cpu_ticks))
+    return waiting
+
+
+def serve_readiness_probe(fingerprints):
+    """One owned, metadata-only check, with the existing scratch observation cache."""
+    request = json.load(sys.stdin)
+    options = {}
+    if request.get('batch'):
+        from .rpe_plan_readiness import RuntimeProbeBatch
+        options['runtime_cache'] = RuntimeProbeBatch()
+    if request.get('cache'):
+        from .rpe_readiness_io import ReadinessObservationCache
+        options['readiness_cache'] = ReadinessObservationCache(request['cache'])
+    result = fingerprints(request['profile'], request['challenges'], **options)
+    print(json.dumps(result, allow_nan=False))
+
+
+def _readiness_storage():
+    if '.pyz/' in __file__:
+        from . import _pbs_storage_report as storage
+    else:
+        from . import rpe_worker_storage as storage
+    return storage
+
+
+def run_readiness_probe(profile, challenges, stop, *, cache=None, batch=False, launcher=None):
+    if launcher is None:
+        entry = Path(__file__).resolve().parents[2]/'scripts/run_rpe_q3_worker.py'
+        command = [sys.executable, '-B', str(entry), '--readiness-probe']
+    else:
+        command = [sys.executable, '-B', str(launcher), '--readiness-probe',
+                   os.environ['RPE_PBS_TRANSPORT_ROOT']]
+    request = dict(profile=profile, challenges=challenges, batch=batch,
+                   cache=str(cache.directory) if cache is not None else None)
+    return json.loads(_readiness_storage()._maintenance_output(command, stop_event=stop,
+        input=json.dumps(request, allow_nan=False).encode(), stderr=subprocess.PIPE))
+
+
+def wait_optional_shutdown(role, thread, pool, running, *, pending_groups):
+    """Drain optional checks in bounded intervals with real ownership retained."""
+    progress = ShutdownProgress()
+    progress.mark(role, 'stop_requested')
+    for entry in running.copy().values():
+        entry[-1].cancel()
+    previous = None
+    while True:
+        live = [job for job, data in running.copy().items() if not data[-1].done()]
+        refill = thread is not None and thread.is_alive()
+        if not live and not refill:
+            break
+        current = (frozenset(live), refill)
+        if previous is not None and previous != current:
+            progress.mark(role, 'operation_finished')
+        previous = current
+        progress.report(lambda: [dict(role=role, pid=os.getpid(), operations=live,
+                                      tid=thread.native_id if refill else None),
+                                 *owned_shutdown_children(os.getpid())])
+        if refill:
+            thread.join(timeout=SHUTDOWN_POLL_SECONDS)
+        else:
+            time.sleep(SHUTDOWN_POLL_SECONDS)
+    if pool is not None:
+        # A Future can be done before its publication callback returns.
+        closer = threading.Thread(target=pool.shutdown, kwargs=dict(wait=True, cancel_futures=True))
+        closer.start()
+        while closer.is_alive():
+            closer.join(timeout=SHUTDOWN_POLL_SECONDS)
+            progress.report(lambda: [dict(role=role, stage='closing_pool', pid=os.getpid(), tid=closer.native_id)])
+    while pending_groups():
+        progress.report(lambda: [dict(role=role, process_group=group) for group in sorted(pending_groups())])
+        time.sleep(SHUTDOWN_POLL_SECONDS)
+
+
+def wait_readiness_shutdown(thread, pool, running):
+    wait_optional_shutdown('readiness', thread, pool, running,
+                           pending_groups=_readiness_storage().pending_storage_child_groups)
 
 
 class AttemptStopped(Exception):
@@ -40,6 +180,18 @@ def controller_rollover_part():
     """Only a controller launched by the owning independent PBS gateway."""
     directory = os.environ.get(CONTROLLER_ROLLOVER_ENV)
     return Path(directory) if directory else None
+
+
+def independent_worker_part(spool):
+    """Resolve the native spool's independent part even for fixed controllers."""
+    part = controller_rollover_part()
+    if part is not None and spool == part/'worker':
+        return part
+    candidate = spool.parent
+    if (spool.name == 'worker' and candidate.parent.name == 'parts'
+            and candidate.parent.parent.name == 'independent-search'):
+        return candidate
+    return None
 
 
 def local_controller_rollover_run():
@@ -139,13 +291,8 @@ def before_phased_q3_launch(attempt, owner, write_once):
     if not owner or not owner.get('allocation_dir'):
         return
     allocation = Path(owner['allocation_dir'])
-    part = controller_rollover_part()
     # The detached supervisor must only read the independent RUN it belongs to.
-    if part is None or not attempt.is_relative_to(part/'worker'):
-        spool = attempt.parent.parent
-        candidate = spool.parent
-        part = (candidate if spool.name == 'worker' and candidate.parent.name == 'parts'
-                and candidate.parent.parent.name == 'independent-search' else None)
+    part = independent_worker_part(attempt.parent.parent)
     control = read(allocation/'CONTROL.json')
     stopped = isinstance(control, dict) and control.get('stop') is True
     if part is not None and not stopped:
