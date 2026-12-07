@@ -157,7 +157,8 @@ def run(request, output, mode):
         (package/'__init__.py').touch()
         (package/'rpe_q3_worker.py').write_text(
             'def validate_assignment(profile, assignment):\n'
-            '    return dict(assignment["request"], hchain_input_cache=profile["artifact_cache_directory"])\n')
+            '    assert "hchain_input_cache" not in assignment["request"]\n'
+            '    return dict(assignment["request"])\n')
         fixed_commit = artifacts['H6_INLINE_STORAGE_ADAPTER']
         git = tmp_path/'git'
         git.write_text('#!/bin/sh\n[ "$*" = "rev-parse HEAD" ] && printf "%s\\n" ' + fixed_commit + '\n')
@@ -171,8 +172,9 @@ def run(request, output, mode):
             artifact_cache_directory=str(cache), adapter_root=str(tmp_path), route_views={},
             adapter_manifest=dict(commit=fixed_commit, files=manifest))))
         assignment = tmp_path/'ASSIGNMENT.json'
-        assignment.write_text(json.dumps(dict(job_id='case', request=value, source_manifest=dict(commit=fixed_commit),
-                                              request_sha256=hashlib.sha256(original).hexdigest())))
+        unresolved = {key: item for key, item in value.items() if key != 'hchain_input_cache'}
+        assignment.write_text(json.dumps(dict(job_id='case', request=unresolved, source_manifest=dict(commit=fixed_commit),
+            request_sha256=hashlib.sha256(json.dumps(unresolved).encode()).hexdigest())))
         assignment_bytes = assignment.read_bytes()
         check = tmp_path/'check'
         checked = subprocess.run([sys.executable, '-B', str(ROOT/'scripts/check_rpe_q3_host_readiness.py'),
@@ -196,7 +198,7 @@ def run(request, output, mode):
         legacy = json.loads(profile.read_text())
         legacy['adapter_manifest']['files']['scripts/run_rpe_optimizer_q3_job.py'] = hashlib.sha256(entry.read_bytes()).hexdigest()
         profile.write_text(json.dumps(legacy))
-        legacy_request = dict(value, route=dict(value['route']))
+        legacy_request = dict(unresolved, route=dict(unresolved['route']))
         legacy_request['route'].pop('input_storage')
         legacy_request['route']['configurations'] = {'case': inline}
         previous = json.loads(assignment.read_text())

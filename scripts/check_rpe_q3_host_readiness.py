@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import runpy
 import subprocess
 import sys
 import time
@@ -88,6 +89,11 @@ def main():
         if Path(module.__file__).resolve() != root / 'src/trottertracks/rpe_q3_worker.py':
             raise ValueError('Worker validation module is outside fixed SOURCE')
         request = module.validate_assignment(profile, assignment)
+        if request['route'].get('input_storage') == 'HCHAIN_Q3_CAS_V1':
+            # Older fixed workers validate the assignment but do not resolve
+            # transport references. Bind the cache only after that validation.
+            artifacts = Path(__file__).resolve().parents[1]/'src/trottertracks/rpe_preparation_artifacts.py'
+            request = runpy.run_path(str(artifacts))['resolve_hchain_q3'](request, profile)
         resolved = output / 'RESOLVED_REQUEST.json'
         resolved.write_text(json.dumps(request, indent=2, ensure_ascii=False) + '\n')
         result.update(route=request['route'], execution_profile=request.get('execution_profile'),
