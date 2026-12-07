@@ -159,14 +159,14 @@ def test_scoped_pbs_policy_preserves_workload_sizes_and_uses_dynamic_q3(previous
         for stage in SCOPED_BATCH_SIZES])
     profile['preparation_profiles'].append(dict(provider='PF_SIGNALS', profile=dict(task_cpu_count=8)))
     distributed = dict(pbs=dict(workers=[dict(profile=profile)]))
-    offline = dict(mode='independent', memory_bytes_per_task=123)
+    offline = dict(mode='independent', memory_bytes_per_task=123, node_q3_cpu_learning=False)
     apply_new_scoped_pbs_policy(distributed, offline)
     assert distributed['hchain_cas_inputs'] is True and distributed['hchain_compressed_proof'] is True
     assert all(distributed[key] is True for key in (
         'work_conserving_search', 'pbs_ready_buffer', 'pbs_q3_memory_backfill', 'common_preparation_priority',
         'finish_small_scaled_points'))
     assert profile['storage_limit'] == dict(limit_bytes=5000, roots=['/fixed/runs'], reclaim_ended_provider_sources=True)
-    assert offline['node_q3_cpu_learning'] is True and offline['memory_bytes_per_task'] == 123
+    assert offline == dict(mode='independent', memory_bytes_per_task=123)
     assert profile['dp_workers'] == initial_width and profile['q3_cpu_policy'] == {'measurements': measurements}
     assert 'task_cpu_count' not in profile
     assert runtime_cpu_footprint(profile) == initial_width

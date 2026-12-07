@@ -886,6 +886,7 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
     from copy import deepcopy
     from trottertracks import rpe_pbs_offline as offline
     plan = independent_fixture(tmp_path/'run')
+    plan['settings']['node_q3_cpu_learning'] = False
     unit = offline.pbs_units(plan)[0]
     fixed = offline.restrict_round(plan, offline.unit_members(plan, unit))
     fixed['hchain'] = {'case_ids':['fixed-case']}
@@ -928,6 +929,36 @@ def test_hchain_resume_selects_new_adapter_without_changing_fixed_package(tmp_pa
     atomic(path/'ROUND.json', changed)
     with pytest.raises(ValueError,match='part inputs changed'):
         search._start_part(path,unit,1)
+
+
+@pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
+def test_scoped_pbs_uses_automatic_q3_cpu_without_a_plan_option(tmp_path, system):
+    from trottertracks import rpe_pbs_offline as offline
+
+    plan = independent_fixture(tmp_path/'run')
+    plan['problem']['problem'] = {'system': system}
+    plan['round']['hchain'] = {'provider_source': {'commit': 'c'*40}}
+    for block in plan['parts']:
+        block.update(owner='pbs', case_ids=[block['id']])
+    profile = dict(host_id='pbs0', slots=4, dp_workers=2, pbs={'library_threads': 1},
+                   q3_cpu_policy={'classes': {'FULL_PF:4': 4}, 'from_dp_workers': 7, 'measurements': {}})
+    unit = offline.pbs_units(plan)[0]
+    path = tmp_path/'part'
+    _, before_learning = offline.part_documents(plan, unit, profile, path)
+    assert before_learning['executor']['distributed']['local_worker']['q3_cpu_policy'] == profile['q3_cpu_policy']
+
+    plan['round']['executor']['distributed']['pbs'] = {'workers': [dict(profile={
+        'q3_cpu_policy': {'independent_auto': True}})]}
+    _, new = offline.part_documents(plan, unit, profile, path)
+    worker = new['executor']['distributed']['local_worker']
+    assert worker['q3_cpu_policy'] == {'independent_auto': True, 'measurements': {}}
+    assert worker['dp_workers'] == 2
+    _, threaded = offline.part_documents(plan, unit, dict(profile, library_threads=2), path)
+    assert threaded['executor']['distributed']['local_worker']['q3_cpu_policy'] == profile['q3_cpu_policy']
+
+    plan['settings']['node_q3_cpu_learning'] = False
+    _, old = offline.part_documents(plan, unit, profile, path)
+    assert old['executor']['distributed']['local_worker']['q3_cpu_policy'] == profile['q3_cpu_policy']
 
 
 @pytest.mark.parametrize('system', ['H2','H4','H6','H8'])
@@ -2862,6 +2893,7 @@ def test_q3_storage_release_only_rebinds_the_selected_adapter(tmp_path, monkeypa
     fixed = offline.restrict_round(plan, offline.unit_members(plan, unit))
     if system == 'H6':
         fixed['hchain'] = plan['round']['hchain'] = {'case_ids': ['fixed-case']}
+        plan['settings']['node_q3_cpu_learning'] = False
         fixed['executor']['distributed']['hchain_compressed_proof'] = True
         monkeypatch.setattr(offline, 'restrict_round', lambda *_: deepcopy(fixed))
 
@@ -2938,6 +2970,8 @@ def test_independent_common_hchain_start_selects_only_sibling_peer_resources(tmp
     fixed=O.restrict_round(plan,O.unit_members(plan,unit))
     fixed['hchain']={'case_ids':['fixed-case']}
     plan['round']['hchain']={'case_ids':['fixed-case']}
+    plan['round']['executor']['distributed']['pbs'] = {'workers': [dict(profile={
+        'q3_cpu_policy': {'independent_auto': True}})]}
     monkeypatch.setattr(O,'restrict_round',lambda *_:deepcopy(fixed))
     path=tmp_path/'independent-search/parts'/unit['id'];path.mkdir(parents=True)
     profile=dict(host_id='pbs0',slots=4,dp_workers=2,root='/fixed',slot_policy={},
@@ -2945,6 +2979,7 @@ def test_independent_common_hchain_start_selects_only_sibling_peer_resources(tmp
     O.select_common_controller(profile)
     search=object.__new__(O.OfflineSearch)
     search.plan=plan;search.profile=profile;search.independent=True;search.claim=None;search.slots=4
+    search.directory = path.parent.parent
     search._entry=lambda:tmp_path/'old/scripts/run_rpe_schedule_search.py'
     search._recover_fixed_input_failure=lambda *_:None
     search._controller_command=lambda _:['artificial']
@@ -2954,6 +2989,7 @@ def test_independent_common_hchain_start_selects_only_sibling_peer_resources(tmp
     assert search._start_part(path,unit,4)
     assert json.loads(calls[0]['RPE_PBS_PEER_RESOURCE_PARTS'])==[u['id'] for u in units[1:]]
     assert calls[0]['RPE_PBS_INDEPENDENT_PREPARATION']=='1'
+    assert Path(calls[0]['RPE_NODE_Q3_CPU_DB']).is_file()
     assert 'RPE_PBS_PEER_RESOURCE_PARTS' not in read(path/'ROUND.json')['executor']['distributed']['local_worker']
 
 

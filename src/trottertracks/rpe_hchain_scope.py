@@ -83,6 +83,8 @@ def new_scoped_pbs_profile(round_path, settings, offline):
     """Register a verified fixed PLAN for a new common independent search."""
     if offline.get('mode') != 'independent':
         raise ValueError('The shared scoped PBS policy requires an independent RUN')
+    offline = dict(offline)
+    offline.pop('node_q3_cpu_learning', None)
     return dict(entry='method', round=str(round_path), new_scoped_pbs_policy=True,
                 hchain=dict(settings, pbs_offline_search=offline, batch_sizes=dict(SCOPED_BATCH_SIZES)))
 
@@ -117,7 +119,7 @@ def apply_new_scoped_pbs_policy(distributed, offline):
     for key in ('work_conserving_search', 'pbs_ready_buffer', 'pbs_q3_memory_backfill',
                 'common_preparation_priority', 'finish_small_scaled_points'):
         distributed.setdefault(key, True)
-    offline['node_q3_cpu_learning'] = True
+    offline.pop('node_q3_cpu_learning', None)
     pbs = distributed['pbs']
     for worker in pbs['workers']:
         profile = worker['profile']
@@ -312,7 +314,12 @@ def resolve(config, requested):
             raise ValueError('Matched PR prices require the Q3-first exploratory scope')
         from .rpe_release_registry import common_worker_policy
         policy = common_worker_policy(config.get("release_worker_policy"))
+        new_pbs_run = (config.get('new_scoped_pbs_policy') is True
+                       and requested['action'] in ('preview', 'prepare', 'start'))
         if settings.get("pbs_nodes", 0) > 0 and "pbs_offline_search" in policy:
+            if new_pbs_run:
+                settings.get('pbs_offline_search', {}).pop('node_q3_cpu_learning', None)
+                policy['pbs_offline_search'].pop('node_q3_cpu_learning', None)
             if "pbs_offline_search" in settings and settings["pbs_offline_search"] != policy["pbs_offline_search"]:
                 raise ValueError("Conflicting independent PBS deployment settings")
             settings["pbs_offline_search"] = policy["pbs_offline_search"]
@@ -365,7 +372,7 @@ def resolve(config, requested):
             from .rpe_run_hosts import select_non_pbs_hosts
             settings.pop("pbs_offline_search", None)
             select_non_pbs_hosts(distributed, host_ids)
-        if uses_pbs and config.get('new_scoped_pbs_policy') is True and requested['action'] in ('preview', 'prepare', 'start'):
+        if uses_pbs and new_pbs_run:
             apply_new_scoped_pbs_policy(distributed, settings['pbs_offline_search'])
             spec.setdefault('max_steps_per_method', None)
             settings['common_price_registration'] = True

@@ -48,7 +48,7 @@ def test_h2_independent_pbs_profile(tmp_path, monkeypatch):
                                     provider_contract=dict(startup_source_files=[source.name]))))
     template.write_text(json.dumps(dict(executor=dict(scheduler="concurrent"), max_new_q3_per_method=dict(PR_DF=1))))
     offline = dict(mode="independent", code_root="/synthetic/compute")
-    settings.write_text(json.dumps(offline))
+    settings.write_text(json.dumps(dict(offline, node_q3_cpu_learning=False)))
     profile = backend.deployment_profile(plan, tmp_path, template, settings)["hchain_profiles"]["H2"]
     assert profile["new_scoped_pbs_policy"] is True
     assert profile["hchain"]["pbs_nodes"] == 1 and profile["hchain"]["pbs_offline_search"] == offline
@@ -233,6 +233,7 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     from trottertracks import rpe_local0_search as central
     from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
     from trottertracks.rpe_hchain_mapper import restore_worker_cases
+    from trottertracks.rpe_pbs_offline import part_documents, pbs_units, prepare_plan
     from trottertracks.rpe_scaled_shots import allocation_menu
     from test_rpe_hchain_normal_entry import pool, transport
     import run_rpe_hchain_round as runner
@@ -256,7 +257,8 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     pbs["workers"] = pbs["workers"][:1]
     pbs["workers"][0]['profile'].update(dp_workers=7, task_cpu_count=8)
     template = tmp_path / "ROUND.json"
-    central.write(template, dict(executor=dict(scheduler="concurrent", distributed=transport(pbs)),
+    central.write(template, dict(round_id='synthetic-h2',
+                                 executor=dict(scheduler="concurrent", distributed=transport(pbs)),
                                  max_new_q3_per_method={m: 0 for m in scope["methods"]}))
     config = dict(state_directory=str(tmp_path / "state"), code_root=str(ROOT), python=sys.executable,
                   code_source="test", computation_source="test",
@@ -271,11 +273,25 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     assert spec['hchain']['parallel_price_axes'] is True
     transport_settings = spec['executor']['distributed']
     assert transport_settings['hchain_cas_inputs'] is True and transport_settings['hchain_compressed_proof'] is True
-    assert spec['hchain']['pbs_offline_search']['node_q3_cpu_learning'] is True
+    assert 'node_q3_cpu_learning' not in spec['hchain']['pbs_offline_search']
     worker_profile = transport_settings['pbs']['workers'][0]['profile']
     assert worker_profile['dp_workers'] == 2 and 'task_cpu_count' not in worker_profile
     assert central.load(template)['executor']['distributed']['pbs']['workers'][0]['profile']['task_cpu_count'] == 8
     assert 'node_q3_cpu_learning' not in offline
+    start_profile = dict(config['hchain_profiles']['H2'], release_worker_policy={
+        'pbs_offline_search': dict(offline, node_q3_cpu_learning=False)})
+    problem, start_spec, _ = central.resolve(start_profile, {
+        'action': 'prepare', 'scope': {'system': 'H2'}})
+    central.write(tmp_path/'PROBLEM.json', problem)
+    central.write(tmp_path/'APPLIED_SCOPE.json', {'run_id': 'synthetic-h2', 'scope': {}})
+    partition_settings = dict(start_spec['hchain']['pbs_offline_search'], interpreter=sys.executable,
+                              source='a'*40, node_q3_cpu_learning=False)
+    partition = prepare_plan(tmp_path, partition_settings, round_spec=start_spec)
+    assert 'node_q3_cpu_learning' not in partition['settings']
+    profile = start_spec['executor']['distributed']['pbs']['workers'][0]['profile']
+    _, child = part_documents(partition, pbs_units(partition)[0], profile, tmp_path/'part')
+    assert child['executor']['distributed']['local_worker']['q3_cpu_policy']['independent_auto'] is True
+
     assert spec['max_steps_per_method'] is None
     assert preview['applied']['search']['max_steps_per_method'] is None
     older_profile = dict(config['hchain_profiles']['H2'], new_scoped_pbs_policy=False)

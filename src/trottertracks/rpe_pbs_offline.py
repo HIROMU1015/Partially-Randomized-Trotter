@@ -657,7 +657,7 @@ def prepare_plan(run, settings, *, round_spec=None):
         setup.setdefault('common_controller', distributed.get('pbs_common_controller', True))
         pbs_only = (hchain or setup.get('file_assignment_pbs_only') is True) and not distributed.get('local_worker') and not (
             (distributed.get('relay') or {}).get('workers'))
-        if pbs_only:
+        if pbs_only and not hchain:
             setup.setdefault('node_q3_cpu_learning', True)
         if not parts or len(parts) < 2 and not pbs_only:
             return None  # No disjoint split; use the ordinary shared queue.
@@ -666,6 +666,11 @@ def prepare_plan(run, settings, *, round_spec=None):
             bind_file_assignment_parent(run, round_spec, pbs)
         if hchain and not pbs.get('workers'):
             raise ValueError('Independent H-chain search requires PBS worker profiles')
+        if hchain and pbs_only:
+            setup.pop('node_q3_cpu_learning', None)
+            for worker in pbs['workers']:
+                profile = worker['profile']
+                profile['q3_cpu_policy'] = dict(profile.get('q3_cpu_policy') or {}, independent_auto=True)
         pbs_cpu = (pbs.get('resources') or {}).get('ncpus',0)*len(pbs.get('workers',[]))
         local = distributed.get('local_worker') or {}
         other_cpu = (local.get('slot_policy') or {}).get('resource_limits',{}).get('cpu_count',0)
@@ -1199,8 +1204,20 @@ def part_documents(plan, part, profile, path):
             if isinstance(rule, dict) and isinstance(rule.get('profile'), dict):
                 rule['profile']['host_id'] = 'local'
         spec.pop('release_worker_policy', None)
-        if settings.get('node_q3_cpu_learning') is True and (profile.get('pbs') or {}).get('library_threads', 1) == 1:
-            selected.setdefault('q3_cpu_policy', {})['independent_auto'] = True
+        # Read the new plan's generated policy from its fixed ROUND. A RUN
+        # predating CPU learning can also lack the old option.
+        fixed_pbs = (plan['round']['executor'].get('distributed') or {}).get('pbs') or {}
+        automatic_scoped_q3 = (spec.get('hchain') and 'node_q3_cpu_learning' not in settings
+                               and any((worker['profile'].get('q3_cpu_policy') or {}).get('independent_auto') is True
+                                       for worker in fixed_pbs.get('workers', ())))
+        legacy_auto = settings.get('node_q3_cpu_learning') is True
+        threads = (profile.get('pbs') or {}).get('library_threads', 1)
+        if threads == 1 and (legacy_auto or (automatic_scoped_q3 and profile.get('library_threads', 1) == 1)):
+            cpu = dict(selected.get('q3_cpu_policy') or {}, independent_auto=True)
+            if automatic_scoped_q3:
+                cpu.pop('classes', None)
+                cpu.pop('from_dp_workers', None)
+            selected['q3_cpu_policy'] = cpu
     selected.update(host_id='local', work_dir=str(path/'worker'),
                     prefix_cache_directory=str(path.parent/'dp-cache'),
                     artifact_cache_directory=str(path.parent/'artifacts'),
