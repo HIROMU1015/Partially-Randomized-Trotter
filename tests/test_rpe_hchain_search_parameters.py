@@ -41,6 +41,17 @@ def test_new_profile_can_share_preparation_python_without_changing_q3_or_blas():
     assert profile['interpreter'] == '/pbs/q3/bin/python'
     assert distributed['preparation_profiles']['worker'] == profile
 
+    pin_scoped_pbs_runtime(distributed, Path('/pbs/new'), {'commit': 'prep'}, {'commit': 'q3'},
+                           q3_python=Path('/pbs/unified/bin/python'))
+    assert profile['interpreter'] == '/pbs/unified/bin/python'
+    assert distributed['preparation_profiles']['worker']['interpreter'] == profile['interpreter']
+    assert scoped['profile']['interpreter'] == '/pbs/common/bin/python'
+    assert scoped['profile']['openblas_coretype'] == 'HASWELL'
+    assert legacy['profile']['interpreter'] == '/pbs/legacy/bin/python'
+    with pytest.raises(ValueError, match='Q3 Python must be an absolute'):
+        pin_scoped_pbs_runtime(distributed, Path('/pbs/new'), {'commit': 'prep'}, {'commit': 'q3'},
+                               q3_python=Path('relative/python'))
+
 
 def test_legacy_h2_mk_plan_keeps_all_fixed_case_ids_including_the_longest():
     from trottertracks.rpe_hchain_mapper import shorter_case

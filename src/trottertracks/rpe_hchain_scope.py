@@ -117,10 +117,12 @@ def scoped_pbs_placement(distributed, pbs_round):
 
 
 def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest, *,
-                           preparation_python=None, preparation_openblas_core=None):
+                           preparation_python=None, preparation_openblas_core=None, q3_python=None):
     """Record the same controller and adapter release in each worker placement."""
     if preparation_python is not None and not Path(preparation_python).is_absolute():
         raise ValueError('Preparation Python must be an absolute compute-node path')
+    if q3_python is not None and not Path(q3_python).is_absolute():
+        raise ValueError('Q3 Python must be an absolute compute-node path')
     distributed.pop('pbs_pinned_settings', None)
     pbs = distributed['pbs']
     pbs.update(transport_root=str(root), transport_source=q3_manifest['commit'])
@@ -138,6 +140,8 @@ def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest,
                 if preparation_openblas_core is not None:
                     stage['openblas_coretype'] = preparation_openblas_core
         profile.update(adapter_root=str(root), adapter_manifest=q3_manifest, route_profiles=[])
+        if q3_python is not None:
+            profile['interpreter'] = str(q3_python)
         profiles[worker['host_id']] = deepcopy(profile)
 
 

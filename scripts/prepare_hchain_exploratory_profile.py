@@ -87,7 +87,7 @@ def with_search_parameters(plan, choices, *, provider_settings=None):
 
 def prepare(prior, directory, remote_plan, remote_transport, *, search_parameters=None,
             signal_mode=None, spectral_tail=None, early_signal=False, preparation_python=None,
-            preparation_openblas_core=None, pbs_operating_round=None, pbs_round=None):
+            preparation_openblas_core=None, q3_python=None, pbs_operating_round=None, pbs_round=None):
     old = prior['round']
     original = old['hchain']
     _, plan = scope.fixed_plan(original)
@@ -181,13 +181,13 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     predecessor = dict(run_id=prior['run_id'], plan_sha256=hashlib.sha256(encode(prior)).hexdigest())
     return prepare_profile(original, old, prior['settings'], plan, directory, remote_plan, remote_transport,
                            predecessor=predecessor, preparation_python=preparation_python,
-                           preparation_openblas_core=preparation_openblas_core,
+                           preparation_openblas_core=preparation_openblas_core, q3_python=q3_python,
                            pbs_operating_round=pbs_operating_round, pbs_round=pbs_round)
 
 
 def prepare_profile(original, old, offline, plan, directory, remote_plan, remote_transport, *,
                     predecessor=None, preparation_python=None, preparation_openblas_core=None,
-                    pbs_operating_round=None, pbs_round=None):
+                    q3_python=None, pbs_operating_round=None, pbs_round=None):
     if offline.get('mode') != 'independent' or old['executor'].get('scheduler') != 'concurrent':
         raise ValueError('Use an independent PBS template with a concurrent executor')
     if not remote_plan.is_absolute() or not remote_transport.is_absolute():
@@ -281,7 +281,8 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
     if predecessor is None or h2_migration:
         offline.update(code_root=str(remote_transport), source=commit)
     scope.pin_scoped_pbs_runtime(distributed, remote_transport, adapter, q3,
-        preparation_python=preparation_python, preparation_openblas_core=preparation_openblas_core)
+        preparation_python=preparation_python, preparation_openblas_core=preparation_openblas_core,
+        q3_python=q3_python)
     scope.apply_new_scoped_pbs_policy(distributed, offline)
     template = dict(old, round_id=system+'_SHARED_EXPLORATION',
                     executor=dict(old['executor'], distributed=distributed))
@@ -331,6 +332,7 @@ def main():
     parser.add_argument('--assets', type=Path, help='Verified fixed assets for a legacy width-search PLAN')
     parser.add_argument('--search-parameters', type=Path, help='Shared M, shot grid, PR-DF K and formula choices (JSON)')
     parser.add_argument('--preparation-python', type=Path, help='Use a fixed compute-node interpreter for preparation')
+    parser.add_argument('--q3-python', type=Path, help='Use a fixed compute-node interpreter for Q3')
     parser.add_argument('--preparation-openblas-core', help='Pin the OpenBLAS core for the new preparation profile')
     parser.add_argument('--pbs-operating-round', type=Path, help='Reuse PBS transport, preparation CPU widths and storage thresholds')
     parser.add_argument('--pbs-round-template', type=Path, help='ROUND with worker placements for the new PBS RUN')
@@ -355,7 +357,7 @@ def main():
         scope.provider_root(original)
         template = json.loads(Path(profile['round']).read_bytes())
         prepare_profile(original, template, original['pbs_offline_search'], plan, args.output.resolve(),
-                        args.remote_plan, args.remote_transport, pbs_round=pbs_round)
+                        args.remote_plan, args.remote_transport, q3_python=args.q3_python, pbs_round=pbs_round)
         return
     prior = json.loads(args.prior_plan.read_bytes())
     choices = json.loads(args.search_parameters.read_bytes()) if args.search_parameters else None
@@ -363,7 +365,7 @@ def main():
         prepare(prior, args.output.resolve(), args.remote_plan, args.remote_transport, search_parameters=choices,
                 signal_mode=args.signal_backend, spectral_tail=args.spectral_tail,
                 early_signal=args.early_signal_selection, preparation_python=args.preparation_python,
-                preparation_openblas_core=args.preparation_openblas_core,
+                preparation_openblas_core=args.preparation_openblas_core, q3_python=args.q3_python,
                 pbs_operating_round=json.loads(args.pbs_operating_round.read_bytes()) if args.pbs_operating_round else None,
                 pbs_round=pbs_round)
     else:
@@ -377,7 +379,7 @@ def main():
                                   args.remote_plan.parent, price_paths=8, calibration_max_m=5,
                                   search_parameters=choices, preparation_python=args.preparation_python,
                                   preparation_openblas_core=args.preparation_openblas_core,
-                                  early_signal=args.early_signal_selection, pbs_round=pbs_round)
+                                  q3_python=args.q3_python, early_signal=args.early_signal_selection, pbs_round=pbs_round)
 
 
 if __name__ == '__main__':

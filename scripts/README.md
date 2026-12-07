@@ -409,7 +409,8 @@ worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resu
 `ASSIGNMENT_PREPARED` はローカルの割当準備完了であり、計算開始ではない。
 
 新規PLANの準備ワーカーは `--preparation-python` で共通のPython環境を指定できる。
-信号・compile・auditがこのパスを使う。OpenBLASは準備ワーカーの設定に従い、Q3は固定された実行環境を使う。
+信号・compile・auditがこのパスを使う。OpenBLASは準備ワーカーの設定に従う。
+Q3ワーカーのPythonは `--q3-python` で計算ノード上の絶対パスを指定できる。
 
 `prepare_hchain_exploratory_profile.py --early-signal-selection` は、新しいH2・H4・H6・H8の
 固定PLANで、演算子を組み立てる前に信号計算方式を選ぶ。自動選択では、状態空間の次元、
