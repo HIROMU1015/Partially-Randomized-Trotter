@@ -25,6 +25,54 @@ from trottertracks import rpe_scaled_shots as S
 METHODS=['FULL_PF','TRUNCATED_PF','PR_PAULI','PR_DF']
 
 
+def test_selection_route_index_keeps_route_precedence_and_tracks_new_lists():
+    view = C.ConcurrentExecutor.__new__(C.ConcurrentExecutor)
+    view.method = 'FULL_PF'
+    view.pf_template_reader = None
+    first = dict(kind='hchain_scoped_q3', configuration_ids=['first'])
+    later = dict(kind='hchain_scoped_q3', configuration_ids=['later'])
+    view.routes = {view.method: [first]}
+    lookup = view.selection_routes()
+    assert lookup('later') is None
+    view.routes[view.method].append(later)
+    assert lookup('later') is later
+    view.routes[view.method].append(dict(first))
+    assert lookup('first') is first
+    fallback = dict(kind='artificial', configuration_ids='*')
+    view.routes[view.method] = [fallback, first, later]
+    assert lookup('first') is fallback
+    assert lookup('unknown') is fallback
+
+
+def test_selection_allocation_owners_preserve_queue_files_and_prior_attempts(tmp_path):
+    view = C.DistributedExecutor.__new__(C.DistributedExecutor)
+    view.method, view.contract, view.run_dir = 'FULL_PF', 'artificial', tmp_path
+    view.distributed = dict(local_result_manifest=True)
+    view.prior_run_dirs = [tmp_path/'prior']
+    view.state = types.SimpleNamespace(cv=threading.Condition(), tasks={})
+    vectors = [(n, n) for n in range(1, 6)]
+    cid, route = 'case', dict(kind='hchain_scoped_q3')
+    jobs = [view._allocation_job_dir(cid, vector, route) for vector in vectors]
+    jobs[2].mkdir(parents=True)
+    (jobs[2]/'OUTCOME.json').touch()
+    queries, prior_checks = [], []
+
+    def owners(ids):
+        queries.append(list(ids))
+        return {jobs[0].name: {'state':'QUEUED'}, jobs[1].name: {'state':'CANCELLED'}}
+
+    def prior(proposal, *, advisory, job_name):
+        assert advisory and job_name == view._allocation_job_dir(cid, proposal['vector'], route).name
+        prior_checks.append(proposal['vector'])
+        return jobs[3] if proposal['vector'] == vectors[3] else None
+
+    view.store = types.SimpleNamespace(attempt_owners=owners)
+    view.prior_job = prior
+    assert view.selection_allocation_owners(cid, vectors, route=route) == {vectors[0], vectors[2], vectors[3]}
+    assert queries == [[job.name for job in jobs]]
+    assert prior_checks == [vectors[1], vectors[3], vectors[4]]
+
+
 def baseline():
     module=types.ModuleType('trottertracks._throughput_baseline');module.__package__='trottertracks'
     text=subprocess.check_output(['git','show','1e88cd85cc8d2739a4dce43d138b94b153309333:src/trottertracks/rpe_method_optimizer.py'],cwd=ROOT)

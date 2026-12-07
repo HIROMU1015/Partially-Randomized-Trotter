@@ -841,14 +841,43 @@ class Executor:
                 continue  # unresolved source is an input need, never a wildcard fallback
         return None
 
+    def selection_routes(self):
+        """Index the explicit H-chain routes used by one selector invocation."""
+        indexed_rules = None
+        indexed_count = -1
+        by_configuration = None
+
+        def lookup(cid):
+            nonlocal indexed_rules, indexed_count, by_configuration
+            rules = self.routes.get(self.method, ())
+            if rules is not indexed_rules or indexed_count != len(rules):
+                indexed_rules, indexed_count = rules, len(rules)
+                # Other route types can have wildcard or template matching.
+                by_configuration = {}
+                for rule in rules:
+                    ids = rule.get('configuration_ids')
+                    if (rule.get('kind') != 'hchain_scoped_q3' or not isinstance(ids, (list, tuple))
+                            or len(ids) != 1 or not isinstance(ids[0], str)):
+                        by_configuration = None
+                        break
+                    by_configuration.setdefault(ids[0], rule)
+                if len(rules) != indexed_count:
+                    indexed_rules = by_configuration = None
+            return self.route(cid) if by_configuration is None else by_configuration.get(cid)
+
+        return lookup
+
     def job_dir(self, proposal):
-        rule = self.route(proposal['configuration_id']) or {}
-        identity = [self.method, proposal['configuration_id'], list(proposal['vector']), rule.get('kind'), self.contract]
+        cid = proposal['configuration_id']
+        return self._allocation_job_dir(cid, proposal['vector'], self.route(cid) or {})
+
+    def _allocation_job_dir(self, cid, vector, rule):
+        identity = [self.method, cid, list(vector), rule.get('kind'), self.contract]
         if rule.get('closure_screening_rounds'):
-            entry = rule['configurations'][proposal['configuration_id']]
+            entry = rule['configurations'][cid]
             identity.append(dict(df_closure_screening=entry['signal_packet']))
         if rule.get('kind') == 'hchain_scoped_q3' and rule.get('price_independent') is True:
-            bundle = rule['configurations'][proposal['configuration_id']]
+            bundle = rule['configurations'][cid]
             identity.append({name: item['sha256'] for name, item in bundle.items()})
         key = json.dumps(identity)
         return self.run_dir / 'jobs' / self.method / hashlib.sha256(key.encode()).hexdigest()[:20]
@@ -2012,9 +2041,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             cands = deepcopy(cands)
         if executor is not None:
             ex = executor.for_method(name)
+            lookup_route = ex.selection_routes() if hasattr(ex, 'selection_routes') else ex.route
             for c in cands:
                 if c['ready']:
-                    c['execution_needs'] = ([] if ex.route(c['configuration_id']) is not None
+                    c['execution_needs'] = ([] if lookup_route(c['configuration_id']) is not None
                                             else ['Q3_ROUTE_CONFIGURATION_OR_TEMPLATE'])
                     hold=ex.refresh_execution_hold(c['configuration_id'])
                     if hold:
@@ -2074,6 +2104,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
         if width_boundary_adoption:
             ex.recover_scaled_completions()
         initial_ready = []
+        no_prior_jobs = set()
         if stream_initial:
             # Each scaled allocation series has its own minimum. Its history
             # must be complete before it can propose work.
@@ -2448,6 +2479,24 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     # available to the selector's separate new-dispatch frontier.
                     selector_candidates = (cands + [dict(c, ready=False, history_pending=True) for c in initial_ready]
                                            if finish_small else cands)
+                    allocation_owners = None
+                    empty_initial_history = ()
+                    if (fixed_small_order and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+                            and hasattr(ex, 'selection_allocation_owners')):
+                        lookup_route = ex.selection_routes()
+
+                        def allocation_owners(cid, vectors):
+                            saved = {v for v in vectors if (cid, v) in table}
+                            unchecked = [v for v in vectors if v not in saved]
+                            if unchecked:
+                                saved.update(ex.selection_allocation_owners(cid, unchecked, route=lookup_route(cid) or {}))
+                            return saved
+
+                        empty_prior = no_prior_jobs
+                        if not ex.prior_run_dirs and not prior_q3_holds:
+                            empty_prior = {c['configuration_id'] for c in selector_candidates if c['ready']}
+                        if empty_prior and ex.empty_current_selection_history():
+                            empty_initial_history = empty_prior.difference(cid for cid, _ in table)
                     result = scaled.run(name, selector_candidates, knowledge, answer, search, threshold, budget,
                                         spent=spent, free=free, science_approved=science_approved,
                                         reservation_free=reservation_free,
@@ -2469,7 +2518,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         rollover_requested=rollover_requested, small_point_admission=small_point_admission,
                                         on_input_registration=(lambda count: ex.log(event='Q3_SELECTOR_INPUT_REGISTRATION',
                                             candidates=count, seconds=time.monotonic()-selector_inputs_started))
-                                        if history_io is not None else None,
+                                        if history_io is not None or allocation_owners is not None else None,
+                                        allocation_owners=allocation_owners, empty_initial_history=empty_initial_history,
                                         on_small_point_wait=(lambda detail: ex.log(event='Q3_SMALL_POINT_WAIT', **detail))
                                         if executor is not None and finish_small else None,
                                         input_registrations_pending=input_registrations_pending,

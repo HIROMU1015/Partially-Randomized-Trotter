@@ -1,4 +1,5 @@
 """Finite whole-allocation search on a run-defined RPE multiplier grid."""
+from collections import deque
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from fractions import Fraction
 from hashlib import sha256
@@ -543,7 +544,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
         small_point_admission=None, on_small_point_wait=None, input_registrations_pending=None,
-        on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None):
+        on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
+        allocation_owners=None, empty_initial_history=()):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -665,6 +667,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     changed_groups = {}
     ready_heads = {}
     waiting_inputs, waiting_history = {}, {}
+    fixed_menus = {}
 
     def point_order(row):
         # All points in this selector use the same fixed grid divisor.
@@ -706,7 +709,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 or (reservation_free is not None and reservation_free(row))
                 or (free is not None and free(row)))
 
-    def register_allocation(group, vector, aliases):
+    def register_allocation(group, vector, aliases, *, below_floor_owners=None):
         c = group['candidate']
         cid, ready = c['configuration_id'], group['ready']
         row = allocation_row(group, vector, aliases)
@@ -717,10 +720,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             absorb(c, row, saved)
         elif (cid, vector) in held_keys and not held_keys[cid, vector].get('technical_recovery'):
             row.update(status='TECHNICAL_HOLD', reason='INHERITED_Q3_HOLD')
-        elif (ready and vector[-1] < c.get('terminal_shot_minimum', 1)
-              and not owns_allocation(row)):
-            row.update(status=TERMINAL_MSE_PRUNED, reason='TERMINAL_SHOT_FLOOR',
-                       minimum_terminal_shots=c['terminal_shot_minimum'])
+        elif ready and vector[-1] < c.get('terminal_shot_minimum', 1):
+            owned = (owns_allocation(row) if below_floor_owners is None else
+                     vector in below_floor_owners or (cid, vector) in known or (cid, vector) in held_keys)
+            if not owned:
+                row.update(status=TERMINAL_MSE_PRUNED, reason='TERMINAL_SHOT_FLOOR',
+                           minimum_terminal_shots=c['terminal_shot_minimum'])
         if (hold := held_keys.get((cid, vector))) and hold.get('technical_recovery'):
             row['recovery_job_id'] = hold['job_id']
             group.setdefault('recovery_rows', []).append(row)
@@ -729,7 +734,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             registered[cid, vector] = (c, row)
         return row
 
-    def register(c):
+    def register(c, *, initial=False):
         nonlocal series_dirty
         series_dirty = True
         cutoff.invalidate()
@@ -774,17 +779,32 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         kappa = c.get('kappa_value')
         if policy['compare_paper'] and name.startswith('PR_') and kappa is None:
             group['paper_comparison_pending'] = 'ABSOLUTE_KAPPA_MISSING'
-        try:
-            menu = allocation_menu(M, policy, kappa=kappa)
-        except (DecimalException, OverflowError, ValueError) as error:
-            group['paper_comparison_pending'] = type(error).__name__
-            menu = allocation_menu(M, policy)
+        if prioritize_new_work and not policy['compare_paper']:
+            if M not in fixed_menus:
+                fixed_menus[M] = allocation_menu(M, policy)
+            menu = fixed_menus[M]
+        else:
+            try:
+                menu = allocation_menu(M, policy, kappa=kappa)
+            except (DecimalException, OverflowError, ValueError) as error:
+                group['paper_comparison_pending'] = type(error).__name__
+                menu = allocation_menu(M, policy)
         if c.get('technical_recovery_only'):
             # The adaptive planner did not select this family in the
             # current cycle. Restore only its already-owned allocations.
             menu = {v: a for v, a in menu.items() if (cid, v) in held_keys or (cid, v) in known}
+        below_floor_owners = None
+        if group['ready'] and allocation_owners is not None:
+            floor = c.get('terminal_shot_minimum', 1)
+            if initial and cid in empty_initial_history:
+                below_floor_owners = set()
+            elif floor > 1:
+                vectors = [v for v in menu if v[-1] < floor and (cid, v) not in known and (cid, v) not in held_keys]
+                if vectors:
+                    below_floor_owners = allocation_owners(cid, vectors)
         for vector, aliases in menu.items():
-            register_allocation(group, vector, aliases)
+            register_allocation(group, vector, [dict(alias) for alias in aliases] if fixed_menus else aliases,
+                                below_floor_owners=below_floor_owners)
         # A past interrupted allocation may predate the current k grid.
         # Revisit its exact vector without changing the grid or MSE rule.
         for (held_cid, vector), hold in held_keys.items():
@@ -1163,16 +1183,50 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         speculated.update(offered_lookaheads)
         submit_standby(choice, standby + extra)
 
-    for index, c in enumerate(candidates):
-        if index % 16 == 0 and (handoff := deferred_report()) is not None:
+    # Only the fixed unlimited selector can interleave the allocation table
+    # with dispatch. Its per-series decisions do not depend on later groups.
+    staged_inputs = (prioritize_new_work and incremental_small and allocation_owners is not None
+                     and small_point_admission is not None and not balance_horizons and not single_time_order)
+    pending_initial = deque()
+    refreshed_initial = set()
+    if staged_inputs:
+        historical = {cid for cid, _ in known.keys() | held_keys.keys()}
+
+        def earliest(candidate):
+            cid = candidate['configuration_id']
+            if cid in empty_initial_history and cid not in historical and candidate['ready']:
+                return fixed_grid_start(candidate, policy)
+            return policy['grid']['min_k'], candidate['M']
+
+        pending_initial.extend(sorted(((earliest(c), c) for c in candidates), key=lambda row: row[0]))
+
+    def register_initial(batch):
+        ids = set()
+        for index, candidate in enumerate(batch):
+            if index % 16 == 0 and (handoff := deferred_report()) is not None:
+                return handoff
+            cid = candidate['configuration_id']
+            if cid not in refreshed_initial:
+                register(candidate, initial=True)
+                group = groups.get((candidate['method'], cid or candidate['name'], candidate['M']))
+                if group is not None and group['ready']:
+                    ids.add(cid)
+        if (handoff := deferred_report(force=True)) is not None:
             return handoff
-        register(c)
-    if (handoff := deferred_report(force=True)) is not None:
+        if not pending_initial and on_input_registration is not None:
+            on_input_registration(len(groups))
+        if refresh_completions is not None and ids:
+            refresh_completions(ids)
+
+    def register_next_point():
+        point = pending_initial[0][0]
+        batch = []
+        while pending_initial and pending_initial[0][0] == point:
+            batch.append(pending_initial.popleft()[1])
+        return register_initial(batch)
+
+    if not pending_initial and (handoff := register_initial(candidates)) is not None:
         return handoff
-    if on_input_registration is not None:
-        on_input_registration(len(groups))
-    if refresh_completions is not None:
-        refresh_completions({cid for cid, _ in registered})
     last_wait = None
     last_input_wait = None
     while True:
@@ -1190,6 +1244,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             for index, c in enumerate(added):
                 if index % 16 == 0 and (handoff := deferred_report()) is not None:
                     return handoff
+                if pending_initial:
+                    refreshed_initial.add(c['configuration_id'])
                 register(c)
             if added and refresh_completions is not None:
                 refresh_completions({c['configuration_id'] for c in added})
@@ -1301,6 +1357,14 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 input_front = min(waiting_inputs)
                 if waiting_front is None or input_front < waiting_front:
                     waiting_front = input_front
+        if pending_initial and (front is None or pending_initial[0][0] <= front):
+            # Until the next tier is registered, no selector can pass its
+            # lowest possible position in the shared k/M order.
+            lower = min(p for p in (front, waiting_front, pending_initial[0][0]) if p is not None)
+            small_point_admission(lower, wait=False)
+            if (handoff := register_next_point()) is not None:
+                return handoff
+            continue
         waiting_for_small = (finish_small and waiting_front is not None and (front is None or waiting_front < front)
                              and await_ready is not None and (flagged_stop is None or not flagged_stop()))
         if on_preparation_input_wait is not None:
@@ -1338,6 +1402,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 small_point_admission(waiting_front, wait=False)
             if submit_standby is not None:
                 offer_standby(None, [])
+            if pending_initial:
+                if (handoff := register_next_point()) is not None:
+                    return handoff
+                continue
             if await_ready():
                 continue
         last_wait = None
@@ -1354,6 +1422,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                               else 'WORK_SLICE_YIELDED')
             break
         if not proposals and deferred:
+            if pending_initial:
+                if (handoff := register_next_point()) is not None:
+                    return handoff
+                continue
             if lookaheads and {lookahead_key(r) for r in lookaheads} - offered_lookaheads:
                 offer_standby(None, last_standby)
             woke = await_dispatch(tuple(deferred.values())) if await_dispatch is not None else False
@@ -1399,6 +1471,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 break
         if (finish_small and small_point_admission is not None and (flagged_stop is None or not flagged_stop())
                 and not small_point_admission(front, wait=True)):
+            if pending_initial and (handoff := register_next_point()) is not None:
+                return handoff
             continue
         estimate = (proposal_estimator() if proposal_estimator is not None
                     and (balance_horizons or single_time_order) else None)
@@ -1717,6 +1791,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     if requested_stop == 'USER_REQUESTED_STOP' and (handoff := deferred_report(force=True)) is not None:
         return handoff
+    if pending_initial:
+        remaining = [c for _, c in pending_initial]
+        pending_initial.clear()
+        if (handoff := register_initial(remaining)) is not None:
+            return handoff
     if after_drain is not None:
         def finalize():
             completed = collect_completed()
@@ -1737,6 +1816,9 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
     native_horizons = problem.get('search', {}).get('native_hchain_horizons') is True
     scoped_contract = problem.get('search', {}).get('scoped_q3_evaluation')
     legacy_scalar_scope = scoped_contract is None and problem.get('problem', {}).get('system') == 'H4'
+    lookup_route = None
+    if executor is not None:
+        lookup_route = executor.selection_routes() if hasattr(executor, 'selection_routes') else executor.route
     sources = {(c['method'], c.get('source_configuration_id') or c.get('configuration_id'),
                 c.get('M', problem['rpe']['M'])) for c in candidates if c.get('configuration_id')}
     result, added_routes = [], []
@@ -1765,7 +1847,7 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
                 c['kappa_value'] = str(Fraction(int(v['numerator']), int(v['denominator'])))
         if c.get('kappa_value') is None and isinstance(kappa, str):
             c['kappa_value'] = kappa
-        base_route = executor.route(original_id) if executor is not None and original_id and c['ready'] else None
+        base_route = lookup_route(original_id) if lookup_route is not None and original_id and c['ready'] else None
         if (scoped_contract is not None or legacy_scalar_scope) and original_M > 12:
             fixed = (base_route or {}).get('horizon_risk_source')
             parent = (base_route or {}).get('horizon_parent')
@@ -1802,7 +1884,7 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
                     item['prices'] = c['prices'][:2 * (M + 1)]
                     item['price_status'] = 'REUSED_SOURCE_HORIZON_PREFIX'
                 item['price_axes'] = c.get('price_axes', [])[:2 * (M + 1)]
-                native = executor.route(item['configuration_id']) if executor is not None else None
+                native = lookup_route(item['configuration_id']) if lookup_route is not None else None
                 native_ids = (native or {}).get('configuration_ids')
                 if isinstance(native_ids, (list, tuple)) and item['configuration_id'] in native_ids:
                     item['execution_needs'] = [need for need in item['execution_needs']

@@ -29,6 +29,66 @@ TAU = F(S.EPSILON)**2
 METHODS = ['FULL_PF', 'TRUNCATED_PF', 'PR_PAULI', 'PR_DF']
 
 
+def test_independent_selector_submits_first_point_before_registering_later_points(monkeypatch):
+    method = 'FULL_PF'
+    registered = []
+    offered = []
+    published = []
+    search = dict(exploratory_cost=True, finish_small_scaled_points=True,
+                  scaled_shots=dict(M=[0], grid=dict(min_k=-1, max_k=0, divisor=1), compare_paper=False))
+    earlier = dict(configuration_id='earlier', name='earlier', method=method, ready=True,
+                       key={}, needs=[], M=0, prices=[F(1)] * 2, terminal_shot_minimum=6)
+    later = dict(earlier, configuration_id='later', name='later', terminal_shot_minimum=11)
+    copies = []
+
+    def answer(proposal):
+        offered.append((proposal['configuration_id'], proposal['smallest_grid_k'], list(registered)))
+        return dict(status=O.PASS, MSE_lower=F(0), MSE_upper=F(0), calls=1, source='ARTIFICIAL')
+
+    def unexpected_owner_lookup(*args):
+        pytest.fail('initial absence was established before this candidate was registered')
+
+    menu = S.allocation_menu
+
+    def build_menu(*args, **kwargs):
+        copies.append(1)
+        return menu(*args, **kwargs)
+
+    monkeypatch.setattr(S, 'allocation_menu', build_menu)
+    result = S.run(method, [later, earlier], {}, SimpleNamespace(answer=answer), search, TAU, None,
+        small_point_admission=lambda point, *, wait: published.append(point) or True,
+        allocation_owners=unexpected_owner_lookup, empty_initial_history={'earlier', 'later'},
+        on_input_registration=registered.append)
+    assert offered[0] == ('earlier', -1, [])
+    assert published[0] == (-1, 0)
+    assert registered == [2]
+    assert [(cid, k) for cid, k, _ in offered] == [('earlier', -1), ('later', 0)]
+    assert copies == [1]
+    assert len(result['by_configuration']) == 2
+
+
+def test_independent_selector_keeps_an_owned_allocation_below_the_shot_floor():
+    method = 'FULL_PF'
+    search = dict(exploratory_cost=True, finish_small_scaled_points=True,
+                  scaled_shots=dict(M=[0], grid=dict(min_k=-1, max_k=0, divisor=1), compare_paper=False))
+    candidate = dict(configuration_id='owned', name='owned', method=method, ready=True,
+                     key={}, needs=[], M=0, prices=[F(1)] * 2, terminal_shot_minimum=11)
+    checked, offered = [], []
+
+    def owners(cid, vectors):
+        checked.append((cid, vectors))
+        return {(6, 6)}
+
+    def answer(proposal):
+        offered.append(proposal['vector'])
+        return dict(status=O.PASS, MSE_lower=F(0), MSE_upper=F(0), calls=0, source='ARTIFICIAL')
+
+    S.run(method, [candidate], {}, SimpleNamespace(answer=answer), search, TAU, None,
+          small_point_admission=lambda *args, **kwargs: True, allocation_owners=owners)
+    assert checked == [('owned', [(6, 6)])]
+    assert offered == [(6, 6)]
+
+
 @pytest.mark.parametrize('common_controller',[False,True])
 def test_width_report_child_resumes_without_waiting_for_report_generation(tmp_path, monkeypatch, common_controller):
     if common_controller:

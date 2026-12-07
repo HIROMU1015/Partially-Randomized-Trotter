@@ -525,13 +525,13 @@ class ConcurrentExecutor(O.Executor):
         view.__dict__.pop('finish',None)
         return view
 
-    def prior_job(self, proposal, *, exclude=(), advisory=False):
+    def prior_job(self, proposal, *, exclude=(), advisory=False, job_name=None):
         """Find earlier owners through the same index as saved result selection."""
         from .rpe_q3_recovery import released_prior_owner
         inventory = getattr(self, 'prior_history_inventory', None)
         if inventory is None:
             return super().prior_job(proposal, exclude=exclude)
-        name = self.job_dir(proposal).name
+        name = self.job_dir(proposal).name if job_name is None else job_name
         directories = (base/'jobs'/self.method for base in self.prior_run_dirs)
         paths = tuple(inventory.prior_paths(directories, name))
         fallback = None
@@ -1048,7 +1048,9 @@ class ConcurrentExecutor(O.Executor):
         return sum((d/'LAUNCH.json').exists()or(d/'STARTING.json').exists()for d in base.iterdir())if base.exists()else 0
 
     def has_current_job(self,proposal):
-        job=self.job_dir(proposal)
+        return self._has_current_job_path(self.job_dir(proposal))
+
+    def _has_current_job_path(self, job):
         with self.state.cv:
             task=self.state.tasks.get(job)
             queued=task is not None and task.status!='CANCELLED'
@@ -7003,6 +7005,30 @@ class DistributedExecutor(ConcurrentExecutor):
     def has_current_job(self, proposal):
         row = self.store.row(self.job_dir(proposal).name)
         return (row is not None and row['state'] != 'CANCELLED') or super().has_current_job(proposal)
+
+    def selection_allocation_owners(self, cid, vectors, *, route):
+        """Read owners for one candidate without re-resolving its route per vector."""
+        jobs = {vector: self._allocation_job_dir(cid, vector, route) for vector in vectors}
+        owners = self.store.attempt_owners(job.name for job in jobs.values())
+        advisory = bool((self.distributed or {}).get('local_result_manifest'))
+        return {
+            vector for vector, job in jobs.items()
+            if (job.name in owners and owners[job.name]['state'] != 'CANCELLED')
+            or self._has_current_job_path(job)
+            or (self.prior_run_dirs and self.prior_job(dict(configuration_id=cid, vector=vector),
+                                                      advisory=advisory, job_name=job.name) is not None)
+        }
+
+    def empty_current_selection_history(self):
+        """A first wave without current queue owners or legacy receipt paths."""
+        with self.state.cv:
+            if any(task.view.method == self.method for task in self.state.tasks.values()):
+                return False
+        if (self.run_dir/'jobs'/self.method).exists():
+            return False
+        with self.store._connection() as db:
+            return db.execute("SELECT 1 FROM jobs WHERE method=? AND state!='CANCELLED' LIMIT 1",
+                              (self.method,)).fetchone() is None
 
     def _task_release(self, request, host):
         reference = self.distributed.get('required_release')
