@@ -169,3 +169,67 @@ def test_fixed_h68_recreates_leaf_and_case_identities(system, rank):
     assert shot_only['owner'] != old['owner']
     with pytest.raises(ValueError, match='fixed exact PR-DF tail mapper'):
         with_search_parameters(dict(old, adaptive_kappa_mapper={}), choices, vars(schedule))
+
+
+@pytest.mark.parametrize('system', ['H2', 'H8'])
+def test_fresh_fixed_profile_prepares_common_pbs_runtime(tmp_path, monkeypatch, system):
+    import json
+    from hashlib import sha256
+    from subprocess import check_output
+
+    import prepare_hchain_exploratory_profile as builder
+    from test_rpe_hchain_normal_entry import fixed_scope, pool, transport
+
+    plan, settings = fixed_scope(tmp_path)
+    plan_path = Path(settings['plan']['path'])
+    plan['scope']['system'] = plan['binding']['system'] = system
+    plan_path.write_text(json.dumps(plan))
+    settings['plan']['sha256'] = sha256(plan_path.read_bytes()).hexdigest()
+    revision = check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    settings['provider_root'] = str(ROOT)
+    settings['provider_source'] = dict(commit=revision, files={})
+    settings['pbs_nodes'] = 1
+    pbs = pool(tmp_path)
+    pbs['workers'] = pbs['workers'][:1]
+    pbs['workers'][0]['profile']['preparation_profiles'] = [
+        dict(stage=stage, provider='HCHAIN_SCOPED', source_commit='previous', profile=dict(task_cpu_count=3))
+        for stage in SCOPED_BATCH_SIZES]
+    template = dict(executor=dict(scheduler='concurrent', distributed=transport(pbs)),
+                    max_new_q3_per_method=dict(FULL_PF=0), max_steps_per_method=7)
+    offline = dict(mode='independent', code_root='/previous', source='previous')
+    monkeypatch.setattr(builder, 'source_manifest',
+                        lambda commit, names: dict(commit=commit, files={
+                            name: sha256((ROOT/name).read_bytes()).hexdigest() for name in names}))
+    payload = []
+    monkeypatch.setattr(builder, 'build_payload', lambda *args, **kwargs: payload.append((args, kwargs)))
+
+    round_path = tmp_path/'input-round.json'
+    round_path.write_text(json.dumps(template))
+    fixed_profile = tmp_path/'fixed-profile.json'
+    from trottertracks.rpe_hchain_scope import new_scoped_pbs_profile, resolve
+
+    fixed_profile.write_text(json.dumps({'hchain_profiles': {
+        system: new_scoped_pbs_profile(round_path, settings, offline)}}))
+    output = tmp_path/'launch'
+    monkeypatch.setattr(sys, 'argv', ['prepare_hchain_exploratory_profile.py', '--fixed-profile', str(fixed_profile),
+                                     '--output', str(output), '--remote-plan', '/pbs/PLAN.json',
+                                     '--remote-transport', '/pbs/current'])
+    builder.main()
+    assert (output/'PLAN.json').read_bytes() == plan_path.read_bytes()
+    profile = json.loads((output/'PROFILE.json').read_bytes())['hchain_profiles'][system]
+    assert profile['new_scoped_pbs_policy'] is True
+    assert profile['hchain']['provider_source'] == settings['provider_source']
+    assert profile['hchain']['pbs_offline_search']['code_root'] == '/pbs/current'
+    assert profile['hchain']['pbs_offline_search']['source'] == revision
+    assert offline['source'] == 'previous'
+    template = json.loads((output/'ROUND.json').read_bytes())
+    assert template['max_steps_per_method'] == 7
+    worker = template['executor']['distributed']['pbs']['workers'][0]['profile']
+    assert worker['adapter_root'] == '/pbs/current'
+    for rule in worker['preparation_profiles']:
+        assert rule['source_commit'] == revision
+        assert rule['profile']['task_cpu_count'] == 3
+        assert rule['profile']['preparation_sources'][revision] == '/pbs/current'
+    assert payload[0][0][2] == dict(worker_root='/pbs/current', worker_source=revision)
+    _, selected, _ = resolve(profile, dict(action='preview', scope=dict(system=system)))
+    assert selected['hchain']['common_price_registration'] is True

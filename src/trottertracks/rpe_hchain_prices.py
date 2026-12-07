@@ -1,0 +1,127 @@
+"""Fit and register fixed H-chain receipts through the provider's evidence readers."""
+from fractions import Fraction
+from pathlib import Path
+
+from . import price_model_validation as linear
+
+
+def features(cell):
+    q = cell["q"]
+    return {"one": 1, "q": q, "qR": q * (cell["R_outer"] or 0)}
+
+
+def observation(provider, plan, cell, run, axis):
+    n_paths = provider.path_count(plan, cell)
+    values, sources = [], []
+    for i in range(n_paths):
+        path = run / "prices" / f"{cell['id']}-{i}.json"
+        values.append(provider.receipt_counts(plan, cell, path, i)[axis])
+        sources.append(dict(path=str(path), sha256=provider.sha(path)))
+    return Fraction(sum(values), n_paths), sources
+
+
+def fit_models(provider, plan, run, *, require_holdout=False):
+    models, errors = {}, {}
+    for design in plan["designs"]:
+        key = provider.design_key(design)
+        calibration_step = design["calibration_step"]
+        names = ("one", "q", "qR") if design["mode"] == "AFFINE_QR" else ("one", "q")
+        for axis in ("X", "Y"):
+            try:
+                if calibration_step != design["target_step"]:
+                    raise ValueError("H-chain price calibration must match the target physical step")
+                direct = {}
+                for cell in design["anchors"]:
+                    if provider.group_key(cell) != key:
+                        raise ValueError("H-chain calibration anchor belongs to a different price group")
+                    try:
+                        mean, proof = observation(provider, plan, cell, run, axis)
+                    except (OSError, ValueError, KeyError) as error:
+                        if design["mode"] != "DIRECT":
+                            raise
+                        errors[str((key, axis, cell["id"]))] = str(error)
+                        continue
+                    direct[cell["id"]] = dict(price=provider.enc(mean), source=proof)
+                holdout = design["holdout"]
+                if holdout is not None and provider.group_key(holdout) != key:
+                    raise ValueError("H-chain holdout belongs to a different price group")
+                if design["mode"] == "DIRECT":
+                    models[key, axis] = dict(direct=direct, estimate=None, holdout=None)
+                    if design.get("reason"):
+                        errors[str((key, axis))] = design["reason"]
+                    continue
+                route = dict(binding=plan["binding"], mode=key[0], formula=key[1], prefix=key[2],
+                             actual_step=calibration_step, K=key[4])
+                pr = key[0] == "PR"
+                records = [
+                    linear.record(cell_id=cell["id"], role="CALIBRATION", route=route, axis=axis,
+                        features={name: features(cell)[name] for name in names},
+                        rz_count=direct[cell["id"]]["price"],
+                        kind="DIRECT_COMPILED_FINITE_SAMPLE" if pr else "DIRECT_COMPILED_DETERMINISTIC",
+                        source=direct[cell["id"]]["source"], implementation={"lowering_id": "symmetric_directional"},
+                        profile={"compiler": plan["compiler"]}, n_paths=plan["scope"]["price_paths"] if pr else None,
+                        law={"model": "ideal_finite_RTE_law", "K": key[4]} if pr else None)
+                    for cell in design["anchors"]
+                ]
+                estimate = linear.fit(records, features=names,
+                                      design_source={"maximum_direct_round": plan["scope"]["calibration_max_m"],
+                                                     "target_step": design["target_step"]})
+                estimate["extrapolation_scope"] = "CONDITIONAL_SAME_STEP"
+                comparison = None
+                if holdout is not None:
+                    try:
+                        observed, proof = observation(provider, plan, holdout, run, axis)
+                        predicted = linear.predict(estimate, features(holdout))
+                        direct[holdout["id"]] = dict(price=provider.enc(observed), source=proof)
+                        comparison = dict(observed=provider.enc(observed), predicted=provider.enc(predicted),
+                            relative_error=provider.enc((predicted-observed)/observed), source=proof, refit=False)
+                    except (OSError, ValueError) as error:
+                        if require_holdout:
+                            raise
+                        comparison = dict(status="HOLDOUT_UNAVAILABLE", reason=str(error), refit=False)
+                models[key, axis] = dict(direct=direct, estimate=estimate, holdout=comparison)
+            except (OSError, ValueError, KeyError) as error:
+                errors[str((key, axis))] = str(error)
+    return models, errors
+
+
+
+def price_axes(provider, run, case, models):
+    axes = []
+    for cell in case["rounds"]:
+        m = cell["m"]
+        for axis in ("X", "Y"):
+            model = models[provider.group_key(cell), axis]
+            if cell["id"] in model["direct"]:
+                axis_price = model["direct"][cell["id"]]
+                price = provider.exact(axis_price["price"])
+                kind, evidence = "DIRECT_COMPILED_RZ", axis_price["source"]
+            else:
+                estimate = model["estimate"]
+                if estimate is None:
+                    raise ValueError(f"H-chain price missing at {m}/{axis}: insufficient same-step calibration")
+                step = estimate["domain"]["route"]["actual_step"]
+                if step != cell["actual_step"]:
+                    raise ValueError(f"H-chain price model step differs from the physical step at {m}/{axis}")
+                price = linear.predict(estimate, features(cell))
+                kind = "CONDITIONAL_COMPILED_PRICE_MODEL"
+                proof = run / "price_models" / f"{provider.digest(str((provider.group_key(cell), axis)))}.json"
+                evidence = dict(path=str(proof), sha256=provider.sha(proof), direct_observation=False,
+                                calibration_step=step,
+                                target_step=cell["actual_step"])
+            if price <= 0:
+                raise ValueError(f"Nonpositive H-chain price prediction at {m}/{axis}")
+            axes.append(dict(m=m, axis=axis, kind=kind, status="ADMITTED", qualified_E_C=False,
+                             unit_price_RZ=provider.enc(price), price_evidence=evidence, physical_id=cell["id"]))
+    return axes
+
+
+def register_prices(provider, plan, method, entry, axes):
+    scope = plan["scope"]
+    registered = ("configuration_id", "configuration", "configuration_sha256")
+    registered_entry = {key: entry[key] for key in registered}
+    price_path = Path(entry["configuration"]).with_name("REGISTERED_PRICES.json")
+    provider.retain(price_path, dict(scope=scope["system"] + "_SCOPED_CONDITIONAL_COST",
+        compiler=plan["compiler"], signal_packet_sha256=entry["signal_packet_sha256"],
+        methods={method: dict(registered_entry, axes=axes)}))
+    return price_path

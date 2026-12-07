@@ -2,6 +2,7 @@
 import base64
 from collections import Counter
 from copy import deepcopy
+from functools import partial
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib
@@ -14,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 from rpe_hchain_q3 import Q3HistoryInputCache, prepared_case, prepared_signals, request_inputs
 import rpe_hchain_legacy as legacy_io
@@ -983,7 +985,8 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         cid, method = case["id"], case["method"]
         try:
             models=shared_models if shared_models is not None else models_for(provider.select_cases(ready,[case]))
-            axes, entry, route = prepared_case(provider, run, plan, case, models, interpreter=sys.executable)
+            axes, entry, route = prepared_case(provider, run, plan, case, models, interpreter=sys.executable,
+                                               common_prices=spec.get('hchain', {}).get('common_price_registration') is True)
             prices = [optimizer.frac(axis["unit_price_RZ"]) for axis in axes]
             if price_cases is not None:
                 signal_route = next(rule for rule in routes[method] if cid in rule['configuration_ids'])
@@ -1546,6 +1549,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             held_results[method] = previous[method]
     search_methods = [method for method in spec['methods'] if method not in held_results]
     provider, worker = load_provider(scope.provider_root(settings), *( [plan["provider_contract"]] if plan.get("provider_contract") else []))
+    if settings.get('common_price_registration') is True:
+        from trottertracks.rpe_hchain_prices import features, fit_models
+        provider = SimpleNamespace(**(vars(provider) | dict(features=features, price_models=partial(fit_models, provider))))
     q3_budgets = spec.get('max_new_q3_per_method', {})
     unlimited = bool(search_methods) and all(q3_budgets.get(method) == 'UNLIMITED' for method in search_methods)
     plan = prioritize_scoped_cases(plan, settings, unlimited=unlimited)

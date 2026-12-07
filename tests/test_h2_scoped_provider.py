@@ -166,6 +166,10 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
         request = dict(method=case["method"], configuration_id=case["id"], route=route, N_X=counts, N_Y=counts,
                        expected=dict(configuration_id=case["id"]), cost=backend.enc(cost))
         assert q3.request_inputs(request)[2] == counts
+        common_prices, _, common_route = q3.prepared_case(
+            entry, tmp_path, plan, case, models, interpreter=sys.executable, common_prices=True)
+        assert common_prices == prices and common_route == route
+        assert q3.request_inputs(dict(request, route=common_route)) == q3.request_inputs(request)
         assert [p["axis"] for p in prices] == ["X", "Y"] * len(counts)
         assert entry.read(Path(config["configuration"]))["spec"]["binding"] == state.binding
         signal_config, _ = q3.prepared_signals(entry, tmp_path, plan, case, interpreter=sys.executable)
@@ -236,6 +240,7 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     _, spec, canonical = central.resolve(central.request_service(config, {'scope': {'system': 'H2'}}),
                                          {'action': 'preview', 'scope': {'system': 'H2'}})
     assert spec['hchain']['exploratory_cost'] is True and spec['hchain']['matched_pr_price'] is True
+    assert spec['hchain']['common_price_registration'] is True
     transport_settings = spec['executor']['distributed']
     assert transport_settings['hchain_cas_inputs'] is True and transport_settings['hchain_compressed_proof'] is True
     assert spec['hchain']['pbs_offline_search']['node_q3_cpu_learning'] is True
@@ -250,6 +255,7 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     assert 'hchain_cas_inputs' not in unchanged['executor']['distributed']
     assert unchanged['executor']['distributed']['pbs']['workers'][0]['profile']['task_cpu_count'] == 8
     assert unchanged['max_steps_per_method'] == 100000
+    assert 'common_price_registration' not in unchanged['hchain']
     new_profile = config['hchain_profiles']['H2']
     central.write(template, dict(central.load(template), max_steps_per_method=72))
     problem, spec, _ = central.resolve(new_profile, {'action': 'preview', 'scope': {'system': 'H2'}})

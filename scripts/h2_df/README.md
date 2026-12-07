@@ -22,10 +22,15 @@ H2・H4・H6・H8の既存RUNで使う価格検証条件は、[既存RUNの価�
 
 ```sh
 python -B scripts/h2_df/h2_scope_backend.py --profile-for-plan PLAN.json \
-  --assets DIR --round H2_ROUND.json --pbs-settings OFFLINE.json
+  --assets DIR --round H2_ROUND.json --pbs-settings OFFLINE.json > FIXED_PROFILE.json
+
+python -B scripts/prepare_hchain_exploratory_profile.py \
+  --fixed-profile FIXED_PROFILE.json --output OUTPUT \
+  --remote-plan /pbs/path/PLAN.json --remote-transport /pbs/path/runtime
 ```
 
-出力の `hchain_profiles.H2` を対象releaseのサービス設定に加える。H2_ROUNDは1計算ノードのQ3・準備工程の配置と各方式の予算を持つconcurrent executorのテンプレート、OFFLINEはそのreleaseの `pbs_offline_search` オブジェクト（`mode=independent`）。準備workerの各工程に、このproviderの固定commit、入力ディレクトリ、共通の適応信号・価格用アダプターを設定する。登録後は通常入口で `scope.system=H2` を選ぶ。Previewで対象範囲を確認できる。新規PBS探索の割当と開始は[分散探索の運用ルール](../../docs/research/rpe_distributed_operations.md)に従う。
+共通準備入口は、固定PLANのバイト列を保ったまま、配備用の `ROUND.json`、`PROFILE.json`、実行コードのパックを出力する。
+出力した `PROFILE.json` の `hchain_profiles.H2` を対象releaseのサービス設定に加える。H2_ROUNDは1計算ノードのQ3・準備工程の配置と各方式の予算を持つconcurrent executorのテンプレート、OFFLINEはそのreleaseの `pbs_offline_search` オブジェクト（`mode=independent`）。準備workerの各工程に、このproviderの固定commit、入力ディレクトリ、共通の適応信号・価格用アダプターを設定する。登録後は通常入口で `scope.system=H2` を選ぶ。Previewで対象範囲を確認できる。新規PBS探索の割当と開始は[分散探索の運用ルール](../../docs/research/rpe_distributed_operations.md)に従う。
 
 このプロファイルから作る新規RUNは、共通アダプターでQ3入力のCAS参照と可逆gzipの証跡を使う。信号方式の既定値は `auto` で、H2の固定入力では共通の密行列カーネルを選ぶ。最適化ステップは上限を明示した場合に限り、その値で止まる。CPU・メモリはPBS上で実測と空き資源に応じて配分する。初期DP worker数、準備工程のCPU設定、PBS予約はテンプレートの設定を使う。
 

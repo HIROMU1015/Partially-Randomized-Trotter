@@ -10,7 +10,7 @@ import sys
 
 from rpe_pbs_file_assignment import encode
 from rpe_pbs_rollout_stage import build_payload, file_sha
-from prepare_h4_scoped_pbs import (PREPARATION, Q3, SCOPED_BATCH_SIZES, prepare as prepare_width_predecessor,
+from prepare_h4_scoped_pbs import (PREPARATION, Q3, prepare as prepare_width_predecessor,
                                   source_manifest)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -120,9 +120,28 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
             policy['startup'] = dict(rule=EARLY_SIGNAL_STARTUP,
                                      dense_working_bytes=prior['settings']['memory_bytes_per_task'])
         plan['signal_backend'] = policy
+    # A predecessor supplies the PBS template. Its former search step limit
+    # belongs to that RUN, while the new request can supply an explicit limit.
+    old = {key: old[key] for key in ('executor', 'max_new_q3_per_method')}
+    predecessor = dict(run_id=prior['run_id'], plan_sha256=hashlib.sha256(encode(prior)).hexdigest())
+    return prepare_profile(original, old, prior['settings'], plan, directory, remote_plan, remote_transport,
+                           predecessor=predecessor)
+
+
+def prepare_profile(original, old, offline, plan, directory, remote_plan, remote_transport, *, predecessor=None):
+    if offline.get('mode') != 'independent' or old['executor'].get('scheduler') != 'concurrent':
+        raise ValueError('Use an independent PBS template with a concurrent executor')
+    if not remote_plan.is_absolute() or not remote_transport.is_absolute():
+        raise ValueError('Use absolute compute-node paths')
+    system = plan['scope']['system']
     policy = declared_signal_backend(plan, original['provider_source'])
     directory.mkdir(parents=True)
-    plan_path.write_bytes(encode(plan))
+    plan_path = directory/'PLAN.json'
+    # New deployments of an already fixed PLAN retain the original bytes.
+    raw = Path(original['plan']['path']).read_bytes() if predecessor is None else encode(plan)
+    if predecessor is None and hashlib.sha256(raw).hexdigest() != original['plan']['sha256']:
+        raise ValueError('Fixed PLAN differs from the registered input')
+    plan_path.write_bytes(raw)
     commit = subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     contract = plan.get('provider_contract') or {}
     raw_signals = bool(contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'))
@@ -131,49 +150,56 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
         signal_backend=policy is not None, early_signal=policy is not None and 'startup' in policy)))
     q3 = source_manifest(commit,Q3)
     distributed = deepcopy(old['executor']['distributed'])
-    pbs = distributed['pbs']
-    pbs.update(transport_root=str(remote_transport), transport_source=commit)
     distributed.pop('pbs_offline_search', None)
-    offline = deepcopy(prior['settings'])
+    offline = deepcopy(offline)
     offline['common_controller'] = True
+    path_map = offline.setdefault('path_map', {})
+    path_map[str(plan_path)] = str(remote_plan)
+    local_source = original['provider_source']['commit'] == commit
+    if local_source:
+        # The new fixed provider lives in the same runtime pack. Bind it as
+        # the source for the scoped stages while retaining their CPU placement.
+        path_map[original['provider_root']] = str(remote_transport)
+        for worker in distributed['pbs']['workers']:
+            for rule in worker['profile'].get('preparation_profiles', ()):
+                if rule['provider'] == 'HCHAIN_SCOPED':
+                    rule['source_commit'] = commit
+                    rule['profile'].setdefault('preparation_sources', {})[commit] = str(remote_transport)
+    if predecessor is None:
+        offline.update(code_root=str(remote_transport), source=commit)
+    scope.pin_scoped_pbs_runtime(distributed, remote_transport, adapter, q3)
     scope.apply_new_scoped_pbs_policy(distributed, offline)
-    offline['path_map'][str(plan_path)] = str(remote_plan)
-    distributed['worker_script'] = str(remote_transport/'scripts/run_rpe_q3_worker.py')
-    for worker in pbs['workers']:
-        host, profile = worker['host_id'], worker['profile']
-        for rule in profile['preparation_profiles']:
-            if rule['provider'] == 'HCHAIN_SCOPED':
-                rule['profile'].update(preparation_adapter_root=str(remote_transport),
-                                       preparation_adapter_manifest=adapter)
-        profile.update(adapter_root=str(remote_transport), adapter_manifest=q3, route_profiles=[])
-        distributed['preparation_profiles'][host] = deepcopy(profile)
-    template = dict(round_id=system+'_SHARED_EXPLORATION',
-                    executor=dict(scheduler='concurrent', distributed=distributed),
-                    max_new_q3_per_method=old['max_new_q3_per_method'],
-                    max_steps_per_method=None)
+    template = dict(old, round_id=system+'_SHARED_EXPLORATION',
+                    executor=dict(old['executor'], distributed=distributed))
+    template.setdefault('max_steps_per_method', None)
     settings = {name: original[name] for name in ('provider_root','provider_directory','provider_source','assets','pbs_nodes',
         'adaptive_kappa','adaptive_kappa_planning','openblas_coretype','spectral_signals') if name in original}
     if policy is not None:
         settings.pop('spectral_signals', None)
-    settings.update(plan=dict(path=str(plan_path),sha256=file_sha(plan_path)),
-                    pbs_offline_search=offline,batch_sizes=dict(SCOPED_BATCH_SIZES))
+    settings.update(plan=dict(path=str(plan_path),sha256=file_sha(plan_path)))
     template_path = directory/'ROUND.json'
     template_path.write_bytes(encode(template))
-    config = dict(entry='method', round=str(template_path), hchain=settings)
+    config = scope.new_scoped_pbs_profile(template_path, settings, offline)
     problem, spec, canonical = scope.resolve(config,dict(action='preview',scope={'system':system}))
     from run_rpe_hchain_round import preflight_context
     inspected = preflight_context(problem,spec)
     (directory/'PROFILE.json').write_bytes(encode({'hchain_profiles': {system:config}}))
-    (directory/'PREVIEW.json').write_bytes(encode(dict(scope=canonical, source=commit,
-        predecessor=dict(run_id=prior['run_id'], plan_sha256=hashlib.sha256(encode(prior)).hexdigest()),
-        plan_sha256=file_sha(plan_path), cases=len(inspected['candidates']), scientific_calls=0)))
+    preview = dict(scope=canonical, source=commit, plan_sha256=settings['plan']['sha256'],
+                   cases=len(inspected['candidates']), scientific_calls=0)
+    if predecessor is not None:
+        preview['predecessor'] = predecessor
+    (directory/'PREVIEW.json').write_bytes(encode(preview))
+    provider_files = original['provider_source']['files'] if local_source else ()
     build_payload(directory, ROOT, dict(worker_root=str(remote_transport), worker_source=commit),
-                  git_inputs=plan.get('startup_git_inputs', ()))
+                  git_inputs=plan.get('startup_git_inputs', ()),
+                  extra_files=[name for name in provider_files if name.startswith('artifacts/')])
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--prior-plan', type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--prior-plan', type=Path)
+    source.add_argument('--fixed-profile', type=Path, help='PBS profile for a fixed PLAN without a predecessor RUN')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--remote-plan', type=Path, required=True)
     parser.add_argument('--remote-transport', type=Path, required=True)
@@ -185,6 +211,21 @@ def main():
     parser.add_argument('--early-signal-selection', action='store_true',
                         help='Select the H6/H8 signal representation before building sector operators')
     args=parser.parse_args()
+    if args.fixed_profile:
+        if (args.search_parameters or args.assets or args.signal_backend is not None
+                or args.spectral_tail is not None or args.early_signal_selection):
+            parser.error('--fixed-profile supplies the fixed PLAN and inputs')
+        profiles = json.loads(args.fixed_profile.read_bytes())['hchain_profiles']
+        if len(profiles) != 1:
+            parser.error('--fixed-profile must identify exactly one fixed PLAN')
+        profile, = profiles.values()
+        original = profile['hchain']
+        _, plan = scope.fixed_plan(original)
+        scope.provider_root(original)
+        template = json.loads(Path(profile['round']).read_bytes())
+        prepare_profile(original, template, original['pbs_offline_search'], plan, args.output.resolve(),
+                        args.remote_plan, args.remote_transport)
+        return
     prior = json.loads(args.prior_plan.read_bytes())
     choices = json.loads(args.search_parameters.read_bytes()) if args.search_parameters else None
     if prior['round'].get('hchain'):

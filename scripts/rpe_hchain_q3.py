@@ -193,15 +193,22 @@ def prepared_route(entry, price_path, *, owner, target, binding, interpreter, vi
     return route
 
 
-def prepared_case(provider, directory, plan, case, models, *, interpreter, view=None):
+def prepared_case(provider, directory, plan, case, models, *, interpreter, view=None, common_prices=False):
     """Build a shared Q3 route from the scoped provider's accepted prices/signals."""
     if 'M' in case and case['M'] != plan['scope']['M']:
         plan = dict(plan, scope=dict(plan['scope'], M=case['M']))
-    axes, entry, price_path = provider.candidate_inputs(directory, plan, case, models)
+    if common_prices:
+        from trottertracks.rpe_hchain_prices import price_axes, register_prices
+
+        axes = price_axes(provider, directory, case, models)
+        entry = prepared_signal_inputs(provider, directory, plan, case)
+        price_path = register_prices(provider, plan, METHOD_LABELS[case['method']], entry, axes)
+    else:
+        axes, entry, price_path = provider.candidate_inputs(directory, plan, case, models)
     route = prepared_route(entry, price_path, owner=plan["owner"], target=plan["target"],
                            binding=plan["binding"], interpreter=interpreter, view=view,
                            provider_contract=plan.get("provider_contract"))
-    if plan.get('terminal_shot_floor') is True:
+    if not common_prices and plan.get('terminal_shot_floor') is True:
         terminal = case['rounds'][-1]
         raw = provider.read(directory/'signals'/(terminal['id']+'.json'))['signal']['raw']
         set_terminal_shot_minimum(entry, terminal['m'], float(exact_price(plan['scope']['h'])), raw)
@@ -210,6 +217,13 @@ def prepared_case(provider, directory, plan, case, models, *, interpreter, view=
 
 def prepared_signals(provider, run, plan, case, *, interpreter):
     """Publish the fixed signal receipt independently of price preparation."""
+    entry = prepared_signal_inputs(provider, run, plan, case)
+    route = prepared_route(entry, None, owner=plan['owner'], target=plan['target'], binding=plan['binding'],
+                           interpreter=interpreter, provider_contract=plan.get('provider_contract'))
+    return entry, route
+
+
+def prepared_signal_inputs(provider, run, plan, case):
     from trottertracks.rpe_df_closure_screening import closure_observation, recorded_closure
     from trottertracks.rpe_method_optimizer import enc
 
@@ -260,13 +274,11 @@ def prepared_signals(provider, run, plan, case, *, interpreter):
                                  methods={METHOD_LABELS[method]: signals}))
     entry = dict(configuration_id=cid, configuration=str(config), configuration_sha256=provider.sha(config),
                  signal_packet=str(packet), signal_packet_sha256=provider.sha(packet))
-    route = prepared_route(entry, None, owner=plan['owner'], target=plan['target'], binding=plan['binding'],
-                           interpreter=interpreter, provider_contract=plan.get('provider_contract'))
     if closure:
         entry['signal_closure'] = closure
     if plan.get('terminal_shot_floor') is True:
         set_terminal_shot_minimum(entry, horizon, h, signals[-1]['signal']['raw'])
-    return entry, route
+    return entry
 
 
 def set_terminal_shot_minimum(entry, M, h, raw):

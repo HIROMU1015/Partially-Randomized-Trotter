@@ -27,7 +27,7 @@ Q3 = ('scripts/rpe_hchain_q3.py', 'scripts/run_rpe_optimizer_q3_job.py',
       'src/trottertracks/rpe_q3_evidence.py', 'src/trottertracks/rpe_q3_round_tables.py',
       'src/trottertracks/rpe_q3_timing.py', 'src/trottertracks/rpe_q3_evaluation.py')
 PREPARATION = ('scripts/run_rpe_preparation_job.py', 'src/trottertracks/rpe_preparation_worker.py')
-SCOPED_BATCH_SIZES = {'signal': 16, 'compile': 1, 'audit': 1}
+SCOPED_BATCH_SIZES = rpe_hchain_scope.SCOPED_BATCH_SIZES
 
 
 def scoped_parameters(prior, price_paths, calibration_max_m):
@@ -102,8 +102,6 @@ def round_template(prior, source, code, inputs):
     # The exact profile is shared by each stage. Stage selection still happens
     # through the ordinary worker and a matched source commit.
     stage = dict(host_id=host, interpreter=profile['interpreter'], root=str(code),
-                 preparation_adapter_root=str(code),
-                 preparation_adapter_manifest=source_manifest(commit, (*PREPARATION, *source['files'])),
                  preparation_paths={'hchain_assets': str(inputs)}, preparation_sources={commit: str(code)})
     stage_cpus = {rule['stage']: rule['profile']['task_cpu_count']
                   for rule in profile.get('preparation_profiles', ())
@@ -115,15 +113,12 @@ def round_template(prior, source, code, inputs):
         if kind in stage_cpus:
             runtime['task_cpu_count'] = stage_cpus[kind]
         stages.append(dict(stage=kind, provider='HCHAIN_SCOPED', source_commit=commit, profile=runtime))
-    profile.update(root=str(code), adapter_root=str(code), adapter_manifest=source_manifest(commit, Q3),
-                   route_profiles=[], preparation_paths={}, preparation_sources={},
-                   preparation_profiles=stages)
-    pbs['transport_root'] = str(code)
-    pbs['transport_source'] = commit
+    profile.update(root=str(code), preparation_paths={}, preparation_sources={}, preparation_profiles=stages)
     distributed.update(computation_root=str(code), computation_source=commit,
-                       preparation_profiles={host: deepcopy(profile)}, preparation_provider_hosts={'HCHAIN_SCOPED': [host]},
-                       preparation={'budgets': distributed['preparation'].get('budgets', {})},
-                       worker_script=str(code/'scripts/run_rpe_q3_worker.py'))
+                       preparation_profiles={}, preparation_provider_hosts={'HCHAIN_SCOPED': [host]},
+                       preparation={'budgets': distributed['preparation'].get('budgets', {})})
+    rpe_hchain_scope.pin_scoped_pbs_runtime(distributed, code,
+        source_manifest(commit, (*PREPARATION, *source['files'])), source_manifest(commit, Q3))
     for field in ('live_q3_input_base', 'pbs_offline_search'):
         distributed.pop(field, None)
     return dict(round_id='H4_DF10_SHARED', executor=dict(scheduler='concurrent', distributed=distributed),
@@ -172,9 +167,8 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
                   provider_directory=provider.WORKER_DIR, provider_source=source,
                   assets=dict(kind='directory', controller_path=str(copied), files=files),
                   adaptive_kappa=True, adaptive_kappa_planning=True, adaptive_price_calibration=True,
-                  exploratory_cost=True, matched_pr_price=True, pbs_nodes=1, pbs_offline_search=offline,
-                  batch_sizes=dict(SCOPED_BATCH_SIZES))
-    config = dict(round=str(template_path), hchain=hchain)
+                  exploratory_cost=True, matched_pr_price=True, pbs_nodes=1)
+    config = rpe_hchain_scope.new_scoped_pbs_profile(template_path, hchain, offline)
     request = dict(action='preview', scope=dict(system='H4'))
     problem, selected, canonical = rpe_hchain_scope.resolve(config, request)
     from run_rpe_hchain_round import preflight_context
@@ -188,7 +182,7 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
                                       extra_files=[name for name in source['files'] if name.startswith('artifacts/')]))
     build_payload(output, ROOT, update)
     (output/'PROFILE.json').write_bytes(encode(
-        {'hchain_profiles': {'H4': dict(entry='method', **config)}}))
+        {'hchain_profiles': {'H4': config}}))
     (output/'PREVIEW.json').write_bytes(encode(dict(status='PASS', source=commit, actions=['preview'],
         scope=canonical, cases=len(inspected['candidates']), parts=len(parts),
         assets=files, plan_sha256=file_sha(plan_path), remote_assets=str(remote_assets),

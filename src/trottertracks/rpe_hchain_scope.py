@@ -76,6 +76,33 @@ def pbs_profiles(distributed, node_count):
     return hosts
 
 
+SCOPED_BATCH_SIZES = {'signal': 16, 'compile': 1, 'audit': 1}
+
+
+def new_scoped_pbs_profile(round_path, settings, offline):
+    """Register a verified fixed PLAN for a new common independent search."""
+    if offline.get('mode') != 'independent':
+        raise ValueError('The shared scoped PBS policy requires an independent RUN')
+    return dict(entry='method', round=str(round_path), new_scoped_pbs_policy=True,
+                hchain=dict(settings, pbs_offline_search=offline, batch_sizes=dict(SCOPED_BATCH_SIZES)))
+
+
+def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest):
+    """Record the same controller and adapter release in each worker placement."""
+    pbs = distributed['pbs']
+    pbs.update(transport_root=str(root), transport_source=q3_manifest['commit'])
+    distributed['worker_script'] = str(root/'scripts/run_rpe_q3_worker.py')
+    profiles = distributed.setdefault('preparation_profiles', {})
+    for worker in pbs['workers']:
+        profile = worker['profile']
+        for rule in profile.get('preparation_profiles', ()):
+            if rule['provider'] == 'HCHAIN_SCOPED':
+                rule['profile'].update(preparation_adapter_root=str(root),
+                                       preparation_adapter_manifest=preparation_manifest)
+        profile.update(adapter_root=str(root), adapter_manifest=q3_manifest, route_profiles=[])
+        profiles[worker['host_id']] = deepcopy(profile)
+
+
 def apply_new_scoped_pbs_policy(distributed, offline):
     """Use shared execution and cleanup defaults for new independent RUNs."""
     if offline.get('mode') != 'independent':
@@ -330,6 +357,7 @@ def resolve(config, requested):
         if uses_pbs and config.get('new_scoped_pbs_policy') is True and requested['action'] in ('preview', 'prepare', 'start'):
             apply_new_scoped_pbs_policy(distributed, settings['pbs_offline_search'])
             spec.setdefault('max_steps_per_method', None)
+            settings['common_price_registration'] = True
         if uses_pbs and policy.get("pbs_preparation_resources"):
             from .rpe_pbs import apply_preparation_resources
             apply_preparation_resources(distributed, policy["pbs_preparation_resources"])

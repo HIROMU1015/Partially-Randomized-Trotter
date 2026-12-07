@@ -29,6 +29,7 @@ SOURCE_FILES = [RECORD, f"{ARCHIVED_SRC}/trottertracks/resource_applicability/h6
                 "scripts/h46_b3_fast_fingerprint.py", "scripts/h46_long_time_native.py",
                 "scripts/h46_new2_native.py", "scripts/h46_new2_core.py", "src/trotterlib/h46_m5_plan.py",
                 "src/trottertracks/rpe_hchain_preparation_validation.py",
+                "src/trottertracks/rpe_hchain_prices.py",
                 "src/trottertracks/rpe_hchain_signal.py", "src/trottertracks/rpe_q3_evaluation.py"]
 PACKAGES = {"numpy": "1.26.4", "qiskit": "1.3.0"}
 
@@ -201,19 +202,18 @@ def deployment_profile(plan_path, assets, round_path, pbs_settings_path):
         blob = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=ROOT, capture_output=True)
         if blob.returncode or hashlib.sha256(blob.stdout).hexdigest() != expected:
             raise ValueError(f"Provider revision does not contain the selected H2 source: {path}")
+    from trottertracks.rpe_hchain_scope import new_scoped_pbs_profile
+
     offline = read(pbs_settings_path)
-    if offline.get("mode") != "independent":
-        raise ValueError("H2 PBS deployment requires independent search on its allocated node")
     hchain = dict(plan=dict(path=str(plan_path), sha256=hashlib.sha256(raw).hexdigest()),
                   provider_root=str(ROOT), provider_directory=WORKER_DIR, provider_source=dict(commit=commit, files=source),
                   assets=dict(kind="directory", controller_path=str(assets.resolve()), files={SNAPSHOT: SNAPSHOT_SHA}),
                   adaptive_kappa=True, adaptive_price_calibration=True, adaptive_kappa_planning=True,
-                  pbs_nodes=1, pbs_offline_search=offline, batch_sizes=dict(signal=16, compile=1, audit=1))
+                  pbs_nodes=1)
     template = read(round_path)
     if template["executor"]["scheduler"] != "concurrent" or not set(plan["scope"]["methods"]) <= template["max_new_q3_per_method"].keys():
         raise ValueError("The H2 ROUND must cover the selected methods with the shared concurrent executor")
-    return {"hchain_profiles": {"H2": {"entry": "method", "round": str(round_path.resolve()), "hchain": hchain,
-                                       "new_scoped_pbs_policy": True}}}
+    return {"hchain_profiles": {"H2": new_scoped_pbs_profile(round_path.resolve(), hchain, offline)}}
 
 
 def write_scope_plan(path, assets, scope):
