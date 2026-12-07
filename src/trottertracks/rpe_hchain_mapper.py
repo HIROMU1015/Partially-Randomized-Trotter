@@ -57,6 +57,11 @@ def shorter_case(case, M, binding, digest):
 
 def horizon_cases(scope, cases, binding, digest):
     """Expand the fixed maximum schedules into their requested shorter cases."""
+    if scope.get('explicit_horizon_ids') is True:
+        # The old H2 search stored an explicit horizon even on its longest
+        # candidate. Use the same identity to retain its exact Q3 evidence.
+        return [shorter_case(case, M, binding, digest) for case in cases
+                for M in scope.get('horizons', [scope['M']])]
     if 'horizons' not in scope:
         return cases
     shorter = [M for M in scope['horizons'] if M < scope['M']]
@@ -124,7 +129,10 @@ def restore_worker_cases(packet, state, worker):
     for case in extra:
         key = family_key(case)
         seed = original.get(key)
-        if seed is None and 'horizons' in packet['scope'] and case.get('M') in packet['scope']['horizons']:
+        horizons = packet['scope'].get('horizons')
+        if horizons is None and packet['scope'].get('explicit_horizon_ids') is True:
+            horizons = (packet['scope']['M'],)
+        if seed is None and horizons is not None and case.get('M') in horizons:
             base = original.get((*key[:-1], None))
             if base is not None:
                 seed = shorter_case(base, case['M'], packet['binding'], worker.digest)

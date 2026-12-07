@@ -438,17 +438,18 @@ def signal_results(provider, cells, cpus, *, evaluate=None):
         _SIGNAL_EVALUATOR = previous
 
 
-def declared_signal(provider, contract, inputs, cell):
+def declared_signal(provider, contract, inputs, cell, *, propagation=None):
     """Run the shared lightweight checks with the provider's fixed H4 inputs."""
+    options = {} if propagation is None else {'propagation': propagation}
     if cell['method'] == 'PR' and contract.get('pr_df_signal_recipe'):
         from importlib import import_module
         evaluator = import_module(h4_raw_adapter().__package__ + '.pr_rpe_signal_provider')
         context, job = inputs(cell)
-        return evaluator.scoped_exploratory_signal(context, job, cell)
+        return evaluator.scoped_exploratory_signal(context, job, cell, **options)
     if cell['method'] in ('FULL', 'B0I') and contract.get('pf_signal_recipe'):
         from importlib import import_module
         evaluator = import_module(h4_raw_adapter().__package__ + '.baseline_signal_numerics')
-        return evaluator.scoped_exploratory_pf_signal(inputs(cell), cell)
+        return evaluator.scoped_exploratory_pf_signal(inputs(cell), cell, **options)
     return provider.signal(cell)
 
 
@@ -549,6 +550,7 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     signal_mode = None
     policy = None
     startup_engine = None
+    raw_propagation_mode = None
     if (stage == 'signal' or check_full_startup) and 'signal_backend' in plan:
         engine = transport_module('rpe_hchain_signal')
         policy = engine.declared_signal_backend(plan)
@@ -557,8 +559,12 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     try:
         if startup_engine is not None:
             snapshot = assets / engine.SIGNAL_SNAPSHOT_FILES[plan['scope']['system']]
-            state, signal_mode = startup_engine.startup(provider, assets, snapshot, plan['scope'], policy,
-                                                        engine.sparse_action)
+            if engine.fixed_raw_signal(plan):
+                _, raw_propagation_mode = startup_engine.snapshot_mode(snapshot, plan['scope'], policy)
+                state = provider.startup(assets, startup_scope)
+            else:
+                state, signal_mode = startup_engine.startup(provider, assets, snapshot, plan['scope'], policy,
+                                                            engine.sparse_action)
         elif not check_full_startup and (plan.get('provider_contract') or {}).get('startup_prefixes') is True:
             prefixes=tuple(sorted({cell['prefix'] for cell,_,_ in selected}))
             state=provider.startup(assets,startup_scope,prefixes=prefixes)
@@ -722,7 +728,11 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                 if inputs is None or (not index and not callable(getattr(provider, 'h4_raw_signal_input', None))):
                     raise ValueError('Declared H4 PR-DF recipe requires fixed worker inputs')
             if inputs is not None:
-                fixed_evaluator = partial(declared_signal, provider, contract, inputs)
+                propagation = None
+                if raw_propagation_mode is not None:
+                    primitives = transport_module('rpe_hchain_signal_primitives')
+                    propagation = partial(engine.fixed_raw_propagation, raw_propagation_mode, primitives)
+                fixed_evaluator = partial(declared_signal, provider, contract, inputs, propagation=propagation)
         if signal_mode is not None:
             if policy.get('shared_primitives') and (signal_mode == 'state_vector' or policy['spectral_tail']):
                 signal_primitives = transport_module('rpe_hchain_signal_primitives')

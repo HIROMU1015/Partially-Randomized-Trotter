@@ -98,13 +98,19 @@ def h6_sparse_startup(provider, assets, scope, sparse_action):
         tails=tails, lambdas=lambdas, identity=identity, constant=ham.constant)
 
 
+def snapshot_mode(snapshot, scope, policy):
+    import numpy as np
+    with np.load(snapshot, allow_pickle=False) as raw:
+        dimension = raw['sector_state_vector'].size
+        mode = choose_mode(policy, scope, dimension, raw['one_body'], raw['g_matrices'])
+    return dimension, mode
+
+
 def startup(provider, assets, snapshot, scope, policy, sparse_action):
     import numpy as np
 
     layout = scope['system']
-    with np.load(snapshot, allow_pickle=False) as raw:
-        dimension = raw['sector_state_vector'].size
-        mode = choose_mode(policy, scope, dimension, raw['one_body'], raw['g_matrices'])
+    dimension, mode = snapshot_mode(snapshot, scope, policy)
     # The frozen H8 input reader already constructs a sparse representation.
     # The frozen H6 input reader also has a direct sparse startup here.
     if mode == 'state_vector' and layout == 'H6':

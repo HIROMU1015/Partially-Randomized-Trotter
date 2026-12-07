@@ -789,7 +789,7 @@ def test_common_signal_request_binds_numeric_adapter_and_fixed_primitives():
         hchain.preparation_request(dense_plan, 'c'*64, 'signal', [['signal',0]], source=dense_source, assets={})
 
     plan['signal_backend']['startup'] = dict(rule=EARLY_SIGNAL_STARTUP, dense_working_bytes=1000)
-    with pytest.raises(ValueError, match='supported fixed H6/H8 input provider'):
+    with pytest.raises(ValueError, match='supported fixed input provider'):
         hchain.preparation_request(plan, 'c'*64, 'signal', [['signal',0]], source=source, assets={})
     source = dict(source, commit=FIXED_H68_SIGNAL_SOURCE)
     with pytest.raises(ValueError, match='requires the declared fixed snapshot'):

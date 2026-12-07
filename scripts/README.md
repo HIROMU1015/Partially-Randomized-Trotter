@@ -409,12 +409,16 @@ worker版の更新は通常Stop/drainと所有・回収の照合後、通常Resu
 `ASSIGNMENT_PREPARED` はローカルの割当準備完了であり、計算開始ではない。
 
 新規PLANの準備ワーカーは `--preparation-python` で共通のPython環境を指定できる。
-信号・compile・auditがこのパスを使い、OpenBLASのコア指定とQ3の実行環境は既存の設定に従う。
+信号・compile・auditがこのパスを使う。OpenBLASは準備ワーカーの設定に従い、Q3は固定された実行環境を使う。
 
-`prepare_hchain_exploratory_profile.py --early-signal-selection` は、新しいH6・H8の
+`prepare_hchain_exploratory_profile.py --early-signal-selection` は、新しいH2・H4・H6・H8の
 固定PLANで、演算子を組み立てる前に信号計算方式を選ぶ。自動選択では、状態空間の次元、
 係数行列の非ゼロ成分、反復規模とPLANのメモリ見積もりを共通の規則に入力する。
 このオプションを使う場合は対応workerと組み合わせ、保存済みの固定入力で信号値とQ3判定を比較する。
+`--preparation-openblas-core` で新規PLANの準備環境を固定できる。以前のH2のM/k探索から
+新規PLANを作るときは、対象Mと保存済み候補のIDを保ち、共通のショット式を使う。
+同じPBS資源を使う場合は `--pbs-operating-round` で既存の共通ROUNDから運用設定を引き継げる。
+旧PBSのQ3を引き継ぐ場合は終了確認済みの試行の実ショット配分と固定入力を照合する。
 新規の共通PBS PLANでは、候補順位を共通グリッドから算出する。位相をキャッシュする演算子は、
 信号の計算前に不要なキーを除くことで、同じバッチ上限内で使う。
 Q3の並列数は実測がないときは2を起点とし、以後はノード内の実測と割当資源から決める。

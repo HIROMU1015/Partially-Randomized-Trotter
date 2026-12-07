@@ -141,7 +141,7 @@ def _pf_projection(ctx, candidate, powered):
     return vector, complex(value)
 
 
-def scoped_exploratory_pf_signal(ctx, cell):
+def scoped_exploratory_pf_signal(ctx, cell, *, propagation=None):
     """Use H4's fixed PF operator and scalar for a scoped exploratory signal."""
     import numpy as np
     from .pf_pr_rpe_pipeline import structure
@@ -157,8 +157,12 @@ def scoped_exploratory_pf_signal(ctx, cell):
             or not 0 < cell['T'] < math.inf):
         raise ValueError('Invalid H4 exploratory deterministic PF cell')
     with np.errstate(over='raise', invalid='raise', divide='raise'):
-        step = ctx.pf_step(cell, structure(cell)['signed_weights'])
-        _, mean = _pf_projection(ctx, cell, np.linalg.matrix_power(step, q))
+        weights = structure(cell)['signed_weights']
+        if propagation is None:
+            step = ctx.pf_step(cell, weights)
+            _, mean = _pf_projection(ctx, cell, np.linalg.matrix_power(step, q))
+        else:
+            mean, _ = propagation(ctx, cell, weights)
     raw = dict(real=mean.real, imag=mean.imag)
     if not valid_raw_mean(raw) or abs(mean) > 1 + 1e-9:
         raise ValueError('RAW_OUTCOME_RANGE')

@@ -90,7 +90,7 @@ def new_scoped_pbs_profile(round_path, settings, offline):
 
 
 def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest, *,
-                           preparation_python=None):
+                           preparation_python=None, preparation_openblas_core=None):
     """Record the same controller and adapter release in each worker placement."""
     if preparation_python is not None and not Path(preparation_python).is_absolute():
         raise ValueError('Preparation Python must be an absolute compute-node path')
@@ -107,6 +107,8 @@ def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest,
                              preparation_adapter_manifest=preparation_manifest)
                 if preparation_python is not None:
                     stage['interpreter'] = str(preparation_python)
+                if preparation_openblas_core is not None:
+                    stage['openblas_coretype'] = preparation_openblas_core
         profile.update(adapter_root=str(root), adapter_manifest=q3_manifest, route_profiles=[])
         profiles[worker['host_id']] = deepcopy(profile)
 

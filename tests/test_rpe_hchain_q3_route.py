@@ -949,6 +949,30 @@ def test_history_cas_cache_checks_each_distinct_file_and_detects_changes(tmp_pat
     assert inputs.cas(first_root, 'configuration', item) == expected
 
 
+def test_migrated_h2_reuses_the_exact_shot_vector_without_legacy_prices(tmp_path, monkeypatch):
+    import rpe_hchain_pbs_history as history
+
+    cid = 'fixed-candidate'
+    route = dict(scope_owner='old-h2', binding={'system':'H2'}, target_energy=-1,
+                 configurations={cid:{'configuration':{'sha256':'configuration'},
+                                      'signal_packet':{'sha256':'signal'},
+                                      'registered_prices':{'sha256':'legacy-price'}}})
+    request = dict(configuration_id=cid, method='PR_DF', route=route)
+    accepted = dict(configuration_id=cid, N_X=[3, 2], N_Y=[3, 2], job=str(tmp_path/'old'))
+    monkeypatch.setattr(history, 'raw_history', lambda *args, **kw: iter([(cid, request, accepted, None, 1)]))
+    installed = []
+    monkeypatch.setattr(history, 'install_history_route', lambda cid, method, route, *args: installed.append(route))
+
+    records, holds, charges = history.recover(dict(binding={'system':'H2'}, target=-1, owner='new-h2'),
+        [({'h2_q3_owner':'old-h2'}, tmp_path, (), None)], {cid:{}}, {'PR_DF':[]}, {}, [])
+
+    assert records == [accepted] and not holds
+    assert charges == {'PR_DF':1}
+    assert installed[0]['price_independent'] is True
+    assert set(installed[0]['configurations'][cid]) == {'configuration','signal_packet'}
+    assert 'registered_prices' in route['configurations'][cid]
+
+
 @pytest.mark.parametrize('journal', ['checkpointed', 'wal', 'changed-wal'])
 def test_ended_pbs_history_keeps_charges_without_shared_sqlite_locks(tmp_path, monkeypatch, journal):
     import os

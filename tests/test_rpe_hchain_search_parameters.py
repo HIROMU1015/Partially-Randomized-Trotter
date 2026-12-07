@@ -42,6 +42,28 @@ def test_new_profile_can_share_preparation_python_without_changing_q3_or_blas():
     assert distributed['preparation_profiles']['worker'] == profile
 
 
+def test_legacy_h2_mk_plan_keeps_all_fixed_case_ids_including_the_longest():
+    from trottertracks.rpe_hchain_mapper import shorter_case
+
+    scope = base_scope('H2')
+    scope['M'] = 2
+    scope['calibration_max_m'] = 2
+    scope['scaled_shots'].update(M=[0, 1, 2], adaptive_bounds=False, h2_mk_expansion=True)
+    binding = dict(system='H2', rank=3)
+    cases = [schedule.bind_rounds(scope, case, binding, 1 if case['method']=='PR_DF' else None)
+             for case in schedule.case_rows(scope, binding['rank'])]
+    old = dict(scope=scope, binding=binding, owner='legacy', designs=[],
+               cases=[shorter_case(case, M, binding, schedule.digest) for case in cases for M in (0,1,2)],
+               adaptive_kappa_mapper={'1': '1'})
+
+    migrated = with_search_parameters(old, {})
+    assert migrated['scope']['horizons'] == [0, 1, 2]
+    assert migrated['scope']['scaled_shots']['adaptive_bounds'] is True
+    assert 'h2_mk_expansion' not in migrated['scope']['scaled_shots']
+    assert migrated['cases'] == old['cases']
+    assert old['scope']['scaled_shots']['h2_mk_expansion'] is True
+
+
 @pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
 def test_molecule_independent_search_choices(system):
     original = base_scope(system)

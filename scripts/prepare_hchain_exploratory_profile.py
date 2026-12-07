@@ -4,6 +4,7 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -32,7 +33,19 @@ from trottertracks.rpe_schedule_search import scoped_coarse_priorities
 
 def with_search_parameters(plan, choices, *, provider_settings=None):
     fixed = plan['scope']
-    parameters = configure(fixed, choices, contract=plan.get('provider_contract'))
+    base = fixed
+    if fixed['system'] == 'H2' and fixed['scaled_shots'].get('h2_mk_expansion') is True:
+        # The old grid used its own shot formula and put the selected horizons
+        # in scaled_shots.M. Keep the horizons for this new PLAN. The stored
+        # PLAN and its evaluated allocations retain the original rule.
+        base = deepcopy(fixed)
+        shots = base['scaled_shots']
+        shots.pop('h2_mk_expansion')
+        horizons = shots.pop('M')
+        shots['adaptive_bounds'] = True
+        base['explicit_horizon_ids'] = True
+        choices = dict({'M': horizons}, **choices)
+    parameters = configure(base, choices, contract=plan.get('provider_contract'))
     parameters.pop('maximum_kappa', None)
     if parameters == fixed:
         return plan
@@ -73,10 +86,13 @@ def with_search_parameters(plan, choices, *, provider_settings=None):
 
 
 def prepare(prior, directory, remote_plan, remote_transport, *, search_parameters=None,
-            signal_mode=None, spectral_tail=None, early_signal=False, preparation_python=None):
+            signal_mode=None, spectral_tail=None, early_signal=False, preparation_python=None,
+            preparation_openblas_core=None, pbs_operating_round=None):
     old = prior['round']
     original = old['hchain']
     _, plan = scope.fixed_plan(original)
+    legacy_h2_grid = plan['scope']['system'] == 'H2' and plan['scope']['scaled_shots'].get('h2_mk_expansion') is True
+    legacy_owner = plan['owner']
     system = plan['scope']['system']
     if prior['settings']['mode'] != 'independent':
         raise ValueError('Use a fixed independent PBS PLAN')
@@ -91,6 +107,39 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     scope.provider_root(original)
     plan = with_search_parameters(plan, {} if search_parameters is None else search_parameters,
                                   provider_settings=original)
+    if legacy_h2_grid and 'case_ids' in original:
+        ids = {case['id'] for case in plan['cases']}
+        if not set(original['case_ids']) <= ids:
+            raise ValueError('The new H2 PLAN must preserve the fixed selection of historical candidates')
+    if legacy_h2_grid:
+        # The old H2 provider expects its historical grid during startup.
+        # Bind the successor to the current H2 provider using the same
+        # snapshot, physical schedules and compiler identity.
+        from h2_df.h2_scope_backend import SNAPSHOT, SNAPSHOT_SHA, SOURCE_FILES, WORKER_DIR
+
+        if (plan['binding']['snapshot'] != SNAPSHOT_SHA
+                or original['assets']['files'].get(SNAPSHOT) != SNAPSHOT_SHA):
+            raise ValueError('The H2 successor requires the published fixed snapshot')
+        revision = subprocess.check_output(['git','rev-parse','HEAD'], cwd=ROOT, text=True).strip()
+        source = source_manifest(revision, SOURCE_FILES)
+        common_contract = dict(plan['provider_contract'], startup_source_files=SOURCE_FILES)
+        plan.update(provider_files=source['files'], provider_contract=common_contract,
+                    h2_q3_predecessor=dict(plan_sha256=original['plan']['sha256'], owner=legacy_owner))
+        old = deepcopy(old)
+        distributed = old['executor']['distributed']
+        # The predecessor is an effective compute-node ROUND. Its live host
+        # documents and local cache paths do not belong to a fresh RUN.
+        for key in ('host_admission', 'host_eligibility', 'independent_local_search',
+                    'exclusive_non_pbs_hosts', 'local_prior_artifact_caches',
+                    'q3_incumbent_leverage_methods'):
+            distributed.pop(key, None)
+        distributed.update(computation_root=str(remote_transport), computation_source=revision)
+        for worker in distributed['pbs']['workers']:
+            profile = worker['profile']
+            profile['root'] = str(remote_transport)
+            profile['preparation_profiles'] = [rule for rule in profile['preparation_profiles']
+                if rule['provider'] != 'HCHAIN_SCOPED' or rule.get('source_commit') == original['provider_source']['commit']]
+        original = dict(original, provider_root=str(ROOT), provider_directory=WORKER_DIR, provider_source=source)
     plan = bind_plan(exploratory_plan(plan))
     plan.update(terminal_shot_floor=True, refine_price_uncertainty=True, matched_pr_all_formulas=True)
     plan['exploration_priority'] = scoped_coarse_priorities(plan['cases'])
@@ -103,8 +152,10 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
                 raise ValueError('Fixed provider binding has no archived contract')
             plan['provider_contract'] = contract
     primitives = original.get('provider_directory', 'scripts/h6_fixed_run') + '/h8_scope_backend.py'
+    contract = plan.get('provider_contract') or {}
+    h2_primitives = contract.get('worker_module') == 'h2_df_worker'
     if ('signal_backend' in plan or early_signal or fixed_raw_signal(plan) or primitives in original['provider_source']['files']
-            or signal_mode is not None or spectral_tail is not None):
+            or h2_primitives or signal_mode is not None or spectral_tail is not None):
         policy = dict(plan.get('signal_backend', DEFAULT_SIGNAL_BACKEND))
         if signal_mode is not None:
             policy['mode'] = signal_mode
@@ -113,8 +164,7 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
         if early_signal:
             policy['startup'] = dict(rule=EARLY_SIGNAL_STARTUP,
                                      dense_working_bytes=prior['settings']['memory_bytes_per_task'])
-        contract = plan.get('provider_contract') or {}
-        if fixed_h68 or (system == 'H2' and contract.get('worker_module') == 'h2_df_worker'):
+        if fixed_h68 or h2_primitives:
             policy.pop('dense_only', None)
             policy['shared_primitives'] = True
         phase_policy = plan.get('signal_phase_cache_policy')
@@ -131,11 +181,14 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     old = {key: old[key] for key in ('executor', 'max_new_q3_per_method')}
     predecessor = dict(run_id=prior['run_id'], plan_sha256=hashlib.sha256(encode(prior)).hexdigest())
     return prepare_profile(original, old, prior['settings'], plan, directory, remote_plan, remote_transport,
-                           predecessor=predecessor, preparation_python=preparation_python)
+                           predecessor=predecessor, preparation_python=preparation_python,
+                           preparation_openblas_core=preparation_openblas_core,
+                           pbs_operating_round=pbs_operating_round)
 
 
 def prepare_profile(original, old, offline, plan, directory, remote_plan, remote_transport, *,
-                    predecessor=None, preparation_python=None):
+                    predecessor=None, preparation_python=None, preparation_openblas_core=None,
+                    pbs_operating_round=None):
     if offline.get('mode') != 'independent' or old['executor'].get('scheduler') != 'concurrent':
         raise ValueError('Use an independent PBS template with a concurrent executor')
     if not remote_plan.is_absolute() or not remote_transport.is_absolute():
@@ -159,6 +212,32 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
     q3 = source_manifest(commit,Q3)
     distributed = deepcopy(old['executor']['distributed'])
     distributed.pop('pbs_offline_search', None)
+    h2_migration = (plan.get('h2_q3_predecessor') or {}).get('plan_sha256') == original['plan']['sha256']
+    if pbs_operating_round is not None:
+        reference = pbs_operating_round['executor']['distributed']
+        for key in ('pbs_dispatch_gateway','pbs_gateway_storage_launcher','pbs_gateway_completion_workers',
+                    'pbs_collection_workers'):
+            distributed[key] = deepcopy(reference[key])
+        reference_worker = reference['pbs']['workers'][0]['profile']
+        storage = reference_worker['storage_limit']
+        widths = {rule['stage']: rule['profile']['task_cpu_count']
+                  for rule in reference_worker['preparation_profiles'] if rule['provider'] == 'HCHAIN_SCOPED'}
+        for worker in distributed['pbs']['workers']:
+            profile = worker['profile']
+            for key in ('limit_bytes','reclaim_start_bytes','reclaim_target_bytes'):
+                profile['storage_limit'][key] = storage[key]
+            if h2_migration:
+                from trottertracks.rpe_pbs import MOLECULES_DIRECTORY
+
+                profile['storage_limit']['roots'] = [
+                    str(Path(distributed['pbs']['remote_root']) / MOLECULES_DIRECTORY / system)]
+                resources = distributed['pbs']['resources']
+                reference_resources = reference['pbs']['resources']
+                if all(resources.get(key) == reference_resources.get(key) for key in ('ncpus', 'mem')):
+                    profile['slot_policy'] = deepcopy(reference_worker['slot_policy'])
+            for rule in profile['preparation_profiles']:
+                if rule['provider'] == 'HCHAIN_SCOPED':
+                    rule['profile']['task_cpu_count'] = widths[rule['stage']]
     offline = deepcopy(offline)
     offline['common_controller'] = True
     path_map = offline.setdefault('path_map', {})
@@ -173,17 +252,46 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
                 if rule['provider'] == 'HCHAIN_SCOPED':
                     rule['source_commit'] = commit
                     rule['profile'].setdefault('preparation_sources', {})[commit] = str(remote_transport)
-    if predecessor is None:
+    if h2_migration:
+        assets = original['assets']
+        asset_source = Path(assets['controller_path'])
+        copied = directory/'assets'
+        copied.mkdir()
+        remote_assets = remote_plan.parent/'assets'
+        for name, sha in assets['files'].items():
+            shutil.copyfile(asset_source/name, copied/name)
+            if file_sha(copied/name) != sha:
+                raise ValueError('Copied H2 asset differs: '+name)
+        original = dict(original, assets=dict(assets, controller_path=str(copied)))
+        path_map[str(copied)] = str(remote_assets)
+        offline['input_repositories'] = [str(remote_transport)]
+        for worker in distributed['pbs']['workers']:
+            for rule in worker['profile']['preparation_profiles']:
+                if rule['provider'] == 'HCHAIN_SCOPED':
+                    rule['profile'].setdefault('preparation_paths', {})['hchain_assets'] = str(remote_assets)
+    if predecessor is None or h2_migration:
         offline.update(code_root=str(remote_transport), source=commit)
-    scope.pin_scoped_pbs_runtime(distributed, remote_transport, adapter, q3, preparation_python=preparation_python)
+    scope.pin_scoped_pbs_runtime(distributed, remote_transport, adapter, q3,
+        preparation_python=preparation_python, preparation_openblas_core=preparation_openblas_core)
     scope.apply_new_scoped_pbs_policy(distributed, offline)
     template = dict(old, round_id=system+'_SHARED_EXPLORATION',
                     executor=dict(old['executor'], distributed=distributed))
     template.setdefault('max_steps_per_method', None)
     settings = {name: original[name] for name in ('provider_root','provider_directory','provider_source','assets','pbs_nodes',
         'adaptive_kappa','adaptive_kappa_planning','openblas_coretype','spectral_signals') if name in original}
+    if plan['scope'].get('explicit_horizon_ids'):
+        if 'case_ids' in original:
+            settings['case_ids'] = original['case_ids']
+        if 'case_exclusions' in original:
+            ids = {case['id'] for case in plan['cases']}
+            settings['case_exclusions'] = {
+                cid: reason for cid, reason in original['case_exclusions'].items() if cid in ids}
+    if plan.get('h2_q3_predecessor') and original.get('pbs_q3_predecessors'):
+        settings['pbs_q3_predecessors'] = original['pbs_q3_predecessors']
     if policy is not None:
         settings.pop('spectral_signals', None)
+    if preparation_openblas_core is not None:
+        settings['openblas_coretype'] = preparation_openblas_core
     settings.update(plan=dict(path=str(plan_path),sha256=file_sha(plan_path)))
     template_path = directory/'ROUND.json'
     template_path.write_bytes(encode(template))
@@ -214,15 +322,18 @@ def main():
     parser.add_argument('--assets', type=Path, help='Verified fixed assets for a legacy width-search PLAN')
     parser.add_argument('--search-parameters', type=Path, help='Shared M, shot grid, PR-DF K and formula choices (JSON)')
     parser.add_argument('--preparation-python', type=Path, help='Use a fixed compute-node interpreter for preparation')
+    parser.add_argument('--preparation-openblas-core', help='Pin the OpenBLAS core for the new preparation profile')
+    parser.add_argument('--pbs-operating-round', type=Path, help='Reuse PBS transport, preparation CPU widths and storage thresholds')
     parser.add_argument('--signal-backend', choices=SIGNAL_MODES, help='Fix a common signal backend in the new PLAN')
     parser.add_argument('--spectral-tail', action=argparse.BooleanOptionalAction,
                         help='Set the common PR-DF spectrum option in the new PLAN')
     parser.add_argument('--early-signal-selection', action='store_true',
-                        help='Select the H6/H8 signal representation before building sector operators')
+                        help='Select the signal representation from the fixed snapshot and scope')
     args=parser.parse_args()
     if args.fixed_profile:
         if (args.search_parameters or args.assets or args.signal_backend is not None
-                or args.spectral_tail is not None or args.early_signal_selection or args.preparation_python is not None):
+                or args.spectral_tail is not None or args.early_signal_selection or args.preparation_python is not None
+                or args.preparation_openblas_core is not None or args.pbs_operating_round is not None):
             parser.error('--fixed-profile supplies the fixed PLAN, inputs and preparation interpreter')
         profiles = json.loads(args.fixed_profile.read_bytes())['hchain_profiles']
         if len(profiles) != 1:
@@ -240,15 +351,21 @@ def main():
     if prior['round'].get('hchain'):
         prepare(prior, args.output.resolve(), args.remote_plan, args.remote_transport, search_parameters=choices,
                 signal_mode=args.signal_backend, spectral_tail=args.spectral_tail,
-                early_signal=args.early_signal_selection, preparation_python=args.preparation_python)
+                early_signal=args.early_signal_selection, preparation_python=args.preparation_python,
+                preparation_openblas_core=args.preparation_openblas_core,
+                pbs_operating_round=json.loads(args.pbs_operating_round.read_bytes()) if args.pbs_operating_round else None)
     else:
-        if args.early_signal_selection or args.signal_backend not in (None, DEFAULT_SIGNAL_BACKEND['mode']) or args.spectral_tail is True:
+        if args.pbs_operating_round is not None:
+            parser.error('The legacy H4 entry uses its fixed PBS operating template')
+        if args.signal_backend not in (None, DEFAULT_SIGNAL_BACKEND['mode']) or args.spectral_tail is True:
             parser.error('The fixed H4 signal recipe requires automatic non-spectral selection')
         if args.assets is None or args.remote_plan.name != 'PLAN.json':
             parser.error('A legacy width-search PLAN needs --assets and a --remote-plan ending in PLAN.json')
         prepare_width_predecessor(prior, args.assets.resolve(), args.output.resolve(), args.remote_transport,
                                   args.remote_plan.parent, price_paths=8, calibration_max_m=5,
-                                  search_parameters=choices, preparation_python=args.preparation_python)
+                                  search_parameters=choices, preparation_python=args.preparation_python,
+                                  preparation_openblas_core=args.preparation_openblas_core,
+                                  early_signal=args.early_signal_selection)
 
 
 if __name__ == '__main__':

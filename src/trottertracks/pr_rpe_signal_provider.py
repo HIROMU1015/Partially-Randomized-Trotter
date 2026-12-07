@@ -217,33 +217,38 @@ def evaluate_exploratory_raw(ctx, job):
                 B_law_binding=deepcopy(job['B_law_binding']), physical_context=deepcopy(context))
 
 
-def _exploratory_raw_mean(ctx, candidate, structure, tail):
+def _exploratory_raw_mean(ctx, candidate, structure, tail, *, propagation=None):
     import numpy as np
     from .rpe_df_closure_screening import closure_observation
     from .rpe_q3_evaluation import EXPLORATORY_RAW_RECIPE, valid_raw_mean
 
-    q = candidate['q']
+    details = {}
     with np.errstate(over='raise', invalid='raise', divide='raise'):
-        macro, cache_hit = _macros(ctx, candidate, structure, raw_only=True)
-        [operator] = macro['operators']
-        # Keep the binary64 projection layout and scalar phase of the fixed
-        # provider while computing only the normalized branch.
-        columns = np.zeros((len(ctx.state), 3), dtype=np.complex128)
-        columns[:, 2] = np.linalg.matrix_power(operator, q) @ ctx.state
-        columns *= np.exp(-1j * candidate['T'] * (ctx.constant + tail['scalar']))
-        value = complex(np.vdot(ctx.state, columns[:, 2]))
+        if propagation is not None:
+            value, head_error = propagation(ctx, candidate, structure['signed_weights'],
+                                            structure['allocation'], tail)
+        else:
+            macro, cache_hit = _macros(ctx, candidate, structure, raw_only=True)
+            [operator] = macro['operators']
+            # Keep the projection layout of the fixed provider.
+            columns = np.zeros((len(ctx.state), 3), dtype=np.complex128)
+            columns[:, 2] = np.linalg.matrix_power(operator, candidate['q']) @ ctx.state
+            columns *= np.exp(-1j * candidate['T'] * (ctx.constant + tail['scalar']))
+            value = complex(np.vdot(ctx.state, columns[:, 2]))
+            head_error = macro['maximum_head_unitarity']
+            details['macro_cache_hit'] = cache_hit
     raw = dict(real=value.real, imag=value.imag)
     if not valid_raw_mean(raw) or abs(value) > 1 + 1e-9:
         raise ValueError('RAW_OUTCOME_RANGE')
     return dict(status='EXPLORATORY_RAW_MEAN', recipe=EXPLORATORY_RAW_RECIPE,
                 input_source=deepcopy(ctx.source), signal=dict(raw=raw),
-                signal_closure=closure_observation(), macro_cache_hit=cache_hit,
-                signal_diagnostics=dict(maximum_head_unitarity=macro['maximum_head_unitarity'],
-                    head_unitarity_exceeds_tolerance=macro['maximum_head_unitarity'] > 1e-9),
-                scalar_once=True, raw_corrected_independent_propagation=False)
+                signal_closure=closure_observation(),
+                signal_diagnostics=dict(maximum_head_unitarity=head_error,
+                    head_unitarity_exceeds_tolerance=head_error > 1e-9),
+                scalar_once=True, raw_corrected_independent_propagation=False, **details)
 
 
-def scoped_exploratory_signal(ctx, job, cell):
+def scoped_exploratory_signal(ctx, job, cell, *, propagation=None):
     """Expose a fixed H4 job through the H-chain provider's signal(cell) interface."""
     from .rpe_h4_raw_inputs import SCOPED_REQUEST
 
@@ -266,9 +271,11 @@ def scoped_exploratory_signal(ctx, job, cell):
         tail = _validated_tail(ctx, context, candidate)
         provenance = {key: deepcopy(job[key]) for key in ('kind', 'prefix_configuration',
                                                           'prefix_configuration_id', 'tail_descriptor')}
-        return dict(_exploratory_raw_mean(ctx, candidate, structure, tail),
+        return dict(_exploratory_raw_mean(ctx, candidate, structure, tail, propagation=propagation),
                     m=cell['m'], physical_context=deepcopy(context), candidate=deepcopy(cell),
                     scoped_request=provenance)
+    if propagation is not None:
+        raise ValueError('The fixed historical signal request requires its original propagation')
     return dict(evaluate_exploratory_raw(ctx, job), candidate=deepcopy(cell))
 
 

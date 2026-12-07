@@ -10,7 +10,8 @@ DEFAULT_SIGNAL_BACKEND = {'mode': 'auto', 'spectral_tail': False}
 EARLY_SIGNAL_STARTUP = 'HCHAIN_SIGNAL_BEFORE_OPERATORS_V1'
 EARLY_SIGNAL_STARTUP_FILE = 'src/trottertracks/rpe_hchain_signal_startup.py'
 FIXED_H68_SIGNAL_SOURCE = '9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
-SIGNAL_SNAPSHOT_FILES = {'H6': 'payload-bound/inputs/H6_snapshot.npz', 'H8': 'inputs/h8_input_snapshot.npz'}
+SIGNAL_SNAPSHOT_FILES = {'H2': 'tol_only_snapshot.npz', 'H4': 'tol_only_snapshot.npz',
+                         'H6': 'payload-bound/inputs/H6_snapshot.npz', 'H8': 'inputs/h8_input_snapshot.npz'}
 # Limit of the frozen provider's native phase-cached action.
 NATIVE_PHASE_CACHE_KEYS = 32
 
@@ -45,10 +46,13 @@ def declared_signal_backend(plan, source=None):
             or type(policy.get('shared_primitives', False)) is not bool):
         raise ValueError('Invalid fixed H-chain signal backend')
     contract = plan.get('provider_contract') or {}
-    if fixed_raw_signal(plan):
+    if fixed_raw_signal(plan) and not policy.get('shared_primitives'):
         if policy != DEFAULT_SIGNAL_BACKEND:
             raise ValueError('Fixed raw signal recipe requires automatic non-spectral selection')
         return policy
+    if fixed_raw_signal(plan) and (policy['spectral_tail'] or 'startup' not in policy
+            or contract.get('pr_df_signal_recipe') and not contract.get('h4_scoped_pr_df_requests')):
+        raise ValueError('Shared H4 propagation requires scoped inputs and non-spectral selection')
     if policy.get('dense_only'):
         if (policy['mode'] == 'state_vector' or policy['spectral_tail'] or 'startup' in policy
                 or policy.get('manage_phase_cache') or policy.get('shared_primitives')):
@@ -66,9 +70,11 @@ def declared_signal_backend(plan, source=None):
                 or startup['rule'] != EARLY_SIGNAL_STARTUP
                 or type(startup['dense_working_bytes']) is not int or startup['dense_working_bytes'] <= 0):
             raise ValueError('Invalid fixed H-chain signal startup policy')
-        if (plan['scope'].get('system') not in ('H6', 'H8')
-                or (source is not None and source.get('commit') != FIXED_H68_SIGNAL_SOURCE)):
-            raise ValueError('Early signal choice requires the supported fixed H6/H8 input provider')
+        system = plan['scope'].get('system')
+        if not (contract.get('worker_module') == 'h2_df_worker' and system == 'H2'
+                or fixed_raw_signal(plan) and policy.get('shared_primitives') and system == 'H4'
+                or system in ('H6', 'H8') and (source is None or source.get('commit') == FIXED_H68_SIGNAL_SOURCE)):
+            raise ValueError('Early signal choice requires a supported fixed input provider')
     return policy
 
 
@@ -248,3 +254,61 @@ def _record_dense_kernel(primary, cell):
     result = primary(cell)
     result.setdefault('signal_kernel', 'hchain_dense_v1')
     return result
+
+
+def fixed_raw_propagation(mode, primitives, context, cell, weights, counts=None, tail=None):
+    """Propagate the validated H4 head, tail law and phase with the common kernels."""
+    import math
+    import numpy as np
+    from scipy.linalg import expm
+    from trotterlib.rte import finite_rte_distribution
+    from trottertracks.pr_rpe_signal_provider import NumericalFailure
+
+    prefix = cell['prefix']
+    matrices = context.matrices[:prefix + 1]
+    identity = np.eye(len(context.state), dtype=complex)
+    maximum_error = 0.
+    half_steps = context.heads if tail is not None else context.half
+
+    def head_blocks(_, time):
+        nonlocal maximum_error
+        forward, reverse = identity, identity
+        for index, matrix in enumerate(matrices):
+            key = ('shared_signal', index, time)
+            if key not in half_steps:
+                half_steps[key] = expm(-.5j * time * matrix)
+            factor = half_steps[key]
+            error = float(np.linalg.norm(factor.conj().T @ factor - identity, 'fro'))
+            if not math.isfinite(error):
+                raise NumericalFailure('Nonfinite raw signal head diagnostic', {})
+            maximum_error = max(maximum_error, error)
+            forward, reverse = factor @ forward, reverse @ factor
+        return forward, reverse
+
+    coefficient = context.constant
+    state = SimpleNamespace(state=context.state, matrices=matrices,
+        helpers={'core': SimpleNamespace(weights=lambda _: weights, allocation=lambda *_: counts)})
+    if tail is not None:
+        coefficient += tail['scalar']
+        lam = tail['lambda_R']
+        state.lambdas, state.tail = {prefix: lam}, {prefix: tail['matrix']}
+        for weight, count in zip(weights, counts, strict=True):
+            tau = lam * ((cell['T'] * weight / cell['q']) / count)
+            normalizer = finite_rte_distribution(tau, cell['K']).exact_finite_distribution
+            if not math.isfinite(normalizer) or normalizer < 1.:
+                raise NumericalFailure('Invalid raw signal normalizer', {'tau': tau, 'normalizer': normalizer})
+    else:
+        state.tail = {}
+        if cell['method'] == 'B0I':
+            coefficient += context.tail_scalar(prefix)
+
+    if mode == 'dense':
+        result = dense_signal(state, cell, head_blocks=head_blocks, scalar=lambda _: coefficient)
+    else:
+        # Record the same H4 head diagnostic for either representation.
+        if tail is not None:
+            for weight in weights:
+                head_blocks(prefix, cell['T'] * weight / cell['q'])
+        provider = SimpleNamespace(scalar=lambda _: coefficient)
+        result = state_vector_signal(provider, state, [cell], primitives, spectral=False)(cell)
+    return complex(**result['signal']['raw']), maximum_error
